@@ -4,11 +4,11 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
-import { publicOwner } from "../testing/public-owner.test.fixture.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
 import { column, INT, tableInput } from "../write/test-support.js";
-import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "./client-input.js";
-import { MinnowDatabase } from "./database.js";
-import { MinnowDatabaseClient } from "./database-client.js";
+import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
 
 describe("writeColumns client-side columnar packing", () => {
   it("packs homogeneous numeric, boolean, bigint, and string columns at >= threshold", () => {

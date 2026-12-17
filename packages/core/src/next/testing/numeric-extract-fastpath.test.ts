@@ -10,9 +10,9 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../../testing/seeds.js";
-import { MinnowDatabase } from "../../owner/database.js";
-import { MemoryBackend } from "../../storage/memory-store.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
@@ -21,11 +21,11 @@ import {
   civilFromDays,
   daysFromCivil,
   formatTimestamp,
-} from "../../temporal.js";
-import type { DecimalData, FlatVector, Selection, Vector } from "../../vector/vector.js";
-import { accumulatorFor } from "../agg/states.js";
-import { DivisionByZeroError } from "../errors.js";
-import { IDENTITY } from "./vectors.js";
+} from "../temporal.js";
+import type { DecimalData, FlatVector, Selection, Vector } from "../vector/vector.js";
+import { accumulatorFor } from "../exec/agg/states.js";
+import { DivisionByZeroError } from "../exec/errors.js";
+import { IDENTITY } from "../exec/kernels/vectors.js";
 import {
   BOOL,
   DATE,
@@ -48,7 +48,7 @@ import {
   texts,
   valueAt,
   type DecimalValue,
-} from "./test-support.js";
+} from "../exec/kernels/test-support.js";
 
 const SEEDS = seedsFor("next-kernels-numeric-extract-fastpath", [0x5a7e, 0x31c9]);
 const MAX_SAFE_BIG = 9_007_199_254_740_991n; // 2^53 - 1

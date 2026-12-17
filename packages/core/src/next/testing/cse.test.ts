@@ -21,11 +21,11 @@ import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import type { PhysicalType } from "../types.js";
-import { createLowerer } from "./create.js";
-import { eliminateCommonSubexpressions } from "./cse.js";
-import type { LoweredStatement, LoweringContext } from "./lowerer.js";
-import { MemoryCatalog } from "./memory-catalog.js";
-import { column } from "./plan.js";
+import { createLowerer } from "../lower/create.js";
+import { eliminateCommonSubexpressions } from "../lower/cse.js";
+import type { LoweredStatement, LoweringContext } from "../lower/lowerer.js";
+import { MemoryCatalog } from "../lower/memory-catalog.js";
+import { column } from "../lower/plan.js";
 
 const COSTS: ExecutorCosts = {
   decodePerValue: 1,

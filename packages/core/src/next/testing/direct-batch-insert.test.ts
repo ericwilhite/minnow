@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
-import { ModifySpool } from "./modify-spool.js";
+import { ModifySpool } from "../exec/modify-spool.js";
 
 describe("pure batch insert ModifySpool bypass", () => {
   it("skips ModifySpool for pure batch insert while keeping it for table-reading INSERT ... SELECT", async () => {

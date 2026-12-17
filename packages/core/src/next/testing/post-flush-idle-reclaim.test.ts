@@ -9,8 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
-import { COMMIT_MINIMUM_BYTES } from "./commit-buffers.js";
-import { WriteCredits } from "./credits.js";
+import { COMMIT_MINIMUM_BYTES } from "../write/commit-buffers.js";
+import { WriteCredits } from "../write/credits.js";
 import {
   autocommit,
   batch,
@@ -21,7 +21,7 @@ import {
   tableInput,
   TEXT,
   texts,
-} from "./test-support.js";
+} from "../write/test-support.js";
 import { yieldTask } from "../task.js";
 
 const MiB = 1024 * 1024;
