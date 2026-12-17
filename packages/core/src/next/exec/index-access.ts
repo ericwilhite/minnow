@@ -937,6 +937,7 @@ export async function runIndexAccess(
   rowsNeeded?: () => number,
   fallbackTargetBytes: number = indexFetchTarget(runtime.governor.capBytes),
   preprobedOverflowCount?: number,
+  preprobedLocators?: Float64Array,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -1133,6 +1134,51 @@ export async function runIndexAccess(
         return;
       }
     }
+  }
+  // When optional sizing already proved a pure literal/parameter `= ANY(...)` lookup is selective
+  // on the same pinned snapshot, reuse its sorted, deduplicated locators directly instead of
+  // re-evaluating the array and probing the index a second time.
+  if (
+    preprobedLocators !== undefined &&
+    preprobedLocators.length <= BATCH_ROWS &&
+    rel.op === "keyLookup" &&
+    rel.arrayKeys !== undefined &&
+    (rel.keys[0]?.length ?? 0) === 0
+  ) {
+    const fetch = new IndexFetch(
+      runtime,
+      rel,
+      grant,
+      context,
+      sink,
+      true,
+      null,
+      stopped,
+      canStop,
+      rowsNeeded,
+    );
+    runtime.onAbort((reason) => fetch.abort(reason));
+    runtime.dispose(() => fetch.close());
+    runtime.dispose(() => fetch.closed);
+    startPipeline();
+    try {
+      runtime.signal.throwIfAborted();
+      if (preprobedLocators.length > 0 && !stopped()) {
+        const vector = arena.flat(LOCATOR).vector;
+        if (vector.data.layout !== "f64") throw new TypeError("Cursor output layout");
+        vector.data.values.set(preprobedLocators);
+        vector.length = preprobedLocators.length;
+        await pushAndWait(fetch, {
+          length: preprobedLocators.length,
+          selection: null,
+          columns: [vector],
+        });
+      }
+      await fetch.finish();
+    } finally {
+      arena.retireVarlen();
+    }
+    return;
   }
   const keyGrant = await keyBudget();
   let keyLoan: Loan | null = null;

@@ -229,7 +229,7 @@ import {
   type AdmittedIndexRead,
   type WindowSegments,
 } from "./key-order.js";
-import { holdsAcrossAdmission } from "./preparation.js";
+import { holdsAcrossAdmission, PreparationGovernor } from "./preparation.js";
 import {
   WindowOperator,
   windowMinimumBytes,
@@ -1366,6 +1366,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const indexFetchOwners = new Set<number>();
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
+  const arrayLookupLocators = new WeakMap<QueryRuntime, Map<number, Float64Array>>();
+  const isPureArrayLookup = (rel: IndexRel, runtime: QueryRuntime): boolean =>
+    rel.op === "keyLookup" &&
+    rel.arrayKeys !== undefined &&
+    (rel.keys[0]?.length ?? 0) === 0 &&
+    rel.arrayKeys.type.kind === "array" &&
+    (rel.arrayKeys.op === "literal" ||
+      (rel.arrayKeys.op === "param" &&
+        !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
+        rel.arrayKeys.slot < plan.parameters.length));
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
@@ -2179,28 +2189,32 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           fixed(sort, sortMinimum, rel.id);
           optionalIndexSorts.set(sort.id, needsSort);
         }
-        return (runtime, downstream, stops, rowsNeeded) =>
-          stops.some((stop) => stop())
-            ? downstream.finish()
-            : runIndexAccess(
-                runtime,
-                rel,
-                counted(runtime, rel, downstream),
-                minimum(runtime.sizingBytes, runtime),
-                keyIdentity,
-                keyMinimum(runtime.sizingBytes, runtime),
-                () => keyBudget(runtime),
-                trackLocators(runtime),
-                needsSort(runtime) ? sort : null,
-                sortMinimum,
-                () => stops.some((stop) => stop()),
-                stops.length > 0,
-                rowsNeeded,
-                dynamicArrayLookup
-                  ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
-                  : indexFetchTarget(runtime.sizingBytes),
-                arrayLookupOverflows.get(runtime)?.get(rel.id),
-              );
+        return (runtime, downstream, stops, rowsNeeded) => {
+          if (stops.some((stop) => stop())) return downstream.finish();
+          const locatorMap = arrayLookupLocators.get(runtime);
+          const preprobedLocators = locatorMap?.get(rel.id);
+          if (preprobedLocators !== undefined) locatorMap?.delete(rel.id);
+          return runIndexAccess(
+            runtime,
+            rel,
+            counted(runtime, rel, downstream),
+            minimum(runtime.sizingBytes, runtime),
+            keyIdentity,
+            keyMinimum(runtime.sizingBytes, runtime),
+            () => keyBudget(runtime),
+            trackLocators(runtime),
+            needsSort(runtime) ? sort : null,
+            sortMinimum,
+            () => stops.some((stop) => stop()),
+            stops.length > 0,
+            rowsNeeded,
+            dynamicArrayLookup
+              ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
+              : indexFetchTarget(runtime.sizingBytes),
+            arrayLookupOverflows.get(runtime)?.get(rel.id),
+            preprobedLocators,
+          );
+        };
       }
       case "recursive": {
         validateRecursive(rel);
@@ -5949,6 +5963,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         let ftsSourceBytes = fts.declared;
         bounds.clear();
         arrayLookupOverflows.delete(runtime);
+        arrayLookupLocators.delete(runtime);
         // Each lookup's segment list stays held (charged, a preparation admission) through every
         // sizing of its source in this pass, so none of them sizes the whole table.
         const held: Array<{ release(): void }> = [];
@@ -5970,11 +5985,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           sourcesOf.set(source.tableId, (sourcesOf.get(source.tableId) ?? 0) + 1);
         try {
           for (const source of sources) {
-            const sizeMain = (found?: WindowSegments) =>
+            const lookup = lookupSizing.get(source.id);
+            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
               boundSource(
                 runtime.sourceView(),
                 {
                   ...source,
+                  ...(selectedArrayLookup && found?.locators !== undefined
+                    ? { batchRows: 1 as const, selectedRow: true as const }
+                    : {}),
                   windowBytes: windows ? source.windowBytes : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
@@ -6001,7 +6020,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
             // the facade (a native body's prepaid shares) the source is sized whole.
-            const lookup = lookupSizing.get(source.id);
             const found =
               lookup === undefined ||
               !holdsAcrossAdmission(runtime.governor) ||
@@ -6025,9 +6043,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       },
                     ),
                   );
+            const pureArrayLookup = lookup !== undefined && isPureArrayLookup(lookup.rel, runtime);
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
+              if (pureArrayLookup && found.locators !== undefined && found.locators.length <= 64) {
+                let map = arrayLookupLocators.get(runtime);
+                if (map === undefined) {
+                  map = new Map();
+                  arrayLookupLocators.set(runtime, map);
+                }
+                map.set(source.id, Float64Array.from(found.locators));
+              }
               // A read's selected rows in one memtable chunk: retain that chunk up front, so the
               // read never funds the metadata of a publication it would not read (run.ts
               // `retainSourceRow`). Modifications keep the writer's own memtables unborrowed.
@@ -6059,7 +6086,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               }
             }
             const segments = selection(found ?? undefined);
-            const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined));
+            const bound: ReadBound = yield* readValue(
+              sizeMain(found ?? undefined, pureArrayLookup),
+            );
             bounds.set(source.id, bound);
             if (bound.batchRows === 1) {
               if (boundedColumns === null) {
@@ -6275,9 +6304,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         // smaller optional source recipes before queuing behind retained storage.
         // This pressure bound selects alternatives only: admission still waits
         // cancellably for temporary holders, and refusal uses the whole cap.
+        const creditBytes =
+          runtime.governor instanceof PreparationGovernor
+            ? runtime.governor.preparationCreditBytes
+            : 0;
         const producerRoom = Math.max(
           0,
-          runtime.request.governor.capBytes - runtime.request.governor.usedBytes,
+          runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
         );
         const overCap = minimum > Math.min(runtime.sizingBytes, producerRoom);
         if (windows && overCap && [...bounds.values()].some((bound) => bound.windowBytes > 0)) {
@@ -6347,8 +6380,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           if (
             unretained.length > 0 &&
             (yield* readValue(runtime.retryResidentSources(unretained, false)))
-          )
+          ) {
+            singleRows = false;
             continue;
+          }
         }
         break;
       }

@@ -3946,14 +3946,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#reclaimWake = false;
       this.#retryDeferred();
       if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
-        // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
-        // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
-        // promptly before `#room` evicts hot page caches without discarding live commit buffers
-        // while rows are still unflushed.
+        // Release pooled arenas and dormant post-flush / post-recovery writer credit above the
+        // fixed floors once idle row or commit/merge holdings exceed the high-water threshold,
+        // returning multi-MiB spikes promptly before `#room` evicts hot page caches or forces
+        // tight-cap queries to spill, while keeping fixed floors and live unflushed rows intact.
         const highWaterRows = this.#credits.rowMinimum * 3;
-        if (this.#credits.rows.held - this.#credits.rows.allocated > highWaterRows) {
-          this.#arenaPool.clear();
-          this.#credits.reclaimIdleAboveFloors(true);
+        const idleRows = Math.max(0, this.#credits.rows.held - this.#credits.rows.allocated);
+        const idleCommits = Math.max(
+          0,
+          this.#credits.commits.held -
+            Math.max(this.#credits.commits.allocated, this.#credits.minimum.commits),
+        );
+        const idleMerge = Math.max(
+          0,
+          this.#credits.merge.held -
+            Math.max(this.#credits.merge.allocated, this.#credits.minimum.merge),
+        );
+        const reclaimRows = idleRows > highWaterRows;
+        const reclaimPhase = idleCommits + idleMerge > Math.max(this.#credits.rowMinimum, 1 << 20);
+        if (reclaimRows || reclaimPhase) {
+          if (reclaimRows) this.#arenaPool.clear();
+          this.#credits.reclaimIdleAboveFloors(reclaimRows);
         }
       }
       // Idle forecasts may retire; and the writer's holdings are now exactly known, so a

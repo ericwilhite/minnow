@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "kind": "library-sizes",
-  "measuredAt": "2026-12-17T16:18:32.096Z",
+  "measuredAt": "2026-12-17T17:15:09.659Z",
   "method": "Each engine's browser entry bundled with esbuild (ESM, minified, production), plus the Wasm and data files it fetches at run time. Gzip is level 9.",
   "engines": [
     {
@@ -13,12 +13,12 @@
       "assets": [
         {
           "name": "JavaScript (bundled, minified)",
-          "bytes": 4044459,
-          "gzipBytes": 1231599
+          "bytes": 4045973,
+          "gzipBytes": 1231958
         }
       ],
-      "totalBytes": 4044459,
-      "totalGzipBytes": 1231599
+      "totalBytes": 4045973,
+      "totalGzipBytes": 1231958
     },
     {
       "id": "sqlite",

@@ -1274,12 +1274,16 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       );
       if (!("returning" in updParam)) throw new Error("returning expected");
       expect(oracleRows(updParam.returning)).toHaveLength(12_000);
+      await core.harness.path.quiesce();
+      await core.harness.path.recycleLog();
 
       const updLit = await core.execute(
         "UPDATE dml60k SET g = g + 100 WHERE g = ANY('{7}') RETURNING id",
       );
       if (!("returning" in updLit)) throw new Error("returning expected");
       expect(oracleRows(updLit.returning)).toHaveLength(6_000);
+      await core.harness.path.quiesce();
+      await core.harness.path.recycleLog();
 
       const delText = await core.execute(
         "DELETE FROM dml60k WHERE k = ANY('{k9,k19}') RETURNING id",
