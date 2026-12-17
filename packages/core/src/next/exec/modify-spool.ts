@@ -3,6 +3,7 @@ import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import type { SpillService } from "../spill/contract.js";
+import type { ByteCharge } from "../vector/varlen.js";
 import { ColumnStore } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
@@ -11,6 +12,12 @@ import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
 
 export const modifySpoolBytes = (columns: number): number => 262144 + columns * 8192;
+/** Spill write-batch allowance kept on the modify grant outside `Pool` (matches `SPILL_BATCH_BYTES`). */
+export const MODIFY_SPOOL_BATCH_BYTES = 262144;
+/** Secondary spill write-batch allowance when a `RETURNING` spool runs alongside the input spool. */
+export const MODIFY_SPOOL_RETURN_BATCH_BYTES = 65536;
+/** Working headroom kept inside `Pool` before borrowing surplus room for a spill batch buffer. */
+const SPOOL_POOL_KEEP_BYTES = 160 * 1024;
 /** The pool step one wide row takes in `#append`: its encoded page twice (the page and its
  * copy) and a working page. The statement's result progress lane is sized from it (run.ts). */
 export function wideRowStepBytes(valueBytes: number, columns: number): number {
@@ -45,7 +52,31 @@ export class ModifySpool implements Operator {
     this.#pool = sharedPool ?? new Pool(charge, modifySpoolBytes(types.length));
     this.#ownsPool = sharedPool === undefined;
     this.#readMultiplier = readMultiplier;
-    this.#files = new SpillFiles(spill, queryId, charge);
+    // Fund spill write batching from reserved/free grant credit first; if a bounded grant has
+    // none left, borrow idle base-pool surplus (never while a progress loan is active, and
+    // keeping working room for ColumnStore + PageWriter so normal steps do not borrow loans).
+    let poolBatchBytes = 0;
+    const pool = this.#pool;
+    const spillBudget: ByteCharge = {
+      allocate(bytes: number): boolean {
+        if (charge.allocate(bytes)) return true;
+        if (!pool.owes && pool.allocate(bytes, SPOOL_POOL_KEEP_BYTES)) {
+          poolBatchBytes += bytes;
+          return true;
+        }
+        return false;
+      },
+      free(bytes: number): void {
+        const fromPool = Math.min(bytes, poolBatchBytes);
+        if (fromPool > 0) {
+          poolBatchBytes -= fromPool;
+          pool.free(fromPool);
+        }
+        const fromGrant = bytes - fromPool;
+        if (fromGrant > 0) charge.free(fromGrant);
+      },
+    };
+    this.#files = new SpillFiles(spill, queryId, spillBudget);
     this.#pages = new PageWriter(this.#pool, 16384);
     this.#io = new SpillIo(this.#pool, this.#files, this.#pages, { grant, queryId, signal }, () =>
       signal.throwIfAborted(),

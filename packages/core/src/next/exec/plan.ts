@@ -36,7 +36,12 @@ import {
   returningMetadata,
   MODIFY_ROWS,
 } from "./modify-returning.js";
-import { ModifySpool, modifySpoolBytes } from "./modify-spool.js";
+import {
+  MODIFY_SPOOL_BATCH_BYTES,
+  MODIFY_SPOOL_RETURN_BATCH_BYTES,
+  ModifySpool,
+  modifySpoolBytes,
+} from "./modify-spool.js";
 import { Charge, Pool } from "./spill-pool.js";
 import { FtsPlan, configurePlanFtsArena } from "./fts-plan.js";
 import {
@@ -1763,12 +1768,21 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               },
               (operator) => operator.abort(undefined),
             );
-          const baseMinimum =
+          const hasReturning = rel.returning !== null;
+          const poolBase =
             compiler +
             modifySpoolBytes(rel.input.output.length) +
-            modifySpoolBytes(rel.output.length);
-          const minimum = (runtime: QueryRuntime) =>
-            baseMinimum + (runtime.request.rowRules?.minimumBytes() ?? 0);
+            (hasReturning ? modifySpoolBytes(rel.output.length) : 0);
+          // Keep spill write-batch credit on `grant` outside `Pool` so bounded modify grants
+          // (`#readBounds.has(rel.id)`) fund `ModifySpool`'s write batch without relying on
+          // unbounded `extra` growth. Without RETURNING this reuses the 256 KiB previously
+          // reserved for the unused `returned` spool (zero net minimum increase).
+          const spillBatchBytes = hasReturning
+            ? MODIFY_SPOOL_BATCH_BYTES + MODIFY_SPOOL_RETURN_BATCH_BYTES
+            : MODIFY_SPOOL_BATCH_BYTES;
+          const poolMinimum = (runtime: QueryRuntime) =>
+            poolBase + (runtime.request.rowRules?.minimumBytes() ?? 0);
+          const minimum = (runtime: QueryRuntime) => poolMinimum(runtime) + spillBatchBytes;
           compoundColumns.set(
             rel.id,
             Math.max(variableColumns(types(rel.input)), variableColumns(types(rel))),
@@ -1807,7 +1821,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   const idle = grant.held - grant.allocated - grant.loaned;
                   if (idle > 0) grant.release(idle);
                 });
-                const pool = new Pool(new Charge(grant), minimum(runtime));
+                const pool = new Pool(new Charge(grant), poolMinimum(runtime));
                 const input = new ModifySpool(
                   types(rel.input),
                   grant,
@@ -1821,15 +1835,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     (runtime.request.rowRules?.progressCopies() ?? 0) /
                       Math.max(1, variableColumns(types(rel.input))),
                 );
-                const returned = new ModifySpool(
-                  types(rel),
-                  grant,
-                  runtime.request.spill,
-                  runtime.request.queryId,
-                  runtime.signal,
-                  pool,
-                  2,
-                );
+                const returned = hasReturning
+                  ? new ModifySpool(
+                      types(rel),
+                      grant,
+                      runtime.request.spill,
+                      runtime.request.queryId,
+                      runtime.signal,
+                      pool,
+                      2,
+                    )
+                  : null;
                 const arena = new OutputArena(pool, MODIFY_ROWS);
                 const rowHost = new RowExpressionHost(arena, {
                   signal: runtime.signal,
@@ -1863,7 +1879,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           statement,
                           table,
                           context,
-                          rel.returning === null ? _downstream : returned,
+                          returned ?? _downstream,
                           pool,
                           grant,
                           runtime.request.reads,
@@ -1891,7 +1907,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                             statement,
                             table,
                             context,
-                            rel.returning === null ? _downstream : returned,
+                            returned ?? _downstream,
                             runtime.signal,
                             runtime.counts,
                             runtime.request.rowRules,
@@ -1904,7 +1920,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   return (async () => {
                     try {
                       await input.close();
-                      await returned.close();
+                      await returned?.close();
                     } finally {
                       arena.close();
                       try {
@@ -1930,7 +1946,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   (closed ??= (async () => {
                     try {
                       await retireInput();
-                      await returned.close();
+                      await returned?.close();
                     } finally {
                       try {
                         await runtime.request.rowRules?.close();
@@ -1945,7 +1961,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 runtime.modification = {
                   spool: input,
                   writer,
-                  ...(rel.returning === null ? {} : { returned }),
+                  ...(returned === null ? {} : { returned }),
                   retireInput,
                   close,
                 };

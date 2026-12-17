@@ -51,6 +51,7 @@ import {
 import { decodeRootSlot } from "./root-slot.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
 import {
+  DATA_ALIGN,
   LOG_HEADER_SLOT_BYTES,
   OwnershipLostError,
   OwnerUnresponsiveError,
@@ -59,13 +60,19 @@ import {
   StoreLockedError,
   StoreQuotaError,
   type AcquireOptions,
+  type DataRange,
   type OwnerLease,
+  type ScratchMetadata,
   type ScratchSpace,
   type StorageBackend,
   type StoreSession,
   type StorageObserver,
   type SyncFile,
 } from "./contract.js";
+import type { CacheMemory, EvictableCacheLike } from "./extents.js";
+import { IdbMetadataCache } from "./idb-metadata-cache.js";
+import { IdbScratchCache } from "./idb-scratch-cache.js";
+import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
 import {
   DEFAULT_ACQUIRE_TIMEOUT_MS,
   type HeldLock,
@@ -259,6 +266,7 @@ class OpfsLease implements OwnerLease {
   readonly #handles: readonly SyncFile[];
   readonly #lock: NativeAuthority;
   readonly publication: PublicationGate;
+  registerCache: ((cache: EvictableCacheLike) => CacheMemory) | null = null;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
    * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
    * forwarding backend's listener and the engine's share a target). */
@@ -638,6 +646,134 @@ async function openFiles(
   }
 }
 
+/**
+ * Governed writeback scratch cache over OPFS `FileScratch`.
+ *
+ * Uses the evictable payload (`IdbScratchCache`) and allocator-metadata (`IdbMetadataCache`)
+ * caches under the owner governor's `registerCache` contract so short-lived modify spools and
+ * target-set spills stay in bounded memory without hitting synchronous OPFS handles, while still
+ * evicting cleanly to `spill` / `spill-meta` whenever the cache cap is exceeded or memory
+ * pressure asks to evict.
+ */
+class OpfsScratch implements ScratchSpace {
+  readonly #lease: OpfsLease;
+  readonly #raw: FileScratch;
+  readonly #cache: IdbScratchCache;
+  #metadataCache: IdbMetadataCache | null = null;
+  #diskTouched = false;
+
+  constructor(
+    lease: OpfsLease,
+    raw: FileScratch,
+    register: (cache: EvictableCacheLike) => CacheMemory,
+  ) {
+    this.#lease = lease;
+    this.#raw = raw;
+    const guard = () => {
+      lease.guard();
+    };
+    this.#cache = new IdbScratchCache(
+      {
+        writeBatch: async (items, nativeSettled) => {
+          try {
+            if (items.length > 0) this.#diskTouched = true;
+            for (const item of items) await raw.write(item.offset, item.bytes);
+          } finally {
+            nativeSettled();
+          }
+        },
+        readInto: (offset, target) => raw.readInto(offset, target),
+        idbEnd: async () => {
+          guard();
+          return lease.scratchFile.getSize();
+        },
+        release: (ranges) => raw.release(ranges),
+        truncate: async (size) => {
+          await raw.truncate(size);
+          if (size <= 0) this.#diskTouched = false;
+        },
+        disposeBacking: async () => undefined,
+      },
+      register,
+      guard,
+      lease.signal,
+    );
+  }
+
+  metadata(): ScratchMetadata {
+    const register = this.#lease.registerCache;
+    if (register === null) return this.#raw.metadata();
+    if (this.#metadataCache === null) {
+      const rawMeta = this.#raw.metadata();
+      const metaFile = this.#lease.files.spillMetadata;
+      const guard = () => {
+        this.#lease.guard();
+      };
+      this.#metadataCache = new IdbMetadataCache(
+        {
+          validate: (page, bytes) => {
+            if (!Number.isSafeInteger(page) || page < 0 || bytes.byteLength !== DATA_ALIGN)
+              throw new RangeError("Invalid scratch metadata page");
+          },
+          load: async (page, target) => {
+            await rawMeta.read(page, target);
+            return target.byteLength;
+          },
+          read: (page, target) => rawMeta.read(page, target),
+          write: (page, bytes) => rawMeta.write(page, bytes),
+          writeRetained: async (page, bytes, nativeSettled) => {
+            try {
+              await rawMeta.write(page, bytes);
+            } finally {
+              nativeSettled();
+            }
+          },
+          reset: async () => {
+            guard();
+            if (metaFile !== undefined && metaFile.getSize() > 0) metaFile.truncate(0);
+          },
+        },
+        register,
+        guard,
+        this.#lease.signal,
+      );
+    }
+    const cache = this.#metadataCache;
+    return {
+      read: (page, target) => cache.read(page, target),
+      write: (page, bytes) => cache.write(page, bytes),
+      reset: () => cache.reset(),
+    };
+  }
+
+  write(offset: number, bytes: Uint8Array): Promise<void> {
+    return this.#cache.write(offset, bytes);
+  }
+
+  readInto(offset: number, target: Uint8Array): Promise<void> {
+    return this.#cache.readInto(offset, target);
+  }
+
+  release(ranges: readonly DataRange[]): Promise<void> {
+    return this.#cache.release(ranges);
+  }
+
+  async truncate(size: number): Promise<void> {
+    await this.#cache.truncate(size);
+    if (size <= 0 && this.#diskTouched && !this.#lease.signal.aborted) {
+      await this.#raw.truncate(0);
+      this.#diskTouched = false;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.#cache.dispose();
+    if (this.#metadataCache !== null && !this.#lease.signal.aborted) {
+      await this.#metadataCache.reset().catch(() => undefined);
+    }
+  }
+}
+
 /** The OPFS `StorageBackend`: handle fence, scratch file, quota errors mapped by name. */
 export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
   const leases = new WeakSet<OpfsLease>();
@@ -646,7 +782,24 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       throw new TypeError("The lease was not acquired from this backend");
     return lease;
   };
-  return {
+  async function openSession(
+    lease: OwnerLease,
+    accounting?: StorageSessionAccounting,
+  ): Promise<StoreSession> {
+    const owned = own(lease);
+    owned.guard();
+    if (accounting !== undefined && owned.registerCache === null)
+      owned.registerCache = accounting.registerCache;
+    return new FileStoreSession(
+      owned.files,
+      owned.epoch,
+      () => {
+        owned.guard();
+      },
+      owned.publication,
+    );
+  }
+  const backend: StorageBackend = {
     fence: "handle",
     async acquire(acquire: AcquireOptions = {}): Promise<OwnerLease> {
       const timeoutMs = acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
@@ -777,28 +930,22 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       return lease;
     },
     async open(lease: OwnerLease): Promise<StoreSession> {
-      const owned = own(lease);
-      owned.guard();
-      return new FileStoreSession(
-        owned.files,
-        owned.epoch,
-        () => {
-          owned.guard();
-        },
-        owned.publication,
-      );
+      return openSession(lease);
     },
     scratch(lease: OwnerLease): ScratchSpace {
       const owned = own(lease);
-      return new FileScratch(
+      const raw = new FileScratch(
         owned.scratchFile,
         () => {
           owned.guard();
         },
         owned.files.spillMetadata,
       );
+      return owned.registerCache === null ? raw : new OpfsScratch(owned, raw, owned.registerCache);
     },
   };
+  registerAccountingOpener(backend, (lease, accounting) => openSession(lease, accounting));
+  return backend;
 }
 
 /** The 1.0 OPFS root subdirectory; 0.x stores live under `minnowdb/` and are never touched here. */
