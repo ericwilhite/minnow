@@ -6325,6 +6325,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     ) {
       runtime.beginFastResultReservation(fastConstant.resultBytes);
       return then(runtime.reserve([]), () => {
+        if (runtime.isAborted) {
+          runtime.takeFastResultGrant()?.close();
+          runtime.signal.throwIfAborted();
+        }
         const grant = runtime.takeFastResultGrant();
         if (grant === null) return genericProgram(runtime, sink);
         runtime.installFastResult(grant);

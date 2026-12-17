@@ -620,22 +620,36 @@ function buildHoistProject(
   };
 }
 
-/** True if a top-level conjunct of `scan.filter` is a bare-column predicate eligible for zone-map pruning. */
+function isConstantBound(expr: ScalarExpr): boolean {
+  if (expr.op === "literal" || expr.op === "param") return true;
+  if (expr.op === "cast") return isConstantBound(expr.input);
+  return false;
+}
+
+/**
+ * True if a top-level conjunct of `scan.filter` may be pushed down by `TableScan`
+ * (`exec/pushdown.ts` `pushable`): bare boolean column, `col <cmp> literal|param`,
+ * `col IS [NOT] NULL`, or positive `col IN (literal|param...)` (including cast-wrapped constants).
+ */
 function hasZoneMapConjunct(expr: ScalarExpr): boolean {
   if (expr.op === "and") return expr.args.some(hasZoneMapConjunct);
+  if (expr.op === "column") return expr.type.kind === "bool";
   if (expr.op === "compare") {
-    const lConst = expr.left.op === "literal" || expr.left.op === "param";
-    const rConst = expr.right.op === "literal" || expr.right.op === "param";
-    return (expr.left.op === "column" && rConst) || (expr.right.op === "column" && lConst);
+    return (
+      (expr.left.op === "column" && isConstantBound(expr.right)) ||
+      (expr.right.op === "column" && isConstantBound(expr.left))
+    );
   }
   if (expr.op === "isNull") return expr.arg.op === "column";
   if (expr.op === "inList") {
-    return (
-      expr.arg.op === "column" &&
-      expr.list.every((item) => item.op === "literal" || item.op === "param")
-    );
+    return !expr.negated && expr.arg.op === "column" && expr.list.every(isConstantBound);
   }
   return false;
+}
+
+/** True if `rel` is a keyed point lookup (or a filter directly over one) that must keep its fast shape. */
+function isKeyLookupInput(rel: Rel): boolean {
+  return rel.op === "keyLookup" || (rel.op === "filter" && rel.input.op === "keyLookup");
 }
 
 function optimizeProject(
@@ -896,6 +910,8 @@ export function eliminateCommonSubexpressions(
       ) {
         return updated;
       }
+      // Preserve fast-point / sync point-read shapes over `keyLookup`.
+      if (isKeyLookupInput(input)) return updated;
       return optimizeProject(updated, nextId, initSlots);
     }
     case "filter": {
@@ -903,6 +919,8 @@ export function eliminateCommonSubexpressions(
       const updated = input === rel.input ? rel : { ...rel, input };
       // Preserve EXISTS HAVING (`filter` directly over `aggregate`) adjacency.
       if (preserveExistsRoot && input.op === "aggregate") return updated;
+      // Preserve fast-point / sync point-read shapes over `keyLookup`.
+      if (isKeyLookupInput(input)) return updated;
       const optimized = optimizeFilterExpr(
         input,
         updated.predicate,

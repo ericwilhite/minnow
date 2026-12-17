@@ -1638,15 +1638,15 @@ class Connection {
     };
 
     // The commit identity goes to every run that may commit; the composition decides.
-    const signal = abort !== null ? abort.signal : NEVER_ABORTED_SIGNAL;
-    const context = this.#context(request, signal, true);
     let run: Run | SyncRun | null = continuedFromNow;
     const inSession = (): EngineSession => {
       if (session === null) throw new ProtocolError(`${request.t} needs a session`);
       return session;
     };
     try {
-      if (run === null)
+      if (run === null) {
+        const signal = (abort ?? ownedController()).signal;
+        const context = this.#context(request, signal, true);
         switch (request.t) {
           case "statement": {
             if (planned === null) throw new ProtocolError("A statement without a plan");
@@ -1758,6 +1758,7 @@ class Connection {
               )
               .finally(finish);
         }
+      }
     } catch (error) {
       this.#finishLedger(request, planned, before, session, null, true, error);
       this.post({

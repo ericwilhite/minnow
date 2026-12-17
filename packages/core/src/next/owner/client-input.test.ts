@@ -509,7 +509,7 @@ describe("writeColumns client-side columnar packing", () => {
     }
   });
 
-  it("forwards transfer list on port.postMessage and replays cleanly across reconnect", async () => {
+  it("transfers zero-copy inside transactions and transparently resends autocommit writes across pre-admission reconnect", async () => {
     const owner = await publicOwner();
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const postSpy = vi.spyOn(owner.channel.port1, "postMessage");
@@ -518,64 +518,112 @@ describe("writeColumns client-side columnar packing", () => {
         "CREATE TABLE xfer_t (id INT PRIMARY KEY, label TEXT, score DOUBLE PRECISION)",
       );
       const n = COLUMNAR_PACK_THRESHOLD + 8;
-      await db.insert("xfer_t", {
-        columns: {
-          id: Array.from({ length: n }, (_, i) => i + 1),
-          label: Array.from({ length: n }, (_, i) => `item-${String(i)}`),
-          score: Array.from({ length: n }, (_, i) => i * 0.25),
-        },
+
+      // Inside an explicit transaction (`resendable: false`), freshly packed buffers transfer zero-copy.
+      await db.transaction(async (tx) => {
+        await tx.insert("xfer_t", {
+          columns: {
+            id: Array.from({ length: n }, (_, i) => i + 1),
+            label: Array.from({ length: n }, (_, i) => `tx-item-${String(i)}`),
+            score: Array.from({ length: n }, (_, i) => i * 0.25),
+          },
+        });
       });
-      const writeCall = postSpy.mock.calls.find(
+      const txWriteCall = postSpy.mock.calls.find(
         ([msg]) => typeof msg === "object" && msg !== null && (msg as { t?: string }).t === "write",
       );
-      expect(writeCall).toBeDefined();
-      const transferArg = writeCall?.[1];
+      expect(txWriteCall).toBeDefined();
+      const transferArg = txWriteCall?.[1];
       expect(Array.isArray(transferArg)).toBe(true);
       // 4 fresh buffers: id (i32), label (bytes + offsets), score (f64)
       expect((transferArg as Transferable[]).length).toBe(4);
       expect((await db.query("SELECT COUNT(*) AS c FROM xfer_t")).rows()[0]?.c).toBe(n);
 
-      // Drop the `done` reply of a transferred write, reconnect, and verify ledger replay (no DataCloneError).
-      let resolveDropped!: () => void;
-      const dropped = new Promise<void>((r) => {
-        resolveDropped = r;
+      // Autocommit write (`resendable: true`): drop the outbound write BEFORE the owner admits it
+      // (simulating leader handover / worker restart before admission), reconnect, and verify the
+      // full columnar write is transparently resent and lands exactly once (no SessionLostError).
+      let resolveDroppedOutbound!: () => void;
+      const droppedOutbound = new Promise<void>((r) => {
+        resolveDroppedOutbound = r;
       });
-      const origPort2Post = owner.channel.port2.postMessage.bind(owner.channel.port2);
-      let dropNext = true;
-      owner.channel.port2.postMessage = (
+      const origPort1Post = owner.channel.port1.postMessage.bind(owner.channel.port1);
+      let dropOutboundWrite = true;
+      owner.channel.port1.postMessage = (
         message: unknown,
         options?: Transferable[] | StructuredSerializeOptions,
       ) => {
-        const m = message as { t?: string; summary?: { command?: string } };
-        if (dropNext && m.t === "done" && m.summary?.command === "INSERT") {
-          dropNext = false;
-          resolveDropped();
+        const m = message as { t?: string };
+        if (dropOutboundWrite && m.t === "write") {
+          dropOutboundWrite = false;
+          resolveDroppedOutbound();
           return;
         }
-        if (Array.isArray(options)) origPort2Post(message, options);
-        else origPort2Post(message, options);
+        if (Array.isArray(options)) origPort1Post(message, options);
+        else origPort1Post(message, options);
       };
 
-      const retryPromise = db.insert(
-        "xfer_t",
-        Array.from({ length: n }, (_, i) => ({
-          id: n + i + 1,
-          label: `retry-${String(i)}`,
-          score: i * 0.5,
-        })),
-      );
-      await dropped;
-      const ch2 = new MessageChannel();
+      const resendPromise = db.insert("xfer_t", {
+        columns: {
+          id: Array.from({ length: n }, (_, i) => n + i + 1),
+          label: Array.from({ length: n }, (_, i) => `resend-${String(i)}`),
+          score: Array.from({ length: n }, (_, i) => i * 0.5),
+        },
+      });
+      await droppedOutbound;
+      const chPre = new MessageChannel();
       try {
-        owner.server.accept(ch2.port2);
-        await owner.client.reconnect(ch2.port1);
-        const res = await retryPromise;
-        expect(res.replayed).toBe(true);
+        owner.server.accept(chPre.port2);
+        await owner.client.reconnect(chPre.port1);
+        const res = await resendPromise;
+        expect(res.replayed).toBe(false);
         expect(res.affectedRows).toBe(n);
         expect((await db.query("SELECT COUNT(*) AS c FROM xfer_t")).rows()[0]?.c).toBe(n * 2);
+
+        // Drop the `done` reply AFTER admission, reconnect, and verify ledger replay.
+        let resolveDroppedReply!: () => void;
+        const droppedReply = new Promise<void>((r) => {
+          resolveDroppedReply = r;
+        });
+        const origChPrePort2Post = chPre.port2.postMessage.bind(chPre.port2);
+        let dropNextReply = true;
+        chPre.port2.postMessage = (
+          message: unknown,
+          options?: Transferable[] | StructuredSerializeOptions,
+        ) => {
+          const m = message as { t?: string; summary?: { command?: string } };
+          if (dropNextReply && m.t === "done" && m.summary?.command === "INSERT") {
+            dropNextReply = false;
+            resolveDroppedReply();
+            return;
+          }
+          if (Array.isArray(options)) origChPrePort2Post(message, options);
+          else origChPrePort2Post(message, options);
+        };
+
+        const replayPromise = db.insert(
+          "xfer_t",
+          Array.from({ length: n }, (_, i) => ({
+            id: n * 2 + i + 1,
+            label: `replay-${String(i)}`,
+            score: i * 0.75,
+          })),
+        );
+        await droppedReply;
+        const chPost = new MessageChannel();
+        try {
+          owner.server.accept(chPost.port2);
+          await owner.client.reconnect(chPost.port1);
+          const replayRes = await replayPromise;
+          expect(replayRes.replayed).toBe(true);
+          expect(replayRes.affectedRows).toBe(n);
+          expect((await db.query("SELECT COUNT(*) AS c FROM xfer_t")).rows()[0]?.c).toBe(n * 3);
+        } finally {
+          chPost.port1.close();
+          chPost.port2.close();
+        }
       } finally {
-        ch2.port1.close();
-        ch2.port2.close();
+        chPre.port1.close();
+        chPre.port2.close();
       }
     } finally {
       postSpy.mockRestore();

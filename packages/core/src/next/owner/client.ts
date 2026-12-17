@@ -1835,10 +1835,11 @@ export class ProtocolClient {
     pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
     let body = pending.body;
-    let resendable = pending.resendable;
+    const resendable = pending.resendable;
     if (retry && pending.bodyTransferred && body.t === "write") {
+      // Only non-resendable (in-transaction) writes transfer buffers; on reconnect the server
+      // answers from the ledger or reports SessionLostError without reading `columns`.
       body = { ...body, names: [], columns: [], rowCount: 0 };
-      resendable = false;
     }
     pending.sentKnownColumnsVersion = -1;
     if (
@@ -1884,7 +1885,10 @@ export class ProtocolClient {
       retry,
       generation: pending.generation,
     };
-    const transfer = !retry ? pending.transfer : null;
+    // Transfer buffers zero-copy only when the request is not resendable (inside an explicit
+    // transaction): autocommit writes (`resendable: true`) must keep `pending.body` intact so a
+    // reconnect before owner admission can transparently resend the full write exactly once.
+    const transfer = !retry && !pending.resendable ? pending.transfer : null;
     if (transfer !== null && transfer.length > 0) {
       port.postMessage(message, transfer);
       pending.transfer = null;

@@ -259,6 +259,25 @@ describe("lowering CSE: plan shape and operator coverage", () => {
     expect(countCalls(havingFilter, "add")).toBe(1);
   });
 
+  it("preserves scan pushdown for bare boolean columns, cast constants, and keyLookup fast shapes", () => {
+    const { lowerQuery } = planCatalog(
+      "CREATE TABLE t (id INT PRIMARY KEY, active BOOLEAN, c INT, a INT, b INT)",
+    );
+    // Bare boolean column is pushable in TableScan — do not lift scan.filter into filter(project(scan)).
+    const boolPushdown = lowerQuery("SELECT id FROM t WHERE active AND (a + b) BETWEEN 1 AND 10");
+    expect(countHoistProjects(boolPushdown)).toBe(0);
+
+    // Cast-wrapped constant is pushable after folding — keep scan.filter intact.
+    const castPushdown = lowerQuery(
+      "SELECT id FROM t WHERE c = CAST('5' AS INT) AND (a + b) BETWEEN 1 AND 10",
+    );
+    expect(countHoistProjects(castPushdown)).toBe(0);
+
+    // Keyed point lookup keeps its fast-point shape unwrapped.
+    const pointLookup = lowerQuery("SELECT id FROM t WHERE id = 5 AND (a + b) BETWEEN 1 AND 10");
+    expect(countHoistProjects(pointLookup)).toBe(0);
+  });
+
   it("hoists repeated cohort-style EXTRACT month expressions across CASE WHEN BETWEEN", () => {
     const { lowerQuery } = planCatalog(
       "CREATE TABLE customers (customer_id INT PRIMARY KEY, signed_up_on TIMESTAMP)",
