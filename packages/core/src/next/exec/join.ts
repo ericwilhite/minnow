@@ -231,6 +231,13 @@ export interface HashJoinContext {
   readonly relId?: number;
   /** Test seam: disable direct addressing. */
   readonly direct?: boolean;
+  /**
+   * Test seam: when an inner join with a one-comparison pre-filter packs its build chains.
+   * `auto` (the default) packs long, scattered chains once the probe has paid for it; `always`
+   * skips the chain-shape test; `eager` also packs before the first probe row; `never` keeps
+   * the linked walk. Results are the same under every policy.
+   */
+  readonly chainPacking?: "auto" | "always" | "eager" | "never";
   /** Resolves a lazily evaluated initPlan parameter slot on demand before re-running residual/filter. */
   readonly resolveInitPlan?: (slot: number) => Promise<void>;
 }
@@ -264,6 +271,11 @@ export interface HashJoinProfile {
   forwardedPages: number;
   peakHeldBytes: number;
   table: "direct" | "words" | "bytes" | null;
+  /**
+   * Bytes of the packed build chains a one-comparison pre-filter swept (0: never packed, the
+   * linked walk answered throughout). Charged to the join's grant like the table while held.
+   */
+  packedChainBytes?: number;
 }
 
 const FANOUT_BITS = 4;
@@ -624,6 +636,7 @@ class Shared {
     forwardedPages: 0,
     peakHeldBytes: 0,
     table: null,
+    packedChainBytes: 0,
   };
   downstream: Operator | null = null;
   aborted: unknown = undefined;
@@ -986,6 +999,19 @@ class Level {
   buildFast: Array<BuildFastCol | null> = [];
   /** Cached build-side column views for `shared.preFilter` (null when unavailable for this level). */
   preFilterCols: readonly BuildPreFilterCol[] | null = null;
+  /**
+   * Packed build chains for a one-comparison probe-vs-build `shared.preFilter` (see `JoinCsr`).
+   * Optional: null until the probe has shown packing pays (`csrPending`, `packChains`), and for
+   * good when the level is not the resident whole build, its chains are short or already walk
+   * adjacent rows, the comparison has no packed kernel, or the grant refused the bytes.
+   */
+  csr: JoinCsr | null = null;
+  /** The build's chains are worth packing once the linked walk has scanned enough candidates. */
+  csrPending = false;
+  /** Candidates the pre-filtered linked walk has scanned on this level while `csrPending`. */
+  csrScanned = 0;
+  #csrJob: SlicedJob<void> | null = null;
+  #csrBytes = 0;
   /** Optional low-cardinality text dictionaries for `shared.gatherColumns` (indexed by gather pos). */
   buildDicts: Array<BuildTextDict | null> = [];
   /** Streaming dictionary captures active during level-0 resident build (indexed by gather pos). */
@@ -1584,6 +1610,7 @@ class Level {
     if (n === 0) {
       this.#syncGatherMasks();
       this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
+      this.#planCsr();
       return true;
     }
     const store = this.store;
@@ -1645,11 +1672,145 @@ class Level {
     }
     this.#syncGatherMasks();
     this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
+    this.#planCsr();
+    return true;
+  }
+
+  /**
+   * Decides whether this build's chains may be packed for the pre-filter (`csrPending`). Packing
+   * itself waits for the probe: see `packChains`.
+   */
+  #planCsr(): void {
+    const term = csrPreFilterTerm(this.shared.preFilter);
+    const table = this.table;
+    const next = table?.next ?? null;
+    const layout = term === null ? undefined : this.preFilterCols?.[term.rightSlot]?.layout;
+    const policy = this.shared.context.chainPacking ?? "auto";
+    this.csrScanned = 0;
+    this.csrPending =
+      policy !== "never" &&
+      this.level === 0 &&
+      this.parts === null &&
+      table !== null &&
+      !table.multiplicity &&
+      next !== null &&
+      layout !== undefined &&
+      layout !== "f32" &&
+      (policy !== "auto" || csrWorthPacking(next, this.store.rows));
+  }
+
+  /** The linked walk has scanned enough candidates to have paid for packing the chains. */
+  get csrDue(): boolean {
+    return (
+      this.csrPending &&
+      (this.shared.context.chainPacking === "eager" ||
+        this.csrScanned >= this.store.rows * CSR_RENT_FACTOR)
+    );
+  }
+
+  /**
+   * Packs the chains (`JoinCsr`) in slices: false while more work remains (the caller yields and
+   * calls again), true once `csr` is built or given up for good.
+   *
+   * Packing costs one walk of every chain, about what the linked walk spends on as many
+   * candidates. So it starts only when the probe has already scanned `CSR_RENT_FACTOR` times
+   * the build's rows (`csrDue`): a small probe never pays for it, and a large one loses at most
+   * about what it had already spent.
+   */
+  packChains(slice: Slice): boolean {
+    this.#csrJob ??= this.#buildCsr(slice);
+    if (this.#csrJob.next().done !== true) return false;
+    this.#csrJob = null;
+    this.csrPending = false;
+    return true;
+  }
+
+  /**
+   * Packs every key's chain of the resident whole build into contiguous `(build row, operand)`
+   * entries for a one-comparison probe-vs-build pre-filter, so a probe row sweeps its candidates
+   * in order instead of chasing `next` links into the build chunks.
+   *
+   * Entries keep chain order, so output order is the linked walk's. A build row whose operand is
+   * NULL gets no entry: no comparison holds against NULL in an inner join. NaN is a value and is
+   * kept. The bytes are charged exactly; a refused charge leaves `csr` null and the linked walk
+   * answers.
+   */
+  *#buildCsr(slice: Slice): SlicedJob<void> {
+    const shared = this.shared;
+    const term = csrPreFilterTerm(shared.preFilter);
+    const next = this.table?.next ?? null;
+    const rows = this.store.rows;
+    const b = term === null ? undefined : this.preFilterCols?.[term.rightSlot];
+    if (b === undefined || b.layout === "f32" || next === null || rows === 0) return;
+    const chunkShift = this.store.chunkShift;
+    const chunkMask = this.store.chunkMask;
+    const validities = b.validities;
+    let entries = rows;
+    if (validities !== null) {
+      entries = 0;
+      for (let from = 0; from < rows; from += CSR_STRIDE) {
+        entries += csrCountValid(
+          validities,
+          chunkShift,
+          chunkMask,
+          from,
+          Math.min(rows, from + CSR_STRIDE),
+        );
+        if (slice.due()) yield;
+      }
+    }
+    const valueBytes = b.layout === "i32" ? 4 : 8;
+    const bytes = (rows + 1) * 4 + entries * (4 + valueBytes);
+    if (!this.#tableCharge.allocate(bytes)) return;
+    this.#csrBytes = bytes;
+    const start = new Int32Array(rows + 1);
+    const csrRow = new Int32Array(entries);
+    const csrVal = b.layout === "i32" ? new Int32Array(entries) : new Float64Array(entries);
+    // A chain's head is the one row no `next` link names. Mark the named rows in `start` (each
+    // slot is read once by the packing pass, before its start offset overwrites the mark).
+    for (let from = 0; from < rows; from += CSR_STRIDE) {
+      csrMarkLinked(next, start, from, Math.min(rows, from + CSR_STRIDE));
+      if (slice.due()) yield;
+    }
+    const cursor: CsrPackCursor = { row: 0, link: 0, at: 0 };
+    while (
+      !csrPackChains(
+        next,
+        start,
+        csrRow,
+        csrVal,
+        b.chunks,
+        validities,
+        chunkShift,
+        chunkMask,
+        rows,
+        cursor,
+      )
+    )
+      if (slice.due()) yield;
+    if (cursor.at !== entries) {
+      // Every row is on exactly one chain, so the counts agree; a table that broke that must
+      // not be read through a short index.
+      this.#releaseCsr();
+      return;
+    }
+    start[rows] = entries;
+    this.csr = { start, rows: csrRow, values: csrVal };
+    shared.profile.packedChainBytes = bytes;
+  }
+
+  #releaseCsr(): boolean {
+    this.csr = null;
+    this.csrPending = false;
+    this.#csrJob = null;
+    if (this.#csrBytes === 0) return false;
+    this.#tableCharge.free(this.#csrBytes);
+    this.#csrBytes = 0;
     return true;
   }
 
   releaseOptionalBuildDicts(includeExclusive = false): boolean {
-    let freed = false;
+    let freed = this.#releaseCsr();
     for (let j = 0; j < this.buildDicts.length; j++) {
       if (!includeExclusive && this.#dictExclusive?.[j] === 1) continue;
       const dict = this.buildDicts[j];
@@ -1926,6 +2087,12 @@ class Prober {
   /** Pairs carried into the next pair batch (a byte-bounded output took fewer). */
   #carry = 0;
   #carryPreFiltered = false;
+  /**
+   * Where a packed-chain sweep stopped inside the chain of probe key `#pk` (an index into
+   * `JoinCsr.rows`), or -1. `#chain` names the same build row (+ 1), so the linked walk can
+   * always take over, and the sweep resumes only while the two agree.
+   */
+  #csrPos = -1;
   /** InitPlan slots already resolved for the current probe batch (prevents infinite retry loops). */
   readonly #resolvedInitSlots = new Set<number>();
   #groupsLooked = false;
@@ -1986,6 +2153,7 @@ class Prober {
     this.#chain = 0;
     this.#carry = 0;
     this.#carryPreFiltered = false;
+    this.#csrPos = -1;
     this.#resolvedInitSlots.clear();
     this.#groupsLooked = false;
     this.#candidate = 0;
@@ -2832,6 +3000,91 @@ class Prober {
         const pCols = shared.preFilterProbe;
         const chunkShift = level.store.chunkShift;
         const chunkMask = level.store.chunkMask;
+        // Packed chains: each probe row sweeps its candidates' `(build row, operand)` entries in
+        // order and keeps the passing pairs without a branch. A NULL probe operand skips its
+        // chain; NULL build operands have no entry. They are packed here, in slices, once the
+        // linked walk below has scanned enough candidates to have paid for it; a chain the
+        // linked walk is inside is finished by the linked walk.
+        if (level.csrDue && !level.packChains(shared.slice)) return this.#yieldStep();
+        const csr = level.csr;
+        const csrTerm = csr === null ? null : csrPreFilterTerm(preFilter);
+        const csrProbe = csrTerm === null ? undefined : pCols[csrTerm.leftSlot];
+        if (csr !== null && csrTerm !== null && csrProbe !== undefined) {
+          const csrRow = csr.rows;
+          const csrVal = csr.values;
+          const pArr = csrProbe.values;
+          let pos = chain === 0 ? -1 : this.#csrPos;
+          const wide = pArr instanceof Float64Array && csrVal instanceof Float64Array;
+          if (
+            (wide || (pArr instanceof Int32Array && csrVal instanceof Int32Array)) &&
+            (chain === 0 || (pos >= 0 && pos < csrRow.length && csrRow[pos] === chain - 1))
+          ) {
+            const probeRows = identity ? null : resRows;
+            for (;;) {
+              if (wide)
+                fillCsr1PB_F64(
+                  csrTerm.cmp,
+                  pArr,
+                  csrProbe.validity,
+                  probeRows,
+                  heads,
+                  csr.start,
+                  csrRow,
+                  csrVal,
+                  pairProbe,
+                  pairBuild,
+                  pk,
+                  pos,
+                  n,
+                  count,
+                );
+              else
+                fillCsr1PB_I32(
+                  csrTerm.cmp,
+                  pArr as Int32Array,
+                  csrProbe.validity,
+                  probeRows,
+                  heads,
+                  csr.start,
+                  csrRow,
+                  csrVal as Int32Array,
+                  pairProbe,
+                  pairBuild,
+                  pk,
+                  pos,
+                  n,
+                  count,
+                );
+              pk = CSR_CURSOR.pk;
+              pos = CSR_CURSOR.pos;
+              n = CSR_CURSOR.n;
+              if (n > 0 || (pk >= count && pos < 0)) break;
+              if (shared.slice.due()) {
+                this.#pk = pk;
+                this.#csrPos = pos;
+                this.#chain = pos < 0 ? 0 : (csrRow[pos] ?? 0) + 1;
+                this.#carry = 0;
+                this.#carryPreFiltered = false;
+                return this.#yieldStep();
+              }
+            }
+            chain = pos < 0 ? 0 : (csrRow[pos] ?? 0) + 1;
+            this.#pk = pk;
+            this.#csrPos = pos;
+            this.#chain = chain;
+            if (n === 0) {
+              this.#carry = 0;
+              this.#carryPreFiltered = false;
+              this.#phase = 9;
+              return DONE;
+            }
+            const step = this.#pairBatch(batch, level, n, TRUE_CLASS, true);
+            if (this.#carry === 0 && pk >= count && chain === 0) {
+              this.#phase = 9;
+            }
+            return step;
+          }
+        }
         // Fused single-term non-null probe-vs-build chain walk: hoists probe value outside the
         // build chain loop and writes only passing pairs directly into pairProbe/pairBuild.
         if (
@@ -2924,6 +3177,7 @@ class Prober {
               pk = CHAIN_CURSOR.pk;
               chain = CHAIN_CURSOR.chain;
               n = CHAIN_CURSOR.n;
+              if (level.csrPending) level.csrScanned += CHAIN_CURSOR.scanned;
               if (n > 0 || (pk >= count && chain === 0)) break;
               if (shared.slice.due()) {
                 this.#pk = pk;
@@ -3033,6 +3287,7 @@ class Prober {
             }
           }
           if (n > startN) {
+            if (level.csrPending) level.csrScanned += n - startN;
             n = filterPairsPre(
               preFilter,
               pCols,
@@ -4967,11 +5222,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x < y || (y !== y && x === x)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x < y) | (+(y !== y) & +(x === x));
           }
           return write;
         case "<=":
@@ -4980,11 +5233,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x <= y || y !== y) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x <= y) | +(y !== y);
           }
           return write;
         case ">":
@@ -4993,11 +5244,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x > y || (x !== x && y === y)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x > y) | (+(x !== x) & +(y === y));
           }
           return write;
         case ">=":
@@ -5006,11 +5255,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x >= y || x !== x) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x >= y) | +(x !== x);
           }
           return write;
         case "=":
@@ -5019,11 +5266,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x === y || (x !== x && y !== y)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x === y) | (+(x !== x) & +(y !== y));
           }
           return write;
         case "<>":
@@ -5032,11 +5277,9 @@ function filterPair1PB(
             const b = pairBuild[i] as number;
             const x = pArr[p] as number;
             const y = bSingle[b] as number;
-            if (x !== y && (x === x || y === y)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +(x !== y) & (+(x === x) | +(y === y));
           }
           return write;
       }
@@ -5046,66 +5289,54 @@ function filterPair1PB(
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) < (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) < (bSingle[b] as number));
           }
           return write;
         case "<=":
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) <= (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) <= (bSingle[b] as number));
           }
           return write;
         case ">":
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) > (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) > (bSingle[b] as number));
           }
           return write;
         case ">=":
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) >= (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) >= (bSingle[b] as number));
           }
           return write;
         case "=":
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) === (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) === (bSingle[b] as number));
           }
           return write;
         case "<>":
           for (let i = start; i < end; i++) {
             const p = pairProbe[i] as number;
             const b = pairBuild[i] as number;
-            if ((pArr[p] as number) !== (bSingle[b] as number)) {
-              pairProbe[write] = p;
-              pairBuild[write] = b;
-              write++;
-            }
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write += +((pArr[p] as number) !== (bSingle[b] as number));
           }
           return write;
       }
@@ -5119,11 +5350,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x < y || (y !== y && x === x)) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x < y) | (+(y !== y) & +(x === x));
         }
         return write;
       case "<=":
@@ -5132,11 +5361,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x <= y || y !== y) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x <= y) | +(y !== y);
         }
         return write;
       case ">":
@@ -5145,11 +5372,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x > y || (x !== x && y === y)) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x > y) | (+(x !== x) & +(y === y));
         }
         return write;
       case ">=":
@@ -5158,11 +5383,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x >= y || x !== x) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x >= y) | +(x !== x);
         }
         return write;
       case "=":
@@ -5171,11 +5394,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x === y || (x !== x && y !== y)) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x === y) | (+(x !== x) & +(y !== y));
         }
         return write;
       case "<>":
@@ -5184,11 +5405,9 @@ function filterPair1PB(
           const b = pairBuild[i] as number;
           const x = pArr[p] as number;
           const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-          if (x !== y && (x === x || y === y)) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(x !== y) & (+(x === x) | +(y === y));
         }
         return write;
     }
@@ -5198,84 +5417,72 @@ function filterPair1PB(
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) <
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
       case "<=":
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) <=
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
       case ">":
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) >
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
       case ">=":
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) >=
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
       case "=":
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) ===
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
       case "<>":
         for (let i = start; i < end; i++) {
           const p = pairProbe[i] as number;
           const b = pairBuild[i] as number;
-          if (
+          pairProbe[write] = p;
+          pairBuild[write] = b;
+          write += +(
             (pArr[p] as number) !==
             ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
-          ) {
-            pairProbe[write] = p;
-            pairBuild[write] = b;
-            write++;
-          }
+          );
         }
         return write;
     }
@@ -5321,6 +5528,7 @@ function fillFilteredChain1PB_F64(
       CHAIN_CURSOR.pk = pk;
       CHAIN_CURSOR.chain = chain;
       CHAIN_CURSOR.n = n;
+      CHAIN_CURSOR.scanned = 65_536 - budget;
       return;
     }
   }
@@ -5337,11 +5545,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (!(x >= (bSingle[b] as number))) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +!(x >= (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5369,11 +5575,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (!(x > (bSingle[b] as number))) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +!(x > (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5381,11 +5585,9 @@ function fillFilteredChain1PB_F64(
             budget--;
             const b = cur - 1;
             const y = bSingle[b] as number;
-            if (y !== y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y !== y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5408,11 +5610,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (x > (bSingle[b] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x > (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5420,11 +5620,9 @@ function fillFilteredChain1PB_F64(
             budget--;
             const b = cur - 1;
             const y = bSingle[b] as number;
-            if (y === y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y === y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5447,11 +5645,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (x >= (bSingle[b] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x >= (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5483,11 +5679,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (x === (bSingle[b] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x === (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5495,11 +5689,9 @@ function fillFilteredChain1PB_F64(
             budget--;
             const b = cur - 1;
             const y = bSingle[b] as number;
-            if (y !== y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y !== y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5522,11 +5714,9 @@ function fillFilteredChain1PB_F64(
           do {
             budget--;
             const b = cur - 1;
-            if (x !== (bSingle[b] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x !== (bSingle[b] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5534,11 +5724,9 @@ function fillFilteredChain1PB_F64(
             budget--;
             const b = cur - 1;
             const y = bSingle[b] as number;
-            if (y === y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y === y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5554,6 +5742,7 @@ function fillFilteredChain1PB_F64(
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
+  CHAIN_CURSOR.scanned = 65_536 - budget;
 }
 
 /**
@@ -5602,6 +5791,7 @@ function fillFilteredChain1PB_F64Chunks(
       CHAIN_CURSOR.pk = pk;
       CHAIN_CURSOR.chain = chain;
       CHAIN_CURSOR.n = n;
+      CHAIN_CURSOR.scanned = 65_536 - budget;
       return;
     }
   }
@@ -5623,11 +5813,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (!(x >= (cArr[b & chunkMask] as number))) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +!(x >= (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5660,11 +5848,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (!(x > (cArr[b & chunkMask] as number))) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +!(x > (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5677,11 +5863,9 @@ function fillFilteredChain1PB_F64Chunks(
               cArr = bChunks[ci] as Float64Array;
             }
             const y = cArr[b & chunkMask] as number;
-            if (y !== y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y !== y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5709,11 +5893,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (x > (cArr[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x > (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5726,11 +5908,9 @@ function fillFilteredChain1PB_F64Chunks(
               cArr = bChunks[ci] as Float64Array;
             }
             const y = cArr[b & chunkMask] as number;
-            if (y === y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y === y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5758,11 +5938,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (x >= (cArr[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x >= (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5799,11 +5977,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (x === (cArr[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x === (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5816,11 +5992,9 @@ function fillFilteredChain1PB_F64Chunks(
               cArr = bChunks[ci] as Float64Array;
             }
             const y = cArr[b & chunkMask] as number;
-            if (y !== y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y !== y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5848,11 +6022,9 @@ function fillFilteredChain1PB_F64Chunks(
               cIdx = ci;
               cArr = bChunks[ci] as Float64Array;
             }
-            if (x !== (cArr[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x !== (cArr[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         } else {
@@ -5865,11 +6037,9 @@ function fillFilteredChain1PB_F64Chunks(
               cArr = bChunks[ci] as Float64Array;
             }
             const y = cArr[b & chunkMask] as number;
-            if (y === y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(y === y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
         }
@@ -5885,6 +6055,7 @@ function fillFilteredChain1PB_F64Chunks(
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
+  CHAIN_CURSOR.scanned = 65_536 - budget;
 }
 
 function fillFilteredChain1PB(
@@ -5938,6 +6109,7 @@ function fillFilteredChain1PB(
         CHAIN_CURSOR.pk = pk;
         CHAIN_CURSOR.chain = chain;
         CHAIN_CURSOR.n = n;
+        CHAIN_CURSOR.scanned = 65_536 - budget;
         return;
       }
     }
@@ -5955,11 +6127,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x < y || (y !== y && x === x)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x < y) | (+(y !== y) & +(x === x));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -5981,11 +6151,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x <= y || y !== y) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x <= y) | +(y !== y);
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6007,11 +6175,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x > y || (x !== x && y === y)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x > y) | (+(x !== x) & +(y === y));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6033,11 +6199,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x >= y || x !== x) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x >= y) | +(x !== x);
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6059,11 +6223,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x === y || (x !== x && y !== y)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x === y) | (+(x !== x) & +(y !== y));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6085,11 +6247,9 @@ function fillFilteredChain1PB(
               budget--;
               const b = cur - 1;
               const y = bSingle[b] as number;
-              if (x !== y && (x === x || y === y)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x !== y) & (+(x === x) | +(y === y));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6113,11 +6273,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x < (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x < (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6138,11 +6296,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x <= (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x <= (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6163,11 +6319,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x > (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x > (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6188,11 +6342,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x >= (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x >= (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6213,11 +6365,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x === (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x === (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6238,11 +6388,9 @@ function fillFilteredChain1PB(
             do {
               budget--;
               const b = cur - 1;
-              if (x !== (bSingle[b] as number)) {
-                pairProbe[n] = pk;
-                pairBuild[n] = b;
-                n++;
-              }
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n += +(x !== (bSingle[b] as number));
               cur = next[b] as number;
             } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
             if (cur !== 0) {
@@ -6257,6 +6405,7 @@ function fillFilteredChain1PB(
     CHAIN_CURSOR.pk = pk;
     CHAIN_CURSOR.chain = chain;
     CHAIN_CURSOR.n = n;
+    CHAIN_CURSOR.scanned = 65_536 - budget;
     return;
   }
 
@@ -6292,6 +6441,7 @@ function fillFilteredChain1PB(
       CHAIN_CURSOR.pk = pk;
       CHAIN_CURSOR.chain = chain;
       CHAIN_CURSOR.n = n;
+      CHAIN_CURSOR.scanned = 65_536 - budget;
       return;
     }
   }
@@ -6309,11 +6459,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x < y || (y !== y && x === x)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x < y) | (+(y !== y) & +(x === x));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6335,11 +6483,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x <= y || y !== y) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x <= y) | +(y !== y);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6361,11 +6507,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x > y || (x !== x && y === y)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x > y) | (+(x !== x) & +(y === y));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6387,11 +6531,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x >= y || x !== x) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x >= y) | +(x !== x);
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6413,11 +6555,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x === y || (x !== x && y !== y)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x === y) | (+(x !== x) & +(y !== y));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6439,11 +6579,9 @@ function fillFilteredChain1PB(
             budget--;
             const b = cur - 1;
             const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
-            if (x !== y && (x === x || y === y)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x !== y) & (+(x === x) | +(y === y));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6467,11 +6605,9 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x < ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x < ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6492,11 +6628,11 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x <= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(
+              x <= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+            );
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6517,11 +6653,9 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x > ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(x > ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number));
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6542,11 +6676,11 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x >= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(
+              x >= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+            );
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6567,11 +6701,11 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x === ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(
+              x === ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+            );
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6592,11 +6726,11 @@ function fillFilteredChain1PB(
           do {
             budget--;
             const b = cur - 1;
-            if (x !== ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
-              pairProbe[n] = pk;
-              pairBuild[n] = b;
-              n++;
-            }
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n += +(
+              x !== ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+            );
             cur = next[b] as number;
           } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
           if (cur !== 0) {
@@ -6611,7 +6745,493 @@ function fillFilteredChain1PB(
   CHAIN_CURSOR.pk = pk;
   CHAIN_CURSOR.chain = chain;
   CHAIN_CURSOR.n = n;
+  CHAIN_CURSOR.scanned = 65_536 - budget;
   /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+/**
+ * Packed build chains of one resident build for a one-comparison probe-vs-build pre-filter
+ * (compressed sparse rows keyed by chain head).
+ *
+ * `rows[k]` / `values[k]` are a build row and its operand; `start[h] … start[h + 1]` bounds the
+ * entries of the chain whose head is build row `h` (the probe's `heads[k] - 1`), in chain order.
+ * Rows whose operand is NULL have no entry. `values` is a `Float64Array` for float64 and safe
+ * int64 operands and an `Int32Array` for int32 and date operands.
+ */
+interface JoinCsr {
+  readonly start: Int32Array;
+  readonly rows: Int32Array;
+  readonly values: Float64Array | Int32Array;
+}
+
+/** Rows (or links) one packing step handles between slice checks. */
+const CSR_STRIDE = 32_768;
+/** Rows sampled to decide whether packing can pay. */
+const CSR_SAMPLES = 2048;
+/** Packing starts once the linked walk has scanned this many candidates per build row. */
+const CSR_RENT_FACTOR = 1;
+/** A link to a row at most this far away stays in memory the walk has just touched. */
+const CSR_NEAR_ROWS = 256;
+/** Candidates one packed sweep call scans before its caller checks the slice (as the linked walk). */
+const CSR_SCAN_BUDGET = 65_536;
+/** Out-parameters of a packed sweep: next probe key, position inside its chain (-1: none), pairs. */
+const CSR_CURSOR = { pk: 0, pos: -1, n: 0 };
+
+/**
+ * Whether packing a build's chains can beat walking them, from an even sample of its rows.
+ *
+ * Packing buys locality: a probe row reads its candidates from adjacent slots instead of one
+ * scattered `next` link and one scattered operand per candidate. It costs three scattered reads
+ * per probe row before the first candidate, so it pays only when (a) chains are long, here at
+ * least three quarters of the rows sharing their key with an earlier row (four or more rows a
+ * key on average), and (b) most links leave the walk's neighbourhood. A build whose equal keys
+ * arrive together (order lines by order) already walks adjacent rows: packing it is slower.
+ */
+function csrWorthPacking(next: Int32Array, rows: number): boolean {
+  const samples = Math.min(rows, CSR_SAMPLES);
+  const stride = rows / samples;
+  let linked = 0;
+  let near = 0;
+  for (let i = 0; i < samples; i++) {
+    const row = Math.floor(i * stride);
+    const link = next[row] ?? 0;
+    if (link === 0) continue;
+    linked++;
+    if (Math.abs(link - 1 - row) <= CSR_NEAR_ROWS) near++;
+  }
+  return linked * 4 >= samples * 3 && near * 2 < linked;
+}
+
+/** Valid slots among build rows `[from, to)` of a chunked column's validity bitmaps. */
+function csrCountValid(
+  validities: ReadonlyArray<Uint32Array | null>,
+  chunkShift: number,
+  chunkMask: number,
+  from: number,
+  to: number,
+): number {
+  let count = 0;
+  for (let row = from; row < to; row++) {
+    const valid = validities[row >>> chunkShift];
+    const slot = row & chunkMask;
+    if (valid === null || valid === undefined) count++;
+    else count += ((valid[slot >>> 5] ?? 0) >>> (slot & 31)) & 1;
+  }
+  return count;
+}
+
+/** Marks in `start` every build row that a `next` link of rows `[from, to)` names. */
+function csrMarkLinked(next: Int32Array, start: Int32Array, from: number, to: number): void {
+  for (let row = from; row < to; row++) {
+    const link = next[row] ?? 0;
+    if (link !== 0) start[link - 1] = 1;
+  }
+}
+
+/** Where `csrPackChains` stopped: next row to visit, the open chain's link (0: none), entries. */
+interface CsrPackCursor {
+  row: number;
+  link: number;
+  at: number;
+}
+
+/**
+ * One bounded step of packing: visits rows in order, gives each its start offset (replacing the
+ * mark `csrMarkLinked` left), and appends the chain of every unmarked row (a head) in link order,
+ * leaving out rows whose operand is NULL. Stops after `CSR_STRIDE` rows and links; true when
+ * every row was visited.
+ */
+function csrPackChains(
+  next: Int32Array,
+  start: Int32Array,
+  csrRow: Int32Array,
+  csrVal: Int32Array | Float64Array,
+  chunks: readonly PreFilterNumArray[],
+  validities: ReadonlyArray<Uint32Array | null> | null,
+  chunkShift: number,
+  chunkMask: number,
+  rows: number,
+  cursor: CsrPackCursor,
+): boolean {
+  let row = cursor.row;
+  let link = cursor.link;
+  let at = cursor.at;
+  let budget = CSR_STRIDE;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (;;) {
+    while (link === 0 && row < rows && budget > 0) {
+      budget--;
+      const named = start[row] as number;
+      start[row] = at;
+      row++;
+      if (named === 0) link = row;
+    }
+    if (link === 0 || budget <= 0) break;
+    do {
+      budget--;
+      const member = link - 1;
+      const slot = member & chunkMask;
+      const valid = validities === null ? null : validities[member >>> chunkShift];
+      if (
+        valid === null ||
+        valid === undefined ||
+        (((valid[slot >>> 5] as number) >>> (slot & 31)) & 1) !== 0
+      ) {
+        csrRow[at] = member;
+        csrVal[at] = (chunks[member >>> chunkShift] as PreFilterNumArray)[slot] as number;
+        at++;
+      }
+      link = next[member] as number;
+    } while (link !== 0 && budget > 0);
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  cursor.row = row;
+  cursor.link = link;
+  cursor.at = at;
+  return link === 0 && row >= rows;
+}
+
+/** The pre-filter's comparison when it is exactly one `probe OP build` term, else null. */
+function csrPreFilterTerm(preFilter: ResidualPreFilter | null): PreFilterTerm | null {
+  if (preFilter === null || preFilter.alwaysFalse || preFilter.terms.length !== 1) return null;
+  const term = preFilter.terms[0];
+  return term?.leftSide === "probe" && term.rightSide === "build" ? term : null;
+}
+
+/**
+ * One bounded stretch of a packed chain for a NaN probe value. PostgreSQL orders NaN equal to
+ * NaN and above every other float, so a build value passes `>=` always, `<` never, `<=` and `=`
+ * when it is NaN, and `>` and `<>` when it is not. NaN probes are rare: one loop serves all six.
+ * Returns the new position; the pair count is left in `CSR_CURSOR.n`.
+ */
+function csrNanStretch(
+  cmp: PreFilterCmp,
+  pRow: number,
+  csrRow: Int32Array,
+  csrVal: Float64Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  k: number,
+  end: number,
+  n: number,
+): number {
+  const whenNaN = cmp === ">=" || cmp === "<=" || cmp === "=" ? 1 : 0;
+  const whenNumber = cmp === ">=" || cmp === ">" || cmp === "<>" ? 1 : 0;
+  const stop = Math.min(end, k + (BATCH_ROWS - n));
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (; k < stop; k++) {
+    const y = csrVal[k] as number;
+    pairProbe[n] = pRow;
+    pairBuild[n] = csrRow[k] as number;
+    n += y !== y ? whenNaN : whenNumber;
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  CSR_CURSOR.n = n;
+  return k;
+}
+
+/**
+ * Packed-chain sweep with a float64 or safe-int64 comparison pre-filter (both are `Float64Array`
+ * operands; integers simply hold no NaN).
+ *
+ * For each probe key from `pk` (resuming at entry `pos` of its chain when `pos >= 0`), every
+ * candidate pair is written at the output cursor and the cursor advances by the comparison's
+ * result, so a failing pair is overwritten by the next one: no data-dependent branch. Each
+ * comparator is one IEEE comparison and an inversion (`<` is NOT `>=`, `<=` is NOT `>`, `<>` is
+ * NOT `=`); a NaN build value fails `>=`, `>` and `=`, so against a number it passes exactly `<`,
+ * `<=` and `<>`, which is PostgreSQL's order. NaN probe values take `csrNanStretch`.
+ *
+ * `rows` maps probe key positions to batch rows (null: identity); `pValid` is the probe
+ * operand's validity (a NULL operand matches nothing). Stops when the output is full, the keys
+ * are done, or `CSR_SCAN_BUDGET` candidates were scanned; the state is left in `CSR_CURSOR`.
+ */
+function fillCsr1PB_F64(
+  cmp: PreFilterCmp,
+  pArr: Float64Array,
+  pValid: Uint32Array | null,
+  rows: Uint16Array | null,
+  heads: Int32Array,
+  csrStart: Int32Array,
+  csrRow: Int32Array,
+  csrVal: Float64Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  pk: number,
+  pos: number,
+  n: number,
+  count: number,
+): void {
+  let budget = CSR_SCAN_BUDGET;
+  let k = 0;
+  let end = 0;
+  let pRow = 0;
+  let x = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (pos >= 0) {
+    k = pos;
+    end = csrStart[heads[pk] as number] as number;
+    pRow = rows === null ? pk : (rows[pk] as number);
+    x = pArr[pRow] as number;
+  }
+  const inv = cmp === "<" || cmp === "<=" || cmp === "<>" ? 1 : 0;
+  if (cmp === "<" || cmp === ">=") {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      if (x === x) {
+        const stop = Math.min(end, k + (BATCH_ROWS - n));
+        budget -= stop - k;
+        for (; k < stop; k++) {
+          pairProbe[n] = pRow;
+          pairBuild[n] = csrRow[k] as number;
+          n += +(x >= (csrVal[k] as number)) ^ inv;
+        }
+      } else {
+        const from = k;
+        k = csrNanStretch(cmp, pRow, csrRow, csrVal, pairProbe, pairBuild, k, end, n);
+        n = CSR_CURSOR.n;
+        budget -= k - from;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  } else if (cmp === "<=" || cmp === ">") {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      if (x === x) {
+        const stop = Math.min(end, k + (BATCH_ROWS - n));
+        budget -= stop - k;
+        for (; k < stop; k++) {
+          pairProbe[n] = pRow;
+          pairBuild[n] = csrRow[k] as number;
+          n += +(x > (csrVal[k] as number)) ^ inv;
+        }
+      } else {
+        const from = k;
+        k = csrNanStretch(cmp, pRow, csrRow, csrVal, pairProbe, pairBuild, k, end, n);
+        n = CSR_CURSOR.n;
+        budget -= k - from;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  } else {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      if (x === x) {
+        const stop = Math.min(end, k + (BATCH_ROWS - n));
+        budget -= stop - k;
+        for (; k < stop; k++) {
+          pairProbe[n] = pRow;
+          pairBuild[n] = csrRow[k] as number;
+          n += +(x === (csrVal[k] as number)) ^ inv;
+        }
+      } else {
+        const from = k;
+        k = csrNanStretch(cmp, pRow, csrRow, csrVal, pairProbe, pairBuild, k, end, n);
+        n = CSR_CURSOR.n;
+        budget -= k - from;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  CSR_CURSOR.pk = pk;
+  CSR_CURSOR.pos = k < end ? k : -1;
+  CSR_CURSOR.n = n;
+}
+
+/**
+ * Packed-chain sweep with an int32 (or date) comparison pre-filter: `fillCsr1PB_F64` over
+ * `Int32Array` operands, where no value is NaN.
+ */
+function fillCsr1PB_I32(
+  cmp: PreFilterCmp,
+  pArr: Int32Array,
+  pValid: Uint32Array | null,
+  rows: Uint16Array | null,
+  heads: Int32Array,
+  csrStart: Int32Array,
+  csrRow: Int32Array,
+  csrVal: Int32Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  pk: number,
+  pos: number,
+  n: number,
+  count: number,
+): void {
+  let budget = CSR_SCAN_BUDGET;
+  let k = 0;
+  let end = 0;
+  let pRow = 0;
+  let x = 0;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (pos >= 0) {
+    k = pos;
+    end = csrStart[heads[pk] as number] as number;
+    pRow = rows === null ? pk : (rows[pk] as number);
+    x = pArr[pRow] as number;
+  }
+  const inv = cmp === "<" || cmp === "<=" || cmp === "<>" ? 1 : 0;
+  if (cmp === "<" || cmp === ">=") {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      const stop = Math.min(end, k + (BATCH_ROWS - n));
+      budget -= stop - k;
+      for (; k < stop; k++) {
+        pairProbe[n] = pRow;
+        pairBuild[n] = csrRow[k] as number;
+        n += +(x >= (csrVal[k] as number)) ^ inv;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  } else if (cmp === "<=" || cmp === ">") {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      const stop = Math.min(end, k + (BATCH_ROWS - n));
+      budget -= stop - k;
+      for (; k < stop; k++) {
+        pairProbe[n] = pRow;
+        pairBuild[n] = csrRow[k] as number;
+        n += +(x > (csrVal[k] as number)) ^ inv;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  } else {
+    for (;;) {
+      if (k === end) {
+        if (pk >= count || n >= BATCH_ROWS || budget <= 0) break;
+        const head = heads[pk] as number;
+        if (head === 0) {
+          pk++;
+          continue;
+        }
+        pRow = rows === null ? pk : (rows[pk] as number);
+        if (pValid !== null && (((pValid[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          pk++;
+          continue;
+        }
+        k = csrStart[head - 1] as number;
+        end = csrStart[head] as number;
+        if (k === end) {
+          pk++;
+          continue;
+        }
+        x = pArr[pRow] as number;
+      }
+      const stop = Math.min(end, k + (BATCH_ROWS - n));
+      budget -= stop - k;
+      for (; k < stop; k++) {
+        pairProbe[n] = pRow;
+        pairBuild[n] = csrRow[k] as number;
+        n += +(x === (csrVal[k] as number)) ^ inv;
+      }
+      if (k === end) pk++;
+      else if (n >= BATCH_ROWS || budget <= 0) break;
+    }
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  CSR_CURSOR.pk = pk;
+  CSR_CURSOR.pos = k < end ? k : -1;
+  CSR_CURSOR.n = n;
 }
 
 function filterPairsPre(
@@ -6892,7 +7512,8 @@ function gatherBuildFastPair2I32F64(
 }
 
 /** Synchronous cursor for standalone chained fast-gather helpers (never live across yield). */
-const CHAIN_CURSOR = { pk: 0, chain: 0, n: 0 };
+/** `scanned`: candidates a pre-filtered chain walk visited in its last call (others leave it). */
+const CHAIN_CURSOR = { pk: 0, chain: 0, n: 0, scanned: 0 };
 
 function chainGather1I32Single(
   heads: Int32Array,
