@@ -584,6 +584,32 @@ export class WriteCredits {
     return released;
   }
 
+  /** Return idle credit above the owner's fixed floors (row minimum, commit window, merge floor,
+   * and funded metadata headroom) once a flush settles and the writer turn is free. Keeps the
+   * commit and merge floors intact (review #51) while releasing multi-MiB post-flush spikes back
+   * to the governor before `#room` evicts hot page caches. Pass `reclaimRows = false` to trim
+   * only commit/merge/metadata excess without disturbing a small row buffer. */
+  reclaimIdleAboveFloors(includeRows = true): number {
+    const working = this.#workingMinimum();
+    const released =
+      (includeRows
+        ? releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept, working.rows ?? 0))
+        : 0) +
+      releaseIdle(
+        this.metadata,
+        Math.max(
+          this.metadata.allocated + this.#metadataHeadroom,
+          working.metadata ?? 0,
+          this.#commitMetadataFunding,
+          this.#mergeMetadataFunding,
+        ),
+      ) +
+      releaseIdle(this.commits, Math.max(this.minimum.commits, this.#commitFloor())) +
+      releaseIdle(this.merge, Math.max(this.minimum.merge, this.#mergeFloor, working.merge ?? 0));
+    if (released) this.#changed?.();
+    return released;
+  }
+
   /** Phase settlement may expose idle credit without freeing a live buffer. Wake
    * already queued admissions so they can ask our cooperative reclaimer again. */
   notifyReclaimable(): void {

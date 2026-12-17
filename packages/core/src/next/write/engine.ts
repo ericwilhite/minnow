@@ -3939,6 +3939,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     queueMicrotask(() => {
       this.#reclaimWake = false;
       this.#retryDeferred();
+      if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
+        // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
+        // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
+        // promptly before `#room` evicts hot page caches.
+        const highWaterRows = this.#credits.rowMinimum * 3;
+        if (this.#credits.rows.held > highWaterRows) {
+          this.#arenaPool.clear();
+          this.#credits.reclaimIdleAboveFloors(true);
+        }
+      }
       // Idle forecasts may retire; and the writer's holdings are now exactly known, so a
       // request waiting beside its turn can be decided (`NativeGrantGroupOptions.holdings`).
       if (!this.#closed && this.#ownWorkIdle()) this.#credits.notifyReclaimable();
@@ -4246,6 +4256,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#minimumRuns.delete(run);
         this.#statementMinimums.delete(run);
         this.#nativeProgress();
+        this.#reclaimable();
         this.#credits.notifyReclaimable();
       })
       .catch(() => undefined);
@@ -6350,6 +6361,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .finally(() => {
         this.#commitRuns.delete(settled);
         this.#nativeProgress();
+        this.#reclaimable();
         this.#credits.notifyReclaimable();
       })
       .catch(() => undefined);
@@ -7837,6 +7849,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         })
         .finally(() => {
           this.#runReadersPending--;
+          this.#reclaimable();
           this.#credits.notifyReclaimable();
           this.#nativeProgress();
         });
@@ -8216,6 +8229,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const entry of entries)
         if (this.#flushing.get(entry.state) === flush) this.#flushing.delete(entry.state);
       this.#nativeProgress();
+      this.#reclaimable();
       this.#credits.notifyReclaimable();
     };
     void flush.then(done, done);
@@ -9682,6 +9696,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         })
         .finally(() => {
           if (this.#idleRun === run) this.#idleRun = null;
+          this.#reclaimable();
           this.#credits.notifyReclaimable();
         });
       this.#idleRun = run;
@@ -9816,6 +9831,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       })
       .finally(() => {
         this.#recycling = null;
+        this.#reclaimable();
         this.#credits.notifyReclaimable();
         this.#armIdlePublish();
       });
