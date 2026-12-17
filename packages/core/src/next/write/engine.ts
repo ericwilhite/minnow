@@ -218,7 +218,12 @@ import type {
 } from "../access/native-write-step.js";
 import { RunSink } from "./run-output.js";
 import { writeStepMinimum, type WriteStepMinimum } from "./minimum.js";
-import { MetadataBudget, MetadataPressure, releaseIdle } from "./budget.js";
+import {
+  MetadataAllocationTooLargeError,
+  MetadataBudget,
+  MetadataPressure,
+  releaseIdle,
+} from "./budget.js";
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
@@ -1924,6 +1929,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // Pending log work has drained: the commit forecasts may now be retirable.
         this.#reclaimable();
       },
+      () => this.#holder !== null || this.#claimed,
     );
   }
 
@@ -5339,6 +5345,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return prepared.then(() => this.#heldRows(bytes, growth, step));
   }
 
+  #shouldStageEagerly(candidates: ReadonlyMap<TableState, readonly Memtable[]>): boolean {
+    if (this.#memtableRows < MEMTABLE_ROWS) return true;
+    const cap = Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 4));
+    let total = 0;
+    for (const list of candidates.values())
+      for (const memtable of list) {
+        total += memtable.bytes;
+        if (total >= cap) return true;
+      }
+    return false;
+  }
+
   #admitRows(
     bytes: number,
     growth?: () => number,
@@ -5347,13 +5365,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): MaybePromise<void> {
     signal?.throwIfAborted();
     this.#check();
-    // A large transaction's full memtables are staged first: its rows never stay resident whole.
+    // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
+    // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
     const stage = this.#stageCandidates();
-    if (stage !== null)
+    if (stage !== null && this.#shouldStageEagerly(stage))
       return this.#stage(stage, signal).then(() =>
         this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
       );
     if (this.#funded(bytes, growth, step)) return;
+    if (stage !== null)
+      return this.#stage(stage, signal).then(() =>
+        this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
+      );
     return this.#relieve(bytes, growth, signal, step);
   }
 
@@ -8153,13 +8176,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
-  /** The next table flush that can run now (null when none), or a wait for durability. */
+  #flushBatchByteCap(): number {
+    return Math.min(FLUSH_BATCH_MAX_BYTES, Math.max(0, Math.floor(this.#governorCap / 8)));
+  }
+
+  /** The next table flush (or chunked multi-table batch) that can run now, or a wait for durability. */
   #nextFlush(): Promise<void> | null {
-    const held: Array<{
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    }> = [];
+    const held: FlushBatchEntry[] = [];
+    const ready: FlushBatchEntry[] = [];
+    const readyChanged = new Map<number, { readonly flushedThroughLsn: number }>();
+    let readyGlobalLsn = -1;
+    let readyBytes = 0;
+    let durableWait: Promise<void> | null = null;
+    const byteCap = this.#flushBatchByteCap();
     for (const state of this.#tables.values()) {
       if (this.#catalog.table(state.tableId) === undefined) continue;
       // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
@@ -8182,48 +8211,58 @@ export class WritePathImpl implements WritePath, EngineHooks {
           if (through > this.durableLsn) {
             const wait = this.#appender.durable(through);
             if (wait === null) continue;
-            return wait;
-          }
-          const to = Math.max(through, state.flushedThroughLsn);
-          if (!this.#flushable(state, to)) {
-            this.maintenance.flushesHeld += 1;
-            // Waits for an index build elsewhere; that table's flush settles it.
-            if (this.#freezeBuilds()) return this.#nextFlush();
-            held.push({ state, set: set.slice(), through: to });
+            durableWait ??= wait;
             break;
           }
-          return this.#flushTable(state, set, to);
+          const to = Math.max(through, state.flushedThroughLsn);
+          const entryBytes = memtableSetBytes(set);
+          if (
+            ready.length > 0 &&
+            (ready.length >= FLUSH_BATCH_MAX_TABLES || readyBytes + entryBytes > byteCap)
+          )
+            return this.#flushBatch(ready, true);
+          readyChanged.set(state.tableId, { flushedThroughLsn: to });
+          const nextGlobalLsn = this.#rootLsn(readyChanged);
+          const admits =
+            this.#flushable(state, to, nextGlobalLsn) &&
+            (ready.length === 0 ||
+              nextGlobalLsn === readyGlobalLsn ||
+              ready.every((entry) => this.#flushable(entry.state, entry.through, nextGlobalLsn)));
+          if (!admits) {
+            readyChanged.delete(state.tableId);
+            if (ready.length === 0) {
+              this.maintenance.flushesHeld += 1;
+              // Waits for an index build elsewhere; that table's flush settles it.
+              if (this.#freezeBuilds()) return this.#nextFlush();
+              held.push({ state, set: set.slice(), through: to });
+            }
+            break;
+          }
+          ready.push({ state, set, through: to });
+          readyGlobalLsn = nextGlobalLsn;
+          readyBytes += entryBytes;
+          break;
         }
       }
     }
+    if (ready.length > 0) return this.#flushBatch(ready, true);
     for (const candidate of held) {
       const plan = this.#coFlushBatch(candidate, true);
       if (plan === null) continue;
       if ("wait" in plan) return plan.wait;
       return this.#flushBatch(plan.entries);
     }
-    return null;
+    return durableWait;
   }
 
-  #flushTable(state: TableState, set: readonly Memtable[], through: number): Promise<void> {
-    return this.#flushBatch([{ state, set, through }]);
-  }
-
-  #flushBatch(
-    entries: ReadonlyArray<{
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    }>,
-  ): Promise<void> {
+  #flushBatch(entries: readonly FlushBatchEntry[], allowFallback = false): Promise<void> {
     const first = need(entries[0]);
     const named = WritePathImpl.nameWork;
-    const flush =
-      named === null
-        ? this.#metadataAsync(() => this.#writeFlushBatch(entries))
-        : named("flush", first.state.tableId, () =>
-            this.#metadataAsync(() => this.#writeFlushBatch(entries)),
-          );
+    const execute =
+      allowFallback && entries.length > 1
+        ? () => this.#writeFlushBatchWithFallback(entries)
+        : () => this.#metadataAsync(() => this.#writeFlushBatch(entries));
+    const flush = named === null ? execute() : named("flush", first.state.tableId, execute);
     for (const entry of entries) this.#flushing.set(entry.state, flush);
     const done = () => {
       for (const entry of entries)
@@ -8234,6 +8273,30 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
     void flush.then(done, done);
     return flush;
+  }
+
+  async #writeFlushBatchWithFallback(entries: readonly FlushBatchEntry[]): Promise<void> {
+    try {
+      try {
+        await this.#writeFlushBatch(entries);
+        return;
+      } finally {
+        this.#credits.retireMetadataHeadroom(0);
+      }
+    } catch (error) {
+      if (!isFlushBatchFundingRefusal(error) || this.#closed || this.failure !== null) throw error;
+    }
+    // The multi-table batch could not be funded immediately (low cap or memory pressure): fall
+    // back to flushing each table individually through the retrying metadata budget path.
+    for (const entry of entries) {
+      this.#check();
+      if (this.#catalog.table(entry.state.tableId) === undefined) continue;
+      const set = entry.set.filter(awaitsFlush);
+      if (set.length === 0 && quietTable(entry.state)) continue;
+      await this.#metadataAsync(() =>
+        this.#writeFlushBatch([{ state: entry.state, set, through: entry.through }]),
+      );
+    }
   }
 
   async #writeFlushBatch(
@@ -9933,23 +9996,64 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         toFlush.push(state);
       }
-      const deferred: TableState[] = [];
-      for (const state of toFlush) {
-        if (!this.#flushable(state, cut)) {
-          deferred.push(state);
-          continue;
+      const byteCap = this.#flushBatchByteCap();
+      const remaining = new Set(toFlush);
+      for (;;) {
+        const chunk: FlushBatchEntry[] = [];
+        const changed = new Map<number, { readonly flushedThroughLsn: number }>();
+        let globalLsn = -1;
+        let chunkBytes = 0;
+        for (const state of toFlush) {
+          if (!remaining.has(state)) continue;
+          if (this.#catalog.table(state.tableId) === undefined || state.flushedThroughLsn >= cut) {
+            remaining.delete(state);
+            continue;
+          }
+          const set = state.view.memtables.filter(awaitsFlush);
+          if (set.length === 0 && quietTable(state)) {
+            remaining.delete(state);
+            continue;
+          }
+          const entryBytes = memtableSetBytes(set);
+          if (
+            chunk.length > 0 &&
+            (chunk.length >= FLUSH_BATCH_MAX_TABLES || chunkBytes + entryBytes > byteCap)
+          )
+            break;
+          changed.set(state.tableId, { flushedThroughLsn: cut });
+          const nextGlobalLsn = this.#rootLsn(changed);
+          const admits =
+            this.#flushable(state, cut, nextGlobalLsn) &&
+            (chunk.length === 0 ||
+              nextGlobalLsn === globalLsn ||
+              chunk.every((entry) => this.#flushable(entry.state, entry.through, nextGlobalLsn)));
+          if (!admits) {
+            changed.delete(state.tableId);
+            continue;
+          }
+          chunk.push({ state, set, through: cut });
+          globalLsn = nextGlobalLsn;
+          chunkBytes += entryBytes;
         }
-        this.maintenance.recycleFlushedTables += 1;
+        if (chunk.length === 0) break;
+        for (const entry of chunk) remaining.delete(entry.state);
+        this.maintenance.recycleFlushedTables += chunk.length;
         // On the flush chain, with whatever is still frozen when it runs.
         const flush = this.#flushes.then(async () => {
-          const set = state.view.memtables.filter(awaitsFlush);
-          if (set.length > 0) await this.#flushTable(state, set, cut);
+          const fresh = chunk
+            .map((entry) => ({
+              state: entry.state,
+              set: entry.state.view.memtables.filter(awaitsFlush),
+              through: cut,
+            }))
+            .filter((entry) => entry.set.length > 0 || !quietTable(entry.state));
+          if (fresh.length > 0) await this.#flushBatch(fresh, true);
         });
         this.#flushes = flush.catch(() => undefined);
         await flush;
         this.#check();
       }
-      const stillDeferred = deferred.filter(
+      const stillDeferred = [...remaining].filter(
         (state) =>
           this.#catalog.table(state.tableId) !== undefined && state.flushedThroughLsn < cut,
       );
@@ -11275,6 +11379,30 @@ function* linkedViews(view: TableView): Generator<TableView> {
     current = current.replaced?.view
   )
     yield current;
+}
+
+interface FlushBatchEntry {
+  readonly state: TableState;
+  readonly set: readonly Memtable[];
+  readonly through: number;
+}
+
+const FLUSH_BATCH_MAX_TABLES = 64;
+const FLUSH_BATCH_MAX_BYTES = 16 * 1024 * 1024;
+
+function memtableSetBytes(set: readonly Memtable[]): number {
+  let bytes = 0;
+  for (const memtable of set) bytes += memtable.bytes;
+  return bytes;
+}
+
+function isFlushBatchFundingRefusal(error: unknown): boolean {
+  return (
+    isBudgetRefusal(error) ||
+    error instanceof MetadataAllocationTooLargeError ||
+    error instanceof MemoryAdmissionError ||
+    error instanceof MemtableMemoryError
+  );
 }
 
 function quietTable(state: TableState): boolean {

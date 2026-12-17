@@ -47,6 +47,12 @@ import { LOG_QUEUE_BYTES, COMMIT_BUFFER_OVERHEAD, type BufferAllocator } from ".
 export const IDLE_FLUSH_MS = 100;
 /** Timer budget from append, including initial flush time: leaves ~55 ms for dispatch and I/O. */
 export const IDLE_ARM_MS = 45;
+/** Single deferral step while a writer turn is active and expected to acknowledge via its commit. */
+export const IDLE_DEFER_STEP_MS = 50;
+/** Strict upper cap on idle-ack deferrals so the lying-flush detection window stays bounded. */
+export const IDLE_DEFER_MAX_COUNT = 3;
+/** Strict total delay cap from the last append before forcing the idle acknowledgement flush. */
+export const IDLE_DEFER_MAX_MS = 200;
 export const RELAXED_DELAY_MS = 5;
 
 /** Patches only the final body's bytes, synchronously with its LSN assignment. No IO/admission. */
@@ -125,6 +131,7 @@ export class LogAppender {
   #flushing: Promise<void> | null = null;
   #scheduled = false;
   #idle: ReturnType<typeof setTimeout> | null = null;
+  #idleDefers = 0;
   #lastAppendAt = performance.now();
   #failure: Error | null = null;
   readonly #waiters: Array<{ lsn: number; resolve: () => void; reject: (error: Error) => void }> =
@@ -142,6 +149,7 @@ export class LogAppender {
     readonly buffers?: BufferAllocator,
     readonly checkAppend?: () => void,
     readonly afterBuffersSettled?: () => void,
+    readonly shouldDeferIdle?: () => boolean,
   ) {
     this.#header = buffers?.create(LOG_HEADER_BYTES) ?? null;
     this.#session = session;
@@ -417,6 +425,7 @@ export class LogAppender {
     if (this.#idle !== null) {
       clearTimeout(this.#idle);
       this.#idle = null;
+      this.#idleDefers = 0;
     }
     const cut = incarnation.firstLsn - 1;
     if (cut !== this.#encodedLsn || this.#durable.lsn !== cut)
@@ -484,6 +493,7 @@ export class LogAppender {
     if (this.#idle !== null) {
       clearTimeout(this.#idle);
       this.#idle = null;
+      this.#idleDefers = 0;
     }
     if (this.#scheduled || this.#flushing !== null) return;
     this.#scheduled = true;
@@ -599,22 +609,36 @@ export class LogAppender {
     this.#acked = ack;
   }
 
-  #armIdle(): void {
+  #armIdle(delay?: number): void {
     if (this.#acked.lsn >= this.#durable.lsn || this.#idle !== null) return;
-    this.#idle = setTimeout(
-      () => {
-        this.#idle = null;
-        void this.#idleFlush();
-      },
-      Math.max(0, IDLE_ARM_MS - (performance.now() - this.#lastAppendAt)),
-    );
+    if (delay === undefined) this.#idleDefers = 0;
+    const waitMs = delay ?? Math.max(0, IDLE_ARM_MS - (performance.now() - this.#lastAppendAt));
+    this.#idle = setTimeout(() => {
+      this.#idle = null;
+      void this.#idleFlush();
+    }, waitMs);
     const timer = this.#idle as { unref?: () => void };
     timer.unref?.();
   }
 
   async #idleFlush(): Promise<void> {
-    if (this.#failure !== null || this.#flushing !== null || this.#scheduled) return;
+    if (
+      this.#failure !== null ||
+      this.#flushing !== null ||
+      this.#scheduled ||
+      this.#streaming !== null
+    )
+      return;
     if (this.#acked.lsn >= this.#durable.lsn) return;
+    if (this.shouldDeferIdle?.() === true && this.#idleDefers < IDLE_DEFER_MAX_COUNT) {
+      const remaining = IDLE_DEFER_MAX_MS - (performance.now() - this.#lastAppendAt);
+      if (remaining > 0) {
+        this.#idleDefers += 1;
+        this.#armIdle(Math.min(IDLE_DEFER_STEP_MS, remaining));
+        return;
+      }
+    }
+    this.#idleDefers = 0;
     const run = (async () => {
       try {
         await this.#writeHeader(this.#durable);
