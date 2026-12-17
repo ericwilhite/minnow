@@ -337,6 +337,93 @@ describe("S2 spill batch funding and bounded OPFS scratch cache", () => {
     await service.close();
   });
 
+  it("reuses free holes at or above minOffset after deferred batch 0 relocates and preserves state on write failure", async () => {
+    const rawDataState = { bytes: new Uint8Array(0), size: 0, holder: null };
+    const rawData = new MemoryFile(rawDataState);
+    const rawMeta = freshMemoryFile();
+    let failNextWrite = false;
+    const backing = new FileScratch(rawData, () => undefined, rawMeta);
+    const service = new ScratchSpillService(
+      {
+        metadata: () => backing.metadata(),
+        async write(offset: number, bytes: Uint8Array) {
+          if (failNextWrite) {
+            failNextWrite = false;
+            throw new Error("simulated spill write failure");
+          }
+          await backing.write(offset, bytes);
+        },
+        readInto: (offset: number, target: Uint8Array) => backing.readInto(offset, target),
+        release: (ranges) => backing.release(ranges),
+        truncate: (size: number) => backing.truncate(size),
+      },
+      { budget: makeBudget(Infinity) },
+    );
+
+    // 1. Write failure during deferred batch 0 flush must keep buffered pages readable and retryable.
+    const chargeFail = makeBudget(80 * 1024);
+    const fileFail = await service.create(100, chargeFail);
+    const failPages: Array<[SpillPageRef, Uint8Array]> = [];
+    for (let i = 0; i < 13; i++) {
+      const p = makePage(5000, i);
+      failPages.push([await fileFail.append(p), p]);
+    }
+    // Next append (5 KB -> 70 KB > 64 KiB) triggers deferred batch-0 flush.
+    failNextWrite = true;
+    const overflowPage = makePage(5000, 13);
+    await expect(fileFail.append(overflowPage)).rejects.toThrow("simulated spill write failure");
+    // Previously appended pages remain readable directly from the intact deferred batch!
+    for (const [ref, expected] of failPages) {
+      expectBytes(await fileFail.read(ref), expected);
+    }
+    // Retrying the append succeeds without leaking or corrupting any page.
+    failPages.push([await fileFail.append(overflowPage), overflowPage]);
+    for (const [ref, expected] of failPages) {
+      expectBytes(await fileFail.read(ref), expected);
+    }
+    await fileFail.close();
+    expect(chargeFail.used).toBe(0);
+    expect(service.bytesInUse).toBe(0);
+
+    // 2. Free-list reuse after deferred batch 0 relocates to offset > 0:
+    // File B holds offset 0..16 KiB; File A overflows deferred batch 0 (65 KB -> 68 KiB) at 16 KiB;
+    // File C allocates 64 KiB above File A and closes, freeing a 64 KiB hole >= minOffset.
+    // File A's next extent MUST reuse File C's freed hole rather than growing the file.
+    const fileB = await service.create(1, makeBudget(0));
+    await fileB.append(makePage(12_000, 1));
+    const chargeA = makeBudget(80 * 1024);
+    const fileA = await service.create(2, chargeA);
+    const aRefs: Array<[SpillPageRef, Uint8Array]> = [];
+    for (let i = 0; i < 13; i++) {
+      const p = makePage(5000, i);
+      aRefs.push([await fileA.append(p), p]);
+    }
+    // Overflow batch 0 -> lands at offset 12 KiB (rounded to 16 KiB).
+    const p13 = makePage(5000, 13);
+    aRefs.push([await fileA.append(p13), p13]);
+
+    // File C allocates two unbatched extents after File A, then File D caps the tail so File C's
+    // release leaves an interior free hole >= minOffset (rather than truncating the tail).
+    const fileC = await service.create(3, makeBudget(0));
+    await fileC.append(makePage(64 * 1024, 30));
+    const fileD = await service.create(4, makeBudget(0));
+    await fileD.append(makePage(8 * 1024, 40));
+    const sizeBeforeReuse = rawDataState.size;
+    await fileC.close();
+
+    // Appending a 64 KiB page to File A must reuse File C's interior free hole without growing rawData!
+    const bigA = makePage(64 * 1024, 50);
+    aRefs.push([await fileA.append(bigA), bigA]);
+    expect(rawDataState.size).toBe(sizeBeforeReuse);
+
+    for (const [ref, expected] of aRefs) expectBytes(await fileA.read(ref), expected);
+    await fileA.close();
+    await fileB.close();
+    await fileD.close();
+    expect(service.bytesInUse).toBe(0);
+    await service.close();
+  });
+
   it("funds ModifySpool spill batching under a tight bounded ReservedGrant without unbatched writes", async () => {
     let dataWrites = 0;
     const rawData = freshMemoryFile();

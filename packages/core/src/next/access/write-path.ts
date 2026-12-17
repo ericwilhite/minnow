@@ -48,7 +48,9 @@ import type { ChangeFeed } from "./changes.js";
  * 4. the frames become durable with the next log flush: if none is running one starts at once;
  *    commits appended while one runs share the next (one flush per group). That flush also writes
  *    the header slot acknowledging the previous group. The idle acknowledgement targets
- *    100 ms from the last append (commit). Its 45 ms timer budget includes the initial flush:
+ *    100 ms from the last append (commit) when idle, or up to 200 ms when an active write
+ *    transaction is already in flight so its commit flush can piggyback the acknowledgement. Its
+ *    45 ms timer budget includes the initial flush:
  *    if that flush consumes the budget, the idle timer is armed immediately when it completes.
  *    The target assumes the initial flush, timer dispatch and acknowledging I/O fit the deadline;
  *    slow storage or a suspended worker can exceed it. Continuous execution can delay timers

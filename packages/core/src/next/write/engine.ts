@@ -8276,15 +8276,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async #writeFlushBatchWithFallback(entries: readonly FlushBatchEntry[]): Promise<void> {
+    const publishState = { switched: false };
     try {
       try {
-        await this.#writeFlushBatch(entries);
+        await this.#writeFlushBatch(entries, publishState);
         return;
       } finally {
         this.#credits.retireMetadataHeadroom(0);
       }
     } catch (error) {
-      if (!isFlushBatchFundingRefusal(error) || this.#closed || this.failure !== null) throw error;
+      if (
+        publishState.switched ||
+        !isFlushBatchFundingRefusal(error) ||
+        this.#closed ||
+        this.failure !== null
+      )
+        throw error;
     }
     // The multi-table batch could not be funded immediately (low cap or memory pressure): fall
     // back to flushing each table individually through the retrying metadata budget path.
@@ -8305,39 +8312,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
       readonly set: readonly Memtable[];
       readonly through: number;
     }>,
+    publishState?: { switched: boolean },
   ): Promise<void> {
     if (entries.length === 0) return;
     this.#publicationSwitch?.("started", "flush");
     let funding: PinFunding | null = null;
     let switchedRoot = false;
-    const changedLsn = new Map(
-      entries.map((entry) => [entry.state.tableId, { flushedThroughLsn: entry.through }]),
-    );
-    const initialGlobalLsn = this.#rootLsn(changedLsn);
-    const initialCatalog = this.#catalogAt(initialGlobalLsn);
-    const plans: Array<{
+    let activeEntries = [...entries];
+    let changedLsn: Map<number, { flushedThroughLsn: number }>;
+    let plans: Array<{
       readonly state: TableState;
       readonly set: readonly Memtable[];
       readonly through: number;
       readonly historical: TableDef;
       def: TableDef;
-    }> = [];
-    for (const entry of entries) {
-      const current = this.#catalog.table(entry.state.tableId);
-      const historical = initialCatalog.table(entry.state.tableId);
-      if (
-        current === undefined ||
-        historical === undefined ||
-        !this.#flushable(entry.state, entry.through, initialGlobalLsn)
-      )
-        return;
-      plans.push({
-        state: entry.state,
-        set: entry.set,
-        through: entry.through,
-        historical,
-        def: current,
-      });
+    }>;
+    for (;;) {
+      if (activeEntries.length === 0) return;
+      changedLsn = new Map(
+        activeEntries.map((entry) => [entry.state.tableId, { flushedThroughLsn: entry.through }]),
+      );
+      const initialGlobalLsn = this.#rootLsn(changedLsn);
+      const initialCatalog = this.#catalogAt(initialGlobalLsn);
+      plans = [];
+      const kept: typeof activeEntries = [];
+      for (const entry of activeEntries) {
+        const current = this.#catalog.table(entry.state.tableId);
+        const historical = initialCatalog.table(entry.state.tableId);
+        if (
+          current === undefined ||
+          historical === undefined ||
+          !this.#flushable(entry.state, entry.through, initialGlobalLsn)
+        )
+          continue;
+        kept.push(entry);
+        plans.push({
+          state: entry.state,
+          set: entry.set,
+          through: entry.through,
+          historical,
+          def: current,
+        });
+      }
+      if (kept.length === activeEntries.length) break;
+      activeEntries = kept;
     }
     let definitionCharge = 0;
     let testCharge = 0;
@@ -8764,6 +8782,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         await delta.publish(this.#space, rootBytes, writer, retired);
         switchedRoot = true;
+        if (publishState !== undefined) publishState.switched = true;
         this.#publicationSwitch?.("switched", "flush");
       } catch (error) {
         this.#chargeMetadata(-totalPositiveGrowth);

@@ -432,6 +432,39 @@ describe("S4 OLAP executor optimizations", () => {
       }
       expect(charge.held).toBe(0);
     });
+
+    it("avoids quadratic collisions on safe int64 keys where low and high 32-bit words match (id * (2^32 + 1))", () => {
+      const charge = memoryCharge();
+      const table = new GroupTable([I64], charge, BATCH_ROWS);
+      const gids = new Int32Array(BATCH_ROWS);
+      try {
+        const total = 16_384;
+        const start = performance.now();
+        for (let base = 0; base < total; base += BATCH_ROWS) {
+          const vals = new Array<number>(BATCH_ROWS);
+          for (let i = 0; i < BATCH_ROWS; i++) {
+            // lo === hi === id for every key: XOR-without-multiply collides every key to slot 0!
+            vals[i] = (base + i + 1) * 4_294_967_297;
+          }
+          table.assign([safeI64Vec(vals)], BATCH_ROWS, null, gids);
+          expect(gids[0]).toBe(base);
+          expect(gids[BATCH_ROWS - 1]).toBe(base + BATCH_ROWS - 1);
+        }
+        const elapsedMs = performance.now() - start;
+        expect(table.groupCount).toBe(total);
+        // With mixed high word, 16k keys insert in a few milliseconds; quadratic collision takes > 300ms.
+        expect(elapsedMs).toBeLessThan(200);
+
+        // Verify re-lookup hits the exact existing group ids.
+        const probe = [1 * 4_294_967_297, 8_192 * 4_294_967_297, 16_384 * 4_294_967_297];
+        table.assign([safeI64Vec(probe)], probe.length, null, gids);
+        expect([gids[0], gids[1], gids[2]]).toEqual([0, 8_191, 16_383]);
+        expect(table.groupCount).toBe(total);
+      } finally {
+        table.close();
+      }
+      expect(charge.held).toBe(0);
+    });
   });
 
   describe("page/decode.ts unrolled & int32-base scaledFloat decode loops", () => {

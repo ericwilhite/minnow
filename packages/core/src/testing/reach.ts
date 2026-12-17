@@ -15439,6 +15439,7 @@ export const PLANNER_REWRITES_REACH = [
   "non-FD grouped RHS guarded",
   "filtered RHS guarded",
   "throwing unmatched expr guarded",
+  "non-canonical computed FD guarded",
   "not-in duplicates and nulls",
   "empty left or right",
 ] as const;

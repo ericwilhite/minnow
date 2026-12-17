@@ -19,8 +19,8 @@
  * (u53 = two u32 words, the high word ≤ 0x1F_FFFF.) A commit group appends its frames and, in the
  * same flush, writes the slot not holding the newest header with generation + 1 and `ack*` = the
  * end, chain and LSN of the previous acknowledged group. An idle flush acknowledges the newest
- * group, targeting 100 ms from the last append subject to scheduling and I/O latency (see
- * access/write-path.ts "Commit"). `rootSequence` is the sequence of the root that started
+ * group, targeting 100 ms from the last append (or up to 200 ms while an active writer is in
+ * flight) subject to scheduling and I/O latency (see access/write-path.ts "Commit"). `rootSequence` is the sequence of the root that started
  * this incarnation (its salt), so a rolled-back root is detected.
  *
  * ## What recovery promises (`scanLog`)

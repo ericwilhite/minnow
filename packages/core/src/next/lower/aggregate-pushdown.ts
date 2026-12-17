@@ -38,7 +38,7 @@
 import type { CatalogView } from "../access/catalog.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
-import { samePhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
@@ -57,6 +57,40 @@ const VOLATILE_FNS: ReadonlySet<string> = new Set([
 
 /** Functions that never throw on any valid typed input (assuming non-throwing args). */
 const NON_THROWING_CALL_FNS: ReadonlySet<string> = new Set(["coalesce", "nullif"]);
+
+/**
+ * Whether SQL equality (`=` / `IS NOT DISTINCT FROM`) on `type` implies bit-for-bit
+ * indistinguishable values under every pure expression.
+ *
+ * Types with equal-but-distinguishable representations MUST return `false`:
+ * - `float32` / `float64`: `0.0 = -0.0`, yet `CAST(x AS text)` gives `'0'` vs `'-0'`.
+ * - `decimal`: `1.0 = 1.00`, yet `CAST(x AS text)` gives `'1.0'` vs `'1.00'`.
+ * - `interval`: `INTERVAL '1 day' = INTERVAL '24 hours'`, yet `EXTRACT(DAY FROM x)` differs.
+ * - `json` / `array` / `locator`: raw/composite/internal representations may carry non-canonical detail.
+ */
+function hasCanonicalEquality(type: PhysicalType): boolean {
+  switch (type.kind) {
+    case "bool":
+    case "int32":
+    case "int64":
+    case "date":
+    case "time":
+    case "timestamp":
+    case "text":
+    case "bytes":
+    case "uuid":
+    case "enum":
+      return true;
+    case "float32":
+    case "float64":
+    case "decimal":
+    case "interval":
+    case "json":
+    case "array":
+    case "locator":
+      return false;
+  }
+}
 
 interface FunctionalDep {
   /** Non-empty determinant column indices. */
@@ -603,8 +637,18 @@ function computeFacts(
         const deps = new Set<number>();
         columnsIn(expr, deps);
         if (deps.size > 0) {
-          const mappedDeps = mapKey([...deps]);
-          if (mappedDeps !== null) fds.push({ lhs: mappedDeps, rhs: [outIdx] });
+          let canonical = true;
+          for (const dep of deps) {
+            const depCol = node.input.output[dep];
+            if (depCol === undefined || !hasCanonicalEquality(depCol.type)) {
+              canonical = false;
+              break;
+            }
+          }
+          if (canonical) {
+            const mappedDeps = mapKey([...deps]);
+            if (mappedDeps !== null) fds.push({ lhs: mappedDeps, rhs: [outIdx] });
+          }
         }
       }
       if (pureComputedCols.length > 0) {

@@ -2374,15 +2374,11 @@ class Prober {
         const range = table.directRange;
         const dBits = table.directBits;
         const dHeads = table.directHeads;
-        if (markDirect && (dBits !== null || dHeads !== null)) {
+        if (markDirect && dHeads !== null) {
           const mark = shared.markOut;
           const markVals = (mark.data as { values: Uint8Array }).values;
           const out = shared.out;
-          if (dBits !== null) {
-            lookupDirectFloatBitsMark(pVals, rows, count, min, range, dBits, markVals, out.rows);
-          } else if (dHeads !== null) {
-            lookupDirectFloatHeadsMark(pVals, rows, count, min, range, dHeads, markVals, out.rows);
-          }
+          lookupDirectFloatHeadsMark(pVals, rows, count, min, range, dHeads, markVals, out.rows);
           out.count = count;
           mark.length = batch.length;
           mark.validity = null;
@@ -8625,63 +8621,6 @@ function gatherBuildFastPairs(
 }
 
 /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-function lookupDirectFloatBitsMark(
-  values: Float64Array,
-  rows: Uint16Array | null,
-  count: number,
-  min: number,
-  range: number,
-  bits: Uint32Array,
-  markVals: Uint8Array,
-  outRows: Uint16Array,
-): void {
-  const maxBits = bits.length << 5;
-  const limit = maxBits < range ? maxBits : range;
-  const end4 = count - 3;
-  let k = 0;
-  if (rows === null) {
-    for (; k < end4; k += 4) {
-      const v0 = values[k] as number;
-      const i0 = v0 | 0;
-      const x0 = i0 - min;
-      markVals[k] =
-        i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
-      const v1 = values[k + 1] as number;
-      const i1 = v1 | 0;
-      const x1 = i1 - min;
-      markVals[k + 1] =
-        i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
-      const v2 = values[k + 2] as number;
-      const i2 = v2 | 0;
-      const x2 = i2 - min;
-      markVals[k + 2] =
-        i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
-      const v3 = values[k + 3] as number;
-      const i3 = v3 | 0;
-      const x3 = i3 - min;
-      markVals[k + 3] =
-        i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
-    }
-    for (; k < count; k++) {
-      const v = values[k] as number;
-      const iv = v | 0;
-      const idx = iv - min;
-      markVals[k] =
-        iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
-    }
-    return;
-  }
-  for (; k < count; k++) {
-    const row = rows[k] as number;
-    const v = values[row] as number;
-    const iv = v | 0;
-    const idx = iv - min;
-    markVals[row] =
-      iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
-    outRows[k] = row;
-  }
-}
-
 function lookupDirectFloatHeadsMark(
   values: Float64Array,
   rows: Uint16Array | null,

@@ -15,8 +15,11 @@
  *   The 45 ms timer budget starts at append; an initial flush that consumes that budget arms
  *   the idle timer immediately when it finishes. The 100 ms target assumes the initial flush,
  *   timer dispatch (up to ~55 ms under continuous execution), and acknowledging I/O fit that
- *   deadline. Slow storage or a suspended worker can exceed it; this is not an unconditional
- *   wall-clock guarantee. While commits continue each flush acknowledges the previous group.
+ *   deadline. When a write transaction is actively holding the writer slot (`shouldDeferIdle`),
+ *   the idle flush may defer in bounded steps up to `IDLE_DEFER_MAX_MS` (200 ms) so an in-flight
+ *   transaction's commit flush can piggyback the acknowledgement. Slow storage or a suspended
+ *   worker can exceed it; this is not an unconditional wall-clock guarantee. While commits continue
+ *   each flush acknowledges the previous group.
  * - Any append or flush failure fails the appender: every waiter rejects with
  *   `WritePathFailedError` and later calls throw it.
  * - **Recycling** (access/write-path.ts "Log recycling"): `beginRecycle` fixes the cut (the last

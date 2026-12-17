@@ -192,9 +192,10 @@ export class ScratchSpillService implements SpillService {
         fromFree = offset !== null;
         if (offset === null && chain.tail !== 0 && after === this.#end) offset = this.#end;
         // When a file flushed a deferred batch 0 to a non-zero disk offset, keep later extents at
-        // or above `minOffset` so they can never alias batch 0's `[0, minOffset)` logical offsets.
-        if (offset === null && minOffset === 0) {
-          offset = await this.#ranges.take(size, null);
+        // or above `minOffset` so they can never alias batch 0's `[0, minOffset)` logical offsets,
+        // while still reusing any free hole at or above `minOffset`.
+        if (offset === null) {
+          offset = await this.#ranges.take(size, null, minOffset);
           fromFree = offset !== null;
         }
         offset ??= this.#end;
@@ -474,8 +475,13 @@ class ScratchSpillFile implements SpillFile {
     if (batch === null || this.#batchLength === 0) return;
     if (this.#batchDeferred) {
       const length = this.#batchLength;
-      const extent = await this.#service.allocate(length, this.chain);
-      this.#extentBytes += extent.length;
+      let extent = this.#batchExtent;
+      if (extent === null || extent.length < length) {
+        extent = await this.#service.allocate(length, this.chain);
+        this.#extentBytes += extent.length;
+        this.#batchExtent = extent;
+      }
+      await this.#service.write(extent.offset, batch.subarray(0, length));
       this.#batchDeferred = false;
       this.#batchLength = 0;
       this.#batchExtent = null;
@@ -483,7 +489,6 @@ class ScratchSpillFile implements SpillFile {
         this.#deferredDiskOffset = extent.offset;
         this.#deferredSize = length;
       }
-      await this.#service.write(extent.offset, batch.subarray(0, length));
       return;
     }
     const extent = this.#batchExtent;

@@ -1790,7 +1790,7 @@ class Int32Keys implements KeyColumn {
 const INV_TWO32 = 1 / TWO32;
 
 function hashSafeInt64(v: number): number {
-  const h = Math.imul((v | 0) ^ ((v * INV_TWO32) | 0), 0x9e3779b1);
+  const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
   return h ^ (h >>> 16);
 }
 
@@ -2040,7 +2040,7 @@ class Int64Keys implements KeyColumn {
             ids[i] = lastId;
             continue;
           }
-          const h = Math.imul((v | 0) ^ ((v * INV_TWO32) | 0), 0x9e3779b1);
+          const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
           let s = (h ^ (h >>> 16)) & mask;
           const firstEntry = slotIds[s] as number;
           if (firstEntry !== 0 && (slotVals[s] as number) === v) {
@@ -2087,7 +2087,7 @@ class Int64Keys implements KeyColumn {
             ids[i] = lastId;
             continue;
           }
-          const h = Math.imul((v | 0) ^ ((v * INV_TWO32) | 0), 0x9e3779b1);
+          const h = Math.imul((v | 0) ^ Math.imul((v * INV_TWO32) | 0, 0x85ebca6b), 0x9e3779b1);
           let s = (h ^ (h >>> 16)) & mask;
           const firstEntry = slotIds[s] as number;
           if (firstEntry !== 0 && (slotVals[s] as number) === v) {

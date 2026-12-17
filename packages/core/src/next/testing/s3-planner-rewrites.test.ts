@@ -547,6 +547,62 @@ describe("S3 planner rewrites: edge-case correctness against PGlite", () => {
       }
     }
   });
+
+  it("refuses computed-expression FD pushdown when a dependency lacks canonical equality (±0.0, 1.0/1.00, 1d/24h)", async () => {
+    const ddls = [
+      "CREATE TABLE s3_nc_fact (id INT PRIMARY KEY, x DOUBLE PRECISION, n NUMERIC, iv INTERVAL, v DOUBLE PRECISION)",
+      "CREATE TABLE s3_nc_dim_text (k TEXT PRIMARY KEY, label TEXT)",
+      "CREATE TABLE s3_nc_dim_int (k INT PRIMARY KEY, label TEXT)",
+    ];
+    const env = planCatalog(ddls, {
+      s3_nc_fact: 10_000,
+      s3_nc_dim_text: 10,
+      s3_nc_dim_int: 10,
+    });
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend(), durability: "relaxed" });
+    try {
+      for (const ddl of ddls) {
+        await pg.exec(`DROP TABLE IF EXISTS ${tableNameOfDdl(ddl)}; ${ddl};`);
+        await db.execute(ddl);
+      }
+      const inserts = [
+        "INSERT INTO s3_nc_fact VALUES (1, 0.0, 1.0, INTERVAL '1 day', 10.0), (2, -0.0, 1.00, INTERVAL '24 hours', 20.0)",
+        "INSERT INTO s3_nc_dim_text VALUES ('0', 'pos-zero'), ('-0', 'neg-zero'), ('1.0', 'one-1'), ('1.00', 'one-2')",
+        "INSERT INTO s3_nc_dim_int VALUES (1, 'day-one'), (0, 'day-zero')",
+      ];
+      for (const sql of inserts) {
+        await pg.exec(sql);
+        await db.execute(sql);
+      }
+
+      const floatSql =
+        "SELECT s.x, SUM(s.v) AS total FROM (SELECT x, CAST(x AS TEXT) AS k, v FROM s3_nc_fact) s JOIN s3_nc_dim_text d ON d.k = s.k GROUP BY s.x";
+      const decSql =
+        "SELECT s.n, SUM(s.v) AS total FROM (SELECT n, CAST(n AS TEXT) AS k, v FROM s3_nc_fact) s JOIN s3_nc_dim_text d ON d.k = s.k GROUP BY s.n";
+      const ivSql =
+        "SELECT s.iv, SUM(s.v) AS total FROM (SELECT iv, CAST(EXTRACT(DAY FROM iv) AS INT) AS k, v FROM s3_nc_fact) s JOIN s3_nc_dim_int d ON d.k = s.k GROUP BY s.iv";
+
+      for (const [sql, dimName] of [
+        [floatSql, "s3_nc_dim_text"],
+        [decSql, "s3_nc_dim_text"],
+        [ivSql, "s3_nc_dim_int"],
+      ] as const) {
+        const plan = env.lowerQuery(sql);
+        expect(
+          containsScanTable(findInnermostAggregate(plan).input, env.catalog, dimName),
+          sql,
+        ).toBe(true);
+        const expected = await queryPg(sql);
+        const actual = normalizeRows((await db.query(sql)).rows());
+        expect(actual, sql).toEqual(expected);
+      }
+    } finally {
+      await db.close();
+      for (const ddl of ddls) {
+        await pg.exec(`DROP TABLE IF EXISTS ${tableNameOfDdl(ddl)};`);
+      }
+    }
+  });
 });
 
 describe("S3 planner rewrites: seeded fast-check differential against PGlite", () => {
@@ -571,6 +627,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
         totalQ: fc.integer({ min: 0, max: 40 }),
         status: fc.constantFrom("captured", "failed"),
         hasNullAmount: fc.boolean(),
+        negZero: fc.boolean(),
       });
 
       await fc.assert(
@@ -585,10 +642,11 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
             const ddls = [
               `CREATE TABLE ${tag}_reg (region_id INT PRIMARY KEY, name TEXT)`,
               `CREATE TABLE ${tag}_cust (customer_id INT PRIMARY KEY, region_id INT, segment TEXT, joined_at TIMESTAMP)`,
-              `CREATE TABLE ${tag}_ord (order_id INT PRIMARY KEY, customer_id INT, denom INT, total DOUBLE PRECISION)`,
+              `CREATE TABLE ${tag}_ord (order_id INT PRIMARY KEY, customer_id INT, denom INT, total DOUBLE PRECISION, sign_zero DOUBLE PRECISION)`,
               `CREATE TABLE ${tag}_pay (payment_id INT PRIMARY KEY, order_id INT, status TEXT, captured_amount DOUBLE PRECISION)`,
               `CREATE TABLE ${tag}_dup (dim_id INT, label TEXT)`,
               `CREATE TABLE ${tag}_ret (id INT PRIMARY KEY, order_id INT)`,
+              `CREATE TABLE ${tag}_nc (k TEXT PRIMARY KEY, tag TEXT)`,
             ];
             const stats: Record<string, number> = {
               [`${tag}_reg`]: 3,
@@ -597,6 +655,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
               [`${tag}_pay`]: 5_000,
               [`${tag}_dup`]: 50,
               [`${tag}_ret`]: 500,
+              [`${tag}_nc`]: 10,
             };
             const env = planCatalog(ddls, stats);
             const db = await MinnowDatabase.open({
@@ -649,7 +708,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
               const ordVals = effectiveOrders
                 .map(
                   (o, i) =>
-                    `(${String(i + 1)}, ${o.customerId === null ? "NULL" : String(o.customerId)}, ${String(o.denom)}, ${String(o.totalQ * 0.25)})`,
+                    `(${String(i + 1)}, ${o.customerId === null ? "NULL" : String(o.customerId)}, ${String(o.denom)}, ${String(o.totalQ * 0.25)}, ${o.negZero || i === 0 ? (i === 0 ? "0.0" : "-0.0") : "0.0"})`,
                 )
                 .join(", ");
               await execBoth(`INSERT INTO ${tag}_ord VALUES ${ordVals}`);
@@ -675,6 +734,7 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
                 ...(includeNullReturn ? [`(4, NULL)`, `(5, NULL)`] : []),
               ];
               await execBoth(`INSERT INTO ${tag}_ret VALUES ${retRows.join(", ")}`);
+              await execBoth(`INSERT INTO ${tag}_nc VALUES ('0', 'p'), ('-0', 'n')`);
 
               const assertSame = async (sql: string): Promise<void> => {
                 const expected = await queryPg(sql);
@@ -772,6 +832,18 @@ describe("S3 planner rewrites: seeded fast-check differential against PGlite", (
               ).toBe(true);
               await assertSame(throwSql);
               reach.reach("throwing unmatched expr guarded");
+
+              // 9. Soundness guard: non-canonical computed FD (`DOUBLE PRECISION` ±0.0 -> TEXT)
+              const ncSql = `SELECT s.x, SUM(s.v) AS s FROM (SELECT o.sign_zero AS x, CAST(o.sign_zero AS TEXT) AS k, o.total AS v FROM ${tag}_ord o) s JOIN ${tag}_nc d ON d.k = s.k GROUP BY s.x`;
+              expect(
+                containsScanTable(
+                  findInnermostAggregate(env.lowerQuery(ncSql)).input,
+                  env.catalog,
+                  `${tag}_nc`,
+                ),
+              ).toBe(true);
+              await assertSame(ncSql);
+              reach.reach("non-canonical computed FD guarded");
             } finally {
               await db.close();
               for (const ddl of ddls) {
