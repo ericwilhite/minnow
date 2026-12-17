@@ -76,6 +76,7 @@ import { resultColumn } from "./result.js";
 import { lowerTableRules } from "./rules.js";
 import { classifyStatement } from "./statement.js";
 import { ctasDataClause } from "./ctas.js";
+import { optimizePlannerRewrites } from "./aggregate-pushdown.js";
 import { eliminateCommonSubexpressions } from "./cse.js";
 import { integerLiteralValue } from "./literals.js";
 import { createTriggerChange, protectTriggerChange } from "./triggers.js";
@@ -157,10 +158,18 @@ function physicalPlan(
 ): PhysicalPlan {
   const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
   const nextId = () => plan.builder.id();
-  const optimizedRoot = eliminateCommonSubexpressions(root, nextId, initSlots);
+  const optimizedRoot = eliminateCommonSubexpressions(
+    optimizePlannerRewrites(root, catalog, nextId, initSlots),
+    nextId,
+    initSlots,
+  );
   const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
     slot: entry.slot,
-    plan: eliminateCommonSubexpressions(entry.plan, nextId, initSlots),
+    plan: eliminateCommonSubexpressions(
+      optimizePlannerRewrites(entry.plan, catalog, nextId, initSlots),
+      nextId,
+      initSlots,
+    ),
   }));
   return {
     root: optimizedRoot,

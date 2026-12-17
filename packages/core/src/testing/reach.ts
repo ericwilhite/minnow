@@ -15424,3 +15424,21 @@ export const LOWERING_CSE_REACH = [
   "conditional-only guarded",
   "volatile unhoisted",
 ] as const;
+
+/**
+ * Uniqueness/FD aggregate pushdown, dead aggregate pruning, and semi/anti/mark DISTINCT
+ * elimination (next/lower/aggregate-pushdown.ts, next/testing/s3-planner-rewrites.test.ts).
+ */
+export const PLANNER_REWRITES_REACH = [
+  "single-level aggregate pushdown",
+  "multi-level FD aggregate pushdown",
+  "dead aggregate pruned",
+  "semi/anti/mark distinct eliminated",
+  "null and unmatched FK preserved",
+  "non-unique RHS guarded",
+  "non-FD grouped RHS guarded",
+  "filtered RHS guarded",
+  "throwing unmatched expr guarded",
+  "not-in duplicates and nulls",
+  "empty left or right",
+] as const;
