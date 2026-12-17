@@ -10,7 +10,7 @@ npm install @minnowdb/core@beta
 Visit [minnowdb.com](https://minnowdb.com) for the full documentation, a live SQL and TypeScript
 console, and browser benchmarks.
 
-> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.1`, published
+> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.2`, published
 > under npm's `@beta` dist-tag while `latest` stays on `0.x`). Opening a 0.x database name with 1.0
 > refuses immediately with `LegacyDataError` without touching your 0.x data. During the 1.0 beta,
 > the stored format may still change between beta builds; automatic on-open upgrades lock in

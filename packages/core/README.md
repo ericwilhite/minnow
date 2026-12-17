@@ -7,7 +7,7 @@ storage with no server, no WebAssembly binary, and no `SharedArrayBuffer` header
 npm install @minnowdb/core@beta
 ```
 
-> **1.0 beta (`1.0.0-beta.1`):** Published under npm's `@beta` tag while `latest` stays on `0.x`.
+> **1.0 beta (`1.0.0-beta.2`):** Published under npm's `@beta` tag while `latest` stays on `0.x`.
 > Opening a 0.x database name refuses immediately with `LegacyDataError` without mutating 0.x data.
 > Stored format may still change during beta; automatic on-open upgrades lock in at `1.0.0` GA.
 

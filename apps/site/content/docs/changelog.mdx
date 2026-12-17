@@ -7,6 +7,41 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## 1.0.0-beta.2 — December 17, 2026
+
+Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.2`,
+`@minnowdb/react@1.0.0-beta.2`.
+
+Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` stays on `0.x` until
+`1.0.0` GA).
+
+- **OLAP planner, aggregation, join, and sort optimizations (`@minnowdb/core`):** Added lowering
+  common subexpression elimination (CSE) for repeated pure unconditional scalar expressions,
+  uniqueness and functional-dependency aggregate pushdown, dead aggregate pruning, and
+  semi/anti/mark `DISTINCT` elimination. Accelerated hash joins (left-deep star lookups, branch-free
+  pre-gather residual filtering, packed build chains, budget-based build text dictionaries, lazy
+  spill pool allocation, and direct/fused probes), grouped aggregation (single-pass
+  `PrimitiveDistinct`, `CalendarMonthIndex`, grouped top-K thresholds for computed `NUMERIC` keys,
+  fast `EXTRACT`/`DATE_TRUNC`/safe-int64 temporal and uniform-scale decimal kernels, and direct
+  columnar result decoding), sorting (dynamically sized `SortDictionary`, specialized small-sort
+  merge kernels, and O(1) upward `Float64Keys` growth), and single-pass FTS scan scoring.
+- **Storage, write-path, and memory governor improvements (`@minnowdb/core`):** Raised the default
+  `memoryLimitBytes` governor cap to 256 MiB, added a governed OPFS scratch writeback cache and
+  memory-scaled IndexedDB scratch cache, batched multi-table flush/recycle publications with lazy
+  staging and bounded idle-ack deferral, bypassed `ModifySpool` on pure batch inserts, vectorized
+  client-side columnar packing and single-pass row-object transpose, added fast paths for resident
+  memory reads and float page decode/encode, and improved post-flush idle writer credit reclamation.
+- **Correctness and resiliency fixes (`@minnowdb/core`):** Preserved leading U+FEFF bytes across
+  UTF-8 decoding (`ignoreBOM: true`), recovered IndexedDB force-close read handles, preserved
+  autocommit write reconnect resends, fixed large `COUNT(DISTINCT)` spill hangs, hardened spill
+  hole reuse and write-failure preservation, tightened `TableScan` dual-predicate budgets, and
+  accelerated live query row diffing and unkeyed version advancement.
+- **React concurrent hook hardening (`@minnowdb/react`):** Cut live query update latency, removed
+  render-phase side effects from hooks, tightened live-store binding lifecycle across remounts, and
+  hardened Suspense error propagation.
+- **No stored-format changes from `1.0.0-beta.1`:** Databases written by `1.0.0-beta.1` open
+  directly without migration. The 1.0 beta notice still applies until `1.0.0` GA.
+
 ## 1.0.0-beta.1 — December 16, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.1`,
