@@ -1251,6 +1251,7 @@ export class TableScan implements BatchSource {
       throw error;
     } finally {
       batchLease?.release();
+      this.#memory.settle();
       this.#memory.give(PAGE_CONSUMER_METADATA_BYTES);
     }
   }

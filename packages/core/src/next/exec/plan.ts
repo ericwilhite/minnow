@@ -4878,6 +4878,36 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     const jsonGroups = [...jsonAggregateRecipes.values()].filter(
       (p) => p.loans > 1 && active.has(p.rel.id),
     );
+    const pairAllowance = (kind: string | undefined) =>
+      kind === "json" ? 48 : kind === "array" ? 64 : 0;
+    const semanticAggregates = new Map<
+      number,
+      {
+        readonly rel: Extract<Rel, { op: "aggregate" }>;
+        readonly input: readonly PhysicalType[];
+        readonly keyColumns: readonly number[];
+      }
+    >();
+    for (const [id, planner] of aggregatePlanners) {
+      if (!active.has(id)) continue;
+      const keyColumns = planner.rel.groupBy.filter(
+        (key) => pairAllowance(planner.input[key]?.kind) > 0,
+      );
+      if (keyColumns.length === 0) continue;
+      semanticAggregates.set(id, { rel: planner.rel, input: planner.input, keyColumns });
+      for (const key of keyColumns) {
+        columnInputBytes(planner.rel.input, key, {
+          parameter: () => 0,
+          source(logical, column) {
+            const source = sourceOf(logical);
+            const columns = jsonGroupSources.get(source) ?? new Set<number>();
+            columns.add(column);
+            jsonGroupSources.set(source, columns);
+            return 0;
+          },
+        });
+      }
+    }
     for (const planner of jsonGroups) {
       const consumers = Array.from({ length: planner.loans }, (_, slot) =>
         jsonGroupConsumer(planner.rel, slot),
@@ -4914,8 +4944,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           },
         });
     for (const planner of jsonGroups) runtime.helperOnlyProgress(planner.rel.id);
-    const pairAllowance = (kind: string | undefined) =>
-      kind === "json" ? 48 : kind === "array" ? 64 : 0;
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
       if (indexFetchOwners.has(id))
@@ -5048,12 +5076,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // a group boundary. Only the host lane funds that workspace, once.
       // Most plans/borrowers have no semantic grouping workspace. Avoid walking all
       // source bounds or building size closures on their ordinary admission path.
+      const semanticAgg = loanSlot === 1 ? semanticAggregates.get(id) : undefined;
+      const semanticAggChoice = semanticAgg
+        ? aggregateChoices.get(runtime)?.get(id)?.kind
+        : undefined;
+      const needsSemanticAggSort =
+        semanticAgg !== undefined &&
+        semanticActive.has(id) &&
+        (semanticAggChoice === "hybrid" ||
+          semanticAggChoice === "restore" ||
+          semanticAggChoice === "external");
       if (loanSlot === undefined) {
         if (minimum === 0 || !semanticActive.has(id) || !structuralSorts.has(id)) return 0;
       } else if (
-        !semanticActive.has(id) ||
-        jsonFrontier.get(runtime) !== id ||
-        !jsonGroups.some((p) => p.rel.id === id)
+        !needsSemanticAggSort &&
+        (!semanticActive.has(id) ||
+          jsonFrontier.get(runtime) !== id ||
+          !jsonGroups.some((p) => p.rel.id === id))
       )
         return 0;
       let fallback = Math.max(largest, jsonConstants);
@@ -5070,6 +5109,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             : undefined;
         },
       };
+      if (needsSemanticAggSort) {
+        // Restored/external DISTINCT & GROUP BY internal sorts decode JSONB/ARRAY keys in compare
+        // mode; fund their two-page operand workspace on loanSlot 1.
+        let semantic = 0;
+        for (const key of semanticAgg.keyColumns) {
+          const allowance = pairAllowance(semanticAgg.input[key]?.kind);
+          if (allowance > 0) {
+            semantic +=
+              allowance * (columnInputBytes(semanticAgg.rel.input, key, sizes) ?? fallback) + 80;
+          }
+        }
+        return semantic > 0 ? ordinary + semantic : 0;
+      }
       if (loanSlot === undefined) {
         const sort = structuralSorts.get(id);
         if (!sort || !semanticActive.has(id) || minimum === 0) return 0;
@@ -6406,8 +6458,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         return genericProgram(runtime, sink);
       const reader = runtime.view.index(scan.tableId, index.id),
         direction = shape.descending ? "desc" : "asc";
+      const residentSegments = runtime.residentSourceSegments(scan.tableId);
       const resident =
-        residentRows !== null && bounds.limit === 1
+        residentRows !== null &&
+        (residentRows <= BATCH_ROWS || (residentSegments !== null && residentSegments > 1)) &&
+        bounds.limit === 1
           ? (reader.prepareResidentRange?.({ lower: null, upper: null }, direction) ?? null)
           : null;
       if (resident) runtime.dispose(() => resident.close());

@@ -3948,9 +3948,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
         // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
         // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
-        // promptly before `#room` evicts hot page caches.
+        // promptly before `#room` evicts hot page caches without discarding live commit buffers
+        // while rows are still unflushed.
         const highWaterRows = this.#credits.rowMinimum * 3;
-        if (this.#credits.rows.held > highWaterRows) {
+        if (this.#credits.rows.held - this.#credits.rows.allocated > highWaterRows) {
           this.#arenaPool.clear();
           this.#credits.reclaimIdleAboveFloors(true);
         }
@@ -5347,7 +5348,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   #shouldStageEagerly(candidates: ReadonlyMap<TableState, readonly Memtable[]>): boolean {
     if (this.#memtableRows < MEMTABLE_ROWS) return true;
-    const cap = Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 4));
+    const cap = Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 8));
     let total = 0;
     for (const list of candidates.values())
       for (const memtable of list) {

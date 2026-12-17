@@ -13,7 +13,12 @@ import {
 } from "./test-support.js";
 
 import { createReach, LIVE_PUBLICATION_REACH } from "../../testing/reach.js";
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// Drain both Node's check phase (setImmediate, used by ChangeFeed) and timers phase (setTimeout).
+const turn = () =>
+  new Promise<void>((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
+  });
 const reach = createReach("next-live-publication", LIVE_PUBLICATION_REACH);
 afterAll(() => reach.assertReached());
 

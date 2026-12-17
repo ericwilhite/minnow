@@ -546,7 +546,7 @@ export class SnapshotReleasedError extends Error {
  * review, P2: 126 columns dropped left 128 retained and a price of two).
  */
 export function wholeRecipeBytes(columns: number): number {
-  return 788 + 8 * columns;
+  return 660 + 8 * columns;
 }
 
 /**
@@ -578,4 +578,4 @@ export const RECIPE_INSTALL_BYTES = 1376;
  * over 8 rounds (median 2,211), so 64 B more covers the highest round with a margin. Measured:
  * `testing/whole-recipe-bytes.test.ts`.
  */
-export const RECIPE_RUNTIME_BYTES = 320;
+export const RECIPE_RUNTIME_BYTES = 448;

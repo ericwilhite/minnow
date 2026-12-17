@@ -68,7 +68,7 @@ export function probeDictionaryGroups(
       budget: { allocate: () => false, free: () => undefined },
     });
     if (!(rawTable instanceof Promise)) {
-      let keyParts = `${String(source.tableId)}|${String(maxGroups)}|${source.keys.join(",")}|${source.payloads.join(",")}|${String(rawTable.liveRowCount)}`;
+      let keyParts = `${String(source.tableId)}|${String(maxGroups)}|${source.keys.join(",")}|${source.payloads.join(",")}|${String(rawTable.liveRowCount)}|${String(read.bytes)}|${String(read.io)}|${String(read.progress)}|${String(read.windowBytes)}|${String(read.batchRows ?? 0)}`;
       let allGroupsResident = true;
       for (const seg of rawTable.segments) {
         if (seg.liveRowCount === 0) continue;
@@ -156,7 +156,7 @@ export function probeDictionaryGroups(
             filter: null,
             emitLocator: false,
             context: { arena, input, params: { slots: [] } },
-            targetBytes: batchTargetFor(governor.capBytes, 4),
+            targetBytes: read.targetBytes ?? batchTargetFor(governor.capBytes, 4),
             boundedMemory: true,
             ...(batchRows === undefined ? {} : { rowsNeeded: () => batchRows }),
             loans: {
@@ -201,6 +201,7 @@ export function probeDictionaryGroups(
       if (table.segments.some((segment) => segment.kind === "memory" && segment.liveRowCount !== 0))
         return yield* scanRows();
       let scanFlat = false;
+      let sawPlain = false;
       segments: for (const segment of table.segments) {
         check();
         if (segment.liveRowCount === 0) continue;
@@ -252,6 +253,7 @@ export function probeDictionaryGroups(
               // probe's own read bound keeps the whole-table answer.
               const plain = !pages.isDictionaryRange(0, pages.rowCount);
               if (plain) {
+                sawPlain = true;
                 const type = table.columns.find((c) => c.id === column)?.type;
                 if (!type) throw new Error("Missing dictionary planning column type");
                 const offered = yield* offerPlainRows(
@@ -289,7 +291,7 @@ export function probeDictionaryGroups(
         }
       }
       const sealed = scanFlat ? yield* scanRows() : probe.seal();
-      if (!scanFlat && cacheKey !== null) {
+      if (!scanFlat && !sawPlain && cacheKey !== null) {
         const cache = dictProbeCacheFor(view.pages);
         if (cache.size >= MAX_DICT_PROBE_CACHE) {
           const first = cache.keys().next().value;

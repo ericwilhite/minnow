@@ -22,6 +22,7 @@ import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { INT32_MAX, type PhysicalType } from "../types.js";
 import { clockFor, pauseIfDue } from "../task.js";
 import { Int32DomainCertificate, type Int32Domain } from "./domain-certificate.js";
+import { groupAggregateMinimum } from "./group-aggregate.js";
 
 // Module-local copies of imported bindings read inside per-row loops. A local binding is a
 // plain constant load; an imported one is a live-binding read on every iteration, which V8 does
@@ -164,6 +165,8 @@ export interface ReadBound {
   readonly stepCovered?: true;
   /** True when sizing encountered an unretained memory segment and reserved its publication envelope. */
   readonly unretainedMemory?: true;
+  /** The batch byte target that `bytes` was sized for. */
+  readonly targetBytes?: number;
 }
 
 /** A sizing pass cannot grow or hold a partial reservation while awaiting a bigger one. */
@@ -320,6 +323,8 @@ export function boundSource(
   const typesKey = source.types.map((t) => t.kind).join(",");
   const cacheEligibleBase =
     directoryCache !== undefined &&
+    !single &&
+    source.segments === undefined &&
     !source.selectedRow &&
     source.locators === undefined &&
     source.domainColumn === undefined;
@@ -334,13 +339,11 @@ export function boundSource(
       const retain = !(source.retain === false && fullColumns);
       if (retain) {
         const windowBytes = fullColumns ? source.windowBytes : 0;
-        const listed = source.segments;
         const lazy = table as {
           readonly segmentAt?: (index: number) => (typeof table.segments)[number] | undefined;
           readonly segmentCount?: number;
         };
-        const visits =
-          listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
+        const visits = lazy.segmentCount ?? table.segments.length;
         const groupBounds = groupBoundCacheFor(view.pages);
         const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
         const columnsKey = source.columns.join(",");
@@ -355,10 +358,7 @@ export function boundSource(
         let allHit = true;
         for (let at = 0; at < visits; at++) {
           if (remaining === 0) break;
-          if (listed !== undefined && at > 0 && listed[at] === listed[at - 1]) continue;
-          const index = listed === undefined ? at : (listed[at] ?? 0);
-          const segment =
-            lazy.segmentAt === undefined ? table.segments[index] : lazy.segmentAt(index);
+          const segment = lazy.segmentAt === undefined ? table.segments[at] : lazy.segmentAt(at);
           if (segment === undefined || segment.rowCount === 0) continue;
           const live = segment.liveRowCount;
           const rows =
@@ -410,6 +410,7 @@ export function boundSource(
             progress: Math.max(65536, 4 * largestValue),
             valueBytes,
             windowBytes,
+            targetBytes: target,
             ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
           };
         }
@@ -836,7 +837,12 @@ export function boundSource(
             encodedBytes = new Float64Array(windows);
           let directories = parseCharge(segment.group.root.length),
             dictionaries = 0,
-            largestOpen = segment.group.root.length;
+            largestOpen = segment.group.root.length,
+            groupSummaryBytes = 0,
+            groupSummaryIo = 0;
+          const canSummarizeGroup =
+            (segment.group.deletions === null || segment.group.deletions === undefined) &&
+            (segment.liveRowCount === undefined || segment.liveRowCount === segment.rowCount);
           // Encoded reads and parsed holders stay within this admitted sizing attempt.
           // On release, only the owner cache may fund idle retention. Peeked pages are
           // charged to `budget` by `ChunkReader.#loadCached` before installation, so
@@ -868,6 +874,10 @@ export function boundSource(
                 throw new TypeError("read bound column");
               const chunk = findChunk(column, c);
               if (!chunk) continue;
+              if (canSummarizeGroup && chunk.aggregateSummary !== null) {
+                groupSummaryBytes += groupAggregateMinimum(chunk);
+                groupSummaryIo += chunk.aggregateSummary.length;
+              }
               const isVarlenKind =
                 type.kind === "text" ||
                 type.kind === "bytes" ||
@@ -1225,6 +1235,20 @@ export function boundSource(
               segMax = Math.max(segMax, wMax);
               maximum = Math.max(maximum, wMax);
             }
+            if (groupSummaryBytes > 0) {
+              // Ensure deletion-free stored groups with MAGS1 summaries have enough TableScan
+              // memory and ReadStep I/O credit to read all column summary blobs in one coalesced batch.
+              const summaryNeed =
+                parseCharge(segment.group.root.length) +
+                segment.group.root.length +
+                groupSummaryBytes +
+                4096;
+              segMax = Math.max(segMax, summaryNeed);
+              maximum = Math.max(maximum, summaryNeed);
+              const summaryIo = Math.min(MAX_READ_BYTES, groupSummaryIo);
+              segIo = Math.max(segIo, summaryIo);
+              io = Math.max(io, summaryIo);
+            }
           } finally {
             budget.free(arrayBytes);
           }
@@ -1280,6 +1304,7 @@ export function boundSource(
       progress: Math.max(65536, 4 * largestValue),
       valueBytes,
       windowBytes,
+      targetBytes: target,
       ...retention,
       ...(domain === undefined ? {} : { domain }),
       ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),

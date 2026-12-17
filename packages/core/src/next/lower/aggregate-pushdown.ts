@@ -35,6 +35,7 @@
  *   `directExistsPreventsSimplify`, never alters `keyLookup` point-read shapes, and skips
  *   aggregate pushdown on `starDictionaryShape` candidates (all-text keys & groups).
  */
+import { mint } from "../../engine/minted-names.js";
 import type { CatalogView } from "../access/catalog.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
@@ -708,8 +709,8 @@ function computeFacts(
         const uniqueKeys: Array<readonly number[]> = [];
         const strictUniqueKeys: Array<readonly number[]> = [];
         if (rightKeyUnique) {
-          uniqueKeys.push(...left.uniqueKeys);
-          strictUniqueKeys.push(...left.strictUniqueKeys);
+          for (const uk of left.uniqueKeys) uniqueKeys.push(uk);
+          for (const suk of left.strictUniqueKeys) strictUniqueKeys.push(suk);
         }
         if (leftKeyUnique) {
           for (const uk of right.uniqueKeys) uniqueKeys.push(shift(uk));
@@ -1387,7 +1388,7 @@ function tryPushSide(
     const slot = pushedPreExprs.length;
     pushedPreExprs.push(shifted);
     pushedPreOutput.push({
-      name: `\0pushed_arg_${String(slot)}\0`,
+      name: mint("argument", slot),
       type: shifted.type,
       nullable: true,
     });

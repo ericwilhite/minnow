@@ -85,7 +85,10 @@ export async function ensurePoolRoom(
   if (bytes > pool.room) {
     const missing = bytes - pool.room;
     const free = allocatableFree(grant);
-    if (missing > free) grant.tryGrow(missing - free);
+    if (missing > free && !grant.tryGrow(missing - free)) {
+      await grant.reclaimRoom?.(missing - free, signal);
+      signal.throwIfAborted();
+    }
     const available = allocatableFree(grant);
     if (pool.loaned && available < missing)
       throw new MemoryAdmissionError(grant.label, grant.allocated + missing, grant.held);

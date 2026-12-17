@@ -63,7 +63,7 @@ it("a spilling GROUP BY under a small cap composes no signal per read and runs n
   try {
     await core.execute("CREATE TABLE t (id int PRIMARY KEY, a int, g int, s text)");
     await core.execute(
-      `INSERT INTO t SELECT i, CAST((CAST(i AS bigint) * 7919) % 1000003 AS int), i % 1000, 'v' || (i % 977) FROM generate_series(1, ${String(ROWS)}) AS i`,
+      `INSERT INTO t SELECT i, CAST((CAST(i AS bigint) * 7919) % 1000003 AS int), i % 1000, repeat('v', 256) || (i % 977) FROM generate_series(1, ${String(ROWS)}) AS i`,
     );
     let spillFiles = 0;
     const create = core.spill.create.bind(core.spill);

@@ -749,6 +749,11 @@ export class QueryRuntime {
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
   }
+  /** Segment count of an explicitly retained source, or null if not retained. */
+  residentSourceSegments(tableId: number): number | null {
+    const table = this.#sourceRecipes?.get(tableId)?.table;
+    return table === undefined ? null : (table.segmentCount ?? table.segments.length);
+  }
   retryResidentSources(
     sources: ReadonlyArray<{ readonly tableId: number }>,
     wait = true,

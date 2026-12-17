@@ -93,8 +93,10 @@ describe("live query scheduling latency and unkeyed suppression", () => {
         ]);
         const notificationsAfterInit = notifications;
 
-        // Updating `hidden` changes wire frames, so LiveRuntime delivers to the client,
-        // but the unkeyed `decode` projects identical rows — subscribers must NOT be woken.
+        // Updating `hidden` advances the committed version while unkeyed `decode` projects
+        // identical rows: the store publishes a new snapshot with the advanced `version` (so
+        // callers tracking `version` observe commit progression) while reusing the exact frozen
+        // `rows` array reference (`snapshot.rows === initialSnap.rows`).
         await client.query("UPDATE items SET hidden = 2 WHERE id = 1");
         await publicationTurn();
         await until(() => {
@@ -106,14 +108,19 @@ describe("live query scheduling latency and unkeyed suppression", () => {
             stats.waiting === 0
           );
         });
-        expect(notifications).toBe(notificationsAfterInit);
-        expect(store.getSnapshot()).toBe(initialSnap);
-        expect(store.getSnapshot().rows).toBe(initialSnap.rows);
+        expect(notifications).toBe(notificationsAfterInit + 1);
+        const afterSnap = store.getSnapshot();
+        expect(afterSnap.status).toBe("ready");
+        if (initialSnap.status !== "ready" || afterSnap.status !== "ready") {
+          throw new Error("Expected ready snapshots");
+        }
+        expect(afterSnap.version).not.toBe(initialSnap.version);
+        expect(afterSnap.rows).toBe(initialSnap.rows);
 
-        // Updating `label` changes projected rows and notifies once.
+        // Updating `label` changes projected rows and notifies once more.
         await client.query("UPDATE items SET label = 'A' WHERE id = 1");
         await until(() => store.getSnapshot().rows[0]?.label === "A");
-        expect(notifications).toBe(notificationsAfterInit + 1);
+        expect(notifications).toBe(notificationsAfterInit + 2);
       } finally {
         stop();
         await store.close();

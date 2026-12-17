@@ -2566,13 +2566,16 @@ class Emitter {
     };
     if (sorter.context.chunkRows !== undefined) {
       outOptions = { targetBytes: BATCH_TARGET_BYTES, chunkRows: sorter.context.chunkRows };
-    } else if (sorter.runs.length === 0 && sorter.store.rows < BATCH_ROWS) {
-      const expected =
-        sorter.spec.keep !== null
-          ? Math.min(sorter.store.rows, sorter.spec.keep)
-          : sorter.store.rows;
+    } else if (
+      sorter.spec.keep !== null &&
+      sorter.spec.keep > 0 &&
+      sorter.spec.keep < BATCH_ROWS &&
+      sorter.spec.partition === 0
+    ) {
+      // Size the output store from the statically known keep bound (LIMIT + OFFSET), never from
+      // `sorter.store.rows` which is still 0 when `Emitter` is constructed before input arrives.
       let chunkRows = 16;
-      while (chunkRows < expected && chunkRows < BATCH_ROWS) chunkRows <<= 1;
+      while (chunkRows < sorter.spec.keep && chunkRows < BATCH_ROWS) chunkRows <<= 1;
       outOptions = {
         targetBytes: BATCH_TARGET_BYTES,
         chunkRows,
