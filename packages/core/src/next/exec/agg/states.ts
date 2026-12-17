@@ -1508,7 +1508,7 @@ function sumDense(
   if (count === 0) return 0;
   let k = 0;
   if (rows === IDENTITY) {
-    if (count >= 4 && (gids[0] === gids[1] || gids[1] === gids[2] || gids[2] === gids[3])) {
+    if (count >= 4 && gids[0] === gids[1] && gids[2] === gids[3]) {
       let prevG = gids[0] as number;
       let acc = (sums[prevG] as number) + (values[0] as number);
       if (acc - acc !== 0) return 0;
