@@ -3515,12 +3515,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                             a = scanRecipes.get(lookup.shape.a.scan.id),
                             b = scanRecipes.get(lookup.shape.b.scan.id);
                           if (!c || !facts || !a || !b) throw new Error("Missing star scan");
-                          // Keep the native source barriers and drain every B prefix before next().
-                          await c(runtime, lookups.dimension(2), []);
-                          await facts(runtime, lookups.fact(), []);
-                          await a(runtime, lookups.dimension(0), []);
-                          await lookups.linkFacts();
-                          await b(runtime, lookups.probe(operator), []);
+                          if (lookup.shape.order === "left-deep") {
+                            await b(runtime, lookups.dimension(1), []);
+                            let runFacts = lookups.hasDimensionRows(1);
+                            if (runFacts) {
+                              await a(runtime, lookups.dimension(0), []);
+                              runFacts = lookups.hasDimensionRows(0);
+                            }
+                            if (runFacts) {
+                              await c(runtime, lookups.dimension(2), []);
+                              runFacts = lookups.hasDimensionRows(2);
+                            }
+                            const probeOp = lookups.probe(operator);
+                            if (runFacts) {
+                              await facts(runtime, probeOp, []);
+                            } else {
+                              await probeOp.finish();
+                            }
+                          } else {
+                            // Keep the native source barriers and drain every B prefix before next().
+                            await c(runtime, lookups.dimension(2), []);
+                            await facts(runtime, lookups.fact(), []);
+                            await a(runtime, lookups.dimension(0), []);
+                            await lookups.linkFacts();
+                            await b(runtime, lookups.probe(operator), []);
+                          }
                         } finally {
                           lookups.close();
                         }
