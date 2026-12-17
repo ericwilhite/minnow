@@ -638,6 +638,9 @@ function floatStats(
   return [min, sawNaN ? Number.NaN : max];
 }
 
+const NAN_FLOAT_HASH = hashInt64(0, 0x7ff8_0000);
+const ZERO_FLOAT_HASH = hashInt64(0, 0x7ff0_0001);
+
 /** float64 (`width` 8) or float32 (`width` 4): plain, or constant when every value is equal. */
 export function encodeFloatPage(
   values: Float64Array | Float32Array,
@@ -649,6 +652,7 @@ export function encodeFloatPage(
   const wide = values instanceof Float64Array;
   const tag = wide ? ValueTag.f64 : ValueTag.f32;
   const width = wide ? 8 : 4;
+  if (rows === 0) return allNullPage(scratch, tag, rows);
   let nulls = 0;
   let min = Infinity;
   let max = -Infinity;
@@ -660,10 +664,54 @@ export function encodeFloatPage(
   // #2), so rows are compared as raw words, never as JS numbers.
   const words = new Uint32Array(values.buffer, values.byteOffset, rows * (wide ? 2 : 1));
   let firstRow = -1;
+  let allInt32NonNegZero = validity === null && wide;
   if (validity === null && wide) {
+    const firstVal = values[0] ?? 0;
+    first = firstVal;
+    firstRow = 0;
+    const firstLo = words[0] ?? 0;
+    const firstHi = words[1] ?? 0;
+    if ((firstVal | 0) !== firstVal || (firstVal === 0 && 1 / firstVal < 0)) {
+      allInt32NonNegZero = false;
+    }
+    if (firstVal !== firstVal) {
+      sawNaN = true;
+      sketch.add(NAN_FLOAT_HASH);
+    } else {
+      sawNumber = true;
+      min = firstVal;
+      max = firstVal;
+      sketch.add(firstVal === 0 ? ZERO_FLOAT_HASH : hashInt64(firstLo, firstHi));
+    }
+    for (let row = 1; row < rows; row++) {
+      const value = values[row] ?? 0;
+      const w = row << 1;
+      const lo = words[w] ?? 0;
+      const hi = words[w + 1] ?? 0;
+      if (constant && (lo !== firstLo || hi !== firstHi)) {
+        constant = false;
+      }
+      if (allInt32NonNegZero && ((value | 0) !== value || (value === 0 && 1 / value < 0))) {
+        allInt32NonNegZero = false;
+      }
+      if (value !== value) {
+        sawNaN = true;
+        sketch.add(NAN_FLOAT_HASH);
+      } else {
+        sawNumber = true;
+        if (value < min) min = value;
+        if (value > max) max = value;
+        sketch.add(value === 0 ? ZERO_FLOAT_HASH : hashInt64(lo, hi));
+      }
+    }
+  } else if (wide) {
     let firstLo = 0;
     let firstHi = 0;
     for (let row = 0; row < rows; row++) {
+      if (!isValidAt(validity, row)) {
+        nulls++;
+        continue;
+      }
       const value = values[row] ?? 0;
       const w = row << 1;
       const lo = words[w] ?? 0;
@@ -678,42 +726,37 @@ export function encodeFloatPage(
       }
       if (value !== value) {
         sawNaN = true;
-        sketch.add(hashInt64(0, 0x7ff8_0000));
+        sketch.add(NAN_FLOAT_HASH);
       } else {
         sawNumber = true;
         if (value < min) min = value;
         if (value > max) max = value;
-        sketch.add(value === 0 ? hashInt64(0, 0x7ff0_0001) : hashInt64(lo, hi));
+        sketch.add(value === 0 ? ZERO_FLOAT_HASH : hashInt64(lo, hi));
       }
     }
   } else {
+    let firstWord = 0;
     for (let row = 0; row < rows; row++) {
       if (!isValidAt(validity, row)) {
         nulls++;
         continue;
       }
       const value = values[row] ?? 0;
+      const word = words[row] ?? 0;
       if (first === null) {
         first = value;
         firstRow = row;
-      } else if (
-        constant &&
-        (wide
-          ? words[row * 2] !== words[firstRow * 2] || words[row * 2 + 1] !== words[firstRow * 2 + 1]
-          : words[row] !== words[firstRow])
-      )
+        firstWord = word;
+      } else if (constant && word !== firstWord) {
         constant = false;
+      }
       if (value !== value) sawNaN = true;
       else {
         sawNumber = true;
         if (value < min) min = value;
         if (value > max) max = value;
       }
-      sketch.add(
-        wide && value !== 0 && value === value
-          ? hashInt64(words[row * 2] ?? 0, words[row * 2 + 1] ?? 0)
-          : hashFloat(value),
-      );
+      sketch.add(hashFloat(value));
     }
   }
   if (nulls === rows || first === null) return allNullPage(scratch, tag, rows);
@@ -731,17 +774,9 @@ export function encodeFloatPage(
     return finish(buffer, start + width, PageEncoding.constant, rows, nulls, low, high);
   }
   if (wide) {
-    const scaled = encodeScaledFloat(
-      values,
-      validity,
-      rows,
-      nulls,
-      flags,
-      start,
-      scratch,
-      low,
-      high,
-    );
+    const scaled = allInt32NonNegZero
+      ? writeUnpatchedScaledFloat(values, rows, flags, start, scratch, low, high, 0, low, high)
+      : encodeScaledFloat(values, validity, rows, nulls, flags, start, scratch, low, high);
     if (scaled !== null) return scaled;
   }
   const size = rows * width;
@@ -752,9 +787,18 @@ export function encodeFloatPage(
   return finish(buffer, start + size, PageEncoding.plain, rows, nulls, low, high);
 }
 
-const POWERS_OF_TEN = Array.from({ length: SCALED_FLOAT_MAX_EXPONENT + 1 }, (_, e) => 10 ** e);
+const POWERS_OF_TEN = Float64Array.from(
+  { length: SCALED_FLOAT_MAX_EXPONENT + 1 },
+  (_, e) => 10 ** e,
+);
 /** A `scaledFloat` page may patch at most this share of its rows; past it, plain. */
 const SCALED_FLOAT_MAX_PATCHES = 1 / 16;
+const SCALED_FLOAT_PROBE_ROWS = 64;
+const SCALED_FLOAT_UNREP_SLOT = SCALED_FLOAT_MAX_EXPONENT + 1;
+const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;
+/** Below 2^52, `n / 10^e` is strictly injective, so `n % 10 !== 0` cannot fit exponent `e - 1`. */
+const SCALED_INJECTIVE_BOUND = 4_503_599_627_370_496;
+const MIN_SCALED_MAGNITUDE = 1 / 10 ** SCALED_FLOAT_MAX_EXPONENT;
 
 const scaledCounts = new Int32Array(SCALED_FLOAT_MAX_EXPONENT + 2);
 let scaledIntegers = new Float64Array(4096);
@@ -778,13 +822,53 @@ function scaledExponent(value: number): number {
     return value !== 0 || 1 / value > 0 ? 0 : -1;
   }
   if (!Number.isFinite(value)) return -1;
-  const startE = Math.trunc(value) === value ? 0 : 1;
-  for (let e = startE; e <= SCALED_FLOAT_MAX_EXPONENT; e++) {
+  const abs = value < 0 ? -value : value;
+  if (abs > MAX_SAFE_INT || abs < MIN_SCALED_MAGNITUDE) return -1;
+  if (Math.trunc(value) === value) return 0;
+  for (let e = 1; e <= SCALED_FLOAT_MAX_EXPONENT; e++) {
     const power = POWERS_OF_TEN[e] ?? 1;
     const n = Math.round(value * power);
-    if (Number.isSafeInteger(n) && Object.is(n / power, value)) return e;
+    if (n < -MAX_SAFE_INT || n > MAX_SAFE_INT) return -1;
+    if (n / power === value) return e;
   }
   return -1;
+}
+
+function writeUnpatchedScaledFloat(
+  source: Float64Array,
+  rows: number,
+  flags: number,
+  start: number,
+  scratch: PageScratch,
+  low: number,
+  high: number,
+  exponent: number,
+  min: number,
+  max: number,
+): EncodedPage | null {
+  const range = max - min;
+  if (!scaledFloatSafe(min, range)) return null;
+  const width =
+    range === 0 ? 0 : range < 256 ? 1 : range < 65_536 ? 2 : range < 4_294_967_296 ? 4 : 8;
+  if (width === 8) return null;
+  const deltas = align8(rows * width);
+  const length = start + 8 + deltas + 8;
+  if (length >= start + rows * 8) return null;
+  const buffer = scratch.take(length);
+  header(buffer, PageEncoding.scaledFloat, ValueTag.f64, flags, width, rows, exponent);
+  new Float64Array(buffer, start, 1)[0] = min;
+  const at = start + 8;
+  if (width === 1) {
+    const out = new Uint8Array(buffer, at, rows);
+    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+  } else if (width === 2) {
+    const out = new Uint16Array(buffer, at, rows);
+    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+  } else if (width === 4) {
+    const out = new Uint32Array(buffer, at, rows);
+    for (let row = 0; row < rows; row++) out[row] = (source[row] ?? min) - min;
+  }
+  return finish(buffer, length, PageEncoding.scaledFloat, rows, 0, low, high);
 }
 
 /**
@@ -804,30 +888,140 @@ function encodeScaledFloat(
   low: number,
   high: number,
 ): EncodedPage | null {
+  const valid = rows - nulls;
+  const allowed = Math.floor(valid * SCALED_FLOAT_MAX_PATCHES);
   const counts = scaledCounts;
   counts.fill(0);
+  let unrep = 0;
+
   if (validity === null) {
-    for (let row = 0; row < rows; row++) {
+    const probeEnd = Math.min(rows, SCALED_FLOAT_PROBE_ROWS);
+    let maxProbeE = 0;
+    for (let row = 0; row < probeEnd; row++) {
       const value = values[row] ?? 0;
       let e: number;
       if ((value | 0) === value) {
-        e = value !== 0 || 1 / value > 0 ? 0 : SCALED_FLOAT_MAX_EXPONENT + 1;
+        e = value !== 0 || 1 / value > 0 ? 0 : SCALED_FLOAT_UNREP_SLOT;
       } else {
         const se = scaledExponent(value);
-        e = se < 0 ? SCALED_FLOAT_MAX_EXPONENT + 1 : se;
+        e = se < 0 ? SCALED_FLOAT_UNREP_SLOT : se;
+      }
+      if (e === SCALED_FLOAT_UNREP_SLOT) {
+        if (++unrep > allowed) return null;
+      } else if (e > maxProbeE) {
+        maxProbeE = e;
       }
       counts[e] = (counts[e] ?? 0) + 1;
     }
+    // Early exit when the 64-row prefix shows overwhelmingly non-decimal floats.
+    if (rows >= 1024 && unrep > SCALED_FLOAT_PROBE_ROWS >>> 1) return null;
+
+    let scanStart = probeEnd;
+    if (unrep === 0) {
+      if (maxProbeE === 0) {
+        // Speculative fast path: all rows are exact safe integers (reuses low/high from encodeFloatPage).
+        let failRow = -1;
+        for (let row = probeEnd; row < rows; row++) {
+          const value = values[row] ?? 0;
+          if ((value | 0) === value) {
+            if (value === 0 && 1 / value < 0) {
+              failRow = row;
+              break;
+            }
+          } else if (!(Number.isSafeInteger(value) && value !== 0)) {
+            failRow = row;
+            break;
+          }
+        }
+        if (failRow < 0) {
+          return writeUnpatchedScaledFloat(
+            values,
+            rows,
+            flags,
+            start,
+            scratch,
+            low,
+            high,
+            0,
+            low,
+            high,
+          );
+        }
+        counts[0] = failRow;
+        scanStart = failRow;
+      } else if (rows > probeEnd) {
+        // Speculative single-pass path for uniform decimal columns (e.g., 2-decimal currency).
+        const power = POWERS_OF_TEN[maxProbeE] ?? 1;
+        scaledScratchOf(rows);
+        const integers = scaledIntegers;
+        let min = Infinity;
+        let max = -Infinity;
+        let needGuessE = 0;
+        let allFit = true;
+        for (let row = 0; row < rows; row++) {
+          const value = values[row] ?? 0;
+          const n = Math.round(value * power);
+          if (
+            !(n >= -MAX_SAFE_INT && n <= MAX_SAFE_INT && n / power === value) ||
+            (value === 0 && 1 / value < 0)
+          ) {
+            allFit = false;
+            break;
+          }
+          integers[row] = n;
+          if (n < min) min = n;
+          if (n > max) max = n;
+          if (n > -SCALED_INJECTIVE_BOUND && n < SCALED_INJECTIVE_BOUND && n % 10 !== 0) {
+            needGuessE++;
+          }
+        }
+        if (allFit && needGuessE > allowed) {
+          return writeUnpatchedScaledFloat(
+            integers,
+            rows,
+            flags,
+            start,
+            scratch,
+            low,
+            high,
+            maxProbeE,
+            min,
+            max,
+          );
+        }
+      }
+    }
+
+    for (let row = scanStart; row < rows; row++) {
+      const value = values[row] ?? 0;
+      let e: number;
+      if ((value | 0) === value) {
+        e = value !== 0 || 1 / value > 0 ? 0 : SCALED_FLOAT_UNREP_SLOT;
+      } else {
+        const se = scaledExponent(value);
+        e = se < 0 ? SCALED_FLOAT_UNREP_SLOT : se;
+      }
+      if (e === SCALED_FLOAT_UNREP_SLOT && ++unrep > allowed) return null;
+      counts[e] = (counts[e] ?? 0) + 1;
+    }
   } else {
+    let validSeen = 0;
     for (let row = 0; row < rows; row++) {
       if (!isValidAt(validity, row)) continue;
       const e = scaledExponent(values[row] ?? 0);
-      const slot = e < 0 ? SCALED_FLOAT_MAX_EXPONENT + 1 : e;
+      const slot = e < 0 ? SCALED_FLOAT_UNREP_SLOT : e;
+      if (slot === SCALED_FLOAT_UNREP_SLOT && ++unrep > allowed) return null;
       counts[slot] = (counts[slot] ?? 0) + 1;
+      validSeen++;
+      if (
+        validSeen === SCALED_FLOAT_PROBE_ROWS &&
+        valid >= 1024 &&
+        unrep > SCALED_FLOAT_PROBE_ROWS >>> 1
+      ) {
+        return null;
+      }
     }
   }
-  const valid = rows - nulls;
-  const allowed = Math.floor(valid * SCALED_FLOAT_MAX_PATCHES);
   let exponent = -1;
   let covered = 0;
   for (let e = 0; e <= SCALED_FLOAT_MAX_EXPONENT; e++) {
@@ -840,36 +1034,7 @@ function encodeScaledFloat(
   if (exponent < 0) return null;
   // Fast path: all valid rows are exact safe integers with zero patches and no nulls.
   if (validity === null && exponent === 0 && counts[0] === rows) {
-    let min = values[0] ?? 0;
-    let max = min;
-    for (let row = 1; row < rows; row++) {
-      const v = values[row] ?? 0;
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    const range = max - min;
-    if (!scaledFloatSafe(min, range)) return null;
-    const width =
-      range === 0 ? 0 : range < 256 ? 1 : range < 65_536 ? 2 : range < 4_294_967_296 ? 4 : 8;
-    if (width === 8) return null;
-    const deltas = align8(rows * width);
-    const length = start + 8 + deltas + 8;
-    if (length >= start + rows * 8) return null;
-    const buffer = scratch.take(length);
-    header(buffer, PageEncoding.scaledFloat, ValueTag.f64, flags, width, rows, 0);
-    new Float64Array(buffer, start, 1)[0] = min;
-    const at = start + 8;
-    if (width === 1) {
-      const out = new Uint8Array(buffer, at, rows);
-      for (let row = 0; row < rows; row++) out[row] = (values[row] ?? min) - min;
-    } else if (width === 2) {
-      const out = new Uint16Array(buffer, at, rows);
-      for (let row = 0; row < rows; row++) out[row] = (values[row] ?? min) - min;
-    } else if (width === 4) {
-      const out = new Uint32Array(buffer, at, rows);
-      for (let row = 0; row < rows; row++) out[row] = (values[row] ?? min) - min;
-    }
-    return finish(buffer, length, PageEncoding.scaledFloat, rows, nulls, low, high);
+    return writeUnpatchedScaledFloat(values, rows, flags, start, scratch, low, high, 0, low, high);
   }
   const power = POWERS_OF_TEN[exponent] ?? 1;
   scaledScratchOf(rows);
@@ -887,7 +1052,7 @@ function encodeScaledFloat(
         Number.isFinite(value) && (value !== 0 || 1 / value > 0)
           ? Math.round(value * power)
           : Number.NaN;
-      if (!(Number.isSafeInteger(n) && Object.is(n / power, value))) {
+      if (!(n >= -MAX_SAFE_INT && n <= MAX_SAFE_INT && n / power === value)) {
         patched.push(row);
         isPatched[row] = 1;
         if (patched.length > allowed) return null;
@@ -905,7 +1070,7 @@ function encodeScaledFloat(
         Number.isFinite(value) && (value !== 0 || 1 / value > 0)
           ? Math.round(value * power)
           : Number.NaN;
-      if (!(Number.isSafeInteger(n) && Object.is(n / power, value))) {
+      if (!(n >= -MAX_SAFE_INT && n <= MAX_SAFE_INT && n / power === value)) {
         patched.push(row);
         isPatched[row] = 1;
         if (patched.length > allowed) return null;

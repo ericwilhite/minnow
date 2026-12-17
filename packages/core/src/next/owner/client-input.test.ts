@@ -2,10 +2,13 @@
  * Client-side columnar batch packing (`owner/client-input.ts`) and BOM preservation
  * (`exec/batch-input.ts`).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { publicOwner } from "../testing/public-owner.test.fixture.js";
+import { column, INT, tableInput } from "../write/test-support.js";
 import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "./client-input.js";
 import { MinnowDatabase } from "./database.js";
+import { MinnowDatabaseClient } from "./database-client.js";
 
 describe("writeColumns client-side columnar packing", () => {
   it("packs homogeneous numeric, boolean, bigint, and string columns at >= threshold", () => {
@@ -172,9 +175,23 @@ describe("writeColumns client-side columnar packing", () => {
   });
 
   it("handles empty arrays and throws exact errors on malformed inputs", () => {
-    expect(writeColumns([])).toEqual({ names: [], columns: [], rowCount: 0 });
+    expect(writeColumns([])).toEqual({ names: [], columns: [], rowCount: 0, transfer: [] });
     expect(() => writeColumns([{ a: 1 }, { a: 1, b: 2 }])).toThrow("same columns");
     expect(() => writeColumns([{ a: 1, b: 2 }, { a: 1 }])).toThrow("same columns");
+    expect(() => writeColumns([{}, { a: 1 }])).toThrow("same columns");
+    expect(() => writeColumns([{}, null as unknown as Record<string, number>])).toThrow(TypeError);
+    // Shape mismatch later in batch still wins over an earlier undefined cell (fused validation parity).
+    expect(() =>
+      writeColumns(
+        Array.from({ length: COLUMNAR_PACK_THRESHOLD }, (_, i) =>
+          i === 0
+            ? { a: undefined as unknown as number }
+            : i === COLUMNAR_PACK_THRESHOLD - 1
+              ? { a: 1, extra: 2 }
+              : { a: i },
+        ),
+      ),
+    ).toThrow("same columns");
     expect(() =>
       writeColumns(
         Array.from({ length: COLUMNAR_PACK_THRESHOLD }, (_, i) =>
@@ -269,6 +286,301 @@ describe("writeColumns client-side columnar packing", () => {
       expect(check[0]?.len).toBe(1 + "upserted-0".length);
     } finally {
       await db.close();
+    }
+  });
+
+  it("packs plain JS { columns } arrays at >= threshold and lists freshly-allocated buffers in transfer", () => {
+    const n = COLUMNAR_PACK_THRESHOLD + 29;
+    const out = writeColumns({
+      columns: {
+        i32: Array.from({ length: n }, (_, i) => (i % 7 === 0 ? null : i - 20)),
+        f64: Array.from({ length: n }, (_, i) => (i % 5 === 0 ? null : i * 0.25)),
+        i64: Array.from({ length: n }, (_, i) =>
+          i % 11 === 0 ? null : BigInt(i) * 1_000_000_000_000n,
+        ),
+        flag: Array.from({ length: n }, (_, i) => (i % 3 === 0 ? null : i % 2 === 0)),
+        text: Array.from({ length: n }, (_, i) =>
+          i === 0
+            ? "\uFEFFbom"
+            : i % 9 === 0
+              ? null
+              : i % 4 === 0
+                ? `café-🚀-${String(i)}`
+                : `s${String(i)}`,
+        ),
+        allNull: Array.from({ length: n }, () => null),
+        dates: Array.from({ length: n }, (_, i) => new Date(1_700_000_000_000 + i * 1000)),
+        raw: Array.from({ length: n }, (_, i) => Uint8Array.of(i & 0xff)),
+        mixed: Array.from({ length: n }, (_, i) => (i === n - 1 ? "oops" : i)),
+        hugeBig: Array.from({ length: n }, (_, i) => (i === n - 1 ? 10n ** 30n : BigInt(i))),
+      },
+    });
+
+    expect(out.rowCount).toBe(n);
+    expect(out.columns.map((c) => c.kind)).toEqual([
+      "i32",
+      "f64",
+      "i64",
+      "bool",
+      "utf8",
+      "values",
+      "values",
+      "values",
+      "values",
+      "values",
+    ]);
+
+    // Transfer list is deduplicated and contains every freshly-allocated typed buffer.
+    expect(new Set(out.transfer).size).toBe(out.transfer.length);
+    const transferSet = new Set(out.transfer);
+    for (const col of out.columns) {
+      if (col.kind === "values") continue;
+      if (col.kind === "utf8") {
+        expect(transferSet.has(col.bytes.buffer as ArrayBuffer)).toBe(true);
+        expect(transferSet.has(col.offsets.buffer as ArrayBuffer)).toBe(true);
+      } else {
+        expect(transferSet.has(col.values.buffer as ArrayBuffer)).toBe(true);
+      }
+      if (col.validity !== null) {
+        expect(transferSet.has(col.validity.buffer as ArrayBuffer)).toBe(true);
+      }
+    }
+    // 5 packed columns: i32 (2), f64 (2), i64 (2), bool (2), utf8 (3) = 11 fresh buffers.
+    expect(out.transfer).toHaveLength(11);
+
+    // Below threshold stays in `values` form with empty transfer list.
+    const small = writeColumns({
+      columns: { a: [1, 2, 3], b: ["x", "y", "z"] },
+    });
+    expect(small.columns.map((c) => c.kind)).toEqual(["values", "values"]);
+    expect(small.transfer).toEqual([]);
+  });
+
+  it("promotes i32 to f64 in plain JS { columns } without transferring discarded i32 buffers", () => {
+    const specials = [
+      -0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      1.5,
+      2 ** 31,
+    ];
+    for (const special of specials) {
+      const out = writeColumns({
+        columns: {
+          n: Array.from({ length: COLUMNAR_PACK_THRESHOLD }, (_, i) =>
+            i === COLUMNAR_PACK_THRESHOLD - 1 ? special : i,
+          ),
+        },
+      });
+      const col = out.columns[0];
+      expect(col?.kind).toBe("f64");
+      if (col?.kind !== "f64") throw new Error("expected f64");
+      expect(out.transfer).toEqual([col.values.buffer]);
+      const last = col.values[COLUMNAR_PACK_THRESHOLD - 1];
+      if (Number.isNaN(special)) expect(Number.isNaN(last)).toBe(true);
+      else expect(Object.is(last, special)).toBe(true);
+    }
+  });
+
+  it("NEVER includes caller-supplied typed arrays in transfer and keeps them attached after db.insert()", async () => {
+    const n = COLUMNAR_PACK_THRESHOLD + 16;
+    const i32 = Int32Array.from({ length: n }, (_, i) => i + 1);
+    const f64 = Float64Array.from({ length: n }, (_, i) => i * 0.5);
+    const i64 = BigInt64Array.from({ length: n }, (_, i) => BigInt(i) * 10_000_000_000n);
+    const maskedI32 = Int32Array.from({ length: n }, (_, i) => i * 10);
+    const mask = new Uint8Array(Math.ceil(n / 8)).fill(0xff);
+    mask[0] = 0xfe; // row 0 is NULL
+    const rawBlobs = Array.from({ length: n }, (_, i) => Uint8Array.of(i & 0xff, (i + 1) & 0xff));
+    const plainText = Array.from({ length: n }, (_, i) =>
+      i === 0 ? "\uFEFFcol-bom" : `row-${String(i)}`,
+    );
+
+    const prepared = writeColumns({
+      columns: {
+        id: i32,
+        dbl: f64,
+        big: i64,
+        opt: { values: maskedI32, validity: mask },
+        raw: rawBlobs,
+        txt: plainText,
+      },
+    });
+    const transferSet = new Set(prepared.transfer);
+    expect(transferSet.has(i32.buffer)).toBe(false);
+    expect(transferSet.has(f64.buffer)).toBe(false);
+    expect(transferSet.has(i64.buffer)).toBe(false);
+    expect(transferSet.has(maskedI32.buffer)).toBe(false);
+    expect(transferSet.has(mask.buffer)).toBe(false);
+    for (const blob of rawBlobs) {
+      expect(transferSet.has(blob.buffer)).toBe(false);
+    }
+    // Freshly converted Uint32Array validity + freshly packed utf8 bytes/offsets ARE transferable.
+    const optCol = prepared.columns[3];
+    const txtCol = prepared.columns[5];
+    expect(optCol?.kind).toBe("i32");
+    expect(txtCol?.kind).toBe("utf8");
+    if (optCol?.kind !== "i32" || optCol.validity === null || txtCol?.kind !== "utf8") {
+      throw new Error("expected packed columns");
+    }
+    expect(transferSet.has(optCol.validity.buffer as ArrayBuffer)).toBe(true);
+    expect(transferSet.has(txtCol.bytes.buffer as ArrayBuffer)).toBe(true);
+    expect(transferSet.has(txtCol.offsets.buffer as ArrayBuffer)).toBe(true);
+
+    // End-to-end db.insert(): caller buffers stay attached, readable, and isolated from later mutation.
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await owner.core.write((s) =>
+        s.changeCatalog({
+          kind: "createTable",
+          table: tableInput(
+            "caller_bufs",
+            [
+              column("id", INT, false),
+              column("dbl", { kind: "float64" }, true),
+              column("big", { kind: "int64" }, true),
+              column("opt", INT, true),
+              column("raw", { kind: "bytes" }, true),
+              column("txt", { kind: "text" }, true),
+            ],
+            { primaryKey: [0] },
+          ),
+        }),
+      );
+
+      const insertPromise = db.insert("caller_bufs", {
+        columns: {
+          id: i32,
+          dbl: f64,
+          big: i64,
+          opt: { values: maskedI32, validity: mask },
+          raw: rawBlobs,
+          txt: plainText,
+        },
+      });
+
+      // Caller buffers remain attached and readable immediately after issuing insert().
+      expect(i32.byteLength).toBe(n * 4);
+      expect(f64.byteLength).toBe(n * 8);
+      expect(i64.byteLength).toBe(n * 8);
+      expect(maskedI32.byteLength).toBe(n * 4);
+      expect(mask.byteLength).toBe(Math.ceil(n / 8));
+      expect(rawBlobs[0]?.byteLength).toBe(2);
+
+      // Mutating caller buffers right after calling insert() must not affect the submitted write.
+      i32[0] = 999_999;
+      f64[1] = -999.5;
+      i64[1] = -1n;
+      maskedI32[1] = -42;
+      const firstBlob = rawBlobs[0];
+      if (firstBlob !== undefined) firstBlob[0] = 0xaa;
+
+      await insertPromise;
+
+      // Caller buffers remain attached after settlement too.
+      expect(i32.byteLength).toBe(n * 4);
+      expect(i32[0]).toBe(999_999);
+      expect(i32[1]).toBe(2);
+      expect(f64.byteLength).toBe(n * 8);
+      expect(i64.byteLength).toBe(n * 8);
+      expect(maskedI32.byteLength).toBe(n * 4);
+      expect(mask.byteLength).toBe(Math.ceil(n / 8));
+      expect(rawBlobs[0]?.byteLength).toBe(2);
+
+      const rows = (
+        await db.query(
+          "SELECT id, dbl, big, opt, raw, txt, octet_length(txt) AS txt_bytes FROM caller_bufs WHERE id IN (1, 2) ORDER BY id",
+        )
+      ).rows();
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.id).toBe(1);
+      expect(rows[0]?.opt).toBeNull();
+      expect(Array.from(rows[0]?.raw as Uint8Array)).toEqual([0, 1]);
+      expect(rows[0]?.txt).toBe("\uFEFFcol-bom");
+      expect(rows[0]?.txt_bytes).toBe(3 + "col-bom".length);
+      expect(rows[1]?.id).toBe(2);
+      expect(rows[1]?.dbl).toBe(0.5);
+      expect(rows[1]?.big).toBe(10_000_000_000n);
+      expect(rows[1]?.opt).toBe(10);
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  });
+
+  it("forwards transfer list on port.postMessage and replays cleanly across reconnect", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const postSpy = vi.spyOn(owner.channel.port1, "postMessage");
+    try {
+      await db.execute(
+        "CREATE TABLE xfer_t (id INT PRIMARY KEY, label TEXT, score DOUBLE PRECISION)",
+      );
+      const n = COLUMNAR_PACK_THRESHOLD + 8;
+      await db.insert("xfer_t", {
+        columns: {
+          id: Array.from({ length: n }, (_, i) => i + 1),
+          label: Array.from({ length: n }, (_, i) => `item-${String(i)}`),
+          score: Array.from({ length: n }, (_, i) => i * 0.25),
+        },
+      });
+      const writeCall = postSpy.mock.calls.find(
+        ([msg]) => typeof msg === "object" && msg !== null && (msg as { t?: string }).t === "write",
+      );
+      expect(writeCall).toBeDefined();
+      const transferArg = writeCall?.[1];
+      expect(Array.isArray(transferArg)).toBe(true);
+      // 4 fresh buffers: id (i32), label (bytes + offsets), score (f64)
+      expect((transferArg as Transferable[]).length).toBe(4);
+      expect((await db.query("SELECT COUNT(*) AS c FROM xfer_t")).rows()[0]?.c).toBe(n);
+
+      // Drop the `done` reply of a transferred write, reconnect, and verify ledger replay (no DataCloneError).
+      let resolveDropped!: () => void;
+      const dropped = new Promise<void>((r) => {
+        resolveDropped = r;
+      });
+      const origPort2Post = owner.channel.port2.postMessage.bind(owner.channel.port2);
+      let dropNext = true;
+      owner.channel.port2.postMessage = (
+        message: unknown,
+        options?: Transferable[] | StructuredSerializeOptions,
+      ) => {
+        const m = message as { t?: string; summary?: { command?: string } };
+        if (dropNext && m.t === "done" && m.summary?.command === "INSERT") {
+          dropNext = false;
+          resolveDropped();
+          return;
+        }
+        if (Array.isArray(options)) origPort2Post(message, options);
+        else origPort2Post(message, options);
+      };
+
+      const retryPromise = db.insert(
+        "xfer_t",
+        Array.from({ length: n }, (_, i) => ({
+          id: n + i + 1,
+          label: `retry-${String(i)}`,
+          score: i * 0.5,
+        })),
+      );
+      await dropped;
+      const ch2 = new MessageChannel();
+      try {
+        owner.server.accept(ch2.port2);
+        await owner.client.reconnect(ch2.port1);
+        const res = await retryPromise;
+        expect(res.replayed).toBe(true);
+        expect(res.affectedRows).toBe(n);
+        expect((await db.query("SELECT COUNT(*) AS c FROM xfer_t")).rows()[0]?.c).toBe(n * 2);
+      } finally {
+        ch2.port1.close();
+        ch2.port2.close();
+      }
+    } finally {
+      postSpy.mockRestore();
+      await db.close();
+      await owner.close();
     }
   });
 });
