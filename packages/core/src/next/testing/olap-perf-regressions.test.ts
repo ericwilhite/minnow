@@ -19,6 +19,7 @@ import { BuildTextDict } from "../exec/join-text-dict.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import {
+  BOOL,
   F64,
   I32,
   I64,
@@ -29,7 +30,14 @@ import {
   texts,
   valueAt,
 } from "../exec/kernels/test-support.js";
-import { newDictionaryId, type Batch, type DictionaryVector } from "../vector/vector.js";
+import type { ScalarExpr } from "../ir/ir.js";
+import {
+  newDictionaryId,
+  type Batch,
+  type DictionaryVector,
+  type FlatVector,
+  type Selection,
+} from "../vector/vector.js";
 import type { Operator, PushResult } from "../exec/pipeline.js";
 import { Slice } from "../exec/slices.js";
 
@@ -1377,5 +1385,623 @@ describe("OLAP execution optimizations", () => {
       table.close();
     }
     expect(charge.held).toBe(0);
+  });
+
+  it("pre-filters inner hash join residual pairs before gathering across all ops, types, NULLs, NaN/-0, compound AND, self-join, and spill", async () => {
+    const floatOrder = (x: number, y: number): number => {
+      if (Number.isNaN(x)) return Number.isNaN(y) ? 0 : 1;
+      if (Number.isNaN(y)) return -1;
+      return x < y ? -1 : x > y ? 1 : 0;
+    };
+    const cmpVal = (
+      cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
+      x: number | bigint,
+      y: number | bigint,
+      floating: boolean,
+    ): boolean => {
+      const ord = floating ? floatOrder(Number(x), Number(y)) : x < y ? -1 : x > y ? 1 : 0;
+      switch (cmp) {
+        case "=":
+          return ord === 0;
+        case "<>":
+          return ord !== 0;
+        case "<":
+          return ord < 0;
+        case "<=":
+          return ord <= 0;
+        case ">":
+          return ord > 0;
+        case ">=":
+          return ord >= 0;
+      }
+    };
+    const colExpr = (index: number, type: typeof I32): ScalarExpr => ({
+      op: "column",
+      index,
+      type,
+    });
+    const litExpr = (value: FlatVector): ScalarExpr => ({
+      op: "literal",
+      value,
+      type: value.type,
+    });
+    const cmpExpr = (
+      cmp: "=" | "<>" | "<" | "<=" | ">" | ">=",
+      left: ScalarExpr,
+      right: ScalarExpr,
+    ): ScalarExpr => ({
+      op: "compare",
+      cmp,
+      left,
+      right,
+      collation: null,
+      type: BOOL,
+    });
+    const makeSafeI64 = (vals: ReadonlyArray<number | null>): FlatVector => {
+      const n = vals.length;
+      const arr = new Float64Array(n);
+      let validity: Uint32Array | null = null;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v === null || v === undefined) {
+          validity ??= new Uint32Array((n + 31) >>> 5).fill(0xffff_ffff);
+          validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        } else {
+          arr[i] = v;
+        }
+      }
+      return {
+        form: "flat",
+        type: I64,
+        length: n,
+        validity,
+        data: { layout: "int64", values: { repr: "safe", values: arr } },
+      };
+    };
+
+    const runPreFilterJoin = async (opts: {
+      kind: "inner" | "left";
+      probeTypes: HashJoinSpec["probeTypes"];
+      buildTypes: HashJoinSpec["buildTypes"];
+      probeBatches: readonly Batch[];
+      buildBatches: readonly Batch[];
+      expr: ScalarExpr;
+      fallbackPred: (batch: Batch, row: number) => boolean;
+      capBytes?: number | "tight";
+    }) => {
+      let filterCalls = 0;
+      const spec: HashJoinSpec = {
+        kind: opts.kind,
+        probeTypes: opts.probeTypes,
+        buildTypes: opts.buildTypes,
+        probeKeys: [0],
+        buildKeys: [0],
+        nullSafe: [false],
+        residual: {
+          expr: opts.expr,
+          filter(batch: Batch, out: Selection): Selection {
+            filterCalls++;
+            const sel = batch.selection;
+            const n = sel === null ? batch.length : sel.count;
+            let count = 0;
+            for (let k = 0; k < n; k++) {
+              const row = sel === null ? k : (sel.rows[k] ?? 0);
+              if (opts.fallbackPred(batch, row)) out.rows[count++] = row;
+            }
+            out.count = count;
+            return out;
+          },
+        },
+        publishes: [],
+      };
+      const min = hashJoinMinimumBytes(spec);
+      const cap =
+        opts.capBytes === "tight"
+          ? min + 1024 * 1024
+          : (opts.capBytes ?? Math.max(min + (8 << 20), 32 << 20));
+      const gov = new Governor(cap);
+      const spill = new MemorySpillService();
+      const grant = await gov.admit({
+        label: "prefilter-test",
+        minimumBytes: min,
+        spillable: true,
+      });
+      const rows: unknown[][] = [];
+      const sink: Operator = {
+        push(batch: Batch): PushResult {
+          const sel = batch.selection;
+          const count = sel === null ? batch.length : sel.count;
+          for (let k = 0; k < count; k++) {
+            const row = sel === null ? k : (sel.rows[k] ?? 0);
+            rows.push(batch.columns.map((c) => valueAt(c, row)));
+          }
+          return "ready";
+        },
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const join = new HashJoin(spec, { grant, spill, queryId: 1 });
+      try {
+        for (const b of opts.buildBatches) {
+          if (join.build.push(b) === "blocked") await join.build.ready();
+        }
+        await join.build.finish();
+        const probe = join.probe(sink);
+        for (const p of opts.probeBatches) {
+          if (probe.push(p) === "blocked") await probe.ready();
+        }
+        await probe.finish();
+        return { rows, filterCalls, spilledBytes: join.profile.spilledBytes };
+      } finally {
+        await join.closed;
+        grant.close();
+        expect(gov.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+    };
+
+    const normalizeKey = (r: readonly unknown[]): string =>
+      r
+        .map((v) =>
+          v === null
+            ? "NULL"
+            : typeof v === "number" && Number.isNaN(v)
+              ? "NaN"
+              : typeof v === "number" && Object.is(v, -0)
+                ? "-0"
+                : typeof v === "number" || typeof v === "bigint" || typeof v === "string"
+                  ? String(v)
+                  : JSON.stringify(v),
+        )
+        .join("|");
+
+    // 1. All 6 ops on f64 including NaN, -0, +0, ±Infinity, and NULLs (both probe & build).
+    const fVals: ReadonlyArray<number | null> = [-Infinity, -5, -0, 0, 5, Infinity, NaN, null];
+    const fKeys = fVals.map(() => 1);
+    const fBatch: Batch = {
+      length: fVals.length,
+      columns: [numbers(I32, fKeys), numbers(F64, fVals)],
+      selection: null,
+    };
+    for (const cmp of ["=", "<>", "<", "<=", ">", ">="] as const) {
+      const expr = cmpExpr(cmp, colExpr(1, F64), colExpr(3, F64));
+      const res = await runPreFilterJoin({
+        kind: "inner",
+        probeTypes: [I32, F64],
+        buildTypes: [I32, F64],
+        probeBatches: [fBatch],
+        buildBatches: [fBatch],
+        expr,
+        fallbackPred: (b, r) => {
+          const c1 = b.columns[1];
+          const c3 = b.columns[3];
+          const x = c1 !== undefined ? (valueAt(c1, r) as number | null) : null;
+          const y = c3 !== undefined ? (valueAt(c3, r) as number | null) : null;
+          return x !== null && y !== null && cmpVal(cmp, x, y, true);
+        },
+      });
+      expect(res.filterCalls).toBe(0);
+      const expected: unknown[][] = [];
+      for (const x of fVals) {
+        for (const y of fVals) {
+          if (x !== null && y !== null && cmpVal(cmp, x, y, true)) expected.push([1, x, 1, y]);
+        }
+      }
+      expect(res.rows.map(normalizeKey).sort()).toEqual(expected.map(normalizeKey).sort());
+    }
+
+    // 2. Non-inner (LEFT) join MUST NOT pre-filter (filterCalls > 0) and preserves unmatched rows.
+    {
+      const leftRes = await runPreFilterJoin({
+        kind: "left",
+        probeTypes: [I32, F64],
+        buildTypes: [I32, F64],
+        probeBatches: [
+          {
+            length: 3,
+            columns: [numbers(I32, [1, 1, 2]), numbers(F64, [10, 1, 5])],
+            selection: null,
+          },
+        ],
+        buildBatches: [
+          { length: 2, columns: [numbers(I32, [1, 1]), numbers(F64, [5, 8])], selection: null },
+        ],
+        expr: cmpExpr("<", colExpr(1, F64), colExpr(3, F64)),
+        fallbackPred: (b, r) => {
+          const c1 = b.columns[1];
+          const c3 = b.columns[3];
+          const x = c1 !== undefined ? (valueAt(c1, r) as number | null) : null;
+          const y = c3 !== undefined ? (valueAt(c3, r) as number | null) : null;
+          return x !== null && y !== null && x < y;
+        },
+      });
+      expect(leftRes.filterCalls).toBeGreaterThan(0);
+      expect(leftRes.rows.map(normalizeKey).sort()).toEqual(
+        [
+          [1, 1, 1, 5],
+          [1, 1, 1, 8],
+          [1, 10, null, null],
+          [2, 5, null, null],
+        ]
+          .map(normalizeKey)
+          .sort(),
+      );
+    }
+
+    // 3. Compound AND across i32 & safe int64: (build.v > probe.v) AND (probe.v >= 2) AND (build.ts <= 500)
+    {
+      const pKeys = [1, 1, 1, 1, 2, 2];
+      const pI32: Array<number | null> = [1, 2, 5, null, 3, 4];
+      const pTs: Array<number | null> = [100, 200, 300, 400, 500, 600];
+      const bKeys = [1, 1, 1, 1, 2, 2];
+      const bI32: Array<number | null> = [2, 4, 6, null, 4, 3];
+      const bTs: Array<number | null> = [200, 400, 600, 100, 500, 300];
+      const compoundExpr: ScalarExpr = {
+        op: "and",
+        type: BOOL,
+        args: [
+          cmpExpr(">", colExpr(4, I32), colExpr(1, I32)), // build.v > probe.v
+          cmpExpr(">=", colExpr(1, I32), litExpr(numbers(I32, [2]))), // probe.v >= 2
+          cmpExpr("<=", colExpr(5, I64), litExpr(makeSafeI64([500]))), // build.ts <= 500
+        ],
+      };
+      const res = await runPreFilterJoin({
+        kind: "inner",
+        probeTypes: [I32, I32, I64],
+        buildTypes: [I32, I32, I64],
+        probeBatches: [
+          {
+            length: pKeys.length,
+            columns: [numbers(I32, pKeys), numbers(I32, pI32), makeSafeI64(pTs)],
+            selection: null,
+          },
+        ],
+        buildBatches: [
+          {
+            length: bKeys.length,
+            columns: [numbers(I32, bKeys), numbers(I32, bI32), makeSafeI64(bTs)],
+            selection: null,
+          },
+        ],
+        expr: compoundExpr,
+        fallbackPred: () => {
+          throw new Error("should not call fallback filter");
+        },
+      });
+      expect(res.filterCalls).toBe(0);
+      const expected: unknown[][] = [];
+      for (let i = 0; i < pKeys.length; i++) {
+        for (let j = 0; j < bKeys.length; j++) {
+          if (pKeys[i] !== bKeys[j]) continue;
+          const pv = pI32[i] ?? null;
+          const bv = bI32[j] ?? null;
+          const bt = bTs[j] ?? null;
+          const pt = pTs[i] ?? 0;
+          if (pv !== null && bv !== null && bt !== null && bv > pv && pv >= 2 && bt <= 500) {
+            expected.push([pKeys[i], pv, BigInt(pt), bKeys[j], bv, BigInt(bt)]);
+          }
+        }
+      }
+      expect(res.rows.map(normalizeKey).sort()).toEqual(expected.map(normalizeKey).sort());
+    }
+
+    // 4. Self-join `a.product_id < b.product_id` (exercises fused chain-walk pre-filter) + spilled join!
+    {
+      const nOrders = 600;
+      const itemsPerOrder = 4;
+      const total = nOrders * itemsPerOrder;
+      const orderIds = new Array<number>(total);
+      const prodIds = new Array<number>(total);
+      const payloads = new Array<string>(total);
+      for (let o = 0; o < nOrders; o++) {
+        for (let s = 0; s < itemsPerOrder; s++) {
+          const idx = o * itemsPerOrder + s;
+          orderIds[idx] = o + 1;
+          prodIds[idx] = ((o * 13 + s * 7) % 50) + 1;
+          payloads[idx] = `P_${String(idx).padStart(4, "0")}_${"z".repeat(900)}`;
+        }
+      }
+      const makeBatches = (): Batch[] => {
+        const out: Batch[] = [];
+        for (let start = 0; start < total; start += 600) {
+          const end = Math.min(total, start + 600);
+          out.push({
+            length: end - start,
+            columns: [
+              numbers(F64, orderIds.slice(start, end)),
+              numbers(F64, prodIds.slice(start, end)),
+              texts(payloads.slice(start, end)),
+            ],
+            selection: null,
+          });
+        }
+        return out;
+      };
+      const expectedPairs: string[] = [];
+      for (let o = 0; o < nOrders; o++) {
+        const base = o * itemsPerOrder;
+        for (let a = 0; a < itemsPerOrder; a++) {
+          for (let b = 0; b < itemsPerOrder; b++) {
+            const pa = prodIds[base + a] ?? 0;
+            const pb = prodIds[base + b] ?? 0;
+            if (pa < pb) expectedPairs.push(`${String(o + 1)}:${String(pa)}:${String(pb)}`);
+          }
+        }
+      }
+      const selfExpr = cmpExpr("<", colExpr(1, F64), colExpr(4, F64));
+
+      // Resident run
+      const resident = await runPreFilterJoin({
+        kind: "inner",
+        probeTypes: [F64, F64, TEXT],
+        buildTypes: [F64, F64, TEXT],
+        probeBatches: makeBatches(),
+        buildBatches: makeBatches(),
+        expr: selfExpr,
+        fallbackPred: () => {
+          throw new Error("should not call fallback filter");
+        },
+      });
+      expect(resident.filterCalls).toBe(0);
+      expect(resident.spilledBytes).toBe(0);
+      expect(
+        resident.rows.map((r) => `${String(r[0])}:${String(r[1])}:${String(r[4])}`).sort(),
+      ).toEqual(expectedPairs.sort());
+
+      // Spilled run (tight cap forces partitioning!)
+      const spilled = await runPreFilterJoin({
+        kind: "inner",
+        probeTypes: [F64, F64, TEXT],
+        buildTypes: [F64, F64, TEXT],
+        probeBatches: makeBatches(),
+        buildBatches: makeBatches(),
+        expr: selfExpr,
+        fallbackPred: () => {
+          throw new Error("should not call fallback filter");
+        },
+        capBytes: "tight",
+      });
+      expect(spilled.filterCalls).toBe(0);
+      expect(spilled.spilledBytes).toBeGreaterThan(0);
+      expect(
+        spilled.rows.map((r) => `${String(r[0])}:${String(r[1])}:${String(r[4])}`).sort(),
+      ).toEqual(expectedPairs.sort());
+    }
+
+    // 5. Fallback cleanly on wide BigInt64Array probe column (cannot use safe int64 pre-filter).
+    {
+      const wideArr = new BigInt64Array([9007199254740993n, 9007199254740995n]);
+      const probeWide: Batch = {
+        length: 2,
+        columns: [
+          numbers(I32, [1, 1]),
+          {
+            form: "flat",
+            type: I64,
+            length: 2,
+            validity: null,
+            data: { layout: "int64", values: { repr: "int64", values: wideArr } },
+          },
+        ],
+        selection: null,
+      };
+      const buildSafe: Batch = {
+        length: 1,
+        columns: [numbers(I32, [1]), makeSafeI64([100])],
+        selection: null,
+      };
+      const res = await runPreFilterJoin({
+        kind: "inner",
+        probeTypes: [I32, I64],
+        buildTypes: [I32, I64],
+        probeBatches: [probeWide],
+        buildBatches: [buildSafe],
+        expr: cmpExpr(">", colExpr(1, I64), colExpr(3, I64)),
+        fallbackPred: (b, r) => {
+          const c1 = b.columns[1];
+          const c3 = b.columns[3];
+          const x = c1 !== undefined ? (valueAt(c1, r) as bigint | null) : null;
+          const y = c3 !== undefined ? (valueAt(c3, r) as bigint | null) : null;
+          return x !== null && y !== null && x > y;
+        },
+      });
+      expect(res.filterCalls).toBeGreaterThan(0);
+      expect(res.rows).toHaveLength(2);
+    }
+  });
+
+  it("emits DictionaryVector for >40,000-row low-cardinality build text (flat & multi-dict capture) and guards mostly-unique large builds", async () => {
+    const N = 45_000;
+    const tiers = ["bronze", "silver", "gold", "platinum"];
+
+    const runLargeBuildJoin = async (useMultiDictInput: boolean) => {
+      const gov = new Governor(64 << 20);
+      const spill = new MemorySpillService();
+      const spec: HashJoinSpec = {
+        kind: "inner",
+        probeTypes: [F64],
+        buildTypes: [F64, TEXT],
+        probeKeys: [0],
+        buildKeys: [0],
+        nullSafe: [false],
+        residual: null,
+        publishes: [],
+      };
+      const grant = await gov.admit({
+        label: "large-build-dict",
+        minimumBytes: hashJoinMinimumBytes(spec),
+        spillable: true,
+      });
+      const forms = new Set<string>();
+      const dictIds = new Set<number | symbol>();
+      let matched = 0;
+      let nulls = 0;
+      const sink: Operator = {
+        push(batch: Batch): PushResult {
+          const sel = batch.selection;
+          const count = sel === null ? batch.length : sel.count;
+          const pkCol = batch.columns[0];
+          const tierCol = batch.columns[2];
+          if (pkCol === undefined || tierCol === undefined) return "ready";
+          if (count > 0) {
+            forms.add(tierCol.form);
+            if (tierCol.form === "dictionary") dictIds.add(tierCol.dictionaryId);
+          }
+          for (let k = 0; k < count; k++) {
+            const row = sel === null ? k : (sel.rows[k] ?? 0);
+            const id = valueAt(pkCol, row) as number;
+            const got = valueAt(tierCol, row) as string | null;
+            const exp = id % 25 === 0 ? null : (tiers[id % tiers.length] ?? null);
+            expect(got).toBe(exp);
+            if (got === null) nulls++;
+            matched++;
+          }
+          return "ready";
+        },
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const join = new HashJoin(spec, { grant, spill, queryId: 1 });
+      try {
+        const chunk = 2048;
+        let groupIdx = 0;
+        for (let s = 0; s < N; s += chunk) {
+          const len = Math.min(chunk, N - s);
+          const ids = Array.from({ length: len }, (_, i) => s + i + 1);
+          let tierVec;
+          if (useMultiDictInput) {
+            // Rotate dictionary order and mint a fresh dictionaryId per batch (simulates flushed row groups).
+            const rot = groupIdx % tiers.length;
+            const rotated = tiers.map((_, idx) => tiers[(idx + rot) % tiers.length] ?? "");
+            const codes = new Array<number>(len);
+            const nullRows: number[] = [];
+            for (let i = 0; i < len; i++) {
+              const id = ids[i] ?? 0;
+              if (id % 25 === 0) {
+                codes[i] = 0;
+                nullRows.push(i);
+              } else {
+                const orig = id % tiers.length;
+                codes[i] = (orig - rot + tiers.length) % tiers.length;
+              }
+            }
+            tierVec = makeDict(rotated, codes, nullRows);
+          } else {
+            tierVec = texts(
+              ids.map((id) => (id % 25 === 0 ? null : (tiers[id % tiers.length] ?? null))),
+            );
+          }
+          groupIdx++;
+          const batch: Batch = {
+            length: len,
+            columns: [numbers(F64, ids), tierVec],
+            selection: null,
+          };
+          if (join.build.push(batch) === "blocked") await join.build.ready();
+        }
+        await join.build.finish();
+
+        const probe = join.probe(sink);
+        const probeIds = Array.from({ length: 4000 }, (_, i) => ((i * 11) % N) + 1);
+        for (let s = 0; s < probeIds.length; s += 2000) {
+          const sliceIds = probeIds.slice(s, s + 2000);
+          if (
+            probe.push({
+              length: sliceIds.length,
+              columns: [numbers(F64, sliceIds)],
+              selection: null,
+            }) === "blocked"
+          ) {
+            await probe.ready();
+          }
+        }
+        await probe.finish();
+      } finally {
+        await join.closed;
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+      expect(matched).toBe(4000);
+      expect(nulls).toBeGreaterThan(0);
+      expect(forms).toEqual(new Set(["dictionary"]));
+      expect(dictIds.size).toBe(1);
+    };
+
+    // 1. Flat 45,000-row build -> BuildTextDict.buildJob emits DictionaryVector.
+    await runLargeBuildJoin(false);
+    // 2. Multi-dictionary 45,000-row build -> BuildDictCapture remaps across row groups into 1 DictionaryVector.
+    await runLargeBuildJoin(true);
+
+    // 3. High-cardinality >32,768-row buildStoreDictJob ratio guard:
+    //    - Mostly-unique 40,000-row column bails out early with 0 leaked bytes.
+    //    - Medium-cardinality (1,000 distinct across 40,000 rows, <=50% unique, <=2 MiB) succeeds.
+    {
+      const storeCharge = memoryCharge();
+      const uniqueStore = new ColumnStore([TEXT], storeCharge);
+      const medStore = new ColumnStore([TEXT], storeCharge);
+      try {
+        const rows = 40_000;
+        for (let s = 0; s < rows; s += 2000) {
+          const uVals = Array.from({ length: 2000 }, (_, i) => `u${String(s + i)}`);
+          const mVals = Array.from({ length: 2000 }, (_, i) => `m${String((s + i) % 1000)}`);
+          uniqueStore.append([texts(uVals)], null, 0, 2000);
+          medStore.append([texts(mVals)], null, 0, 2000);
+        }
+
+        const c1 = memoryCharge();
+        const g1 = BuildTextDict.buildStoreDictJob(uniqueStore, 0, TEXT, c1, new Slice(Infinity));
+        let step1 = g1.next();
+        while (!step1.done) step1 = g1.next();
+        expect(step1.value).toBeNull();
+        expect(c1.held).toBe(0);
+
+        const c2 = memoryCharge();
+        const g2 = BuildTextDict.buildStoreDictJob(medStore, 0, TEXT, c2, new Slice(Infinity));
+        let step2 = g2.next();
+        while (!step2.done) step2 = g2.next();
+        expect(step2.value).not.toBeNull();
+        expect(step2.value?.vector.length).toBe(1000);
+        step2.value?.close();
+        expect(c2.held).toBe(0);
+
+        // Charge refusal on >32,768-row low-cardinality buildJob unwinds cleanly to 0 held bytes.
+        let held = 0;
+        const tight = {
+          allocate(bytes: number) {
+            if (held + bytes > 64 * 1024) return false;
+            held += bytes;
+            return true;
+          },
+          free(bytes: number) {
+            held -= bytes;
+          },
+        };
+        const lowStore = new ColumnStore([TEXT], storeCharge);
+        try {
+          for (let s = 0; s < rows; s += 2000) {
+            lowStore.append(
+              [texts(Array.from({ length: 2000 }, (_, i) => tiers[i % tiers.length] ?? ""))],
+              null,
+              0,
+              2000,
+            );
+          }
+          const g3 = BuildTextDict.buildJob(lowStore, 0, TEXT, tight, new Slice(Infinity));
+          let step3 = g3.next();
+          while (!step3.done) step3 = g3.next();
+          expect(step3.value).toBeNull();
+          expect(held).toBe(0);
+        } finally {
+          lowStore.close();
+        }
+      } finally {
+        uniqueStore.close();
+        medStore.close();
+      }
+      expect(storeCharge.held).toBe(0);
+    }
   });
 });

@@ -33,8 +33,10 @@ const DICT_SLOTS = 1024;
 const DICT_MASK = DICT_SLOTS - 1;
 /** Maximum distinct UTF-8 bytes in a synthesized join text dictionary. */
 export const MAX_JOIN_DICT_BYTES = 32 * 1024;
-/** Resident build-side row limit for attempting build-side text dictionary encoding. */
-export const MAX_BUILD_DICT_ROWS = 32_768;
+/** Safety ceiling on resident build-side rows for build-side text dictionary encoding (budget-gated via ByteCharge). */
+export const MAX_BUILD_DICT_ROWS = 512_000;
+/** Build-side row threshold above which `buildStoreDictJob` requires <=50% distinct ratio to pay off. */
+const STORE_DICT_RATIO_GUARD_ROWS = 32_768;
 /** Maximum total UTF-8 bytes in a high-cardinality build-store-backed text dictionary. */
 export const MAX_STORE_DICT_BYTES = 2 * 1024 * 1024;
 
@@ -148,13 +150,17 @@ export class BuildTextDict {
     const rows = store.rows;
     if (rows === 0 || rows > MAX_BUILD_DICT_ROWS || type.kind !== "text") return null;
 
-    // Charge working buffers up front: rowToCode + hash slots + offsets + output scratch + initial bytes.
+    // Charge small working buffers up front; defer the `rows * 4` rowToCode allocation until
+    // chunk 0 stays within MAX_JOIN_DICT_ENTRIES / MAX_JOIN_DICT_BYTES so high-cardinality
+    // large builds bail out after <=513 rows without allocating or charging rowToCode.
     const rowBytes = rows * 4;
     const slotBytes = DICT_SLOTS * 4;
     const offBytes = (MAX_JOIN_DICT_ENTRIES + 1) * 4;
     const outBytes = BATCH_ROWS * 4 + VALIDITY_WORDS * 4;
     let bufCap = 4096;
-    let charged = rowBytes + slotBytes + offBytes + outBytes + bufCap;
+    const deferRowToCode =
+      store.chunkCount > 1 && rows > BATCH_ROWS && store.chunk(column, 0).length <= BATCH_ROWS;
+    let charged = (deferRowToCode ? 0 : rowBytes) + slotBytes + offBytes + outBytes + bufCap;
     if (!charge.allocate(charged)) return null;
 
     const cleanup = (): null => {
@@ -165,7 +171,8 @@ export class BuildTextDict {
       return null;
     };
 
-    const rowToCode = new Int32Array(rows);
+    const outCodes = new Int32Array(BATCH_ROWS);
+    let rowToCode: Int32Array = deferRowToCode ? EMPTY_I32 : new Int32Array(rows);
     const slots = new Int32Array(DICT_SLOTS).fill(-1);
     const offsets = new Int32Array(MAX_JOIN_DICT_ENTRIES + 1);
     let bytes = new Uint8Array(bufCap);
@@ -184,10 +191,12 @@ export class BuildTextDict {
       const validity = vec.validity;
       const len = vec.length;
       const base = k * chunkRows;
+      const dstCodes = deferRowToCode && k === 0 ? outCodes : rowToCode;
+      const dstBase = deferRowToCode && k === 0 ? 0 : base;
 
       for (let i = 0; i < len; i++) {
         if (validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
-          rowToCode[base + i] = -1;
+          dstCodes[dstBase + i] = -1;
           hasNulls = true;
           continue;
         }
@@ -237,7 +246,13 @@ export class BuildTextDict {
           }
           s = (s + 1) & DICT_MASK;
         }
-        rowToCode[base + i] = code;
+        dstCodes[dstBase + i] = code;
+      }
+      if (deferRowToCode && k === 0) {
+        if (!charge.allocate(rowBytes)) return cleanup();
+        charged += rowBytes;
+        rowToCode = new Int32Array(rows);
+        rowToCode.set(outCodes.subarray(0, len), 0);
       }
       if (k + 1 < store.chunkCount && slice.due()) yield;
     }
@@ -269,7 +284,6 @@ export class BuildTextDict {
       validity: null,
       data: { layout: "varlen", bytes: finalBytes, offsets: finalOffsets },
     };
-    const outCodes = new Int32Array(BATCH_ROWS);
     const outValidity = new Uint32Array(VALIDITY_WORDS);
     return new BuildTextDict(
       type,
@@ -383,10 +397,21 @@ export class BuildTextDict {
 
     // General path: multi-chunk resident store, or single chunk with NULLs/duplicates.
     // Deduplicate once into a single contiguous non-null distinct FlatVector.
+    // For large builds (> STORE_DICT_RATIO_GUARD_ROWS), require <=50% distinct ratio so
+    // mostly-unique huge tables abort early instead of wasting build CPU and hash-table memory.
+    const enforceRatio = rows > STORE_DICT_RATIO_GUARD_ROWS;
+    const maxDistinct = enforceRatio ? rows >>> 1 : rows;
+    let genSlotCount = slotCount;
+    if (enforceRatio) {
+      genSlotCount = 16;
+      while (genSlotCount < maxDistinct * 2) genSlotCount *= 2;
+    }
+    const genSlotMask = genSlotCount - 1;
+    const genSlotBytes = genSlotCount * 4;
     const rowBytes = rows * 4;
-    const offBytes = (rows + 1) * 4;
+    const offBytes = (maxDistinct + 1) * 4;
     const bufCap = totalBytes;
-    let charged = rowBytes + slotBytes + offBytes + outBytes + bufCap;
+    let charged = rowBytes + genSlotBytes + offBytes + outBytes + bufCap;
     if (!charge.allocate(charged)) return null;
 
     const cleanup = (): null => {
@@ -398,12 +423,13 @@ export class BuildTextDict {
     };
 
     const rowToCode = new Int32Array(rows);
-    const slots = new Int32Array(slotCount).fill(-1);
-    const offsets = new Int32Array(rows + 1);
+    const slots = new Int32Array(genSlotCount).fill(-1);
+    const offsets = new Int32Array(maxDistinct + 1);
     const bytes = new Uint8Array(bufCap);
     const dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let size = 0;
     let used = 0;
+    let nonNullProcessed = 0;
     let hasNulls = false;
     let identity = true;
 
@@ -425,15 +451,16 @@ export class BuildTextDict {
           identity = false;
           continue;
         }
+        nonNullProcessed++;
         const from = srcOffsets[i] ?? 0;
         const to = srcOffsets[i + 1] ?? 0;
         const vLen = to - from;
-        let s = hashWordSlice(srcBytes, srcView, from, to) & slotMask;
+        let s = hashWordSlice(srcBytes, srcView, from, to) & genSlotMask;
         let code: number;
         for (;;) {
           const cand = slots[s] ?? -1;
           if (cand < 0) {
-            if (used + vLen > bufCap) return cleanup();
+            if (size >= maxDistinct || used + vLen > bufCap) return cleanup();
             code = size++;
             slots[s] = code;
             let b = 0;
@@ -454,16 +481,20 @@ export class BuildTextDict {
             identity = false;
             break;
           }
-          s = (s + 1) & slotMask;
+          s = (s + 1) & genSlotMask;
         }
         rowToCode[base + i] = code;
+      }
+      // Early bailout on large builds when the first >=4,096 non-null rows are mostly unique.
+      if (enforceRatio && nonNullProcessed >= 4096 && size * 2 > nonNullProcessed) {
+        return cleanup();
       }
       if (k + 1 < chunkCount && slice.due()) yield;
     }
 
     // Release temporary hash slots now that build is finished.
-    charge.free(slotBytes);
-    charged -= slotBytes;
+    charge.free(genSlotBytes);
+    charged -= genSlotBytes;
 
     if (size === 0) return cleanup();
 
@@ -514,9 +545,10 @@ export class BuildTextDict {
   gatherPairs(pairBuild: Int32Array, count: number): DictionaryVector {
     const rowToCode = this.rowToCode;
     const outCodes = this.#outCodes;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     if (rowToCode === null) {
       for (let i = 0; i < count; i++) {
-        outCodes[i] = pairBuild[i] ?? 0;
+        outCodes[i] = pairBuild[i] as number;
       }
       return {
         form: "dictionary",
@@ -530,7 +562,7 @@ export class BuildTextDict {
     }
     if (!this.hasNulls) {
       for (let i = 0; i < count; i++) {
-        outCodes[i] = rowToCode[pairBuild[i] ?? 0] ?? 0;
+        outCodes[i] = rowToCode[pairBuild[i] as number] as number;
       }
       return {
         form: "dictionary",
@@ -542,6 +574,7 @@ export class BuildTextDict {
         dictionaryId: this.id,
       };
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     const outValidity = this.#outValidity;
     let anyNull = false;
     for (let i = 0; i < count; i++) {
@@ -823,16 +856,23 @@ function nextPow2Cap(n: number): number {
 
 /**
  * Streaming capture for a dictionary-encoded build-side text column in `HashJoin`.
- * When all build batches share one compact dictionary (<= MAX_JOIN_DICT_ENTRIES entries and
- * <= MAX_JOIN_DICT_BYTES UTF-8 bytes, <= MAX_BUILD_DICT_ROWS rows), copies the dictionary once
- * and appends codes directly, avoiding both `ColumnStore` string flattening and `BuildTextDict`
- * re-hashing. Falls back cleanly on flat vectors, multiple dictionaries, cap overflow, or OOM.
+ * When build batches carry compact dictionaries (merged <= MAX_JOIN_DICT_ENTRIES entries and
+ * <= MAX_JOIN_DICT_BYTES UTF-8 bytes, <= MAX_BUILD_DICT_ROWS rows), copies or remaps dictionary
+ * codes directly across row groups, avoiding both `ColumnStore` string flattening and
+ * `BuildTextDict` re-hashing. Falls back cleanly on flat vectors, cap overflow, or OOM.
  */
 export class BuildDictCapture {
   readonly #type: PhysicalType;
   readonly #charge: ByteCharge;
   #srcDictId: number | symbol | null = null;
+  #srcDictLen = 0;
+  #remap: Int32Array | null = null;
+  #remapBuf: Int32Array = EMPTY_I32;
+  #remapCharged = 0;
   #dictLen = 0;
+  #dictBytesUsed = 0;
+  #dictBytes: Uint8Array = EMPTY_U8;
+  #dictOffsets: Int32Array = EMPTY_I32;
   #dictVector: FlatVector | null = null;
   readonly #outDictId = newDictionaryId();
   #rowToCode: Int32Array = EMPTY_I32;
@@ -844,6 +884,142 @@ export class BuildDictCapture {
   constructor(type: PhysicalType, charge: ByteCharge) {
     this.#type = type;
     this.#charge = charge;
+  }
+
+  /** Remaps a new dictionary into `#dictBytes`/`#dictOffsets`, returning false on overflow or OOM. */
+  #remapDictionary(srcDict: FlatVector): boolean {
+    if (srcDict.data.layout !== "varlen") return false;
+    const srcLen = srcDict.length;
+    const srcBytes = srcDict.data.bytes;
+    const srcOff = srcDict.data.offsets;
+
+    if (this.#remapCharged === 0) {
+      const need = MAX_JOIN_DICT_ENTRIES * 4;
+      if (!this.#charge.allocate(need)) return false;
+      this.#remapCharged = need;
+      this.#charged += need;
+      this.#remapBuf = new Int32Array(MAX_JOIN_DICT_ENTRIES);
+    }
+    const remap = this.#remapBuf;
+    const curLen = this.#dictLen;
+    const curBytes = this.#dictBytes;
+    const curOff = this.#dictOffsets;
+
+    // First pass: match against existing dictionary entries and count unseen additions.
+    let addCount = 0;
+    let addBytes = 0;
+    for (let d = 0; d < srcLen; d++) {
+      const sFrom = srcOff[d] ?? 0;
+      const sTo = srcOff[d + 1] ?? 0;
+      const vLen = sTo - sFrom;
+      let found = -1;
+      for (let e = 0; e < curLen; e++) {
+        const eFrom = curOff[e] ?? 0;
+        const eTo = curOff[e + 1] ?? 0;
+        if (eTo - eFrom === vLen && bytesMatch(curBytes, eFrom, srcBytes, sFrom, vLen)) {
+          found = e;
+          break;
+        }
+      }
+      if (found >= 0) {
+        remap[d] = found;
+      } else {
+        remap[d] = -1;
+        addCount++;
+        addBytes += vLen;
+      }
+    }
+
+    if (addCount > 0) {
+      const nextLen = curLen + addCount;
+      const nextUsed = this.#dictBytesUsed + addBytes;
+      if (nextLen > MAX_JOIN_DICT_ENTRIES || nextUsed > MAX_JOIN_DICT_BYTES) return false;
+
+      let nextBytes = curBytes;
+      let nextOff = curOff;
+      let allocatedBytes = 0;
+      let allocatedOff = 0;
+      if (nextUsed > curBytes.byteLength) {
+        let cap = Math.max(256, curBytes.byteLength * 2);
+        while (cap < nextUsed) cap *= 2;
+        if (cap > MAX_JOIN_DICT_BYTES) cap = MAX_JOIN_DICT_BYTES;
+        if (!this.#charge.allocate(cap)) return false;
+        allocatedBytes = cap;
+        nextBytes = new Uint8Array(cap);
+        nextBytes.set(curBytes.subarray(0, this.#dictBytesUsed));
+      }
+      if (nextLen + 1 > curOff.length) {
+        let cap = Math.max(16, curOff.length * 2);
+        while (cap < nextLen + 1) cap *= 2;
+        if (cap > MAX_JOIN_DICT_ENTRIES + 1) cap = MAX_JOIN_DICT_ENTRIES + 1;
+        const offBytes = cap * 4;
+        if (!this.#charge.allocate(offBytes)) {
+          if (allocatedBytes > 0) this.#charge.free(allocatedBytes);
+          return false;
+        }
+        allocatedOff = offBytes;
+        nextOff = new Int32Array(cap);
+        nextOff.set(curOff.subarray(0, curLen + 1));
+      }
+      if (allocatedBytes > 0) {
+        const oldBytes = curBytes.byteLength;
+        this.#charge.free(oldBytes);
+        this.#charged = this.#charged - oldBytes + allocatedBytes;
+        this.#dictBytes = nextBytes;
+      }
+      if (allocatedOff > 0) {
+        const oldOff = curOff.byteLength;
+        this.#charge.free(oldOff);
+        this.#charged = this.#charged - oldOff + allocatedOff;
+        this.#dictOffsets = nextOff;
+      }
+
+      let size = curLen;
+      let used = this.#dictBytesUsed;
+      for (let d = 0; d < srcLen; d++) {
+        if ((remap[d] ?? -1) >= 0) continue;
+        const sFrom = srcOff[d] ?? 0;
+        const sTo = srcOff[d + 1] ?? 0;
+        const vLen = sTo - sFrom;
+        // Also deduplicate against entries added earlier in this same loop.
+        let dup = -1;
+        for (let e = curLen; e < size; e++) {
+          const eFrom = nextOff[e] ?? 0;
+          const eTo = nextOff[e + 1] ?? 0;
+          if (eTo - eFrom === vLen && bytesMatch(nextBytes, eFrom, srcBytes, sFrom, vLen)) {
+            dup = e;
+            break;
+          }
+        }
+        if (dup >= 0) {
+          remap[d] = dup;
+          continue;
+        }
+        nextBytes.set(srcBytes.subarray(sFrom, sTo), used);
+        used += vLen;
+        remap[d] = size++;
+        nextOff[size] = used;
+      }
+      this.#dictLen = size;
+      this.#dictBytesUsed = used;
+      this.#dictVector = {
+        form: "flat",
+        type: this.#type,
+        length: size,
+        validity: null,
+        data: { layout: "varlen", bytes: nextBytes, offsets: nextOff },
+      };
+    }
+
+    let isIdentity = true;
+    for (let d = 0; d < srcLen; d++) {
+      if (remap[d] !== d) {
+        isIdentity = false;
+        break;
+      }
+    }
+    this.#remap = isIdentity ? null : remap;
+    return true;
   }
 
   /** Appends `count` rows of `vec` (using `ids` or contiguous `[from, from + count)`). */
@@ -873,6 +1049,10 @@ export class BuildDictCapture {
       this.#charged = need;
       const bytes = vec.dictionary.data.bytes.slice(0, totalBytes);
       const offsets = dOff.slice(0, dictLen + 1);
+      this.#dictBytes = bytes;
+      this.#dictOffsets = offsets;
+      this.#dictLen = dictLen;
+      this.#dictBytesUsed = totalBytes;
       this.#dictVector = {
         form: "flat",
         type: this.#type,
@@ -882,9 +1062,14 @@ export class BuildDictCapture {
       };
       this.#rowToCode = new Int32Array(initCap);
       this.#srcDictId = vec.dictionaryId;
-      this.#dictLen = dictLen;
+      this.#srcDictLen = dictLen;
+      this.#remap = null;
     } else {
-      if (vec.dictionaryId !== this.#srcDictId || dictLen !== this.#dictLen) return false;
+      if (vec.dictionaryId !== this.#srcDictId || dictLen !== this.#srcDictLen) {
+        if (!this.#remapDictionary(vec.dictionary)) return false;
+        this.#srcDictId = vec.dictionaryId;
+        this.#srcDictLen = dictLen;
+      }
       if (this.rows + count > this.#rowToCode.length) {
         const nextCap = Math.min(MAX_BUILD_DICT_ROWS, nextPow2Cap(this.rows + count));
         const nextBytes = nextCap * 4;
@@ -902,33 +1087,68 @@ export class BuildDictCapture {
     const base = this.rows;
     const srcCodes = vec.codes;
     const val = vec.validity;
-    if (val === null) {
-      if (ids === null) {
-        dst.set(srcCodes.subarray(from, from + count), base);
+    const remap = this.#remap;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (remap === null) {
+      if (val === null) {
+        if (ids === null) {
+          dst.set(srcCodes.subarray(from, from + count), base);
+        } else {
+          for (let i = 0; i < count; i++)
+            dst[base + i] = srcCodes[ids[from + i] as number] as number;
+        }
+      } else if (ids === null) {
+        for (let i = 0; i < count; i++) {
+          const r = from + i;
+          if (((val[r >>> 5] as number) & (1 << (r & 31))) === 0) {
+            dst[base + i] = -1;
+            this.hasNulls = true;
+          } else {
+            dst[base + i] = srcCodes[r] as number;
+          }
+        }
       } else {
-        for (let i = 0; i < count; i++) dst[base + i] = srcCodes[ids[from + i] ?? 0] ?? 0;
+        for (let i = 0; i < count; i++) {
+          const r = ids[from + i] as number;
+          if (((val[r >>> 5] as number) & (1 << (r & 31))) === 0) {
+            dst[base + i] = -1;
+            this.hasNulls = true;
+          } else {
+            dst[base + i] = srcCodes[r] as number;
+          }
+        }
+      }
+    } else if (val === null) {
+      if (ids === null) {
+        for (let i = 0; i < count; i++)
+          dst[base + i] = remap[srcCodes[from + i] as number] as number;
+      } else {
+        for (let i = 0; i < count; i++) {
+          dst[base + i] = remap[srcCodes[ids[from + i] as number] as number] as number;
+        }
       }
     } else if (ids === null) {
       for (let i = 0; i < count; i++) {
         const r = from + i;
-        if (((val[r >>> 5] ?? 0) & (1 << (r & 31))) === 0) {
+        if (((val[r >>> 5] as number) & (1 << (r & 31))) === 0) {
           dst[base + i] = -1;
           this.hasNulls = true;
         } else {
-          dst[base + i] = srcCodes[r] ?? 0;
+          dst[base + i] = remap[srcCodes[r] as number] as number;
         }
       }
     } else {
       for (let i = 0; i < count; i++) {
-        const r = ids[from + i] ?? 0;
-        if (((val[r >>> 5] ?? 0) & (1 << (r & 31))) === 0) {
+        const r = ids[from + i] as number;
+        if (((val[r >>> 5] as number) & (1 << (r & 31))) === 0) {
           dst[base + i] = -1;
           this.hasNulls = true;
         } else {
-          dst[base + i] = srcCodes[r] ?? 0;
+          dst[base + i] = remap[srcCodes[r] as number] as number;
         }
       }
     }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     this.rows += count;
     return true;
   }
@@ -981,6 +1201,13 @@ export class BuildDictCapture {
   /** Converts to a `BuildTextDict` in O(1), transferring buffer ownership on success. */
   finish(): BuildTextDict | null {
     if (this.#closed || this.#dictVector === null || this.rows === 0) return null;
+    if (this.#remapCharged > 0) {
+      this.#charge.free(this.#remapCharged);
+      this.#charged -= this.#remapCharged;
+      this.#remapCharged = 0;
+      this.#remapBuf = EMPTY_I32;
+      this.#remap = null;
+    }
     const dict = BuildTextDict.fromCaptured(
       this.#type,
       this.#dictVector,
@@ -993,6 +1220,8 @@ export class BuildDictCapture {
     this.#charged = 0;
     this.#closed = true;
     this.#dictVector = null;
+    this.#dictBytes = EMPTY_U8;
+    this.#dictOffsets = EMPTY_I32;
     this.#rowToCode = EMPTY_I32;
     return dict;
   }
@@ -1004,7 +1233,12 @@ export class BuildDictCapture {
       this.#charge.free(this.#charged);
       this.#charged = 0;
     }
+    this.#remapCharged = 0;
+    this.#remapBuf = EMPTY_I32;
+    this.#remap = null;
     this.#dictVector = null;
+    this.#dictBytes = EMPTY_U8;
+    this.#dictOffsets = EMPTY_I32;
     this.#rowToCode = EMPTY_I32;
   }
 }
@@ -1087,9 +1321,11 @@ export class ProbeTextDict {
       const srcCodes = source.codes;
       const validity = source.validity;
       if (validity === null) {
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
         for (let i = 0; i < count; i++) {
-          outCodes[i] = srcCodes[pairProbe[i] ?? 0] ?? 0;
+          outCodes[i] = srcCodes[pairProbe[i] as number] as number;
         }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
         return {
           form: "dictionary",
           type: source.type,

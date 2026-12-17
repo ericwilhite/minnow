@@ -87,7 +87,7 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  * - Mark joins do not partition on C; an oversized mark build runs in chunks.
  * - Chunk mode keeps 2 bits per probe row of the partition in memory (charged).
  */
-import type { JoinKind } from "../ir/ir.js";
+import type { JoinKind, ScalarExpr } from "../ir/ir.js";
 import type { Grant } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
@@ -167,6 +167,18 @@ export interface VectorPredicate {
    * (its UNKNOWN counts, ruling R20.1); other kinds never call it.
    */
   unknown?(batch: Batch, out: Selection): Selection;
+  /**
+   * Optional scalar IR for inner-join pre-gather pair filtering. When present and reducible to a
+   * conjunction of fixed-width column/constant comparisons, `HashJoin` evaluates it directly over
+   * `(pairProbe, pairBuild)` before gathering pair batches.
+   */
+  readonly expr?: ScalarExpr;
+  /**
+   * Number of original probe columns visible to `expr` (defaults to `spec.probeTypes.length`).
+   * Column indices `< leftColumns` reference probe columns; indices `>= leftColumns` reference
+   * build columns at `index - leftColumns`.
+   */
+  readonly leftColumns?: number;
 }
 
 export type HashJoinKind = Exclude<JoinKind, "cross">;
@@ -615,6 +627,10 @@ class Shared {
   readonly keyPages = new WeakMap<SpilledRun, number>();
   /** Active output chunk bytes used to size chunk-mode replay headroom. */
   readonly outputKeepBytes: number;
+  /** Compiled pre-gather residual filter for inner hash joins (null if unsupported or non-inner). */
+  readonly preFilter: ResidualPreFilter | null;
+  /** Reusable per-batch probe column views for `preFilter` (zero per-batch allocation). */
+  readonly preFilterProbe: ProbePreFilterCol[];
 
   constructor(
     readonly spec: HashJoinSpec,
@@ -742,6 +758,20 @@ class Shared {
     });
     this.probeOutColumns = new Array<Vector>(spec.probeTypes.length);
     this.outColumns = new Array<Vector>(spec.probeTypes.length + spec.buildTypes.length);
+    this.preFilter =
+      spec.kind === "inner" && spec.residual?.expr !== undefined
+        ? compileResidualPreFilter(
+            spec.residual.expr,
+            spec.residual.leftColumns ?? spec.probeTypes.length,
+            spec.probeTypes,
+            spec.buildTypes,
+            this.gatherColumns,
+          )
+        : null;
+    this.preFilterProbe =
+      this.preFilter === null
+        ? []
+        : this.preFilter.probeCols.map(() => ({ values: EMPTY_PRE_I32, validity: null }));
   }
 
   closeProbeDicts(): void {
@@ -944,6 +974,8 @@ class Level {
   #closed = false;
   /** Cached non-null fixed-width chunk arrays for `shared.gatherColumns` (indexed by gather pos). */
   buildFast: Array<BuildFastCol | null> = [];
+  /** Cached build-side column views for `shared.preFilter` (null when unavailable for this level). */
+  preFilterCols: readonly BuildPreFilterCol[] | null = null;
   /** Optional low-cardinality text dictionaries for `shared.gatherColumns` (indexed by gather pos). */
   buildDicts: Array<BuildTextDict | null> = [];
   /** Streaming dictionary captures active during level-0 resident build (indexed by gather pos). */
@@ -1535,8 +1567,10 @@ class Level {
     const n = gather.length;
     this.buildFast = new Array<BuildFastCol | null>(n).fill(null);
     this.buildDicts = new Array<BuildTextDict | null>(n).fill(null);
+    this.preFilterCols = null;
     if (n === 0) {
       this.#syncGatherMasks();
+      this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
       return true;
     }
     const store = this.store;
@@ -1597,6 +1631,7 @@ class Level {
       }
     }
     this.#syncGatherMasks();
+    this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
     return true;
   }
 
@@ -1626,6 +1661,19 @@ class Level {
       }
       this.#tableCharge.free(this.#flatFastBytes);
       this.#flatFastBytes = 0;
+      if (this.preFilterCols !== null) {
+        this.preFilterCols = this.preFilterCols.map((entry) =>
+          entry.fastGatherIdx >= 0
+            ? {
+                layout: entry.layout,
+                single: null,
+                chunks: entry.chunks,
+                validities: entry.validities,
+                fastGatherIdx: -1,
+              }
+            : entry,
+        );
+      }
       freed = true;
     }
     if (freed) this.#syncGatherMasks();
@@ -1635,6 +1683,7 @@ class Level {
   #dropMatchState(): void {
     this.releaseOptionalBuildDicts(true);
     this.buildFast = [];
+    this.preFilterCols = null;
     this.buildDicts = [];
     this.allBuildFast = false;
     this.anyBuildFast = false;
@@ -1863,6 +1912,7 @@ class Prober {
   #chain = 0;
   /** Pairs carried into the next pair batch (a byte-bounded output took fewer). */
   #carry = 0;
+  #carryPreFiltered = false;
   /** InitPlan slots already resolved for the current probe batch (prevents infinite retry loops). */
   readonly #resolvedInitSlots = new Set<number>();
   #groupsLooked = false;
@@ -1922,6 +1972,7 @@ class Prober {
     this.#pk = 0;
     this.#chain = 0;
     this.#carry = 0;
+    this.#carryPreFiltered = false;
     this.#resolvedInitSlots.clear();
     this.#groupsLooked = false;
     this.#candidate = 0;
@@ -2740,6 +2791,214 @@ class Prober {
     let n = this.#carry;
     let pk = this.#pk;
     let chain = this.#chain;
+    const preFilter = shared.preFilter;
+    if (
+      preFilter !== null &&
+      level.table?.multiplicity !== true &&
+      (n === 0 || this.#carryPreFiltered)
+    ) {
+      if (preFilter.alwaysFalse && n === 0) {
+        this.#pk = count;
+        this.#chain = 0;
+        this.#carry = 0;
+        this.#carryPreFiltered = false;
+        this.#phase = 9;
+        return DONE;
+      }
+      const bCols = level.preFilterCols;
+      if (
+        (preFilter.buildCols.length === 0 || bCols !== null) &&
+        resolvePreFilterProbe(preFilter, batch, shared.preFilterProbe)
+      ) {
+        const pCols = shared.preFilterProbe;
+        const chunkShift = level.store.chunkShift;
+        const chunkMask = level.store.chunkMask;
+        // Fused single-term non-null probe-vs-build chain walk: hoists probe value outside the
+        // build chain loop and writes only passing pairs directly into pairProbe/pairBuild.
+        if (
+          next !== null &&
+          identity &&
+          preFilter.terms.length === 1 &&
+          bCols !== null &&
+          preFilter.terms[0]?.leftSide === "probe" &&
+          preFilter.terms[0].rightSide === "build"
+        ) {
+          const t0 = preFilter.terms[0];
+          const p0 = pCols[t0.leftSlot];
+          const b0 = bCols[t0.rightSlot];
+          if (
+            p0 !== undefined &&
+            b0 !== undefined &&
+            p0.validity === null &&
+            b0.validities === null
+          ) {
+            for (;;) {
+              fillFilteredChain1PB(
+                t0.cmp,
+                t0.floating,
+                p0.values,
+                b0.single,
+                b0.chunks,
+                heads,
+                next,
+                pairProbe,
+                pairBuild,
+                pk,
+                chain,
+                n,
+                count,
+                chunkShift,
+                chunkMask,
+              );
+              pk = CHAIN_CURSOR.pk;
+              chain = CHAIN_CURSOR.chain;
+              n = CHAIN_CURSOR.n;
+              if (n > 0 || (pk >= count && chain === 0)) break;
+              if (shared.slice.due()) {
+                this.#pk = pk;
+                this.#chain = chain;
+                this.#carry = 0;
+                this.#carryPreFiltered = false;
+                return this.#yieldStep();
+              }
+            }
+            this.#pk = pk;
+            this.#chain = chain;
+            if (n === 0) {
+              this.#carry = 0;
+              this.#carryPreFiltered = false;
+              this.#phase = 9;
+              return DONE;
+            }
+            const step = this.#pairBatch(batch, level, n, TRUE_CLASS, true);
+            if (this.#carry === 0 && pk >= count && chain === 0) {
+              this.#phase = 9;
+            }
+            return step;
+          }
+        }
+        let refillIters = 0;
+        for (;;) {
+          const startN = n;
+          if (next === null) {
+            if (identity) {
+              while (n < BATCH_ROWS && pk < count) {
+                const head = heads[pk] ?? 0;
+                if (head !== 0) {
+                  pairProbe[n] = pk;
+                  pairBuild[n] = head - 1;
+                  n++;
+                }
+                pk++;
+              }
+            } else {
+              while (n < BATCH_ROWS && pk < count) {
+                const head = heads[pk] ?? 0;
+                if (head !== 0) {
+                  pairProbe[n] = resRows[pk] ?? 0;
+                  pairBuild[n] = head - 1;
+                  n++;
+                }
+                pk++;
+              }
+            }
+            chain = 0;
+          } else if (identity) {
+            while (chain !== 0 && n < BATCH_ROWS) {
+              const bRow = chain - 1;
+              pairProbe[n] = pk;
+              pairBuild[n] = bRow;
+              n++;
+              chain = next[bRow] ?? 0;
+              if (chain === 0) pk++;
+            }
+            while (n < BATCH_ROWS && pk < count) {
+              let cur = heads[pk] ?? 0;
+              if (cur === 0) {
+                pk++;
+                continue;
+              }
+              do {
+                const bRow = cur - 1;
+                pairProbe[n] = pk;
+                pairBuild[n] = bRow;
+                n++;
+                cur = next[bRow] ?? 0;
+              } while (cur !== 0 && n < BATCH_ROWS);
+              if (cur !== 0) {
+                chain = cur;
+                break;
+              }
+              pk++;
+            }
+          } else {
+            while (chain !== 0 && n < BATCH_ROWS) {
+              const bRow = chain - 1;
+              pairProbe[n] = resRows[pk] ?? 0;
+              pairBuild[n] = bRow;
+              n++;
+              chain = next[bRow] ?? 0;
+              if (chain === 0) pk++;
+            }
+            while (n < BATCH_ROWS && pk < count) {
+              let cur = heads[pk] ?? 0;
+              if (cur === 0) {
+                pk++;
+                continue;
+              }
+              const probeRow = resRows[pk] ?? 0;
+              do {
+                const bRow = cur - 1;
+                pairProbe[n] = probeRow;
+                pairBuild[n] = bRow;
+                n++;
+                cur = next[bRow] ?? 0;
+              } while (cur !== 0 && n < BATCH_ROWS);
+              if (cur !== 0) {
+                chain = cur;
+                break;
+              }
+              pk++;
+            }
+          }
+          if (n > startN) {
+            n = filterPairsPre(
+              preFilter,
+              pCols,
+              bCols,
+              pairProbe,
+              pairBuild,
+              startN,
+              n,
+              chunkShift,
+              chunkMask,
+            );
+          }
+          if (n >= BATCH_ROWS || (pk >= count && chain === 0)) break;
+          if ((++refillIters & 15) === 0 && shared.slice.due()) {
+            if (n > 0) break;
+            this.#pk = pk;
+            this.#chain = chain;
+            this.#carry = 0;
+            this.#carryPreFiltered = false;
+            return this.#yieldStep();
+          }
+        }
+        this.#pk = pk;
+        this.#chain = chain;
+        if (n === 0) {
+          this.#carry = 0;
+          this.#carryPreFiltered = false;
+          this.#phase = 9;
+          return DONE;
+        }
+        const step = this.#pairBatch(batch, level, n, TRUE_CLASS, true);
+        if (this.#carry === 0 && pk >= count && chain === 0) {
+          this.#phase = 9;
+        }
+        return step;
+      }
+    }
     if (level.table?.multiplicity === true) {
       // Fused branchless path for key-only inner joins with one non-null flat f64/i32/safe-int64
       // probe column and no residual (e.g. join_fact_fact_int): bypasses pairProbe entirely.
@@ -3547,7 +3806,7 @@ class Prober {
    * Gathers `n` pairs, applies the residual, and emits them (inner/outer kinds) or folds them
    * into per-row state. A byte-bounded output may take fewer: the rest are carried.
    */
-  #pairBatch(batch: Batch, level: Level, n: number, cls: number): Step {
+  #pairBatch(batch: Batch, level: Level, n: number, cls: number, skipResidual = false): Step {
     const shared = this.shared;
     const kind = shared.kind;
     const probeOut = shared.probeOut;
@@ -3600,6 +3859,16 @@ class Prober {
           const c = probeGather[j] ?? 0;
           if (shared.probeDicts[j] !== null) continue;
           const src = columnOf(batch.columns, c) as FlatVector;
+          let aliased = false;
+          for (let prev = 0; prev < j; prev++) {
+            const pc = probeGather[prev] ?? 0;
+            if (shared.probeDicts[prev] === null && batch.columns[pc] === src) {
+              pCols[c] = columnOf(pCols, pc);
+              aliased = true;
+              break;
+            }
+          }
+          if (aliased) continue;
           const dst = probeOut.chunk(j, 0);
           gatherFlatFast(src, dst, pairProbe, n);
           pCols[c] = dst;
@@ -3679,7 +3948,7 @@ class Prober {
         }
         if (gatherLen > 0) buildOut.rows = n;
         const pairs: Batch = { length: n, columns: outCols, selection: null };
-        const residual = shared.spec.residual;
+        const residual = skipResidual ? null : shared.spec.residual;
         const filter = kind === "mark" ? (shared.spec.filter ?? null) : null;
         let passing: Selection | null;
         let unknown: Selection | undefined;
@@ -3705,6 +3974,7 @@ class Prober {
             }
             this.#resolvedInitSlots.add(error.slot);
             this.#carry = n;
+            this.#carryPreFiltered = skipResidual;
             return shared.context.resolveInitPlan(error.slot);
           }
           throw error;
@@ -3729,6 +3999,7 @@ class Prober {
           }
         }
         this.#carry = 0;
+        this.#carryPreFiltered = false;
         if (kind === "inner" || kind === "left" || kind === "right" || kind === "full")
           return shared.emit(
             passing === null ? pairs : { length: n, columns: pairs.columns, selection: passing },
@@ -3815,6 +4086,7 @@ class Prober {
       probeOut.reset(true);
       buildOut.reset(true);
       this.#carry = n;
+      this.#carryPreFiltered = skipResidual;
       return shared.need(
         (borrowProbe || probeSource.length === 0
           ? 0
@@ -3880,7 +4152,7 @@ class Prober {
       columns: [...probeColumns, ...buildCols],
       selection: null,
     };
-    const residual = shared.spec.residual;
+    const residual = skipResidual ? null : shared.spec.residual;
     // A mark's filter decides which pairs take part at all (ruling R20.5).
     const filter = kind === "mark" ? (shared.spec.filter ?? null) : null;
     let passing: Selection | null;
@@ -3906,6 +4178,7 @@ class Prober {
         }
         this.#resolvedInitSlots.add(error.slot);
         this.#carry = n;
+        this.#carryPreFiltered = skipResidual;
         return shared.context.resolveInitPlan(error.slot);
       }
       throw error;
@@ -3935,6 +4208,7 @@ class Prober {
       shared.pairBuild.copyWithin(0, taken, n);
     }
     this.#carry = n - taken;
+    this.#carryPreFiltered = this.#carry > 0 ? skipResidual : false;
     if (kind === "inner" || kind === "left" || kind === "right" || kind === "full")
       return shared.emit(
         passing === null ? pairs : { length: taken, columns: pairs.columns, selection: passing },
@@ -4231,6 +4505,1544 @@ function extractBuildFastCol(
   return { layout, single: null, chunks, ownedBytes: 0 };
 }
 
+type PreFilterCmp = "=" | "<>" | "<" | "<=" | ">" | ">=";
+type PreFilterLayout = "i32" | "f64" | "f32" | "int64";
+type PreFilterNumArray = Int32Array | Float64Array | Float32Array;
+
+const EMPTY_PRE_I32 = new Int32Array(0);
+
+interface PreFilterTerm {
+  readonly cmp: PreFilterCmp;
+  readonly floating: boolean;
+  readonly leftSide: "probe" | "build";
+  readonly leftSlot: number;
+  readonly rightSide: "probe" | "build" | "const";
+  readonly rightSlot: number;
+  readonly rightConst: number;
+}
+
+interface ResidualPreFilter {
+  readonly alwaysFalse: boolean;
+  readonly terms: readonly PreFilterTerm[];
+  readonly probeCols: readonly number[];
+  readonly probeLayouts: readonly PreFilterLayout[];
+  readonly buildCols: readonly number[];
+  readonly buildLayouts: readonly PreFilterLayout[];
+  /** Corresponding index into `shared.gatherColumns`, or `-1` if not a gathered column. */
+  readonly buildGatherIdx: readonly number[];
+}
+
+interface BuildPreFilterCol {
+  readonly layout: PreFilterLayout;
+  readonly single: PreFilterNumArray | null;
+  readonly chunks: readonly PreFilterNumArray[];
+  readonly validities: ReadonlyArray<Uint32Array | null> | null;
+  readonly fastGatherIdx: number;
+}
+
+interface ProbePreFilterCol {
+  values: PreFilterNumArray;
+  validity: Uint32Array | null;
+}
+
+function preFilterLayoutOf(type: PhysicalType): PreFilterLayout | null {
+  switch (type.kind) {
+    case "int32":
+    case "date":
+      return "i32";
+    case "float64":
+      return "f64";
+    case "float32":
+      return "f32";
+    case "int64":
+    case "time":
+    case "timestamp":
+      return "int64";
+    default:
+      return null;
+  }
+}
+
+function flipCmp(cmp: PreFilterCmp): PreFilterCmp {
+  switch (cmp) {
+    case "<":
+      return ">";
+    case "<=":
+      return ">=";
+    case ">":
+      return "<";
+    case ">=":
+      return "<=";
+    default:
+      return cmp;
+  }
+}
+
+function evalFloatCmp(cmp: PreFilterCmp, x: number, y: number): boolean {
+  switch (cmp) {
+    case "<":
+      return x < y || (y !== y && x === x);
+    case "<=":
+      return x <= y || y !== y;
+    case ">":
+      return x > y || (x !== x && y === y);
+    case ">=":
+      return x >= y || x !== x;
+    case "=":
+      return x === y || (x !== x && y !== y);
+    case "<>":
+      return x !== y && (x === x || y === y);
+  }
+}
+
+function evalIntCmp(cmp: PreFilterCmp, x: number, y: number): boolean {
+  switch (cmp) {
+    case "<":
+      return x < y;
+    case "<=":
+      return x <= y;
+    case ">":
+      return x > y;
+    case ">=":
+      return x >= y;
+    case "=":
+      return x === y;
+    case "<>":
+      return x !== y;
+  }
+}
+
+function flattenAndExpr(expr: ScalarExpr, out: ScalarExpr[]): void {
+  if (expr.op === "and") {
+    for (const arg of expr.args) flattenAndExpr(arg, out);
+  } else {
+    out.push(expr);
+  }
+}
+
+function compileResidualPreFilter(
+  expr: ScalarExpr,
+  leftCols: number,
+  probeTypes: readonly PhysicalType[],
+  buildTypes: readonly PhysicalType[],
+  gatherColumns: readonly number[],
+): ResidualPreFilter | null {
+  if (leftCols < 0 || leftCols > probeTypes.length) return null;
+  const conjuncts: ScalarExpr[] = [];
+  flattenAndExpr(expr, conjuncts);
+  if (conjuncts.length === 0) return null;
+
+  const probeCols: number[] = [];
+  const probeLayouts: PreFilterLayout[] = [];
+  const probeSlotMap = new Map<number, number>();
+  const buildCols: number[] = [];
+  const buildLayouts: PreFilterLayout[] = [];
+  const buildGatherIdx: number[] = [];
+  const buildSlotMap = new Map<number, number>();
+
+  const registerProbe = (col: number, layout: PreFilterLayout): number => {
+    const existing = probeSlotMap.get(col);
+    if (existing !== undefined) return existing;
+    const slot = probeCols.length;
+    probeCols.push(col);
+    probeLayouts.push(layout);
+    probeSlotMap.set(col, slot);
+    return slot;
+  };
+  const registerBuild = (col: number, layout: PreFilterLayout): number => {
+    const existing = buildSlotMap.get(col);
+    if (existing !== undefined) return existing;
+    const slot = buildCols.length;
+    buildCols.push(col);
+    buildLayouts.push(layout);
+    buildGatherIdx.push(gatherColumns.indexOf(col));
+    buildSlotMap.set(col, slot);
+    return slot;
+  };
+
+  interface ParsedOp {
+    readonly side: "probe" | "build" | "const";
+    readonly col: number;
+    readonly value: number;
+    readonly isNull: boolean;
+  }
+
+  const parseOperand = (
+    node: ScalarExpr,
+    expectedKind: PhysicalType["kind"],
+    expectedLayout: PreFilterLayout,
+  ): ParsedOp | null => {
+    if (node.op === "column") {
+      if (node.type.kind !== expectedKind) return null;
+      if (node.index >= 0 && node.index < leftCols) {
+        if (probeTypes[node.index]?.kind !== expectedKind) return null;
+        return { side: "probe", col: node.index, value: 0, isNull: false };
+      }
+      const bCol = node.index - leftCols;
+      if (bCol >= 0 && bCol < buildTypes.length) {
+        if (buildTypes[bCol]?.kind !== expectedKind) return null;
+        return { side: "build", col: bCol, value: 0, isNull: false };
+      }
+      return null;
+    }
+    if (node.op === "literal") {
+      if (node.type.kind !== expectedKind || node.value.length !== 1) return null;
+      if (node.value.validity !== null && ((node.value.validity[0] ?? 0) & 1) === 0) {
+        return { side: "const", col: 0, value: 0, isNull: true };
+      }
+      const data = node.value.data;
+      if (expectedLayout === "i32" && data.layout === "i32") {
+        return { side: "const", col: 0, value: data.values[0] ?? 0, isNull: false };
+      }
+      if (expectedLayout === "f64" && data.layout === "f64") {
+        return { side: "const", col: 0, value: data.values[0] ?? 0, isNull: false };
+      }
+      if (expectedLayout === "f32" && data.layout === "f32") {
+        return { side: "const", col: 0, value: data.values[0] ?? 0, isNull: false };
+      }
+      if (expectedLayout === "int64" && data.layout === "int64" && data.values.repr === "safe") {
+        return { side: "const", col: 0, value: data.values.values[0] ?? 0, isNull: false };
+      }
+      return null;
+    }
+    return null;
+  };
+
+  let alwaysFalse = false;
+  const terms: PreFilterTerm[] = [];
+  for (const conj of conjuncts) {
+    if (conj.op !== "compare" || conj.collation !== null) return null;
+    const kind = conj.left.type.kind;
+    if (conj.right.type.kind !== kind) return null;
+    const layout = preFilterLayoutOf(conj.left.type);
+    if (layout === null) return null;
+    const leftOp = parseOperand(conj.left, kind, layout);
+    const rightOp = parseOperand(conj.right, kind, layout);
+    if (leftOp === null || rightOp === null) return null;
+    if (leftOp.isNull || rightOp.isNull) {
+      alwaysFalse = true;
+      continue;
+    }
+    const floating = layout === "f64" || layout === "f32";
+    if (leftOp.side === "const" && rightOp.side === "const") {
+      const ok = floating
+        ? evalFloatCmp(conj.cmp, leftOp.value, rightOp.value)
+        : evalIntCmp(conj.cmp, leftOp.value, rightOp.value);
+      if (!ok) alwaysFalse = true;
+      continue;
+    }
+    let cmp: PreFilterCmp = conj.cmp;
+    let lhs = leftOp;
+    let rhs = rightOp;
+    if (lhs.side === "const" || (lhs.side === "build" && rhs.side === "probe")) {
+      cmp = flipCmp(cmp);
+      lhs = rightOp;
+      rhs = leftOp;
+    }
+    const leftSide = lhs.side as "probe" | "build";
+    const leftSlot =
+      leftSide === "probe" ? registerProbe(lhs.col, layout) : registerBuild(lhs.col, layout);
+    const rightSide = rhs.side;
+    const rightSlot =
+      rightSide === "probe"
+        ? registerProbe(rhs.col, layout)
+        : rightSide === "build"
+          ? registerBuild(rhs.col, layout)
+          : 0;
+    terms.push({
+      cmp,
+      floating,
+      leftSide,
+      leftSlot,
+      rightSide,
+      rightSlot,
+      rightConst: rhs.value,
+    });
+  }
+
+  if (alwaysFalse) {
+    return {
+      alwaysFalse: true,
+      terms: [],
+      probeCols: [],
+      probeLayouts: [],
+      buildCols: [],
+      buildLayouts: [],
+      buildGatherIdx: [],
+    };
+  }
+  return {
+    alwaysFalse: false,
+    terms,
+    probeCols,
+    probeLayouts,
+    buildCols,
+    buildLayouts,
+    buildGatherIdx,
+  };
+}
+
+function preFilterNumArrayOf(vec: FlatVector, expected: PreFilterLayout): PreFilterNumArray | null {
+  const data = vec.data;
+  if (expected === "i32" && data.layout === "i32") return data.values;
+  if (expected === "f64" && data.layout === "f64") return data.values;
+  if (expected === "f32" && data.layout === "f32") return data.values;
+  if (expected === "int64" && data.layout === "int64" && data.values.repr === "safe") {
+    return data.values.values;
+  }
+  return null;
+}
+
+function extractPreFilterBuildCols(
+  preFilter: ResidualPreFilter | null,
+  store: ColumnStore,
+  buildFast: ReadonlyArray<BuildFastCol | null>,
+): readonly BuildPreFilterCol[] | null {
+  if (preFilter === null || preFilter.alwaysFalse || preFilter.buildCols.length === 0) return null;
+  const chunkCount = store.chunkCount;
+  if (store.rows === 0 || chunkCount === 0) return null;
+  const cols: BuildPreFilterCol[] = [];
+  for (let i = 0; i < preFilter.buildCols.length; i++) {
+    const bCol = preFilter.buildCols[i] ?? 0;
+    const layout = preFilter.buildLayouts[i] ?? "i32";
+    const gIdx = preFilter.buildGatherIdx[i] ?? -1;
+    const hasNulls = store.hasNulls(bCol);
+    const chunks: PreFilterNumArray[] = [];
+    const validities: Array<Uint32Array | null> | null = hasNulls ? [] : null;
+    for (let k = 0; k < chunkCount; k++) {
+      const vec = store.chunk(bCol, k);
+      const arr = preFilterNumArrayOf(vec, layout);
+      if (arr === null) return null;
+      chunks.push(arr);
+      if (validities !== null) validities.push(vec.validity);
+    }
+    let single: PreFilterNumArray | null = null;
+    let fastGatherIdx = -1;
+    if (!hasNulls) {
+      if (chunkCount === 1) {
+        single = chunks[0] ?? null;
+      } else if (gIdx >= 0) {
+        const fast = buildFast[gIdx];
+        if (fast?.layout === layout && fast.single !== null) {
+          single = fast.single as PreFilterNumArray;
+          fastGatherIdx = gIdx;
+        }
+      }
+    }
+    cols.push({ layout, single, chunks, validities, fastGatherIdx });
+  }
+  return cols;
+}
+
+function resolvePreFilterProbe(
+  preFilter: ResidualPreFilter,
+  batch: Batch,
+  out: ProbePreFilterCol[],
+): boolean {
+  const probeCols = preFilter.probeCols;
+  const probeLayouts = preFilter.probeLayouts;
+  for (let i = 0; i < probeCols.length; i++) {
+    const vec = batch.columns[probeCols[i] ?? 0];
+    if (vec?.form !== "flat") return false;
+    const arr = preFilterNumArrayOf(vec, probeLayouts[i] ?? "i32");
+    if (arr === null) return false;
+    const slot = out[i];
+    if (slot === undefined) return false;
+    slot.values = arr;
+    slot.validity = vec.validity;
+  }
+  return true;
+}
+
+function filterPair1PB(
+  cmp: PreFilterCmp,
+  floating: boolean,
+  pArr: PreFilterNumArray,
+  bSingle: PreFilterNumArray | null,
+  bChunks: readonly PreFilterNumArray[],
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  start: number,
+  end: number,
+  chunkShift: number,
+  chunkMask: number,
+): number {
+  let write = start;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (bSingle !== null) {
+    if (floating) {
+      switch (cmp) {
+        case "<":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x < y || (y !== y && x === x)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "<=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x <= y || y !== y) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case ">":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x > y || (x !== x && y === y)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case ">=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x >= y || x !== x) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x === y || (x !== x && y !== y)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "<>":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            const x = pArr[p] as number;
+            const y = bSingle[b] as number;
+            if (x !== y && (x === x || y === y)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+      }
+    } else {
+      switch (cmp) {
+        case "<":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) < (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "<=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) <= (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case ">":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) > (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case ">=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) >= (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "=":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) === (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+        case "<>":
+          for (let i = start; i < end; i++) {
+            const p = pairProbe[i] as number;
+            const b = pairBuild[i] as number;
+            if ((pArr[p] as number) !== (bSingle[b] as number)) {
+              pairProbe[write] = p;
+              pairBuild[write] = b;
+              write++;
+            }
+          }
+          return write;
+      }
+    }
+  }
+  if (floating) {
+    switch (cmp) {
+      case "<":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x < y || (y !== y && x === x)) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "<=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x <= y || y !== y) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case ">":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x > y || (x !== x && y === y)) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case ">=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x >= y || x !== x) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x === y || (x !== x && y !== y)) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "<>":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          const x = pArr[p] as number;
+          const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+          if (x !== y && (x === x || y === y)) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+    }
+  } else {
+    switch (cmp) {
+      case "<":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) <
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "<=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) <=
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case ">":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) >
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case ">=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) >=
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "=":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) ===
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+      case "<>":
+        for (let i = start; i < end; i++) {
+          const p = pairProbe[i] as number;
+          const b = pairBuild[i] as number;
+          if (
+            (pArr[p] as number) !==
+            ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)
+          ) {
+            pairProbe[write] = p;
+            pairBuild[write] = b;
+            write++;
+          }
+        }
+        return write;
+    }
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+function fillFilteredChain1PB(
+  cmp: PreFilterCmp,
+  floating: boolean,
+  pArr: PreFilterNumArray,
+  bSingle: PreFilterNumArray | null,
+  bChunks: readonly PreFilterNumArray[],
+  heads: Int32Array,
+  next: Int32Array,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  pk: number,
+  chain: number,
+  n: number,
+  count: number,
+  chunkShift: number,
+  chunkMask: number,
+): void {
+  // Cap total candidates scanned per call so huge non-matching skew chains yield cooperatively.
+  let budget = 65_536;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  if (bSingle !== null) {
+    if (chain !== 0 && n < BATCH_ROWS) {
+      const x = pArr[pk] as number;
+      if (floating) {
+        while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+          budget--;
+          const b = chain - 1;
+          if (evalFloatCmp(cmp, x, bSingle[b] as number)) {
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n++;
+          }
+          chain = next[b] as number;
+        }
+      } else {
+        while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+          budget--;
+          const b = chain - 1;
+          if (evalIntCmp(cmp, x, bSingle[b] as number)) {
+            pairProbe[n] = pk;
+            pairBuild[n] = b;
+            n++;
+          }
+          chain = next[b] as number;
+        }
+      }
+      if (chain === 0) pk++;
+      if (budget === 0) {
+        CHAIN_CURSOR.pk = pk;
+        CHAIN_CURSOR.chain = chain;
+        CHAIN_CURSOR.n = n;
+        return;
+      }
+    }
+    if (floating) {
+      switch (cmp) {
+        case "<":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x < y || (y !== y && x === x)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "<=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x <= y || y !== y) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case ">":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x > y || (x !== x && y === y)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case ">=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x >= y || x !== x) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x === y || (x !== x && y !== y)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "<>":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              const y = bSingle[b] as number;
+              if (x !== y && (x === x || y === y)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+      }
+    } else {
+      switch (cmp) {
+        case "<":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x < (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "<=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x <= (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case ">":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x > (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case ">=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x >= (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "=":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x === (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+        case "<>":
+          while (n < BATCH_ROWS && pk < count && budget > 0) {
+            let cur = heads[pk] as number;
+            if (cur === 0) {
+              pk++;
+              continue;
+            }
+            const x = pArr[pk] as number;
+            do {
+              budget--;
+              const b = cur - 1;
+              if (x !== (bSingle[b] as number)) {
+                pairProbe[n] = pk;
+                pairBuild[n] = b;
+                n++;
+              }
+              cur = next[b] as number;
+            } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+            if (cur !== 0) {
+              chain = cur;
+              break;
+            }
+            pk++;
+          }
+          break;
+      }
+    }
+    CHAIN_CURSOR.pk = pk;
+    CHAIN_CURSOR.chain = chain;
+    CHAIN_CURSOR.n = n;
+    return;
+  }
+
+  if (chain !== 0 && n < BATCH_ROWS) {
+    const x = pArr[pk] as number;
+    if (floating) {
+      while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+        budget--;
+        const b = chain - 1;
+        const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+        if (evalFloatCmp(cmp, x, y)) {
+          pairProbe[n] = pk;
+          pairBuild[n] = b;
+          n++;
+        }
+        chain = next[b] as number;
+      }
+    } else {
+      while (chain !== 0 && n < BATCH_ROWS && budget > 0) {
+        budget--;
+        const b = chain - 1;
+        const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+        if (evalIntCmp(cmp, x, y)) {
+          pairProbe[n] = pk;
+          pairBuild[n] = b;
+          n++;
+        }
+        chain = next[b] as number;
+      }
+    }
+    if (chain === 0) pk++;
+    if (budget === 0) {
+      CHAIN_CURSOR.pk = pk;
+      CHAIN_CURSOR.chain = chain;
+      CHAIN_CURSOR.n = n;
+      return;
+    }
+  }
+  if (floating) {
+    switch (cmp) {
+      case "<":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x < y || (y !== y && x === x)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "<=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x <= y || y !== y) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case ">":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x > y || (x !== x && y === y)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case ">=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x >= y || x !== x) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x === y || (x !== x && y !== y)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "<>":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            const y = (bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number;
+            if (x !== y && (x === x || y === y)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+    }
+  } else {
+    switch (cmp) {
+      case "<":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x < ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "<=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x <= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case ">":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x > ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case ">=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x >= ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "=":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x === ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+      case "<>":
+        while (n < BATCH_ROWS && pk < count && budget > 0) {
+          let cur = heads[pk] as number;
+          if (cur === 0) {
+            pk++;
+            continue;
+          }
+          const x = pArr[pk] as number;
+          do {
+            budget--;
+            const b = cur - 1;
+            if (x !== ((bChunks[b >>> chunkShift] as PreFilterNumArray)[b & chunkMask] as number)) {
+              pairProbe[n] = pk;
+              pairBuild[n] = b;
+              n++;
+            }
+            cur = next[b] as number;
+          } while (cur !== 0 && n < BATCH_ROWS && budget > 0);
+          if (cur !== 0) {
+            chain = cur;
+            break;
+          }
+          pk++;
+        }
+        break;
+    }
+  }
+  CHAIN_CURSOR.pk = pk;
+  CHAIN_CURSOR.chain = chain;
+  CHAIN_CURSOR.n = n;
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+function filterPairsPre(
+  preFilter: ResidualPreFilter,
+  pCols: readonly ProbePreFilterCol[],
+  bCols: readonly BuildPreFilterCol[] | null,
+  pairProbe: Uint16Array,
+  pairBuild: Int32Array,
+  start: number,
+  end: number,
+  chunkShift: number,
+  chunkMask: number,
+): number {
+  const terms = preFilter.terms;
+  const tLen = terms.length;
+  if (tLen === 0) return end;
+  if (tLen === 1) {
+    const t = terms[0];
+    if (t?.leftSide === "probe" && t.rightSide === "build" && bCols !== null) {
+      const p = pCols[t.leftSlot];
+      const b = bCols[t.rightSlot];
+      if (p !== undefined && b !== undefined && p.validity === null && b.validities === null) {
+        return filterPair1PB(
+          t.cmp,
+          t.floating,
+          p.values,
+          b.single,
+          b.chunks,
+          pairProbe,
+          pairBuild,
+          start,
+          end,
+          chunkShift,
+          chunkMask,
+        );
+      }
+    }
+  }
+
+  let write = start;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+  for (let i = start; i < end; i++) {
+    const pRow = pairProbe[i] as number;
+    const bRow = pairBuild[i] as number;
+    let ok = true;
+    for (let k = 0; k < tLen; k++) {
+      const t = terms[k] as PreFilterTerm;
+      let lv: number;
+      if (t.leftSide === "probe") {
+        const p = pCols[t.leftSlot] as ProbePreFilterCol;
+        const pv = p.validity;
+        if (pv !== null && (((pv[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          ok = false;
+          break;
+        }
+        lv = p.values[pRow] as number;
+      } else {
+        const b = (bCols as readonly BuildPreFilterCol[])[t.leftSlot] as BuildPreFilterCol;
+        if (b.single !== null) {
+          lv = b.single[bRow] as number;
+        } else {
+          const ci = bRow >>> chunkShift;
+          const ri = bRow & chunkMask;
+          if (b.validities !== null) {
+            const bv = b.validities[ci];
+            if (
+              bv !== null &&
+              bv !== undefined &&
+              (((bv[ri >>> 5] as number) >>> (ri & 31)) & 1) === 0
+            ) {
+              ok = false;
+              break;
+            }
+          }
+          lv = (b.chunks[ci] as PreFilterNumArray)[ri] as number;
+        }
+      }
+      let rv: number;
+      if (t.rightSide === "const") {
+        rv = t.rightConst;
+      } else if (t.rightSide === "probe") {
+        const p = pCols[t.rightSlot] as ProbePreFilterCol;
+        const pv = p.validity;
+        if (pv !== null && (((pv[pRow >>> 5] as number) >>> (pRow & 31)) & 1) === 0) {
+          ok = false;
+          break;
+        }
+        rv = p.values[pRow] as number;
+      } else {
+        const b = (bCols as readonly BuildPreFilterCol[])[t.rightSlot] as BuildPreFilterCol;
+        if (b.single !== null) {
+          rv = b.single[bRow] as number;
+        } else {
+          const ci = bRow >>> chunkShift;
+          const ri = bRow & chunkMask;
+          if (b.validities !== null) {
+            const bv = b.validities[ci];
+            if (
+              bv !== null &&
+              bv !== undefined &&
+              (((bv[ri >>> 5] as number) >>> (ri & 31)) & 1) === 0
+            ) {
+              ok = false;
+              break;
+            }
+          }
+          rv = (b.chunks[ci] as PreFilterNumArray)[ri] as number;
+        }
+      }
+      if (!(t.floating ? evalFloatCmp(t.cmp, lv, rv) : evalIntCmp(t.cmp, lv, rv))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      pairProbe[write] = pRow;
+      pairBuild[write] = bRow;
+      write++;
+    }
+  }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+  return write;
+}
+
 function canReuseOuterKeys(
   probeColumns: readonly Vector[],
   reuse: readonly number[],
@@ -4315,14 +6127,15 @@ function gatherFlatFast(src: FlatVector, dst: FlatVector, rows: Uint16Array, n: 
   dst.validity = null;
   const sData = src.data;
   const dData = dst.data;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (sData.layout === "i32" && dData.layout === "i32") {
     const s = sData.values;
     const d = dData.values;
-    for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+    for (let i = 0; i < n; i++) d[i] = s[rows[i] as number] as number;
   } else if (sData.layout === "f64" && dData.layout === "f64") {
     const s = sData.values;
     const d = dData.values;
-    for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+    for (let i = 0; i < n; i++) d[i] = s[rows[i] as number] as number;
   } else if (
     sData.layout === "int64" &&
     dData.layout === "int64" &&
@@ -4331,16 +6144,17 @@ function gatherFlatFast(src: FlatVector, dst: FlatVector, rows: Uint16Array, n: 
   ) {
     const s = sData.values.values;
     const d = dData.values.values;
-    for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+    for (let i = 0; i < n; i++) d[i] = s[rows[i] as number] as number;
   } else if (sData.layout === "f32" && dData.layout === "f32") {
     const s = sData.values;
     const d = dData.values;
-    for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+    for (let i = 0; i < n; i++) d[i] = s[rows[i] as number] as number;
   } else if (sData.layout === "bool" && dData.layout === "bool") {
     const s = sData.values;
     const d = dData.values;
-    for (let i = 0; i < n; i++) d[i] = s[rows[i] ?? 0] ?? 0;
+    for (let i = 0; i < n; i++) d[i] = s[rows[i] as number] as number;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 }
 
 function gatherBuildFastPair2I32F64(
@@ -5021,17 +6835,17 @@ function gatherBuildFastPairs(
   dst.validity = null;
   const single = fast.single;
   const dData = dst.data;
+  /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
   if (fast.layout === "i32" && dData.layout === "i32") {
     const d = dData.values;
     if (single !== null) {
       const s = single as Int32Array;
-      for (let i = 0; i < n; i++) d[i] = s[pairBuild[i] ?? 0] ?? 0;
+      for (let i = 0; i < n; i++) d[i] = s[pairBuild[i] as number] as number;
     } else {
       const chunks = fast.chunks as readonly Int32Array[];
       for (let i = 0; i < n; i++) {
-        const b = pairBuild[i] ?? 0;
-        const chunk = chunks[b >>> chunkShift];
-        d[i] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+        const b = pairBuild[i] as number;
+        d[i] = (chunks[b >>> chunkShift] as Int32Array)[b & chunkMask] as number;
       }
     }
     return;
@@ -5044,17 +6858,17 @@ function gatherBuildFastPairs(
       dData.layout === "f64" ? dData.values : (dData.values as { values: Float64Array }).values;
     if (single !== null) {
       const s = single as Float64Array;
-      for (let i = 0; i < n; i++) d[i] = s[pairBuild[i] ?? 0] ?? 0;
+      for (let i = 0; i < n; i++) d[i] = s[pairBuild[i] as number] as number;
     } else {
       const chunks = fast.chunks as readonly Float64Array[];
       for (let i = 0; i < n; i++) {
-        const b = pairBuild[i] ?? 0;
-        const chunk = chunks[b >>> chunkShift];
-        d[i] = chunk !== undefined ? (chunk[b & chunkMask] ?? 0) : 0;
+        const b = pairBuild[i] as number;
+        d[i] = (chunks[b >>> chunkShift] as Float64Array)[b & chunkMask] as number;
       }
     }
     return;
   }
+  /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
   const dArr = fastArrayOf(dst);
   if (dArr === null) return;
   if (single !== null) {
@@ -5391,6 +7205,12 @@ class Keyless {
                 ? {}
                 : {
                     unknown: (batch: Batch, out: Selection) => unknown(this.#pairs(batch), out),
+                  }),
+              ...(residual.expr === undefined
+                ? {}
+                : {
+                    expr: residual.expr,
+                    leftColumns: residual.leftColumns ?? p,
                   }),
             },
     };

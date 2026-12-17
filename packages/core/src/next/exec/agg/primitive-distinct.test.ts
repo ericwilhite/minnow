@@ -449,3 +449,164 @@ it("checkpoints high-cardinality DISTINCT members in batched spill pages without
   expect(gov.usedBytes).toBe(0);
   expect(spill.bytesInUse).toBe(0);
 });
+
+it("promotes dense positive IDs to bitset tier, honors growthBytes strictly across growth/demotion/wide-upgrade, and roundtrips members", async () => {
+  for (const kind of ["f64", "i32", "i64"] as const) {
+    const type: PhysicalType = kind === "f64" ? F64 : kind === "i32" ? I32 : I64;
+    for (const scalar of [true, false]) {
+      const gov = new Governor(32 << 20);
+      const grant = await gov.admit({
+        label: `bitset-${kind}-${String(scalar)}`,
+        minimumBytes: 4096,
+        spillable: true,
+      });
+      const workspace = new HashWorkspace(grant, 4096, () => 16 << 20);
+      let batchPeakUsed = 0;
+      const tracked = {
+        allocate(bytes: number): boolean {
+          const ok = workspace.allocate(bytes);
+          if (workspace.used > batchPeakUsed) batchPeakUsed = workspace.used;
+          return ok;
+        },
+        free(bytes: number): void {
+          workspace.free(bytes);
+        },
+      };
+      const set = new PrimitiveDistinct(type, tracked);
+      const expected = new Map<number, Set<string>>();
+      const out: Selection = { rows: new Uint16Array(2048), count: 0 };
+
+      const pushBatch = async (
+        gids: Int32Array,
+        raw: ReadonlyArray<number | bigint | null>,
+        forceBig = false,
+      ): Promise<number> => {
+        const vec = makeFlatVector(type, raw, forceBig);
+        let maxG = 0;
+        for (const g of gids) if (g > maxG) maxG = g;
+        const before = workspace.used;
+        const estimate = set.growthBytes(vec, vec.length, scalar ? 1 : maxG + 1);
+        const peak = before + estimate;
+        expect(await workspace.prepare(peak)).toBe(true);
+        batchPeakUsed = before;
+        const res = set.filter(vec, gids, vec.length, null, scalar, out);
+        expect(batchPeakUsed).toBeLessThanOrEqual(peak);
+
+        const expectedRows: number[] = [];
+        for (let i = 0; i < raw.length; i++) {
+          const v = raw[i];
+          if (v === null || v === undefined) continue;
+          const g = scalar ? 0 : (gids[i] ?? 0);
+          let s = expected.get(g);
+          if (s === undefined) {
+            s = new Set();
+            expected.set(g, s);
+          }
+          const key = canonicalKey(v);
+          if (!s.has(key)) {
+            s.add(key);
+            expectedRows.push(i);
+          }
+        }
+        expect(Array.from(res.rows.subarray(0, res.count))).toEqual(expectedRows);
+        return estimate;
+      };
+
+      try {
+        // Phase 1: 4,096 dense positive IDs per group (promotes from i32 hash to direct bitset!).
+        const groups = scalar ? 1 : 2;
+        for (let b = 0; b < 4; b++) {
+          const n = 2048;
+          const gids = new Int32Array(n);
+          const raw = new Array<number | bigint>(n);
+          for (let i = 0; i < n; i++) {
+            const idx = b * n + i;
+            gids[i] = scalar ? 0 : idx % groups;
+            const id = Math.floor(idx / groups) + 1;
+            raw[i] = kind === "i64" ? BigInt(id) : id;
+          }
+          await pushBatch(gids, raw);
+        }
+
+        // Phase 2: Repeat within current bitRange -> growthBytes should be minimal (base 4096)
+        // and filter should emit 0 rows.
+        {
+          const n = 512;
+          const gids = new Int32Array(n);
+          const raw = new Array<number | bigint>(n);
+          for (let i = 0; i < n; i++) {
+            gids[i] = scalar ? 0 : i % groups;
+            const id = (i % 100) + 1;
+            raw[i] = kind === "i64" ? BigInt(id) : id;
+          }
+          const est = await pushBatch(gids, raw);
+          expect(est).toBe(4096);
+        }
+
+        // Phase 3: Expand dense bitRange (values up to 12,000, still well within bitset density).
+        {
+          const n = 512;
+          const gids = new Int32Array(n);
+          const raw = new Array<number | bigint>(n);
+          for (let i = 0; i < n; i++) {
+            gids[i] = scalar ? 0 : i % groups;
+            const id = 8000 + i;
+            raw[i] = kind === "i64" ? BigInt(id) : id;
+          }
+          await pushBatch(gids, raw);
+        }
+
+        // Phase 4: Verify checkpoint roundtrip while buckets are actively in bitset mode!
+        {
+          const reconstructed = new Map<number, Set<string>>();
+          for (const member of set.members()) {
+            if (member === undefined) continue;
+            const val = readSingleValue(set.memberValue(member.id, type));
+            let s = reconstructed.get(member.group);
+            if (s === undefined) {
+              s = new Set();
+              reconstructed.set(member.group, s);
+            }
+            const key = canonicalKey(val);
+            expect(s.has(key)).toBe(false);
+            s.add(key);
+          }
+          expect(reconstructed).toEqual(expected);
+        }
+
+        // Phase 5: Trigger demotion on group 0 (negative + 0 + sparse value) and wide upgrade on group 1 (or 0 in scalar).
+        if (kind === "i32") {
+          const gids = new Int32Array([0, 0, 0, scalar ? 0 : 1]);
+          await pushBatch(gids, [-7, 0, 100_000_000, -42]);
+        } else if (kind === "f64") {
+          const gids = new Int32Array([0, 0, 0, scalar ? 0 : 1, scalar ? 0 : 1, scalar ? 0 : 1]);
+          await pushBatch(gids, [-7, 0, -0, 0.5, NaN, Infinity]);
+        } else {
+          const gids = new Int32Array([0, 0, scalar ? 0 : 1, scalar ? 0 : 1]);
+          await pushBatch(gids, [-7n, 0n, 9007199254740993n, -9007199254740995n], true);
+        }
+
+        // Final checkpoint roundtrip after demotion / wide upgrade.
+        const reconstructed = new Map<number, Set<string>>();
+        for (const member of set.members()) {
+          if (member === undefined) continue;
+          const val = readSingleValue(set.memberValue(member.id, type));
+          let s = reconstructed.get(member.group);
+          if (s === undefined) {
+            s = new Set();
+            reconstructed.set(member.group, s);
+          }
+          const key = canonicalKey(val);
+          expect(s.has(key)).toBe(false);
+          s.add(key);
+        }
+        expect(reconstructed).toEqual(expected);
+      } finally {
+        set.close();
+        workspace.close();
+        grant.close();
+      }
+      expect(gov.usedBytes).toBe(0);
+    }
+  }
+});
