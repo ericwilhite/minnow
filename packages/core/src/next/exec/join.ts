@@ -3819,9 +3819,9 @@ class Prober {
         (borrowProbe || probeSource.length === 0
           ? 0
           : probeOut.appendNeed(probeSource, shared.pairProbe[0] ?? 0)) +
-          (shared.gatherColumns.length === 0 || skipBuildAppend
+          (buildAppendCols.length === 0 || skipBuildAppend
             ? 0
-            : buildOut.appendFromNeed(level.store, shared.gatherColumns, shared.pairBuild[0] ?? 0)),
+            : buildOut.appendFromNeed(level.store, buildAppendCols, shared.pairBuild[0] ?? 0)),
       );
     }
     let probeColumns: readonly Vector[];

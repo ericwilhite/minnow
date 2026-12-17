@@ -770,13 +770,13 @@ function condition(
             if (validity === null) {
               for (let i = 0; i < n; i++) {
                 target[count] = i;
-                count += values[i] ?? 0;
+                count += values[i] === 1 ? 1 : 0;
               }
             } else {
               for (let i = 0; i < n; i++) {
                 if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
                   target[count] = i;
-                  count += values[i] ?? 0;
+                  count += values[i] === 1 ? 1 : 0;
                 }
               }
             }
@@ -786,14 +786,14 @@ function condition(
               for (let k = 0; k < n; k++) {
                 const i = src[k] ?? 0;
                 target[count] = i;
-                count += values[i] ?? 0;
+                count += values[i] === 1 ? 1 : 0;
               }
             } else {
               for (let k = 0; k < n; k++) {
                 const i = src[k] ?? 0;
                 if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
                   target[count] = i;
-                  count += values[i] ?? 0;
+                  count += values[i] === 1 ? 1 : 0;
                 }
               }
             }

@@ -1217,7 +1217,7 @@ describe("OLAP execution optimizations", () => {
     });
     expect(fixedMin).toBeLessThan(512 * 1024);
 
-    // 2. Deep 25-way hash join under default 128 MiB cap (exceeds previous ~17-join ceiling).
+    // 2. Deep 25-way hash join under an explicit 128 MiB cap (exceeds previous ~17-join ceiling).
     const db = await MinnowDatabase.open({
       backend: new MemoryBackend(),
       durability: "relaxed",

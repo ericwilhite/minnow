@@ -244,10 +244,7 @@ function packStringColumn(
   const rowCount = rows.length;
   let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
   const offsets = new Int32Array(rowCount + 1);
-  const initialCap = Math.min(
-    INT32_MAX_BYTES,
-    Math.max(256, rowCount * Math.max(16, Math.min(256, firstValue.length * 2))),
-  );
+  const initialCap = Math.min(1 << 20, Math.max(256, rowCount * 16));
   let bytes = new Uint8Array(initialCap);
   let pos = 0;
 

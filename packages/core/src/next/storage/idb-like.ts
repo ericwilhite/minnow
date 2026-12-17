@@ -169,6 +169,16 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
   let connectionLost: Error | null = null;
   const markLost = (error: unknown, fallbackMessage: string): Error => {
     connectionLost ??= error instanceof Error ? error : new Error(fallbackMessage);
+    if (!closed) {
+      closed = true;
+      database.onclose = null;
+      database.onversionchange = null;
+      try {
+        database.close();
+      } catch {
+        // Already closed.
+      }
+    }
     return connectionLost;
   };
   const isConnectionLostError = (error: unknown): boolean => {
@@ -177,11 +187,6 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
   };
   database.onversionchange = () => {
     markLost(null, `IndexedDB ${name} connection closed by versionchange`);
-    try {
-      database.close();
-    } catch {
-      // Already closed.
-    }
   };
   database.onclose = () => {
     if (!closed) {

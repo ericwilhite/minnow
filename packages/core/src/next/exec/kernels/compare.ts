@@ -91,19 +91,14 @@ function specialRank(special: number): number {
 
 const TWO32 = 4294967296;
 
-let cachedInt64A: BigInt64Array | null = null;
-let cachedWordsA: Uint32Array = new Uint32Array(0);
-let cachedInt64B: BigInt64Array | null = null;
-let cachedWordsB: Uint32Array = new Uint32Array(0);
+const int64WordViews = new WeakMap<BigInt64Array, Uint32Array>();
 
 function wordsOfInt64(arr: BigInt64Array): Uint32Array {
-  if (arr === cachedInt64A) return cachedWordsA;
-  if (arr === cachedInt64B) return cachedWordsB;
-  const view = int64Words(arr);
-  cachedInt64B = cachedInt64A;
-  cachedWordsB = cachedWordsA;
-  cachedInt64A = arr;
-  cachedWordsA = view;
+  let view = int64WordViews.get(arr);
+  if (view === undefined) {
+    view = int64Words(arr);
+    int64WordViews.set(arr, view);
+  }
   return view;
 }
 

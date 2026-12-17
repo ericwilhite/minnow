@@ -816,7 +816,7 @@ function columnStringAt(col: BatchInputColumn, row: number, colIndex: number): s
     }
     throw new ParameterBindError(`string value expected`, colIndex, "22023");
   }
-  throw new ParameterBindError(`incompatible input column kind ${col.kind}`, colIndex, "22023");
+  throw new ParameterBindError(`string value expected`, colIndex, "22023");
 }
 
 function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
@@ -1133,7 +1133,7 @@ export class BatchInputSource implements BatchSource {
             values[i] = v ? 1 : 0;
           }
         } else {
-          throw new ParameterBindError(`bool value expected (got ${col.kind})`, colIndex, "22023");
+          throw new ParameterBindError("bool value expected", colIndex, "22023");
         }
         return { form: "flat", type, length: count, validity, data: { layout: "bool", values } };
       }
