@@ -864,6 +864,8 @@ function condition(
     }
   };
   return {
+    expr,
+    leftColumns: left,
     filter: (batch, out) => select(batch, out, false),
     unknown: (batch, out) => select(batch, out, true),
   };
@@ -2516,7 +2518,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         fixed(
           rel,
           (_cap, runtime) =>
-            kernelBytes +
+            kernelBytes * 2 +
             filterCache.literalBytes * 2 +
             sourceTarget(runtime, rel.tableId, input) +
             BATCH_ROWS * 16,
@@ -2532,7 +2534,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime,
             rel,
             input,
-            kernelBytes + arrayCache + target + BATCH_ROWS * 16,
+            kernelBytes * 2 + arrayCache + target + BATCH_ROWS * 16,
             BATCH_ROWS,
             (context, grant) => ({ context, grant }),
             ({ context, grant }) =>
@@ -6258,7 +6260,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
         // waiting on credit (`wait = false`, `tryAdmit` only).
-        if (!overCap && plan.root.op !== "modify") {
+        if (
+          !overCap &&
+          plan.root.op !== "modify" &&
+          entries.some(
+            (entry) =>
+              entry.rel.op === "aggregate" ||
+              entry.rel.op === "sort" ||
+              entry.rel.op === "window" ||
+              (entry.rel.op === "join" &&
+                "algorithm" in entry.rel &&
+                entry.rel.algorithm === "hash"),
+          )
+        ) {
           const unretained = sources.filter(
             (source) => bounds.get(source.id)?.unretainedMemory === true,
           );

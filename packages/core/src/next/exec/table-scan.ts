@@ -1133,6 +1133,7 @@ export class TableScan implements BatchSource {
   #memoryPredicate(): Predicate {
     const filter = this.#options.filter;
     if (filter === null) throw new RangeError("No filter to evaluate");
+    if (this.#pushed.length === 0 && this.#residual !== null) return this.#residual;
     this.#memoryFilter ??= new Predicate(filter, {
       ...this.#options.context,
       input: this.#types,
