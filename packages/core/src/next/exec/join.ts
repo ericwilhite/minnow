@@ -602,6 +602,8 @@ class Shared {
   readonly probeDicts: ReadonlyArray<ProbeTextDict | null>;
   readonly probeOutColumns: Vector[];
   readonly outColumns: Vector[];
+  readonly markOutColumns: Vector[];
+  readonly allBuildVarlenCaptured: boolean;
   readonly buildOut: ColumnStore;
   readonly markOut: FlatVector;
   readonly probeNulls: readonly Vector[];
@@ -752,11 +754,35 @@ class Shared {
       }
     }
     this.dictCaptureCols = dictCaptureCols;
+    let allBuildVarlenCaptured = dictCaptureCols.size > 0;
+    if (allBuildVarlenCaptured) {
+      for (let c = 0; c < spec.buildTypes.length; c++) {
+        if (droppedBuild.has(c)) continue;
+        const t = spec.buildTypes[c];
+        if (t !== undefined && layoutOf(t) === "varlen" && !dictCaptureCols.has(c)) {
+          allBuildVarlenCaptured = false;
+          break;
+        }
+      }
+    }
+    this.allBuildVarlenCaptured = allBuildVarlenCaptured;
+    let allGatherVarlenCaptured = dictCaptureCols.size > 0;
+    if (allGatherVarlenCaptured) {
+      for (const c of this.gatherColumns) {
+        const t = spec.buildTypes[c];
+        if (t !== undefined && layoutOf(t) === "varlen" && !dictCaptureCols.has(c)) {
+          allGatherVarlenCaptured = false;
+          break;
+        }
+      }
+    }
     if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
     this.buildPart = new ColumnStore(
       this.gatherColumns.map((c) => columnOf(spec.buildTypes, c)),
       this.pool,
-      { targetBytes: outputTarget },
+      allGatherVarlenCaptured
+        ? { targetBytes: outputTarget, varlenBytes: 64 }
+        : { targetBytes: outputTarget },
     );
     // Prune unread probe columns that no used build column reuses as its key vector.
     const neededByBuild = new Set<number>();
@@ -781,6 +807,7 @@ class Shared {
     });
     this.probeOutColumns = new Array<Vector>(spec.probeTypes.length);
     this.outColumns = new Array<Vector>(spec.probeTypes.length + spec.buildTypes.length);
+    this.markOutColumns = new Array<Vector>(spec.probeTypes.length + 1);
     this.preFilter =
       spec.kind === "inner" && spec.residual?.expr !== undefined
         ? compileResidualPreFilter(
@@ -1039,11 +1066,14 @@ class Level {
     /** What its store and table are charged to (the pool for a chunk of chunk mode). */
     readonly charge: ByteCharge = shared.charge,
   ) {
-    this.store = new ColumnStore(
-      shared.buildTypes,
-      charge,
-      shared.droppedBuild.size > 0 ? { skipped: shared.droppedBuild } : undefined,
-    );
+    const storeOpts: { skipped?: ReadonlySet<number>; varlenBytes?: number } | undefined =
+      shared.droppedBuild.size > 0 || (level === 0 && shared.allBuildVarlenCaptured)
+        ? {
+            ...(shared.droppedBuild.size > 0 ? { skipped: shared.droppedBuild } : {}),
+            ...(level === 0 && shared.allBuildVarlenCaptured ? { varlenBytes: 64 } : {}),
+          }
+        : undefined;
+    this.store = new ColumnStore(shared.buildTypes, charge, storeOpts);
     this.#tableCharge = charge;
     if (level === 0 && shared.dictCaptureCols.size > 0) {
       const n = shared.gatherColumns.length;
@@ -2326,8 +2356,284 @@ class Prober {
         key0 !== null &&
         !level.hasBuildTestNull &&
         shared.layout.nullSafeMask === 0;
+      // Fused single-pass direct float64 probes: bypass intermediate `heads` (and `rowState`)
+      // round-trips for common unique / existence / mark direct-table joins.
+      if (
+        table !== null &&
+        this.chunk === null &&
+        !shared.conditioned &&
+        key0 !== null &&
+        key0.form === "flat" &&
+        key0.validity === null &&
+        key0.data.layout === "f64" &&
+        table.directFloating &&
+        table.directI32Bounds
+      ) {
+        const pVals = key0.data.values;
+        const min = table.directMin;
+        const range = table.directRange;
+        const dBits = table.directBits;
+        const dHeads = table.directHeads;
+        if (markDirect && (dBits !== null || dHeads !== null)) {
+          const mark = shared.markOut;
+          const markVals = (mark.data as { values: Uint8Array }).values;
+          const out = shared.out;
+          if (dBits !== null) {
+            lookupDirectFloatBitsMark(pVals, rows, count, min, range, dBits, markVals, out.rows);
+          } else if (dHeads !== null) {
+            lookupDirectFloatHeadsMark(pVals, rows, count, min, range, dHeads, markVals, out.rows);
+          }
+          out.count = count;
+          mark.length = batch.length;
+          mark.validity = null;
+          shared.resetKeys();
+          shared.profile.probeRows += count;
+          this.#phase = 9;
+          const markCols = shared.markOutColumns;
+          const probeLen = batch.columns.length;
+          for (let c = 0; c < probeLen; c++) markCols[c] = columnOf(batch.columns, c);
+          markCols[probeLen] = mark;
+          return shared.emit({
+            length: batch.length,
+            columns: markCols,
+            selection: identity ? null : out,
+          });
+        }
+        if (
+          level.matched === null &&
+          (shared.kind === "semi" ||
+            shared.kind === "anti" ||
+            (shared.kind === "inner" && table.unique && shared.gatherColumns.length === 0))
+        ) {
+          const out = shared.out;
+          const wantMatch = shared.kind !== "anti";
+          const outCount =
+            dBits !== null
+              ? lookupDirectFloatBitsSelect(
+                  pVals,
+                  rows,
+                  count,
+                  min,
+                  range,
+                  dBits,
+                  wantMatch,
+                  out.rows,
+                )
+              : dHeads !== null
+                ? lookupDirectFloatHeadsSelect(
+                    pVals,
+                    rows,
+                    count,
+                    min,
+                    range,
+                    dHeads,
+                    wantMatch,
+                    out.rows,
+                  )
+                : -1;
+          if (outCount >= 0) {
+            out.count = outCount;
+            shared.resetKeys();
+            shared.profile.probeRows += count;
+            this.#phase = 9;
+            if (outCount === 0) return DONE;
+            if (shared.kind === "semi" || shared.kind === "anti") {
+              return shared.emit({
+                length: batch.length,
+                columns: batch.columns,
+                selection: identity && outCount === batch.length ? null : out,
+              });
+            }
+            const outCols = shared.outColumns;
+            const probeLen = batch.columns.length;
+            const buildLen = shared.buildColumns.length;
+            for (let c = 0; c < probeLen; c++) outCols[c] = columnOf(batch.columns, c);
+            for (let c = 0; c < buildLen; c++) {
+              if (shared.unused.has(c)) {
+                const nulls = shared.buildNulls[c];
+                if (nulls === undefined) throw new RangeError("Unused build column out of range");
+                outCols[probeLen + c] = withLength(nulls, batch.length);
+              } else {
+                outCols[probeLen + c] = columnOf(batch.columns, shared.reuse[c] ?? 0);
+              }
+            }
+            return shared.emit({
+              length: batch.length,
+              columns: outCols,
+              selection: identity && outCount === batch.length ? null : out,
+            });
+          }
+        }
+        if (
+          level.matched === null &&
+          table.unique &&
+          dHeads !== null &&
+          shared.gatherColumns.length === 1 &&
+          level.allBuildFast &&
+          level.buildDicts[0] === null
+        ) {
+          const fast0 = level.buildFast[0];
+          if (fast0 !== null && fast0 !== undefined && fast0.single !== null) {
+            if (shared.kind === "inner") {
+              if (shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
+              const dst = shared.buildPart.chunk(0, 0);
+              const dData = dst.data;
+              let outCount = -1;
+              if (
+                (fast0.layout === "f64" && dData.layout === "f64") ||
+                (fast0.layout === "int64" &&
+                  dData.layout === "int64" &&
+                  dData.values.repr === "safe")
+              ) {
+                const dstArr =
+                  dData.layout === "f64"
+                    ? dData.values
+                    : (dData.values as { values: Float64Array }).values;
+                outCount = lookupDirectFloatInnerGather1F64(
+                  pVals,
+                  rows,
+                  count,
+                  min,
+                  range,
+                  dHeads,
+                  fast0.single as Float64Array,
+                  dstArr,
+                  shared.out.rows,
+                );
+              } else if (fast0.layout === "i32" && dData.layout === "i32") {
+                outCount = lookupDirectFloatInnerGather1I32(
+                  pVals,
+                  rows,
+                  count,
+                  min,
+                  range,
+                  dHeads,
+                  fast0.single as Int32Array,
+                  dData.values,
+                  shared.out.rows,
+                );
+              }
+              if (outCount >= 0) {
+                shared.resetKeys();
+                shared.profile.probeRows += count;
+                this.#phase = 9;
+                if (outCount === 0) return DONE;
+                const out = shared.out;
+                out.count = outCount;
+                dst.length = batch.length;
+                dst.validity = null;
+                shared.buildPart.rows = batch.length;
+                const outCols = shared.outColumns;
+                const probeLen = batch.columns.length;
+                const buildLen = shared.buildColumns.length;
+                for (let c = 0; c < probeLen; c++) outCols[c] = columnOf(batch.columns, c);
+                for (let c = 0; c < buildLen; c++) {
+                  if (shared.unused.has(c)) {
+                    const nulls = shared.buildNulls[c];
+                    if (nulls === undefined)
+                      throw new RangeError("Unused build column out of range");
+                    outCols[probeLen + c] = withLength(nulls, batch.length);
+                  } else {
+                    const p = shared.reuse[c] ?? -1;
+                    outCols[probeLen + c] = p >= 0 ? columnOf(batch.columns, p) : dst;
+                  }
+                }
+                return shared.emit({
+                  length: batch.length,
+                  columns: outCols,
+                  selection: identity && outCount === batch.length ? null : out,
+                });
+              }
+            } else if (
+              shared.kind === "left" &&
+              identity &&
+              count === batch.length &&
+              shared.layout.nullSafeMask === 0 &&
+              canReuseOuterKeys(
+                batch.columns,
+                shared.reuse,
+                shared.unused,
+                shared.buildColumns.length,
+              )
+            ) {
+              if (shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
+              const dst = shared.buildPart.chunk(0, 0);
+              const dData = dst.data;
+              let missFlag = -1;
+              const outerValidity = shared.markValidity;
+              if (
+                (fast0.layout === "f64" && dData.layout === "f64") ||
+                (fast0.layout === "int64" &&
+                  dData.layout === "int64" &&
+                  dData.values.repr === "safe")
+              ) {
+                const dstArr =
+                  dData.layout === "f64"
+                    ? dData.values
+                    : (dData.values as { values: Float64Array }).values;
+                missFlag = lookupDirectFloatLeftGather1F64(
+                  pVals,
+                  count,
+                  min,
+                  range,
+                  dHeads,
+                  fast0.single as Float64Array,
+                  dstArr,
+                  outerValidity,
+                );
+              } else if (fast0.layout === "i32" && dData.layout === "i32") {
+                missFlag = lookupDirectFloatLeftGather1I32(
+                  pVals,
+                  count,
+                  min,
+                  range,
+                  dHeads,
+                  fast0.single as Int32Array,
+                  dData.values,
+                  outerValidity,
+                );
+              }
+              if (missFlag >= 0) {
+                const anyMiss = missFlag !== 0;
+                dst.length = batch.length;
+                dst.validity = anyMiss ? outerValidity : null;
+                shared.buildPart.rows = batch.length;
+                shared.resetKeys();
+                shared.profile.probeRows += count;
+                this.#phase = 9;
+                const outCols = shared.outColumns;
+                const probeLen = batch.columns.length;
+                const buildLen = shared.buildColumns.length;
+                for (let c = 0; c < probeLen; c++) outCols[c] = columnOf(batch.columns, c);
+                for (let c = 0; c < buildLen; c++) {
+                  if (shared.unused.has(c)) {
+                    const nulls = shared.buildNulls[c];
+                    if (nulls === undefined)
+                      throw new RangeError("Unused build column out of range");
+                    outCols[probeLen + c] = withLength(nulls, batch.length);
+                  } else {
+                    const p = shared.reuse[c] ?? -1;
+                    if (p >= 0) {
+                      const pCol = columnOf(batch.columns, p);
+                      outCols[probeLen + c] = anyMiss
+                        ? wrapOuterReuse(pCol, batch.length, outerValidity)
+                        : pCol;
+                    } else {
+                      outCols[probeLen + c] = dst;
+                    }
+                  }
+                }
+                return shared.emit({
+                  length: batch.length,
+                  columns: outCols,
+                  selection: null,
+                });
+              }
+            }
+          }
+        }
+      }
       const wantMatchCount =
-        identity &&
         !shared.conditioned &&
         (shared.kind === "inner" || shared.kind === "left") &&
         (table?.unique ?? false) &&
@@ -2646,8 +2952,7 @@ class Prober {
       const allOuterMatched = identity && !anyMiss && count === batch.length;
       const allOuterMissed = identity && matched === null && directMatched === 0;
       const rowsArg = identity ? null : resident.rows;
-      const gatherLen = shared.gatherColumns.length;
-      if (gatherLen > 0 && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
+      if (level.hasBuildFastCol && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
       const validity = anyMiss ? outerValidity : null;
       for (let c = 0; c < probeLen; c++) outCols[c] = columnOf(batch.columns, c);
       let gIdx = 0;
@@ -2704,7 +3009,7 @@ class Prober {
         }
         gIdx++;
       }
-      if (gatherLen > 0) shared.buildPart.rows = batch.length;
+      if (level.hasBuildFastCol) shared.buildPart.rows = batch.length;
       return shared.emit({
         length: batch.length,
         columns: outCols,
@@ -2738,12 +3043,24 @@ class Prober {
     if (!outer && level.allBuildFast) {
       const directMatched = this.#directMatched;
       let allMatched: boolean;
+      let allRowsMatched: boolean;
       /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-      if (identity && matched === null && chunk === null) {
+      if (matched === null && chunk === null) {
         if (directMatched === 0) return DONE;
-        if (directMatched === batch.length) {
-          allMatched = true;
-        } else {
+        if (directMatched === count) {
+          allRowsMatched = true;
+          if (identity) {
+            allMatched = count === batch.length;
+            if (!allMatched) {
+              for (let k = 0; k < count; k++) out.rows[k] = k;
+              out.count = count;
+            }
+          } else {
+            out.rows.set(resident.rows.subarray(0, count));
+            out.count = count;
+            allMatched = false;
+          }
+        } else if (identity) {
           let outCount = 0;
           const outRows = out.rows;
           for (let k = 0; k < count; k++) {
@@ -2751,7 +3068,19 @@ class Prober {
           }
           out.count = outCount;
           if (outCount === 0) return DONE;
+          allRowsMatched = outCount === count;
           allMatched = outCount === batch.length;
+        } else {
+          let outCount = 0;
+          const outRows = out.rows;
+          const resRows = resident.rows;
+          for (let k = 0; k < count; k++) {
+            if ((heads[k] as number) !== 0) outRows[outCount++] = resRows[k] as number;
+          }
+          out.count = outCount;
+          if (outCount === 0) return DONE;
+          allRowsMatched = outCount === count;
+          allMatched = false;
         }
       } else {
         for (let k = 0; k < count; k++) {
@@ -2764,12 +3093,12 @@ class Prober {
           }
         }
         if (out.count === 0) return DONE;
+        allRowsMatched = out.count === count;
         allMatched = identity && out.count === batch.length;
       }
       /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       const rowsArg = identity ? null : resident.rows;
-      const gatherLen = shared.gatherColumns.length;
-      if (gatherLen > 0 && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
+      if (level.hasBuildFastCol && shared.buildPart.chunkCount === 0) shared.buildPart.vectors();
       const chunkShift = level.store.chunkShift;
       const chunkMask = level.store.chunkMask;
       for (let c = 0; c < probeLen; c++) outCols[c] = columnOf(batch.columns, c);
@@ -2810,14 +3139,14 @@ class Prober {
               null,
               chunkShift,
               chunkMask,
-              allMatched,
+              allRowsMatched,
             );
             outCols[probeLen + c] = dst;
           }
         }
         gIdx++;
       }
-      if (gatherLen > 0) shared.buildPart.rows = batch.length;
+      if (level.hasBuildFastCol) shared.buildPart.rows = batch.length;
       return shared.emit({
         length: batch.length,
         columns: outCols,
@@ -8295,6 +8624,412 @@ function gatherBuildFastPairs(
   }
 }
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+function lookupDirectFloatBitsMark(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  markVals: Uint8Array,
+  outRows: Uint16Array,
+): void {
+  const maxBits = bits.length << 5;
+  const limit = maxBits < range ? maxBits : range;
+  const end4 = count - 3;
+  let k = 0;
+  if (rows === null) {
+    for (; k < end4; k += 4) {
+      const v0 = values[k] as number;
+      const i0 = v0 | 0;
+      const x0 = i0 - min;
+      markVals[k] =
+        i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
+      const v1 = values[k + 1] as number;
+      const i1 = v1 | 0;
+      const x1 = i1 - min;
+      markVals[k + 1] =
+        i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
+      const v2 = values[k + 2] as number;
+      const i2 = v2 | 0;
+      const x2 = i2 - min;
+      markVals[k + 2] =
+        i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
+      const v3 = values[k + 3] as number;
+      const i3 = v3 | 0;
+      const x3 = i3 - min;
+      markVals[k + 3] =
+        i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
+    }
+    for (; k < count; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      markVals[k] =
+        iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+    }
+    return;
+  }
+  for (; k < count; k++) {
+    const row = rows[k] as number;
+    const v = values[row] as number;
+    const iv = v | 0;
+    const idx = iv - min;
+    markVals[row] =
+      iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+    outRows[k] = row;
+  }
+}
+
+function lookupDirectFloatHeadsMark(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  markVals: Uint8Array,
+  outRows: Uint16Array,
+): void {
+  const limit = table.length < range ? table.length : range;
+  const end4 = count - 3;
+  let k = 0;
+  if (rows === null) {
+    for (; k < end4; k += 4) {
+      const v0 = values[k] as number;
+      const i0 = v0 | 0;
+      const x0 = i0 - min;
+      markVals[k] = i0 === v0 && x0 >>> 0 < limit && (table[x0] as number) !== 0 ? 1 : 0;
+      const v1 = values[k + 1] as number;
+      const i1 = v1 | 0;
+      const x1 = i1 - min;
+      markVals[k + 1] = i1 === v1 && x1 >>> 0 < limit && (table[x1] as number) !== 0 ? 1 : 0;
+      const v2 = values[k + 2] as number;
+      const i2 = v2 | 0;
+      const x2 = i2 - min;
+      markVals[k + 2] = i2 === v2 && x2 >>> 0 < limit && (table[x2] as number) !== 0 ? 1 : 0;
+      const v3 = values[k + 3] as number;
+      const i3 = v3 | 0;
+      const x3 = i3 - min;
+      markVals[k + 3] = i3 === v3 && x3 >>> 0 < limit && (table[x3] as number) !== 0 ? 1 : 0;
+    }
+    for (; k < count; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      markVals[k] = iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0 ? 1 : 0;
+    }
+    return;
+  }
+  for (; k < count; k++) {
+    const row = rows[k] as number;
+    const v = values[row] as number;
+    const iv = v | 0;
+    const idx = iv - min;
+    markVals[row] = iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0 ? 1 : 0;
+    outRows[k] = row;
+  }
+}
+
+function lookupDirectFloatBitsSelect(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  wantMatch: boolean,
+  outRows: Uint16Array,
+): number {
+  const maxBits = bits.length << 5;
+  const limit = maxBits < range ? maxBits : range;
+  let outCount = 0;
+  if (rows === null) {
+    if (wantMatch) {
+      const end4 = count - 3;
+      let k = 0;
+      for (; k < end4; k += 4) {
+        const v0 = values[k] as number;
+        const i0 = v0 | 0;
+        const x0 = i0 - min;
+        if (i0 === v0 && x0 >>> 0 < limit && (((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1) !== 0)
+          outRows[outCount++] = k;
+        const v1 = values[k + 1] as number;
+        const i1 = v1 | 0;
+        const x1 = i1 - min;
+        if (i1 === v1 && x1 >>> 0 < limit && (((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1) !== 0)
+          outRows[outCount++] = k + 1;
+        const v2 = values[k + 2] as number;
+        const i2 = v2 | 0;
+        const x2 = i2 - min;
+        if (i2 === v2 && x2 >>> 0 < limit && (((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1) !== 0)
+          outRows[outCount++] = k + 2;
+        const v3 = values[k + 3] as number;
+        const i3 = v3 | 0;
+        const x3 = i3 - min;
+        if (i3 === v3 && x3 >>> 0 < limit && (((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1) !== 0)
+          outRows[outCount++] = k + 3;
+      }
+      for (; k < count; k++) {
+        const v = values[k] as number;
+        const iv = v | 0;
+        const idx = iv - min;
+        if (
+          iv === v &&
+          idx >>> 0 < limit &&
+          (((bits[idx >>> 5] as number) >>> (idx & 31)) & 1) !== 0
+        )
+          outRows[outCount++] = k;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const v = values[k] as number;
+        const iv = v | 0;
+        const idx = iv - min;
+        const hit =
+          iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+        if (hit === 0) outRows[outCount++] = k;
+      }
+    }
+    return outCount;
+  }
+  if (wantMatch) {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] as number;
+      const v = values[row] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit && (((bits[idx >>> 5] as number) >>> (idx & 31)) & 1) !== 0)
+        outRows[outCount++] = row;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] as number;
+      const v = values[row] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      const hit =
+        iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+      if (hit === 0) outRows[outCount++] = row;
+    }
+  }
+  return outCount;
+}
+
+function lookupDirectFloatHeadsSelect(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  wantMatch: boolean,
+  outRows: Uint16Array,
+): number {
+  const limit = table.length < range ? table.length : range;
+  let outCount = 0;
+  if (rows === null) {
+    if (wantMatch) {
+      for (let k = 0; k < count; k++) {
+        const v = values[k] as number;
+        const iv = v | 0;
+        const idx = iv - min;
+        if (iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0) outRows[outCount++] = k;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const v = values[k] as number;
+        const iv = v | 0;
+        const idx = iv - min;
+        if (!(iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0))
+          outRows[outCount++] = k;
+      }
+    }
+    return outCount;
+  }
+  if (wantMatch) {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] as number;
+      const v = values[row] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0) outRows[outCount++] = row;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] as number;
+      const v = values[row] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (!(iv === v && idx >>> 0 < limit && (table[idx] as number) !== 0))
+        outRows[outCount++] = row;
+    }
+  }
+  return outCount;
+}
+
+function lookupDirectFloatInnerGather1F64(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  src: Float64Array,
+  dst: Float64Array,
+  outRows: Uint16Array,
+): number {
+  const limit = table.length < range ? table.length : range;
+  let outCount = 0;
+  if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit) {
+        const head = table[idx] as number;
+        if (head !== 0) {
+          dst[k] = src[head - 1] as number;
+          outRows[outCount++] = k;
+        }
+      }
+    }
+    return outCount;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] as number;
+    const v = values[row] as number;
+    const iv = v | 0;
+    const idx = iv - min;
+    if (iv === v && idx >>> 0 < limit) {
+      const head = table[idx] as number;
+      if (head !== 0) {
+        dst[row] = src[head - 1] as number;
+        outRows[outCount++] = row;
+      }
+    }
+  }
+  return outCount;
+}
+
+function lookupDirectFloatInnerGather1I32(
+  values: Float64Array,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  src: Int32Array,
+  dst: Int32Array,
+  outRows: Uint16Array,
+): number {
+  const limit = table.length < range ? table.length : range;
+  let outCount = 0;
+  if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit) {
+        const head = table[idx] as number;
+        if (head !== 0) {
+          dst[k] = src[head - 1] as number;
+          outRows[outCount++] = k;
+        }
+      }
+    }
+    return outCount;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] as number;
+    const v = values[row] as number;
+    const iv = v | 0;
+    const idx = iv - min;
+    if (iv === v && idx >>> 0 < limit) {
+      const head = table[idx] as number;
+      if (head !== 0) {
+        dst[row] = src[head - 1] as number;
+        outRows[outCount++] = row;
+      }
+    }
+  }
+  return outCount;
+}
+
+function lookupDirectFloatLeftGather1F64(
+  values: Float64Array,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  src: Float64Array,
+  dst: Float64Array,
+  outerValidity: Uint32Array,
+): number {
+  const limit = table.length < range ? table.length : range;
+  const words = (count + 31) >>> 5;
+  let anyMiss = 0;
+  for (let w = 0; w < words; w++) {
+    const base = w << 5;
+    const end = base + 32 < count ? base + 32 : count;
+    let bits = 0;
+    for (let k = base; k < end; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit) {
+        const head = table[idx] as number;
+        if (head !== 0) {
+          dst[k] = src[head - 1] as number;
+          bits |= 1 << (k - base);
+        }
+      }
+    }
+    outerValidity[w] = bits;
+    const full = end - base === 32 ? -1 : (1 << (end - base)) - 1;
+    if ((bits | 0) !== full) anyMiss = 1;
+  }
+  return anyMiss;
+}
+
+function lookupDirectFloatLeftGather1I32(
+  values: Float64Array,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  src: Int32Array,
+  dst: Int32Array,
+  outerValidity: Uint32Array,
+): number {
+  const limit = table.length < range ? table.length : range;
+  const words = (count + 31) >>> 5;
+  let anyMiss = 0;
+  for (let w = 0; w < words; w++) {
+    const base = w << 5;
+    const end = base + 32 < count ? base + 32 : count;
+    let bits = 0;
+    for (let k = base; k < end; k++) {
+      const v = values[k] as number;
+      const iv = v | 0;
+      const idx = iv - min;
+      if (iv === v && idx >>> 0 < limit) {
+        const head = table[idx] as number;
+        if (head !== 0) {
+          dst[k] = src[head - 1] as number;
+          bits |= 1 << (k - base);
+        }
+      }
+    }
+    outerValidity[w] = bits;
+    const full = end - base === 32 ? -1 : (1 << (end - base)) - 1;
+    if ((bits | 0) !== full) anyMiss = 1;
+  }
+  return anyMiss;
+}
+/* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+
 function gatherBuildFastAligned(
   fast: BuildFastCol,
   dst: FlatVector,
@@ -8317,7 +9052,12 @@ function gatherBuildFastAligned(
     if (single !== null) {
       const s = single as Int32Array;
       if (allMatched) {
-        for (let k = 0; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
+        if (rows === null) {
+          for (let k = 0; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
+        } else {
+          for (let k = 0; k < count; k++)
+            d[rows[k] as number] = s[(heads[k] as number) - 1] as number;
+        }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] as number;
@@ -8332,9 +9072,18 @@ function gatherBuildFastAligned(
     } else {
       const chunks = fast.chunks as readonly Int32Array[];
       if (allMatched) {
-        for (let k = 0; k < count; k++) {
-          const b = (heads[k] as number) - 1;
-          d[k] = (chunks[b >>> chunkShift] as Int32Array)[b & chunkMask] as number;
+        if (rows === null) {
+          for (let k = 0; k < count; k++) {
+            const b = (heads[k] as number) - 1;
+            d[k] = (chunks[b >>> chunkShift] as Int32Array)[b & chunkMask] as number;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const b = (heads[k] as number) - 1;
+            d[rows[k] as number] = (chunks[b >>> chunkShift] as Int32Array)[
+              b & chunkMask
+            ] as number;
+          }
         }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
@@ -8367,7 +9116,25 @@ function gatherBuildFastAligned(
     if (single !== null) {
       const s = single as Float64Array;
       if (allMatched) {
-        for (let k = 0; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
+        const end4 = count - 3;
+        let k = 0;
+        if (rows === null) {
+          for (; k < end4; k += 4) {
+            d[k] = s[(heads[k] as number) - 1] as number;
+            d[k + 1] = s[(heads[k + 1] as number) - 1] as number;
+            d[k + 2] = s[(heads[k + 2] as number) - 1] as number;
+            d[k + 3] = s[(heads[k + 3] as number) - 1] as number;
+          }
+          for (; k < count; k++) d[k] = s[(heads[k] as number) - 1] as number;
+        } else {
+          for (; k < end4; k += 4) {
+            d[rows[k] as number] = s[(heads[k] as number) - 1] as number;
+            d[rows[k + 1] as number] = s[(heads[k + 1] as number) - 1] as number;
+            d[rows[k + 2] as number] = s[(heads[k + 2] as number) - 1] as number;
+            d[rows[k + 3] as number] = s[(heads[k + 3] as number) - 1] as number;
+          }
+          for (; k < count; k++) d[rows[k] as number] = s[(heads[k] as number) - 1] as number;
+        }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {
           const head = heads[k] as number;
@@ -8382,9 +9149,18 @@ function gatherBuildFastAligned(
     } else {
       const chunks = fast.chunks as readonly Float64Array[];
       if (allMatched) {
-        for (let k = 0; k < count; k++) {
-          const b = (heads[k] as number) - 1;
-          d[k] = (chunks[b >>> chunkShift] as Float64Array)[b & chunkMask] as number;
+        if (rows === null) {
+          for (let k = 0; k < count; k++) {
+            const b = (heads[k] as number) - 1;
+            d[k] = (chunks[b >>> chunkShift] as Float64Array)[b & chunkMask] as number;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const b = (heads[k] as number) - 1;
+            d[rows[k] as number] = (chunks[b >>> chunkShift] as Float64Array)[
+              b & chunkMask
+            ] as number;
+          }
         }
       } else if (rows === null) {
         for (let k = 0; k < count; k++) {

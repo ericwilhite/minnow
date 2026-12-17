@@ -1937,11 +1937,40 @@ function forSafe8(
   count: number,
   base: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7fff_feff;
+  const end8 = count - 7;
+  let k = 0;
+  let j = from;
+  if (at === 0 && from >= 0 && count <= out.length && from + count <= deltas.length) {
+    if (intBase) {
+      for (; k < end8; k += 8, j += 8) {
+        out[k] = b + (deltas[j] as number);
+        out[k + 1] = b + (deltas[j + 1] as number);
+        out[k + 2] = b + (deltas[j + 2] as number);
+        out[k + 3] = b + (deltas[j + 3] as number);
+        out[k + 4] = b + (deltas[j + 4] as number);
+        out[k + 5] = b + (deltas[j + 5] as number);
+        out[k + 6] = b + (deltas[j + 6] as number);
+        out[k + 7] = b + (deltas[j + 7] as number);
+      }
+      for (; k < count; k++, j++) out[k] = b + (deltas[j] as number);
+      return;
+    }
+    for (; k < end8; k += 8, j += 8) {
+      out[k] = base + (deltas[j] as number);
+      out[k + 1] = base + (deltas[j + 1] as number);
+      out[k + 2] = base + (deltas[j + 2] as number);
+      out[k + 3] = base + (deltas[j + 3] as number);
+      out[k + 4] = base + (deltas[j + 4] as number);
+      out[k + 5] = base + (deltas[j + 5] as number);
+      out[k + 6] = base + (deltas[j + 6] as number);
+      out[k + 7] = base + (deltas[j + 7] as number);
+    }
+    for (; k < count; k++, j++) out[k] = base + (deltas[j] as number);
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
+  for (; k < count; k++, j++) out[at + k] = base + (deltas[j] as number);
 }
 function forSafe16(
   deltas: Uint16Array,
@@ -1951,11 +1980,40 @@ function forSafe16(
   count: number,
   base: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7ffe_ffff;
+  const end8 = count - 7;
+  let k = 0;
+  let j = from;
+  if (at === 0 && from >= 0 && count <= out.length && from + count <= deltas.length) {
+    if (intBase) {
+      for (; k < end8; k += 8, j += 8) {
+        out[k] = b + (deltas[j] as number);
+        out[k + 1] = b + (deltas[j + 1] as number);
+        out[k + 2] = b + (deltas[j + 2] as number);
+        out[k + 3] = b + (deltas[j + 3] as number);
+        out[k + 4] = b + (deltas[j + 4] as number);
+        out[k + 5] = b + (deltas[j + 5] as number);
+        out[k + 6] = b + (deltas[j + 6] as number);
+        out[k + 7] = b + (deltas[j + 7] as number);
+      }
+      for (; k < count; k++, j++) out[k] = b + (deltas[j] as number);
+      return;
+    }
+    for (; k < end8; k += 8, j += 8) {
+      out[k] = base + (deltas[j] as number);
+      out[k + 1] = base + (deltas[j + 1] as number);
+      out[k + 2] = base + (deltas[j + 2] as number);
+      out[k + 3] = base + (deltas[j + 3] as number);
+      out[k + 4] = base + (deltas[j + 4] as number);
+      out[k + 5] = base + (deltas[j + 5] as number);
+      out[k + 6] = base + (deltas[j + 6] as number);
+      out[k + 7] = base + (deltas[j + 7] as number);
+    }
+    for (; k < count; k++, j++) out[k] = base + (deltas[j] as number);
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
+  for (; k < count; k++, j++) out[at + k] = base + (deltas[j] as number);
 }
 function forSafe32(
   deltas: Uint32Array,
@@ -1965,11 +2023,27 @@ function forSafe32(
   count: number,
   base: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = base + (deltas[k] as number);
+  const end4 = count - 3;
+  let k = 0;
+  let j = from;
+  if (at === 0) {
+    for (; k < end4; k += 4, j += 4) {
+      out[k] = base + (deltas[j] as number);
+      out[k + 1] = base + (deltas[j + 1] as number);
+      out[k + 2] = base + (deltas[j + 2] as number);
+      out[k + 3] = base + (deltas[j + 3] as number);
+    }
+    for (; k < count; k++, j++) out[k] = base + (deltas[j] as number);
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] as number);
+  let o = at;
+  for (; k < end4; k += 4, j += 4, o += 4) {
+    out[o] = base + (deltas[j] as number);
+    out[o + 1] = base + (deltas[j + 1] as number);
+    out[o + 2] = base + (deltas[j + 2] as number);
+    out[o + 3] = base + (deltas[j + 3] as number);
+  }
+  for (; k < count; k++, j++, o++) out[o] = base + (deltas[j] as number);
 }
 /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 function shiftOffsets16(
@@ -2120,11 +2194,32 @@ function scaledDiv8(
   base: number,
   power: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7fff_feff;
+  const end4 = count - 3;
+  let k = 0;
+  let j = from;
+  if (at === 0) {
+    if (intBase) {
+      for (; k < end4; k += 4, j += 4) {
+        out[k] = (b + (deltas[j] as number)) / power;
+        out[k + 1] = (b + (deltas[j + 1] as number)) / power;
+        out[k + 2] = (b + (deltas[j + 2] as number)) / power;
+        out[k + 3] = (b + (deltas[j + 3] as number)) / power;
+      }
+      for (; k < count; k++, j++) out[k] = (b + (deltas[j] as number)) / power;
+      return;
+    }
+    for (; k < end4; k += 4, j += 4) {
+      out[k] = (base + (deltas[j] as number)) / power;
+      out[k + 1] = (base + (deltas[j + 1] as number)) / power;
+      out[k + 2] = (base + (deltas[j + 2] as number)) / power;
+      out[k + 3] = (base + (deltas[j + 3] as number)) / power;
+    }
+    for (; k < count; k++, j++) out[k] = (base + (deltas[j] as number)) / power;
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
+  for (; k < count; k++, j++) out[at + k] = (base + (deltas[j] as number)) / power;
 }
 function scaledDiv16(
   deltas: Uint16Array,
@@ -2135,11 +2230,32 @@ function scaledDiv16(
   base: number,
   power: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7ffe_ffff;
+  const end4 = count - 3;
+  let k = 0;
+  let j = from;
+  if (at === 0) {
+    if (intBase) {
+      for (; k < end4; k += 4, j += 4) {
+        out[k] = (b + (deltas[j] as number)) / power;
+        out[k + 1] = (b + (deltas[j + 1] as number)) / power;
+        out[k + 2] = (b + (deltas[j + 2] as number)) / power;
+        out[k + 3] = (b + (deltas[j + 3] as number)) / power;
+      }
+      for (; k < count; k++, j++) out[k] = (b + (deltas[j] as number)) / power;
+      return;
+    }
+    for (; k < end4; k += 4, j += 4) {
+      out[k] = (base + (deltas[j] as number)) / power;
+      out[k + 1] = (base + (deltas[j + 1] as number)) / power;
+      out[k + 2] = (base + (deltas[j + 2] as number)) / power;
+      out[k + 3] = (base + (deltas[j + 3] as number)) / power;
+    }
+    for (; k < count; k++, j++) out[k] = (base + (deltas[j] as number)) / power;
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
+  for (; k < count; k++, j++) out[at + k] = (base + (deltas[j] as number)) / power;
 }
 function scaledDiv32(
   deltas: Uint32Array,
@@ -2150,11 +2266,20 @@ function scaledDiv32(
   base: number,
   power: number,
 ): void {
-  if (from === 0 && at === 0) {
-    for (let k = 0; k < count; k++) out[k] = (base + (deltas[k] as number)) / power;
+  const end4 = count - 3;
+  let k = 0;
+  let j = from;
+  if (at === 0) {
+    for (; k < end4; k += 4, j += 4) {
+      out[k] = (base + (deltas[j] as number)) / power;
+      out[k + 1] = (base + (deltas[j + 1] as number)) / power;
+      out[k + 2] = (base + (deltas[j + 2] as number)) / power;
+      out[k + 3] = (base + (deltas[j + 3] as number)) / power;
+    }
+    for (; k < count; k++, j++) out[k] = (base + (deltas[j] as number)) / power;
     return;
   }
-  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] as number)) / power;
+  for (; k < count; k++, j++) out[at + k] = (base + (deltas[j] as number)) / power;
 }
 
 function scaledGatherAdd8(
@@ -2166,8 +2291,19 @@ function scaledGatherAdd8(
   count: number,
   base: number,
 ): void {
-  for (let k = 0; k < count; k++)
-    out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
+  const end4 = count - 3;
+  let k = 0;
+  if (at === 0) {
+    for (; k < end4; k += 4) {
+      out[k] = base + (deltas[(rows[k] as number) - base0] as number);
+      out[k + 1] = base + (deltas[(rows[k + 1] as number) - base0] as number);
+      out[k + 2] = base + (deltas[(rows[k + 2] as number) - base0] as number);
+      out[k + 3] = base + (deltas[(rows[k + 3] as number) - base0] as number);
+    }
+    for (; k < count; k++) out[k] = base + (deltas[(rows[k] as number) - base0] as number);
+    return;
+  }
+  for (; k < count; k++) out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
 }
 function scaledGatherAdd16(
   deltas: Uint16Array,
@@ -2178,8 +2314,31 @@ function scaledGatherAdd16(
   count: number,
   base: number,
 ): void {
-  for (let k = 0; k < count; k++)
-    out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7ffe_ffff;
+  const end4 = count - 3;
+  let k = 0;
+  if (at === 0 && intBase) {
+    if (base0 === 0) {
+      for (; k < end4; k += 4) {
+        out[k] = b + (deltas[rows[k] as number] as number);
+        out[k + 1] = b + (deltas[rows[k + 1] as number] as number);
+        out[k + 2] = b + (deltas[rows[k + 2] as number] as number);
+        out[k + 3] = b + (deltas[rows[k + 3] as number] as number);
+      }
+      for (; k < count; k++) out[k] = b + (deltas[rows[k] as number] as number);
+      return;
+    }
+    for (; k < end4; k += 4) {
+      out[k] = b + (deltas[(rows[k] as number) - base0] as number);
+      out[k + 1] = b + (deltas[(rows[k + 1] as number) - base0] as number);
+      out[k + 2] = b + (deltas[(rows[k + 2] as number) - base0] as number);
+      out[k + 3] = b + (deltas[(rows[k + 3] as number) - base0] as number);
+    }
+    for (; k < count; k++) out[k] = b + (deltas[(rows[k] as number) - base0] as number);
+    return;
+  }
+  for (; k < count; k++) out[at + k] = base + (deltas[(rows[k] as number) - base0] as number);
 }
 function scaledGatherAdd32(
   deltas: Uint32Array,
@@ -2203,7 +2362,20 @@ function scaledGatherDiv8(
   base: number,
   power: number,
 ): void {
-  for (let k = 0; k < count; k++)
+  const end4 = count - 3;
+  let k = 0;
+  if (at === 0) {
+    for (; k < end4; k += 4) {
+      out[k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
+      out[k + 1] = (base + (deltas[(rows[k + 1] as number) - base0] as number)) / power;
+      out[k + 2] = (base + (deltas[(rows[k + 2] as number) - base0] as number)) / power;
+      out[k + 3] = (base + (deltas[(rows[k + 3] as number) - base0] as number)) / power;
+    }
+    for (; k < count; k++)
+      out[k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
+    return;
+  }
+  for (; k < count; k++)
     out[at + k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
 }
 function scaledGatherDiv16(
@@ -2216,7 +2388,31 @@ function scaledGatherDiv16(
   base: number,
   power: number,
 ): void {
-  for (let k = 0; k < count; k++)
+  const b = base | 0;
+  const intBase = b === base && b <= 0x7ffe_ffff;
+  const end4 = count - 3;
+  let k = 0;
+  if (at === 0 && intBase) {
+    if (base0 === 0) {
+      for (; k < end4; k += 4) {
+        out[k] = (b + (deltas[rows[k] as number] as number)) / power;
+        out[k + 1] = (b + (deltas[rows[k + 1] as number] as number)) / power;
+        out[k + 2] = (b + (deltas[rows[k + 2] as number] as number)) / power;
+        out[k + 3] = (b + (deltas[rows[k + 3] as number] as number)) / power;
+      }
+      for (; k < count; k++) out[k] = (b + (deltas[rows[k] as number] as number)) / power;
+      return;
+    }
+    for (; k < end4; k += 4) {
+      out[k] = (b + (deltas[(rows[k] as number) - base0] as number)) / power;
+      out[k + 1] = (b + (deltas[(rows[k + 1] as number) - base0] as number)) / power;
+      out[k + 2] = (b + (deltas[(rows[k + 2] as number) - base0] as number)) / power;
+      out[k + 3] = (b + (deltas[(rows[k + 3] as number) - base0] as number)) / power;
+    }
+    for (; k < count; k++) out[k] = (b + (deltas[(rows[k] as number) - base0] as number)) / power;
+    return;
+  }
+  for (; k < count; k++)
     out[at + k] = (base + (deltas[(rows[k] as number) - base0] as number)) / power;
 }
 function scaledGatherDiv32(

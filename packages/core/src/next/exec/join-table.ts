@@ -77,6 +77,26 @@ function scanDirectRangeF64(fv: Float64Array, len: number, min: number, max: num
   if (min === Infinity || ((min | 0) === min && (max | 0) === max)) {
     let imin = min === Infinity ? 0x7fffffff : min | 0;
     let imax = max === -Infinity ? -0x80000000 : max | 0;
+    const end4 = len - 3;
+    for (; i < end4; i += 4) {
+      const v0 = fv[i] as number;
+      const v1 = fv[i + 1] as number;
+      const v2 = fv[i + 2] as number;
+      const v3 = fv[i + 3] as number;
+      const i0 = v0 | 0;
+      const i1 = v1 | 0;
+      const i2 = v2 | 0;
+      const i3 = v3 | 0;
+      if (i0 !== v0 || i1 !== v1 || i2 !== v2 || i3 !== v3) break;
+      if (i0 < imin) imin = i0;
+      if (i0 > imax) imax = i0;
+      if (i1 < imin) imin = i1;
+      if (i1 > imax) imax = i1;
+      if (i2 < imin) imin = i2;
+      if (i2 > imax) imax = i2;
+      if (i3 < imin) imin = i3;
+      if (i3 > imax) imax = i3;
+    }
     for (; i < len; i++) {
       const value = fv[i] as number;
       const iv = value | 0;
@@ -106,6 +126,26 @@ function scanDirectRangeF64(fv: Float64Array, len: number, min: number, max: num
 }
 
 function insertDirectF64Bits(fv: Float64Array, len: number, min: number, bits: Uint32Array): void {
+  const i32Bounds = min >= -0x8000_0000 && min + (bits.length << 5) <= 0x8000_0000;
+  if (i32Bounds) {
+    let i = 0;
+    const end4 = len - 3;
+    for (; i < end4; i += 4) {
+      const idx0 = ((fv[i] as number) | 0) - min;
+      bits[idx0 >>> 5] = (bits[idx0 >>> 5] as number) | (1 << (idx0 & 31));
+      const idx1 = ((fv[i + 1] as number) | 0) - min;
+      bits[idx1 >>> 5] = (bits[idx1 >>> 5] as number) | (1 << (idx1 & 31));
+      const idx2 = ((fv[i + 2] as number) | 0) - min;
+      bits[idx2 >>> 5] = (bits[idx2 >>> 5] as number) | (1 << (idx2 & 31));
+      const idx3 = ((fv[i + 3] as number) | 0) - min;
+      bits[idx3 >>> 5] = (bits[idx3 >>> 5] as number) | (1 << (idx3 & 31));
+    }
+    for (; i < len; i++) {
+      const idx = ((fv[i] as number) | 0) - min;
+      bits[idx >>> 5] = (bits[idx >>> 5] as number) | (1 << (idx & 31));
+    }
+    return;
+  }
   for (let i = 0; i < len; i++) {
     const index = (fv[i] as number) - min;
     const w = index >>> 5;
@@ -129,10 +169,27 @@ function insertDirectF64UniqueI32(
   min: number,
   heads: Int32Array,
 ): number {
-  for (let i = 0; i < len; i++) {
+  const base1 = base + 1;
+  let i = 0;
+  const end4 = len - 3;
+  for (; i < end4; i += 4) {
+    const idx0 = ((fv[i] as number) | 0) - min;
+    if ((heads[idx0] as number) !== 0) return i;
+    heads[idx0] = base1 + i;
+    const idx1 = ((fv[i + 1] as number) | 0) - min;
+    if ((heads[idx1] as number) !== 0) return i + 1;
+    heads[idx1] = base1 + i + 1;
+    const idx2 = ((fv[i + 2] as number) | 0) - min;
+    if ((heads[idx2] as number) !== 0) return i + 2;
+    heads[idx2] = base1 + i + 2;
+    const idx3 = ((fv[i + 3] as number) | 0) - min;
+    if ((heads[idx3] as number) !== 0) return i + 3;
+    heads[idx3] = base1 + i + 3;
+  }
+  for (; i < len; i++) {
     const index = ((fv[i] as number) | 0) - min;
     if ((heads[index] as number) !== 0) return i;
-    heads[index] = base + i + 1;
+    heads[index] = base1 + i;
   }
   return -1;
 }
@@ -211,6 +268,27 @@ export class JoinTable {
   #bits: Uint32Array | null = null;
   #min = 0;
   #range = 0;
+  /** Read-only direct-table accessors for fused single-pass probes in `HashJoin`. */
+  get directFloating(): boolean {
+    return this.kind === "direct" && this.#layout.parts[0] === "w2f";
+  }
+  get directHeads(): Int32Array | null {
+    return this.kind === "direct" && this.#bits === null ? this.#heads : null;
+  }
+  get directBits(): Uint32Array | null {
+    return this.kind === "direct" ? this.#bits : null;
+  }
+  get directMin(): number {
+    return this.#min;
+  }
+  get directRange(): number {
+    return this.#range;
+  }
+  get directI32Bounds(): boolean {
+    return (
+      this.kind === "direct" && this.#min >= -0x8000_0000 && this.#min + this.#range <= 0x8000_0000
+    );
+  }
   // Bytes family: encoded keys per store chunk (enc), or the raw key column (raw).
   #encoded: EncodedChunk[] = [];
   #touch = false;
@@ -572,6 +650,7 @@ export class JoinTable {
         if (store.chunkCount === 0) return true;
       } else {
         let next = this.next;
+        const i32Bounds = min >= -0x8000_0000 && min + this.#range <= 0x8000_0000;
         for (let k = 0; k < store.chunkCount; k++) {
           const vector = store.chunk(column, k);
           const len = vector.length;
@@ -594,7 +673,6 @@ export class JoinTable {
             }
           } else if (floating && vector.data.layout === "f64") {
             const fv = vector.data.values;
-            const i32Bounds = min >= -0x8000_0000 && min + this.#range <= 0x8000_0000;
             if (i32Bounds) {
               if (next !== null) {
                 insertDirectF64LinkedI32(fv, 0, len, base, min, heads, next);
@@ -2346,16 +2424,54 @@ function lookupDirectFloatHeads(
   if (validity === null && i32Bounds) {
     /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
     const limit = table.length < range ? table.length : range;
+    const end4 = count - 3;
+    let k = 0;
     if (!countMatches) {
       if (rows === null) {
-        for (let k = 0; k < count; k++) {
+        for (; k < end4; k += 4) {
+          const v0 = values[k] as number;
+          const i0 = v0 | 0;
+          const x0 = i0 - min;
+          heads[k] = i0 === v0 && x0 >>> 0 < limit ? (table[x0] as number) : 0;
+          const v1 = values[k + 1] as number;
+          const i1 = v1 | 0;
+          const x1 = i1 - min;
+          heads[k + 1] = i1 === v1 && x1 >>> 0 < limit ? (table[x1] as number) : 0;
+          const v2 = values[k + 2] as number;
+          const i2 = v2 | 0;
+          const x2 = i2 - min;
+          heads[k + 2] = i2 === v2 && x2 >>> 0 < limit ? (table[x2] as number) : 0;
+          const v3 = values[k + 3] as number;
+          const i3 = v3 | 0;
+          const x3 = i3 - min;
+          heads[k + 3] = i3 === v3 && x3 >>> 0 < limit ? (table[x3] as number) : 0;
+        }
+        for (; k < count; k++) {
           const v = values[k] as number;
           const iv = v | 0;
           const idx = iv - min;
           heads[k] = iv === v && idx >>> 0 < limit ? (table[idx] as number) : 0;
         }
       } else {
-        for (let k = 0; k < count; k++) {
+        for (; k < end4; k += 4) {
+          const v0 = values[rows[k] as number] as number;
+          const i0 = v0 | 0;
+          const x0 = i0 - min;
+          heads[k] = i0 === v0 && x0 >>> 0 < limit ? (table[x0] as number) : 0;
+          const v1 = values[rows[k + 1] as number] as number;
+          const i1 = v1 | 0;
+          const x1 = i1 - min;
+          heads[k + 1] = i1 === v1 && x1 >>> 0 < limit ? (table[x1] as number) : 0;
+          const v2 = values[rows[k + 2] as number] as number;
+          const i2 = v2 | 0;
+          const x2 = i2 - min;
+          heads[k + 2] = i2 === v2 && x2 >>> 0 < limit ? (table[x2] as number) : 0;
+          const v3 = values[rows[k + 3] as number] as number;
+          const i3 = v3 | 0;
+          const x3 = i3 - min;
+          heads[k + 3] = i3 === v3 && x3 >>> 0 < limit ? (table[x3] as number) : 0;
+        }
+        for (; k < count; k++) {
           const v = values[rows[k] as number] as number;
           const iv = v | 0;
           const idx = iv - min;
@@ -2366,7 +2482,31 @@ function lookupDirectFloatHeads(
     }
     let matched = 0;
     if (rows === null) {
-      for (let k = 0; k < count; k++) {
+      for (; k < end4; k += 4) {
+        const v0 = values[k] as number;
+        const i0 = v0 | 0;
+        const x0 = i0 - min;
+        const h0 = i0 === v0 && x0 >>> 0 < limit ? (table[x0] as number) : 0;
+        heads[k] = h0;
+        const v1 = values[k + 1] as number;
+        const i1 = v1 | 0;
+        const x1 = i1 - min;
+        const h1 = i1 === v1 && x1 >>> 0 < limit ? (table[x1] as number) : 0;
+        heads[k + 1] = h1;
+        const v2 = values[k + 2] as number;
+        const i2 = v2 | 0;
+        const x2 = i2 - min;
+        const h2 = i2 === v2 && x2 >>> 0 < limit ? (table[x2] as number) : 0;
+        heads[k + 2] = h2;
+        const v3 = values[k + 3] as number;
+        const i3 = v3 | 0;
+        const x3 = i3 - min;
+        const h3 = i3 === v3 && x3 >>> 0 < limit ? (table[x3] as number) : 0;
+        heads[k + 3] = h3;
+        matched +=
+          ((h0 | -h0) >>> 31) + ((h1 | -h1) >>> 31) + ((h2 | -h2) >>> 31) + ((h3 | -h3) >>> 31);
+      }
+      for (; k < count; k++) {
         const v = values[k] as number;
         const iv = v | 0;
         const idx = iv - min;
@@ -2375,7 +2515,31 @@ function lookupDirectFloatHeads(
         matched += (head | -head) >>> 31;
       }
     } else {
-      for (let k = 0; k < count; k++) {
+      for (; k < end4; k += 4) {
+        const v0 = values[rows[k] as number] as number;
+        const i0 = v0 | 0;
+        const x0 = i0 - min;
+        const h0 = i0 === v0 && x0 >>> 0 < limit ? (table[x0] as number) : 0;
+        heads[k] = h0;
+        const v1 = values[rows[k + 1] as number] as number;
+        const i1 = v1 | 0;
+        const x1 = i1 - min;
+        const h1 = i1 === v1 && x1 >>> 0 < limit ? (table[x1] as number) : 0;
+        heads[k + 1] = h1;
+        const v2 = values[rows[k + 2] as number] as number;
+        const i2 = v2 | 0;
+        const x2 = i2 - min;
+        const h2 = i2 === v2 && x2 >>> 0 < limit ? (table[x2] as number) : 0;
+        heads[k + 2] = h2;
+        const v3 = values[rows[k + 3] as number] as number;
+        const i3 = v3 | 0;
+        const x3 = i3 - min;
+        const h3 = i3 === v3 && x3 >>> 0 < limit ? (table[x3] as number) : 0;
+        heads[k + 3] = h3;
+        matched +=
+          ((h0 | -h0) >>> 31) + ((h1 | -h1) >>> 31) + ((h2 | -h2) >>> 31) + ((h3 | -h3) >>> 31);
+      }
+      for (; k < count; k++) {
         const v = values[rows[k] as number] as number;
         const iv = v | 0;
         const idx = iv - min;
@@ -2581,44 +2745,146 @@ function lookupDirectFloatBits(
   const i32Bounds = min >= -0x8000_0000 && min + range <= 0x8000_0000;
   if (validity === null && i32Bounds) {
     /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    const maxBits = bits.length << 5;
+    const limit = maxBits < range ? maxBits : range;
+    const end4 = count - 3;
+    let k = 0;
     if (!countMatches) {
       if (rows === null) {
-        for (let k = 0; k < count; k++) {
+        for (; k < end4; k += 4) {
+          const v0 = values[k] as number;
+          const i0 = v0 | 0;
+          const x0 = i0 - min;
+          heads[k] =
+            i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
+          const v1 = values[k + 1] as number;
+          const i1 = v1 | 0;
+          const x1 = i1 - min;
+          heads[k + 1] =
+            i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
+          const v2 = values[k + 2] as number;
+          const i2 = v2 | 0;
+          const x2 = i2 - min;
+          heads[k + 2] =
+            i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
+          const v3 = values[k + 3] as number;
+          const i3 = v3 | 0;
+          const x3 = i3 - min;
+          heads[k + 3] =
+            i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
+        }
+        for (; k < count; k++) {
           const v = values[k] as number;
           const iv = v | 0;
           const idx = iv - min;
           heads[k] =
-            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+            iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         }
       } else {
-        for (let k = 0; k < count; k++) {
+        for (; k < end4; k += 4) {
+          const v0 = values[rows[k] as number] as number;
+          const i0 = v0 | 0;
+          const x0 = i0 - min;
+          heads[k] =
+            i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
+          const v1 = values[rows[k + 1] as number] as number;
+          const i1 = v1 | 0;
+          const x1 = i1 - min;
+          heads[k + 1] =
+            i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
+          const v2 = values[rows[k + 2] as number] as number;
+          const i2 = v2 | 0;
+          const x2 = i2 - min;
+          heads[k + 2] =
+            i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
+          const v3 = values[rows[k + 3] as number] as number;
+          const i3 = v3 | 0;
+          const x3 = i3 - min;
+          heads[k + 3] =
+            i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
+        }
+        for (; k < count; k++) {
           const v = values[rows[k] as number] as number;
           const iv = v | 0;
           const idx = iv - min;
           heads[k] =
-            iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+            iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         }
       }
       return 0;
     }
     let matched = 0;
     if (rows === null) {
-      for (let k = 0; k < count; k++) {
+      for (; k < end4; k += 4) {
+        const v0 = values[k] as number;
+        const i0 = v0 | 0;
+        const x0 = i0 - min;
+        const h0 =
+          i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
+        heads[k] = h0;
+        const v1 = values[k + 1] as number;
+        const i1 = v1 | 0;
+        const x1 = i1 - min;
+        const h1 =
+          i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
+        heads[k + 1] = h1;
+        const v2 = values[k + 2] as number;
+        const i2 = v2 | 0;
+        const x2 = i2 - min;
+        const h2 =
+          i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
+        heads[k + 2] = h2;
+        const v3 = values[k + 3] as number;
+        const i3 = v3 | 0;
+        const x3 = i3 - min;
+        const h3 =
+          i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
+        heads[k + 3] = h3;
+        matched += h0 + h1 + h2 + h3;
+      }
+      for (; k < count; k++) {
         const v = values[k] as number;
         const iv = v | 0;
         const idx = iv - min;
         const head =
-          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+          iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         heads[k] = head;
         matched += head;
       }
     } else {
-      for (let k = 0; k < count; k++) {
+      for (; k < end4; k += 4) {
+        const v0 = values[rows[k] as number] as number;
+        const i0 = v0 | 0;
+        const x0 = i0 - min;
+        const h0 =
+          i0 === v0 && x0 >>> 0 < limit ? ((bits[x0 >>> 5] as number) >>> (x0 & 31)) & 1 : 0;
+        heads[k] = h0;
+        const v1 = values[rows[k + 1] as number] as number;
+        const i1 = v1 | 0;
+        const x1 = i1 - min;
+        const h1 =
+          i1 === v1 && x1 >>> 0 < limit ? ((bits[x1 >>> 5] as number) >>> (x1 & 31)) & 1 : 0;
+        heads[k + 1] = h1;
+        const v2 = values[rows[k + 2] as number] as number;
+        const i2 = v2 | 0;
+        const x2 = i2 - min;
+        const h2 =
+          i2 === v2 && x2 >>> 0 < limit ? ((bits[x2 >>> 5] as number) >>> (x2 & 31)) & 1 : 0;
+        heads[k + 2] = h2;
+        const v3 = values[rows[k + 3] as number] as number;
+        const i3 = v3 | 0;
+        const x3 = i3 - min;
+        const h3 =
+          i3 === v3 && x3 >>> 0 < limit ? ((bits[x3 >>> 5] as number) >>> (x3 & 31)) & 1 : 0;
+        heads[k + 3] = h3;
+        matched += h0 + h1 + h2 + h3;
+      }
+      for (; k < count; k++) {
         const v = values[rows[k] as number] as number;
         const iv = v | 0;
         const idx = iv - min;
         const head =
-          iv === v && idx >>> 0 < range ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
+          iv === v && idx >>> 0 < limit ? ((bits[idx >>> 5] as number) >>> (idx & 31)) & 1 : 0;
         heads[k] = head;
         matched += head;
       }

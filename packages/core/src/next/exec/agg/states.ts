@@ -312,14 +312,8 @@ function batchUniformScale(
 const validityBytes = (count: number): number => 4 * ((count + 31) >>> 5);
 
 function validityFrom(present: Uint8Array, from: number, count: number): Validity | null {
-  let any = false;
-  for (let k = 0; k < count; k++) {
-    if (present[from + k] === 0) {
-      any = true;
-      break;
-    }
-  }
-  if (!any) return null;
+  if (count === 0) return null;
+  if (!present.subarray(from, from + count).includes(0)) return null;
   const validity = new Uint32Array((count + 31) >>> 5);
   for (let k = 0; k < count; k++)
     if (present[from + k] !== 0) validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
@@ -1511,26 +1505,103 @@ function sumDense(
   rows: Uint16Array,
   count: number,
 ): number {
+  if (count === 0) return 0;
   let k = 0;
   if (rows === IDENTITY) {
+    if (count >= 4 && (gids[0] === gids[1] || gids[1] === gids[2] || gids[2] === gids[3])) {
+      let prevG = gids[0] as number;
+      let acc = (sums[prevG] as number) + (values[0] as number);
+      if (acc - acc !== 0) return 0;
+      has[prevG] = 1;
+      for (k = 1; k < count; k++) {
+        const g = gids[k] as number;
+        if (g === prevG) {
+          const next = acc + (values[k] as number);
+          if (next - next !== 0) {
+            sums[prevG] = acc;
+            return k;
+          }
+          acc = next;
+        } else {
+          sums[prevG] = acc;
+          prevG = g;
+          const next = (sums[g] as number) + (values[k] as number);
+          if (next - next !== 0) return k;
+          acc = next;
+          has[g] = 1;
+        }
+      }
+      sums[prevG] = acc;
+      return count;
+    }
+    const end4 = count - 3;
+    for (; k < end4; k += 4) {
+      const g0 = gids[k] as number;
+      const n0 = (sums[g0] as number) + (values[k] as number);
+      if (n0 - n0 !== 0) return k;
+      sums[g0] = n0;
+      has[g0] = 1;
+      const g1 = gids[k + 1] as number;
+      const n1 = (sums[g1] as number) + (values[k + 1] as number);
+      if (n1 - n1 !== 0) return k + 1;
+      sums[g1] = n1;
+      has[g1] = 1;
+      const g2 = gids[k + 2] as number;
+      const n2 = (sums[g2] as number) + (values[k + 2] as number);
+      if (n2 - n2 !== 0) return k + 2;
+      sums[g2] = n2;
+      has[g2] = 1;
+      const g3 = gids[k + 3] as number;
+      const n3 = (sums[g3] as number) + (values[k + 3] as number);
+      if (n3 - n3 !== 0) return k + 3;
+      sums[g3] = n3;
+      has[g3] = 1;
+    }
     for (; k < count; k++) {
       const g = gids[k] as number;
       const next = (sums[g] as number) + (values[k] as number);
-      if (next - next !== 0) break;
+      if (next - next !== 0) return k;
       sums[g] = next;
       has[g] = 1;
     }
-    return k;
+    return count;
+  }
+  const end4 = count - 3;
+  for (; k < end4; k += 4) {
+    const i0 = rows[k] as number;
+    const g0 = gids[i0] as number;
+    const n0 = (sums[g0] as number) + (values[i0] as number);
+    if (n0 - n0 !== 0) return k;
+    sums[g0] = n0;
+    has[g0] = 1;
+    const i1 = rows[k + 1] as number;
+    const g1 = gids[i1] as number;
+    const n1 = (sums[g1] as number) + (values[i1] as number);
+    if (n1 - n1 !== 0) return k + 1;
+    sums[g1] = n1;
+    has[g1] = 1;
+    const i2 = rows[k + 2] as number;
+    const g2 = gids[i2] as number;
+    const n2 = (sums[g2] as number) + (values[i2] as number);
+    if (n2 - n2 !== 0) return k + 2;
+    sums[g2] = n2;
+    has[g2] = 1;
+    const i3 = rows[k + 3] as number;
+    const g3 = gids[i3] as number;
+    const n3 = (sums[g3] as number) + (values[i3] as number);
+    if (n3 - n3 !== 0) return k + 3;
+    sums[g3] = n3;
+    has[g3] = 1;
   }
   for (; k < count; k++) {
     const i = rows[k] as number;
     const g = gids[i] as number;
     const next = (sums[g] as number) + (values[i] as number);
-    if (next - next !== 0) break;
+    if (next - next !== 0) return k;
     sums[g] = next;
     has[g] = 1;
   }
-  return k;
+  return count;
 }
 
 /**
@@ -1972,9 +2043,16 @@ class FloatSumAccumulator implements Accumulator {
     this.#memory = new Charged(charge);
   }
   grow(groups: number): void {
-    if (groups <= this.#sums.length) return;
-    const capacity = grownCapacity(this.#sums.length, groups);
     const before = this.#sums.length;
+    if (groups <= before) return;
+    let capacity: number;
+    if (before === 0) {
+      capacity = groups >= 64 ? 1 << (32 - Math.clz32(groups - 1)) : groups;
+    } else if (before === 4096) {
+      capacity = Math.max(groups, 16_384);
+    } else {
+      capacity = grownCapacity(before, groups);
+    }
     this.#sums = this.#memory.float64(this.#sums, capacity);
     // SUM starts from −0, the additive identity (PostgreSQL's first value is the state, so
     // SUM(−0) is −0); AVG's sum starts from 0 (float8_accum's initial {0,0,0}).
