@@ -15412,3 +15412,15 @@ export const BOM_UTF8_DECODE_REACH = [
   "json literal cast",
   "ARRAY text and enum",
 ] as const;
+
+/** Lowering CSE hoists only pure, unconditional repeated subexpressions and preserves SQL errors. */
+export const LOWERING_CSE_REACH = [
+  "hoisted subexpression",
+  "project CSE",
+  "filter CSE",
+  "aggregate CSE",
+  "nested CSE",
+  "mixed unconditional and conditional",
+  "conditional-only guarded",
+  "volatile unhoisted",
+] as const;
