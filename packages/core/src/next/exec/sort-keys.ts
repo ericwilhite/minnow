@@ -702,11 +702,16 @@ const f64Words = new Uint32Array(f64.buffer);
 /**
  * Encodes fixed-width keys straight into the prefix words (no byte keys): the direct mode of
  * key mode. Row k of a call is `prefixes[w][k]`.
+ *
+ * The constructor charges for `capacity` rows a call, the most a caller passes. The buffers are
+ * allocated inside that charge by `encode`, for the largest call so far: a top-N over a selective
+ * scan encodes a handful of rows a batch, and never pays to zero the whole capacity. `prefixes`
+ * and `prefixVectors` therefore describe the latest call only; read them after `encode`.
  */
 export class DirectKeyEncoder {
-  readonly prefixes: Int32Array[];
-  readonly prefixVectors: FlatVector[];
-  readonly #bytes: Uint8Array;
+  readonly prefixes: Int32Array[] = [];
+  readonly prefixVectors: FlatVector[] = [];
+  #bytes = new Uint8Array(0);
   constructor(
     readonly types: readonly PhysicalType[],
     readonly sortColumns: readonly SortColumn[],
@@ -715,15 +720,22 @@ export class DirectKeyEncoder {
   ) {
     if (!charge.allocate(capacity * (PREFIX_WORDS * 4 + 4 * PREFIX_WORDS)))
       throw new RangeError("A sort key encoder must be admitted");
-    this.prefixes = Array.from({ length: PREFIX_WORDS }, () => new Int32Array(capacity));
-    this.#bytes = new Uint8Array(capacity * 4 * PREFIX_WORDS);
-    this.prefixVectors = this.prefixes.map((values): FlatVector => ({
-      form: "flat",
-      type: { kind: "int32", bits: 32 },
-      length: 0,
-      validity: null,
-      data: { layout: "i32", values },
-    }));
+    this.#resize(0);
+  }
+
+  #resize(rows: number): void {
+    this.#bytes = new Uint8Array(rows * 4 * PREFIX_WORDS);
+    for (let w = 0; w < PREFIX_WORDS; w++) {
+      const values = new Int32Array(rows);
+      this.prefixes[w] = values;
+      this.prefixVectors[w] = {
+        form: "flat",
+        type: { kind: "int32", bits: 32 },
+        length: 0,
+        validity: null,
+        data: { layout: "i32", values },
+      };
+    }
   }
 
   get tail(): Vector[] {
@@ -732,6 +744,12 @@ export class DirectKeyEncoder {
 
   encode(columns: readonly Vector[], ids: Uint16Array | null, from: number, count: number): void {
     const stride = 4 * PREFIX_WORDS;
+    const held = this.#bytes.length / stride;
+    if (count > held && held < this.capacity) {
+      let rows = 64;
+      while (rows < count) rows *= 2;
+      this.#resize(Math.min(rows, this.capacity));
+    }
     const out = this.#bytes;
     out.fill(0, 0, count * stride);
     let at = 0;

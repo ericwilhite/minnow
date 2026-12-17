@@ -208,6 +208,22 @@ function specForRows(rows: Uint16Array, count: number): DecodeSpec {
   return { from, to: from + count };
 }
 
+/**
+ * `specForRows` for `rows[0 … count)` when `known` already classifies `rows[0 … knownCount)`
+ * (the same positions, possibly in another array). A prefix of a contiguous run is contiguous, so
+ * shrinking a batch never re-walks it; a gapped selection is walked again, up to its first gap.
+ */
+function specForPrefix(
+  rows: Uint16Array,
+  count: number,
+  known: DecodeSpec,
+  knownCount: number,
+): DecodeSpec {
+  if ("from" in known && count > 0 && count <= knownCount)
+    return count === knownCount ? known : { from: known.from, to: known.from + count };
+  return specForRows(rows, count);
+}
+
 /** At or above this share of a range's positions selected, decode the range densely (B2's 40 %). */
 export const DENSE_SELECTION = 0.4;
 
@@ -2621,6 +2637,7 @@ export class TableScan implements BatchSource {
     }
     this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
+    // One contiguity walk per batch: every later prefix reuses the classification.
     let takeSpec = specForRows(positions, take);
     yield* this.#loadPages(group, takeSpec);
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
@@ -2629,12 +2646,14 @@ export class TableScan implements BatchSource {
       if (take <= 1) break;
       const bytes = this.#bytesFor(group, takeSpec);
       if (bytes <= this.#target) break;
-      take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-      takeSpec = specForRows(positions, take);
+      const fewer = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
+      take = fewer;
     }
     while (!(yield* this.#prepay(group, takeSpec))) {
-      take = Math.max(1, Math.floor(take / 2));
-      takeSpec = specForRows(positions, take);
+      const fewer = Math.max(1, Math.floor(take / 2));
+      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
+      take = fewer;
     }
     if (take < count) this.stats.splits += 1;
     // The taken positions move to `#survivors` before `pending` is shifted (below).
@@ -2665,9 +2684,10 @@ export class TableScan implements BatchSource {
         if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
         for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
       } else {
+        // Every candidate passed: the rows kept are a prefix of the ones classified above.
         kept = Math.min(take, wanted);
         consumed = kept;
-        if (kept === take) keptSpec = survTakeSpec;
+        keptSpec = specForPrefix(survivors, kept, survTakeSpec, take);
       }
     } else {
       keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };
@@ -2820,6 +2840,7 @@ export class TableScan implements BatchSource {
     }
     this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
+    // One contiguity walk per batch: every later prefix reuses the classification.
     let takeSpec = specForRows(positions, take);
     yield* this.#loadPages(group, takeSpec);
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
@@ -2828,12 +2849,14 @@ export class TableScan implements BatchSource {
       if (take <= 1) break;
       const bytes = this.#bytesFor(group, takeSpec);
       if (bytes <= this.#target) break;
-      take = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
-      takeSpec = specForRows(positions, take);
+      const fewer = Math.max(1, Math.min(take - 1, Math.floor((take * this.#target) / bytes)));
+      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
+      take = fewer;
     }
     while (!(yield* this.#prepay(group, takeSpec))) {
-      take = Math.max(1, Math.floor(take / 2));
-      takeSpec = specForRows(positions, take);
+      const fewer = Math.max(1, Math.floor(take / 2));
+      takeSpec = specForPrefix(positions, fewer, takeSpec, take);
+      take = fewer;
     }
     if (take < count) this.stats.splits += 1;
     // The taken positions move to `#survivors` before `pending` is shifted (below).
@@ -2864,9 +2887,10 @@ export class TableScan implements BatchSource {
         if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
         for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
       } else {
+        // Every candidate passed: the rows kept are a prefix of the ones classified above.
         kept = Math.min(take, wanted);
         consumed = kept;
-        if (kept === take) keptSpec = survTakeSpec;
+        keptSpec = specForPrefix(survivors, kept, survTakeSpec, take);
       }
     } else {
       keptSpec = "from" in takeSpec ? takeSpec : { rows: survivors, count: take };

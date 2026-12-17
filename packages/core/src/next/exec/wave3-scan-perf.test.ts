@@ -3,6 +3,7 @@
  * column-store, reader, and index-access optimizations.
  */
 import { describe, expect, it } from "vitest";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ColumnDef } from "../access/catalog.js";
 import type {
   DeletionVector,
@@ -22,7 +23,7 @@ import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { ChunkReader, PageBudgetError } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch, FlatVector, Selection } from "../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
 import { ProjectOperator } from "./filter.js";
 import { encodeIndexKey } from "./index-access.js";
@@ -46,7 +47,9 @@ import {
 import { OutputArena } from "./kernels/vectors.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { chunkReads, type ColumnChunkRef } from "./scan.js";
+import { DirectKeyEncoder, PREFIX_WORDS, type SortColumn } from "./sort-keys.js";
 import { TableScan } from "./table-scan.js";
+import { GroupedTopK } from "./window-sort.js";
 
 const encoder = new TextEncoder();
 const N12 = decimal(12, 2);
@@ -609,6 +612,154 @@ describe("Wave 3 Lane 3: page parsePage safe-range validation and ChunkReader.lo
     r0.close();
     r1.close();
   });
+  it("classifies each gathered batch once and reuses it for prefixes, filters, and row demand", async () => {
+    // The gather path walks a batch's positions once to decide between a row range and a row
+    // list, then derives every later prefix (byte-target split, residual survivors, row demand)
+    // from that answer. The law is the scan's contract: the selected rows, in row-id order, with
+    // their own values, whatever the batch boundaries are.
+    const space = new MemoryExtentSpace();
+    const rowCount = 8192;
+    // Two contiguous runs, each under the dense threshold of its 1,024-row window; the second
+    // ends on the group's last row.
+    const inRun = (i: number): boolean => (i >= 3100 && i < 3400) || i >= rowCount - 200;
+    const w = (i: number): number => (i * 31 + 7) % 1000;
+    const payload = (i: number): string => `row_${String(i)}_${"q".repeat(40 + (i % 13))}`;
+    const g0 = await makeGroup(
+      0,
+      [
+        // k: 1 on one contiguous run (a row range), 2 on every fifth row elsewhere (a row list).
+        {
+          type: I32,
+          values: Array.from({ length: rowCount }, (_, i) => (inRun(i) ? 1 : i % 5 === 0 ? 2 : 0)),
+        },
+        { type: I32, values: Array.from({ length: rowCount }, (_, i) => i) },
+        { type: I32, values: Array.from({ length: rowCount }, (_, i) => (i * 7919) % 1000) },
+        { type: I32, values: Array.from({ length: rowCount }, (_, i) => w(i)) },
+        {
+          type: TEXT,
+          values: Array.from({ length: rowCount }, (_, i) =>
+            i % 11 === 0 ? null : encoder.encode(payload(i)),
+          ),
+        },
+      ],
+      space,
+      { batch: 1024 },
+    );
+    const defs = [
+      colDef(1, "k", I32),
+      colDef(2, "id", I32),
+      colDef(3, "v", I32),
+      colDef(4, "w", I32),
+      colDef(5, "payload", TEXT),
+    ];
+    const table: TableSnapshot = {
+      tableId: 1,
+      schemaVersion: 1,
+      columns: defs,
+      segments: [g0],
+      liveRowCount: rowCount,
+    };
+    const keyIs = (k: number): ScalarExpr => cmp("=", col(0, I32), lit(numbers(I32, [k])));
+    // Column against column: not pushable, so it runs as the residual over gathered candidates.
+    const and = (left: ScalarExpr, right: ScalarExpr): ScalarExpr => ({
+      op: "and",
+      args: [left, right],
+      type: { kind: "bool" },
+    });
+    const residuals: ReadonlyArray<{
+      name: string;
+      expr: ScalarExpr | null;
+      keep: (i: number) => boolean;
+    }> = [
+      { name: "none", expr: null, keep: () => true },
+      // Keeps a scattered subset: the survivors are a row list whatever the candidates were.
+      {
+        name: "scattered",
+        expr: cmp("<", col(2, I32), lit(numbers(I32, [400]))),
+        keep: (i) => (i * 7919) % 1000 < 400,
+      },
+      // Column against column, true on every row: the survivors are the candidates.
+      { name: "all", expr: cmp("<=", col(1, I32), col(1, I32)), keep: () => true },
+      // Column against column, about half the candidates: the survivors of a row range are a
+      // row list.
+      {
+        name: "column-pair",
+        expr: cmp("<", col(2, I32), col(3, I32)),
+        keep: (i) => (i * 7919) % 1000 < w(i),
+      },
+    ];
+    let gathers = 0;
+    let splits = 0;
+    for (const key of [1, 2]) {
+      for (const residual of residuals) {
+        for (const targetBytes of [undefined, 2048, 64]) {
+          for (const limit of [Infinity, 1, 37, 700]) {
+            const label = `k=${String(key)} residual=${residual.name} target=${String(targetBytes)} limit=${String(limit)}`;
+            const expected: number[] = [];
+            for (let i = 0; i < rowCount && expected.length < limit; i++) {
+              const k = inRun(i) ? 1 : i % 5 === 0 ? 2 : 0;
+              if (k === key && residual.keep(i)) expected.push(i);
+            }
+            const budget = new TestBudget();
+            let emitted = 0;
+            const scan = new TableScan({
+              table,
+              columns: [1, 2, 3, 4, 5],
+              filter: residual.expr === null ? keyIs(key) : and(keyIs(key), residual.expr),
+              emitLocator: false,
+              pages: space,
+              reads: chunkReads,
+              budget,
+              ...(targetBytes === undefined ? {} : { targetBytes }),
+              rowsNeeded: () => limit - emitted,
+              context: {
+                arena: new OutputArena(UNCHARGED, 2048),
+                input: [],
+                params: { slots: [] },
+              },
+              yieldIntervalMs: Infinity,
+            });
+            const ids: number[] = [];
+            const payloads: Array<string | null> = [];
+            let batches = 0;
+            for (;;) {
+              const item = await scan.next();
+              if (item === null) break;
+              batches += 1;
+              const { batch } = item;
+              const active =
+                batch.selection === null
+                  ? Array.from({ length: batch.length }, (_, k) => k)
+                  : Array.from(batch.selection.rows.subarray(0, batch.selection.count));
+              expect(active.length, label).toBeLessThanOrEqual(limit - emitted);
+              for (const row of active) {
+                expect(valueAt(defined(batch.columns[0]), row), label).toBe(key);
+                ids.push(valueAt(defined(batch.columns[1]), row) as number);
+                payloads.push(valueAt(defined(batch.columns[4]), row) as string | null);
+              }
+              emitted += active.length;
+              item.transfer?.release();
+            }
+            scan.abort();
+            expect(ids, label).toEqual(expected);
+            expect(payloads, label).toEqual(
+              expected.map((i) => (i % 11 === 0 ? null : payload(i))),
+            );
+            expect(budget.held, label).toBe(0);
+            // A 2,048-byte target holds many of these ~70-byte rows: a prefix that kept naming
+            // the whole batch would shrink to one row a batch.
+            if (targetBytes === 2048 && residual.expr === null && limit === Infinity)
+              expect(batches, label).toBeLessThan(expected.length / 6);
+            gathers += scan.stats.gatherBatches;
+            splits += scan.stats.splits;
+          }
+        }
+      }
+    }
+    // The matrix reaches the gather path and its byte-target prefix splits.
+    expect(gathers).toBeGreaterThan(100);
+    expect(splits).toBeGreaterThan(100);
+  });
 });
 
 describe("Wave 3 Lane 3: ColumnStore, ProjectOperator, and IndexAccess fast paths", () => {
@@ -851,6 +1002,373 @@ describe("Wave 3 Lane 3: ColumnStore, ProjectOperator, and IndexAccess fast path
       arena.close();
       expect(grant.allocated).toBe(0);
       grant.close();
+    }
+  });
+});
+
+describe("Wave 3 Lane 3: grouped top-K thresholds, release, and key encoder sizing", () => {
+  /** One ORDER BY value of the top-K matrix: NULL, a NUMERIC special, or an exact number. */
+  type Key =
+    | null
+    | { readonly special: 1 | 2 | 3 }
+    | { readonly special: 0; readonly coefficient: number; readonly scale: number };
+  type KeyShape = "numeric" | "numeric-mixed" | "int32" | "float64";
+
+  /** PostgreSQL's order of two non-NULL keys: −Infinity, finite values, +Infinity, NaN. */
+  function compareKeys(a: Exclude<Key, null>, b: Exclude<Key, null>): number {
+    const rank = (key: Exclude<Key, null>): number =>
+      key.special === 3 ? 0 : key.special === 0 ? 1 : key.special === 2 ? 2 : 3;
+    if (a.special !== 0 || b.special !== 0) return rank(a) - rank(b);
+    // Exact at any pair of scales: scale both coefficients to the larger one.
+    const scale = Math.max(a.scale, b.scale);
+    const x = BigInt(a.coefficient) * 10n ** BigInt(scale - a.scale);
+    const y = BigInt(b.coefficient) * 10n ** BigInt(scale - b.scale);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+
+  /** `whole` at `scale` digits, nudged by `ulps` of that scale: equal values at unequal scales. */
+  function mixedScale(whole: number, scale: number, ulps: number): Key {
+    return { special: 0, coefficient: whole * 10 ** scale + ulps, scale };
+  }
+
+  function keyVector(shape: KeyShape, keys: readonly Key[]): FlatVector {
+    const validity = keys.some((key) => key === null)
+      ? Uint32Array.from({ length: (keys.length + 31) >>> 5 }, (_, word) =>
+          keys
+            .slice(word * 32, word * 32 + 32)
+            .reduce((bits, key, bit) => (key === null ? bits : (bits | (1 << bit)) >>> 0), 0),
+        )
+      : null;
+    const finite = keys.map((key) => (key !== null && key.special === 0 ? key : null));
+    if (shape === "int32")
+      return {
+        form: "flat",
+        type: I32,
+        length: keys.length,
+        validity,
+        // A NULL slot holds a value that would win either direction if it were read.
+        data: { layout: "i32", values: Int32Array.from(finite, (key) => key?.coefficient ?? 0) },
+      };
+    if (shape === "float64")
+      return {
+        form: "flat",
+        type: F64,
+        length: keys.length,
+        validity,
+        data: {
+          layout: "f64",
+          values: Float64Array.from(keys, (key) =>
+            key === null
+              ? 0
+              : key.special !== 0
+                ? key.special === 1
+                  ? Number.NaN
+                  : key.special === 2
+                    ? Infinity
+                    : -Infinity
+                : // −0 and 0 are one key.
+                  key.coefficient === 0 && key.scale === 1
+                  ? -0
+                  : key.coefficient,
+          ),
+        },
+      };
+    // The shape a computed NUMERIC arrives in (ROUND(CAST(x AS NUMERIC), 4)): a scale per row and
+    // a special flag per row, whether or not any row is special.
+    return {
+      form: "flat",
+      type: N_MIXED,
+      length: keys.length,
+      validity,
+      data: {
+        layout: "decimal",
+        scale: null,
+        // "numeric" is one scale throughout (the q7 shape); "numeric-mixed" keeps each row's own.
+        scales: Uint16Array.from(finite, (key) => (shape === "numeric" ? 4 : (key?.scale ?? 0))),
+        coefficients: {
+          repr: "safe",
+          values: Float64Array.from(finite, (key) => key?.coefficient ?? 0),
+        },
+        specials: Uint8Array.from(keys, (key) => (key === null ? 0 : key.special)),
+      },
+    };
+  }
+
+  const TOP_K_SEEDS = seedsFor("wave3-grouped-topk-thresholds", [0x51ed, 0x7a11, 0x0c0de]);
+  const RANKINGS = ["row_number", "rank", "dense_rank"] as const;
+  const SHAPES = ["numeric", "numeric-mixed", "int32", "float64"] as const;
+
+  it.each(TOP_K_SEEDS)(
+    "keeps exactly the ranked rows whatever path a key takes to its threshold (seed %i)",
+    (seed) => {
+      // Law: ROW_NUMBER/RANK/DENSE_RANK <= k keeps, per partition, the rows whose rank over the
+      // ORDER BY is at most k (PostgreSQL window semantics; NUMERIC orders by value, not by
+      // scale, with NaN greatest). The matrix drives every key shape the threshold checks read
+      // raw: a per-row-scale NUMERIC with a specials array, mixed scales and specials, int32 and
+      // float64 with NULLs, in dense and selected batches that tighten a threshold mid-batch.
+      const random = mulberry32(seed);
+      const int = (below: number): number => Math.floor(random() * below);
+      let checked = 0;
+      let rejected = 0;
+      for (const shape of SHAPES) {
+        for (const ranking of RANKINGS) {
+          for (const direction of ["asc", "desc"] as const) {
+            for (const twoKeys of [false, true]) {
+              // ROW_NUMBER over ties is any k of them: only a unique second key fixes the rows.
+              if (ranking === "row_number" && !twoKeys) continue;
+              const nulls = int(2) === 0 ? "first" : "last";
+              const k = 1 + int(3);
+              const label = `${shape} ${ranking} ${direction} nulls ${nulls} k=${String(k)} keys=${twoKeys ? "2" : "1"}`;
+              const orderBy: SortColumn[] = [{ column: 1, direction, nulls, collation: null }];
+              if (twoKeys)
+                orderBy.push({ column: 2, direction: "asc", nulls: "last", collation: null });
+              const budget = new TestBudget();
+              const keyed = new GroupedTopK(
+                [I32, keyVector(shape, []).type, I32],
+                [0],
+                orderBy,
+                k,
+                ranking,
+                budget,
+              );
+              const rows: Array<{ part: number; key: Key; id: number }> = [];
+              let nextId = 0;
+              const batches = 2 + int(3);
+              for (let b = 0; b < batches; b++) {
+                const length = 1 + int(b === 0 ? 900 : 400);
+                const parts: number[] = [];
+                const keys: Key[] = [];
+                const ids: number[] = [];
+                // Half the batches carry no NULL: a dense key column with no validity is what
+                // the per-batch prefilter reads, against thresholds earlier batches left.
+                const nullable = int(2) === 0;
+                for (let i = 0; i < length; i++) {
+                  const roll = int(100);
+                  const key: Key =
+                    roll < 4 && nullable
+                      ? null
+                      : roll < 8 && (shape === "numeric-mixed" || shape === "float64")
+                        ? { special: (1 + int(3)) as 1 | 2 | 3 }
+                        : shape === "numeric-mixed"
+                          ? mixedScale(int(13) - 6, 2 * int(3), int(3) === 0 ? int(3) - 1 : 0)
+                          : // A narrow range: ties at every boundary.
+                            { special: 0, coefficient: int(61) - 30, scale: int(2) };
+                  parts.push(int(7));
+                  keys.push(key);
+                  ids.push(nextId++);
+                }
+                // Every other batch arrives selected: a third of its rows are inactive.
+                const selected =
+                  b % 2 === 1
+                    ? Uint16Array.from(
+                        Array.from({ length }, (_, i) => i).filter((i) => i % 3 !== 1),
+                      )
+                    : null;
+                const active =
+                  selected === null ? Array.from({ length }, (_, i) => i) : [...selected];
+                for (const i of active)
+                  rows.push({ part: parts[i] ?? 0, key: keys[i] ?? null, id: ids[i] ?? 0 });
+                const columns: Vector[] = [
+                  numbers(I32, parts),
+                  keyVector(shape, keys),
+                  numbers(I32, ids),
+                ];
+                expect(
+                  keyed.add({
+                    length,
+                    columns,
+                    selection:
+                      selected === null ? null : { rows: selected, count: selected.length },
+                  }),
+                  label,
+                ).toBe(true);
+              }
+              // The reference: sort each partition by the keys, rank, keep rank <= k.
+              const expected = new Map<number, string[]>();
+              const order = (a: (typeof rows)[number], b: (typeof rows)[number]): number => {
+                if (a.key === null || b.key === null) {
+                  if (a.key === b.key) return 0;
+                  return (a.key === null) === (nulls === "first") ? -1 : 1;
+                }
+                // Only "numeric-mixed" gives a row's scale a meaning; elsewhere the coefficient
+                // is the value (and float64's −0 is 0).
+                const byKey =
+                  shape === "numeric-mixed" || a.key.special !== 0 || b.key.special !== 0
+                    ? compareKeys(a.key, b.key)
+                    : a.key.coefficient - b.key.coefficient;
+                return direction === "desc" ? -byKey : byKey;
+              };
+              for (let part = 0; part < 7; part++) {
+                const members = rows
+                  .filter((row) => row.part === part)
+                  .sort((a, b) => order(a, b) || (twoKeys ? a.id - b.id : 0));
+                const kept: string[] = [];
+                let rank = 0;
+                let dense = 0;
+                members.forEach((row, at) => {
+                  const previous = members[at - 1];
+                  const peer =
+                    previous !== undefined &&
+                    order(previous, row) === 0 &&
+                    (!twoKeys || previous.id === row.id);
+                  if (!peer) {
+                    rank = at + 1;
+                    dense += 1;
+                  }
+                  const value =
+                    ranking === "row_number" ? at + 1 : ranking === "rank" ? rank : dense;
+                  if (value <= k) kept.push(`${String(row.id)}#${String(value)}`);
+                });
+                if (kept.length > 0) expected.set(part, kept.sort());
+              }
+              const plan = defined(keyed.planEmit());
+              const actual = new Map<number, string[]>();
+              const store = keyed.store;
+              for (let p = 0; p < plan.groupOf.length; p++) {
+                const part = valueAt(defined(keyed.partitionValue(plan.groupOf[p] ?? 0)), 0);
+                const kept: string[] = [];
+                for (let at = plan.starts[p] ?? 0; at < (plan.starts[p + 1] ?? 0); at++) {
+                  const row = plan.ids[at] ?? 0;
+                  const id = valueAt(
+                    store.chunk(2, row >>> store.chunkShift),
+                    row & store.chunkMask,
+                  );
+                  kept.push(`${String(id)}#${String(plan.ranks[at])}`);
+                }
+                if (kept.length > 0) actual.set(part as number, kept.sort());
+              }
+              expect(actual, label).toEqual(expected);
+              checked += plan.totalOut;
+              rejected += keyed.rejected;
+              keyed.close();
+              // `ranks` is lent to result batches: closing ends that borrow by detaching it.
+              expect(plan.ranks.buffer.byteLength, label).toBe(0);
+              expect(budget.held, label).toBe(0);
+            }
+          }
+        }
+      }
+      // The matrix kept rows and turned most away: both sides of every threshold ran.
+      expect(checked).toBeGreaterThan(300);
+      expect(rejected).toBeGreaterThan(checked * 4);
+    },
+  );
+
+  it("releases every grouped top-K buffer in one transfer, and a grown set on its own", () => {
+    // Detaching is a structured-clone transfer: one for the whole operator on close, not one
+    // per buffer set. A set that outgrows its arrays retires the old ones at once.
+    const budget = new TestBudget();
+    const scope = globalThis as { structuredClone: typeof structuredClone };
+    const original = scope.structuredClone;
+    const transfers: number[] = [];
+    scope.structuredClone = (value: unknown, options?: StructuredSerializeOptions) => {
+      transfers.push(options?.transfer?.length ?? 0);
+      return original(value, options);
+    };
+    try {
+      const orderBy: SortColumn[] = [
+        { column: 1, direction: "desc", nulls: "first", collation: null },
+      ];
+      const topK = new GroupedTopK([I32, I32], [0], orderBy, 2, "rank", budget);
+      const scratch = budget.held;
+      const batch = (parts: number, from: number): Batch => ({
+        length: 2000,
+        columns: [
+          numbers(
+            I32,
+            Array.from({ length: 2000 }, (_, i) => i % parts),
+          ),
+          numbers(
+            I32,
+            Array.from({ length: 2000 }, (_, i) => from + i),
+          ),
+        ],
+        selection: null,
+      });
+      expect(topK.add(batch(40, 0))).toBe(true);
+      expect(transfers).toEqual([]);
+      const resident = budget.held;
+      expect(resident).toBeGreaterThan(scratch);
+      // 500 partitions outgrow the 64-slot group state; rising keys outgrow the key arrays.
+      expect(topK.add(batch(500, 10_000))).toBe(true);
+      expect(topK.add(batch(500, 20_000))).toBe(true);
+      expect(transfers.length).toBeGreaterThan(0);
+      expect(transfers.every((buffers) => buffers > 0)).toBe(true);
+      const grown = transfers.length;
+      const plan = defined(topK.planEmit());
+      expect(plan.totalOut).toBe(1000);
+      expect(transfers.length).toBe(grown);
+      topK.close();
+      // The int32 partition map owns no buffers: the operator's close is the only transfer.
+      expect(transfers.length).toBe(grown + 1);
+      expect(plan.ids.buffer.byteLength).toBe(0);
+      expect(budget.held).toBe(0);
+      topK.close();
+      expect(transfers.length).toBe(grown + 1);
+    } finally {
+      scope.structuredClone = original;
+    }
+  });
+
+  it("sizes direct key buffers to the largest call without changing the charge or the order", () => {
+    const keys: SortColumn[] = [
+      { column: 0, direction: "desc", nulls: "last", collation: null },
+      { column: 1, direction: "asc", nulls: "first", collation: null },
+    ];
+    for (const capacity of [2048, 100]) {
+      const budget = new TestBudget();
+      const encoder = new DirectKeyEncoder([I32, F64], keys, budget, capacity);
+      const charged = capacity * (PREFIX_WORDS * 4 + 4 * PREFIX_WORDS);
+      expect(budget.held).toBe(charged);
+      expect(encoder.prefixes.map((words) => words.length)).toEqual(Array(PREFIX_WORDS).fill(0));
+      expect(encoder.tail).toHaveLength(PREFIX_WORDS);
+      const random = mulberry32(capacity);
+      let held = 0;
+      for (const count of [5, 64, 65, 3, capacity, 7]) {
+        const ints = Array.from({ length: count }, () =>
+          random() < 0.1 ? null : Math.floor(random() * 9) - 4,
+        );
+        const floats = Array.from({ length: count }, () => {
+          const roll = random();
+          return roll < 0.1 ? null : roll < 0.2 ? Number.NaN : roll < 0.3 ? -0 : random() - 0.5;
+        });
+        // A selection in reverse: row k of the call is physical row `count - 1 - k`.
+        const ids = Uint16Array.from({ length: count }, (_, k) => count - 1 - k);
+        encoder.encode([numbers(I32, ints), numbers(F64, floats)], ids, 0, count);
+        // Buffers only grow, by powers of two from 64, and never past the charged capacity.
+        held = Math.max(held, Math.min(capacity, Math.max(64, 2 ** Math.ceil(Math.log2(count)))));
+        expect(encoder.prefixes.map((words) => words.length)).toEqual(
+          Array(PREFIX_WORDS).fill(held),
+        );
+        expect(encoder.tail.map((vector) => vector.length)).toEqual(
+          Array(PREFIX_WORDS).fill(count),
+        );
+        expect(budget.held).toBe(charged);
+        // The words order the rows as the keys do: int32 DESC NULLS LAST, float64 ASC NULLS
+        // FIRST with NaN greatest and −0 equal to 0.
+        const byWords = Array.from({ length: count }, (_, k) => k).sort((a, b) => {
+          for (const words of encoder.prefixes) {
+            const x = (words[a] ?? 0) >>> 0;
+            const y = (words[b] ?? 0) >>> 0;
+            if (x !== y) return x < y ? -1 : 1;
+          }
+          return a - b;
+        });
+        const float = (value: number | null): number =>
+          value === null ? -Infinity : value !== value ? Infinity : value;
+        const byKeys = Array.from({ length: count }, (_, k) => k).sort((a, b) => {
+          const x = ints[count - 1 - a] ?? null;
+          const y = ints[count - 1 - b] ?? null;
+          if (x !== y) return x === null ? 1 : y === null ? -1 : y - x;
+          const fx = floats[count - 1 - a] ?? null;
+          const fy = floats[count - 1 - b] ?? null;
+          if ((fx === null) !== (fy === null)) return fx === null ? -1 : 1;
+          return float(fx) - float(fy) || a - b;
+        });
+        expect(byWords).toEqual(byKeys);
+      }
+      encoder.close(budget);
+      expect(budget.held).toBe(0);
     }
   });
 });
