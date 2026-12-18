@@ -122,9 +122,8 @@ export interface OpfsBackendOptions {
   readonly observe?: StorageObserver;
 }
 
-/** The files of one database directory, in acquisition order. */
 /**
- * The nine OPFS files of a 1.0 store.
+ * The nine OPFS files of a 1.0 store, in acquisition order.
  *
  * Reserved forever: any future 1.x OPFS file added to this list must NOT use any 0.x legacy
  * name in `legacy-data.ts` (including `upgrade-*`), because legacy 0.x detection runs before
@@ -176,9 +175,9 @@ class FormatChecks {
  * 1. 0.x data (`LegacyDataError`), found by the directory walk;
  * 2. a format from another Minnow version (`DurableFormatError`) in `epoch`, `root-0`, `root-1` or
  *    `log`, even beside files this build does not know, which a newer build may have added;
- * 3. a busy sync-handle error (`isBusyError`), so the caller can inspect the active owner's lock
- *    name and report `DurableFormatError` when a newer build currently holds the store open
- *    alongside a 10th file;
+ * 3. a busy sync-handle error (`isBusyError`, which also matches WebKit's `InvalidStateError`), so
+ *    the caller can inspect the active owner's lock name and report `DurableFormatError` when a
+ *    newer build currently holds the store open alongside a 10th file;
  * 4. an entry this build does not know, or a native name that is a directory
  *    (`StoreCorruptionError`), then any other failure of the format checks.
  */

@@ -771,10 +771,15 @@ describe("OPFS refusal precedence: 0.x data, then another version's format, then
     expect(identityFromNames("fresh", [emptyLock])).toEqual(EMPTY_IDENTITY);
 
     // Two tabs racing to acquire a brand-new OPFS directory: the first holds the EMPTY_IDENTITY
-    // lock briefly before creating epoch; the second must never throw DurableFormatError.
+    // lock and an exclusive sync handle on the just-created epoch file before writing its first
+    // identity; the second hits the busy path, inspects held lock names via identityFromNames,
+    // and must wait/timeout with OwnerUnresponsiveError rather than throwing DurableFormatError.
     const shim = new MemoryOpfs();
     const locks = new SimLocks();
     const held = await locks.request(emptyLock, {});
+    const epochHandle = await (
+      await shim.root.getFileHandle("epoch", { create: true })
+    ).createSyncAccessHandle();
     try {
       const waiter = createOpfsBackend({
         name: "fresh",
@@ -783,6 +788,7 @@ describe("OPFS refusal precedence: 0.x data, then another version's format, then
       }).acquire({ timeoutMs: 120 });
       await expect(waiter).rejects.toThrow(OwnerUnresponsiveError);
     } finally {
+      epochHandle.close();
       held.release();
     }
     const acquired = await createOpfsBackend({

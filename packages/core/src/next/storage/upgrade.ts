@@ -16,8 +16,8 @@
  *
  * ## One step, crash-safe (barrier-first)
  * Because `acquireNative` already raises the epoch barrier to `target` when taking ownership:
- * 1. A healthy pre-upgrade open enters with `{root: from, barrier: target}` (or `{root: v, barrier: b}`
- *    with `from <= v <= b <= target` after an interrupted earlier upgrade).
+ * 1. A healthy pre-upgrade open enters with `{root: from, barrier: target}` (or `{root: v, barrier: target}`
+ *    with `from <= v < target` after an interrupted earlier upgrade; `barrier < target` is refused).
  * 2. **convert**: read the `from` state (and checkpoint/drain any un-checkpointed WAL or `MNLH`
  *    updates inside the host's conversion contract) and write converted extents into unpublished
  *    space. A crash here leaves `{root: from, barrier: target}`, so older writers still refuse
