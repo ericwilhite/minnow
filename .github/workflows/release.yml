@@ -1,15 +1,19 @@
 # Publishing, driven by the versions in the manifests.
 #
 # There is no release ritual beyond a version bump: `pnpm run version:set` writes a new version,
-# the release PR runs the full main gate + release preflight + release conformance before merge,
-# and once that commit's CI run on main is green this detects pending unpublished versions,
-# verifies the exhaustive release conformance gates, and publishes every package whose version
-# npm does not already have, then tags each one.
+# the release PR runs the full main gate + release preflight + Linux conformance before merge, and
+# the push CI run on `main` runs the full main gate + exhaustive SQL, simulator, and 3-browser
+# release conformance in parallel whenever unpublished package versions are detected.
 #
-# A fast `detect` job checks `version:check`, R6 acceptance, and npm registry status first so
-# non-release pushes to main finish in ~30 seconds without spinning up eight conformance shards
-# (three on macOS). Nightly `sql-conformance.yml` catches drift between releases. Rerunning a
-# failed job is always safe because the registry is what decides — not this workflow's history.
+# Once that commit's CI run on `main` is green, this workflow:
+# 1. Checks `version:check`, R6 acceptance, and npm registry status (`detect`).
+# 2. Verifies via the GitHub API (`scripts/verify-release-ci.mts`) that the triggering `CI` run on
+#    `main` actually executed and passed every exhaustive release conformance job on `head_sha`.
+# 3. Builds fresh tarballs from source (never trusting CI artifacts) and publishes every package
+#    whose version npm does not already have via OIDC trusted publishing, then pushes git tags.
+#
+# Non-release pushes to main finish in ~25 seconds. Rerunning a failed publish is always safe
+# because the npm registry is what decides — not this workflow's history.
 name: Release
 
 on:
@@ -29,10 +33,13 @@ concurrency: release
 
 jobs:
   detect:
-    name: Detect unpublished package versions
+    name: Detect unpublished versions and verify CI conformance
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     outputs:
       has_pending: ${{ steps.detect.outputs.has_pending }}
       pending: ${{ steps.detect.outputs.pending }}
@@ -48,105 +55,17 @@ jobs:
       - name: Check npm registry for unpublished versions
         id: detect
         run: pnpm exec vite-node scripts/publish-packages.mts --detect --github-output
-
-  conformance:
-    name: Release SQL and simulator gate
-    needs: detect
-    if: needs.detect.outputs.has_pending == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      NODE_OPTIONS: --max-old-space-size=4096
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - run: pnpm run test:sql:full
-      - run: pnpm run test:simulator:full
-
-  browser-conformance:
-    name: Release browser conformance (${{ matrix.browser }} ${{ matrix.shard }})
-    needs: detect
-    if: needs.detect.outputs.has_pending == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 360
-    # The conformance step builds the core first, which outgrew Node's default ~2 GiB heap on
-    # the macOS WebKit runners (Release run 43647072337: heap OOM, exit 134). Same as ci.yml.
-    env:
-      NODE_OPTIONS: --max-old-space-size=4096
-    strategy:
-      fail-fast: false
-      matrix:
-        # Playwright shards split each engine's conformance suite by test; every shard must pass
-        # (a flaky test still fails its shard). WebKit, on macOS's single worker, ran 32-36 min
-        # whole.
-        include:
-          - browser: chromium
-            shard: 1/2
-            os: ubuntu-latest
-            cache_path: ~/.cache/ms-playwright
-          - browser: chromium
-            shard: 2/2
-            os: ubuntu-latest
-            cache_path: ~/.cache/ms-playwright
-          - browser: firefox
-            shard: 1/2
-            os: ubuntu-latest
-            cache_path: ~/.cache/ms-playwright
-          - browser: firefox
-            shard: 2/2
-            os: ubuntu-latest
-            cache_path: ~/.cache/ms-playwright
-          - browser: webkit
-            shard: 1/3
-            os: macos-latest
-            cache_path: ~/Library/Caches/ms-playwright
-          - browser: webkit
-            shard: 2/3
-            os: macos-latest
-            cache_path: ~/Library/Caches/ms-playwright
-          - browser: webkit
-            shard: 3/3
-            os: macos-latest
-            cache_path: ~/Library/Caches/ms-playwright
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - name: Resolve Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        id: browser
-        with:
-          path: ${{ matrix.cache_path }}
-          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright.outputs.version }}
-      - name: Install browser
-        run: pnpm exec playwright install ${{ matrix.browser }}
-        if: steps.browser.outputs.cache-hit != 'true'
-      - name: Install browser system dependencies
-        run: pnpm exec playwright install-deps ${{ matrix.browser }}
-        if: runner.os == 'Linux'
-      - run: pnpm run test:browser:conformance --project ${{ matrix.browser }} --shard ${{ matrix.shard }}
-      - name: Upload browser reports, traces, and plans
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-browser-conformance-${{ matrix.browser }}-${{ strategy.job-index }}
-          path: |
-            playwright-report/
-            test-results/
-          retention-days: 14
+      - name: Require exhaustive release conformance in triggering CI run
+        if: steps.detect.outputs.has_pending == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          pnpm exec vite-node scripts/verify-release-ci.mts
+          --run-id ${{ github.event.workflow_run.id }}
 
   publish:
     name: Publish new versions to npm
-    needs: [detect, conformance, browser-conformance]
+    needs: [detect]
     if: needs.detect.outputs.has_pending == 'true'
     permissions:
       contents: write
