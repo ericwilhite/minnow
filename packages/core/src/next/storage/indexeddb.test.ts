@@ -16,6 +16,13 @@ import type { IdbDatabaseLike } from "./idb-like.js";
 import { EXPECTED_IDB_OUTCOMES, runIdbScenarios } from "./idb-scenarios.js";
 import { runStorageKit } from "./kit.js";
 import { IDB_BATCH_BYTES, createIndexedDbBackend } from "./indexeddb.js";
+import {
+  DURABLE_READER_VERSION,
+  DURABLE_WRITER_VERSION,
+  DurableFormatError,
+} from "../durable-format.js";
+import { xxHash32 } from "../hash/xxhash32.js";
+import { encodeOwnerIdentity } from "./owner-identity.js";
 import { SimDisk, SimLocks, SimulatedCrash } from "./sim-disk.js";
 import { simIndexedDb } from "./sim-idb.js";
 
@@ -479,6 +486,72 @@ describe("IndexedDB durability option", () => {
           durability: bad as never,
         }),
       ).toThrow(TypeError);
+    }
+  });
+});
+
+describe("IndexedDB format-version refusal precedence", () => {
+  it("throws DurableFormatError over corrupt root slots when the fence or log header is from a newer build", async () => {
+    for (const trigger of ["future-fence", "future-log-header"] as const) {
+      for (const inLock of [false, true]) {
+        const disk = new SimDisk();
+        const db = simIndexedDb(disk);
+        const locks = new SimLocks();
+        const setupBackend = createIndexedDbBackend({
+          database: () => db,
+          name: "db",
+          locks,
+        });
+        const lease = await setupBackend.acquire();
+        const session = await setupBackend.open(lease);
+        await session.publish(new Uint8Array([1, 2, 3]));
+        await session.close();
+        await lease.release();
+
+        const mutate = async () => {
+          await db.transaction(["roots", "meta"], "readwrite", "strict", (tx) => {
+            tx.store("roots").put("slot-0", new Uint8Array([0xde, 0xad, 0xbe, 0xef]).buffer);
+            tx.store("roots").put("slot-1", new Uint8Array([0xca, 0xfe, 0xba, 0xbe]).buffer);
+            if (trigger === "future-fence") {
+              tx.store("meta").put(
+                "epoch",
+                encodeOwnerIdentity({
+                  epoch: 9,
+                  generation: 9,
+                  reader: DURABLE_READER_VERSION + 1,
+                  writer: DURABLE_WRITER_VERSION + 1,
+                }).buffer,
+              );
+            } else {
+              const futureLog = new Uint8Array(64);
+              const view = new DataView(futureLog.buffer);
+              view.setUint32(0, 0x484c4e4d, true); // "MNLH"
+              view.setUint32(4, 2, true); // future log header version
+              view.setUint32(48, xxHash32(futureLog, 0, 0, 48), true);
+              tx.store("meta").put("header-0", futureLog.buffer);
+            }
+          });
+        };
+
+        if (!inLock) await mutate();
+        let ownerLocks = 0;
+        const backend = createIndexedDbBackend({
+          database: () => db,
+          name: "db",
+          locks: {
+            request: async (...args: Parameters<SimLocks["request"]>) => {
+              if (args[0].startsWith("minnow-owner:") && ownerLocks++ === 0 && inLock)
+                await mutate();
+              return locks.request(...args);
+            },
+          },
+        });
+
+        await expect(
+          backend.acquire({ timeoutMs: 200 }),
+          `${trigger}/${inLock ? "in-lock" : "pre-lock"}`,
+        ).rejects.toThrow(DurableFormatError);
+      }
     }
   });
 });

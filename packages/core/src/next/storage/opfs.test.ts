@@ -31,7 +31,12 @@ import {
   DURABLE_WRITER_VERSION,
 } from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
-import { encodeOwnerIdentity } from "./owner-identity.js";
+import {
+  EMPTY_IDENTITY,
+  encodeOwnerIdentity,
+  identityFromNames,
+  identityOwnerName,
+} from "./owner-identity.js";
 import { encodeRootSlot } from "./root-slot.js";
 
 /** An OPFS directory whose files are the simulated disk's (exclusive opens, crash model). */
@@ -760,4 +765,63 @@ describe("OPFS refusal precedence: 0.x data, then another version's format, then
       }
     });
   }
+
+  it("ignores the uninitialized EMPTY_IDENTITY sentinel lock during fresh-DB acquisition races", async () => {
+    const emptyLock = identityOwnerName("fresh", EMPTY_IDENTITY);
+    expect(identityFromNames("fresh", [emptyLock])).toEqual(EMPTY_IDENTITY);
+
+    // Two tabs racing to acquire a brand-new OPFS directory: the first holds the EMPTY_IDENTITY
+    // lock briefly before creating epoch; the second must never throw DurableFormatError.
+    const shim = new MemoryOpfs();
+    const locks = new SimLocks();
+    const held = await locks.request(emptyLock, {});
+    try {
+      const waiter = createOpfsBackend({
+        name: "fresh",
+        directory: shim.root,
+        locks,
+      }).acquire({ timeoutMs: 120 });
+      await expect(waiter).rejects.toThrow(OwnerUnresponsiveError);
+    } finally {
+      held.release();
+    }
+    const acquired = await createOpfsBackend({
+      name: "fresh",
+      directory: shim.root,
+      locks,
+    }).acquire({ timeoutMs: 250 });
+    await acquired.release();
+  });
+
+  it("reports DurableFormatError when a newer build currently holds the OPFS store open beside an unknown 10th file", async () => {
+    const shim = await currentStore();
+    const locks = new SimLocks();
+    // Simulate a newer build holding the owner lock, a sync handle on epoch, and a 10th file.
+    const futureIdentity = {
+      epoch: 2,
+      generation: 2,
+      reader: DURABLE_READER_VERSION + 1,
+      writer: DURABLE_WRITER_VERSION + 1,
+    };
+    const ownerLock = await locks.request(identityOwnerName("db", futureIdentity), {});
+    const epochHandle = await (await shim.root.getFileHandle("epoch")).createSyncAccessHandle();
+    shim.writeFileBytes("journal-v2", new Uint8Array([1, 2, 3]));
+    const before = await image(shim);
+    try {
+      await expect(
+        createOpfsBackend({
+          name: "db",
+          directory: shim.root,
+          locks,
+        }).acquire({ timeoutMs: 200 }),
+      ).rejects.toMatchObject({
+        name: "DurableFormatError",
+        code: "MINNOW_FORMAT_UNSUPPORTED",
+      });
+      expect(await image(shim)).toEqual(before);
+    } finally {
+      epochHandle.close();
+      ownerLock.release();
+    }
+  });
 });

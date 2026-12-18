@@ -57,7 +57,7 @@
  */
 import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
-import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
+import { DurableFormatError, ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
 import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
 import {
@@ -1690,9 +1690,34 @@ class IdbScratch implements ScratchSpace {
   }
 }
 
+/** Collects outer header/fence failures so `DurableFormatError` always beats corruption. */
+class HeaderChecks {
+  #failed = false;
+  #failure: unknown = null;
+  run(check: () => void): void {
+    try {
+      check();
+    } catch (error) {
+      if (error instanceof DurableFormatError) {
+        this.#failed = true;
+        this.#failure = error;
+        return;
+      }
+      if (!this.#failed) {
+        this.#failed = true;
+        this.#failure = error;
+      }
+    }
+  }
+  finish(): void {
+    if (this.#failed) throw this.#failure;
+  }
+}
+
 /** All eagerly read outer gates are checked in the same native transaction as a fence CAS. */
 function validateNativeHeaders(
   tx: IdbTransactionLike,
+  checks: HeaderChecks,
   checked: () => void = () => undefined,
 ): void {
   const roots: [Uint8Array | null, Uint8Array | null] = [null, null];
@@ -1701,13 +1726,17 @@ function validateNativeHeaders(
   let headersRead = 0;
   for (const slot of [0, 1] as const) {
     tx.store("roots").get(`slot-${String(slot)}`, (value) => {
-      roots[slot] = slotBytes(value);
-      if (++rootsRead === 2) chooseRoot(roots[0], roots[1], true);
+      checks.run(() => {
+        roots[slot] = slotBytes(value);
+        if (++rootsRead === 2) chooseRoot(roots[0], roots[1], true);
+      });
       checked();
     });
     tx.store("meta").get(`header-${String(slot)}`, (value) => {
-      headers[slot] = slotBytes(value);
-      if (++headersRead === 2) checkLogHeaderSlots(headers);
+      checks.run(() => {
+        headers[slot] = slotBytes(value);
+        if (++headersRead === 2) checkLogHeaderSlots(headers);
+      });
       checked();
     });
   }
@@ -1718,13 +1747,19 @@ async function replaceIdentity(
   next: OwnerIdentity,
 ): Promise<void> {
   await db.transaction(["meta", "roots"], "readwrite", "strict", (tx) => {
+    const checks = new HeaderChecks();
     let checked = 0;
     const ready = () => {
-      if (++checked === 5) tx.store("meta").put("epoch", encodeOwnerIdentity(next).buffer);
+      if (++checked === 5) {
+        checks.finish();
+        tx.store("meta").put("epoch", encodeOwnerIdentity(next).buffer);
+      }
     };
-    validateNativeHeaders(tx, ready);
+    validateNativeHeaders(tx, checks, ready);
     tx.store("meta").get("epoch", (value) => {
-      requireIdentity(storedIdentity(value), expected);
+      checks.run(() => {
+        requireIdentity(storedIdentity(value), expected);
+      });
       ready();
     });
   });
@@ -1792,18 +1827,24 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
           connection = opened;
         }
         let identity: OwnerIdentity | undefined;
+        const checks = new HeaderChecks();
         await connection.transaction(IDB_STORES, "readonly", "relaxed", (tx) => {
-          validateNativeHeaders(tx);
+          validateNativeHeaders(tx, checks);
           tx.store("meta").get("epoch", (value) => {
-            identity = storedIdentity(value);
+            checks.run(() => {
+              identity = storedIdentity(value);
+            });
             if (value === undefined)
               for (const name of IDB_STORES)
                 tx.store(name).last({}, (last) => {
                   if (last !== undefined)
-                    throw new StoreCorruptionError("A used store has no native fence");
+                    checks.run(() => {
+                      throw new StoreCorruptionError("A used store has no native fence");
+                    });
                 });
           });
         });
+        checks.finish();
         if (identity === undefined)
           throw new StoreCorruptionError("Native fence read did not complete");
         return identity;

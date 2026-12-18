@@ -22,7 +22,7 @@ import { gunzipSync } from "node:zlib";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
-import { DURABLE_READER_VERSION, DURABLE_WRITER_VERSION } from "../durable-format.js";
+import { DURABLE_READER_VERSION } from "../durable-format.js";
 import { readSnapshotSummary } from "../format/snapshot.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -425,7 +425,7 @@ async function nextTicketSeq(db: MinnowDatabase): Promise<number> {
   return Number(result.rows()[0]?.v);
 }
 
-/** Every stored value of the dataset, its indexes, view, FTS and integrity. */
+/** Every stored value of the dataset, its indexes, view, scan-path FTS, and integrity. */
 async function expectDataset(db: MinnowDatabase): Promise<void> {
   expect(await rows(db, "SELECT * FROM customers ORDER BY id")).toEqual(CUSTOMERS);
   expect(await rows(db, "SELECT * FROM orders ORDER BY id")).toEqual(ORDERS);
@@ -452,7 +452,7 @@ async function expectDataset(db: MinnowDatabase): Promise<void> {
     { id: 3, email: "cy@example.com", tier: 2 },
     { id: 6, email: "fa@example.com", tier: 5 },
   ]);
-  // Full-text search: terms, prefixes, NFKC + lowercase, CJK bigrams, BM25.
+  // Full-text search (scan-path MATCH/BM25 over docs): terms, prefixes, NFKC + lowercase, CJK bigrams.
   const match = (query: string) =>
     rows(db, `SELECT id FROM docs WHERE MATCH(body) AGAINST '${query}' ORDER BY id`);
   expect(await match("grinder")).toEqual([{ id: 1 }, { id: 4 }, { id: 7 }]);
@@ -496,8 +496,6 @@ describe("the frozen 1.0 fixtures", () => {
         CURRENT_FORMAT_VERSION,
       ),
     ).not.toThrow();
-    // Today that path is empty: an ordinary open reads them as they are.
-    expect(CURRENT_FORMAT_VERSION).toBe(DURABLE_WRITER_VERSION);
     expect(manifest.writer.opfs.levelZeroRuns).toBeGreaterThanOrEqual(1);
     expect(manifest.writer.indexeddb.levelZeroRuns).toBeGreaterThanOrEqual(1);
   });

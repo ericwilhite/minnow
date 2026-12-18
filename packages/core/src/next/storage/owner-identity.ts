@@ -144,7 +144,11 @@ export function identityFromNames(
     )
       found = { epoch, generation, reader, writer };
   }
-  if (found !== undefined) requireIdentityCapabilities(found);
+  if (
+    found !== undefined &&
+    (found.epoch !== 0 || found.generation !== 0 || found.reader !== 0 || found.writer !== 0)
+  )
+    requireIdentityCapabilities(found);
   return found;
 }
 
