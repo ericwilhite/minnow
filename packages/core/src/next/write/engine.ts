@@ -1253,9 +1253,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Standalone frames count toward the log bound too (review B3-p2b-1 #5).
       if (lsn instanceof Promise)
         return lsn.then((value) => {
+          this.#wroteInSession = true;
           this.#afterAppend();
           return value;
         });
+      this.#wroteInSession = true;
       this.#afterAppend();
       return lsn;
     } finally {
@@ -6594,6 +6596,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     this.sequences.commitTxResets(lsn);
     this.#changes?.install(tx, lsn);
+    this.#wroteInSession = true;
     this.#afterAppend();
     this.#lastCommitAt = performance.now();
     const receipt = new Receipt(lsn, this.#appender);
@@ -7692,14 +7695,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #drainingClose = false;
+  #wroteInSession = false;
 
   async #closeNow(): Promise<void> {
     if (this.#closed) return;
-    // If a log recycle is already running or due (`>= logRecycleBytes`) on an idle, healthy
-    // database (no open/queued writer), let it finish before marking closed so reopen avoids
-    // replaying an oversized WAL and restarting the same multi-table recycle on top of queries.
+    // If this session wrote to the log and a log recycle is already running or due
+    // (`>= logRecycleBytes`) on an idle, healthy database (no open/queued writer), let it
+    // finish before marking closed so reopen avoids replaying an oversized WAL and restarting
+    // the same multi-table recycle on top of queries. Read-only opens skip this so opening and
+    // closing over a crash tail neither stalls close nor mutates the unrecycled log.
     const isHealthy = (): boolean => this.failure === null;
-    if (this.#holder === null && isHealthy() && this.#queue.length === 0) {
+    if (this.#wroteInSession && this.#holder === null && isHealthy() && this.#queue.length === 0) {
       this.#drainingClose = true;
       if (this.#commitRuns.size > 0) await Promise.allSettled(this.#commitRuns);
       if (
