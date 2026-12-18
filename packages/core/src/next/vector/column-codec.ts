@@ -1,11 +1,11 @@
 /** One column grammar, shared by native replay and the page's rekey decoder.
  * The caller supplies bounded byte access and its boundary-specific error class. */
 import {
-  DURABLE_CODECS,
-  requireHeader,
+  VALUE_CODECS,
   requireTag,
+  requireValueHeader,
   type FormatErrorType,
-} from "../durable-format.js";
+} from "../durable-value-format.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { FlatVector, Int64Values, Validity, VectorData } from "./vector.js";
 export interface ColumnReader {
@@ -16,13 +16,13 @@ export interface ColumnReader {
   end(): void;
 }
 type DecimalData = Extract<VectorData, { layout: "decimal" }>;
-const LAYOUT_TAG = DURABLE_CODECS.column;
+const LAYOUT_TAG = VALUE_CODECS.column;
 const bitValid = (validity: Validity | null, row: number): boolean =>
   validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
 
 function readInt64(reader: ColumnReader, count: number, Corruption: FormatErrorType): Int64Values {
   const repr = reader.u8();
-  requireTag(repr, DURABLE_CODECS.integerRepr, "integer representation", Corruption);
+  requireTag(repr, VALUE_CODECS.integerRepr, "integer representation", Corruption);
   const bytes = reader.raw(count * 8).slice();
   if (repr === 0) return { repr: "safe", values: new Float64Array(bytes.buffer) };
   if (repr === 1) return { repr: "int64", values: new BigInt64Array(bytes.buffer) };
@@ -31,7 +31,7 @@ function readInt64(reader: ColumnReader, count: number, Corruption: FormatErrorT
 
 function readFlag(reader: ColumnReader, Corruption: FormatErrorType): boolean {
   const value = reader.u8();
-  requireTag(value, DURABLE_CODECS.boolean, "column flag", Corruption);
+  requireTag(value, VALUE_CODECS.boolean, "column flag", Corruption);
   return value === 1;
 }
 
@@ -47,7 +47,7 @@ export function decodeColumnBytes(
   Corruption: FormatErrorType,
   shareValues = false,
 ): FlatVector {
-  requireHeader("column", bytes, Corruption);
+  requireValueHeader("column", bytes, Corruption);
   const reader = new Reader(bytes);
   const tag = reader.u8();
   const layout = layoutOf(type);
@@ -70,7 +70,7 @@ export function decodeColumnBytes(
       const values = new Uint8Array(copy(1));
       for (let row = 0; row < count; row++)
         if (bitValid(validity, row))
-          requireTag(values[row] ?? 0, DURABLE_CODECS.boolean, "log boolean", Corruption);
+          requireTag(values[row] ?? 0, VALUE_CODECS.boolean, "log boolean", Corruption);
       data = { layout, values };
       break;
     }
@@ -96,12 +96,12 @@ export function decodeColumnBytes(
           if (bitValid(validity, row))
             requireTag(
               specials[row] ?? 0,
-              DURABLE_CODECS.decimalSpecial,
+              VALUE_CODECS.decimalSpecial,
               "decimal special",
               Corruption,
             );
       const tier = reader.u8();
-      requireTag(tier, DURABLE_CODECS.decimalRepr, "decimal representation", Corruption);
+      requireTag(tier, VALUE_CODECS.decimalRepr, "decimal representation", Corruption);
       let coefficients: DecimalData["coefficients"];
       if (tier === 2) coefficients = { repr: "int128", limbs: new Uint32Array(copy(16)) };
       else {

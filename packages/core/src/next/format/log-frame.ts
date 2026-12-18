@@ -48,9 +48,11 @@ import {
 import { xxHash32 } from "../hash/xxhash32.js";
 import { reportProgress } from "../task.js";
 
-export const FRAME_MAGIC = DURABLE_FORMATS.logFrame.magic; // "MNLF"
-export const HEADER_MAGIC = DURABLE_FORMATS.logHeader.magic; // "MNLH"
-export const LOG_FORMAT_VERSION = DURABLE_FORMATS.logHeader.version;
+// The frame and header magics ("MNLF", "MNLH"), the log format version and the frame kinds are
+// read from the registry where they are written, never copied into module-level constants: a
+// bundler keeps a top-level property read of an import, and with it all of durable-format.ts and
+// its module-initialization profile check, in every bundle that names anything here (the client
+// and live entries name only `LogCorruptionError`, through owner/errors.ts).
 export const FRAME_HEADER_BYTES = 28;
 export const LOG_HEADER_BYTES = 52;
 /** Largest frame, envelope included; bigger transactions split into parts. */
@@ -66,8 +68,7 @@ export const MAX_FRAME_BODY_BYTES = MAX_FRAME_BYTES - 32;
 export const RECOVERY_SCAN_BYTES = MAX_FRAME_BYTES + FRAME_HEADER_BYTES;
 export const MAX_FRAME_PARTS = 0xffff;
 
-export const FrameKind = DURABLE_CODECS.frame;
-export type FrameKind = (typeof FrameKind)[keyof typeof FrameKind];
+export type FrameKind = (typeof DURABLE_CODECS.frame)[keyof typeof DURABLE_CODECS.frame];
 
 export class LogCorruptionError extends Error {
   readonly code = "MINNOW_LOG_CORRUPT";
@@ -123,11 +124,11 @@ export function encodeFrame(
   bytes[26] = 0;
   bytes[27] = 0;
   bytes.fill(0, FRAME_HEADER_BYTES + body.length, bytes.length - 4);
-  view.setUint32(0, FRAME_MAGIC, true);
+  view.setUint32(0, DURABLE_FORMATS.logFrame.magic, true);
   view.setUint32(4, salt >>> 0, true);
   setU53(view, 8, lsn);
   view.setUint32(16, body.length, true);
-  bytes[20] = FrameKind.commit;
+  bytes[20] = DURABLE_CODECS.frame.commit;
   view.setUint16(22, partIndex, true);
   view.setUint16(24, partCount, true);
   bytes.set(body, FRAME_HEADER_BYTES);
@@ -153,8 +154,8 @@ export function encodeLogHeader(header: LogHeader, into?: Uint8Array): Uint8Arra
   const bytes = into ?? new Uint8Array(LOG_HEADER_BYTES);
   if (bytes.length !== LOG_HEADER_BYTES) throw new RangeError("Bad log header output length");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  view.setUint32(0, HEADER_MAGIC, true);
-  view.setUint32(4, LOG_FORMAT_VERSION, true);
+  view.setUint32(0, DURABLE_FORMATS.logHeader.magic, true);
+  view.setUint32(4, DURABLE_FORMATS.logHeader.version, true);
   view.setUint32(8, header.salt >>> 0, true);
   setU53(view, 12, header.generation);
   setU53(view, 20, header.ackEnd);

@@ -21,7 +21,12 @@
  * Element types: every scalar type except JSON (and never arrays of arrays: use dimensions).
  * Zero dimensions is the empty array, and the only one (`validateArrayValue`). Decoding validates.
  */
-import { DURABLE_CODECS, DURABLE_FORMATS, requireHeader, requireTag } from "../durable-format.js";
+import {
+  VALUE_CODECS,
+  VALUE_FORMATS,
+  requireTag,
+  requireValueHeader,
+} from "../durable-value-format.js";
 import type { PhysicalType } from "../types.js";
 
 export type ArrayElement =
@@ -42,7 +47,7 @@ export interface ArrayValue {
   readonly elements: ReadonlyArray<ArrayElement | null>;
 }
 
-export const MAX_ARRAY_DIMENSIONS = DURABLE_CODECS.arrayDimensions;
+export const MAX_ARRAY_DIMENSIONS = VALUE_CODECS.arrayDimensions;
 const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export class MalformedArrayError extends Error {
@@ -57,37 +62,35 @@ export class MalformedArrayError extends Error {
 export function arrayElementTag(type: PhysicalType): number {
   switch (type.kind) {
     case "bool":
-      return DURABLE_CODECS.arrayElement.bool;
+      return VALUE_CODECS.arrayElement.bool;
     case "int32":
-      return type.bits === 16
-        ? DURABLE_CODECS.arrayElement.int16
-        : DURABLE_CODECS.arrayElement.int32;
+      return type.bits === 16 ? VALUE_CODECS.arrayElement.int16 : VALUE_CODECS.arrayElement.int32;
     case "int64":
-      return DURABLE_CODECS.arrayElement.int64;
+      return VALUE_CODECS.arrayElement.int64;
     case "float32":
-      return DURABLE_CODECS.arrayElement.float32;
+      return VALUE_CODECS.arrayElement.float32;
     case "float64":
-      return DURABLE_CODECS.arrayElement.float64;
+      return VALUE_CODECS.arrayElement.float64;
     case "decimal":
-      return DURABLE_CODECS.arrayElement.decimal;
+      return VALUE_CODECS.arrayElement.decimal;
     case "date":
-      return DURABLE_CODECS.arrayElement.date;
+      return VALUE_CODECS.arrayElement.date;
     case "time":
-      return DURABLE_CODECS.arrayElement.time;
+      return VALUE_CODECS.arrayElement.time;
     case "timestamp":
       return type.zoned
-        ? DURABLE_CODECS.arrayElement.timestamptz
-        : DURABLE_CODECS.arrayElement.timestamp;
+        ? VALUE_CODECS.arrayElement.timestamptz
+        : VALUE_CODECS.arrayElement.timestamp;
     case "interval":
-      return DURABLE_CODECS.arrayElement.interval;
+      return VALUE_CODECS.arrayElement.interval;
     case "text":
-      return DURABLE_CODECS.arrayElement.text;
+      return VALUE_CODECS.arrayElement.text;
     case "bytes":
-      return DURABLE_CODECS.arrayElement.bytes;
+      return VALUE_CODECS.arrayElement.bytes;
     case "uuid":
-      return DURABLE_CODECS.arrayElement.uuid;
+      return VALUE_CODECS.arrayElement.uuid;
     case "enum":
-      return DURABLE_CODECS.arrayElement.enum;
+      return VALUE_CODECS.arrayElement.enum;
     case "json":
     case "array":
     case "locator":
@@ -318,7 +321,7 @@ export function encodeArrayValue(element: PhysicalType, value: ArrayValue): Uint
   const count = elements.length;
   const writer = new Writer();
   const hasNulls = elements.some((item) => item === null);
-  writer.u8(DURABLE_FORMATS.arrayValue.version);
+  writer.u8(VALUE_FORMATS.arrayValue.version);
   writer.u8(tag);
   writer.u8(dimensions.length);
   writer.u8(hasNulls ? 1 : 0);
@@ -423,7 +426,7 @@ export function isArrayDecodeScratch(
 /** O(dimensions) element count read from an encoded array header without decoding elements. */
 export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): number {
   const tag = arrayElementTag(element);
-  requireHeader("arrayValue", bytes, MalformedArrayError);
+  requireValueHeader("arrayValue", bytes, MalformedArrayError);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
   const need = (size: number) => {
@@ -432,7 +435,7 @@ export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): numbe
     at += size;
     return start;
   };
-  if (view.getUint8(need(1)) !== DURABLE_FORMATS.arrayValue.version)
+  if (view.getUint8(need(1)) !== VALUE_FORMATS.arrayValue.version)
     throw new MalformedArrayError("Unknown array version");
   if (view.getUint8(need(1)) !== tag) throw new MalformedArrayError("Array element type mismatch");
   const ndims = view.getUint8(need(1));
@@ -460,7 +463,7 @@ export function* arrayValueElements(
   visitor: Pick<ArrayValueVisitor, "begin" | "beforeBytes">,
 ): Generator<ArrayElement | null | ArrayDecodeScratch, void> {
   const tag = arrayElementTag(element);
-  requireHeader("arrayValue", bytes, MalformedArrayError);
+  requireValueHeader("arrayValue", bytes, MalformedArrayError);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
   const need = (size: number) => {
@@ -469,7 +472,7 @@ export function* arrayValueElements(
     at += size;
     return start;
   };
-  if (view.getUint8(need(1)) !== DURABLE_FORMATS.arrayValue.version)
+  if (view.getUint8(need(1)) !== VALUE_FORMATS.arrayValue.version)
     throw new MalformedArrayError("Unknown array version");
   if (view.getUint8(need(1)) !== tag) throw new MalformedArrayError("Array element type mismatch");
   const ndims = view.getUint8(need(1));
@@ -506,7 +509,7 @@ export function* arrayValueElements(
     switch (tag) {
       case 1: {
         const value = view.getUint8(need(1));
-        requireTag(value, DURABLE_CODECS.boolean, "array boolean", MalformedArrayError);
+        requireTag(value, VALUE_CODECS.boolean, "array boolean", MalformedArrayError);
         yield checked(value === 1);
         break;
       }

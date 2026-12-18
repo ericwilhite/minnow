@@ -15,7 +15,7 @@
  *   INTERVAL is three fields.
  */
 import type { SimpleDataType, SqlDomain } from "../storage/types.js";
-import { CATALOG_NATIVE_GRAMMAR } from "./durable-format.js";
+import { CATALOG_NATIVE_GRAMMAR } from "./durable-value-format.js";
 export { integerInput } from "../numeric-input.js";
 
 export interface BoolType {

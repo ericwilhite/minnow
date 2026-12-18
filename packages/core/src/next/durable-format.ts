@@ -41,66 +41,24 @@ export const DATABASE_IDENTITY_CODEC = Object.freeze({
 } as const);
 
 import { DurableFormatError } from "./errors.js";
-export { DurableFormatError };
-export type FormatErrorType = new (message: string) => Error & { readonly code: string };
-export interface FormatField {
-  readonly name: string;
-  readonly offset: number;
-  readonly width: 1 | 2 | 4;
-  readonly values?: readonly number[];
-  /** Permitted bits; every other bit is reserved-zero. */
-  readonly mask?: number;
-}
-/** Header selectors can name an outer envelope (manifest envelope1) plus its logical version13. */
-interface Format {
-  readonly magic: number | null;
-  readonly version: number;
-  readonly parent?: string;
-  readonly versionIn: "header" | "magic" | "parent" | "platform";
-  readonly fields: readonly FormatField[];
-  /** Canonical refusals on already assigned lanes; no new accepted vocabulary. */
-  readonly canonicalFields?: readonly FormatField[];
-  readonly paddingZero?: number;
-  readonly decoder: string;
-  readonly state: "implemented" | "design";
-}
-const magic = (value: number): FormatField => ({
-  name: "magic",
-  offset: 0,
-  width: 4,
-  values: [value],
-});
-const version = (offset: number, width: 1 | 2 | 4 = 1): FormatField => ({
-  name: "version",
-  offset,
-  width,
-  values: [1],
-});
-const zero = (offset: number, width: 1 | 2 | 4): FormatField => ({
-  name: "reserved",
-  offset,
-  width,
-  mask: 0,
-});
-const envelope = (value: number, decoder: string) =>
-  ({
-    magic: value,
-    version: 1,
-    versionIn: "header",
-    fields: [magic(value), version(4)],
-    decoder,
-    state: "implemented",
-  }) as const satisfies Format;
-const inherited = (parent: string, decoder: string, fields: readonly FormatField[] = []) =>
-  ({
-    magic: null,
-    version: 1,
-    versionIn: "parent",
-    parent,
-    fields,
-    decoder,
-    state: "implemented",
-  }) as const satisfies Format;
+import {
+  CATALOG_NATIVE_GRAMMAR,
+  VALUE_CODECS,
+  VALUE_FORMATS,
+  envelope,
+  inherited,
+  magic,
+  requireBits,
+  requireFields,
+  requireTag,
+  version,
+  zero,
+  type Format,
+  type FormatErrorType,
+  type FormatField,
+} from "./durable-value-format.js";
+export { CATALOG_NATIVE_GRAMMAR, DurableFormatError, requireBits, requireTag };
+export type { FormatErrorType, FormatField };
 
 export const DURABLE_CODECS = {
   groupAggregate: {
@@ -187,39 +145,12 @@ export const DURABLE_CODECS = {
     fts: 8,
     ftsMutation: 9,
   },
-  column: {
-    bool: 1,
-    i32: 2,
-    f64: 3,
-    f32: 4,
-    int64: 5,
-    decimal: 6,
-    varlen: 7,
-    fixed16: 8,
-    interval: 9,
-  },
-  arrayElement: {
-    bool: 1,
-    int16: 2,
-    int32: 3,
-    int64: 4,
-    float32: 5,
-    float64: 6,
-    decimal: 7,
-    date: 8,
-    time: 9,
-    timestamp: 10,
-    timestamptz: 11,
-    interval: 12,
-    text: 13,
-    bytes: 14,
-    uuid: 15,
-    enum: 16,
-  },
+  column: VALUE_CODECS.column,
+  arrayElement: VALUE_CODECS.arrayElement,
   columnLayout: ["bool", "i32", "f64", "f32", "int64", "decimal", "varlen", "fixed16", "interval"],
   sketchPrecision: 10,
-  arrayDimensions: 6,
-  decimalSpecialTag: { finite: 0, nan: 1, positiveInfinity: 2, negativeInfinity: 3 },
+  arrayDimensions: VALUE_CODECS.arrayDimensions,
+  decimalSpecialTag: VALUE_CODECS.decimalSpecialTag,
   key: { nullFirst: 0, value: 1, nullLast: 2, escape: 255, terminator: 1 },
   decimalKey: {
     negativeInfinity: 1,
@@ -248,15 +179,15 @@ export const DURABLE_CODECS = {
     "array",
   ],
   statistic: [0, 1, 2, 3, 4, 5],
-  boolean: [0, 1],
+  boolean: VALUE_CODECS.boolean,
   jsonBoolean: [false, true],
   presentFlag: [true],
   int32Bits: [16, 32],
   simpleSql: ["boolean", "number", "string", "datetime"],
   sqlDomain: ["numeric", "json", "jsonb", "uuid", "date", "time", "interval", "array", "enum"],
-  decimalSpecial: [0, 1, 2, 3],
-  integerRepr: [0, 1],
-  decimalRepr: [0, 1, 2],
+  decimalSpecial: VALUE_CODECS.decimalSpecial,
+  integerRepr: VALUE_CODECS.integerRepr,
+  decimalRepr: VALUE_CODECS.decimalRepr,
   rowIds: [0, 1],
   sketchForm: [0, 1],
   catalogOperation: [
@@ -298,21 +229,6 @@ export const DURABLE_CODECS = {
  * All known fields are semantic: ! requires understanding even when presence is conditional.
  * Family21/config26 implement portable FTS definitions; family20 remains trigger-owned.
  * Do not reorder: append fields/families under the catalog reader capability gate. */
-/** Lead-confirmed catalog1 allocation; selectors are isolated at stage1 integration. */
-export const CATALOG_NATIVE_GRAMMAR = {
-  version: 1,
-  recordVersion: 1,
-  expressionDialect: 1,
-  rootMagic: 0x5452434d,
-  pageMagic: 0x4750434d,
-  streamMagic: 0x5441434d,
-  changeMagic: 0x4748434d,
-  pageBytes: 256 * 1024,
-  fanOut: 64,
-  maximumDepth: 8,
-  maximumEnumLabels: 65536,
-  maximumEnumLabelBytes: 63,
-} as const;
 
 /** Physical page limits; long dictionaries/lists use trees, never a total-document limit. */
 export const FTS_NATIVE_GRAMMAR = {
@@ -820,9 +736,7 @@ export const DURABLE_FORMATS = {
     decoder: "decodeBody",
     state: "implemented",
   },
-  column: inherited("commitBody", "decodeColumn", [
-    { name: "layout", offset: 0, width: 1, values: [1, 2, 3, 4, 5, 6, 7, 8, 9] },
-  ]),
+  column: VALUE_FORMATS.column,
   catalogRoot: {
     ...envelope(CATALOG_NATIVE_GRAMMAR.rootMagic, "decodeCatalogRoot"),
     fields: [magic(CATALOG_NATIVE_GRAMMAR.rootMagic), version(4), zero(5, 1), zero(6, 2)],
@@ -877,24 +791,7 @@ export const DURABLE_FORMATS = {
   runBloom: inherited("manifest", "RunReader.open:bloom", [
     { name: "xxHash32 double-hash probes", offset: 4, width: 1, values: [7] },
   ]),
-  arrayValue: {
-    magic: null,
-    version: 1,
-    versionIn: "header",
-    fields: [
-      version(0),
-      {
-        name: "element",
-        offset: 1,
-        width: 1,
-        values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-      },
-      { name: "dimensions", offset: 2, width: 1, values: [0, 1, 2, 3, 4, 5, 6] },
-      { name: "flags", offset: 3, width: 1, mask: 1 },
-    ],
-    decoder: "decodeArrayValue",
-    state: "implemented",
-  },
+  arrayValue: VALUE_FORMATS.arrayValue,
   // Portable snapshot1 is independent of native storage layouts.
   snapshot: {
     magic: 0x4e534e4d,
@@ -1027,22 +924,6 @@ export const RUN_CODEC = {
   seed2: 0x9747b28c,
 } as const;
 
-export function requireTag<T extends number | string | boolean>(
-  value: T,
-  allowed: readonly T[],
-  what: string,
-  ErrorType: FormatErrorType = DurableFormatError,
-): void {
-  if (!allowed.includes(value)) throw new ErrorType(`Unknown ${what}: ${String(value)}`);
-}
-export function requireBits(
-  value: number,
-  mask: number,
-  what: string,
-  ErrorType: FormatErrorType = DurableFormatError,
-): void {
-  if ((value & ~mask) !== 0) throw new ErrorType(`Nonzero reserved bits in ${what}`);
-}
 /** Refusal-only constraints on existing lanes: no new accepted native vocabulary/profile.
  * Dynamic padding runs from28+bodyLength through the final checksum (exclusive).
  */
@@ -1064,22 +945,7 @@ export function requireHeader(
   bytes: Uint8Array,
   ErrorType: FormatErrorType = DurableFormatError,
 ): void {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const fields = durableFields(format);
-  for (const field of fields) {
-    if (field.offset + field.width > bytes.length)
-      throw new ErrorType(`Truncated ${format} ${field.name}`);
-    const value =
-      field.width === 1
-        ? view.getUint8(field.offset)
-        : field.width === 2
-          ? view.getUint16(field.offset, true)
-          : view.getUint32(field.offset, true);
-    if (field.values !== undefined)
-      requireTag(value, field.values, `${format} ${field.name}`, ErrorType);
-    if (field.mask !== undefined)
-      requireBits(value, field.mask, `${format} ${field.name}`, ErrorType);
-  }
+  requireFields(format, durableFields(format), bytes, ErrorType);
 }
 function freeze(value: object): void {
   for (const child of Object.values(value) as unknown[])
