@@ -1,0 +1,34 @@
+{
+  "description": "Frozen next/ 1.0 stored-format fixtures. Written by scripts/write-next-format-fixture.mts; opened by packages/core/src/next/testing/format-v1-compat.test.ts.",
+  "writerPackageVersion": "1.0.0-beta.3",
+  "databaseName": "fixture",
+  "durableReaderVersion": 15,
+  "durableWriterVersion": 15,
+  "manifestFormatVersion": 18,
+  "indexedDbSchemaVersion": 2,
+  "snapshotFormatVersion": 1,
+  "writer": {
+    "opfs": { "levelZeroRuns": 3, "appliedLsn": 37, "durableLsn": 37 },
+    "indexeddb": { "levelZeroRuns": 3, "appliedLsn": 37, "durableLsn": 37 }
+  },
+  "snapshot": {
+    "bytes": 454848,
+    "sha256": "89d37678e7aad2bca56cefa9d876911970d454e87f2e7945a45331a8e2cd3c8a",
+    "tableCount": 8,
+    "rowCount": 61481
+  },
+  "files": {
+    "opfs-v1.json.gz": {
+      "bytes": 47979,
+      "sha256": "3a03017140dcfb0a0d5c45e3ed780d0ffb1dd076a9c59b78b888a2cdf966cccc"
+    },
+    "indexeddb-v1.json.gz": {
+      "bytes": 47371,
+      "sha256": "28202c1ca2dc369fbec2733d1071a63bf504b445cee91c673954d50a86e84544"
+    },
+    "snapshot-v1.minnow.gz": {
+      "bytes": 39766,
+      "sha256": "75ad54b761056991770f79b9ada14d842ec1864d7fba3c3ee3a85301249a80a4"
+    }
+  }
+}

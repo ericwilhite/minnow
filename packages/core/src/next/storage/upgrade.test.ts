@@ -1,0 +1,806 @@
+/**
+ * The automatic upgrade runner (upgrade.ts) over a physical model of the native layout: dual root
+ * slots, a dual epoch-barrier slot and an extent-space data file on `SimDisk`, whose power loss
+ * keeps, loses or tears every unflushed write. Three formats with different row encodings form a
+ * two-step chain (15 → 16 → 17), so every law runs against real conversions:
+ *
+ * - the planner refuses gaps, forks, cycles, downgrades, future and pre-baseline versions;
+ * - a power loss at every physical step of the upgrade (inside convert's writes, before and inside
+ *   each root flip, between the flip and the barrier, after the barrier, between steps) leaves a
+ *   store that an old-version reader or the retry opens with every row, and the retry finishes;
+ * - corrupt sources and impossible version pairs refuse typed without changing a byte;
+ * - a second opener waits and finds the upgrade done; a stolen opener publishes nothing more;
+ * - once upgraded, an older writer refuses without changing a byte;
+ * - a current store costs one state read.
+ *
+ * The native stores register no step yet (1.0 is the baseline); the last block checks that their
+ * chain reaches the current writer version, so a format bump without a step fails here.
+ */
+import { describe, expect, it } from "vitest";
+import { seedsFor } from "../../testing/seeds.js";
+import { DURABLE_WRITER_VERSION, DurableFormatError } from "../durable-format.js";
+import { xxHash32 } from "../hash/xxhash32.js";
+import { StoreCorruptionError } from "../storage-errors.js";
+import { OwnershipLostError } from "./contract.js";
+import type { HeldLock } from "./fence.js";
+import { SimDisk, SimLocks, SimulatedCrash, type SimFile } from "./sim-disk.js";
+import {
+  CURRENT_FORMAT_VERSION,
+  FIRST_SUPPORTED_FORMAT_VERSION,
+  FormatUpgradeRegistry,
+  NATIVE_FORMAT_UPGRADES,
+  planFormatUpgradePath,
+  requireWritableFormat,
+  runFormatUpgrade,
+  type DurableFormatState,
+  type FormatUpgradeHost,
+  type FormatUpgradeEvent,
+  type FormatUpgradeStep,
+} from "./upgrade.js";
+
+// ---------------------------------------------------------------------------------------------
+// The model store.
+// ---------------------------------------------------------------------------------------------
+const SLOT_MAGIC = 0x4c534d55; // "UMSL"
+const SLOT_HEADER = 16;
+const FILES = ["data", "root-0", "root-1", "barrier-0", "barrier-1"] as const;
+const LOCK = "minnow:model";
+
+interface Extent {
+  readonly offset: number;
+  readonly length: number;
+  readonly checksum: number;
+}
+interface Slot {
+  readonly sequence: number;
+  readonly version: number;
+  readonly payload: Uint8Array;
+}
+
+/** Slot: magic | sequence | version | payload length | payload | xxHash32 of all before. */
+function encodeSlot(sequence: number, version: number, payload: Uint8Array): Uint8Array {
+  const bytes = new Uint8Array(SLOT_HEADER + payload.length + 4);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, SLOT_MAGIC, true);
+  view.setUint32(4, sequence, true);
+  view.setUint32(8, version, true);
+  view.setUint32(12, payload.length, true);
+  bytes.set(payload, SLOT_HEADER);
+  view.setUint32(bytes.length - 4, xxHash32(bytes, 0, 0, bytes.length - 4), true);
+  return bytes;
+}
+/** Empty or torn (bad checksum) is null: the other slot then decides, as root-slot.ts does. */
+function decodeSlot(bytes: Uint8Array): Slot | null {
+  if (bytes.length < SLOT_HEADER + 4) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const length = view.getUint32(12, true);
+  if (SLOT_HEADER + length + 4 > bytes.length) return null;
+  if (view.getUint32(SLOT_HEADER + length, true) !== xxHash32(bytes, 0, 0, SLOT_HEADER + length))
+    return null;
+  if (view.getUint32(0, true) !== SLOT_MAGIC) throw new StoreCorruptionError("Bad slot magic");
+  return {
+    sequence: view.getUint32(4, true),
+    version: view.getUint32(8, true),
+    payload: bytes.slice(SLOT_HEADER, SLOT_HEADER + length),
+  };
+}
+function chooseSlot(first: Uint8Array, second: Uint8Array, what: string) {
+  const a = decodeSlot(first);
+  const b = decodeSlot(second);
+  if (a === null && b === null) {
+    if (first.length > 0 && second.length > 0)
+      throw new StoreCorruptionError(`Both ${what} slots are corrupt`);
+    return { current: null, next: 0 as const };
+  }
+  if (a !== null && (b === null || a.sequence > b.sequence))
+    return { current: a, next: 1 as const };
+  return { current: b, next: 0 as const };
+}
+
+const utf8 = new TextEncoder();
+const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Three real row encodings. 15: a JSON array. 16: u32 count, then u32 length + UTF-8 per row.
+ * 17: 16 plus each row's xxHash32, verified on read.
+ */
+const ENCODE: Readonly<Record<number, (rows: readonly string[]) => Uint8Array>> = {
+  15: (rows) => utf8.encode(JSON.stringify(rows)),
+  16: (rows) => framed(rows, false),
+  17: (rows) => framed(rows, true),
+};
+function encodeAs(version: number, rows: readonly string[]): Uint8Array {
+  const encode = ENCODE[version];
+  if (encode === undefined) throw new Error(`No encoding for format ${String(version)}`);
+  return encode(rows);
+}
+function framed(rows: readonly string[], checked: boolean): Uint8Array {
+  const parts = rows.map((row) => utf8.encode(row));
+  const size = 4 + parts.reduce((sum, part) => sum + 4 + part.length + (checked ? 4 : 0), 0);
+  const bytes = new Uint8Array(size);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, parts.length, true);
+  let at = 4;
+  for (const part of parts) {
+    view.setUint32(at, part.length, true);
+    bytes.set(part, at + 4);
+    at += 4 + part.length;
+    if (checked) {
+      view.setUint32(at, xxHash32(part, 0, 0, part.length), true);
+      at += 4;
+    }
+  }
+  return bytes;
+}
+function unframed(bytes: Uint8Array, checked: boolean): string[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const rows: string[] = [];
+  let at = 4;
+  for (let index = view.getUint32(0, true); index > 0; index--) {
+    const length = view.getUint32(at, true);
+    const part = bytes.subarray(at + 4, at + 4 + length);
+    at += 4 + length;
+    if (checked) {
+      if (view.getUint32(at, true) !== xxHash32(part, 0, 0, part.length))
+        throw new StoreCorruptionError("A v17 row failed its checksum");
+      at += 4;
+    }
+    rows.push(text.decode(part));
+  }
+  return rows;
+}
+const DECODE: Readonly<Record<number, (bytes: Uint8Array) => string[]>> = {
+  15: (bytes) => JSON.parse(text.decode(bytes)) as string[],
+  16: (bytes) => unframed(bytes, false),
+  17: (bytes) => unframed(bytes, true),
+};
+
+/**
+ * One opener of the model store, as an acquisition would hold it: its lock (the fence), and its
+ * own handles. `build` is the newest format this build understands. Every write checks the fence
+ * first, as the native fence does, so a stale opener never changes a byte.
+ */
+class ModelStore implements FormatUpgradeHost<Extent> {
+  readonly #files = new Map<string, SimFile>();
+  rootWrites = 0;
+  dataWrites = 0;
+  private constructor(
+    readonly disk: SimDisk,
+    readonly lock: HeldLock | null,
+    readonly build: number,
+  ) {
+    for (const name of FILES) this.#files.set(name, disk.open(name, false));
+  }
+
+  static open(disk: SimDisk, lock: HeldLock | null = null, build = 17): ModelStore {
+    return new ModelStore(disk, lock, build);
+  }
+
+  /** A fresh store at `version` holding `rows` (off-chain versions borrow the 15 encoding). */
+  static async create(disk: SimDisk, version: number, rows: readonly string[]): Promise<void> {
+    const store = ModelStore.open(disk, null, version);
+    const extent = store.writeExtent(encodeAs(version in ENCODE ? version : 15, rows));
+    await store.publishRoot(version, extent);
+    await store.raiseBarrier(version);
+    store.close();
+  }
+
+  #file(name: (typeof FILES)[number]): SimFile {
+    const file = this.#files.get(name);
+    if (file === undefined) throw new Error(`No ${name}`);
+    return file;
+  }
+  #read(name: (typeof FILES)[number]): Uint8Array {
+    const file = this.#file(name);
+    const bytes = new Uint8Array(file.getSize());
+    file.read(bytes, { at: 0 });
+    return bytes;
+  }
+  #slots(prefix: "root" | "barrier") {
+    return chooseSlot(this.#read(`${prefix}-0`), this.#read(`${prefix}-1`), prefix);
+  }
+  #writeSlot(prefix: "root" | "barrier", version: number, payload: Uint8Array): void {
+    this.guard();
+    const { current, next } = this.#slots(prefix);
+    const file = this.#file(next === 0 ? `${prefix}-0` : `${prefix}-1`);
+    const bytes = encodeSlot((current?.sequence ?? 0) + 1, version, payload);
+    file.truncate(0);
+    file.write(bytes, { at: 0 });
+    file.flush();
+  }
+
+  guard(): void {
+    if (this.lock?.lost.aborted === true) throw new OwnershipLostError(0);
+  }
+
+  async readState(): Promise<DurableFormatState> {
+    const root = this.#slots("root").current;
+    const barrier = this.#slots("barrier").current;
+    if (root === null || barrier === null) throw new StoreCorruptionError("The store is empty");
+    return { root: root.version, barrier: barrier.version };
+  }
+
+  async publishRoot(version: number, extent: Extent): Promise<void> {
+    const payload = new Uint8Array(12);
+    const view = new DataView(payload.buffer);
+    view.setUint32(0, extent.offset, true);
+    view.setUint32(4, extent.length, true);
+    view.setUint32(8, extent.checksum, true);
+    this.#writeSlot("root", version, payload);
+    this.rootWrites++;
+  }
+
+  async raiseBarrier(version: number): Promise<void> {
+    this.#writeSlot("barrier", version, new Uint8Array(0));
+  }
+
+  /** Appends an extent at the end of the data file (never over a live one) and flushes it. */
+  writeExtent(bytes: Uint8Array): Extent {
+    this.guard();
+    const file = this.#file("data");
+    const offset = Math.ceil(file.getSize() / 64) * 64;
+    file.write(bytes, { at: offset });
+    file.flush();
+    this.dataWrites++;
+    return { offset, length: bytes.length, checksum: xxHash32(bytes, 0, 0, bytes.length) };
+  }
+
+  /** The rows the published root names, decoded with its version's codec. */
+  readRows(): { readonly version: number; readonly rows: string[] } {
+    const root = this.#slots("root").current;
+    if (root === null) throw new StoreCorruptionError("No root");
+    if (root.version > this.build)
+      throw new DurableFormatError(
+        `Format ${String(root.version)} is newer than build ${String(this.build)}`,
+      );
+    const view = new DataView(root.payload.buffer);
+    const offset = view.getUint32(0, true);
+    const length = view.getUint32(4, true);
+    const bytes = this.#read("data").subarray(offset, offset + length);
+    if (bytes.length !== length || xxHash32(bytes, 0, 0, length) !== view.getUint32(8, true))
+      throw new StoreCorruptionError("The root's data extent failed its checksum");
+    const decode = DECODE[root.version];
+    if (decode === undefined)
+      throw new DurableFormatError(`Unknown format ${String(root.version)}`);
+    return { version: root.version, rows: decode(bytes) };
+  }
+
+  /** An ordinary write at the store's current version (requires an upgraded, current store). */
+  async append(rows: readonly string[]): Promise<void> {
+    requireWritableFormat(await this.readState(), this.build);
+    const { version, rows: existing } = this.readRows();
+    if (version !== this.build) throw new Error("Write before upgrade");
+    await this.publishRoot(version, this.writeExtent(encodeAs(version, [...existing, ...rows])));
+  }
+
+  close(): void {
+    for (const file of this.#files.values()) file.close();
+    this.lock?.release();
+  }
+}
+
+/** The error a promise rejects with (a test then checks its type and message). */
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof Error) return error;
+    throw error;
+  }
+  throw new Error("Expected a rejection");
+}
+
+/** Every file's current bytes (a refusal must leave all of them unchanged). */
+function image(disk: SimDisk): Map<string, string> {
+  return new Map(
+    [...disk.files].map(([name, state]) => [name, Buffer.from(state.current).toString("hex")]),
+  );
+}
+
+const ROWS = Array.from({ length: 24 }, (_, index) =>
+  index % 5 === 0 ? `row ${String(index)} é 😀 中文` : `row ${String(index)}`,
+);
+
+type Gate = () => Promise<void>;
+function modelStep(from: number, to: number, gate?: Gate): FormatUpgradeStep<ModelStore, Extent> {
+  return {
+    from,
+    to,
+    name: `v${String(from)}→v${String(to)}`,
+    async convert(store) {
+      const { version, rows } = store.readRows();
+      if (version !== from) throw new Error(`Convert ${String(from)} saw ${String(version)}`);
+      await gate?.();
+      return store.writeExtent(encodeAs(to, rows));
+    },
+  };
+}
+const chain = (gate?: Gate) =>
+  new FormatUpgradeRegistry<ModelStore, Extent>(15, [modelStep(15, 16, gate), modelStep(16, 17)]);
+
+// ---------------------------------------------------------------------------------------------
+// Planner.
+// ---------------------------------------------------------------------------------------------
+describe("the upgrade registry and planner", () => {
+  const step = (from: number, to: number): FormatUpgradeStep<null, null> => ({
+    from,
+    to,
+    name: `${String(from)}-${String(to)}`,
+    convert: async () => null,
+  });
+
+  it("accepts only a contiguous chain from the baseline", () => {
+    expect(new FormatUpgradeRegistry(15, [step(16, 17), step(15, 16)]).versions).toEqual([
+      15, 16, 17,
+    ]);
+    expect(new FormatUpgradeRegistry(15, [step(15, 18)]).latest).toBe(18);
+    expect(new FormatUpgradeRegistry(15).latest).toBe(15);
+    expect(() => new FormatUpgradeRegistry(15, [step(15, 16), step(17, 18)])).toThrow(/gap/);
+    expect(() => new FormatUpgradeRegistry(15, [step(16, 17)])).toThrow(/gap at version 15/);
+    expect(() => new FormatUpgradeRegistry(15, [step(15, 16), step(15, 17)])).toThrow(
+      /Two upgrade steps start at version 15/,
+    );
+    expect(() => new FormatUpgradeRegistry(15, [step(15, 16), step(16, 16)])).toThrow(
+      /must move forward/,
+    );
+    expect(() => new FormatUpgradeRegistry(15, [step(15, 16), step(16, 15)])).toThrow(
+      /must move forward/,
+    );
+    expect(() => new FormatUpgradeRegistry(15, [step(14, 15)])).toThrow(/before the baseline/);
+    expect(() => new FormatUpgradeRegistry(0)).toThrow(TypeError);
+    expect(() => new FormatUpgradeRegistry(15, [step(15, 1.5)])).toThrow(TypeError);
+  });
+
+  it("plans the exact steps and refuses everything off the chain typed", () => {
+    const registry = new FormatUpgradeRegistry(15, [step(15, 16), step(16, 18), step(18, 19)]);
+    const names = (from: number, to: number) =>
+      planFormatUpgradePath(registry, from, to).map((s) => s.name);
+    expect(names(15, 19)).toEqual(["15-16", "16-18", "18-19"]);
+    expect(names(16, 18)).toEqual(["16-18"]);
+    expect(names(19, 19)).toEqual([]);
+    const refusal = { name: "DurableFormatError", code: "MINNOW_FORMAT_UNSUPPORTED" };
+    expect(() => names(14, 19)).toThrow(expect.objectContaining(refusal));
+    expect(() => names(14, 19)).toThrow(/predates the first supported 1.0 format 15/);
+    expect(() => names(19, 16)).toThrow(/newer than this build's 16/);
+    expect(() => names(15, 20)).toThrow(/No upgrade is registered to stored format 20/);
+    expect(() => names(17, 19)).toThrow(/Stored format 17 is not on the upgrade chain/);
+    expect(() => names(15, 17)).toThrow(/skips stored format 17/);
+    for (const [from, to] of [
+      [14, 19],
+      [19, 16],
+      [15, 20],
+      [17, 19],
+      [15, 17],
+    ] as const)
+      expect(() => names(from, to)).toThrow(DurableFormatError);
+  });
+
+  it("states the older-writer gate on root and barrier", () => {
+    expect(() => requireWritableFormat({ root: 15, barrier: 15 }, 15)).not.toThrow();
+    expect(() => requireWritableFormat({ root: 16, barrier: 15 }, 15)).toThrow(DurableFormatError);
+    expect(() => requireWritableFormat({ root: 15, barrier: 16 }, 15)).toThrow(
+      /newer than this writer's 15/,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The runner over the model store.
+// ---------------------------------------------------------------------------------------------
+describe("runFormatUpgrade", () => {
+  it("upgrades through every step, preserves rows, and keeps writing in the new format", async () => {
+    const disk = new SimDisk();
+    await ModelStore.create(disk, 15, ROWS);
+    const store = ModelStore.open(disk);
+    const events: FormatUpgradeEvent[] = [];
+    const report = await runFormatUpgrade({
+      registry: chain(),
+      host: store,
+      onPhase: (event) => events.push(event),
+    });
+    expect(report).toEqual({
+      from: 15,
+      to: 17,
+      steps: ["v15→v16", "v16→v17"],
+      resumedBarrier: false,
+    });
+    expect(events.map((event) => `${event.phase}:${String(event.to)}`)).toEqual([
+      "convert:16",
+      "publish-root:16",
+      "raise-barrier:16",
+      "step-done:16",
+      "convert:17",
+      "publish-root:17",
+      "raise-barrier:17",
+      "step-done:17",
+    ]);
+    expect(store.readRows()).toEqual({ version: 17, rows: ROWS });
+    await store.append(["after upgrade"]);
+    store.close();
+    const reopened = ModelStore.open(disk);
+    expect(await reopened.readState()).toEqual({ root: 17, barrier: 17 });
+    expect(reopened.readRows()).toEqual({ version: 17, rows: [...ROWS, "after upgrade"] });
+    // From an intermediate version, only the remaining step runs.
+    const middle = new SimDisk();
+    await ModelStore.create(middle, 16, ROWS);
+    const resumed = ModelStore.open(middle);
+    expect((await runFormatUpgrade({ registry: chain(), host: resumed })).steps).toEqual([
+      "v16→v17",
+    ]);
+    expect(resumed.readRows()).toEqual({ version: 17, rows: ROWS });
+  });
+
+  it("costs one state read on a current store and writes nothing", async () => {
+    const calls: string[] = [];
+    const host: FormatUpgradeHost<Extent> = {
+      readState: async () => (calls.push("readState"), { root: 17, barrier: 17 }),
+      guard: () => void calls.push("guard"),
+      publishRoot: async () => void calls.push("publishRoot"),
+      raiseBarrier: async () => void calls.push("raiseBarrier"),
+    };
+    const registry = new FormatUpgradeRegistry<FormatUpgradeHost<Extent>, Extent>(17);
+    expect(await runFormatUpgrade({ registry, host })).toEqual({
+      from: 17,
+      to: 17,
+      steps: [],
+      resumedBarrier: false,
+    });
+    expect(calls).toEqual(["readState"]);
+  });
+
+  for (const seed of seedsFor("next-format-upgrade-crash", [0x7e01, 0x7e02, 0x7e03]))
+    it(`survives power loss at every physical step and retries to completion (seed ${String(seed)})`, async () => {
+      // A clean run's physical steps, counted from the end of setup.
+      const clean = new SimDisk({ seed });
+      await ModelStore.create(clean, 15, ROWS);
+      const setupSteps = clean.steps;
+      await runFormatUpgrade({ registry: chain(), host: ModelStore.open(clean) });
+      const upgradeSteps = clean.steps - setupSteps;
+      expect(upgradeSteps).toBeGreaterThan(10);
+
+      const interrupted = new Set<string>();
+      const durableStates = new Set<string>();
+      for (let crashAt = 0; crashAt <= upgradeSteps; crashAt++) {
+        // The last round plans no crash: the uninterrupted run, then the same checks.
+        const disk = new SimDisk(
+          crashAt < upgradeSteps
+            ? { seed: seed + crashAt, crashAtStep: setupSteps + crashAt }
+            : { seed: seed + crashAt },
+        );
+        await ModelStore.create(disk, 15, ROWS);
+        expect(disk.steps).toBe(setupSteps);
+        let phase = "start";
+        let crashed = false;
+        try {
+          await runFormatUpgrade({
+            registry: chain(),
+            host: ModelStore.open(disk),
+            onPhase: (event) => {
+              phase = `${event.phase}:${String(event.to)}`;
+            },
+          });
+        } catch (error) {
+          expect(error).toBeInstanceOf(SimulatedCrash);
+          crashed = true;
+          interrupted.add(phase);
+        }
+        expect(crashed, `crash at ${String(crashAt)}`).toBe(crashAt < upgradeSteps);
+        // After the power loss the durable store is one valid state, and a reader of its root
+        // version reads every row: the old store stays whole until the flip.
+        const after = ModelStore.open(disk, null, 17);
+        const state = await after.readState();
+        expect(["15/15", "16/15", "16/16", "17/16", "17/17"]).toContain(
+          `${String(state.root)}/${String(state.barrier)}`,
+        );
+        durableStates.add(`${String(state.root)}/${String(state.barrier)} after ${phase}`);
+        const oldReader = ModelStore.open(disk, null, state.root);
+        expect(oldReader.readRows()).toEqual({ version: state.root, rows: ROWS });
+        oldReader.close();
+        // The retry finishes from whatever was durable.
+        const report = await runFormatUpgrade({ registry: chain(), host: after });
+        expect(report.to).toBe(17);
+        expect(report.resumedBarrier).toBe(state.barrier < state.root);
+        expect(await after.readState()).toEqual({ root: 17, barrier: 17 });
+        expect(after.readRows()).toEqual({ version: 17, rows: ROWS });
+        await after.append(["retried"]);
+        after.close();
+        expect(ModelStore.open(disk).readRows().rows).toEqual([...ROWS, "retried"]);
+      }
+      // Power was lost inside every publication phase of both steps: convert's extent writes,
+      // each root flip, and each barrier raise (a crash right after a step's barrier lands in
+      // the next step's convert, before its first write).
+      expect([...interrupted].sort()).toEqual(
+        [16, 17]
+          .flatMap((to) =>
+            ["convert", "publish-root", "raise-barrier"].map((name) => `${name}:${String(to)}`),
+          )
+          .sort(),
+      );
+      // Crashes inside each flip left both sides of it durable at least once.
+      for (const state of ["15/15", "16/15", "16/16", "17/16", "17/17"])
+        expect(
+          [...durableStates].some((entry) => entry.startsWith(state)),
+          state,
+        ).toBe(true);
+    }, 60_000);
+
+  it("refuses corrupt sources and impossible states typed, without changing a byte", async () => {
+    const refuse = async (
+      setup: (disk: SimDisk) => Promise<void>,
+      expected: { name: string; message: RegExp },
+    ) => {
+      const disk = new SimDisk();
+      await setup(disk);
+      const before = image(disk);
+      const store = ModelStore.open(disk);
+      const error = await rejection(runFormatUpgrade({ registry: chain(), host: store }));
+      expect(error.name).toBe(expected.name);
+      expect(error.message).toMatch(expected.message);
+      expect(store.dataWrites + store.rootWrites).toBe(0);
+      expect(image(disk)).toEqual(before);
+    };
+    // A source extent that fails its checksum refuses inside convert, before any publication.
+    await refuse(
+      async (disk) => {
+        await ModelStore.create(disk, 15, ROWS);
+        const data = disk.open("data", false);
+        data.write(new Uint8Array([0xff]), { at: 0 });
+        data.flush();
+        data.close();
+      },
+      { name: "StoreCorruptionError", message: /data extent failed its checksum/ },
+    );
+    // Both root slots torn: no root to upgrade, never an empty store.
+    await refuse(
+      async (disk) => {
+        await ModelStore.create(disk, 15, ROWS);
+        const store = ModelStore.open(disk);
+        await store.publishRoot(15, store.writeExtent(encodeAs(15, ROWS)));
+        store.close();
+        for (const name of ["root-0", "root-1"]) {
+          const file = disk.open(name, false);
+          file.write(new Uint8Array([0xee]), { at: 6 });
+          file.flush();
+          file.close();
+        }
+      },
+      { name: "StoreCorruptionError", message: /Both root slots are corrupt/ },
+    );
+    // The barrier is never raised before the root.
+    await refuse(
+      async (disk) => {
+        await ModelStore.create(disk, 15, ROWS);
+        const store = ModelStore.open(disk);
+        await store.raiseBarrier(16);
+        store.close();
+      },
+      { name: "StoreCorruptionError", message: /barrier \(format 16\) is ahead of the root/ },
+    );
+    // A root two steps past its barrier is no interrupted run.
+    await refuse(
+      async (disk) => {
+        await ModelStore.create(disk, 15, ROWS);
+        const store = ModelStore.open(disk);
+        await store.publishRoot(17, store.writeExtent(encodeAs(17, ROWS)));
+        store.close();
+      },
+      { name: "StoreCorruptionError", message: /not the previous step of the root/ },
+    );
+    // Before the baseline, and newer than this build: unsupported, not corrupt.
+    await refuse(async (disk) => ModelStore.create(disk, 14, ROWS), {
+      name: "DurableFormatError",
+      message: /predates the first supported 1.0 format 15/,
+    });
+    await refuse(async (disk) => ModelStore.create(disk, 18, ROWS), {
+      name: "DurableFormatError",
+      message: /newer than this build's 17/,
+    });
+  });
+
+  it("refuses an older writer after the upgrade without changing a byte", async () => {
+    for (const interruptedAfterFlip of [false, true]) {
+      const disk = new SimDisk();
+      await ModelStore.create(disk, 15, ROWS);
+      const upgrader = ModelStore.open(disk);
+      if (interruptedAfterFlip) {
+        // Root flipped to 16, barrier still 15: the root alone already refuses a 15 writer.
+        await upgrader.publishRoot(16, upgrader.writeExtent(encodeAs(16, ROWS)));
+      } else await runFormatUpgrade({ registry: chain(), host: upgrader });
+      upgrader.close();
+      const before = image(disk);
+      // The 1.0 build: it knows format 15 only.
+      const older = ModelStore.open(disk, null, 15);
+      const olderChain = new FormatUpgradeRegistry<ModelStore, Extent>(15);
+      await expect(runFormatUpgrade({ registry: olderChain, host: older })).rejects.toThrow(
+        DurableFormatError,
+      );
+      await expect(older.append(["stale"])).rejects.toThrow(
+        expect.objectContaining({ code: "MINNOW_FORMAT_UNSUPPORTED" }),
+      );
+      expect(() => older.readRows()).toThrow(DurableFormatError);
+      expect(older.dataWrites + older.rootWrites).toBe(0);
+      expect(image(disk)).toEqual(before);
+      // A 1.1 build (15 → 16) refuses a 17 store the same way, but finishes its own 16.
+      const middle = ModelStore.open(disk, null, 16);
+      const middleChain = new FormatUpgradeRegistry<ModelStore, Extent>(15, [modelStep(15, 16)]);
+      if (interruptedAfterFlip) {
+        expect(await runFormatUpgrade({ registry: middleChain, host: middle })).toMatchObject({
+          resumedBarrier: true,
+          steps: [],
+        });
+        expect(middle.readRows()).toEqual({ version: 16, rows: ROWS });
+      } else {
+        await expect(runFormatUpgrade({ registry: middleChain, host: middle })).rejects.toThrow(
+          /Stored format 17 is newer than this build's 16/,
+        );
+        expect(image(disk)).toEqual(before);
+      }
+    }
+  });
+
+  it("a second opener waits for the first and finds the upgrade done", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    await ModelStore.create(disk, 15, ROWS);
+    let release!: () => void;
+    const converting = new Promise<void>((resolve) => (release = resolve));
+    let entered!: () => void;
+    const inConvert = new Promise<void>((resolve) => (entered = resolve));
+    const gate = async () => {
+      entered();
+      await converting;
+    };
+    const first = (async () => {
+      const store = ModelStore.open(disk, await locks.request(LOCK, {}));
+      try {
+        return await runFormatUpgrade({ registry: chain(gate), host: store });
+      } finally {
+        store.close();
+      }
+    })();
+    await inConvert;
+    let secondReport: unknown = null;
+    const second = (async () => {
+      const store = ModelStore.open(disk, await locks.request(LOCK, {}));
+      try {
+        secondReport = await runFormatUpgrade({ registry: chain(), host: store });
+        return store.readRows();
+      } finally {
+        store.close();
+      }
+    })();
+    // The second opener is still queued behind the lock while the first converts.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(secondReport).toBeNull();
+    release();
+    expect((await first).steps).toEqual(["v15→v16", "v16→v17"]);
+    expect(await second).toEqual({ version: 17, rows: ROWS });
+    expect(secondReport).toEqual({ from: 17, to: 17, steps: [], resumedBarrier: false });
+  });
+
+  it("an opener whose lock is stolen publishes nothing more; the thief finishes", async () => {
+    const disk = new SimDisk();
+    const locks = new SimLocks();
+    await ModelStore.create(disk, 15, ROWS);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let entered!: () => void;
+    const inConvert = new Promise<void>((resolve) => (entered = resolve));
+    const stale = ModelStore.open(disk, await locks.request(LOCK, {}));
+    const staleRun = runFormatUpgrade({
+      registry: chain(async () => {
+        entered();
+        await held;
+      }),
+      host: stale,
+    });
+    await inConvert;
+    const thief = ModelStore.open(disk, await locks.request(LOCK, { steal: true }));
+    expect(stale.lock?.lost.aborted).toBe(true);
+    expect((await runFormatUpgrade({ registry: chain(), host: thief })).steps).toHaveLength(2);
+    thief.close();
+    const done = image(disk);
+    release();
+    await expect(staleRun).rejects.toBeInstanceOf(OwnershipLostError);
+    expect(stale.dataWrites + stale.rootWrites).toBe(0);
+    expect(image(disk)).toEqual(done);
+    stale.close();
+    expect(ModelStore.open(disk).readRows()).toEqual({ version: 17, rows: ROWS });
+  });
+
+  it("checks ownership itself before each publication, whatever the host's writes do", async () => {
+    // A host whose writes are not fenced: only the runner's own guard stops a stale opener.
+    let state: DurableFormatState = { root: 15, barrier: 15 };
+    let owned = true;
+    const published: string[] = [];
+    const host: FormatUpgradeHost<number> = {
+      readState: async () => state,
+      guard: () => {
+        if (!owned) throw new OwnershipLostError(1);
+      },
+      publishRoot: async (version) => {
+        published.push(`root ${String(version)}`);
+        state = { ...state, root: version };
+      },
+      raiseBarrier: async (version) => {
+        published.push(`barrier ${String(version)}`);
+        state = { ...state, barrier: version };
+      },
+    };
+    const registry = new FormatUpgradeRegistry<FormatUpgradeHost<number>, number>(15, [
+      {
+        from: 15,
+        to: 16,
+        name: "loses ownership while converting",
+        convert: async () => {
+          owned = false;
+          return 0;
+        },
+      },
+    ]);
+    await expect(runFormatUpgrade({ registry, host })).rejects.toBeInstanceOf(OwnershipLostError);
+    expect(published).toEqual([]);
+    expect(state).toEqual({ root: 15, barrier: 15 });
+  });
+
+  it("reads each publication back and refuses a host that did not make it durable", async () => {
+    for (const lost of ["root", "barrier"] as const) {
+      let state: DurableFormatState = { root: 15, barrier: 15 };
+      const host: FormatUpgradeHost<number> = {
+        readState: async () => state,
+        guard: () => undefined,
+        publishRoot: async (version) => {
+          if (lost !== "root") state = { ...state, root: version };
+        },
+        raiseBarrier: async (version) => {
+          if (lost !== "barrier") state = { ...state, barrier: version };
+        },
+      };
+      const registry = new FormatUpgradeRegistry<FormatUpgradeHost<number>, number>(15, [
+        { from: 15, to: 16, name: "15-16", convert: async () => 0 },
+      ]);
+      const error = await rejection(runFormatUpgrade({ registry, host }));
+      expect(error).toBeInstanceOf(StoreCorruptionError);
+      expect(error.message).toMatch(
+        lost === "root" ? /reads root 15 \/ barrier 15, not 16 \/ 15/ : /not 16 \/ 16/,
+      );
+    }
+  });
+
+  it("an abort between phases leaves a valid store the next open finishes", async () => {
+    const disk = new SimDisk();
+    await ModelStore.create(disk, 15, ROWS);
+    const controller = new AbortController();
+    const store = ModelStore.open(disk);
+    await expect(
+      runFormatUpgrade({
+        registry: chain(),
+        host: store,
+        signal: controller.signal,
+        onPhase: (event) => {
+          if (event.phase === "step-done" && event.to === 16) controller.abort();
+        },
+      }),
+    ).rejects.toThrow(/aborted/i);
+    expect(await store.readState()).toEqual({ root: 16, barrier: 16 });
+    expect((await runFormatUpgrade({ registry: chain(), host: store })).steps).toEqual(["v16→v17"]);
+    expect(store.readRows()).toEqual({ version: 17, rows: ROWS });
+  });
+});
+
+describe("the native chain", () => {
+  it("starts at the 1.0 baseline and reaches this build's writer version", () => {
+    expect(NATIVE_FORMAT_UPGRADES.baseline).toBe(FIRST_SUPPORTED_FORMAT_VERSION);
+    expect(CURRENT_FORMAT_VERSION).toBe(DURABLE_WRITER_VERSION);
+    // A writer-version bump without a registered step fails here: every supported store must
+    // keep opening through the ordinary API (AGENTS.md "Changes").
+    expect(NATIVE_FORMAT_UPGRADES.latest).toBe(CURRENT_FORMAT_VERSION);
+    expect(() =>
+      planFormatUpgradePath(
+        NATIVE_FORMAT_UPGRADES,
+        FIRST_SUPPORTED_FORMAT_VERSION,
+        CURRENT_FORMAT_VERSION,
+      ),
+    ).not.toThrow();
+  });
+});
