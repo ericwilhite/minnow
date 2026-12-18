@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_STORE_RESET_REACH } from "../../testing/reach.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 import { until, publicationTurn } from "./live-runtime.test-support.js";
 
@@ -25,8 +25,8 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
           for (const kind of ["OPFS", "IndexedDB"] as const) {
             const source = await snapshotOwner(kind, "binding-source");
             const target = await snapshotOwner(kind, "binding-target");
-            let store: NativeLiveStore<Row> | undefined;
-            let fresh: NativeLiveStore<Row> | undefined;
+            let store: LiveStore<Row> | undefined;
+            let fresh: LiveStore<Row> | undefined;
             let unsubscribe: (() => void) | undefined;
             let release: (() => void) | undefined;
             try {
@@ -41,31 +41,26 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
               let hold = false,
                 decoding = false,
                 aborted = false;
-              store = new NativeLiveStore<Row>(
-                observer,
-                "SELECT id, payload FROM t ORDER BY id",
-                [],
-                {
-                  ...(keyed ? { key: "id" as const, table: "t" } : {}),
-                  decode: async (result, signal) => {
-                    if (hold) {
-                      decoding = true;
-                      await new Promise<void>((resolve) => {
-                        release = resolve;
-                        signal.addEventListener(
-                          "abort",
-                          () => {
-                            aborted = true;
-                            resolve();
-                          },
-                          { once: true },
-                        );
-                      });
-                    }
-                    return result.rows();
-                  },
+              store = new LiveStore<Row>(observer, "SELECT id, payload FROM t ORDER BY id", [], {
+                ...(keyed ? { key: "id" as const, table: "t" } : {}),
+                decode: async (result, signal) => {
+                  if (hold) {
+                    decoding = true;
+                    await new Promise<void>((resolve) => {
+                      release = resolve;
+                      signal.addEventListener(
+                        "abort",
+                        () => {
+                          aborted = true;
+                          resolve();
+                        },
+                        { once: true },
+                      );
+                    });
+                  }
+                  return result.rows();
                 },
-              );
+              });
               await store.refresh();
               expect(store.getSnapshot().rows).toEqual([{ id: key, payload: "old" }]);
               unsubscribe = store.subscribe(() => undefined);
@@ -112,7 +107,7 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
               reach.reach("stable typed terminal error");
               reach.reach("empty old baseline");
               const reopened = await target.current.connect();
-              fresh = new NativeLiveStore<Row>(
+              fresh = new LiveStore<Row>(
                 reopened,
                 "SELECT id, payload FROM t ORDER BY id",
                 [],
@@ -134,7 +129,7 @@ for (const seed of seedsFor("next-live-store-reset", [8904, 8905]))
               await fresh.close();
               expect(store.usedBytes).toBe(0);
               expect(fresh.usedBytes).toBe(0);
-              expect(NativeLiveStore.clientUsedBytes(observer)).toBe(0);
+              expect(LiveStore.clientUsedBytes(observer)).toBe(0);
               reach.reach("zero receiving charge after close");
             } finally {
               release?.();

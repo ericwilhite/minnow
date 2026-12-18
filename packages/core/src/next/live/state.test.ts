@@ -1,10 +1,10 @@
 import { expect, it } from "vitest";
-import { NativeLiveState } from "./state.js";
+import { LiveState } from "./state.js";
 it("keeps stable loading/ready/error snapshots and isolates listener failures", () => {
   let bytes = 0,
     errors = 0,
     calls = 0;
-  const state = NativeLiveState.create<number>(
+  const state = LiveState.create<number>(
     {
       allocate: (n) => {
         bytes += n;

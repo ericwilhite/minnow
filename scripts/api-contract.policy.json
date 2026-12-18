@@ -48,7 +48,7 @@
         {
           "subpath": "./schema",
           "audience": "application",
-          "description": "Schema DSL, typed tables, catalog projection, and migration planning."
+          "description": "Schema DSL, inferred row types, and typed table handles."
         },
         {
           "subpath": "./schema-wire",

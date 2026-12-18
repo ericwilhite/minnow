@@ -9,11 +9,11 @@ const CLIENT = "/packages/core/dist/next/owner/entries/client.js";
 async function connect(page: Page, database: string): Promise<void> {
   await page.evaluate(
     async ({ module, database }) => {
-      const { connectNativeWorkerClient } = (await import(module)) as NativeClientModule;
+      const { connectWorkerClient } = (await import(module)) as NativeClientModule;
       const state = window as TestPage;
       state.metadataAdmissions = 0;
       const platform = { mobile: false };
-      const client = connectNativeWorkerClient({
+      const client = connectWorkerClient({
         database,
         locks: navigator.locks,
         platform,

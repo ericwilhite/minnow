@@ -1,7 +1,7 @@
 /** Native B8 binding reproduction, sharing the unchanged64MiB owner governor. */
 import { expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient, type ClientLiveHandle } from "../owner/client.js";
 import { QueryRuntime } from "../exec/run.js";
 import { decodeResult } from "../owner/result.js";
@@ -11,7 +11,7 @@ it.each(seedsFor("next-demand-live", [0xb9e11, 0xb9e12]))(
   "native ordered live binding publishes updates at64MiB seed %i",
   async (seed) => {
     const random = mulberry32(seed),
-      owner = await openNativeOwner({ backend: new MemoryBackend(), memoryLimitBytes: 64 << 20 }),
+      owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 64 << 20 }),
       client = new ProtocolClient(),
       channel = new MessageChannel();
     let handle: ClientLiveHandle | undefined;

@@ -75,10 +75,15 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
 // Representation-neutral leaves shared with the front end or the old engine.
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
+  // The base every Minnow error extends; the front end's SqlCompileError is branded with it too.
+  join(SRC, "minnow-error.js"),
+  // How a message renders an engine-made name; PlanningError uses it without the front end.
+  join(SRC, "display-names.js"),
   join(SRC, "numeric-input.js"),
   join(SRC, "numeric-math.js"),
-  // The one seam for engine-made names (#109): it imports nothing, so next/'s storage catalog
-  // mints the name of a foreign key's support index without loading the SQL front end (#111).
+  // The one seam for engine-made names (#109): it imports only display-names, so next/'s storage
+  // catalog mints the name of a foreign key's support index without loading the SQL front end
+  // (#111).
   join(SRC, "engine", "minted-names.js"),
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);

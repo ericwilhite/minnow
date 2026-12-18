@@ -1,7 +1,7 @@
 /**
  * Page harness for `browser-tests/next-owner-resiliency-integrity.spec.ts`.
  *
- * Drives the real 1.0 native worker owner (`connectNativeWorkerClient` +
+ * Drives the real 1.0 native worker owner (`connectWorkerClient` +
  * `resiliency-integrity-worker.ts`) with default `DEFAULT_MEMORY_LIMIT_BYTES` (omitted
  * `memoryLimitBytes`) on both OPFS and IndexedDB, and provides raw browser storage inspection and
  * fault-injection helpers (executed only after all owner tabs have closed cleanly).
@@ -13,7 +13,7 @@ import type {
   MinnowDatabaseClient,
   ReindexReport,
 } from "../../dist/next/owner/database-client.js";
-import { connectNativeWorkerClient } from "../../dist/next/owner/entries/client.js";
+import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
 import { LegacyDataError, StoreCorruptionError } from "../../dist/next/owner/errors.js";
 import type { CatalogDescription } from "../../dist/next/owner/inspection.js";
 import { encodeStoreName } from "../../dist/next/store-name.js";
@@ -126,7 +126,7 @@ export async function open(
   options: { store: StoreKind; broker: boolean; settings?: Record<string, unknown> },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
-  s.db = connectNativeWorkerClient({
+  s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: options.broker

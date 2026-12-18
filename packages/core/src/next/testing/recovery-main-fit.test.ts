@@ -18,7 +18,7 @@
 import { expect, it } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import type { SimDisk } from "../storage/sim-disk.js";
 import {
   autocommit,
@@ -46,7 +46,7 @@ async function open(image: SimDisk, capMiB: number, sql: string): Promise<Opened
   const h = new Harness("strict", "sim", undefined, powerLossImage(image));
   let owner;
   try {
-    owner = await openNativeOwner({ backend: h.backend, memoryLimitBytes: capMiB * MiB });
+    owner = await openOwner({ backend: h.backend, memoryLimitBytes: capMiB * MiB });
   } catch (error) {
     return { rows: [], error };
   }

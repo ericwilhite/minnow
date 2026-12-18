@@ -1,3 +1,4 @@
+import { MinnowError } from "../../minnow-error.js";
 import {
   SnapshotHandleError,
   SnapshotScopeError,
@@ -8,6 +9,31 @@ import {
   SnapshotVersionError,
 } from "../snapshot-errors.js";
 import { WritePathFailedError } from "../access/write-path.js";
+import {
+  BatchTooLargeError,
+  CardinalityViolationError,
+  CheckViolationError,
+  ClosedSetViolationError,
+  ForeignKeyViolationError,
+  NotNullViolationError,
+  RestrictViolationError,
+  UniqueViolationError,
+} from "../access/modify.js";
+import {
+  CannotConvertError,
+  CardinalityError,
+  DatetimeOverflowError,
+  DivisionByZeroError,
+  ExecutionError,
+  NumericOutOfRangeError,
+  ParameterBindError,
+  PlanStaleError,
+  QueryCancelledError,
+} from "../exec/errors.js";
+import { PlanningError } from "../planning-error.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { InvalidStoreNameError } from "../store-name.js";
+import { DatetimeSyntaxError } from "../temporal.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 /**
@@ -22,8 +48,9 @@ import { LogCorruptionError } from "../format/log-frame.js";
  * - A silent owner fails sent, classified mutations with `OutcomeUnknownError`
  *   (`reason: "unresponsive"`), carrying the connector's reachability error as `cause`.
  *   Low-level reads retain their reachability errors.
- * - Errors from the SQL front end, the executor and storage cross the same way; the client's
- *   registry includes their classes (composition, Phase 2).
+ * - Errors from planning, the executor, constraints and storage cross the same way; the client's
+ *   registry includes their classes, so `instanceof MinnowError` and `instanceof` the specific
+ *   class both hold on the client, with `code` and `sqlState` preserved.
  */
 import {
   SpaceFailedError,
@@ -35,11 +62,13 @@ import {
   StoreConflictError,
 } from "../storage-errors.js";
 import {
+  DatabaseIdentityExhaustedError,
   DurableFormatError,
   OwnerUnresponsiveError,
   RequestExpiredError,
   SessionLostError,
   DatabaseReplacedError,
+  UnsupportedPlanError,
 } from "../errors.js";
 export interface WireError {
   name: string;
@@ -181,7 +210,7 @@ export const fromWireError = (error: WireError, registry: ErrorRegistry): Error 
  * transaction that is still open gets `StatementWithoutResultError`. `counts` are the original
  * affected rows per table.
  */
-export class CommittedWithoutResultError extends Error {
+export class CommittedWithoutResultError extends MinnowError {
   readonly code = "MINNOW_COMMITTED_WITHOUT_RESULT";
   override readonly name = "CommittedWithoutResultError";
   readonly counts: Readonly<Record<string, number>>;
@@ -198,7 +227,7 @@ export class CommittedWithoutResultError extends Error {
  * only if its transaction commits, and a ROLLBACK undoes it. `counts` are the statement's affected
  * rows per table.
  */
-export class StatementWithoutResultError extends Error {
+export class StatementWithoutResultError extends MinnowError {
   readonly code = "MINNOW_STATEMENT_WITHOUT_RESULT";
   override readonly name = "StatementWithoutResultError";
   readonly counts: Readonly<Record<string, number>>;
@@ -223,7 +252,7 @@ export class StatementWithoutResultError extends Error {
  * or close error. Any `execute()` statement (`queryOnly: false`) or batch write may mutate and
  * receives this error on `giveUp()` or `close()` after send.
  */
-export class OutcomeUnknownError extends Error {
+export class OutcomeUnknownError extends MinnowError {
   readonly code = "MINNOW_OUTCOME_UNKNOWN";
   override readonly name = "OutcomeUnknownError";
   readonly reason: "unresponsive" | "expired" | "closed";
@@ -248,9 +277,9 @@ export class OutcomeUnknownError extends Error {
  * that failed before attempting answers with the failure itself, and one the caller cancelled
  * with the caller's reason. SQLSTATE 58030 (io_error), or the cause's own when it has one.
  */
-export class ImportNotPublishedError extends Error {
+export class ImportNotPublishedError extends MinnowError {
   readonly code = "MINNOW_IMPORT_NOT_PUBLISHED";
-  readonly sqlState: string;
+  override readonly sqlState: string;
   override readonly name = "ImportNotPublishedError";
   /**
    * When reopening the old database failed too (a memory refusal, say): that error. `cause` stays
@@ -277,9 +306,9 @@ export class ImportNotPublishedError extends Error {
  * fresh open (reconnect) reads whichever database is live, the old one or the imported one, so
  * check before importing again (SQLSTATE 40003, PostgreSQL's statement_completion_unknown).
  */
-export class ImportOutcomeUnknownError extends Error {
+export class ImportOutcomeUnknownError extends MinnowError {
   readonly code = "MINNOW_IMPORT_OUTCOME_UNKNOWN";
-  readonly sqlState = "40003";
+  override readonly sqlState = "40003";
   override readonly name = "ImportOutcomeUnknownError";
   constructor(options?: ErrorOptions) {
     super(
@@ -294,9 +323,9 @@ export class ImportOutcomeUnknownError extends Error {
  * Stopped by cancellation, with no effect. A caller that cancelled through an `AbortSignal` gets
  * the signal's reason instead (as `fetch` does); this class is what crosses the wire.
  */
-export class CancelledError extends Error {
+export class CancelledError extends MinnowError {
   readonly code = "MINNOW_CANCELLED";
-  readonly sqlState = "57014";
+  override readonly sqlState = "57014";
   override readonly name = "CancelledError";
   constructor() {
     super("The request was cancelled before it took effect");
@@ -309,7 +338,7 @@ export class CancelledError extends Error {
  * otherwise every call fails with this until the page reloads. (0.19: `StorageConnectionClosedError`
  * with `reason: "superseded"`.)
  */
-export class SupersededError extends Error {
+export class SupersededError extends MinnowError {
   readonly code = "MINNOW_SUPERSEDED";
   override readonly name = "SupersededError";
   readonly ownerProtocol: number;
@@ -324,7 +353,7 @@ export class SupersededError extends Error {
  * none was found within the discovery bound, or this context's own owner did not start. `detail`
  * says which.
  */
-export class OwnerUnreachableError extends Error {
+export class OwnerUnreachableError extends MinnowError {
   readonly code = "MINNOW_OWNER_UNREACHABLE";
   override readonly name = "OwnerUnreachableError";
   /** The request it failed, when it failed one (connector.ts "unresponsive"). */
@@ -365,7 +394,7 @@ export class OwnerUnreachableError extends Error {
 }
 
 /** The client was closed; nothing more can be sent. */
-export class ClientClosedError extends Error {
+export class ClientClosedError extends MinnowError {
   readonly code = "MINNOW_CLIENT_CLOSED";
   override readonly name = "ClientClosedError";
   constructor() {
@@ -379,10 +408,10 @@ export class ClientClosedError extends Error {
  * fails with this until the client ends the transaction with ROLLBACK (or COMMIT, which commits
  * nothing). Nothing of the transaction took effect.
  */
-export class TransactionIdleTimeoutError extends Error {
+export class TransactionIdleTimeoutError extends MinnowError {
   readonly code = "MINNOW_TRANSACTION_IDLE_TIMEOUT";
   override readonly name = "TransactionIdleTimeoutError";
-  readonly sqlState = "25P03";
+  override readonly sqlState = "25P03";
   readonly timeoutMs: number;
   constructor(timeoutMs: number) {
     super(
@@ -393,39 +422,47 @@ export class TransactionIdleTimeoutError extends Error {
 }
 
 /** SAVEPOINT, RELEASE or ROLLBACK TO outside a transaction (PostgreSQL 25P01). */
-export class NoActiveTransactionError extends Error {
+export class NoActiveTransactionError extends MinnowError {
   readonly code = "MINNOW_NO_ACTIVE_TRANSACTION";
   override readonly name = "NoActiveTransactionError";
-  readonly sqlState = "25P01";
+  override readonly sqlState = "25P01";
   constructor(command: string) {
     super(`${command} can only be used in transaction blocks`);
   }
 }
 
 /** RELEASE or ROLLBACK TO a savepoint that does not exist (PostgreSQL 3B001). */
-export class SavepointNotFoundError extends Error {
+export class SavepointNotFoundError extends MinnowError {
   readonly code = "MINNOW_SAVEPOINT_NOT_FOUND";
   override readonly name = "SavepointNotFoundError";
-  readonly sqlState = "3B001";
+  override readonly sqlState = "3B001";
   constructor(name: string) {
     super(`savepoint "${name}" does not exist`);
   }
 }
 
 /**
+ * Why an owner refused a connection (protocol.ts `Refused.reason`):
+ * - `version`: protocol mismatch; `ownerProtocol` says which side is newer.
+ * - `steppingDown`: this owner is leaving; the client reconnects through the broker.
+ * - `superseded`: a newer build owns (or is taking) the database.
+ * - `staleGeneration`: the hello belongs to a connection that already ended.
+ * A `databaseReplaced` refusal is not a `ConnectionRefusedError`: the client fails its calls with
+ * `DatabaseReplacedError` instead.
+ */
+export type ConnectionRefusedReason = "version" | "steppingDown" | "superseded" | "staleGeneration";
+
+/**
  * The owner refused the connection (protocol.ts `refused`): another protocol version, or the
  * owner is stepping down or superseded. The connector decides what follows (election.ts "Version
  * skew").
  */
-export class ConnectionRefusedError extends Error {
+export class ConnectionRefusedError extends MinnowError {
   readonly code = "MINNOW_CONNECTION_REFUSED";
   override readonly name = "ConnectionRefusedError";
-  readonly reason: "version" | "steppingDown" | "superseded" | "staleGeneration";
+  readonly reason: ConnectionRefusedReason;
   readonly ownerProtocol: number;
-  constructor(
-    reason: "version" | "steppingDown" | "superseded" | "staleGeneration",
-    ownerProtocol: number,
-  ) {
+  constructor(reason: ConnectionRefusedReason, ownerProtocol: number) {
     super(
       `The database owner refused the connection: ${reason} (owner protocol ${String(ownerProtocol)})`,
     );
@@ -435,10 +472,10 @@ export class ConnectionRefusedError extends Error {
 }
 
 /** A statement inside a failed transaction (PostgreSQL 25P02): only ROLLBACK ends it. */
-export class InFailedTransactionError extends Error {
+export class InFailedTransactionError extends MinnowError {
   readonly code = "MINNOW_IN_FAILED_TRANSACTION";
   override readonly name = "InFailedTransactionError";
-  readonly sqlState = "25P02";
+  override readonly sqlState = "25P02";
   constructor() {
     super(
       "The current transaction is aborted; commands are ignored until the end of the transaction block",
@@ -447,30 +484,30 @@ export class InFailedTransactionError extends Error {
 }
 
 /** A transaction attribute change forbidden by PostgreSQL snapshot/subtransaction rules (25001). */
-export class TransactionModeError extends Error {
+export class TransactionModeError extends MinnowError {
   readonly code = "MINNOW_TRANSACTION_MODE";
   override readonly name = "TransactionModeError";
-  readonly sqlState = "25001";
+  override readonly sqlState = "25001";
   constructor(message = "The transaction mode cannot be changed here") {
     super(message);
   }
 }
 
 /** A write inside a READ ONLY transaction (PostgreSQL 25006). */
-export class ReadOnlyTransactionError extends Error {
+export class ReadOnlyTransactionError extends MinnowError {
   readonly code = "MINNOW_READ_ONLY_TRANSACTION";
   override readonly name = "ReadOnlyTransactionError";
-  readonly sqlState = "25006";
+  override readonly sqlState = "25006";
   constructor(command: string) {
     super(`Cannot execute ${command} in a read-only transaction`);
   }
 }
 
 /** currval or lastval before nextval in this session (PostgreSQL 55000). */
-export class SequenceStateError extends Error {
+export class SequenceStateError extends MinnowError {
   readonly code = "MINNOW_SEQUENCE_STATE";
   override readonly name = "SequenceStateError";
-  readonly sqlState = "55000";
+  override readonly sqlState = "55000";
   constructor(fn: "currval" | "lastval", sequenceId: number | null) {
     super(
       fn === "currval"
@@ -484,7 +521,7 @@ export class SequenceStateError extends Error {
  * The answer to a duplicate of a request that failed: the ledger keeps the failure's code, not the
  * whole error, so the client gets this with the original `code` (format/ledger.ts `failed`).
  */
-export class RecordedFailureError extends Error {
+export class RecordedFailureError extends MinnowError {
   override readonly name = "RecordedFailureError";
   readonly code: string;
   constructor(code: string) {
@@ -510,7 +547,10 @@ export function isFatalWriteFailure(error: unknown): boolean {
   return false;
 }
 
-/** The classes above, keyed by name, for `fromWireError`. */
+/**
+ * The owner's own errors (transport, lifecycle, storage), keyed by name, for `fromWireError`. A
+ * client's `errorRegistry` option cannot replace these identities.
+ */
 export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: never[]) => Error>([
   ["DatabaseReplacedError", DatabaseReplacedError],
   ["SnapshotSourceChangedError", SnapshotSourceChangedError],
@@ -552,4 +592,41 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["ManifestCorruptionError", ManifestCorruptionError],
   ["DurableFormatError", DurableFormatError],
   ["LegacyDataError", LegacyDataError],
+  ["DatabaseIdentityExhaustedError", DatabaseIdentityExhaustedError],
+  ["MemoryAdmissionError", MemoryAdmissionError],
+  ["InvalidStoreNameError", InvalidStoreNameError],
+]);
+
+/**
+ * The SQL statement errors (planning, execution, constraints), keyed by name: the default
+ * prototypes a client rebuilds them with. They are domain errors, so a client's `errorRegistry`
+ * option may supply its own classes for them.
+ */
+export const sqlErrorRegistry: ErrorRegistry = new Map<string, new (...args: never[]) => Error>([
+  ["UnsupportedPlanError", UnsupportedPlanError],
+  ["PlanningError", PlanningError],
+  ["ExecutionError", ExecutionError],
+  ["QueryCancelledError", QueryCancelledError],
+  ["PlanStaleError", PlanStaleError],
+  ["ParameterBindError", ParameterBindError],
+  ["DivisionByZeroError", DivisionByZeroError],
+  ["NumericOutOfRangeError", NumericOutOfRangeError],
+  ["CardinalityError", CardinalityError],
+  ["CannotConvertError", CannotConvertError],
+  ["DatetimeOverflowError", DatetimeOverflowError],
+  ["DatetimeSyntaxError", DatetimeSyntaxError],
+  ["UniqueViolationError", UniqueViolationError],
+  ["ForeignKeyViolationError", ForeignKeyViolationError],
+  ["RestrictViolationError", RestrictViolationError],
+  ["NotNullViolationError", NotNullViolationError],
+  ["ClosedSetViolationError", ClosedSetViolationError],
+  ["CheckViolationError", CheckViolationError],
+  ["CardinalityViolationError", CardinalityViolationError],
+  ["BatchTooLargeError", BatchTooLargeError],
+]);
+
+/** Every error a client rebuilds by default: the SQL errors, then the owner's own. */
+export const defaultErrorRegistry: ErrorRegistry = new Map([
+  ...sqlErrorRegistry,
+  ...ownerErrorRegistry,
 ]);

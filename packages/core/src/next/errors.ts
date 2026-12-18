@@ -2,9 +2,10 @@
  * Errors that cross module and track boundaries, defined once so every side (storage acquisition,
  * the owner, the client) throws and recognizes the same class and `code`.
  */
+import { MinnowError } from "../minnow-error.js";
 
 /** Raised when a persisted durable format header or feature flag is unsupported. */
-export class DurableFormatError extends Error {
+export class DurableFormatError extends MinnowError {
   readonly code = "MINNOW_FORMAT_UNSUPPORTED";
   constructor(message: string) {
     super(message);
@@ -17,7 +18,7 @@ export class DurableFormatError extends Error {
  * fence (storage/fence.ts acquisition), or did not answer a client (owner/client protocol). The
  * caller reports it and may retry later.
  */
-export class OwnerUnresponsiveError extends Error {
+export class OwnerUnresponsiveError extends MinnowError {
   readonly code = "MINNOW_OWNER_UNRESPONSIVE";
   constructor(timeoutMs: number) {
     super(`The database owner did not respond within ${String(timeoutMs)} ms`);
@@ -29,7 +30,7 @@ export class OwnerUnresponsiveError extends Error {
  * A request arrived later than the retry window allows (format/ledger.ts `expired`). It was not
  * executed; its original attempt may or may not have committed, and that can no longer be known.
  */
-export class RequestExpiredError extends Error {
+export class RequestExpiredError extends MinnowError {
   readonly code = "MINNOW_REQUEST_EXPIRED";
   constructor(sequence: number, ageMs: number) {
     super(
@@ -49,7 +50,7 @@ export class RequestExpiredError extends Error {
  *   lock released, a page restored from bfcache, an abandoned stream). Open it again.
  * One class for every track (ruling R18.1): the owner re-exports it and rehydrates it on the wire.
  */
-export class SessionLostError extends Error {
+export class SessionLostError extends MinnowError {
   readonly code = "MINNOW_SESSION_LOST";
   readonly lost: "transaction" | "cursor" | "subscription" | "result";
   /** The request's sequence, when one request was refused. */
@@ -91,9 +92,9 @@ export class SessionLostError extends Error {
  * - `stage: "lower"`: lowering refused the statement (lower/errors.ts lists the construct keys).
  * - `stage: "execute"`: the executor's `prepare` (or a kernel) lacks an operator, overload or type.
  */
-export class UnsupportedPlanError extends Error {
+export class UnsupportedPlanError extends MinnowError {
   readonly code = "MINNOW_UNSUPPORTED_PLAN";
-  readonly sqlState = "0A000";
+  override readonly sqlState = "0A000";
   readonly stage: "lower" | "execute";
   /** A stable key for what is missing (lowering's construct keys; null when not classified). */
   readonly construct: string | null;
@@ -114,7 +115,7 @@ export class UnsupportedPlanError extends Error {
 }
 
 /** A valid durable identity has no successor; replacement must not wrap it. */
-export class DatabaseIdentityExhaustedError extends Error {
+export class DatabaseIdentityExhaustedError extends MinnowError {
   readonly code = "MINNOW_DATABASE_ID_EXHAUSTED";
   constructor() {
     super("Database restore identity is exhausted; create a fresh database");
@@ -123,7 +124,7 @@ export class DatabaseIdentityExhaustedError extends Error {
 }
 
 /** A restore replaces the database, so the old session's outcomes no longer describe it. */
-export class DatabaseReplacedError extends Error {
+export class DatabaseReplacedError extends MinnowError {
   readonly code = "MINNOW_DATABASE_REPLACED";
   constructor() {
     super("The database was replaced from a snapshot. Close this client and open a new client.");

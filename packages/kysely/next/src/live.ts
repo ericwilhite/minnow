@@ -2,9 +2,9 @@ import { NativeKyselyAdapter } from "./adapter.js";
 /** Native SELECTs execute once in the owner; only decoding/plugins run in the client. */
 import type { QueryExecutorProvider, CompiledQuery } from "kysely";
 import type {
-  NativeLiveDriver,
-  NativeLiveOptions,
-  NativeKeyedLiveStore,
+  LiveDriver,
+  LiveStoreOptions,
+  KeyedLiveStore,
 } from "../../../core/dist/next/owner/live-store.js";
 import type { LiveKeyOf } from "../../../core/dist/next/live/rows.js";
 import { nativeParameters, nativeRows, type NativeResultDecoding } from "./driver.js";
@@ -19,7 +19,7 @@ interface WindowSelectable extends Selectable {
 }
 type RowOf<Q extends Selectable> = Awaited<ReturnType<Q["execute"]>>[number];
 export function nativeLiveQuery(config: {
-  readonly driver: NativeLiveDriver;
+  readonly driver: LiveDriver;
   readonly db?: QueryExecutorProvider;
   readonly resultDecoding?: NativeResultDecoding;
   readonly memoryBytes?: number;
@@ -33,7 +33,7 @@ export function nativeLiveQuery(config: {
     {};
   let closed = false;
   const stores = new Set<{ close(): Promise<void>; refresh(): Promise<void> }>();
-  const watch = <Q extends Selectable>(query: Q, options: NativeLiveOptions<RowOf<Q>> = {}) => {
+  const watch = <Q extends Selectable>(query: Q, options: LiveStoreOptions<RowOf<Q>> = {}) => {
     if (closed) throw new Error("Native live factory is closed");
     const compiled = query.compile();
     const queryId = compiled.queryId;
@@ -74,7 +74,7 @@ export function nativeLiveQuery(config: {
     changes: <Q extends Selectable, K extends LiveKeyOf<RowOf<Q>>>(
       query: Q,
       options: { readonly key: K; readonly table?: string },
-    ) => watch(query, options) as unknown as NativeKeyedLiveStore<RowOf<Q>, K>,
+    ) => watch(query, options) as unknown as KeyedLiveStore<RowOf<Q>, K>,
     window: <Q extends WindowSelectable, K extends LiveKeyOf<RowOf<Q>>>(
       query: Q,
       options: {
@@ -103,7 +103,7 @@ export function nativeLiveQuery(config: {
       return watch(windowed as Q, {
         ...options,
         maxRows: options.limit,
-      }) as unknown as NativeKeyedLiveStore<RowOf<Q>, K>;
+      }) as unknown as KeyedLiveStore<RowOf<Q>, K>;
     },
     refresh: async () => {
       await Promise.all([...stores].map((store) => store.refresh()));

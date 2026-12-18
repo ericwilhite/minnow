@@ -66,6 +66,7 @@
  * cancellation signal between calls and `rollback()` on abort (which also aborts the statement's
  * staged writers).
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
@@ -270,8 +271,8 @@ export interface TableRules {
   generateAsync?(batch: Batch, columnIds: readonly number[]): Promise<void>;
 }
 
-abstract class ConstraintError extends Error {
-  abstract readonly sqlState: string;
+abstract class ConstraintError extends MinnowError {
+  abstract override readonly sqlState: string;
   constructor(
     message: string,
     readonly tableId: number,
@@ -285,9 +286,9 @@ export const MAX_WRITE_BATCH_ROWS = 0x10000;
 
 /** 54000 (program limit exceeded). A write batch longer than `MAX_WRITE_BATCH_ROWS` is refused
  * before anything is written; the statement stays open for smaller batches. */
-export class BatchTooLargeError extends Error {
+export class BatchTooLargeError extends MinnowError {
   readonly code = "MINNOW_BATCH_TOO_LARGE";
-  readonly sqlState = "54000";
+  override readonly sqlState = "54000";
   constructor(
     readonly rows: number,
     readonly limit: number = MAX_WRITE_BATCH_ROWS,

@@ -2,8 +2,8 @@
 // Importing the source entry directly would let a stale or missing `./worker/auto` export go unnoticed.
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 
@@ -15,8 +15,8 @@ const memoryLimitBytes =
     ? requestedMemoryMiB * 1024 * 1024
     : undefined;
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database) => {
     if (requestedStore === "memory") {
       return new MemoryBackend({ name: `minnow:${database}` });

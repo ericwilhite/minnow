@@ -4,7 +4,7 @@
  * as it goes, so a slow recovery opens instead of being torn down as a startup that stopped.
  *
  * The store: 240 committed single-row transactions left in the log by a power loss, recovered
- * through the shipped worker path (`workerOwner` over `installNativeOwnerWorker`, its throttled
+ * through the shipped worker path (`workerOwner` over `installOwnerWorker`, its throttled
  * `minnow:progress` posts included) over a session whose log reads each take
  * 4 ms. Recovery then runs past ten times the connector's 150 ms no-progress bound while each
  * frame takes a few milliseconds; the open must connect and see every row.
@@ -15,7 +15,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { OwnerHostCommand, OwnerHostStatus } from "../owner/host.js";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "../owner/native-worker.js";
+import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
 import type { StoreSession } from "../storage/contract.js";
 import type { SimDisk } from "../storage/sim-disk.js";
 import {
@@ -85,13 +85,13 @@ async function openSlowly(image: SimDisk, hangAt = Infinity) {
 
   const registry = new FakeLockRegistry();
   const phases: Array<{ at: number; phase: string }> = [];
-  const services: Array<ReturnType<typeof installNativeOwnerWorker>> = [];
-  // The shipped path: `workerOwner` over a worker running `installNativeOwnerWorker`, with
+  const services: Array<ReturnType<typeof installOwnerWorker>> = [];
+  // The shipped path: `workerOwner` over a worker running `installOwnerWorker`, with
   // structured-clone delivery in later microtasks, as worker-bundles.test.ts does.
   const startOwner = workerOwner(
     () => {
       let listener: ((event: { data: OwnerHostStatus }) => void) | null = null;
-      const scope: NativeWorkerScope = {
+      const scope: OwnerWorkerScope = {
         onmessage: null,
         postMessage: (data) => {
           if (data.t === "minnow:progress") phases.push({ at: Date.now(), phase: data.phase });
@@ -99,7 +99,7 @@ async function openSlowly(image: SimDisk, hangAt = Infinity) {
         },
       };
       services.push(
-        installNativeOwnerWorker(
+        installOwnerWorker(
           scope,
           () => backend,
           { memoryLimitBytes: 64 << 20 },

@@ -5,9 +5,10 @@
  * share exact class identity (`===` and `instanceof`) without pulling storage/spill
  * implementations into client bundles.
  */
+import { MinnowError } from "../minnow-error.js";
 
 /** A publish was rejected (outcome unknown) or ownership was lost: reopen to continue writing. */
-export class SpaceFailedError extends Error {
+export class SpaceFailedError extends MinnowError {
   readonly code = "MINNOW_SPACE_FAILED";
   override readonly name = "SpaceFailedError";
   constructor(cause?: unknown) {
@@ -23,7 +24,7 @@ export class SpaceFailedError extends Error {
  * `QuotaExceededError` everywhere, and `InvalidStateError` from a sync-handle *write* on WebKit
  * when the disk is full (bug 327929).
  */
-export class StoreQuotaError extends Error {
+export class StoreQuotaError extends MinnowError {
   readonly code = "MINNOW_STORE_QUOTA";
   override readonly name = "StoreQuotaError";
   constructor(message = "Storage quota exceeded") {
@@ -32,7 +33,7 @@ export class StoreQuotaError extends Error {
 }
 
 /** The platform refused space for spill. The query fails; the database is unaffected. */
-export class SpillQuotaError extends Error {
+export class SpillQuotaError extends MinnowError {
   readonly code = "MINNOW_SPILL_QUOTA";
   override readonly name = "SpillQuotaError";
   constructor(message = "Spill quota exceeded") {
@@ -41,7 +42,7 @@ export class SpillQuotaError extends Error {
 }
 
 /** Stored bytes that cannot be what was written: out-of-range reads, failed checksums. */
-export class StoreCorruptionError extends Error {
+export class StoreCorruptionError extends MinnowError {
   readonly code = "MINNOW_STORE_CORRUPT";
   override readonly name = "StoreCorruptionError";
   constructor(message = "Store corruption detected") {
@@ -50,7 +51,7 @@ export class StoreCorruptionError extends Error {
 }
 
 /** Read-only identification of the shipped 0.x stores. This is a refusal, never an upgrade. */
-export class LegacyDataError extends Error {
+export class LegacyDataError extends MinnowError {
   readonly code = "MINNOW_LEGACY_DATA";
   override readonly name = "LegacyDataError";
   readonly store: "opfs" | "indexeddb";
@@ -65,7 +66,7 @@ export class LegacyDataError extends Error {
 }
 
 /** The database exists in a store other than the one this context would open. */
-export class StoreConflictError extends Error {
+export class StoreConflictError extends MinnowError {
   readonly code = "MINNOW_STORE_CONFLICT";
   override readonly name = "StoreConflictError";
   readonly location: string;
@@ -82,7 +83,7 @@ export class StoreConflictError extends Error {
  * file handles stayed busy past the acquisition timeout (for example, an OS/browser orphan file
  * lock after clearing site data while open).
  */
-export class StoreLockedError extends Error {
+export class StoreLockedError extends MinnowError {
   readonly code = "MINNOW_STORE_LOCKED";
   override readonly name = "StoreLockedError";
   readonly storeName: string;

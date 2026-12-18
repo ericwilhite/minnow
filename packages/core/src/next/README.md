@@ -197,7 +197,7 @@ than the owner's cache, so a refused attempt needed more than it had and its ret
 It is retried with its first refused request admitted on top (at least twice as much), starting
 from what the last read of its kind held. Each is admitted from the row account's headroom or the owner's idle forecasts, else by
 waiting as the writer's own growth, cancellable through the open's signal
-(`OpenWritePathInput.openSignal`, which `openNativeOwner` passes); the admitted bytes stay held
+(`OpenWritePathInput.openSignal`, which `openOwner` passes); the admitted bytes stay held
 from reclaim until the step ends, as a waiting write's do, so a queued admission's reclaim cannot
 take them back while the step is granted. The state pin a step may publish and replayed FTS
 mutation tracking are metadata admitted the same way; the pin stays prepaid from one step to the
@@ -228,7 +228,7 @@ index rebuilds over narrow, wide, duplicate and composite keys (text keys with 0
 incompressible rows, a staged commit and a staged rollback's gap, ALTER, deletes of rows that
 share keys, and index rebuilds past the recovery row floor over stored deletion bitmaps) × caps ×
 competition (a temporary holder, a queued admission, a holder that leaves on a timer whatever the
-open waits for then) × outcomes (complete, cancel, crash while waiting) through `openNativeOwner`. Its allocation oracle (`testing/replay-allocations.ts`)
+open waits for then) × outcomes (complete, cancel, crash while waiting) through `openOwner`. Its allocation oracle (`testing/replay-allocations.ts`)
 attributes every byte the write owner's four accounts allocate while the open replays: a step's
 row-account growth stays within its charge (steps charged 0 and read attempts included) and its
 metadata within its prepaid pin, and anything allocated outside a step must be admitted otherwise
@@ -3488,7 +3488,7 @@ not require a home cache directory.
 - One owner per database holds the store's fence: a dedicated owner worker started by a page, or
   a dedicated worker hosting in place. Every other context is a thin client over a MessagePort
   brokered by a SharedWorker; the owner tab's own client uses a direct channel.
-- The broker ships as `owner/entries/broker.ts` (`installNativeBroker`, for the app's SharedWorker
+- The broker ships as `owner/entries/broker.ts` (`installBroker`, for the app's SharedWorker
   module). A context with no broker (`openBroker: null`) reaches only an owner it starts itself:
   it waits for a host lock someone else holds at most `NO_BROKER_HOST_WAIT_MS` (6 s, twice the
   step-down bound, so a stepping-down owner still hands over), then fails with
@@ -5516,9 +5516,9 @@ cutover; no public entry, option default or stored format changed.
 ### Internal cutover entries (B6)
 
 `owner/entries/storage/{memory,indexeddb,opfs,auto}` exposes native backends only.
-Matching worker entries add the explicit `installNativeOwnerWorker` recipe; import
+Matching worker entries add the explicit `installOwnerWorker` recipe; import
 does not install a handler. The application provides the backend namespace and worker
-wrapper. `owner/entries/client` adds `connectNativeWorkerClient`: one existing
+wrapper. `owner/entries/client` adds `connectWorkerClient`: one existing
 election/protocol lifecycle, explicit worker factory/broker/context/locks, no engine
 in the client bundle. Native auto selection retains legacy-data/conflict refusal.
 No 0.x BlockStore cast, manifest/export/default change or public memory default.

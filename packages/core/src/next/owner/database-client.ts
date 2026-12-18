@@ -18,8 +18,6 @@ import type {
   SnapshotImportOptions,
   SnapshotSummary,
 } from "./snapshot-api.js";
-/** Storage and write-path accounting snapshot returned by `storageStats()`. */
-export type StorageStats = WritePathStats;
 export type {
   CheckIntegrityOptions,
   CorruptIndexReport,
@@ -55,9 +53,11 @@ import type {
   WriteOptions,
   ClientStatus,
   MinnowClient,
+  SchemaCatalog,
   SqlExecutor,
+  StorageStats,
 } from "./api.js";
-export type { UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
+export type { StorageStats, UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
 import { resultColumn } from "./api.js";
 import { ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
@@ -72,7 +72,7 @@ import {
   type WireValue,
 } from "./protocol.js";
 import { decodeResult } from "./result.js";
-import { NativeLiveStore, type NativeLiveOptions } from "./live-store.js";
+import { LiveStore, type LiveStoreOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
 
@@ -549,10 +549,10 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   liveQuery<R extends object = Row>(
     sql: string,
     params: readonly Param[] = [],
-    options: NativeLiveOptions<R> = {},
-  ): NativeLiveStore<R> {
+    options: LiveStoreOptions<R> = {},
+  ): LiveStore<R> {
     this.check();
-    const store = new NativeLiveStore<R>(this.shared.protocol, sql, params, options);
+    const store = new LiveStore<R>(this.shared.protocol, sql, params, options);
     // A parameter or options getter can close the client while the store captures its source.
     if (this.shared.closing) {
       void this.track(store.close());
@@ -687,7 +687,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     // dependencies: tracking the callback itself would make close wait on itself.
     return run();
   }
-  async catalog(options: CallOptions = {}): Promise<unknown> {
+  async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
     this.check();
     options.signal?.throwIfAborted();
     return (
@@ -698,7 +698,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
           options.signal,
         ),
       )
-    ).value;
+    ).value as SchemaCatalog;
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {
@@ -727,9 +727,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     return task.value as ExplainDescription;
   }
   /** Runs physical/extent-space, catalog/index validity, and logical index integrity checks on the owner. */
-  async checkIntegrity(
-    options: CallOptions & { readonly verifyIndexes?: boolean } = {},
-  ): Promise<IntegrityReport> {
+  async checkIntegrity(options: CheckIntegrityOptions = {}): Promise<IntegrityReport> {
     this.check();
     options.signal?.throwIfAborted();
     const args = options.verifyIndexes === undefined ? [] : [options.verifyIndexes];

@@ -14,11 +14,11 @@ In a real browser app, you want the database off the main thread **and** safe wh
 
 ## Wiring it up
 
-See [Installation](/docs/installation#standard-browser-setup-recommended) for the 3-file setup (`minnow-worker.ts`, `minnow-broker.ts`, and `connectNativeWorkerClient`).
+See [Installation](/docs/installation#standard-browser-setup-recommended) for the 3-file setup (`minnow-worker.ts`, `minnow-broker.ts`, and `connectWorkerClient`).
 
 ### Page lifecycle & graceful handoff
 
-`connectNativeWorkerClient` automatically attaches page lifecycle listeners (`pagehide`, `freeze`, `visibilitychange`) on `window` in browser pages so a closing, freezing, or backgrounded mobile tab flushes pending writes or steps down gracefully instead of waiting for a silence timeout. (Pass `lifecycleTarget: null` if you manage lifecycle forwarding yourself, or call `db.close()` during explicit teardown.)
+`connectWorkerClient` automatically attaches page lifecycle listeners (`pagehide`, `freeze`, `visibilitychange`) on `window` in browser pages so a closing, freezing, or backgrounded mobile tab flushes pending writes or steps down gracefully instead of waiting for a silence timeout. (Pass `lifecycleTarget: null` if you manage lifecycle forwarding yourself, or call `db.close()` during explicit teardown.)
 
 ## Connection status & app upgrades
 

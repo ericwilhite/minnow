@@ -81,7 +81,7 @@ import {
   setDateUtcDate,
   setDateUtcMonth,
 } from "../date-value.js";
-import type { DatabaseRow } from "./database.js";
+import type { DatabaseRow } from "./batch-types.js";
 import type { ColumnDefault, ColumnGenerated, SqlDomain } from "../storage/types.js";
 import type {
   AggregateName,

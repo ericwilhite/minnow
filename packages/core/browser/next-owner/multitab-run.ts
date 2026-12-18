@@ -1,9 +1,9 @@
 /**
  * Page API of the multi-tab lane (browser-tests/next-owner-multitab.spec.ts): opens the
- * real native engine through the internal 1.0 client entry (`connectNativeWorkerClient`), with or
+ * real native engine through the internal 1.0 client entry (`connectWorkerClient`), with or
  * without the port broker, and times what each call waits for.
  */
-import { connectNativeWorkerClient } from "../../dist/next/owner/entries/client.js";
+import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
 import type { MinnowDatabaseClient } from "../../dist/next/owner/database-client.js";
 
 type Store = "opfs" | "indexeddb";
@@ -75,7 +75,7 @@ export async function open(
   options: { store: Store; broker: boolean; settings?: Record<string, unknown> },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
-  s.db = connectNativeWorkerClient({
+  s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: options.broker

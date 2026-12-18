@@ -16,16 +16,16 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { ClientClosedError, DatabaseReplacedError } from "../owner/errors.js";
-import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
+import { openOwner, type Owner } from "../owner/native-boot.js";
 import { readSnapshotSummary as readSnapshotSummaryFromApi } from "../owner/snapshot-api.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { WritePathImpl } from "../write/engine.js";
 import { autocommit } from "../write/test-support.js";
 
-/** Connects a MinnowDatabaseClient to a live NativeOwner over a real MessageChannel. */
+/** Connects a MinnowDatabaseClient to a live Owner over a real MessageChannel. */
 async function connectClient(
-  owner: NativeOwner,
+  owner: Owner,
   signal?: AbortSignal,
 ): Promise<{
   readonly client: MinnowDatabaseClient;
@@ -53,7 +53,7 @@ async function connectClient(
   };
 }
 
-function writePathOf(owner: NativeOwner): WritePathImpl {
+function writePathOf(owner: Owner): WritePathImpl {
   return (owner.engine as unknown as { readonly writePath: WritePathImpl }).writePath;
 }
 
@@ -65,11 +65,11 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
           mode === "memory" ? new MemoryBackend() : new SimBackend(new SimDisk());
         const targetBackend =
           mode === "memory" ? new MemoryBackend() : new SimBackend(new SimDisk());
-        const sourceOwner = await openNativeOwner({
+        const sourceOwner = await openOwner({
           backend: sourceBackend,
           memoryLimitBytes: 64 << 20,
         });
-        const targetOwner = await openNativeOwner({
+        const targetOwner = await openOwner({
           backend: targetBackend,
           memoryLimitBytes: 64 << 20,
         });
@@ -269,7 +269,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
     });
 
     it("refuses SnapshotApi calls after close and cleans up abandoned exportSnapshotStream on close", async () => {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new MemoryBackend(),
         memoryLimitBytes: 64 << 20,
       });
@@ -389,7 +389,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
 
   describe("migrate() across MinnowDatabase.open and OwnerServer/MessageChannel", () => {
     it("creates tables, applies additive alters with Date/function backfills, refuses destructive drops by default, and applies destructive drops with allowDestructive", async () => {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new SimBackend(new SimDisk()),
         memoryLimitBytes: 64 << 20,
       });
@@ -616,8 +616,8 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
         },
       );
 
-      const directOwner = await openNativeOwner({ backend: new MemoryBackend() });
-      const wireOwner = await openNativeOwner({ backend: new MemoryBackend() });
+      const directOwner = await openOwner({ backend: new MemoryBackend() });
+      const wireOwner = await openOwner({ backend: new MemoryBackend() });
       try {
         const directConn = await connectClient(directOwner);
         const wireConn = await connectClient(wireOwner);
@@ -654,7 +654,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
     });
 
     it("charges MemorySnapshotScratch to the governor and refuses over-cap imports cleanly with SQLSTATE 53200", async () => {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new MemoryBackend(),
         memoryLimitBytes: 24 << 20,
       });
@@ -719,7 +719,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
       // A 24 MiB cap opens the native owner cleanly, then leaves less than exportSnapshot's
       // 9 MiB (8 MiB work + 1 MiB transport) and less than migrate's 4 MiB identity scan when
       // permanent pressure is registered.
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new MemoryBackend(),
         memoryLimitBytes: 24 << 20,
       });
@@ -791,7 +791,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
       }
 
       // 2. Real OwnerServer / ProtocolClient MessageChannel pair
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new SimBackend(new SimDisk()),
         memoryLimitBytes: 64 << 20,
       });
@@ -818,7 +818,7 @@ describe("Wave 8 Lane 1: MinnowDatabaseClient & native-boot 1.0 wiring", () => {
 
   describe("AbortSignal cancellation and zero governor leak", () => {
     it("honors AbortSignal on exportSnapshot, importSnapshot, importSnapshotStream, migrate, and storageStats without leaking governor bytes", async () => {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: new SimBackend(new SimDisk()),
         memoryLimitBytes: 64 << 20,
       });

@@ -13,7 +13,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 for (const seed of seedsFor("next-public-boot", [0xb740, 0xb741]))
   it(`boots actual storage/executor/spill and reopens exact rows (${String(seed)})`, async () => {
@@ -60,7 +60,7 @@ for (const seed of seedsFor("next-public-boot", [0xb740, 0xb741]))
             await db.close();
           }
           // Same backend, new native owner, extent space, recovery and independent governor.
-          const owner = await openNativeOwner(options),
+          const owner = await openOwner(options),
             channel = new MessageChannel(),
             raw = new ProtocolClient();
           owner.accept(channel.port2);

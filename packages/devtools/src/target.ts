@@ -184,7 +184,7 @@ export interface DevtoolsCatalogDescription {
 }
 
 /** Structural slice of 1.0 `Result`. */
-export interface DevtoolsNativeResult {
+export interface DevtoolsResult {
   readonly command: string;
   readonly columns: ReadonlyArray<{
     readonly name: string;
@@ -197,14 +197,14 @@ export interface DevtoolsNativeResult {
   tuples?(): unknown[][];
 }
 
-/** Structural slice of 1.0 `NativeLiveStore`. */
-export interface DevtoolsNativeLiveStore {
+/** Structural slice of 1.0 `LiveStore`. */
+export interface DevtoolsLiveStore {
   subscribe(listener: () => void): () => void;
   getSnapshot(): {
     readonly status: "loading" | "ready" | "error";
     readonly rows: ReadonlyArray<Record<string, unknown>>;
     readonly error?: unknown;
-    readonly result?: DevtoolsNativeResult;
+    readonly result?: DevtoolsResult;
   };
   close(): Promise<void> | void;
 }
@@ -257,18 +257,18 @@ function toNativeParam(value: unknown): NativeParam {
   return value as NativeParam;
 }
 
-export interface NativeDevtoolsAttachable {
+export interface DevtoolsClient {
   describeCatalog(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsCatalogDescription>;
   query(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   execute(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   explain(
     sql: string,
     options?: { readonly signal?: AbortSignal },
@@ -277,25 +277,25 @@ export interface NativeDevtoolsAttachable {
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): AsyncIterable<DevtoolsNativeResult>;
+  ): AsyncIterable<DevtoolsResult>;
   queryCursor?(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): AsyncIterable<DevtoolsNativeResult>;
-  liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsNativeLiveStore;
+  ): AsyncIterable<DevtoolsResult>;
+  liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsLiveStore;
   insert?(
     table: string,
     rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   update?(
     table: string,
     rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   delete?(
     table: string,
     keys: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   exportSnapshot?(options?: {
     onProgress?: (progress: SnapshotExportProgress) => void;
     readonly signal?: AbortSignal;
@@ -388,8 +388,7 @@ export function isExplainDescription(value: unknown): value is DevtoolsExplainDe
 }
 
 /** What the devtools accept: a 0.x or 1.0 database/worker client, or a typed facade over either. */
-export type DevtoolsAttachable =
-  DevtoolsTarget | NativeDevtoolsAttachable | { readonly driver: unknown };
+export type DevtoolsAttachable = DevtoolsTarget | DevtoolsClient | { readonly driver: unknown };
 
 const requiredLegacyMethods = ["listTables", "query", "explain", "execute"] as const;
 const requiredNativeMethods = ["describeCatalog", "query", "explain", "execute"] as const;
@@ -473,7 +472,7 @@ function disambiguateColumns(rawNames: readonly string[]): string[] {
   return result;
 }
 
-function extractResultRows(result: DevtoolsNativeResult): {
+function extractResultRows(result: DevtoolsResult): {
   columns: string[];
   columnDomains: Array<SqlDomain | null>;
   rows: QueryRow[];
@@ -502,11 +501,11 @@ function extractResultRows(result: DevtoolsNativeResult): {
   };
 }
 
-function nativeResultToQueryResult(result: DevtoolsNativeResult): QueryResult {
+function nativeResultToQueryResult(result: DevtoolsResult): QueryResult {
   return extractResultRows(result);
 }
 
-function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResult {
+function nativeResultToExecuteResult(result: DevtoolsResult): ExecuteResult {
   const command = result.command.trim().toUpperCase();
   const hasColumns = result.columns.length > 0;
   if (hasColumns && (command === "SELECT" || command === "SHOW" || command === "VALUES")) {
@@ -543,9 +542,9 @@ function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResul
   } as unknown as ExecuteResult;
 }
 
-function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet {
+function adaptNativeLiveQueries(native: DevtoolsClient): () => LiveSet {
   return () => {
-    const stores = new Set<DevtoolsNativeLiveStore>();
+    const stores = new Set<DevtoolsLiveStore>();
     return {
       subscribe: async (sql, options) => {
         const store = native.liveQuery?.(sql);
@@ -610,7 +609,7 @@ function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet
   };
 }
 
-function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
+function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
   /** Primary key column name per table, remembered from the latest `describeCatalog()` read. */
   const primaryKeys = new Map<string, string>();
 
@@ -768,7 +767,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         const quotedTable = quoteIdentifier(tableName);
         const quotedKey = quoteIdentifier(keyName);
         const runUpdates = async (
-          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsNativeResult>,
+          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsResult>,
         ): Promise<number> => {
           let updatedRowCount = 0;
           for (let index = 0; index < input.keys.length; index += 1) {
@@ -787,10 +786,10 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
           }
           return updatedRowCount;
         };
-        const transactional = native as NativeDevtoolsAttachable & {
+        const transactional = native as DevtoolsClient & {
           transaction?: <T>(
             fn: (tx: {
-              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsNativeResult>;
+              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsResult>;
             }) => Promise<T>,
           ) => Promise<T>;
         };
@@ -856,7 +855,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
 function tryResolveObject(value: object): DevtoolsTarget | undefined {
   if (missingMethods(value, requiredLegacyMethods).length === 0) return value as DevtoolsTarget;
   if (missingMethods(value, requiredNativeMethods).length === 0) {
-    return adaptNativeTarget(value as NativeDevtoolsAttachable);
+    return adaptNativeTarget(value as DevtoolsClient);
   }
   return undefined;
 }

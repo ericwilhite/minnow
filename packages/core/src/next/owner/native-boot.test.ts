@@ -1,11 +1,7 @@
 /** The default owner memory cap follows the device's reported memory; an explicit cap wins. */
 import { afterEach, expect, it } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
-import {
-  DEFAULT_MEMORY_LIMIT_BYTES,
-  defaultMemoryLimitBytes,
-  openNativeOwner,
-} from "./native-boot.js";
+import { DEFAULT_MEMORY_LIMIT_BYTES, defaultMemoryLimitBytes, openOwner } from "./native-boot.js";
 
 const MiB = 1024 * 1024;
 
@@ -43,13 +39,13 @@ it("scales the default cap down on devices that report 4 GiB or less", () => {
 
 it("boots an owner with the device default when memoryLimitBytes is omitted, and an explicit cap wins", async () => {
   reportDeviceMemory(2);
-  const small = await openNativeOwner({ backend: new MemoryBackend() });
+  const small = await openOwner({ backend: new MemoryBackend() });
   try {
     expect(small.governor.capBytes).toBe(64 * MiB);
   } finally {
     await small.close();
   }
-  const explicit = await openNativeOwner({
+  const explicit = await openOwner({
     backend: new MemoryBackend(),
     memoryLimitBytes: 300 * MiB,
   });

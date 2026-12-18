@@ -55,7 +55,7 @@ it("bundles the broker without the engine, a store or an installed handler", asy
     metafile: true,
   });
   const output = Object.values(bundled.metafile.outputs)[0];
-  expect(output?.exports).toContain("installNativeBroker");
+  expect(output?.exports).toContain("installBroker");
   const used = Object.entries(output?.inputs ?? {})
     .filter(([, info]) => info.bytesInOutput > 0)
     .map(([path]) => path);
@@ -73,7 +73,7 @@ it("bundles the worker connector without execution or a storage backend", async 
     metafile: true,
   });
   const output = Object.values(bundled.metafile.outputs)[0];
-  expect(output?.exports).toContain("connectNativeWorkerClient");
+  expect(output?.exports).toContain("connectWorkerClient");
   const used = Object.entries(output?.inputs ?? {})
     .filter(([, info]) => info.bytesInOutput > 0)
     .map(([path]) => path);

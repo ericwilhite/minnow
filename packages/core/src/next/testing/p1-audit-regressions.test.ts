@@ -2,7 +2,7 @@
  * Regression tests for P1 findings from the 1.0 E2E adversarial audit:
  * - P1-1: SharedWorker Broker successor registration race, throwing locks.query(), dead waiter ports
  * - P1-2: Production IndexedDB backend receives governor accounting and activates IdbMetadataCache
- * - P1-3: Client NativeLiveStore releases excess pre-decode headroom and yields DatabaseReplacedError
+ * - P1-3: Client LiveStore releases excess pre-decode headroom and yields DatabaseReplacedError
  *         on async iterators created after replacement
  * - P1-4: LiveRuntime awaits durability for 0-row results and advances acknowledgedLsn on equal sweeps
  */
@@ -15,9 +15,9 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { SimDisk, SimLocks } from "../storage/sim-disk.js";
 import { simIndexedDb } from "../storage/sim-idb.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { DatabaseReplacedError } from "../owner/errors.js";
 import { Governor, type EvictableCache } from "../memory/governor.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
@@ -181,7 +181,7 @@ describe("P1-1: Broker successor registration race and fault isolation", () => {
 });
 
 describe("P1-2: Production IndexedDB backend receives governor accounting and metadata cache", () => {
-  it("activates IdbMetadataCache and accounts session memory through openNativeOwner and MinnowDatabase.open", async () => {
+  it("activates IdbMetadataCache and accounts session memory through openOwner and MinnowDatabase.open", async () => {
     const disk = new SimDisk();
     const locks = new SimLocks();
     const backend = createIndexedDbBackend({
@@ -201,7 +201,7 @@ describe("P1-2: Production IndexedDB backend receives governor accounting and me
       return origRegisterCache.call(this, cache);
     });
 
-    const owner = await openNativeOwner({
+    const owner = await openOwner({
       backend,
       memoryLimitBytes: 64 << 20,
     });
@@ -252,13 +252,13 @@ describe("P1-2: Production IndexedDB backend receives governor accounting and me
   });
 });
 
-describe("P1-3: NativeLiveStore decode headroom release and replacement iterator", () => {
+describe("P1-3: LiveStore decode headroom release and replacement iterator", () => {
   it("releases excess pre-decode headroom so multiple wide live queries fit under client cap", async () => {
     const db = await MinnowDatabase.open({
       backend: new MemoryBackend(),
       memoryLimitBytes: 128 << 20,
     });
-    const stores: Array<NativeLiveStore<Record<string, unknown>>> = [];
+    const stores: Array<LiveStore<Record<string, unknown>>> = [];
     try {
       await db.execute(
         "CREATE TABLE wide (id INT PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT)",
@@ -316,7 +316,7 @@ describe("P1-3: NativeLiveStore decode headroom release and replacement iterator
   it("yields DatabaseReplacedError from async iterator created after snapshot replacement", async () => {
     const source = await snapshotOwner("OPFS", "iter-source");
     const target = await snapshotOwner("OPFS", "iter-target");
-    let store: NativeLiveStore<{ id: number }> | undefined;
+    let store: LiveStore<{ id: number }> | undefined;
     try {
       const from = await source.current.connect();
       const into = await target.current.connect();
@@ -327,11 +327,7 @@ describe("P1-3: NativeLiveStore decode headroom release and replacement iterator
       await into.query("CREATE TABLE t (id INT PRIMARY KEY)");
       await into.query("INSERT INTO t VALUES (2)");
 
-      const liveStore = new NativeLiveStore<{ id: number }>(
-        observer,
-        "SELECT id FROM t ORDER BY id",
-        [],
-      );
+      const liveStore = new LiveStore<{ id: number }>(observer, "SELECT id FROM t ORDER BY id", []);
       store = liveStore;
       const unsub = liveStore.subscribe(() => undefined);
       await until(() => liveStore.getSnapshot().status === "ready");

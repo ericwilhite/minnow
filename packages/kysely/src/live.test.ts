@@ -1,7 +1,7 @@
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
+import { connectWorkerClient } from "@minnowdb/core/client";
+import { installOwnerWorker, type OwnerWorkerScope } from "@minnowdb/core/worker/memory";
 import { CamelCasePlugin, Kysely, sql, type KyselyPlugin, type OrderByNode } from "kysely";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { MinnowDialect } from "./dialect.js";
@@ -136,11 +136,11 @@ function createWorkerPair(): {
 
   const createOwnerWorker = (): Worker => {
     let listener: ((event: { data: unknown }) => void) | null = null;
-    const scope: NativeWorkerScope = {
+    const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (data) => queueMicrotask(() => listener?.({ data })),
     };
-    const service = installNativeOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
+    const service = installOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
     const worker = {
       get onmessage() {
         return listener;
@@ -406,7 +406,7 @@ describe("Kysely live queries", () => {
 
   it("decodes engine-delivered results through the dialect and plugins across the worker boundary", async () => {
     const { createOwnerWorker, locks } = createWorkerPair();
-    const client = connectNativeWorkerClient({
+    const client = connectWorkerClient({
       database: "kysely-live-worker",
       locks,
       createOwnerWorker,
@@ -736,7 +736,7 @@ describe("Kysely live queries", () => {
     // Track the idle timers by their delay rather than counting every fake timer: the in-process
     // owner answers in microtasks, so its own live-query timers (the alive heartbeat, the refresh
     // tick) can start during close() and belong to the database, not to `live`. The delay is one
-    // no other timer uses (NativeLiveStore#settle waits 30 000 ms).
+    // no other timer uses (LiveStore#settle waits 30 000 ms).
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
     const pendingIdleTimers = (): unknown[] => {

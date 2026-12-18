@@ -1,4 +1,6 @@
 /** Page-safe byte sizing and admission diagnostics; no governor state or scheduling. */
+
+import { markMinnowError, type MinnowError } from "../minnow-error.js";
 export const OBJECT_OVERHEAD_BYTES = 64;
 /** Bytes a BigInt occupies in V8 (header plus 64-bit digits). */
 export function bigintBytes(value: bigint): number {
@@ -13,7 +15,10 @@ export function stringBytes(value: string): number {
 
 /** A non-spillable input or a fixed minimum cannot fit the owner's normal capacity, or (`reason`)
  * another cause: a read refused memory, or memory held beside it. */
-export class MemoryAdmissionError extends RangeError {
+export class MemoryAdmissionError extends RangeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
   readonly code = "MINNOW_MEMORY_ADMISSION";
   /** PostgreSQL's out_of_memory resource error (Appendix A). */
   readonly sqlState = "53200";

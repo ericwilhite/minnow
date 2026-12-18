@@ -3,7 +3,7 @@ import { test, requireWorkerOpfs } from "./fixtures.js";
 
 /**
  * Real-browser multi-tab concurrency & failover stress suite over the 1.0 native owner
- * (`connectNativeWorkerClient` + `installNativeOwnerWorker`) on both OPFS and IndexedDB:
+ * (`connectWorkerClient` + `installOwnerWorker`) on both OPFS and IndexedDB:
  *
  * 1. Lock-free read concurrency: same-client `Promise.all` reads do not FIFO-serialize behind a
  *    long-running query, and concurrent Tab A + Tab B reads proceed without wedging while Tab A

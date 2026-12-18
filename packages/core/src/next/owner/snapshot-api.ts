@@ -1,13 +1,42 @@
-/** Client-side portable snapshot transport. The published 0.x entry point is unchanged.
+/** Client-side portable snapshot transport.
  * One acknowledged chunk at a time; owner handles belong to one connection generation.
  */
 import { ownedSignal, ownedOrNone } from "../signals.js";
 import { readSnapshotSummary, type SnapshotSummary } from "../format/snapshot.js";
-import type { SnapshotExportOptions, SnapshotImportOptions } from "../../engine/database.js";
 import type { WireValue } from "./protocol.js";
 
 export { readSnapshotSummary };
-export type { SnapshotExportOptions, SnapshotImportOptions, SnapshotSummary };
+export type { SnapshotSummary };
+
+/** Where an export stands: `reading` before the first chunk, `transfer` per chunk, then `done`. */
+export interface SnapshotExportProgress {
+  readonly phase: "reading" | "transfer" | "done";
+  readonly transferredBytes: number;
+  /** Zero while streaming; the exact length once the export is `done`. */
+  readonly totalBytes: number;
+}
+
+/** Where an import stands: `blocks` per chunk written, `catalog` once published, then `done`. */
+export interface SnapshotImportProgress {
+  readonly phase: "blocks" | "catalog" | "done";
+  readonly writtenBytes: number;
+  /** Zero while streaming; the exact length once the catalog is published. */
+  readonly totalBytes: number;
+}
+
+export interface SnapshotExportOptions {
+  /** Called as the export moves through its phases. */
+  readonly onProgress?: (progress: SnapshotExportProgress) => void;
+  /** Cancels transfer and releases the owner's export pin. */
+  readonly signal?: AbortSignal;
+}
+
+export interface SnapshotImportOptions {
+  /** Called as chunks land, for a progress bar over a multi-megabyte file. */
+  readonly onProgress?: (progress: SnapshotImportProgress) => void;
+  /** Cancels transfer and atomically removes this caller's staged import. */
+  readonly signal?: AbortSignal;
+}
 export const SNAPSHOT_TRANSFER_BYTES = 1 << 20;
 export type SnapshotOp =
   | "snapshotExportOpen"

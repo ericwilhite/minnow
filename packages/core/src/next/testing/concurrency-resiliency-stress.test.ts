@@ -14,7 +14,7 @@ import { DurableFormatError } from "../durable-format.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { WritePathFailedError } from "../access/write-path.js";
-import { connectNativeClient } from "../owner/client-connect.js";
+import { connectClient } from "../owner/client-connect.js";
 import { ProtocolClient } from "../owner/client.js";
 import type { OwnerHandle, StartOwner } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -32,7 +32,7 @@ import {
 import type { OwnerHost } from "../owner/host.js";
 import * as writeEngine from "../write/engine.js";
 import { INT, autocommit, column, tableInput } from "../write/test-support.js";
-import { openNativeOwner, startNativeOwnerHost } from "../owner/native-boot.js";
+import { openOwner, startNativeOwnerHost } from "../owner/native-boot.js";
 import type { StepDown } from "../owner/protocol.js";
 import { SpillQuotaError } from "../spill/contract.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -270,7 +270,7 @@ describe("ownerErrorRegistry wire fidelity for storage, write, quota, and corrup
 describe("multi-client concurrent read storm during sustained write bursts", () => {
   it("serves concurrent same-client and multi-client reads with zero errors, snapshot consistency, and bounded latency", async () => {
     const backend = new MemoryBackend();
-    const owner = await openNativeOwner({ backend, memoryLimitBytes: 128 << 20 });
+    const owner = await openOwner({ backend, memoryLimitBytes: 128 << 20 });
     cleanups.push(() => owner.close());
 
     const clients: MinnowDatabaseClient[] = [];
@@ -379,7 +379,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const backend = faultableBackend(inner, control);
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-quota-fg",
       locks: registry.context(),
       openBroker: null,
@@ -439,7 +439,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
     const diagnostics: Array<{ kind: string; context: string; error: Error }> = [];
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-bg-flush",
       locks: registry.context(),
       openBroker: null,
@@ -512,7 +512,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const backend = faultableBackend(inner, control);
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-transient-io",
       locks: registry.context(),
       openBroker: null,
@@ -546,7 +546,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     expect(owners.started.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("openNativeOwner handles a pre-existing failure at subscription time without TDZ crash and releases its lease", async () => {
+  it("openOwner handles a pre-existing failure at subscription time without TDZ crash and releases its lease", async () => {
     const inner = new MemoryBackend();
     const control: FaultControl = {
       failAppendLog: null,
@@ -575,7 +575,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
       // By spill.sweep(), openResources has already assigned `path = openedPath`, while no
       // failureListener has subscribed yet. Force a real write-path failure here and let the 0 ms
       // scheduleHealthCheck timer fire with failureListeners.size === 0; notifyIfFailed must NOT
-      // set notified = true before openNativeOwner subscribes via resources.onFailure().
+      // set notified = true before openOwner subscribes via resources.onFailure().
       if (capturedPath !== null) {
         const path = capturedPath;
         capturedPath = null;
@@ -608,7 +608,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     };
 
     try {
-      const owner = await openNativeOwner({ backend, memoryLimitBytes: 64 << 20 });
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 << 20 });
       // Also verify watchSession caches non-mutating method bindings (no per-access closure).
       expect(watched.session).not.toBeNull();
       if (watched.session !== null) {

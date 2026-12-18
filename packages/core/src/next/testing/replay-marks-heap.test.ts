@@ -17,7 +17,7 @@
 import { expect, it } from "vitest";
 import type { ColumnDef } from "../access/catalog.js";
 import type { Vector } from "../vector/vector.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { WriteCredits } from "../write/credits.js";
 import { WritePathImpl } from "../write/engine.js";
 import type { MarkTable } from "../write/mark-table.js";
@@ -154,7 +154,7 @@ it("charges the deletion marks of rows still in replayed memtables", async () =>
   };
   try {
     // 32 MiB: at 24 MiB the open is refused typed, as it needs 21.4 MiB with the marks charged.
-    const db = await openNativeOwner({ backend: harness.backend, memoryLimitBytes: 32 << 20 });
+    const db = await openOwner({ backend: harness.backend, memoryLimitBytes: 32 << 20 });
     await db.close();
     expect(db.governor.usedBytes).toBe(0);
     expect(count, "marks replayed").toBe(n);
@@ -204,7 +204,7 @@ it("charges partially occupied durable groups' deletion marks", async () => {
     if (sampled(++count, positions.length)) heap.sample();
   };
   try {
-    const db = await openNativeOwner({ backend: harness.backend, memoryLimitBytes: 128 << 20 });
+    const db = await openOwner({ backend: harness.backend, memoryLimitBytes: 128 << 20 });
     await db.close();
     expect(db.governor.usedBytes).toBe(0);
     expect(count, "marks replayed").toBe(positions.length);

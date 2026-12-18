@@ -80,7 +80,7 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
     };
 
     async function start(): Promise<void> {
-      const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
+      const { connectWorkerClient } = await import("@minnowdb/core/client");
       if (stopped()) return;
 
       const openBroker =
@@ -90,7 +90,7 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
                 type: "module",
               }).port
           : null;
-      const connection = connectNativeWorkerClient({
+      const connection = connectWorkerClient({
         database: PLAYGROUND_DATABASE,
         locks: navigator.locks,
         openBroker,

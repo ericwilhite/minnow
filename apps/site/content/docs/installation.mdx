@@ -55,12 +55,12 @@ In a browser app, keep the database engine in a dedicated worker and let a light
 ```ts
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database) => (await chooseBackend(database, globalThis)).backend,
   {},
   { locks: navigator.locks },
@@ -70,17 +70,17 @@ installNativeOwnerWorker(
 **2. Create your multi-tab broker (`minnow-broker.ts`):**
 
 ```ts
-import { installNativeBroker } from "@minnowdb/core/broker";
+import { installBroker } from "@minnowdb/core/broker";
 
-installNativeBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
+installBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
 ```
 
 **3. Connect from your app:**
 
 ```ts
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 
-export const db = connectNativeWorkerClient({
+export const db = connectWorkerClient({
   database: "my-app",
   locks: navigator.locks,
   createOwnerWorker: () =>

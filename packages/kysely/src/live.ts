@@ -1,9 +1,4 @@
-import type {
-  LiveKeyOf,
-  NativeKeyedLiveStore,
-  NativeLiveDriver,
-  NativeLiveStore,
-} from "@minnowdb/core/live";
+import type { LiveKeyOf, KeyedLiveStore, LiveDriver, LiveStore } from "@minnowdb/core/live";
 import type { Param, Result } from "@minnowdb/core";
 import type {
   AbortableQueryOptions,
@@ -32,7 +27,7 @@ export type KyselyLiveRow<TQuery extends KyselyLiveSelectable> = Awaited<
 
 export interface CreateKyselyLiveQueriesConfig {
   /** An in-thread Minnow database or worker-backed client. */
-  readonly driver: NativeLiveDriver;
+  readonly driver: LiveDriver;
   /**
    * The Kysely instance the live queries are built from. With it, the engine delivers a changed
    * result to the page and the wrapper decodes it the way the dialect would — its result
@@ -64,11 +59,11 @@ export interface CreateKyselyLiveQueriesConfig {
 
 /** Callable wrapper; Kysely's `$call(live)` and direct `live(query)` are equivalent. */
 export interface KyselyLiveQueries {
-  <TQuery extends KyselyLiveSelectable>(query: TQuery): NativeLiveStore<KyselyLiveRow<TQuery>>;
+  <TQuery extends KyselyLiveSelectable>(query: TQuery): LiveStore<KyselyLiveRow<TQuery>>;
   changes<TQuery extends KyselyLiveSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
     query: TQuery,
     options: { readonly key: TKey; readonly table?: string },
-  ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+  ): KeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
   window<TQuery extends KyselyWindowSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
     query: TQuery,
     options: {
@@ -77,7 +72,7 @@ export interface KyselyLiveQueries {
       readonly offset?: number;
       readonly table?: string;
     },
-  ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+  ): KeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
   refresh(): Promise<void>;
   close(): Promise<void>;
 }
@@ -125,7 +120,7 @@ const SUSPENSE_HANDOFF_GRACE_MS = 1_000;
 
 interface DedupeEntry {
   readonly key: string;
-  readonly store: NativeLiveStore<object>;
+  readonly store: LiveStore<object>;
   readonly originalClose: () => Promise<void>;
   subscribers: number;
   inFlightRefreshes: number;
@@ -179,7 +174,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
   const idleTimeoutMs = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 
   const decode = config.db === undefined ? undefined : resultDecoder(config.db);
-  const stores = new Set<NativeLiveStore<object>>();
+  const stores = new Set<LiveStore<object>>();
   const cache = new Map<string, DedupeEntry>();
   const inFlightCloses = new Set<Promise<void>>();
   let symbolIds: Map<symbol, number> | null = null;
@@ -201,7 +196,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     return ["sym", id];
   };
 
-  const track = <TStore extends NativeLiveStore<object>>(store: TStore): TStore => {
+  const track = <TStore extends LiveStore<object>>(store: TStore): TStore => {
     stores.add(store);
     const originalClose = store.close.bind(store);
     store.close = () => {
@@ -249,7 +244,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     }, delayMs);
   };
 
-  const acquire = <TStore extends NativeLiveStore<object>>(
+  const acquire = <TStore extends LiveStore<object>>(
     key: string | undefined,
     create: () => TStore,
   ): TStore => {
@@ -278,7 +273,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       closing: null,
     };
     store.close = () => closeEntry(entry);
-    (store as { refresh: NativeLiveStore<object>["refresh"] }).refresh = () => {
+    (store as { refresh: LiveStore<object>["refresh"] }).refresh = () => {
       if (entry.closed) return originalRefresh();
       entry.inFlightRefreshes += 1;
       if (entry.idleTimer !== null) {
@@ -304,7 +299,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       });
     };
     const isClosed = (): boolean => entry.closed;
-    (store as { subscribe: NativeLiveStore<object>["subscribe"] }).subscribe = (listener) => {
+    (store as { subscribe: LiveStore<object>["subscribe"] }).subscribe = (listener) => {
       if (isClosed()) {
         throw new Error("Live store is closed");
       }
@@ -356,7 +351,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
 
   const live = <TQuery extends KyselyLiveSelectable>(
     query: TQuery,
-  ): NativeLiveStore<KyselyLiveRow<TQuery>> => {
+  ): LiveStore<KyselyLiveRow<TQuery>> => {
     ensureOpen();
     const compiled = query.compile();
     const params = kyselyQueryValues(compiled.parameters);
@@ -377,7 +372,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
     changes: <TQuery extends KyselyLiveSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
       query: TQuery,
       options: { readonly key: TKey; readonly table?: string },
-    ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
+    ): KeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
       ensureOpen();
       const compiled = query.compile();
       const params = kyselyQueryValues(compiled.parameters);
@@ -397,7 +392,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
           ...(options.table === undefined ? {} : { table: options.table }),
           ...(decodeRows === undefined ? {} : { decode: decodeRows }),
         });
-      }) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+      }) as unknown as KeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
     window: <TQuery extends KyselyWindowSelectable, TKey extends LiveKeyOf<KyselyLiveRow<TQuery>>>(
       query: TQuery,
@@ -407,7 +402,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
         readonly offset?: number;
         readonly table?: string;
       },
-    ): NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
+    ): KeyedLiveStore<KyselyLiveRow<TQuery>, TKey> => {
       ensureOpen();
       if (!Number.isSafeInteger(options.limit) || options.limit <= 0) {
         throw new RangeError("Live query window limit must be a positive whole number");
@@ -449,7 +444,7 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
           ...(options.table === undefined ? {} : { table: options.table }),
           ...(decodeRows === undefined ? {} : { decode: decodeRows }),
         });
-      }) as unknown as NativeKeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
+      }) as unknown as KeyedLiveStore<KyselyLiveRow<TQuery>, TKey>;
     },
     refresh: async () => {
       ensureOpen();

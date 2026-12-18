@@ -135,6 +135,39 @@ const customersV2 = table("customers", {
 });
 ```
 
+## Typed table handles
+
+`typedTable(db, table)` wraps one declared table in a typed handle. Inserts need every non-nullable column without a default, updates and deletes address rows by the table's key, and reads return the full inferred row type. Every call runs ordinary parameterized SQL, so it behaves exactly as the same `INSERT`, `UPDATE`, `DELETE`, or `SELECT` would. It works on a database, a client, or a transaction (`typedTable(tx, table)`).
+
+```ts
+import { typedTable } from "@minnowdb/core";
+
+const customerTable = typedTable(db, customers);
+
+await customerTable.insert([{ email: "ada@example.com" }]);
+await customerTable.insert([{ customer_id: 1, email: "ada@example.com" }], {
+  ignoreConflicts: true,
+});
+await customerTable.upsert([{ customer_id: 1, email: "ada@lovelace.dev", tier: "pro" }]);
+await customerTable.update({ keys: [1], changes: { tier: ["enterprise"] } });
+
+const ada = await customerTable.get(1); // Customer | undefined
+const pros = await customerTable.all({
+  where: { tier: "pro" },
+  orderBy: [["created_at", "desc"]],
+  limit: 20,
+});
+
+await customerTable.delete({ keys: [1] });
+```
+
+- `insert(rows, { ignoreConflicts? })` fails with `UniqueViolationError` on a key that exists, unless `ignoreConflicts` skips those rows (`ON CONFLICT DO NOTHING`).
+- `upsert(rows)` replaces the row with the same key (`ON CONFLICT (key) DO UPDATE SET` every non-key column). Columns a row leaves out take their default, as on insert.
+- `update({ keys, changes })` takes one array per column, aligned with `keys`. An `undefined` entry leaves that row's column unchanged.
+- `get(key)` and `delete({ keys })` take the key value; a composite key is an object such as `{ order_id: 1, line_no: 2 }`.
+- `all({ where?, orderBy?, limit? })` filters by column equality (`null` matches `IS NULL`) and sorts by the table's key unless you pass `orderBy`.
+- `column.datetime()` and `column.timestamp()` values read back as `Date`, as `InferRow` declares.
+
 ## Inspecting the live catalog
 
 You can inspect all tables, columns, indexes, views, enums, sequences, and triggers at runtime with `describeCatalog()`:

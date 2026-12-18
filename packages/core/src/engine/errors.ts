@@ -239,8 +239,12 @@ export class VisibleSegmentCursorStaleError extends Error {
  *
  * It extends `TypeError` because that is what compilation failures threw before positions existed.
  */
-export class SqlCompileError extends TypeError {
-  override readonly name = "SqlCompileError";
+export class SqlCompileError extends TypeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
+  readonly code: string = "MINNOW_SQL_COMPILE";
+  override readonly name: string = "SqlCompileError";
 
   constructor(
     message: string,
@@ -250,6 +254,7 @@ export class SqlCompileError extends TypeError {
     super(message);
   }
 }
+import { markMinnowError, type MinnowError } from "../minnow-error.js";
 import { dateIsoString } from "../date-value.js";
 import {
   BlockReadBatchTooLargeError,

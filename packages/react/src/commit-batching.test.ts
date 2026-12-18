@@ -8,9 +8,9 @@ import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
+import { installOwnerWorker, type OwnerWorkerScope } from "@minnowdb/core/worker/memory";
 import { useLiveQuery } from "./index.js";
 
 interface Row {
@@ -139,11 +139,11 @@ function createWorkerFixture(): {
 
   const createOwnerWorker = (): Worker => {
     let listener: ((event: { data: unknown }) => void) | null = null;
-    const scope: NativeWorkerScope = {
+    const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (data) => queueMicrotask(() => listener?.({ data })),
     };
-    const service = installNativeOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
+    const service = installOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
     return {
       get onmessage() {
         return listener;
@@ -212,7 +212,7 @@ describe("commit batching", () => {
 
   it("renders it consistently through a worker client too", async () => {
     const { createOwnerWorker, locks } = createWorkerFixture();
-    const client = connectNativeWorkerClient({
+    const client = connectWorkerClient({
       database: "react-commit-batching",
       locks,
       createOwnerWorker,

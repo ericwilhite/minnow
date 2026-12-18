@@ -19,7 +19,7 @@ In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/
 
 If a 1.0 database with the same name already exists in IndexedDB while opening OPFS, or already exists in OPFS while falling back to IndexedDB or Memory (for example, opening from a context without worker sync access handles), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty store over your existing data.
 
-If IndexedDB fallback is used for a re-syncable cache where relaxed commit durability is preferred over strict per-commit fsyncs, pass the 4th options argument — `chooseBackend(database, globalThis, undefined, { indexeddb: { durability: "relaxed" } })` — or set `indexeddb: { durability: "relaxed" }` in `NativeBootOptions` / `installNativeOwnerWorker`. Strict durability remains the default.
+If IndexedDB fallback is used for a re-syncable cache where relaxed commit durability is preferred over strict per-commit fsyncs, pass the 4th options argument — `chooseBackend(database, globalThis, undefined, { indexeddb: { durability: "relaxed" } })` — or set `indexeddb: { durability: "relaxed" }` in `OwnerBootOptions` / `installOwnerWorker`. Strict durability remains the default.
 
 ## Listing & deleting databases
 

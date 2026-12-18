@@ -7,9 +7,9 @@ import type {
   OwnerHostStatus,
   OwnerHostCommand,
 } from "./host.js";
-import { startNativeOwnerHost, type NativeBootOptions } from "./native-boot.js";
+import { startNativeOwnerHost, type OwnerBootOptions } from "./native-boot.js";
 import { ClientClosedError, toWireError } from "./errors.js";
-export interface NativeWorkerScope {
+export interface OwnerWorkerScope {
   onmessage: ((event: { readonly data: unknown }) => void) | null;
   postMessage(status: OwnerHostStatus): void;
 }
@@ -46,13 +46,13 @@ function progressPostMs(settings: Readonly<Record<string, unknown>>): number {
   return typeof bound === "number" && bound > 0 ? Math.min(1_000, bound / 10) : 1_000;
 }
 
-export function installNativeOwnerWorker(
-  scope: NativeWorkerScope,
+export function installOwnerWorker(
+  scope: OwnerWorkerScope,
   backendFor: (
     database: string,
     options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
   ) => StorageBackend | Promise<StorageBackend>,
-  options: Omit<NativeBootOptions, "backend" | "signal">,
+  options: Omit<OwnerBootOptions, "backend" | "signal">,
   deps: Omit<OwnerHostDeps, "post">,
 ) {
   let starting: Promise<OwnerHost> | null = null,

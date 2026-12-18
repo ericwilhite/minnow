@@ -1,6 +1,11 @@
 /** The first native format fixes name encoding; names are never normalized. */
+
+import { markMinnowError, type MinnowError } from "../minnow-error.js";
 export const MAX_STORE_NAME_BYTES = 80;
-export class InvalidStoreNameError extends TypeError {
+export class InvalidStoreNameError extends TypeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
   readonly code = "MINNOW_INVALID_STORE_NAME";
   constructor() {
     super("A database name must be non-empty, well-formed Unicode and at most 80 UTF-8 bytes");

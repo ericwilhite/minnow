@@ -27,7 +27,7 @@ unsubscribe();
 await pending.close();
 ```
 
-Every `NativeLiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
+Every `LiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
 
 ## Snapshot lifecycle
 

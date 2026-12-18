@@ -7,7 +7,7 @@ import {
   PUBLIC_CONNECT_REACH,
   PUBLIC_CONNECT_CLOSE_REACH,
 } from "../../testing/reach.js";
-import { connectNativeClient } from "../owner/client-connect.js";
+import { connectClient } from "../owner/client-connect.js";
 import type { OwnerHandle, StartOwner } from "../owner/connector.js";
 import type { OwnerHost } from "../owner/host.js";
 import type { HostContext } from "../owner/election.js";
@@ -100,7 +100,7 @@ for (const seed of seedsFor("next-public-connect", [0xb758, 0xb759]))
             await gate.promise;
           });
           const settings = { memoryLimitBytes: 32 << 20 };
-          const db = connectNativeClient({
+          const db = connectClient({
             database: `public-connect-${String(seed)}`,
             locks: registry.context(),
             openBroker: null,
@@ -194,7 +194,7 @@ for (const seed of seedsFor("next-public-connect-close", [0xb75a, 0xb75b]))
             if (reentrant) closing = db.close();
           },
         );
-        const db = connectNativeClient({
+        const db = connectClient({
           database: `public-close-${String(seed)}`,
           locks: registry.context(),
           openBroker: null,

@@ -5,6 +5,26 @@ description: Classify Minnow errors by code and SQLSTATE, know when a write took
 
 Minnow errors carry stable `.code` strings and (for SQL/runtime errors) PostgreSQL `.sqlState` codes. All typed errors survive the worker boundary with their exact class identity (`instanceof` works even in minified production builds).
 
+Every Minnow error is an instance of `MinnowError`, exported from `@minnowdb/core` and `@minnowdb/core/client`. Use it to tell Minnow's errors apart from your own, then narrow by class, `.code`, or `.sqlState`:
+
+```ts
+import { MinnowError, UniqueViolationError } from "@minnowdb/core/client";
+
+try {
+  await db.execute("INSERT INTO customers (customer_id, email) VALUES ($1, $2)", [7, email]);
+} catch (error) {
+  if (error instanceof UniqueViolationError) {
+    showBanner("That customer already exists.");
+  } else if (error instanceof MinnowError) {
+    console.warn(error.code, error.sqlState, error.message);
+  } else {
+    throw error;
+  }
+}
+```
+
+A few Minnow errors also keep the built-in class they extend: `SqlCompileError` and `InvalidStoreNameError` are `TypeError`s, and `MemoryAdmissionError` and `DatetimeSyntaxError` are `RangeError`s.
+
 ## Quick error guide
 
 | Error class                                                               | Code / SQLSTATE                                                           | Did my write commit?                                                     | What to do                                                                                                                                                                                                                                                                                                                        |
@@ -32,6 +52,22 @@ Minnow errors carry stable `.code` strings and (for SQL/runtime errors) PostgreS
 | `DatabaseReplacedError`                                                   | `MINNOW_DATABASE_REPLACED`                                                | No                                                                       | Another tab imported a full snapshot. Refresh live queries / reload state.                                                                                                                                                                                                                                                        |
 | `SupersededError`                                                         | `MINNOW_SUPERSEDED`                                                       | No                                                                       | A newer version of your app took over the database; reload the page.                                                                                                                                                                                                                                                              |
 
+## SQL errors
+
+Errors from planning and running a statement are their own classes, so `instanceof` works after they cross the worker boundary:
+
+| Error class                                                                                                                                                  | SQLSTATE                                                  | Raised when                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `PlanningError`                                                                                                                                              | `42xxx`, `22003`, …                                       | The statement does not plan: unknown table or column, no matching function, …      |
+| `UnsupportedPlanError`                                                                                                                                       | `0A000`                                                   | The statement uses a form Minnow does not support.                                 |
+| `ExecutionError` (base of the classes below)                                                                                                                 | varies                                                    | A statement failed while it ran.                                                   |
+| `DivisionByZeroError` / `NumericOutOfRangeError` / `CardinalityError` / `CannotConvertError` / `DatetimeOverflowError`                                       | `22012` / `22003` / `21000` / `0A000` / `22008`           | Division by zero, a value outside its type, a scalar subquery with several rows, … |
+| `ParameterBindError`                                                                                                                                         | `22xxx`, `08P01`                                          | A parameter does not fit its placeholder, or the parameter count is wrong.         |
+| `QueryCancelledError`                                                                                                                                        | `57014`                                                   | The statement was cancelled while it ran.                                          |
+| `UniqueViolationError` / `NotNullViolationError` / `ForeignKeyViolationError` / `RestrictViolationError` / `CheckViolationError` / `ClosedSetViolationError` | `23505` / `23502` / `23503` / `23001` / `23514` / `23514` | A write broke a constraint.                                                        |
+| `CardinalityViolationError`                                                                                                                                  | `21000`                                                   | A write touched the same row twice in one statement.                               |
+| `BatchTooLargeError`                                                                                                                                         | `54000`                                                   | One write batch has more than 65,536 rows.                                         |
+
 ## Common SQL constraint errors (SQLSTATE)
 
 Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values so you can handle them cleanly:
@@ -48,7 +84,7 @@ Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values
 
 ## Classifying errors (`classifyError`)
 
-Use `classifyError(error)` from `@minnowdb/core/client` (or `@minnowdb/core`) to map any Minnow error — including worker-rehydrated errors, wrapped `cause` chains, and PostgreSQL SQLSTATE errors — into `{ kind, retryable, mayHavePublished, connectionUsable, sqlstate }`. Unrecognized plain JavaScript `Error`s and non-`Error` values default to `{ kind: "unknown", retryable: false, mayHavePublished: false, connectionUsable: true, sqlstate: null }`.
+Use `classifyError(error)` from `@minnowdb/core/client` (or `@minnowdb/core`) to map any Minnow error — including worker-rehydrated errors, wrapped `cause` chains, and PostgreSQL SQLSTATE errors — into `{ kind, retryable, mayHavePublished, connectionUsable, sqlState }`. Unrecognized plain JavaScript `Error`s and non-`Error` values default to `{ kind: "unknown", retryable: false, mayHavePublished: false, connectionUsable: true, sqlState: null }`.
 
 ```ts
 import { classifyError } from "@minnowdb/core/client";

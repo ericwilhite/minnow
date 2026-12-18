@@ -3,7 +3,9 @@ export { SnapshotClient, SNAPSHOT_TRANSFER_BYTES, readSnapshotSummary } from "..
 export type {
   SnapshotApi,
   SnapshotExportOptions,
+  SnapshotExportProgress,
   SnapshotImportOptions,
+  SnapshotImportProgress,
   SnapshotOp,
   SnapshotRpc,
   SnapshotSummary,

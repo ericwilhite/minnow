@@ -10,10 +10,10 @@ import type {
   DevtoolsExplainDescription,
   DevtoolsIntegrityReport,
   DevtoolsMemoryStats,
-  DevtoolsNativeResult,
+  DevtoolsResult,
   DevtoolsReindexReport,
   DevtoolsStorageStats,
-  NativeDevtoolsAttachable,
+  DevtoolsClient,
 } from "./target.js";
 
 function makeNativeResult(
@@ -21,7 +21,7 @@ function makeNativeResult(
   columns: ReadonlyArray<{ name: string; sqlType: string; nullable?: boolean }>,
   rows: Array<Record<string, unknown>>,
   affectedRows: number | null = null,
-): DevtoolsNativeResult {
+): DevtoolsResult {
   return {
     command,
     columns: columns.map((column) => ({
@@ -36,7 +36,7 @@ function makeNativeResult(
 }
 
 function makeNativeStub(): {
-  target: NativeDevtoolsAttachable;
+  target: DevtoolsClient;
   explain: ReturnType<typeof vi.fn>;
   checkIntegrity: ReturnType<typeof vi.fn>;
   reindex: ReturnType<typeof vi.fn>;
@@ -175,7 +175,7 @@ function makeNativeStub(): {
   const checkIntegrity = vi.fn(async () => integrity);
   const reindex = vi.fn(async () => reindexReport);
 
-  const target: NativeDevtoolsAttachable = {
+  const target: DevtoolsClient = {
     describeCatalog: async () => catalog,
     query: async (sql) => {
       if (/COUNT\(\*\)/i.test(sql)) {

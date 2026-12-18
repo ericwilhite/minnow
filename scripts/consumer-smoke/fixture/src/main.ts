@@ -1,5 +1,5 @@
 import { column, schema, table } from "@minnowdb/core";
-import { connectNativeWorkerClient, type MinnowDatabaseClient } from "@minnowdb/core/client";
+import { connectWorkerClient, type MinnowDatabaseClient } from "@minnowdb/core/client";
 import { readSnapshotSummary } from "@minnowdb/core/snapshots";
 import { mountMinnowDevtools } from "@minnowdb/devtools";
 import { streamCsv, streamNdjson } from "@minnowdb/export";
@@ -36,7 +36,7 @@ declare global {
 }
 
 function createClient(name: string): MinnowDatabaseClient {
-  return connectNativeWorkerClient({
+  return connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: null,

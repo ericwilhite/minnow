@@ -11,7 +11,7 @@ it.each([false, true])(
         resolveDir: fileURLToPath(new URL(".", import.meta.url)),
         contents:
           'export { MinnowDatabaseClient } from "./database-client.js"; export { ProtocolClient } from "./client.js";' +
-          (connection ? 'export { connectNativeClient } from "./client-connect.js";' : ""),
+          (connection ? 'export { connectClient } from "./client-connect.js";' : ""),
       },
       bundle: true,
       platform: "browser",
@@ -26,7 +26,7 @@ it.each([false, true])(
     expect(output.exports).toEqual([
       "MinnowDatabaseClient",
       "ProtocolClient",
-      ...(connection ? ["connectNativeClient"] : []),
+      ...(connection ? ["connectClient"] : []),
     ]);
     const used = Object.entries(output.inputs)
       .filter(([, info]) => info.bytesInOutput > 0)
@@ -37,7 +37,9 @@ it.each([false, true])(
       used.filter(
         (path) =>
           /\/next\/(?:exec|write|page|lower|storage|memory|spill)\//u.test(path) &&
-          !path.endsWith("/exec/frame-buffers.ts"),
+          !path.endsWith("/exec/frame-buffers.ts") &&
+          // Error classes only: the client's registry rebuilds the executor's SQL errors.
+          !path.endsWith("/exec/errors.ts"),
       ),
     ).toEqual([]);
     expect(

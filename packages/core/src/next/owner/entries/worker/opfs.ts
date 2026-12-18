@@ -1,5 +1,13 @@
-/** Internal worker recipe: explicitly install with this store; importing installs nothing. */
-export { installNativeOwnerWorker } from "../../native-worker.js";
-export type { NativeWorkerScope } from "../../native-worker.js";
-export type { NativeBootOptions } from "../../native-boot.js";
-export * from "../storage/opfs.js";
+/**
+ * Worker recipe: `installOwnerWorker` over an OPFS store. Importing installs nothing. Deleting a
+ * database is a page-level helper in `@minnowdb/core/storage/opfs`.
+ */
+export { installOwnerWorker } from "../../native-worker.js";
+export type { OwnerWorkerScope } from "../../native-worker.js";
+export type { OwnerBootOptions } from "../../native-boot.js";
+export { createOpfsBackend, StoreLockedError } from "../storage/opfs.js";
+export type {
+  OpfsBackendOptions,
+  OpfsDirectoryLike,
+  OpfsRootDirectoryLike,
+} from "../storage/opfs.js";

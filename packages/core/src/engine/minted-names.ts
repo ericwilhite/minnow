@@ -10,9 +10,14 @@
  *
  * A0 replaces these names with structural ids; until then this function is the single seam.
  */
+import { NUL } from "../display-names.js";
+
+export { displayNames, NUL } from "../display-names.js";
+
 /**
  * Whether next/'s spellings are on: query.ts `compileWithDeclaredTypes` sets it, so this module
- * imports nothing and next/'s storage catalog can mint without loading the SQL front end.
+ * imports only the `display-names.ts` leaf and next/'s storage catalog can mint without loading
+ * the SQL front end.
  */
 let nativeNames = false;
 
@@ -23,9 +28,6 @@ export function setNativeNames(on: boolean): void {
 function declaredTypesActive(): boolean {
   return nativeNames;
 }
-
-/** The character no SQL text next/ accepts holds. */
-export const NUL = "\u0000";
 
 /** Each kind of minted name, with the 0.x spelling of those the 0.x engine also makes. */
 const LEGACY = {
@@ -141,14 +143,4 @@ export function qualifiedOutput(alias: string, name: string): string {
 /** Whether `name` is one the engine made (any NUL-prefixed name, the 0.x hidden ones too). */
 export function isMinted(name: string): boolean {
   return name.startsWith(NUL);
-}
-
-/**
- * `text` with each minted name rendered readably, as `(kind parts)`, for a message a user reads.
- * A user's own names are left as they are.
- */
-const MINTED = new RegExp(`${NUL}([^${NUL}]*)${NUL}?`, "gu");
-
-export function displayNames(text: string): string {
-  return text.includes(NUL) ? text.replace(MINTED, "($1)") : text;
 }

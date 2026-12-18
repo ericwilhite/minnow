@@ -20,7 +20,7 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { classifyError, type ErrorClassification } from "./classify-error.js";
 import { ProtocolClient } from "./client.js";
 import { MinnowDatabase } from "./database.js";
-import { openNativeOwner } from "./native-boot.js";
+import { openOwner } from "./native-boot.js";
 import { decodeResult } from "./result.js";
 import {
   CancelledError,
@@ -70,7 +70,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -81,7 +81,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -92,7 +92,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -103,7 +103,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: "40003",
+          sqlState: "40003",
         },
       ],
       [
@@ -114,7 +114,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -125,7 +125,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -136,7 +136,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -147,7 +147,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: true,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -158,7 +158,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -169,7 +169,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
       [
@@ -180,7 +180,7 @@ describe("1.0 classifyError()", () => {
           retryable: false,
           mayHavePublished: true,
           connectionUsable: false,
-          sqlstate: null,
+          sqlState: null,
         },
       ],
     ];
@@ -198,7 +198,7 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(wireRoundTrip(sessionNone))).toEqual(classifyError(sessionNone));
 
@@ -208,7 +208,7 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(wireRoundTrip(unreachableNone))).toEqual(classifyError(unreachableNone));
 
@@ -218,7 +218,7 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     for (const malformed of [
       { name: "OwnerUnreachableError" },
@@ -232,7 +232,7 @@ describe("1.0 classifyError()", () => {
         mayHavePublished: true,
         connectionUsable:
           malformed.name === "SessionLostError" || malformed.code === "MINNOW_SESSION_LOST",
-        sqlstate: null,
+        sqlState: null,
       });
     }
   });
@@ -243,49 +243,49 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new DatabaseReplacedError())).toEqual({
       kind: "connection-lost",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new OwnershipLostError(3))).toEqual({
       kind: "connection-lost",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new ProtocolError("bad frame"))).toEqual({
       kind: "connection-lost",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new ConnectionRefusedError("steppingDown", 12))).toEqual({
       kind: "connection-lost",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new ConnectionRefusedError("superseded", 13))).toEqual({
       kind: "superseded",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new SupersededError(13))).toEqual({
       kind: "superseded",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
 
     // StoreLockedError matched by name or code (cross-realm / Lane 2 compatible).
@@ -294,14 +294,14 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError({ name: "Error", code: "MINNOW_STORE_LOCKED" })).toEqual({
       kind: "locked",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
 
     expect(classifyError(new LegacyDataError("indexeddb", "app"))).toEqual({
@@ -309,21 +309,21 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new LegacySnapshotError())).toEqual({
       kind: "legacy-data",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new StoreConflictError("app"))).toEqual({
       kind: "store-conflict",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
 
     for (const err of [
@@ -337,7 +337,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: false,
-        sqlstate: null,
+        sqlState: null,
       });
     }
     expect(classifyError(new SnapshotFormatError("bad archive"))).toEqual({
@@ -345,7 +345,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
     // A newer snapshot is refused like a damaged one (nothing changes, the connection stays
     // usable), under its own name and code, across the worker port too.
@@ -358,7 +358,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: true,
-        sqlstate: null,
+        sqlState: null,
       });
 
     for (const err of [
@@ -371,7 +371,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: true,
-        sqlstate: null,
+        sqlState: null,
       });
     }
 
@@ -381,7 +381,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: false,
-        sqlstate: null,
+        sqlState: null,
       });
     }
   });
@@ -392,28 +392,28 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "57014",
+      sqlState: "57014",
     });
     expect(classifyError(new QueryCancelledError())).toEqual({
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "57014",
+      sqlState: "57014",
     });
     expect(classifyError(new DOMException("aborted", "AbortError"))).toEqual({
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
     expect(classifyError(new DOMException("timed out", "TimeoutError"))).toEqual({
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
 
     expect(classifyError(new MemoryAdmissionError("op", 1024, 512))).toEqual({
@@ -421,21 +421,21 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "53200",
+      sqlState: "53200",
     });
     expect(classifyError(new TransactionIdleTimeoutError(30_000))).toEqual({
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "25P03",
+      sqlState: "25P03",
     });
     expect(classifyError(new SnapshotSourceChangedError())).toEqual({
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
 
     expect(classifyError(new ImportNotPublishedError({ cause: new StoreQuotaError() }))).toEqual({
@@ -443,7 +443,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "58030",
+      sqlState: "58030",
     });
     expect(
       classifyError(
@@ -457,7 +457,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate: "58030",
+      sqlState: "58030",
     });
 
     expect(classifyError(new RecordedFailureError("MINNOW_UNIQUE_VIOLATION"))).toEqual({
@@ -465,14 +465,14 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23505",
+      sqlState: "23505",
     });
     expect(classifyError(new RecordedFailureError("MINNOW_STORE_QUOTA"))).toEqual({
       kind: "quota",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
   });
 
@@ -482,7 +482,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23505",
+      sqlState: "23505",
     });
     expect(
       classifyError(new ForeignKeyViolationError(1, 2, "missingParent", new Uint8Array())),
@@ -491,28 +491,28 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23503",
+      sqlState: "23503",
     });
     expect(classifyError(new RestrictViolationError(1, 2, new Uint8Array()))).toEqual({
       kind: "constraint",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23001",
+      sqlState: "23001",
     });
     expect(classifyError(new NotNullViolationError(1, 2, 0))).toEqual({
       kind: "constraint",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23502",
+      sqlState: "23502",
     });
     expect(classifyError(new CheckViolationError(1, 2, 0))).toEqual({
       kind: "constraint",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "23514",
+      sqlState: "23514",
     });
 
     expect(classifyError(new PlanningError("serialization", "40001"))).toEqual({
@@ -520,42 +520,42 @@ describe("1.0 classifyError()", () => {
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "40001",
+      sqlState: "40001",
     });
     expect(classifyError({ name: "Error", sqlstate: "40p01" })).toEqual({
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "40P01",
+      sqlState: "40P01",
     });
     expect(classifyError({ name: "Error", sqlState: "57014" })).toEqual({
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "57014",
+      sqlState: "57014",
     });
     expect(classifyError({ name: "Error", sqlState: "53300" })).toEqual({
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "53300",
+      sqlState: "53300",
     });
     expect(classifyError(new PlanningError("column does not exist", "42703"))).toEqual({
       kind: "sql",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "42703",
+      sqlState: "42703",
     });
     expect(classifyError(new DivisionByZeroError())).toEqual({
       kind: "sql",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: "22012",
+      sqlState: "22012",
     });
 
     // Wrapper unwrapping.
@@ -567,7 +567,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
 
     // Cyclic cause chain terminates cleanly as unknown.
@@ -578,7 +578,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
 
     // Non-Error and unrecognized values.
@@ -588,7 +588,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: true,
-        sqlstate: null,
+        sqlState: null,
       });
     }
 
@@ -603,7 +603,7 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlstate: null,
+      sqlState: null,
     });
 
     // Hostile Proxy throwing on property access never throws from classifyError().
@@ -623,12 +623,12 @@ describe("1.0 classifyError()", () => {
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: null,
+      sqlState: null,
     });
   });
 
   it("classifies a sent in-flight write aborted by protocol.close() as mayHavePublished: true", async () => {
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const toOwner = new MessageChannel();
     const toClient = new MessageChannel();
     const protocol = new ProtocolClient();
@@ -718,7 +718,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: true,
         connectionUsable: false,
-        sqlstate: null,
+        sqlState: null,
       });
 
       // In-flight read still rejects with ClientClosedError (mayHavePublished: false).
@@ -734,7 +734,7 @@ describe("1.0 classifyError()", () => {
         retryable: false,
         mayHavePublished: false,
         connectionUsable: false,
-        sqlstate: null,
+        sqlState: null,
       });
 
       // Verify the write really did commit on the owner.

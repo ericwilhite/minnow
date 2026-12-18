@@ -2,14 +2,15 @@
  * Errors the executor's entry point raises (executor.ts). Kernel errors (division by zero,
  * overflow, invalid input…) follow the same shape: a stable `code` and PostgreSQL's SQLSTATE.
  */
+import { MinnowError } from "../../minnow-error.js";
 
 /** Base of every error the executor raises on purpose. */
-export class ExecutionError extends Error {
+export class ExecutionError extends MinnowError {
   constructor(
     message: string,
     readonly code: string,
     /** PostgreSQL's SQLSTATE for the condition. */
-    readonly sqlState: string,
+    override readonly sqlState: string,
     options?: ErrorOptions,
   ) {
     super(message, options);

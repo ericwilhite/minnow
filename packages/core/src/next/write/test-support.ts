@@ -323,7 +323,7 @@ export class Harness {
   }
 
   /** Abandons the write path as a crashed process does (no final header), leaving the store for
-   * any next opener (this harness, or `openNativeOwner` over `backend`). */
+   * any next opener (this harness, or `openOwner` over `backend`). */
   async abandon(): Promise<void> {
     await this.path.flush();
     WritePathImpl.abandonForCrash(this.path);

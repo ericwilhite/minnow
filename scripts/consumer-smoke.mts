@@ -257,6 +257,7 @@ try {
   console.log("Installed every tarball outside the workspace.");
 
   run(binary(consumerRoot, "tsc"), ["--project", "tsconfig.json"], consumerRoot);
+  run(binary(consumerRoot, "tsc"), ["--project", "tsconfig.worker.json"], consumerRoot);
   run(binary(consumerRoot, "tsc"), ["--project", "tsconfig.nodenext.json"], consumerRoot);
   console.log("Resolved every public entry point with Bundler and NodeNext TypeScript consumers.");
 

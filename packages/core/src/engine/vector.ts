@@ -8,7 +8,7 @@ import {
   MAX_TEMP_RUN_PAGE_BYTES,
   MAX_TEMP_RUN_PAGES_PER_BATCH,
 } from "../storage/types.js";
-import type { DatabaseRow } from "./database.js";
+import type { DatabaseRow } from "./batch-types.js";
 import { throwIfAborted } from "./cancellation.js";
 import { maybeYieldToEventLoop } from "../work-slicer.js";
 import type {

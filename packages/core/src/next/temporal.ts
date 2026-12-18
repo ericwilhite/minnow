@@ -13,6 +13,7 @@
  * Years are astronomical in ISO text (0000 is 1 BC, −0001 is 2 BC) and PostgreSQL-style ("BC")
  * in DATE text. Calendar is proleptic Gregorian, as in PostgreSQL.
  */
+import { markMinnowError, type MinnowError } from "../minnow-error.js";
 import { dateMilliseconds } from "../date-value.js";
 import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, MICROS_PER_DAY } from "./types.js";
 
@@ -86,7 +87,14 @@ export function formatDate(days: number): string {
 }
 
 /** Malformed datetime text, distinct from fields or values outside their valid range. */
-export class DatetimeSyntaxError extends RangeError {
+export class DatetimeSyntaxError extends RangeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
+  readonly code = "MINNOW_DATETIME_SYNTAX";
+  /** PostgreSQL's invalid_datetime_format. */
+  readonly sqlState = "22007";
+  override readonly name = "DatetimeSyntaxError";
   constructor(type: "date" | "timestamp" | "timestamp with time zone" | "interval", text: string) {
     // PostgreSQL quotes the UTF-8 it received. Unicode mode matches lone surrogates only.
     super(`invalid input syntax for type ${type}: "${text.replace(/\p{Surrogate}/gu, "\uFFFD")}"`);

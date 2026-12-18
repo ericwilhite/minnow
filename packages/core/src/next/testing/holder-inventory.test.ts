@@ -29,7 +29,7 @@ import {
 } from "../memory/holder-reports.test-support.js";
 import { createLowerer } from "../lower/create.js";
 import { migrateCatalog } from "../owner/catalog-migration.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { openNativeOwnerEngine } from "../owner/native.js";
 import { NativeRootCredits } from "../owner/native-root-credits.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
@@ -488,7 +488,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
 
   async "shared scratch control"() {
     const seen = recordHolders();
-    const owner = await openNativeOwner({
+    const owner = await openOwner({
       backend: new SimBackend(new SimDisk()),
       memoryLimitBytes: 64 << 20,
     });

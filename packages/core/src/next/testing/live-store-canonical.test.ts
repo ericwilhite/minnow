@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_STORE_CANONICAL_REACH } from "../../testing/reach.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { MetadataClient } from "./live-store-result.test-support.js";
 for (const seed of seedsFor("next-live-store-canonical", [8910, 8911]))
   it(`isolates canonical values from adapter mutation seed=${String(seed)}`, async () => {
@@ -66,7 +66,7 @@ for (const seed of seedsFor("next-live-store-canonical", [8910, 8911]))
               catalogVersion: 1,
             },
           });
-          const store = new NativeLiveStore<{ id: number; v: number | Uint8Array }>(
+          const store = new LiveStore<{ id: number; v: number | Uint8Array }>(
             client,
             "SELECT id,v",
             [],
