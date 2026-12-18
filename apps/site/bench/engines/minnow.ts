@@ -153,49 +153,33 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
             context.report(`MinnowDatabase · ${entity.name}`, completedRows);
           }
         }
-        const measureStored = async (openDb: MinnowDatabase | null): Promise<number> => {
-          if (backend.storedBytes !== undefined) return backend.storedBytes(name);
-          if (openDb === null) return 0;
-          const stats = await openDb.storageStats();
+        // One close and one reopen, as SQLite's loader does (sqlite.ts). Stored bytes are
+        // measured on storage only after a close: an open database holds its OPFS sync handles
+        // exclusively, and close finishes a due log recycle, so "after a close" is the one state
+        // the table-data and total counts share. Table data is measured after the load's close;
+        // the reopened database builds the indexes, verifies what persisted, and closes for the
+        // total. A backend without a physical measure (memory) reads the open owner's accounting
+        // at the same two points instead.
+        const measureOpen = async (): Promise<number> => {
+          const stats = await database.storageStats();
           return stats.logBytes + (stats.retainedBytes ?? 0);
         };
-        let preIndexBytes: number | null = null;
-        if (record.secondaryIndexes === "foreign-keys") {
-          // Close before measuring pre-index bytes so the split between table data and secondary
-          // indexes uses the same physical on-disk byte accounting as the final `storedBytes`.
-          if (backend.storedBytes !== undefined) {
-            await database.close();
-            preIndexBytes = await measureStored(null);
-            store = await backend.openBackend(record);
-            database = await MinnowDatabase.open({
-              backend: store,
-              durability: record.durability,
-            });
-          } else {
-            preIndexBytes = await measureStored(database);
-          }
-          indexMs = await createSecondaryIndexes(entities, (sql) => database.execute(sql));
-        } else {
-          indexMs = 0;
-        }
-        const fallbackStoredBytes =
-          backend.storedBytes === undefined ? await measureStored(database) : 0;
+        const physical = backend.storedBytes?.bind(backend);
+        const reopen = async () => {
+          store = await backend.openBackend(record);
+          database = await MinnowDatabase.open({
+            backend: store,
+            durability: record.durability,
+          });
+        };
+        const openDataBytes = physical === undefined ? await measureOpen() : 0;
         await database.close();
-
-        const storedBytes =
-          backend.storedBytes !== undefined ? await measureStored(null) : fallbackStoredBytes;
-        dataStoredBytes =
-          record.secondaryIndexes === "foreign-keys" ? (preIndexBytes ?? storedBytes) : storedBytes;
-        indexStoredBytes =
+        dataStoredBytes = physical === undefined ? openDataBytes : await physical(name);
+        await reopen();
+        indexMs =
           record.secondaryIndexes === "foreign-keys"
-            ? Math.max(0, storedBytes - dataStoredBytes)
+            ? await createSecondaryIndexes(entities, (sql) => database.execute(sql))
             : 0;
-
-        store = await backend.openBackend(record);
-        database = await MinnowDatabase.open({
-          backend: store,
-          durability: record.durability,
-        });
         const orderRows =
           entities.find((entity) => entity.name === "orders")?.rows(record.scale) ?? 0;
         const counted = await database.query("SELECT COUNT(*) AS row_count FROM orders");
@@ -205,6 +189,16 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
             `MinnowDatabase verification failed: expected ${String(orderRows)} orders, found ${String(found)}`,
           );
         }
+        // Without secondary indexes the reopened database only read, so the total is the data.
+        const indexed = record.secondaryIndexes === "foreign-keys";
+        const openStoredBytes = indexed && physical === undefined ? await measureOpen() : 0;
+        await database.close();
+        const storedBytes = !indexed
+          ? dataStoredBytes
+          : physical === undefined
+            ? openStoredBytes
+            : await physical(name);
+        indexStoredBytes = Math.max(0, storedBytes - dataStoredBytes);
         return {
           engine: backend.id,
           status: "ready",
@@ -376,10 +370,14 @@ export const minnowDriver: EngineDriver = createMinnowDriver({
   id: "minnow",
   persistence: "IndexedDB · 1.0 WAL + columnar extents",
   openBackend: async (record) => {
-    const chosen = await chooseBackend(datasetStorageName(record, "minnow"), {
-      navigator: { locks: globalThis.navigator.locks },
-      indexedDB: globalThis.indexedDB,
-    });
+    // The dataset's durability reaches IndexedDB's barrier transactions too: left out, they
+    // stay `"strict"` (a full platform flush per barrier) under a relaxed dataset.
+    const chosen = await chooseBackend(
+      datasetStorageName(record, "minnow"),
+      { navigator: { locks: globalThis.navigator.locks }, indexedDB: globalThis.indexedDB },
+      undefined,
+      { indexeddb: { durability: record.durability } },
+    );
     if (chosen.kind !== "indexeddb") {
       throw new Error("IndexedDB storage is not available in this browser.");
     }

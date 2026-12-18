@@ -23,6 +23,7 @@ import {
   type WebLocksLike,
 } from "./opfs.js";
 import { SimDisk, SimLocks, SimulatedCrash } from "./sim-disk.js";
+import { MemoryOpfs } from "../../testing/opfs-shim.js";
 
 /** An OPFS directory whose files are the simulated disk's (exclusive opens, crash model). */
 function simDirectory(
@@ -447,6 +448,86 @@ describe("OPFS StoreLockedError vs OwnerUnresponsiveError", () => {
     forbidGrowth = true;
     const second = await backend.acquire();
     expect(second.epoch).toBe(first.epoch + 1);
+    await second.release();
+  });
+});
+
+describe("OPFS acquisition I/O (mobile flash: every platform call is a round trip)", () => {
+  /**
+   * A database directory over the OPFS shim (Blob snapshots, `NotFoundError`, exclusive sync
+   * handles) that counts `getFile` snapshots and how many `createSyncAccessHandle` calls are in
+   * flight at once, and can fail chosen opens.
+   */
+  const instrumented = async (fail: (name: string) => Error | null = () => null) => {
+    const shim = new MemoryOpfs();
+    const namespace = await shim.root.getDirectoryHandle("minnow-core", { create: true });
+    const dir = await namespace.getDirectoryHandle("db", { create: true });
+    const stats = { getFile: 0, inFlight: 0, maxInFlight: 0 };
+    const directory: OpfsDirectoryLike = {
+      keys: () => (dir as unknown as { keys(): AsyncIterableIterator<string> }).keys(),
+      getFileHandle: async (name, options) => {
+        const handle = await dir.getFileHandle(name, options);
+        return {
+          getFile: async () => {
+            stats.getFile++;
+            return handle.getFile();
+          },
+          createSyncAccessHandle: async () => {
+            stats.inFlight++;
+            stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
+            try {
+              // A platform round trip: every sibling open started meanwhile overlaps this one.
+              await new Promise<void>((resolve) => {
+                setTimeout(resolve, 1);
+              });
+              const failure = fail(name);
+              if (failure !== null) throw failure;
+              return await handle.createSyncAccessHandle();
+            } finally {
+              stats.inFlight--;
+            }
+          },
+        };
+      },
+    };
+    const backend = createOpfsBackend({ directory, name: "db", locks: new SimLocks() });
+    return { backend, stats };
+  };
+
+  it("reopens with one Blob snapshot per checked file and the sync handles opened together", async () => {
+    const { backend, stats } = await instrumented();
+    const first = await backend.acquire();
+    await first.release();
+    stats.getFile = 0;
+    stats.maxInFlight = 0;
+    const second = await backend.acquire();
+    expect(second.epoch).toBe(first.epoch + 1);
+    // root-0, root-1, log, epoch and data, each read once: one pre-fence inspection, not two
+    // (which also re-read epoch and every unused-check file: 18 snapshots).
+    expect(stats.getFile).toBe(5);
+    // All nine existing files' handles in flight together, not one after another.
+    expect(stats.maxInFlight).toBe(9);
+    await second.release();
+  });
+
+  it("a failed open closes every handle that opened beside it, and throws the first in file order", async () => {
+    let failing: ReadonlySet<string> = new Set();
+    const { backend } = await instrumented((name) =>
+      failing.has(name) ? new Error(`open ${name} failed`) : null,
+    );
+    // Fresh store: the missing files' creation fails part-way.
+    failing = new Set(["spill-meta"]);
+    await expect(backend.acquire({ timeoutMs: 200 })).rejects.toThrow("open spill-meta failed");
+    failing = new Set();
+    const first = await backend.acquire({ timeoutMs: 200 });
+    await first.release();
+    // Existing store: two opens fail; the one a sequential open meets first is the one thrown.
+    failing = new Set(["space-meta", "data"]);
+    await expect(backend.acquire({ timeoutMs: 200 })).rejects.toThrow("open data failed");
+    failing = new Set();
+    // A leaked handle would keep its file busy until this short timeout.
+    const second = await backend.acquire({ timeoutMs: 200 });
+    expect(second.epoch).toBeGreaterThan(first.epoch);
     await second.release();
   });
 });

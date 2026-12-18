@@ -19,12 +19,13 @@
  *
  * ## Acquisition (`storage/fence.ts` `acquireFenced`)
  * 1. The identity-specific Web Lock (`owner-identity.ts`) (`navigator.locks`, adapted to `LockManagerLike`).
- * 2. Every file's sync handle, opened in a fixed order with bounded retry: the lock frees
- *    2 ms–2 s before a dead owner's handles. Read-only root/log/epoch snapshots reject
- *    unsupported headers before file creation; the root minimum-reader barrier is rechecked
- *    under the handles before the epoch advances. Busy is `NoModificationAllowedError` (Chromium,
- *    Firefox) or `InvalidStateError` (WebKit). Handles opened before a busy one are closed before
- *    the retry. `mode` is not passed: Firefox and WebKit ignore it and Chromium's non-default
+ * 2. Every file's sync handle, opened together (one platform round trip each, so not in
+ *    sequence) with bounded retry: the lock frees 2 ms–2 s before a dead owner's handles.
+ *    Read-only root/log/epoch snapshots (one parallel pass) reject unsupported headers before
+ *    file creation; the root minimum-reader barrier is rechecked under the handles before the
+ *    epoch advances. Busy is `NoModificationAllowedError` (Chromium, Firefox) or
+ *    `InvalidStateError` (WebKit). Handles that opened beside a busy one are closed before the
+ *    retry. `mode` is not passed: Firefox and WebKit ignore it and Chromium's non-default
  *    modes do not exclude.
  * 3. On lock loss (`AbortError` on the held request) the lease closes every handle at once: the
  *    handle, not the lock, is what stops a hung owner.
@@ -455,52 +456,115 @@ async function existingUnused(directory: OpfsDirectoryLike): Promise<boolean> {
   return true;
 }
 
-/** Native Blob snapshots read only bounded root/header bytes before missing files are created.
- * Payload roots stay opaque to storage; taking the owner fence still precedes semantic replay.
+/**
+ * One read-only Blob snapshot of a store file: its size and the bounded root/header bytes the
+ * pre-fence checks read. `null` for a missing file; `"raw"` for a trusted storage-kit adapter
+ * handle without `getFile`.
  */
-async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void> {
+type FileSnapshot =
+  | null
+  | "raw"
+  | { readonly size: number; readonly root: Uint8Array | null; readonly slots: Uint8Array[] };
+
+/** The files a pre-fence inspection reads, in the order their checks run. */
+const SNAPSHOT_FILES = ["root-0", "root-1", "log", "epoch", "data"] as const;
+
+async function snapshotFile(
+  directory: OpfsDirectoryLike,
+  name: (typeof SNAPSHOT_FILES)[number],
+): Promise<FileSnapshot> {
+  let handle: OpfsFileHandleLike;
+  try {
+    handle = await directory.getFileHandle(name, { create: false });
+  } catch (error) {
+    if (errorName(error) === "NotFoundError") return null;
+    throw error;
+  }
+  if (handle.getFile === undefined) return "raw";
+  const file = await handle.getFile();
+  const slices = (step: number, length: number): Promise<Uint8Array[]> =>
+    Promise.all(
+      [0, 1].map(
+        async (slot) =>
+          new Uint8Array(await file.slice(slot * step, slot * step + length).arrayBuffer()),
+      ),
+    );
+  switch (name) {
+    case "root-0":
+    case "root-1":
+      return {
+        size: file.size,
+        root:
+          file.size === 0 || file.size > ROOT_SLOT_MAX_BYTES
+            ? null
+            : new Uint8Array(await file.arrayBuffer()),
+        slots: [],
+      };
+    case "epoch":
+      return {
+        size: file.size,
+        root: null,
+        slots: await slices(EPOCH_SLOT_BYTES, OWNER_IDENTITY_BYTES),
+      };
+    case "log":
+      return {
+        size: file.size,
+        root: null,
+        slots: await slices(LOG_HEADER_SLOT_BYTES, LOG_HEADER_SLOT_BYTES),
+      };
+    case "data":
+      return { size: file.size, root: null, slots: [] };
+  }
+}
+
+/**
+ * The pre-fence inspection: native Blob snapshots read only bounded root/header bytes before
+ * missing files are created, then the durable owner identity. Every file is snapshotted once and
+ * in parallel (each `getFile` is a platform round trip, slow on mobile flash); the checks then run
+ * in the order a sequential read would have failed them. Payload roots stay opaque to storage;
+ * taking the owner fence still precedes semantic replay.
+ */
+async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIdentity> {
+  const settled = await Promise.allSettled(
+    SNAPSHOT_FILES.map((name) => snapshotFile(directory, name)),
+  );
+  const snapshots = new Map<string, FileSnapshot>();
+  for (const [index, name] of SNAPSHOT_FILES.entries()) {
+    const result = settled[index];
+    if (result === undefined) continue;
+    if (result.status === "rejected") {
+      // `data` is read only for an existing epoch's unused check, after the format checks.
+      if (name === "data") continue;
+      throw result.reason;
+    }
+    snapshots.set(name, result.value);
+  }
   let oversizedRoot = false;
   let validRoots = 0;
   let nonEmptyInvalidRoots = 0;
   let logHasData = false;
-  for (const name of ["root-0", "root-1", "log", "epoch"]) {
-    let handle: OpfsFileHandleLike;
-    try {
-      handle = await directory.getFileHandle(name, { create: false });
-    } catch (error) {
-      if (errorName(error) === "NotFoundError") continue;
-      throw error;
-    }
-    if (handle.getFile === undefined) continue; // Trusted raw storage-kit adapters.
-    const file = await handle.getFile();
-    if (name.startsWith("root-")) {
-      if (file.size > ROOT_SLOT_MAX_BYTES) {
+  for (const name of ["root-0", "root-1", "log", "epoch"] as const) {
+    const snapshot = snapshots.get(name) ?? null;
+    if (snapshot === null || snapshot === "raw") continue; // Raw: trusted storage-kit adapters.
+    if (name === "root-0" || name === "root-1") {
+      if (snapshot.size > ROOT_SLOT_MAX_BYTES) {
         oversizedRoot = true;
         nonEmptyInvalidRoots++;
         continue;
       }
-      if (file.size === 0) continue;
-      if (decodeRootSlot(new Uint8Array(await file.arrayBuffer()), true) !== null) validRoots++;
+      if (snapshot.root === null) continue;
+      if (decodeRootSlot(snapshot.root, true) !== null) validRoots++;
       else nonEmptyInvalidRoots++;
     } else if (name === "epoch") {
-      for (const slot of [0, 1]) {
-        const start = slot * EPOCH_SLOT_BYTES;
-        const bytes = new Uint8Array(
-          await file.slice(start, start + OWNER_IDENTITY_BYTES).arrayBuffer(),
-        );
-        decodeOwnerIdentity(bytes);
-      }
+      for (const bytes of snapshot.slots) decodeOwnerIdentity(bytes);
     } else {
-      const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
-      for (const slot of [0, 1] as const) {
-        const start = slot * LOG_HEADER_SLOT_BYTES;
-        logSlots[slot] = new Uint8Array(
-          await file.slice(start, start + LOG_HEADER_SLOT_BYTES).arrayBuffer(),
-        );
-      }
+      const logSlots: [Uint8Array | null, Uint8Array | null] = [
+        snapshot.slots[0] ?? null,
+        snapshot.slots[1] ?? null,
+      ];
       checkLogHeaderSlots(logSlots);
       if (
-        file.size > 2 * LOG_HEADER_SLOT_BYTES ||
+        snapshot.size > 2 * LOG_HEADER_SLOT_BYTES ||
         logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
       )
         logHasData = true;
@@ -512,6 +576,66 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
     if (nonEmptyInvalidRoots > 0 && logHasData)
       throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
+  const epoch = snapshots.get("epoch") ?? null;
+  if (epoch === null) return EMPTY_IDENTITY;
+  const dataResult = settled[SNAPSHOT_FILES.indexOf("data")];
+  if (dataResult?.status === "rejected") throw dataResult.reason;
+  const used = ["log", "data", "root-0", "root-1"].map((name) =>
+    name === "data"
+      ? dataResult?.status === "fulfilled"
+        ? dataResult.value
+        : null
+      : (snapshots.get(name) ?? null),
+  );
+  const unused = used.some((snapshot) => snapshot === "raw")
+    ? await existingUnused(directory)
+    : used.every((snapshot) => snapshot === null || (snapshot !== "raw" && snapshot.size === 0));
+  if (epoch !== "raw") {
+    return chooseIdentity(
+      epoch.slots.map((bytes) => decodeOwnerIdentity(bytes)),
+      unused,
+    ).identity;
+  }
+  const file = await (
+    await directory.getFileHandle("epoch", { create: false })
+  ).createSyncAccessHandle();
+  try {
+    return readIdentity(file, unused).identity;
+  } finally {
+    closeAll([file]);
+  }
+}
+
+/**
+ * Opens one sync handle per name, all at once: each `getFileHandle` + `createSyncAccessHandle` is
+ * a platform round trip (0.2–12 ms, more on mobile flash), and opening nine in sequence put their
+ * sum on every acquisition. Every handle that opens is pushed onto `handles` before any failure is
+ * rethrown, so the caller's cleanup closes it (a leaked handle blocks every later owner); the
+ * failure thrown is the first in `names` order, the one a sequential open would have met. Without
+ * `create`, a missing file is `null`.
+ */
+async function openHandles(
+  directory: OpfsDirectoryLike,
+  names: readonly string[],
+  create: boolean,
+  handles: SyncFile[],
+): Promise<Array<SyncFile | null>> {
+  const settled = await Promise.allSettled(
+    names.map(async (name): Promise<SyncFile | null> => {
+      let file: OpfsFileHandleLike;
+      try {
+        file = await directory.getFileHandle(name, { create });
+      } catch (error) {
+        if (!create && errorName(error) === "NotFoundError") return null;
+        throw error;
+      }
+      return file.createSyncAccessHandle();
+    }),
+  );
+  for (const result of settled)
+    if (result.status === "fulfilled" && result.value !== null) handles.push(result.value);
+  for (const result of settled) if (result.status === "rejected") throw result.reason;
+  return settled.map((result) => (result.status === "fulfilled" ? result.value : null));
 }
 
 /**
@@ -525,26 +649,26 @@ async function openFiles(
   next: OwnerIdentity,
   beforeMutation: () => void,
 ): Promise<OpenFiles> {
-  await refuseLegacyOpfs(directory, location, OPFS_FILE_NAMES);
   const handles: SyncFile[] = [];
   try {
+    // Own and validate existing files BEFORE creating missing files. A departing owner may
+    // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
+    // The legacy walk and the existing files' handles run together: both only read, and every
+    // handle that opened is closed below if either fails.
+    const [legacy, opened] = await Promise.allSettled([
+      refuseLegacyOpfs(directory, location, OPFS_FILE_NAMES),
+      openHandles(directory, OPFS_FILE_NAMES, false, handles),
+    ]);
+    if (legacy.status === "rejected") throw legacy.reason;
+    if (opened.status === "rejected") throw opened.reason;
     const existing = new Map<string, SyncFile>();
     let oversizedRoot = false;
     let validRoots = 0;
     let nonEmptyInvalidRoots = 0;
     let logHasData = false;
-    // Own and validate existing files BEFORE creating missing files. A departing owner may
-    // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
-    for (const name of OPFS_FILE_NAMES) {
-      let file: OpfsFileHandleLike;
-      try {
-        file = await directory.getFileHandle(name, { create: false });
-      } catch (error) {
-        if (errorName(error) === "NotFoundError") continue;
-        throw error;
-      }
-      const handle = await file.createSyncAccessHandle();
-      handles.push(handle);
+    for (const [index, name] of OPFS_FILE_NAMES.entries()) {
+      const handle = opened.value[index];
+      if (handle == null) continue;
       existing.set(name, handle);
       if (name.startsWith("root-")) {
         const length = handle.getSize();
@@ -611,16 +735,17 @@ async function openFiles(
     const mappedEpoch = new QuotaMappedFile(epochFile, () => false);
     if (epochFile.getSize() === 0) mappedEpoch.truncate(2 * EPOCH_SLOT_BYTES);
     writeIdentity(mappedEpoch, expected, next, unused);
-    const ordered: SyncFile[] = [];
-    for (const name of OPFS_FILE_NAMES) {
-      let handle = existing.get(name);
-      if (handle === undefined) {
-        const file = await directory.getFileHandle(name, { create: true });
-        handle = await file.createSyncAccessHandle();
-        handles.push(handle);
-      }
-      ordered.push(handle);
+    const missing = OPFS_FILE_NAMES.filter((name) => !existing.has(name));
+    const created = await openHandles(directory, missing, true, handles);
+    for (const [index, name] of missing.entries()) {
+      const handle = created[index];
+      if (handle != null) existing.set(name, handle);
     }
+    const ordered = OPFS_FILE_NAMES.map((name) => {
+      const handle = existing.get(name);
+      if (handle === undefined) throw new Error(`OPFS file "${name}" did not open`);
+      return handle;
+    });
     const [log, data, root0, root1, scratch, , metadata, metadataIndex, spillMetadata] =
       ordered as [
         SyncFile,
@@ -805,36 +930,14 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       const timeoutMs = acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
       const acquireDeadline = Date.now() + timeoutMs;
       const readInspect = async (): Promise<OwnerIdentity> => {
-        await refuseLegacyOpfs(options.directory, options.name, OPFS_FILE_NAMES);
-        await checkExistingFormats(options.directory);
-        let handle: OpfsFileHandleLike;
-        try {
-          handle = await options.directory.getFileHandle("epoch", { create: false });
-        } catch (error) {
-          if (errorName(error) === "NotFoundError") return EMPTY_IDENTITY;
-          throw error;
-        }
-        if (handle.getFile !== undefined) {
-          const blob = await handle.getFile();
-          const slots = await Promise.all(
-            [0, 1].map(async (slot) =>
-              decodeOwnerIdentity(
-                new Uint8Array(
-                  await blob
-                    .slice(slot * EPOCH_SLOT_BYTES, slot * EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES)
-                    .arrayBuffer(),
-                ),
-              ),
-            ),
-          );
-          return chooseIdentity(slots, await existingUnused(options.directory)).identity;
-        }
-        const file = await handle.createSyncAccessHandle();
-        try {
-          return readIdentity(file, await existingUnused(options.directory)).identity;
-        } finally {
-          closeAll([file]);
-        }
+        // Both only read; a legacy or foreign tree is still refused before any format error.
+        const [legacy, identity] = await Promise.allSettled([
+          refuseLegacyOpfs(options.directory, options.name, OPFS_FILE_NAMES),
+          inspectSnapshots(options.directory),
+        ]);
+        if (legacy.status === "rejected") throw legacy.reason;
+        if (identity.status === "rejected") throw identity.reason;
+        return identity.value;
       };
       let lastBusyError: unknown = null;
       const inspect = async (): Promise<OwnerIdentity> => {
@@ -880,7 +983,9 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
             };
             let delay = 1;
             for (;;) {
-              requireIdentity(await inspect(), expected);
+              // No Blob re-inspection before the first attempt: `openFiles` re-validates every
+              // format under the handles, and its epoch compare-and-swap refuses any identity but
+              // `expected` before anything is written. A busy attempt re-inspects below.
               beforeMutation();
               try {
                 const files = await openFiles(
