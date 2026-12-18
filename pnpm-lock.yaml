@@ -182,7 +182,7 @@ importers:
         specifier: ^0.5.1
         version: 0.5.1
       '@minnowdb/core':
-        specifier: '>=1.0.0-beta.2 <2.0.0'
+        specifier: '>=1.0.0-beta.3 <2.0.0'
         version: link:packages/core
       '@minnowdb/core-layout10':
         specifier: npm:@minnowdb/core@0.15.0
@@ -269,7 +269,7 @@ importers:
   apps/site:
     dependencies:
       '@minnowdb/core':
-        specifier: '>=1.0.0-beta.2 <2.0.0'
+        specifier: '>=1.0.0-beta.3 <2.0.0'
         version: link:../../packages/core
       '@minnowdb/devtools':
         specifier: '>=1.0.0-beta.1 <2.0.0'

@@ -1,6 +1,6 @@
 {
   "name": "minnow",
-  "version": "1.0.0-beta.2",
+  "version": "1.0.0-beta.3",
   "license": "MIT",
   "author": "Eric Wilhite",
   "repository": {
@@ -80,7 +80,7 @@
     "@electric-sql/pglite": "^0.5.5",
     "@eslint/js": "^10.0.1",
     "@js-temporal/polyfill": "^0.5.1",
-    "@minnowdb/core": ">=1.0.0-beta.2 <2.0.0",
+    "@minnowdb/core": ">=1.0.0-beta.3 <2.0.0",
     "@minnowdb/core-layout10": "npm:@minnowdb/core@0.15.0",
     "@minnowdb/core-layout12": "npm:@minnowdb/core@0.16.0",
     "@minnowdb/core-layout6": "npm:@minnowdb/core@0.10.0",

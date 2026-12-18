@@ -7,6 +7,36 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## 1.0.0-beta.3 — December 18, 2026
+
+Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.3`.
+
+Install with `npm install @minnowdb/core@beta` while 1.0 is in beta (`latest` stays on `0.x` until
+`1.0.0` GA).
+
+- **Bulk index backfill & `KeyDelta` build acceleration (`@minnowdb/core`):** Added projected
+  segment scanning for `CREATE INDEX` backfills (reading only indexed columns with single-open
+  durable `ChunkReader` reuse, zero-copy memtable chunks, and contiguous row-id ranges) and
+  bulk-ordered `KeyDelta` construction with sorted leaf packing (`OrderedEntries.appendSortedBatch`)
+  and exact OOM cleanup—cutting secondary index build time by up to 4.3× at 10× scale.
+- **Fast point/batch updates & O(1) `MarkTable` deletion tracking (`@minnowdb/core`):** Added O(1)
+  deletion-range counts and zero-generator collectors in `MarkTable`, word-at-a-time live-row
+  scanning with SWAR popcount, single-pass unique resident index probing in `ViewIndex`, dead
+  segment skipping in `MemoryScan`, and join-free primary-key `keyLookup` execution for small
+  `db.update()` / `db.delete()` batches—cutting `Update 1 row` and `Update 100 rows` latency by
+  2.3×–3.0×.
+- **Smoother multi-table flushes & write-session close hygiene (`@minnowdb/core`):** Added
+  cooperative per-table yields during batched flush publication and drained overdue log recycles on
+  idle healthy `close()` for write sessions (while leaving read-only opens over crash tails
+  untouched), eliminating post-bulk-load reopen query stalls.
+- **Worker failover & window backpressure resiliency (`@minnowdb/core`):** Replaced hard
+  `WINDOW_FULL` rejections under heavy concurrent bursts with a local backpressure waiter queue and
+  reserved headroom for in-transaction statements, `COMMIT`/`ROLLBACK`, subscriptions, and cursors,
+  eliminating non-retryable client write errors during sudden owner worker crashes and failover.
+- **No stored-format changes from `1.0.0-beta.2`:** Databases written by `1.0.0-beta.1` or
+  `1.0.0-beta.2` open directly without migration. The 1.0 beta notice still applies until `1.0.0`
+  GA.
+
 ## 1.0.0-beta.2 — December 17, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.2`,
