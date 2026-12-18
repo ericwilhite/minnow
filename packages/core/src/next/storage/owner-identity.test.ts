@@ -132,6 +132,62 @@ it("refuses either future capability with the unsupported-format type", () => {
   }
 });
 
+/**
+ * A fence record's reader/writer capability outside the range this build opens (older or newer)
+ * is another version's format, checked before anything else in the record; counters and reserved
+ * bits are damage only under a supported capability.
+ */
+it("refuses an out-of-range capability as unsupported format and damage as corruption", () => {
+  const identity = {
+    epoch: 3,
+    generation: 4,
+    reader: DURABLE_READER_VERSION,
+    writer: DURABLE_WRITER_VERSION,
+  };
+  const sealed = (edit: (view: DataView) => void): Uint8Array => {
+    const bytes = encodeOwnerIdentity(identity),
+      view = new DataView(bytes.buffer);
+    edit(view);
+    view.setUint32(12, xxHash32(bytes, 0, 0, 12), true);
+    view.setUint32(36, xxHash32(bytes, 0, 0, 36), true);
+    return bytes;
+  };
+  const refusals = (bytes: Uint8Array) => [
+    () => decodeOwnerIdentity(bytes),
+    () => storedIdentity(bytes.slice().buffer),
+  ];
+  for (const offset of [24, 28]) {
+    const current = offset === 24 ? DURABLE_READER_VERSION : DURABLE_WRITER_VERSION;
+    for (const value of [0, 1, current - 1, current + 1, 0xffffffff]) {
+      for (const malformedCounters of [false, true]) {
+        const bytes = sealed((view) => {
+          view.setUint32(offset, value, true);
+          if (malformedCounters) view.setUint32(4, 0, true); // epoch 0
+        });
+        for (const refuse of refusals(bytes))
+          expect(refuse, `${String(offset)}=${String(value)}`).toThrow(
+            expect.objectContaining({
+              name: "DurableFormatError",
+              code: "MINNOW_FORMAT_UNSUPPORTED",
+            }),
+          );
+      }
+    }
+  }
+  for (const [what, edit] of [
+    ["epoch 0", (view: DataView) => view.setUint32(4, 0, true)],
+    ["generation below epoch", (view: DataView) => view.setUint32(16, 2, true)],
+    ["epoch high reserved bit", (view: DataView) => view.setUint32(8, 1 << 21, true)],
+    ["generation high reserved bit", (view: DataView) => view.setUint32(20, 1 << 21, true)],
+    ["reserved word", (view: DataView) => view.setUint32(32, 1, true)],
+  ] as const)
+    for (const refuse of refusals(sealed(edit))) expect(refuse, what).toThrow(StoreCorruptionError);
+  // A failed checksum is a torn slot (recoverable from its sibling), never a format statement.
+  const torn = encodeOwnerIdentity(identity);
+  new DataView(torn.buffer).setUint32(24, DURABLE_READER_VERSION + 1, true);
+  expect(decodeOwnerIdentity(torn)).toBeNull();
+});
+
 it("withExclusiveDeleteLock throws StoreLockedError when the database is open", async () => {
   const busyLocks = {
     request: async (

@@ -51,7 +51,7 @@ console.log(summary);
 
 ## How snapshot import behaves
 
-- **Atomic replacement:** Minnow validates every checksum, closed-set enum, `CHECK` constraint, and FTS index _before_ publishing. If the snapshot is truncated, corrupt, or invalid (`SnapshotFormatError`), or written by Minnow 0.x (`LegacySnapshotError`), the existing database stays completely untouched.
+- **Atomic replacement:** Minnow validates every checksum, closed-set enum, `CHECK` constraint, and FTS index _before_ publishing. If the snapshot is truncated, corrupt, or invalid (`SnapshotFormatError`), written by a newer Minnow (`SnapshotVersionError`), or written by Minnow 0.x (`LegacySnapshotError`), the existing database stays completely untouched.
 - **Exact publish outcome reporting:** If storage fails while publishing the replacement root, Minnow verifies which root is live and throws `ImportNotPublishedError` when the old database is proven intact, or `ImportOutcomeUnknownError` (`40003`) if the deciding read also failed (reconnect to read whichever database is live).
 - **Triggers don't fire during import:** Trigger definitions round-trip intact into the restored catalog without firing on imported rows, and fire normally on subsequent writes.
 - **Notifies other tabs cleanly:** Once a snapshot replaces the database, existing live queries and open transactions on other tabs receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your UI knows to refresh against the new dataset.

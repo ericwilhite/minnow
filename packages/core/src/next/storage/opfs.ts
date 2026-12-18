@@ -48,6 +48,7 @@ import {
   ROOT_SLOT_MAX_BYTES,
   DURABLE_READER_VERSION,
   DURABLE_WRITER_VERSION,
+  DurableFormatError,
 } from "../durable-format.js";
 import { decodeRootSlot } from "./root-slot.js";
 import { checkLogHeaderSlots } from "./durable-header.js";
@@ -94,7 +95,7 @@ import {
   type DeleteLockManagerLike,
   type OwnerIdentity,
 } from "./owner-identity.js";
-import { refuseLegacyOpfs } from "./legacy-data.js";
+import { LegacyDataError, scanOpfsEntries } from "./legacy-data.js";
 import { FileScratch, FileStoreSession, type FileSet } from "./file-store.js";
 
 /** `FileSystemFileHandle`, as far as the backend uses it. */
@@ -136,6 +137,62 @@ export const OPFS_FILE_NAMES = [
 
 const errorName = (error: unknown): string =>
   typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
+
+/**
+ * Runs every format check of a preflight even after one finds damage: a checksummed header from
+ * another Minnow version anywhere outranks damage found earlier, so `DurableFormatError` is
+ * thrown at once and the first other failure only by `finish`.
+ */
+class FormatChecks {
+  #failed = false;
+  #failure: unknown = undefined;
+  run(check: () => void): void {
+    try {
+      check();
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+  fail(error: unknown): void {
+    if (error instanceof DurableFormatError) throw error;
+    if (this.#failed) return;
+    this.#failed = true;
+    this.#failure = error;
+  }
+  finish(): void {
+    if (this.#failed) throw this.#failure;
+  }
+}
+
+/**
+ * The refusal order of an OPFS store, pre-lock and in-lock alike:
+ * 1. 0.x data (`LegacyDataError`), found by the directory walk;
+ * 2. a format from another Minnow version (`DurableFormatError`) in `epoch`, `root-0`, `root-1` or
+ *    `log`, even beside files this build does not know, which a newer build may have added;
+ * 3. an entry this build does not know, or a native name that is a directory
+ *    (`StoreCorruptionError`), then any other failure of the format checks.
+ */
+function orderRefusals<T>(
+  entries: PromiseSettledResult<StoreCorruptionError | null>,
+  checked: PromiseSettledResult<T>,
+): T {
+  if (entries.status === "rejected" && entries.reason instanceof LegacyDataError)
+    throw entries.reason;
+  if (checked.status === "rejected" && checked.reason instanceof DurableFormatError)
+    throw checked.reason;
+  if (entries.status === "rejected") throw entries.reason;
+  if (entries.value !== null) throw entries.value;
+  if (checked.status === "rejected") throw checked.reason;
+  return checked.value;
+}
+
+function settle<T>(check: () => T): PromiseSettledResult<T> {
+  try {
+    return { status: "fulfilled", value: check() };
+  } catch (reason) {
+    return { status: "rejected", reason };
+  }
+}
 
 /**
  * A sync handle whose quota signals become `StoreQuotaError`: `QuotaExceededError` from a write
@@ -529,51 +586,56 @@ async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIden
     SNAPSHOT_FILES.map((name) => snapshotFile(directory, name)),
   );
   const snapshots = new Map<string, FileSnapshot>();
+  const checks = new FormatChecks();
   for (const [index, name] of SNAPSHOT_FILES.entries()) {
     const result = settled[index];
     if (result === undefined) continue;
     if (result.status === "rejected") {
       // `data` is read only for an existing epoch's unused check, after the format checks.
       if (name === "data") continue;
-      throw result.reason;
+      checks.fail(result.reason); // A readable sibling's newer format still outranks it.
+      continue;
     }
     snapshots.set(name, result.value);
   }
-  let oversizedRoot = false;
-  let validRoots = 0;
-  let nonEmptyInvalidRoots = 0;
-  let logHasData = false;
+  // An object, not locals: the checks below update it from inside `checks.run` closures.
+  const seen = { oversizedRoot: false, validRoots: 0, nonEmptyInvalidRoots: 0, logHasData: false };
   for (const name of ["root-0", "root-1", "log", "epoch"] as const) {
     const snapshot = snapshots.get(name) ?? null;
     if (snapshot === null || snapshot === "raw") continue; // Raw: trusted storage-kit adapters.
-    if (name === "root-0" || name === "root-1") {
-      if (snapshot.size > ROOT_SLOT_MAX_BYTES) {
-        oversizedRoot = true;
-        nonEmptyInvalidRoots++;
-        continue;
+    checks.run(() => {
+      if (name === "root-0" || name === "root-1") {
+        if (snapshot.size > ROOT_SLOT_MAX_BYTES) {
+          seen.oversizedRoot = true;
+          seen.nonEmptyInvalidRoots++;
+          return;
+        }
+        if (snapshot.root === null) return;
+        if (decodeRootSlot(snapshot.root, true) !== null) seen.validRoots++;
+        else seen.nonEmptyInvalidRoots++;
+      } else if (name === "epoch") {
+        // Both slots: a newer identity in the second outranks damage in the first.
+        for (const bytes of snapshot.slots) checks.run(() => decodeOwnerIdentity(bytes));
+      } else {
+        const logSlots: [Uint8Array | null, Uint8Array | null] = [
+          snapshot.slots[0] ?? null,
+          snapshot.slots[1] ?? null,
+        ];
+        checkLogHeaderSlots(logSlots);
+        if (
+          snapshot.size > 2 * LOG_HEADER_SLOT_BYTES ||
+          logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
+        )
+          seen.logHasData = true;
       }
-      if (snapshot.root === null) continue;
-      if (decodeRootSlot(snapshot.root, true) !== null) validRoots++;
-      else nonEmptyInvalidRoots++;
-    } else if (name === "epoch") {
-      for (const bytes of snapshot.slots) decodeOwnerIdentity(bytes);
-    } else {
-      const logSlots: [Uint8Array | null, Uint8Array | null] = [
-        snapshot.slots[0] ?? null,
-        snapshot.slots[1] ?? null,
-      ];
-      checkLogHeaderSlots(logSlots);
-      if (
-        snapshot.size > 2 * LOG_HEADER_SLOT_BYTES ||
-        logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
-      )
-        logHasData = true;
-    }
+    });
   }
-  if (validRoots === 0) {
-    if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
-    if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
-    if (nonEmptyInvalidRoots > 0 && logHasData)
+  checks.finish();
+  if (seen.validRoots === 0) {
+    if (seen.oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+    if (seen.nonEmptyInvalidRoots === 2)
+      throw new StoreCorruptionError("Both root slots are corrupt");
+    if (seen.nonEmptyInvalidRoots > 0 && seen.logHasData)
       throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
   const epoch = snapshots.get("epoch") ?? null;
@@ -639,56 +701,41 @@ async function openHandles(
 }
 
 /**
- * Opens every file's handle in parallel and advances the epoch; on any failure closes every handle
- * it opened, then throws (quota failures as `StoreQuotaError`), so a retry finds the files free.
+ * The in-lock format checks over the existing files' own handles (the same checks, in the same
+ * precedence, as `inspectSnapshots`); returns the existing files by name.
  */
-async function openFiles(
-  directory: OpfsDirectoryLike,
-  location: string,
-  expected: OwnerIdentity,
-  next: OwnerIdentity,
-  beforeMutation: () => void,
-): Promise<OpenFiles> {
-  const handles: SyncFile[] = [];
-  try {
-    // Own and validate existing files BEFORE creating missing files. A departing owner may
-    // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
-    // The legacy walk and the existing files' handles run together: both only read, and every
-    // handle that opened is closed below if either fails.
-    const [legacy, opened] = await Promise.allSettled([
-      refuseLegacyOpfs(directory, location, OPFS_FILE_NAMES),
-      openHandles(directory, OPFS_FILE_NAMES, false, handles),
-    ]);
-    if (legacy.status === "rejected") throw legacy.reason;
-    if (opened.status === "rejected") throw opened.reason;
-    const existing = new Map<string, SyncFile>();
-    let oversizedRoot = false;
-    let validRoots = 0;
-    let nonEmptyInvalidRoots = 0;
-    let logHasData = false;
-    for (const [index, name] of OPFS_FILE_NAMES.entries()) {
-      const handle = opened.value[index];
-      if (handle == null) continue;
-      existing.set(name, handle);
+function checkOpenedFormats(opened: ReadonlyArray<SyncFile | null>): Map<string, SyncFile> {
+  const existing = new Map<string, SyncFile>();
+  const checks = new FormatChecks();
+  // An object, not locals: the checks below update it from inside `checks.run` closures.
+  const seen = { oversizedRoot: false, validRoots: 0, nonEmptyInvalidRoots: 0, logHasData: false };
+  for (const [index, name] of OPFS_FILE_NAMES.entries()) {
+    const handle = opened[index];
+    if (handle == null) continue;
+    existing.set(name, handle);
+    checks.run(() => {
       if (name.startsWith("root-")) {
         const length = handle.getSize();
         if (length > ROOT_SLOT_MAX_BYTES) {
-          oversizedRoot = true;
-          nonEmptyInvalidRoots++;
-          continue;
+          seen.oversizedRoot = true;
+          seen.nonEmptyInvalidRoots++;
+          return;
         }
-        if (length === 0) continue;
-        if (decodeRootSlot(readAll(handle, 0, length), true) !== null) validRoots++;
-        else nonEmptyInvalidRoots++;
+        if (length === 0) return;
+        if (decodeRootSlot(readAll(handle, 0, length), true) !== null) seen.validRoots++;
+        else seen.nonEmptyInvalidRoots++;
       } else if (name === "epoch") {
         for (const slot of [0, 1]) {
-          const start = slot * EPOCH_SLOT_BYTES;
-          const bytes = readAll(
-            handle,
-            start,
-            Math.min(OWNER_IDENTITY_BYTES, Math.max(0, handle.getSize() - start)),
-          );
-          decodeOwnerIdentity(bytes);
+          checks.run(() => {
+            const start = slot * EPOCH_SLOT_BYTES;
+            decodeOwnerIdentity(
+              readAll(
+                handle,
+                start,
+                Math.min(OWNER_IDENTITY_BYTES, Math.max(0, handle.getSize() - start)),
+              ),
+            );
+          });
         }
       } else if (name === "log") {
         const logSize = handle.getSize();
@@ -706,15 +753,46 @@ async function openFiles(
           logSize > 2 * LOG_HEADER_SLOT_BYTES ||
           logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)
         )
-          logHasData = true;
+          seen.logHasData = true;
       }
-    }
-    if (validRoots === 0) {
-      if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
-      if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
-      if (nonEmptyInvalidRoots > 0 && logHasData)
-        throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
-    }
+    });
+  }
+  checks.finish();
+  if (seen.validRoots === 0) {
+    if (seen.oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+    if (seen.nonEmptyInvalidRoots === 2)
+      throw new StoreCorruptionError("Both root slots are corrupt");
+    if (seen.nonEmptyInvalidRoots > 0 && seen.logHasData)
+      throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
+  }
+  return existing;
+}
+
+/**
+ * Opens every file's handle in parallel and advances the epoch; on any failure closes every handle
+ * it opened, then throws (quota failures as `StoreQuotaError`), so a retry finds the files free.
+ */
+async function openFiles(
+  directory: OpfsDirectoryLike,
+  location: string,
+  expected: OwnerIdentity,
+  next: OwnerIdentity,
+  beforeMutation: () => void,
+): Promise<OpenFiles> {
+  const handles: SyncFile[] = [];
+  try {
+    // Own and validate existing files BEFORE creating missing files. A departing owner may
+    // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
+    // The directory walk and the existing files' handles run together: both only read, and every
+    // handle that opened is closed below if either fails.
+    const [entries, opened] = await Promise.allSettled([
+      scanOpfsEntries(directory, location, OPFS_FILE_NAMES),
+      openHandles(directory, OPFS_FILE_NAMES, false, handles),
+    ]);
+    const existing = orderRefusals(
+      entries,
+      opened.status === "rejected" ? opened : settle(() => checkOpenedFormats(opened.value)),
+    );
     const unused = ["log", "data", "root-0", "root-1"].every(
       (name) => (existing.get(name)?.getSize() ?? 0) === 0,
     );
@@ -930,14 +1008,12 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       const timeoutMs = acquire.timeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
       const acquireDeadline = Date.now() + timeoutMs;
       const readInspect = async (): Promise<OwnerIdentity> => {
-        // Both only read; a legacy or foreign tree is still refused before any format error.
-        const [legacy, identity] = await Promise.allSettled([
-          refuseLegacyOpfs(options.directory, options.name, OPFS_FILE_NAMES),
+        // Both only read. 0.x data first, then another version's format, then unknown entries.
+        const [entries, identity] = await Promise.allSettled([
+          scanOpfsEntries(options.directory, options.name, OPFS_FILE_NAMES),
           inspectSnapshots(options.directory),
         ]);
-        if (legacy.status === "rejected") throw legacy.reason;
-        if (identity.status === "rejected") throw identity.reason;
-        return identity.value;
+        return orderRefusals(entries, identity);
       };
       let lastBusyError: unknown = null;
       const inspect = async (): Promise<OwnerIdentity> => {

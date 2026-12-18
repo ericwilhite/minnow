@@ -5,6 +5,7 @@ import {
   SnapshotBudgetError,
   LegacySnapshotError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../snapshot-errors.js";
 import { WritePathFailedError } from "../access/write-path.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
@@ -516,6 +517,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["SnapshotHandleError", SnapshotHandleError],
   ["SnapshotScopeError", SnapshotScopeError],
   ["SnapshotFormatError", SnapshotFormatError],
+  ["SnapshotVersionError", SnapshotVersionError],
   ["SnapshotBudgetError", SnapshotBudgetError],
   ["LegacySnapshotError", LegacySnapshotError],
   ["OwnerUnresponsiveError", OwnerUnresponsiveError],

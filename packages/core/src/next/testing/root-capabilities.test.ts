@@ -24,6 +24,9 @@ import { encodeRootSlot } from "../storage/root-slot.js";
 import { Harness, autocommit, batch, texts } from "../write/test-support.js";
 import { setupFts, lastFtsCommit } from "./fts-transaction.test-support.js";
 import { xxHash32 } from "../hash/xxhash32.js";
+import { checkLogHeaderSlots, validLogHeaderEnvelope } from "../storage/durable-header.js";
+import { encodeLogHeader, LogCorruptionError } from "../format/log-frame.js";
+import { LOG_HEADER_SLOT_BYTES, StoreCorruptionError } from "../storage/contract.js";
 
 const ownerName = identityOwnerName("future", {
   epoch: 7,
@@ -365,4 +368,68 @@ it("aborts a stalled readonly preflight before closing without taking the owner 
   });
   expect(events).toEqual(["abort", "close"]);
   expect(locks).toBe(0);
+});
+
+/**
+ * An intact (checksummed) MNLH header naming another version, or another identity, is a log a
+ * different Minnow wrote: `DurableFormatError` whatever damage type the caller passes (the write
+ * path passes `LogCorruptionError`), and whatever the sibling slot holds. Damage is still damage:
+ * a checksum failure is a torn slot, and set reserved bits or padding with no intact sibling are
+ * the caller's corruption type.
+ */
+it("refuses an intact MNLH of another version as a format, and damage as corruption", () => {
+  const header = encodeLogHeader({
+    salt: 7,
+    generation: 1,
+    ackEnd: 0,
+    ackChain: 7,
+    ackLsn: 0,
+    rootSequence: 1,
+  });
+  const slot = (edit: (view: DataView, bytes: Uint8Array) => void, crc = true): Uint8Array => {
+    const bytes = new Uint8Array(LOG_HEADER_SLOT_BYTES);
+    bytes.set(header);
+    const view = new DataView(bytes.buffer);
+    edit(view, bytes);
+    if (crc) view.setUint32(48, xxHash32(bytes, 0, 0, 48), true);
+    return bytes;
+  };
+  const padding = slot((_, bytes) => {
+    bytes[60] = 1;
+  });
+  const intact = slot(() => undefined);
+  for (const version of [0, 2, 3, 0xffffffff]) {
+    const newer = slot((view) => view.setUint32(4, version, true));
+    for (const sibling of [null, intact, padding])
+      for (const pair of [
+        [newer, sibling],
+        [sibling, newer],
+      ] as const)
+        for (const ErrorType of [StoreCorruptionError, LogCorruptionError])
+          expect(() => checkLogHeaderSlots(pair, ErrorType)).toThrow(
+            expect.objectContaining({
+              name: "DurableFormatError",
+              code: "MINNOW_FORMAT_UNSUPPORTED",
+            }),
+          );
+  }
+  expect(() =>
+    checkLogHeaderSlots([slot((view) => view.setUint32(0, 0x484c4e4e, true)), null]),
+  ).toThrow(expect.objectContaining({ code: "MINNOW_FORMAT_UNSUPPORTED" }));
+  // Damage: a failed checksum (even in the version lane) is a torn slot, not a format statement.
+  const torn = slot((view) => view.setUint32(4, 2, true), false);
+  expect(validLogHeaderEnvelope(torn)).toBe(false);
+  expect(() => checkLogHeaderSlots([torn, intact])).not.toThrow();
+  expect(() => checkLogHeaderSlots([torn, null])).not.toThrow();
+  for (const ErrorType of [StoreCorruptionError, LogCorruptionError]) {
+    for (const offset of [16, 24, 36, 44])
+      expect(() =>
+        checkLogHeaderSlots(
+          [slot((view) => view.setUint32(offset, 1 << 21, true)), intact],
+          ErrorType,
+        ),
+      ).toThrow(ErrorType);
+    expect(() => checkLogHeaderSlots([padding, padding], ErrorType)).toThrow(ErrorType);
+    expect(() => checkLogHeaderSlots([padding, intact], ErrorType)).not.toThrow();
+  }
 });

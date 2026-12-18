@@ -73,37 +73,50 @@ export async function refuseLegacyIndexedDb(factory: IDBFactory, name: string): 
   if (stores !== null && isLegacyIndexedDb(stores)) throw new LegacyDataError("indexeddb", name);
 }
 
-/** Native directory handles enumerate entries; internal storage-kit adapters need not do so. */
-export async function refuseLegacyOpfs(
+/** Files and directories only Minnow 0.x OPFS layouts (O5–O13) ever created. */
+const LEGACY_OPFS_ENTRIES: readonly string[] = [
+  "format.json",
+  "wal",
+  "wal-acknowledgements",
+  "checkpoint-a",
+  "checkpoint-b",
+  "extents",
+  "temp",
+  "snapshots-v1",
+];
+
+/**
+ * Walks an OPFS database directory without creating or changing anything. Throws
+ * `LegacyDataError` for any 0.x entry, wherever it appears in the walk. Otherwise returns the
+ * `StoreCorruptionError` an entry outside `nativeFiles` (or a native name that is a directory)
+ * earns, or `null`, and does NOT throw it: the caller first runs the format-version preflight,
+ * because a newer Minnow may add files, and its store must be refused as a newer format
+ * (`DurableFormatError`), never as damage. Native directory handles enumerate entries; internal
+ * storage-kit adapters need not, and then nothing is found.
+ */
+export async function scanOpfsEntries(
   directory: {
     keys?(): AsyncIterableIterator<string>;
     getFileHandle(name: string, options?: { create?: boolean }): Promise<unknown>;
   },
   location: string,
   nativeFiles: readonly string[],
-): Promise<void> {
-  if (directory.keys === undefined) return;
+): Promise<StoreCorruptionError | null> {
+  if (directory.keys === undefined) return null;
+  const names: string[] = [];
   for await (const name of directory.keys()) {
-    if (
-      [
-        "format.json",
-        "wal",
-        "wal-acknowledgements",
-        "checkpoint-a",
-        "checkpoint-b",
-        "extents",
-        "temp",
-        "snapshots-v1",
-      ].includes(name) ||
-      name.startsWith("upgrade-")
-    )
+    if (LEGACY_OPFS_ENTRIES.includes(name) || name.startsWith("upgrade-"))
       throw new LegacyDataError("opfs", location);
-    // A partial old tree can lose every marker. Only native files are admitted; unknown
-    // contents are not evidence of a fresh database. Do not label arbitrary junk as 0.x.
-    if (!nativeFiles.includes(name))
-      throw new StoreCorruptionError(
-        `Unrecognized OPFS entry "${name}" at "${location}"; use a new database name or explicitly remove the old data`,
-      );
+    names.push(name);
+  }
+  // A partial old tree can lose every marker. Only native files are admitted; unknown
+  // contents are not evidence of a fresh database. Do not label arbitrary junk as 0.x.
+  const unknown = names.find((name) => !nativeFiles.includes(name));
+  if (unknown !== undefined)
+    return new StoreCorruptionError(
+      `Unrecognized OPFS entry "${unknown}" at "${location}"; use a new database name or explicitly remove the old data`,
+    );
+  for (const name of names) {
     // The name alone is insufficient: a directory called "data" would otherwise fail only
     // after earlier native files had already been created. This lookup never creates a file.
     try {
@@ -115,10 +128,11 @@ export async function refuseLegacyOpfs(
         "name" in error &&
         error.name === "TypeMismatchError"
       )
-        throw new StoreCorruptionError(
+        return new StoreCorruptionError(
           `OPFS entry "${name}" at "${location}" is a directory, not a native file`,
         );
       throw error;
     }
   }
+  return null;
 }

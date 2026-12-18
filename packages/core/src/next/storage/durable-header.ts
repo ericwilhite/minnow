@@ -1,9 +1,35 @@
 /** Header identity checks shared by read-only native preflight and log decoding. No payload parse. */
-import { requireHeader, type FormatErrorType } from "../durable-format.js";
+import {
+  DURABLE_FORMATS,
+  DurableFormatError,
+  requireHeader,
+  type FormatErrorType,
+} from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { StoreCorruptionError, LOG_HEADER_SLOT_BYTES } from "./contract.js";
 
-/** Empty/torn slots (including nonzero trailing padding) are recoverable; intact unknown formats are typed refusals. */
+const LOG_HEADER = DURABLE_FORMATS.logHeader;
+
+/**
+ * A checksummed header's identity (magic and version) is a format statement, not damage: any
+ * other value is a log written by another Minnow, refused as `DurableFormatError` whatever
+ * `ErrorType` the caller reports damage with. Reserved bits stay `ErrorType`.
+ */
+function requireLogHeader(bytes: Uint8Array, ErrorType: FormatErrorType): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  const version = view.getUint32(4, true);
+  if (magic !== LOG_HEADER.magic || version !== LOG_HEADER.version)
+    throw new DurableFormatError(
+      magic === LOG_HEADER.magic
+        ? `Log header version ${String(version)} is not supported (this build reads version ${String(LOG_HEADER.version)})`
+        : "Unknown log header identity",
+    );
+  requireHeader("logHeader", bytes, ErrorType);
+}
+
+/** Empty/torn slots (including nonzero trailing padding) are recoverable; an intact header of
+ * another version is `DurableFormatError`, intact nonzero reserved bits are `ErrorType`. */
 export function validLogHeaderEnvelope(
   bytes: Uint8Array | null,
   ErrorType: FormatErrorType = StoreCorruptionError,
@@ -11,7 +37,7 @@ export function validLogHeaderEnvelope(
   if (bytes === null || bytes.length < 52 || bytes.length > LOG_HEADER_SLOT_BYTES) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(48, true) !== xxHash32(bytes, 0, 0, 48)) return false;
-  requireHeader("logHeader", bytes, ErrorType);
+  requireLogHeader(bytes, ErrorType);
   for (let at = 52; at < bytes.length; at++) if (bytes[at] !== 0) return false;
   return true;
 }
@@ -24,7 +50,7 @@ export function hasCorruptLogHeaderPadding(
   if (bytes === null || bytes.length < 52 || bytes.length > LOG_HEADER_SLOT_BYTES) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(48, true) !== xxHash32(bytes, 0, 0, 48)) return false;
-  requireHeader("logHeader", bytes, ErrorType);
+  requireLogHeader(bytes, ErrorType);
   for (let at = 52; at < bytes.length; at++) if (bytes[at] !== 0) return true;
   return false;
 }

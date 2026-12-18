@@ -36,7 +36,9 @@ Every published entry point is checked against a committed declaration snapshot 
   need a manual export/import to upgrade between supported releases.
 - **Forward protection.** If an older build opens a database written by a newer incompatible format,
   it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the
-  store.
+  store, even when the newer build added files the older one does not know. A snapshot archive from
+  a newer Minnow is refused with `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`), and the
+  existing database stays untouched.
 
 ## Browser support
 

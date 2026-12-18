@@ -1119,8 +1119,12 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
         for (const name of ["rootSlot", "logHeader"] as const) {
           reach.reach(name);
           const adapter = all[name];
-          const mutations: Uint8Array[] = [];
+          // A changed identity or capability lane is another version's format; a set reserved bit
+          // under this version's identity is damage (logHeader's u53 high words).
+          const mutations: Array<{ bytes: Uint8Array; code: string }> = [];
           for (const field of durableFields(name)) {
+            const code =
+              field.mask === undefined ? "MINNOW_FORMAT_UNSUPPORTED" : "MINNOW_STORE_CORRUPT";
             const original = new DataView(adapter.bytes.buffer, adapter.bytes.byteOffset);
             const old =
               field.width === 1
@@ -1141,12 +1145,12 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               const bytes = adapter.bytes.slice();
               fieldValue(new DataView(bytes.buffer), field, value);
               adapter.repair?.(bytes);
-              mutations.push(bytes);
+              mutations.push({ bytes, code });
             }
           }
           reach.reach("all registered native fields");
           if (name === "logHeader") reach.reach("reserved u53 bits");
-          for (const bytes of mutations) {
+          for (const { bytes, code } of mutations) {
             const shim = new MemoryOpfs();
             const file = name === "rootSlot" ? "root-0" : "log";
             shim.writeFileBytes(file, bytes);
@@ -1168,8 +1172,7 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               failure = error;
             }
             expect(failure).toBeInstanceOf(Error);
-            expect(typeof (failure as { code?: unknown }).code).toBe("string");
-            expect((failure as { code?: unknown }).code).toMatch(/^MINNOW_/u);
+            expect((failure as { code?: unknown }).code).toBe(code);
             expect(writes).toBe(0);
             const names: string[] = [];
             for await (const name of shim.root.keys()) names.push(name);
@@ -1198,8 +1201,7 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               idbFailure = error;
             }
             expect(idbFailure).toBeInstanceOf(Error);
-            expect(typeof (idbFailure as { code?: unknown }).code).toBe("string");
-            expect((idbFailure as { code?: unknown }).code).toMatch(/^MINNOW_/u);
+            expect((idbFailure as { code?: unknown }).code).toBe(code);
             const verify = await openIndexedDb(factory, "future");
             try {
               await verify.transaction(["meta", "roots"], "readonly", "relaxed", (tx) => {

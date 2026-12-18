@@ -13,6 +13,7 @@ import {
   LegacySnapshotError,
   SnapshotFormatError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../snapshot-errors.js";
 import { OwnershipLostError, StoreClosedError } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -346,6 +347,19 @@ describe("1.0 classifyError()", () => {
       connectionUsable: true,
       sqlstate: null,
     });
+    // A newer snapshot is refused like a damaged one (nothing changes, the connection stays
+    // usable), under its own name and code, across the worker port too.
+    const newer = wireRoundTrip(new SnapshotVersionError(2, 1));
+    expect(newer).toBeInstanceOf(SnapshotVersionError);
+    expect(newer).toMatchObject({ code: "MINNOW_SNAPSHOT_VERSION", version: 2, codecSet: 1 });
+    for (const err of [new SnapshotVersionError(2, 1), newer])
+      expect(classifyError(err)).toEqual({
+        kind: "corruption",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: true,
+        sqlstate: null,
+      });
 
     for (const err of [
       new StoreQuotaError(),

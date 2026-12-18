@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { runStorageKit } from "./kit.js";
 import {
+  LOG_HEADER_SLOT_BYTES,
   OwnerUnresponsiveError,
   OwnershipLostError,
   StoreCorruptionError,
@@ -24,6 +25,14 @@ import {
 } from "./opfs.js";
 import { SimDisk, SimLocks, SimulatedCrash } from "./sim-disk.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
+import {
+  DURABLE_FORMATS,
+  DURABLE_READER_VERSION,
+  DURABLE_WRITER_VERSION,
+} from "../durable-format.js";
+import { xxHash32 } from "../hash/xxhash32.js";
+import { encodeOwnerIdentity } from "./owner-identity.js";
+import { encodeRootSlot } from "./root-slot.js";
 
 /** An OPFS directory whose files are the simulated disk's (exclusive opens, crash model). */
 function simDirectory(
@@ -530,4 +539,225 @@ describe("OPFS acquisition I/O (mobile flash: every platform call is a round tri
     expect(second.epoch).toBeGreaterThan(first.epoch);
     await second.release();
   });
+});
+
+/**
+ * A newer Minnow may add files to a store's directory. A build that meets one must refuse the
+ * store as a newer format (`MINNOW_FORMAT_UNSUPPORTED`), not as damage, so the precedence is:
+ * 0.x data, then another version's format in `root-0`/`root-1`/`log`/`epoch`, then entries this
+ * build does not know. Each case runs pre-lock (the Blob preflight sees the change) and in-lock
+ * (a newer build changes the store after the preflight passed, before the owner lock is granted:
+ * only the checks under the handles see it), and neither writes nor creates anything.
+ */
+describe("OPFS refusal precedence: 0.x data, then another version's format, then unknown entries", () => {
+  type Future = "root-0" | "root-1" | "log" | "epoch";
+  const FUTURES: readonly Future[] = ["root-0", "root-1", "log", "epoch"];
+
+  /** A checksummed 52-byte MNLH header (format/log-frame.ts layout; storage may not import it). */
+  function logHeader(version: number): Uint8Array {
+    const bytes = new Uint8Array(52),
+      view = new DataView(bytes.buffer);
+    view.setUint32(0, DURABLE_FORMATS.logHeader.magic, true);
+    view.setUint32(4, version, true);
+    view.setUint32(8, 7, true); // salt
+    view.setUint32(12, 1, true); // generation
+    view.setUint32(28, 7, true); // acknowledgement chain
+    view.setUint32(40, 1, true); // root sequence
+    view.setUint32(48, xxHash32(bytes, 0, 0, 48), true);
+    return bytes;
+  }
+
+  /** The checksum-valid bytes of `file` as a newer writer would leave them. */
+  function future(file: Future): Uint8Array {
+    if (file === "log") {
+      return logHeader(2); // MNLH version 2
+    }
+    if (file === "epoch") {
+      const bytes = new Uint8Array(2 * EPOCH_SLOT_BYTES);
+      bytes.set(
+        encodeOwnerIdentity({
+          epoch: 9,
+          generation: 9,
+          reader: DURABLE_READER_VERSION + 1,
+          writer: DURABLE_WRITER_VERSION,
+        }),
+      );
+      return bytes;
+    }
+    const bytes = encodeRootSlot(5, new Uint8Array(32)),
+      view = new DataView(bytes.buffer);
+    view.setUint32(16, DURABLE_READER_VERSION + 1, true); // minimum reader
+    view.setUint32(bytes.length - 4, xxHash32(bytes, 0, 0, bytes.length - 4), true);
+    return bytes;
+  }
+
+  /** A store this build wrote and released: all nine native files. */
+  async function currentStore(): Promise<MemoryOpfs> {
+    const shim = new MemoryOpfs();
+    const lease = await createOpfsBackend({
+      name: "db",
+      directory: shim.root,
+      locks: new SimLocks(),
+    }).acquire();
+    await lease.release();
+    return shim;
+  }
+
+  async function image(shim: MemoryOpfs): Promise<Map<string, Uint8Array | undefined>> {
+    const files = new Map<string, Uint8Array | undefined>();
+    for await (const name of shim.root.keys()) files.set(name, shim.readFileBytes(name));
+    return files;
+  }
+
+  /**
+   * Applies `change` to `shim` (before acquiring, or once the preflight passed and the owner
+   * lock is requested), acquires, and returns the refusal after checking that the acquisition
+   * wrote and created nothing.
+   */
+  async function refusal(
+    shim: MemoryOpfs,
+    change: () => Promise<void>,
+    inLock: boolean,
+  ): Promise<unknown> {
+    let writes = 0;
+    let before: Map<string, Uint8Array | undefined> | undefined;
+    const changed = async () => {
+      await change();
+      before = await image(shim);
+      shim.setWriteFault(() => {
+        writes++;
+      });
+    };
+    if (!inLock) await changed();
+    const locks = new SimLocks();
+    let ownerLocks = 0;
+    let failure: unknown;
+    try {
+      const lease = await createOpfsBackend({
+        name: "db",
+        directory: shim.root,
+        locks: {
+          request: async (...args: Parameters<SimLocks["request"]>) => {
+            if (args[0].startsWith("minnow-owner:") && ownerLocks++ === 0 && inLock)
+              await changed();
+            return locks.request(...args);
+          },
+        },
+      }).acquire({ timeoutMs: 500 });
+      await lease.release();
+    } catch (error) {
+      failure = error;
+    } finally {
+      shim.setWriteFault(null);
+    }
+    expect(failure, "the store was refused").toBeInstanceOf(Error);
+    // Pre-lock refusals never take the owner lock; in-lock ones met the change under it.
+    expect(ownerLocks).toBe(inLock ? 1 : 0);
+    expect(writes).toBe(0);
+    expect(await image(shim)).toEqual(before);
+    return failure;
+  }
+
+  for (const inLock of [false, true]) {
+    const where = inLock ? "in-lock" : "pre-lock";
+
+    it(`${where}: 0.x data outranks a newer format and unknown entries, wherever it is listed`, async () => {
+      for (const file of FUTURES) {
+        const shim = await currentStore();
+        const failure = await refusal(
+          shim,
+          async () => {
+            shim.writeFileBytes(file, future(file));
+            shim.writeFileBytes("journal-v2", new Uint8Array([1])); // Listed before the marker.
+            shim.writeFileBytes("format.json", new Uint8Array([123]));
+          },
+          inLock,
+        );
+        expect(failure, file).toMatchObject({
+          name: "LegacyDataError",
+          code: "MINNOW_LEGACY_DATA",
+        });
+      }
+    });
+
+    it(`${where}: a newer format outranks entries this build does not know`, async () => {
+      for (const file of FUTURES)
+        for (const extra of ["file", "directory"] as const) {
+          const shim = await currentStore();
+          const failure = await refusal(
+            shim,
+            async () => {
+              shim.writeFileBytes(file, future(file));
+              // Not an "upgrade-" name: those were 0.x's.
+              if (extra === "file") shim.writeFileBytes("journal-v2", new Uint8Array([1, 2, 3]));
+              else await shim.root.getDirectoryHandle("journal", { create: true });
+            },
+            inLock,
+          );
+          expect(failure, `${file} beside an unknown ${extra}`).toMatchObject({
+            name: "DurableFormatError",
+            code: "MINNOW_FORMAT_UNSUPPORTED",
+          });
+        }
+    });
+
+    it(`${where}: a newer format anywhere outranks damage the preflight met first`, async () => {
+      // `log` is checked before `epoch`, and epoch slot 0 before slot 1.
+      const header = logHeader(DURABLE_FORMATS.logHeader.version);
+      const damagedLog = new Uint8Array(2 * LOG_HEADER_SLOT_BYTES);
+      for (const slot of [0, 1]) {
+        damagedLog.set(header, slot * LOG_HEADER_SLOT_BYTES);
+        damagedLog[slot * LOG_HEADER_SLOT_BYTES + 60] = 1; // Nonzero reserved padding.
+      }
+      const malformed = encodeOwnerIdentity({
+        epoch: 3,
+        generation: 3,
+        reader: DURABLE_READER_VERSION,
+        writer: DURABLE_WRITER_VERSION,
+      });
+      new DataView(malformed.buffer).setUint32(16, 1, true); // generation 1 < epoch 3
+      new DataView(malformed.buffer).setUint32(36, xxHash32(malformed, 0, 0, 36), true);
+      const epochs = future("epoch");
+      epochs.copyWithin(EPOCH_SLOT_BYTES, 0, EPOCH_SLOT_BYTES); // The newer identity in slot 1.
+      epochs.fill(0, 0, EPOCH_SLOT_BYTES);
+      epochs.set(malformed);
+      for (const damage of ["log", "epoch slot 0"] as const) {
+        const shim = await currentStore();
+        const failure = await refusal(
+          shim,
+          async () => {
+            if (damage === "log") {
+              shim.writeFileBytes("log", damagedLog);
+              shim.writeFileBytes("epoch", future("epoch"));
+            } else shim.writeFileBytes("epoch", epochs);
+          },
+          inLock,
+        );
+        expect(failure, damage).toMatchObject({ code: "MINNOW_FORMAT_UNSUPPORTED" });
+      }
+    });
+
+    it(`${where}: an unknown entry in a store of this version is corruption`, async () => {
+      for (const extra of ["file", "directory", "native name directory"] as const) {
+        const shim = await currentStore();
+        const failure = await refusal(
+          shim,
+          async () => {
+            if (extra === "file") shim.writeFileBytes("journal-v2", new Uint8Array([1]));
+            else if (extra === "directory")
+              await shim.root.getDirectoryHandle("journal", { create: true });
+            else {
+              await shim.root.removeEntry("spill-meta");
+              await shim.root.getDirectoryHandle("spill-meta", { create: true });
+            }
+          },
+          inLock,
+        );
+        expect(failure, extra).toMatchObject({
+          name: "StoreCorruptionError",
+          code: "MINNOW_STORE_CORRUPT",
+        });
+      }
+    });
+  }
 });

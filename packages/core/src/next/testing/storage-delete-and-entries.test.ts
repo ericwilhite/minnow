@@ -725,6 +725,7 @@ describe("1.0 owner/entries barrel layer", () => {
     expect(clientEntry.SequenceStateError).toBe(ownerErrors.SequenceStateError);
     expect(clientEntry.RecordedFailureError).toBe(ownerErrors.RecordedFailureError);
     expect(clientEntry.SnapshotFormatError).toBe(snapshotErrors.SnapshotFormatError);
+    expect(clientEntry.SnapshotVersionError).toBe(snapshotErrors.SnapshotVersionError);
     expect(clientEntry.SnapshotBudgetError).toBe(snapshotErrors.SnapshotBudgetError);
     expect(clientEntry.LegacySnapshotError).toBe(snapshotErrors.LegacySnapshotError);
     expect(clientEntry.SnapshotScopeError).toBe(snapshotErrors.SnapshotScopeError);
@@ -754,6 +755,7 @@ describe("1.0 owner/entries barrel layer", () => {
     // Snapshots barrel (entries/snapshots.ts)
     expect(snapshotsEntry.SnapshotClient).toBe(SnapshotClient);
     expect(snapshotsEntry.SnapshotFormatError).toBe(snapshotErrors.SnapshotFormatError);
+    expect(snapshotsEntry.SnapshotVersionError).toBe(snapshotErrors.SnapshotVersionError);
     expect(snapshotsEntry.SnapshotBudgetError).toBe(snapshotErrors.SnapshotBudgetError);
     expect(snapshotsEntry.LegacySnapshotError).toBe(snapshotErrors.LegacySnapshotError);
     expect(snapshotsEntry.SnapshotScopeError).toBe(snapshotErrors.SnapshotScopeError);

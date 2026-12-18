@@ -3,8 +3,9 @@ import {
   SnapshotFormatError,
   SnapshotBudgetError,
   LegacySnapshotError,
+  SnapshotVersionError,
 } from "../snapshot-errors.js";
-export { SnapshotFormatError, SnapshotBudgetError, LegacySnapshotError };
+export { SnapshotFormatError, SnapshotBudgetError, LegacySnapshotError, SnapshotVersionError };
 /** Portable snapshot1 outer grammar. Payload views borrow their frame until the next read step.
  * CRC32/ISO-HDLC is integrity, not authentication. No native address or storage call appears here.
  */
@@ -13,6 +14,8 @@ import type { ByteBudget } from "../storage/extents.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 
 export const SNAPSHOT_HEADER_BYTES = 64;
+/** The one codec set this build writes and reads. */
+const SNAPSHOT_CODEC_SET = 1;
 export const SNAPSHOT_FRAME_HEADER_BYTES = 40;
 export const SNAPSHOT_PAYLOAD_BYTES = 1 << 20;
 export const SNAPSHOT_CONTROL_BYTES = 1024;
@@ -82,21 +85,36 @@ export function encodeSnapshotHeader(header: SnapshotHeader, into: Uint8Array): 
   view.setUint32(0, DURABLE_FORMATS.snapshot.magic, true);
   view.setUint16(4, 1, true);
   view.setUint32(8, 64, true);
-  view.setUint32(12, 1, true);
+  view.setUint32(12, SNAPSHOT_CODEC_SET, true);
   into.set(header.id, 16);
   put53(view, 32, header.sourceLsn);
   view.setUint32(60, snapshotCrc32(into.subarray(0, 60)), true);
 }
-/** UUID borrows the source header. Stream readers retain its charged64-byte buffer. */
+/**
+ * UUID borrows the source header. Stream readers retain its charged64-byte buffer.
+ *
+ * Every later snapshot version keeps what this reader identifies a version by: the magic at 0, a
+ * u16 version at 4, a u32 codec set at 12 and the CRC32 of bytes 0..60 at 60. So an intact header
+ * with a version or codec set past 1 is `SnapshotVersionError` (a newer writer), and only a header
+ * whose CRC fails, or whose other fields are wrong under a version this build reads, is damage
+ * (`SnapshotFormatError`). The identity is checked only after the CRC: a flipped version bit is
+ * damage, not a newer snapshot.
+ */
 export function decodeSnapshotHeader(bytes: Uint8Array): SnapshotHeader {
   if (DURABLE_CODECS.legacySnapshotPrefix.every((byte, i) => bytes[i] === byte))
     throw new LegacySnapshotError();
   check(bytes.length === 64, "Truncated or oversized snapshot header");
-  requireHeader("snapshot", bytes, SnapshotFormatError);
+  const view = viewOf(bytes);
+  check(view.getUint32(0, true) === DURABLE_FORMATS.snapshot.magic, "Not a Minnow snapshot");
   check(
-    viewOf(bytes).getUint32(60, true) === snapshotCrc32(bytes.subarray(0, 60)),
+    view.getUint32(60, true) === snapshotCrc32(bytes.subarray(0, 60)),
     "Snapshot header CRC mismatch",
   );
+  const version = view.getUint16(4, true),
+    codecSet = view.getUint32(12, true);
+  if (version > DURABLE_FORMATS.snapshot.version || codecSet > SNAPSHOT_CODEC_SET)
+    throw new SnapshotVersionError(version, codecSet);
+  requireHeader("snapshot", bytes, SnapshotFormatError);
   return { id: bytes.subarray(16, 32), sourceLsn: snapshotU53(bytes, 32) };
 }
 export function snapshotFrameBytes(payloadBytes: number): number {

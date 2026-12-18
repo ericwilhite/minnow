@@ -961,6 +961,13 @@
               ]
             },
             {
+              "name": "SnapshotVersionError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class SnapshotVersionError extends Error {\n    readonly version: number;\n    readonly codecSet: number;\n    readonly code = \"MINNOW_SNAPSHOT_VERSION\";\n    constructor(version: number, codecSet: number);\n}"
+              ]
+            },
+            {
               "name": "SpaceFailedError",
               "kind": "type",
               "declarations": [
@@ -1881,6 +1888,13 @@
               "kind": "type",
               "declarations": [
                 "export interface SnapshotSummary {\n    readonly version: number;\n    readonly id: string;\n    readonly sourceLsn: number;\n    readonly tableCount: number;\n    readonly rowCount: number;\n    readonly byteLength: number;\n}"
+              ]
+            },
+            {
+              "name": "SnapshotVersionError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class SnapshotVersionError extends Error {\n    readonly version: number;\n    readonly codecSet: number;\n    readonly code = \"MINNOW_SNAPSHOT_VERSION\";\n    constructor(version: number, codecSet: number);\n}"
               ]
             },
             {
@@ -2926,6 +2940,13 @@
               "kind": "type",
               "declarations": [
                 "export interface SnapshotSummary {\n    readonly version: number;\n    readonly id: string;\n    readonly sourceLsn: number;\n    readonly tableCount: number;\n    readonly rowCount: number;\n    readonly byteLength: number;\n}"
+              ]
+            },
+            {
+              "name": "SnapshotVersionError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class SnapshotVersionError extends Error {\n    readonly version: number;\n    readonly codecSet: number;\n    readonly code = \"MINNOW_SNAPSHOT_VERSION\";\n    constructor(version: number, codecSet: number);\n}"
               ]
             }
           ]

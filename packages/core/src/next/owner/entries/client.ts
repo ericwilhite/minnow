@@ -126,6 +126,7 @@ export {
   SnapshotHandleError,
   SnapshotScopeError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../../snapshot-errors.js";
 export { DatabaseIdentityExhaustedError, UnsupportedPlanError } from "../../errors.js";
 export { MemoryAdmissionError } from "../../memory-values.js";

@@ -26,6 +26,24 @@ export class LegacySnapshotError extends Error {
   }
 }
 
+/**
+ * The snapshot's header is intact (its checksum holds) but names a snapshot version or codec set
+ * this build does not read: a newer Minnow wrote it. Not damage; the archive and the target are
+ * unchanged. Load it with a Minnow that reads `version` and `codecSet`.
+ */
+export class SnapshotVersionError extends Error {
+  readonly code = "MINNOW_SNAPSHOT_VERSION";
+  constructor(
+    readonly version: number,
+    readonly codecSet: number,
+  ) {
+    super(
+      `This snapshot was written by a newer Minnow (snapshot version ${String(version)}, codec set ${String(codecSet)}) than this build reads. The archive and target are unchanged. Load it with a newer Minnow.`,
+    );
+    this.name = "SnapshotVersionError";
+  }
+}
+
 export class SnapshotScopeError extends Error {
   readonly code = "MINNOW_SNAPSHOT_SCOPE";
   constructor(message: string) {

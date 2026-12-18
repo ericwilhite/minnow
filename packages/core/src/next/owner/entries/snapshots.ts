@@ -15,6 +15,7 @@ export {
   SnapshotHandleError,
   SnapshotScopeError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../../snapshot-errors.js";
 export {
   DatabaseReplacedError,

@@ -15,6 +15,7 @@ import {
   LegacySnapshotError,
   SnapshotFormatError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../snapshot-errors.js";
 import {
   CancelledError,
@@ -578,6 +579,13 @@ function classifyDirect(
       SnapshotFormatError,
       "SnapshotFormatError",
       "MINNOW_SNAPSHOT_FORMAT",
+    ) ||
+    matchIdentity(
+      error,
+      record,
+      SnapshotVersionError,
+      "SnapshotVersionError",
+      "MINNOW_SNAPSHOT_VERSION",
     )
   ) {
     return {

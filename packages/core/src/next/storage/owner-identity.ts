@@ -41,10 +41,24 @@ export function nextIdentity(previous: OwnerIdentity, takeover: boolean): OwnerI
     throw new StoreCorruptionError("The native owner identity is exhausted");
   return { epoch, generation, reader: DURABLE_READER_VERSION, writer: DURABLE_WRITER_VERSION };
 }
+/**
+ * The oldest fence capabilities this build opens. 1.0 has no released predecessor, so the
+ * supported range is exactly the current version. A later build that upgrades older stores on
+ * open lowers these to the oldest version it upgrades (and widens the `epochSlot` registry).
+ */
+export const OLDEST_SUPPORTED_READER_VERSION = DURABLE_READER_VERSION;
+export const OLDEST_SUPPORTED_WRITER_VERSION = DURABLE_WRITER_VERSION;
+/** A capability outside the supported range, older or newer, is a format refusal, never damage. */
 export function requireIdentityCapabilities(identity: OwnerIdentity): void {
-  if (identity.reader > DURABLE_READER_VERSION || identity.writer > DURABLE_WRITER_VERSION)
+  const reader = identity.reader,
+    writer = identity.writer;
+  if (reader > DURABLE_READER_VERSION || writer > DURABLE_WRITER_VERSION)
     throw new DurableFormatError(
-      `Native fence requires reader ${String(identity.reader)} / writer ${String(identity.writer)}`,
+      `Native fence requires reader ${String(reader)} / writer ${String(writer)}`,
+    );
+  if (reader < OLDEST_SUPPORTED_READER_VERSION || writer < OLDEST_SUPPORTED_WRITER_VERSION)
+    throw new DurableFormatError(
+      `Native fence was written by an unsupported older build (reader ${String(reader)} / writer ${String(writer)}; this build opens reader ${String(OLDEST_SUPPORTED_READER_VERSION)}–${String(DURABLE_READER_VERSION)} / writer ${String(OLDEST_SUPPORTED_WRITER_VERSION)}–${String(DURABLE_WRITER_VERSION)})`,
     );
 }
 export function encodeOwnerIdentity(identity: OwnerIdentity): Uint8Array {
@@ -78,14 +92,12 @@ export function decodeOwnerIdentity(bytes: Uint8Array): OwnerIdentity | null {
     reader: view.getUint32(24, true),
     writer: view.getUint32(28, true),
   };
-  if (
-    identity.epoch < 1 ||
-    identity.generation < identity.epoch ||
-    identity.reader < 1 ||
-    identity.writer < 1
-  )
-    throw new StoreCorruptionError("Malformed native fence identity");
+  // Capabilities first: a record from another version is refused as such, whatever its other
+  // fields say. The registry's reader/writer lanes then hold by construction, and only counters
+  // and reserved bits remain, which are damage under a supported version.
   requireIdentityCapabilities(identity);
+  if (identity.epoch < 1 || identity.generation < identity.epoch)
+    throw new StoreCorruptionError("Malformed native fence identity");
   requireHeader("epochSlot", bytes, StoreCorruptionError);
   return identity;
 }
