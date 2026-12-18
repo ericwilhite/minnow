@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
   "kind": "library-sizes",
-  "measuredAt": "2026-12-17T18:03:29.617Z",
+  "measuredAt": "2026-12-18T22:45:16.365Z",
   "method": "Each engine's browser entry bundled with esbuild (ESM, minified, production), plus the Wasm and data files it fetches at run time. Gzip is level 9.",
   "engines": [
     {
       "id": "minnow",
       "name": "Minnow",
       "package": "@minnowdb/core",
-      "version": "1.0.0-beta.2",
+      "version": "1.0.0-beta.3",
       "note": "The 1.0 engine plus its OPFS durable backend. Plain JavaScript; no Wasm or runtime data files to fetch.",
       "assets": [
         {
           "name": "JavaScript (bundled, minified)",
-          "bytes": 4046084,
-          "gzipBytes": 1231994
+          "bytes": 4071247,
+          "gzipBytes": 1239886
         }
       ],
-      "totalBytes": 4046084,
-      "totalGzipBytes": 1231994
+      "totalBytes": 4071247,
+      "totalGzipBytes": 1239886
     },
     {
       "id": "sqlite",

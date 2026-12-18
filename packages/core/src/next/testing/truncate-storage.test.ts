@@ -895,3 +895,110 @@ it("a root published during an open truncate keeps the committed table", async (
     await h.close();
   }
 });
+
+/**
+ * A committed TRUNCATE that finalizes while a multi-table flush batch is already in flight
+ * (yielding between plans, or waiting to start) must never cause `#writeFlushBatch` to retain
+ * a released `GroupDirectory` (`write/groups.ts`). The stale flush aborts cleanly and storage
+ * stays intact.
+ */
+it("a truncate finalizing while a multi-table flush yields does not retain a released group directory", async () => {
+  let reachedHold!: () => void;
+  let holdFirst!: () => void;
+  let holding: Promise<void> | null = null;
+  let onBusyWrite: (() => Promise<void>) | null = null;
+  const h = new Harness("strict", "sim", 4, undefined, {
+    beforeFlushPublish: async () => {
+      if (holding !== null) {
+        const wait = holding;
+        holding = null;
+        reachedHold();
+        await wait;
+      }
+    },
+  });
+  h.onSpace = (space) => {
+    const beginWrite = space.beginWrite.bind(space);
+    space.beginWrite = (label, options) => {
+      const writer = beginWrite(label, options);
+      const write = writer.write.bind(writer);
+      writer.write = async (payloads) => {
+        const hook = onBusyWrite;
+        if (hook !== null && label.startsWith("flush ") && label.includes(",")) {
+          onBusyWrite = null;
+          await hook();
+        }
+        return write(payloads);
+      };
+      return writer;
+    };
+  };
+  let path = await h.open();
+  try {
+    const ids: number[] = [];
+    for (const name of ["hold", "busy", "target"])
+      await autocommit(path, async (st) => {
+        ids.push(
+          (
+            await st.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("id", INT, false), column("v", INT)]),
+            })
+          ).id ?? 0,
+        );
+      });
+    const [hold = 0, busy = 0, target = 0] = ids;
+    // Give target a flushed GroupDirectory so TRUNCATE replaces and releases it.
+    await autocommit(path, (st) =>
+      st.table(target).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(target).insert(batch(ints([5]), ints([1])), null));
+    await path.quiesce();
+
+    // Hold a flush on `hold` so subsequent inserts into `busy` and `target` queue together into
+    // one multi-table flush batch `[busy, target]`.
+    const holdPaused = new Promise<void>((resolve) => {
+      reachedHold = resolve;
+    });
+    holding = new Promise<void>((resolve) => {
+      holdFirst = resolve;
+    });
+    await autocommit(path, (st) =>
+      st.table(hold).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(hold).insert(batch(ints([5]), ints([1])), null));
+    await holdPaused;
+    await autocommit(path, async (st) => {
+      await st.table(busy).insert(batch(ints([1, 2, 3, 4]), ints([2, 2, 2, 2])), null);
+      await st.table(busy).insert(batch(ints([5]), ints([2])), null);
+      await st.table(target).insert(batch(ints([10, 11, 12, 13]), ints([2, 2, 2, 2])), null);
+      await st.table(target).insert(batch(ints([14]), ints([2])), null);
+    });
+    // While `#writeFlushBatch` is writing plans[0] (`busy`), commit and finalize `TRUNCATE target`
+    // so target's old `GroupDirectory` drops to 0 refs before plans[1] (`target`) runs.
+    let truncated = false;
+    onBusyWrite = async () => {
+      await autocommit(path, async (st) => {
+        await st.changeCatalog({ kind: "truncateTable", tableId: target });
+      });
+      truncated = true;
+    };
+    holdFirst();
+    await path.quiesce();
+    expect(truncated).toBe(true);
+    expect(path.failure).toBeNull();
+    const view = path.pin();
+    expect(await rowsOf(view, target)).toEqual([]);
+    expect((await rowsOf(view, busy)).length).toBe(5);
+    view.release();
+    await h.space.audit();
+    path = await h.reopen();
+    const reopened = path.pin();
+    expect(await rowsOf(reopened, target)).toEqual([]);
+    expect((await rowsOf(reopened, busy)).length).toBe(5);
+    reopened.release();
+    await h.space.audit();
+  } finally {
+    await h.close();
+  }
+});

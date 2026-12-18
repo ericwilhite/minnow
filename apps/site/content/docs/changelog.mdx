@@ -56,6 +56,20 @@ for the semver and stored-format compatibility policy.
   `SnapshotImportProgress`.
 - **Published declarations are self-contained (`@minnowdb/core`):** no `.d.ts` file imports a
   file the package does not ship, so projects compile with `skipLibCheck: false`.
+- **Wire & broker protocol negotiation (`@minnowdb/core`):** Owner handshakes (`Hello`/`Welcome`)
+  now negotiate `[minProtocol, maxProtocol]` ranges and capability sets rather than requiring exact
+  version equality, and SharedWorker brokers version all messages and reply immediately with
+  `versionMismatch` on protocol mismatches instead of silently dropping frames until timeout.
+- **Companion peer dependencies & slimmer packages (`@minnowdb/core`, `@minnowdb/kysely`,
+  `@minnowdb/react`, `@minnowdb/export`, `@minnowdb/devtools`):** All companion packages now declare
+  `@minnowdb/core` as a peer dependency so apps never pull duplicate core copies. Packing prunes
+  unreachable runtime JavaScript alongside unused declarations, and splitting lightweight value
+  codecs out of the durable format registry cuts `@minnowdb/core/live` by ~21% and
+  `@minnowdb/core/client` by ~9%.
+- **Write-path concurrency fix (`@minnowdb/core`):** `#writeFlushBatch` now skips table states
+  already replaced by `TRUNCATE`/`DROP` and pins every plan's `GroupDirectory` synchronously before
+  its first `await`, eliminating a race where a concurrent `TRUNCATE` finalizing mid-batch could
+  release a directory before the batch retained it.
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before.
 

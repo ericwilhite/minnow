@@ -8322,7 +8322,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // back to flushing each table individually through the retrying metadata budget path.
     for (const entry of entries) {
       this.#check();
-      if (this.#catalog.table(entry.state.tableId) === undefined) continue;
+      if (
+        this.#catalog.table(entry.state.tableId) === undefined ||
+        this.#tables.get(entry.state.tableId) !== entry.state
+      )
+        continue;
       const set = entry.set.filter(awaitsFlush);
       if (set.length === 0 && quietTable(entry.state)) continue;
       await this.#metadataAsync(() =>
@@ -8347,6 +8351,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let changedLsn: Map<number, { flushedThroughLsn: number }>;
     let plans: Array<{
       readonly state: TableState;
+      readonly view: TableView;
       readonly set: readonly Memtable[];
       readonly through: number;
       readonly historical: TableDef;
@@ -8367,12 +8372,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (
           current === undefined ||
           historical === undefined ||
+          this.#tables.get(entry.state.tableId) !== entry.state ||
           !this.#flushable(entry.state, entry.through, initialGlobalLsn)
         )
           continue;
         kept.push(entry);
         plans.push({
           state: entry.state,
+          view: entry.state.view,
           set: entry.set,
           through: entry.through,
           historical,
@@ -8412,6 +8419,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#flushesWriting += 1;
     let writing = true;
     try {
+      // Pin every plan's starting GroupDirectory synchronously before the first await: a
+      // concurrent TRUNCATE or DROP TABLE may finalize and publish a state without this table
+      // state (releasing its GroupDirectory to 0 refs) while the batch yields on metadata retry,
+      // `taskClock.due()`, or an earlier plan's async writes. The publish lock check below then
+      // abandons the stale batch cleanly and `finally` releases every entry in `pinnedList`.
+      for (const plan of plans) {
+        plan.view.groups.retain();
+        pinnedList.push(plan.view.groups);
+      }
       if (this.#flushMetadataBytes !== null) {
         const bytes = this.#flushMetadataBytes();
         if (bytes > 0) {
@@ -8445,7 +8461,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           await yieldTask();
           this.#check();
         }
-        const { state, set, through, historical } = plan;
+        const { state, view, set, through, historical } = plan;
         let def: TableDef = plan.def;
         // DROP changes the current schema, not the older catalog selected for this root. The
         // still-owned backfill deltas must be encoded when that catalog requires their index.
@@ -8463,12 +8479,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
           def = { ...def, indexes };
           plan.def = def;
         }
-        const view = state.view;
-        // The next directory shares this one's chunks (`before.with`, after the awaits below). The
-        // flush holds its own reference on it meanwhile: a DROP TABLE publishes a state without the
-        // table, and the state it replaces may be the directory's last holder.
-        view.groups.retain();
-        pinnedList.push(view.groups);
         const newGroups: GroupRef[] = [];
         const published = new Map<
           Memtable,

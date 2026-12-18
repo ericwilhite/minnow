@@ -19,13 +19,13 @@ Start with `@minnowdb/core`. Add companion packages only when you need them:
 npm install @minnowdb/core@beta
 ```
 
-Add optional packages as needed:
+Add optional packages as needed (each companion package declares `@minnowdb/core` as a peer dependency, so install `@minnowdb/core` alongside it):
 
 ```bash
-npm install @minnowdb/kysely@beta kysely
-npm install @minnowdb/react@beta
-npm install @minnowdb/devtools@beta
-npm install @minnowdb/export@beta
+npm install @minnowdb/core@beta @minnowdb/kysely@beta kysely
+npm install @minnowdb/core@beta @minnowdb/react@beta
+npm install @minnowdb/core@beta @minnowdb/devtools@beta
+npm install @minnowdb/core@beta @minnowdb/export@beta
 ```
 
 ## Browser requirements

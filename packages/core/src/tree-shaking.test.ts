@@ -38,9 +38,9 @@ const MAIN_THREAD_RAW_BUDGET = 260 * 1024;
 const MAIN_THREAD_GZIP_BUDGET = 80 * 1024;
 const SCHEMA_DSL_RAW_BUDGET = 60 * 1024;
 const SCHEMA_DSL_GZIP_BUDGET = 20 * 1024;
-// The live entry carries the client error registry, which rebuilds every SQL and constraint error
-// class across the port (measured 29,843 bytes gzip with them).
-const LIVE_ENTRY_GZIP_BUDGET = 30 * 1024;
+// The live entry carries the client error registry (SQL + constraint errors) without the durable
+// format registry (measured 24,213 bytes gzip).
+const LIVE_ENTRY_GZIP_BUDGET = 25 * 1024;
 
 /** A worker-hosted 1.0 application's main-thread imports: connect, declare, catch, and query. */
 const MAIN_THREAD_APPLICATION = `
