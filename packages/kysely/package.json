@@ -38,13 +38,12 @@
     "!dist/**/*.map",
     "!dist/*.tsbuildinfo"
   ],
-  "dependencies": {
-    "@minnowdb/core": ">=1.0.0-beta.1 <2.0.0"
-  },
   "peerDependencies": {
+    "@minnowdb/core": ">=1.0.0-beta.1 <2.0.0",
     "kysely": ">=0.29.5 <0.30.0"
   },
   "devDependencies": {
+    "@minnowdb/core": ">=1.0.0-beta.1 <2.0.0",
     "kysely": "^0.29.5"
   },
   "scripts": {

@@ -33,6 +33,7 @@
     "!dist/*.tsbuildinfo"
   ],
   "peerDependencies": {
+    "@minnowdb/core": ">=1.0.0-beta.2 <2.0.0",
     "react": ">=18.0.0 <20.0.0"
   },
   "devDependencies": {
@@ -43,5 +44,8 @@
     "kysely": "^0.29.5",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/prepare-package.mjs"
   }
 }
