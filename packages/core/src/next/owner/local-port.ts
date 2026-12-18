@@ -174,20 +174,22 @@ function deliverNext(): void {
 let ownedInFlight: object | null = null;
 
 /**
- * Posts a freshly constructed message whose entire object graph and buffers are exclusively owned
- * by this single delivery (the sender retains zero references to it). On a `LocalPort`, skips
- * `localClone` while still invoking `port.postMessage(message, transfer)` so spies and real
- * `MessagePort`s behave identically.
+ * Posts a freshly constructed message that no other code will change: the sender either keeps no
+ * reference into it, or keeps one it only reads (a client's retained request body, which neither
+ * it nor the owner writes). On a `LocalPort`, skips `localClone` (a transfer list is then not
+ * detached: the receiver is the buffers' only writer) while still invoking `port.postMessage`, so
+ * spies and real `MessagePort`s, which copy as always, behave identically.
  */
 export function postOwnedMessage(
-  port: { postMessage(message: unknown, transfer: Transferable[]): void },
+  port: { postMessage(message: unknown, transfer?: Transferable[]): void },
   message: object,
-  transfer: Transferable[],
+  transfer?: Transferable[],
 ): void {
   const prev = ownedInFlight;
   ownedInFlight = message;
   try {
-    port.postMessage(message, transfer);
+    if (transfer === undefined) port.postMessage(message);
+    else port.postMessage(message, transfer);
   } finally {
     ownedInFlight = prev;
   }

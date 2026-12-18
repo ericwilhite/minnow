@@ -30,8 +30,14 @@ export class Slice {
   }
 }
 
-/** Comparisons between deadline checks (`Slice.tick`). */
-export const TICKS = 8;
+/**
+ * Comparisons between deadline checks (`Slice.tick`). A clock read (`performance.now()`, about
+ * 30 ns on a desktop and more on phones) costs as much as several cheap comparisons: at 8, a full
+ * ORDER BY over 200,000 rows ran about 8% slower and a top-k about 15% slower than at 32. 32 units
+ * of comparator work stay far inside a `YIELD_INTERVAL_MS` slice: the largest event-loop gap of a
+ * sort, a sliding-frame MIN over 1,000-row frames and a partitioned window was unchanged.
+ */
+export const TICKS = 32;
 
 /** Rows a sliced loop runs between deadline checks (cheap, fixed-cost work per row). */
 export const SLICE_ROWS = 8192;

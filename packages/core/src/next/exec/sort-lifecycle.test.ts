@@ -41,7 +41,7 @@ import {
   type SortColumn,
 } from "./sort-keys.js";
 import * as sortKeys from "./sort-keys.js";
-import { Slice } from "./slices.js";
+import { Slice, TICKS } from "./slices.js";
 
 const original = sortKeys.decodeOperands;
 import { GroupTopKOperator, SortOperator, sortMinimumBytes } from "./sort.js";
@@ -585,7 +585,9 @@ describe("wide sort keys under a tight grant", () => {
 });
 
 describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
-  // A controlled clock: each comparison costs one unit; the deadline is four units.
+  // A controlled clock: each comparison costs one unit; the deadline is four units. The deadline
+  // is checked every `TICKS` comparisons (`Slice.tick`), so a job yields within a few check
+  // periods, never after thousands of comparisons.
   it("refining equal prefixes yields within a few comparisons (reviewer: 1,664 units)", () => {
     let now = 0;
     const slice = new Slice(4, new TaskClock(() => now));
@@ -604,7 +606,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
       new RadixScratch(),
     );
     expect(job.next().done).toBe(false);
-    expect(now).toBeLessThanOrEqual(16);
+    expect(now).toBeLessThanOrEqual(2 * TICKS);
     let steps = 0;
     while (job.next().done !== true) steps++;
     expect(steps).toBeGreaterThan(10);
@@ -625,7 +627,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
       slice,
     );
     job.next();
-    expect(now).toBeLessThanOrEqual(10);
+    expect(now).toBeLessThanOrEqual(TICKS + 2);
     while (job.next().done !== true);
     expect([...ids]).toEqual(Array.from({ length: 1024 }, (_, i) => i + 1));
   });

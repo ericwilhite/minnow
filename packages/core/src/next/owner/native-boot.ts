@@ -54,9 +54,29 @@ import {
 /** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
 export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
+/**
+ * The owner memory cap when `memoryLimitBytes` is omitted. `DEFAULT_MEMORY_LIMIT_BYTES` unless the
+ * platform reports a low-memory device (`navigator.deviceMemory`, in GiB; Chromium reports it in
+ * windows and workers, rounded to 0.25–8): 64 MiB at 2 GiB or less, 128 MiB at 4 GiB or less, so a
+ * phone keeps headroom for the page and the JavaScript heap. Without the report (Node, Firefox,
+ * Safari) it is `DEFAULT_MEMORY_LIMIT_BYTES`.
+ */
+export function defaultMemoryLimitBytes(
+  deviceMemory: unknown = (globalThis as { navigator?: { deviceMemory?: unknown } }).navigator
+    ?.deviceMemory,
+): number {
+  if (typeof deviceMemory !== "number" || !(deviceMemory > 0)) return DEFAULT_MEMORY_LIMIT_BYTES;
+  if (deviceMemory <= 2) return 64 * 1024 * 1024;
+  if (deviceMemory <= 4) return 128 * 1024 * 1024;
+  return DEFAULT_MEMORY_LIMIT_BYTES;
+}
+
 export interface NativeBootOptions {
   readonly backend: StorageBackend;
-  /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB). */
+  /**
+   * Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB), or less
+   * on a low-memory device (`defaultMemoryLimitBytes`).
+   */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";
   /** Optional IndexedDB backend configuration threaded to `chooseBackend` / backend factories. */
@@ -94,7 +114,7 @@ function validateIndexedDbOptions(
   return durability === undefined ? {} : { durability };
 }
 function resolveMemoryLimit(value: unknown): number {
-  if (value === undefined) return DEFAULT_MEMORY_LIMIT_BYTES;
+  if (value === undefined) return defaultMemoryLimitBytes();
   if (typeof value !== "number") throw new TypeError("memoryLimitBytes must be a number");
   if (!Number.isSafeInteger(value) || value <= 0)
     throw new RangeError("memoryLimitBytes must be a positive finite safe integer");

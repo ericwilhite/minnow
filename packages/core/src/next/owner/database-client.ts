@@ -507,6 +507,9 @@ class ClientSql implements SqlExecutor {
     this.check();
     const signal = this.signal(options.signal);
     signal?.throwIfAborted();
+    // The one copy of the caller's input: the request owns it (`owned`), so an in-process port
+    // delivers it without a second copy, and a caller that changes its rows or typed arrays after
+    // this call cannot change what is written.
     const input =
       prepared.transfer.length > 0 ? localClone(rawBody, prepared.transfer) : localClone(rawBody);
     const wireTransfer = collectColumnTransfer(input.columns);
@@ -514,11 +517,11 @@ class ClientSql implements SqlExecutor {
       input,
       signal === undefined
         ? wireTransfer.length > 0
-          ? { transfer: wireTransfer }
-          : {}
+          ? { transfer: wireTransfer, owned: true }
+          : { owned: true }
         : wireTransfer.length > 0
-          ? { signal, transfer: wireTransfer }
-          : { signal },
+          ? { signal, transfer: wireTransfer, owned: true }
+          : { signal, owned: true },
     );
     return this.track(
       task.promise.then(decodeResult<Row>, (error: unknown) => {

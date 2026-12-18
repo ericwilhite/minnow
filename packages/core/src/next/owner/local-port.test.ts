@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { LOCAL_BURST_MS, createLocalChannel } from "./local-port.js";
+import { LOCAL_BURST_MS, createLocalChannel, postOwnedMessage } from "./local-port.js";
 
 /** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */
 function detached(buffer: ArrayBufferLike): boolean {
@@ -72,6 +72,26 @@ it("detaches transferred buffers from the sender", async () => {
   expect(detached(values.buffer)).toBe(true);
   await settle();
   expect([...(seen[0] as { values: Float64Array }).values]).toEqual([1.5, 2.5]);
+});
+
+it("delivers an owned post as the posted object, uncopied and with its transfer attached", async () => {
+  const { port1, port2 } = createLocalChannel();
+  const seen = collect(port2);
+  const values = new Float64Array([1.5, 2.5]);
+  const owned = { values };
+  const post = vi.spyOn(port1, "postMessage");
+  postOwnedMessage(port1, owned);
+  postOwnedMessage(port1, { values }, [values.buffer]);
+  // The ownership mark is only for that one post: a plain post afterwards is copied again.
+  port1.postMessage(owned);
+  // A real port is called as it would be otherwise: no transfer argument when there is none.
+  expect(post.mock.calls.map((call) => call.length)).toEqual([1, 2, 1]);
+  expect(detached(values.buffer)).toBe(false);
+  await settle();
+  expect(seen[0]).toBe(owned);
+  expect((seen[1] as { values: Float64Array }).values).toBe(values);
+  expect(seen[2]).not.toBe(owned);
+  expect(seen[2]).toEqual(owned);
 });
 
 it("throws an uncloneable message from postMessage and sends nothing", async () => {

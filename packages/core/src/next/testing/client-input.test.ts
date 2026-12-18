@@ -9,6 +9,8 @@ import { column, INT, tableInput } from "../write/test-support.js";
 import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { ProtocolClient } from "../owner/client.js";
+import { createLocalChannel } from "../owner/local-port.js";
 
 describe("writeColumns client-side columnar packing", () => {
   it("packs homogeneous numeric, boolean, bigint, and string columns at >= threshold", () => {
@@ -511,6 +513,93 @@ describe("writeColumns client-side columnar packing", () => {
       expect(rows[1]?.opt).toBe(10);
     } finally {
       await db.close();
+      await owner.close();
+    }
+  });
+
+  it("copies an in-process write once, isolated from the caller, in and out of transactions and across a resend", async () => {
+    const owner = await publicOwner();
+    const local = createLocalChannel();
+    const client = new ProtocolClient();
+    owner.server.accept(local.port2);
+    await client.connect(local.port1);
+    const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    interface WriteMessage {
+      t?: string;
+      columns?: unknown;
+    }
+    const writes = (calls: readonly unknown[]) =>
+      calls.filter((data): data is WriteMessage => (data as WriteMessage).t === "write");
+    const received: unknown[] = [];
+    const serve = local.port2.onmessage;
+    if (serve === null) throw new Error("the server did not listen");
+    local.port2.onmessage = (event) => {
+      received.push(event.data);
+      serve(event);
+    };
+    const post = vi.spyOn(local.port1, "postMessage");
+    const n = COLUMNAR_PACK_THRESHOLD + 8;
+    const rows = (from: number) =>
+      Array.from({ length: n }, (_, i) => ({ id: from + i, label: `item-${String(from + i)}` }));
+    try {
+      await db.execute("CREATE TABLE once_t (id INT PRIMARY KEY, label TEXT)");
+      // Autocommit (packed, resendable), a small unpacked write, and one inside a transaction
+      // (its packed buffers transferred).
+      const caller = rows(1);
+      const ids = new Int32Array([1_001, 1_002]);
+      const pending = [
+        db.insert("once_t", caller),
+        db.insert("once_t", { columns: { id: ids, label: ["a", "b"] } }),
+      ];
+      // The caller changes its input at once: the queued write keeps what was passed.
+      caller[0] = { id: -1, label: "changed" };
+      ids[0] = -2;
+      await Promise.all(pending);
+      await db.transaction(async (tx) => {
+        await tx.insert("once_t", rows(2_001));
+      });
+      const sent = writes(post.mock.calls.map(([data]) => data));
+      const got = writes(received);
+      expect(sent).toHaveLength(3);
+      expect(got).toHaveLength(3);
+      // The owner reads the client's one copy: the local port did not copy it a second time.
+      for (let i = 0; i < 3; i++) expect(got[i]?.columns).toBe(sent[i]?.columns);
+      const counts = await db.query(
+        "SELECT COUNT(*) AS c, MIN(id) AS lo, MAX(id) AS hi, SUM(CASE WHEN label = 'changed' THEN 1 ELSE 0 END) AS changed FROM once_t",
+      );
+      expect(counts.rows()[0]).toEqual({ c: 2 * n + 2, lo: 1, hi: 2_000 + n, changed: 0 });
+
+      // A write lost before admission is resent from that same copy over a new local channel,
+      // and lands once with what the caller passed.
+      const lost = rows(3_001);
+      const original = local.port1.postMessage.bind(local.port1);
+      let drop = true;
+      local.port1.postMessage = (message: unknown, transfer?: Transferable[]) => {
+        if (drop && (message as WriteMessage).t === "write") {
+          drop = false;
+          return;
+        }
+        original(message, transfer);
+      };
+      const resent = db.insert("once_t", lost);
+      lost[0] = { id: -3, label: "changed" };
+      await Promise.resolve();
+      expect(drop).toBe(false);
+      const next = createLocalChannel();
+      owner.server.accept(next.port2);
+      await client.reconnect(next.port1);
+      expect((await resent).affectedRows).toBe(n);
+      const after = await db.query(
+        "SELECT COUNT(*) AS c, MIN(id) AS lo, SUM(CASE WHEN label = 'changed' THEN 1 ELSE 0 END) AS changed FROM once_t WHERE id > 3000",
+      );
+      expect(after.rows()[0]).toEqual({ c: n, lo: 3_001, changed: 0 });
+      next.port1.close();
+      next.port2.close();
+    } finally {
+      post.mockRestore();
+      await db.close();
+      local.port1.close();
+      local.port2.close();
       await owner.close();
     }
   });

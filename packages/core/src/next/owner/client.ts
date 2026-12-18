@@ -102,7 +102,7 @@ import {
   type StatementKind,
 } from "./sequence.js";
 import { recyclingFrame } from "./recycling-frame.js";
-import type { ProtocolPort } from "./local-port.js";
+import { postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
@@ -176,6 +176,13 @@ export interface ProtocolCallOptions {
   readonly signal?: AbortSignal;
   readonly mutation?: boolean;
   readonly transfer?: readonly Transferable[];
+  /**
+   * The body is this request's own copy: the caller keeps no reference to any part of it, and the
+   * client and owner only read it (the client builds every resend and wire message as a new object
+   * over it). An in-process port (`LocalPort`) then delivers it without copying it again
+   * (`postOwnedMessage`); a real port copies it as always.
+   */
+  readonly owned?: boolean;
 }
 
 /** Caller outcome and retained-input lifetime differ after OutcomeUnknown. */
@@ -303,6 +310,8 @@ interface Pending {
   transfer: Transferable[] | null;
   /** True once `transfer` buffers were moved by `postMessage` (body buffers are detached). */
   bodyTransferred: boolean;
+  /** The body is this request's own copy (`ProtocolCallOptions.owned`). */
+  readonly owned: boolean;
   readonly resolve: (result: ClientResult) => void;
   readonly reject: (error: unknown) => void;
   readonly retire: () => void;
@@ -1763,6 +1772,7 @@ export class ProtocolClient {
       abandoned: false,
       transfer,
       bodyTransferred: false,
+      owned: options.owned === true,
       resolve,
       reject,
       retire,
@@ -1928,11 +1938,17 @@ export class ProtocolClient {
     // Transfer buffers zero-copy only when the request is not resendable (inside an explicit
     // transaction): autocommit writes (`resendable: true`) must keep `pending.body` intact so a
     // reconnect before owner admission can transparently resend the full write exactly once.
+    // An owned body is posted as owned: an in-process port then skips its copy. The message is a
+    // new object over the body, which neither side changes; a moved transfer is never read again
+    // here (`bodyTransferred`).
     const transfer = !retry && !pending.resendable ? pending.transfer : null;
     if (transfer !== null && transfer.length > 0) {
-      port.postMessage(message, transfer);
+      if (pending.owned) postOwnedMessage(port, message, transfer);
+      else port.postMessage(message, transfer);
       pending.transfer = null;
       pending.bodyTransferred = true;
+    } else if (pending.owned) {
+      postOwnedMessage(port, message);
     } else {
       port.postMessage(message);
     }
