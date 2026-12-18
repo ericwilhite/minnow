@@ -264,10 +264,13 @@ it("restarts an audit whose captured previous root was reclaimed by a concurrent
         published = true;
         return generation;
       });
-    await turn();
+    // Bounded: a blocking audit never lets publication advance, however many turns pass.
+    const isPublished = () => published;
+    for (let t = 0; t < 50 && !isPublished(); t++) await turn();
     expect(published, "read-only audit must allow publication to advance").toBe(true);
     await publishing;
-    await turn();
+    const isReleased = () => released;
+    for (let t = 0; t < 50 && !isReleased(); t++) await turn();
     expect(released, "the captured previous root reached native release").toBe(true);
     resume();
     await audit;

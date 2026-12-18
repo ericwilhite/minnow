@@ -15,7 +15,20 @@ import {
 
 const reach = createReach("next-live-dispatch", LIVE_DISPATCH_REACH);
 afterAll(() => reach.assertReached());
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// ChangeFeed delivers on setImmediate. A bare setTimeout(0) can fire first when the loop is
+// loaded, so cross Node's check phase (FIFO after any queued delivery) and then its timers phase.
+const turn = () =>
+  new Promise<void>((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
+  });
+/** Bounded wait for engine-side publication work that may need several task turns. */
+async function settled(check: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  do await turn();
+  while (!check() && Date.now() < deadline);
+  return check();
+}
 for (const seed of seedsFor("next-live-dispatch", [8862, 8863])) {
   it(`releases native commit bookkeeping before observer callout seed=${String(seed)}`, async () => {
     reach.beginHistory();
@@ -25,7 +38,8 @@ for (const seed of seedsFor("next-live-dispatch", [8862, 8863])) {
       await autocommit(path, (st) =>
         st.changeCatalog({ kind: "createTable", table: tableInput("t", [column("id", INT)]) }),
       );
-      await turn();
+      // A listener registered while the CREATE TABLE dispatch is still queued would receive it.
+      expect(await settled(() => !path.changes.hasPendingDispatch()), "setup drained").toBe(true);
       const tx = await path.begin();
       const st = tx.statement({ rules });
       await st.table(1).insert(batch(ints([1 + Math.floor(mulberry32(seed)() * 100)])), null);
@@ -44,7 +58,8 @@ for (const seed of seedsFor("next-live-dispatch", [8862, 8863])) {
       response = true;
       await queued;
       await receipt.durable;
-      await turn();
+      await settled(() => seen.length > 0);
+      await turn(); // a duplicate delivery would land here and fail the exact list
       expect(seen).toEqual([{ writerGranted: true, response: true }]);
       stop();
       reach.reach("writer released");

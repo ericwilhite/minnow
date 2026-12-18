@@ -170,7 +170,7 @@ it("lets a writer that keeps credit past a closed turnstile (#77 review)", async
     expect(governor.turnstileWaiters).toBe(1);
     const keeping = await path.begin({ holdsCredit: true });
     const plain = path.begin();
-    await turn();
+    for (let t = 0; t < 50 && governor.turnstileWaiters < 2; t++) await turn();
     expect(governor.turnstileWaiters, "a credit-free writer waits there").toBe(2);
     keeping.rollback();
     blocker.close();

@@ -140,7 +140,7 @@ it("never queues a read cursor; a statement view's cursor waits as writer-chain 
     held = await pressure(h, p);
     const cursor = statement.view.index(t, pk).range(ALL, "asc");
     const inside = Promise.resolve(cursor.next(out));
-    await yieldTask();
+    for (let turn = 0; turn < 50 && admissions.length === 0; turn++) await yieldTask();
     expect(admissions, "the statement view's cursor waits at admission").toHaveLength(1);
     expect(admissions[0]?.holdsCredit, "writer-chain holder growth").toBe(credits.holderChain);
     expect(credits.holderChain.kind).toBe("writer");
@@ -201,7 +201,7 @@ it("serves a waiting new admission once the writer's holdings become reclaimable
     for (let round = 0; round < 3; round++) {
       const before = holders.length;
       const growth = credits.growTo(credits.rows, credits.rows.held + MiB);
-      await yieldTask();
+      for (let turn = 0; turn < 50 && holders.length === before; turn++) await yieldTask();
       expect(holders.length, "the writer's growth queued as holder growth").toBe(before + 1);
       const need = holders.at(-1) ?? 0;
       held.free(need);

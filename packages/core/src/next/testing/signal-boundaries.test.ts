@@ -179,8 +179,9 @@ it("a pending column open gets its cancellation whatever an earlier reader's lis
     work = Promise.allSettled([run.results.next(), run.delivered, run.executed]);
     await entered.promise;
     stop.abort(new Error("scan ended"));
-    await turn();
-    await turn();
+    // Bounded: cancellation propagates over a few tasks; a loaded runner may need more.
+    for (let t = 0; t < 50 && (seen.second < 1 || !seen.done); t++) await turn();
+    await turn(); // a second cancellation would land here and fail the exact count
     expect(seen.second, "the second reader's own cancellation").toBe(1);
     expect(seen.done, "its open ended").toBe(true);
   } finally {

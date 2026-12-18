@@ -9,7 +9,20 @@ import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness } from "../write/test-support.js";
 
-const publicationTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// ChangeFeed delivers on setImmediate. A bare setTimeout(0) can fire first when the loop is
+// loaded, so cross Node's check phase (FIFO after any queued delivery) and then its timers phase.
+const publicationTurn = () =>
+  new Promise<void>((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
+  });
+/** Bounded wait for publication work that may need several task turns on a loaded runner. */
+async function settled(check: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  do await publicationTurn();
+  while (!check() && Date.now() < deadline);
+  return check();
+}
 
 for (const seed of seedsFor("next-live-commit-oracle", [8804, 8805])) {
   it(`every explicit native commit reports surviving tables seed=${String(seed)}`, async () => {
@@ -31,7 +44,8 @@ for (const seed of seedsFor("next-live-commit-oracle", [8804, 8805])) {
       await client.connect(port2);
       await client.query("CREATE TABLE a (id INTEGER)");
       await client.query("CREATE TABLE b (id INTEGER)");
-      await publicationTurn();
+      // A listener registered while the DDL dispatch is still queued would receive it.
+      expect(await settled(() => !path.changes.hasPendingDispatch()), "setup drained").toBe(true);
       const observed: number[][] = [];
       stop = engine.onCommit((tables) => {
         observed.push([...tables].sort((a, b) => a - b));
@@ -53,7 +67,8 @@ for (const seed of seedsFor("next-live-commit-oracle", [8804, 8805])) {
           expect(observed).toHaveLength(before);
         } else {
           await client.query("COMMIT");
-          await publicationTurn();
+          await settled(() => observed.length > before);
+          await publicationTurn(); // a duplicate delivery would land here and fail the exact list
           expect(
             observed.slice(before),
             "one committed event, with rollback survivors only",

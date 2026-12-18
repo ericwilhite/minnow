@@ -12,7 +12,27 @@ import { exportSnapshot } from "../write/snapshot-capture.js";
 import { loadSnapshot } from "../write/snapshot-load.js";
 import { snapshotTestTarget } from "../write/snapshot-test-support.js";
 import { Harness, batch, ints, rules } from "../write/test-support.js";
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// ChangeFeed delivers on setImmediate. A bare setTimeout(0) can fire first when the loop is
+// loaded, so cross Node's check phase (FIFO after any queued delivery) and then its timers phase.
+const turn = () =>
+  new Promise<void>((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
+  });
+/** Feed delivery is a host task scheduled after publication, and a loaded runner can need more
+ * than one task turn to reach it. Wait (bounded) for the expected count, then cross one more
+ * turn so a duplicate or extra delivery still fails the exact-count check. */
+async function delivered(events: readonly unknown[], count: number): Promise<void> {
+  await settled(() => events.length >= count);
+  await turn();
+  expect(events, "committed change deliveries").toHaveLength(count);
+}
+async function settled(check: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  do await turn();
+  while (!check() && Date.now() < deadline);
+  return check();
+}
 const reach = createReach("next-live-effect-integration", LIVE_EFFECT_INTEGRATION_REACH);
 afterAll(() => reach.assertReached());
 for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
@@ -47,9 +67,11 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
         await core.execute("CREATE TABLE audit(id INT)");
         await core.execute(`INSERT INTO p VALUES(${String(n)})`);
         await core.execute(`INSERT INTO c VALUES(${String(n)},${String(n)})`);
-        await turn();
-        const path = core.harness.path,
-          p = path.catalog.tableByName("p"),
+        const path = core.harness.path;
+        // A listener registered while setup's coalesced dispatch is still queued would receive
+        // it, so drain the feed (bounded) before observing the scenario's own publication.
+        expect(await settled(() => !path.changes.hasPendingDispatch()), "setup drained").toBe(true);
+        const p = path.catalog.tableByName("p"),
           c = path.catalog.tableByName("c"),
           audit = path.catalog.tableByName("audit");
         if (!p || !c || !audit) throw new Error("Missing integration tables");
@@ -71,8 +93,7 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
         const stop = path.changes.observe(observe);
         if (scenario === "RI") {
           await core.execute(`DELETE FROM p WHERE id=${String(n)}`);
-          await turn();
-          expect(events).toHaveLength(1);
+          await delivered(events, 1);
           expect(events[0]).toMatchObject({
             tables: [p.id, c.id].sort((a, b) => a - b),
             catalog: false,
@@ -132,8 +153,7 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
             tx.rollback();
             throw error;
           }
-          await turn();
-          expect(events).toHaveLength(1);
+          await delivered(events, 1);
           expect(events[0]).toMatchObject({
             tables: [p.id, audit.id].sort((a, b) => a - b),
             catalog: false,
@@ -155,8 +175,7 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
           st.rollback();
           const receipt = await tx.commit(null);
           await receipt.durable;
-          await turn();
-          expect(events).toHaveLength(1);
+          await delivered(events, 1);
           expect(events[0]).toMatchObject({
             lsn: receipt.lsn,
             tables: [audit.id],
@@ -173,8 +192,7 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
               table("managed", { id: dslColumn.integer(), value: dslColumn.integer().default(n) }),
             ]),
           );
-          await turn();
-          expect(events).toHaveLength(1);
+          await delivered(events, 1);
           expect(events[0]).toMatchObject({
             tables: [],
             catalog: true,
@@ -220,8 +238,7 @@ for (const seed of seedsFor("next-live-effect-integration", [8864, 8865])) {
               target.governor,
               { replace: true },
             );
-            await turn();
-            expect(events).toHaveLength(1);
+            await delivered(events, 1);
             expect(events[0]).toMatchObject({
               lsn: prior + 1,
               tables: [],

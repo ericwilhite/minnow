@@ -295,8 +295,10 @@ says what to rewrite; the **Migration** list below collects them.
   556.75 to 558 KiB: the old cap is exceeded by 841 bytes, with 439 bytes left under the new cap.
   Relative to that main revision, the three engine-entry raw caps move by 3.25 KiB and gzip caps
   by 1.25 KiB. Adapter isolation and tree-shaking checks are unchanged. The audit is reproducible
-  after building with `node scripts/library-size-audit.mts --base=f452eb82`; it freezes the whole
-  published source family and verifies current source emission against the built bundle first.
+  from the `@minnowdb/core@0.20.0` tag after building with
+  `node scripts/library-size-audit.mts --base=f452eb82`; it freezes the whole published source
+  family and verifies current source emission against the built bundle first. The script was
+  retired in 1.0, whose published bundles are built from `next/`.
 - SQL examples cast plain-number aggregates to `NUMERIC` before `ROUND(value, digits)` so
   they use PostgreSQL's supported overload and return exact decimal text.
 

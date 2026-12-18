@@ -151,8 +151,8 @@ for (const seed of seedsFor("next-fts-admission-cancel", [0xb861, 0xb862]))
                   reach.reach("native forecasts own real buffers during wait");
                   if (mode === "wait") {
                     controller.abort(abort);
-                    await yieldTask();
-                    await yieldTask();
+                    // Bounded: the competing credit stays held, so waiting cannot weaken this.
+                    for (let turn = 0; turn < 50 && state === "pending"; turn++) await yieldTask();
                     expect(
                       state,
                       "statement abort must reject before competing credit is released",
@@ -161,8 +161,7 @@ for (const seed of seedsFor("next-fts-admission-cancel", [0xb861, 0xb862]))
                     reach.reach("abort while credit held");
                   } else {
                     release();
-                    await yieldTask();
-                    await yieldTask();
+                    for (let turn = 0; turn < 50 && state === "pending"; turn++) await yieldTask();
                     expect(
                       state,
                       "statement abort after admission must reject before successful end",
