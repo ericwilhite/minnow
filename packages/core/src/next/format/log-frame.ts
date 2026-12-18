@@ -38,6 +38,7 @@
  *   body loses at most the newest acknowledged group silently (older loss is detected); an
  *   in-order write-back loss may drop a suffix of groups, never reorder or invent one.
  */
+import { MinnowError } from "../../minnow-error.js";
 import { validLogHeaderEnvelope } from "../storage/durable-header.js";
 import {
   DURABLE_CODECS,
@@ -70,7 +71,7 @@ export const MAX_FRAME_PARTS = 0xffff;
 
 export type FrameKind = (typeof DURABLE_CODECS.frame)[keyof typeof DURABLE_CODECS.frame];
 
-export class LogCorruptionError extends Error {
+export class LogCorruptionError extends MinnowError {
   readonly code = "MINNOW_LOG_CORRUPT";
   constructor(message: string) {
     super(message);

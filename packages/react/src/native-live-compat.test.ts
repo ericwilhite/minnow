@@ -12,7 +12,7 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** Structural mirror of next/'s NativeLiveSnapshot<R> without depending on @minnowdb/core. */
+/** Structural mirror of next/'s LiveSnapshot<R> without depending on @minnowdb/core. */
 type NativeLiveSnapshotLike<R extends object> =
   | { readonly status: "loading"; readonly rows: readonly R[] }
   | {
@@ -28,7 +28,7 @@ type NativeLiveSnapshotLike<R extends object> =
       readonly error: unknown;
     };
 
-/** Structural mirror of next/'s NativeLiveStore<R> contract. */
+/** Structural mirror of next/'s LiveStore<R> contract. */
 interface NativeLiveStoreLike<R extends object> extends RefreshableLiveExternalStore<
   NativeLiveSnapshotLike<R>
 > {
@@ -117,7 +117,7 @@ function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-describe("NativeLiveStore structural and runtime compatibility", () => {
+describe("LiveStore structural and runtime compatibility", () => {
   it("drives useLiveQuery across loading -> ready -> incremental update -> error -> reset", () => {
     const harness = createNativeStoreHarness();
     const row1: NativeRow = {
@@ -176,7 +176,7 @@ describe("NativeLiveStore structural and runtime compatibility", () => {
     expect(harness.subscriberCount()).toBe(0);
   });
 
-  it("supports staleWhileRevalidate when switching to a cold NativeLiveStore", () => {
+  it("supports staleWhileRevalidate when switching to a cold LiveStore", () => {
     const first = createNativeStoreHarness();
     const second = createNativeStoreHarness();
     first.publishReady(
@@ -214,7 +214,7 @@ describe("NativeLiveStore structural and runtime compatibility", () => {
     expect(second.subscriberCount()).toBe(0);
   });
 
-  it("suspends cold NativeLiveStore via useSuspenseLiveQuery, deduplicates refresh, and settles on ready or error", async () => {
+  it("suspends cold LiveStore via useSuspenseLiveQuery, deduplicates refresh, and settles on ready or error", async () => {
     let resolveReady: (() => void) | null = null;
     const readyHarness = createNativeStoreHarness(
       () =>
@@ -299,7 +299,7 @@ describe("NativeLiveStore structural and runtime compatibility", () => {
     expect(errorHarness.subscriberCount()).toBe(0);
   });
 
-  it("isolates re-renders in useLiveSelector for bigint and Uint8Array NativeLiveStore slices", () => {
+  it("isolates re-renders in useLiveSelector for bigint and Uint8Array LiveStore slices", () => {
     const harness = createNativeStoreHarness();
     const rowA: NativeRow = {
       id: 9007199254740993n,

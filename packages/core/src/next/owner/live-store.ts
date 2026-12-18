@@ -13,7 +13,7 @@ import type { KeyChange, LiveKey } from "../live/rows.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
 import { payloadBytes } from "./frame.js";
-import { NativeLiveState, type NativeLiveSnapshot } from "../live/state.js";
+import { LiveState, type LiveSnapshot } from "../live/state.js";
 import {
   LiveRows,
   applyLiveRowsMeasured,
@@ -31,7 +31,7 @@ import {
   ClientClosedError,
   DatabaseReplacedError,
   fromWireError,
-  ownerErrorRegistry,
+  defaultErrorRegistry,
 } from "./errors.js";
 const CLIENT_LIVE_CAP = 64 * 1048576;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
@@ -43,7 +43,7 @@ function liveStoreClosedError(): ClientClosedError {
   return error;
 }
 
-export interface NativeLiveOptions<R extends object> {
+export interface LiveStoreOptions<R extends object> {
   readonly key?: LiveKeyOf<R>;
   readonly table?: string;
   readonly maxRows?: number;
@@ -55,29 +55,29 @@ export interface NativeLiveOptions<R extends object> {
     signal: AbortSignal,
   ) => readonly R[] | Promise<readonly R[]>;
 }
-export type NativeStoreSnapshot<R extends object> = NativeLiveSnapshot<R> &
+export type LiveStoreSnapshot<R extends object> = LiveSnapshot<R> &
   Partial<Pick<RowsSnapshot<R>, "changes" | "patch" | "keyChanges">> & {
     readonly result?: Result;
   };
-export interface NativeLiveDriver {
+export interface LiveDriver {
   liveQuery<R extends object>(
     sql: string,
     params?: readonly Param[],
-    options?: NativeLiveOptions<R>,
-  ): NativeLiveStore<R>;
+    options?: LiveStoreOptions<R>,
+  ): LiveStore<R>;
 }
-export type NativeKeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<
-  NativeLiveStore<R>,
+export type KeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<
+  LiveStore<R>,
   "getSnapshot"
 > & {
   readonly $inferKey: R[K];
   readonly getSnapshot: () =>
-    | Exclude<NativeLiveSnapshot<R>, { readonly status: "ready" }>
-    | (Extract<NativeLiveSnapshot<R>, { readonly status: "ready" }> &
+    | Exclude<LiveSnapshot<R>, { readonly status: "ready" }>
+    | (Extract<LiveSnapshot<R>, { readonly status: "ready" }> &
         RowsSnapshot<R> & { readonly result?: Result });
 };
 
-export class NativeLiveStore<R extends object = Row> {
+export class LiveStore<R extends object = Row> {
   declare readonly $inferRow: R;
   static clientUsedBytes(client: ProtocolClient): number {
     return accounts.get(client)?.used ?? 0;
@@ -89,12 +89,12 @@ export class NativeLiveStore<R extends object = Row> {
   };
   readonly #cap: number;
   readonly #account: { used: number };
-  readonly #state: NativeLiveState<R>;
+  readonly #state: LiveState<R>;
   #keyed: LiveRows<R> | null;
   #details: RowsSnapshot<R> | null = null;
   #result: Result | null = null;
-  #cell: NativeLiveSnapshot<R> | null = null;
-  #snapshot: NativeStoreSnapshot<R> | null = null;
+  #cell: LiveSnapshot<R> | null = null;
+  #snapshot: LiveStoreSnapshot<R> | null = null;
   #handle: ClientLiveHandle | null = null;
   #listeners = 0;
   #token = 0;
@@ -114,7 +114,7 @@ export class NativeLiveStore<R extends object = Row> {
   #source = 0;
   #diagnostic = 0;
   #sql: string;
-  #options: NativeLiveOptions<R>;
+  #options: LiveStoreOptions<R>;
   #params: readonly Param[];
   #wait: { promise: Promise<void>; resolve(): void } | null = null;
   readonly #iterators = new Set<() => void>();
@@ -122,7 +122,7 @@ export class NativeLiveStore<R extends object = Row> {
     readonly client: ProtocolClient,
     sql: string,
     params: readonly Param[] = [],
-    options: NativeLiveOptions<R> = {},
+    options: LiveStoreOptions<R> = {},
   ) {
     const { key, table, maxRows, memoryBytes, decode } = options;
     this.#options = {
@@ -141,7 +141,7 @@ export class NativeLiveStore<R extends object = Row> {
       throw new RangeError("A live window needs a positive integer limit");
     this.#account = accounts.get(client) ?? { used: 0 };
     accounts.set(client, this.#account);
-    this.#state = NativeLiveState.create<R>(this.#budget);
+    this.#state = LiveState.create<R>(this.#budget);
     try {
       this.#source =
         LIVE_ERROR_SCRATCH_BYTES +
@@ -194,7 +194,7 @@ export class NativeLiveStore<R extends object = Row> {
     if (this.#account.used === 0 && accounts.get(this.client) === this.#account)
       accounts.delete(this.client);
   }
-  readonly getSnapshot = (): NativeStoreSnapshot<R> => {
+  readonly getSnapshot = (): LiveStoreSnapshot<R> => {
     if (this.#closed) return CLOSED_SNAPSHOT;
     const cell = this.#state.getSnapshot();
     if (this.#cell !== cell) {
@@ -326,7 +326,7 @@ export class NativeLiveStore<R extends object = Row> {
       charged += bytes;
       return true;
     });
-    const owned = fromWireError(wire, ownerErrorRegistry);
+    const owned = fromWireError(wire, defaultErrorRegistry);
     this.#free(this.#diagnostic);
     this.#diagnostic = charged;
     this.#state.error(owned);
@@ -582,14 +582,14 @@ export class NativeLiveStore<R extends object = Row> {
     }
     return promise;
   };
-  [Symbol.asyncIterator](): AsyncIterator<NativeStoreSnapshot<R>, undefined> {
+  [Symbol.asyncIterator](): AsyncIterator<LiveStoreSnapshot<R>, undefined> {
     if (this.#closed) throw liveStoreClosedError();
     if (!this.#allocate(1024)) throw new MemoryAdmissionError("live iterator", 1024, 0);
     let stopped = false,
       dirty = true,
       gap = false,
       baseline = false;
-    const read = (): NativeStoreSnapshot<R> => {
+    const read = (): LiveStoreSnapshot<R> => {
       const snapshot = this.getSnapshot();
       const reset = !baseline || gap;
       baseline = snapshot.status === "ready";
@@ -611,7 +611,7 @@ export class NativeLiveStore<R extends object = Row> {
     };
     const done = { done: true as const, value: undefined };
     let pending: {
-      resolve(value: IteratorResult<NativeStoreSnapshot<R>, undefined>): void;
+      resolve(value: IteratorResult<LiveStoreSnapshot<R>, undefined>): void;
     } | null = null;
     let unsubscribe: () => void;
     try {

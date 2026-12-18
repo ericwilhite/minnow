@@ -5,7 +5,7 @@
  * columnar `db.insert(table, { columns })`.
  */
 import {
-  connectNativeWorkerClient,
+  connectWorkerClient,
   type MinnowDatabaseClient,
   type Param,
   type Result,
@@ -87,7 +87,7 @@ export async function openNext(
 
   try {
     for (let index = 0; index < connections; index++) {
-      const client: MinnowDatabaseClient = connectNativeWorkerClient({
+      const client: MinnowDatabaseClient = connectWorkerClient({
         database: name,
         locks: navigator.locks as unknown as WebLockManager,
         openBroker,

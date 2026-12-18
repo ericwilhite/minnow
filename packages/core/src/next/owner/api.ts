@@ -38,15 +38,21 @@
  *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
  */
 import type { SnapshotApi } from "./snapshot-api.js";
-import type { WritePathStats } from "../access/write-path.js";
+import type {
+  CheckIntegrityOptions,
+  IntegrityReport,
+  ReindexReport,
+  WritePathStats,
+} from "../access/write-path.js";
+import type { Catalog } from "../../engine/catalog.js";
 import type { AnyTable, SchemaDefinition } from "../../engine/schema.js";
-import type { WireMigrationStep } from "../../engine/schema-wire.js";
 import type { MigrationOptions } from "./catalog-migration.js";
+import type { MemoryStats, WireMigrationPlan } from "./compose.js";
+import type { CatalogDescription, ExplainDescription } from "./inspection.js";
 import type { PhysicalType } from "../types.js";
 import type { Int128Values, Int64Values, WideCoefficients } from "../vector/vector.js";
-import type { Broker } from "./election.js";
 import type { WireColumnMeta, WireValue } from "./protocol.js";
-import type { NativeLiveOptions, NativeLiveStore } from "./live-store.js";
+import type { LiveStoreOptions, LiveStore } from "./live-store.js";
 
 /** A value as row access returns it. */
 export type Value = null | boolean | number | bigint | string | Uint8Array | readonly Value[];
@@ -307,19 +313,6 @@ export interface TransactionOptions extends CallOptions {
 /** Statements of one transaction. Ends when the callback settles; using it later throws. */
 export type Transaction = SqlExecutor;
 
-/**
- * @deprecated Nothing returns this shape. `MinnowClient.liveQuery()` (`db.liveQuery(sql)`) returns
- * a `NativeLiveStore`, an external store with `getSnapshot()`, `subscribe()`, `refresh()` and
- * `close()` that the React hooks take directly.
- */
-export interface LiveQuery<TRow = Row> {
-  /** The latest result, or null before the first. */
-  readonly current: Result<TRow> | null;
-  /** Called with each new result, in order. Returns an unsubscribe function. */
-  subscribe(listener: (result: Result<TRow>) => void, onError?: (error: Error) => void): () => void;
-  close(): void;
-}
-
 export type ClientStatus =
   | "connecting"
   | "ready"
@@ -331,45 +324,11 @@ export type ClientStatus =
   | "superseded"
   | "closed";
 
-export interface ClientOptions {
-  /** Database name: nonempty well-formed Unicode, <=80 UTF-8 bytes, never normalized. */
-  readonly database: string;
-  /**
-   * In a page: starts this page's owner worker when it wins the election
-   * (`@minnowdb/core/owner-worker`). Without it the page never hosts.
-   */
-  readonly ownerWorker?: () => Worker;
-  /**
-   * In a dedicated worker: run the owner in this worker when it wins the election (ruling R9).
-   * The page that created the worker should relay its lifecycle (`relayLifecycle(worker)`, which
-   * posts election.ts `LifecycleRelay` messages); without it this worker keeps the store until it
-   * ends, even while its page sits in bfcache.
-   */
-  readonly hostInPlace?: boolean;
-  /** Defaults to the SharedWorker broker shipped with the package. */
-  readonly broker?: Broker;
-  /** Owner settings, applied when this page hosts. */
-  readonly durability?: "strict" | "relaxed";
-  /**
-   * Owner setting, applied when this context hosts: a transaction idle this long is rolled back
-   * and its next call fails with `TransactionIdleTimeoutError`. Defaults to 30 s.
-   */
-  readonly transactionIdleTimeoutMs?: number;
-  /** The one optional memory cap of the owner, in bytes. */
-  readonly memoryLimitBytes?: number;
-  /** Silence before calls fail with `OwnerUnresponsiveError`. */
-  readonly unresponsiveAfterMs?: number;
-  /** As in 0.19: reload the page (at most once a minute) or only report. */
-  readonly whenSuperseded?: "reload" | "prompt";
-  readonly onSuperseded?: (event: { readonly reloading: boolean }) => void;
-  readonly onStatus?: (status: ClientStatus) => void;
-  /** Owner failures that belong to no call (protocol.ts `Diagnostic`). Default: console.error. */
-  readonly onOwnerError?: (event: {
-    readonly kind: string;
-    readonly context: string;
-    readonly error: Error;
-  }) => void;
-}
+/** The schema catalog `catalog()` returns. */
+export type SchemaCatalog = Catalog;
+
+/** Storage and write-path accounting snapshot returned by `storageStats()`. */
+export type StorageStats = WritePathStats;
 
 export interface MinnowClient extends SqlExecutor, SnapshotApi {
   readonly status: ClientStatus;
@@ -387,26 +346,39 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
   liveQuery<R extends object = Row>(
     sql: string,
     params?: readonly Param[],
-    options?: NativeLiveOptions<R>,
-  ): NativeLiveStore<R>;
-  /** The catalog (tables, columns, indexes, views) for Kysely introspection and devtools. */
-  catalog(options?: CallOptions): Promise<unknown>;
-  /** Applies a declarative schema migration atomically on the owner. */
-  migrate?(
+    options?: LiveStoreOptions<R>,
+  ): LiveStore<R>;
+  /**
+   * The schema catalog (tables, columns with stable ids, keys, constraints, views), as Kysely
+   * introspection, devtools and schema tools read it.
+   */
+  catalog(options?: CallOptions): Promise<SchemaCatalog>;
+  /** A detached description of the catalog for display: tables, columns, indexes. */
+  describeCatalog(options?: CallOptions): Promise<CatalogDescription>;
+  /** The lowered plan of one statement; never executes it or claims runtime measurements. */
+  explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;
+  /** Checks extents, catalog and index validity, and (by default) index contents on the owner. */
+  checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;
+  /**
+   * Rebuilds standalone secondary indexes (all, a table's, or one) in one atomic DDL write.
+   * Primary-key, unique-constraint and foreign-key support indexes are refused (2BP01).
+   */
+  reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;
+  /** The owner's memory accounting: cap, use, peak, and waiting requests. */
+  memoryStats(options?: CallOptions): Promise<MemoryStats>;
+  /** The owner's write-path and storage accounting. */
+  storageStats(options?: CallOptions): Promise<StorageStats>;
+  /**
+   * Applies a declarative schema migration atomically on the owner. Takes the owner's DDL writer
+   * turn: do not await it inside an open transaction on the same client.
+   */
+  migrate(
     definition: SchemaDefinition<readonly AnyTable[]>,
     options?: MigrationOptions,
-  ): Promise<{ readonly steps: readonly WireMigrationStep[] }>;
-  /** Reports write-path and storage accounting statistics from the owner. */
-  storageStats?(options?: CallOptions): Promise<WritePathStats>;
+  ): Promise<WireMigrationPlan>;
   /** Waits for in-flight calls, then says `bye`; steps this page down if it hosts. */
   close(): Promise<void>;
 }
-
-/**
- * Relays the page's lifecycle events to a dedicated worker created with `hostInPlace`
- * (election.ts `LifecycleRelay`). Returns a function that stops relaying. Implemented in Phase 2.
- */
-export type RelayLifecycle = (worker: Worker) => () => void;
 
 /** Column metadata as the client keeps it (protocol.ts `WireColumnMeta` → `ResultColumn`). */
 export const resultColumn = (meta: WireColumnMeta): ResultColumn => ({

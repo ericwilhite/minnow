@@ -1,6 +1,7 @@
 /** Page-safe snapshot errors. Native codecs re-export these exact classes. */
+import { MinnowError } from "../minnow-error.js";
 
-export class SnapshotFormatError extends Error {
+export class SnapshotFormatError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_FORMAT";
   constructor(message: string) {
     super(message);
@@ -8,7 +9,7 @@ export class SnapshotFormatError extends Error {
   }
 }
 
-export class SnapshotBudgetError extends Error {
+export class SnapshotBudgetError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_BUDGET";
   constructor(readonly bytes: number) {
     super(`Snapshot needs ${String(bytes)} charged bytes`);
@@ -16,7 +17,7 @@ export class SnapshotBudgetError extends Error {
   }
 }
 
-export class LegacySnapshotError extends Error {
+export class LegacySnapshotError extends MinnowError {
   readonly code = "MINNOW_LEGACY_DATA";
   constructor() {
     super(
@@ -31,7 +32,7 @@ export class LegacySnapshotError extends Error {
  * this build does not read: a newer Minnow wrote it. Not damage; the archive and the target are
  * unchanged. Load it with a Minnow that reads `version` and `codecSet`.
  */
-export class SnapshotVersionError extends Error {
+export class SnapshotVersionError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_VERSION";
   constructor(
     readonly version: number,
@@ -44,7 +45,7 @@ export class SnapshotVersionError extends Error {
   }
 }
 
-export class SnapshotScopeError extends Error {
+export class SnapshotScopeError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_SCOPE";
   constructor(message: string) {
     super(message);
@@ -52,7 +53,7 @@ export class SnapshotScopeError extends Error {
   }
 }
 
-export class SnapshotSourceChangedError extends Error {
+export class SnapshotSourceChangedError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_SOURCE_CHANGED";
   constructor() {
     super("Snapshot source changed during load; retry with an immutable source");
@@ -60,7 +61,7 @@ export class SnapshotSourceChangedError extends Error {
   }
 }
 
-export class SnapshotHandleError extends Error {
+export class SnapshotHandleError extends MinnowError {
   readonly code = "MINNOW_SNAPSHOT_HANDLE";
   constructor(message: string) {
     super(message);

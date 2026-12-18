@@ -12,9 +12,9 @@ Minnow is a columnar SQL database built for the browser. It stores data locally 
 </Callout>
 
 ```ts
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 
-const db = connectNativeWorkerClient({
+const db = connectWorkerClient({
   database: "shop",
   locks: navigator.locks,
   createOwnerWorker: () =>

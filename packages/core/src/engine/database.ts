@@ -1485,6 +1485,20 @@ function migrationResult(steps: readonly MigrationStep[]): MigrateResult {
 }
 
 export type { BatchRow, BatchValue, ColumnarBatch, InsertBatchInput } from "./batch.js";
+import type {
+  DatabaseRow,
+  DeleteBatchInput,
+  UpdateBatchInput,
+  UpsertConflictWhere,
+  UpsertOptions,
+} from "./batch-types.js";
+export type {
+  DatabaseRow,
+  DeleteBatchInput,
+  UpdateBatchInput,
+  UpsertConflictWhere,
+  UpsertOptions,
+} from "./batch-types.js";
 
 export interface InsertBatchResult {
   tableName: string;
@@ -1509,25 +1523,6 @@ export interface UpsertBatchResult extends Omit<InsertBatchResult, "segmentId"> 
   updatedRowCount: number;
   /** Input rows rejected by `conflictWhere`; always 0 without it. */
   skippedRowCount: number;
-}
-
-export interface UpsertConflictWhere {
-  /** Column of the existing conflicting row to test. */
-  column: string;
-  operator: ComparisonOperator;
-  value: BatchValue;
-}
-
-export interface UpsertOptions {
-  /** SQL `ON CONFLICT DO UPDATE ... WHERE` semantics over the existing target row. */
-  conflictWhere?: UpsertConflictWhere;
-}
-
-export interface UpdateBatchInput {
-  /** Stable ordinary arrays; do not mutate or expose changing accessors until the write settles. */
-  keys: readonly BatchValue[];
-  /** Stable ordinary arrays; do not mutate or expose changing accessors until the write settles. */
-  changes: Readonly<Record<string, readonly BatchValue[]>>;
 }
 
 /** `UpdateBatchInput` as the typed overload hands it on; see `ColumnarBatchLike`. */
@@ -1722,11 +1717,6 @@ export interface QueryCursorOptions extends QueryOptions {
   readonly batchRows?: number;
 }
 
-export interface DeleteBatchInput {
-  /** Stable ordinary array; do not mutate or expose changing accessors until the write settles. */
-  keys: readonly BatchValue[];
-}
-
 export interface DeleteBatchResult {
   tableName: string;
   segmentId: string | null;
@@ -1898,8 +1888,6 @@ export interface TableDefinition {
   columns: ColumnDefinition[];
   uniqueKey?: string;
 }
-
-export type DatabaseRow = Record<string, Exclude<BatchValue, null> | null>;
 
 export interface MinnowDatabaseOptions<TSchema extends AnySchema = UntypedSchema> {
   /**

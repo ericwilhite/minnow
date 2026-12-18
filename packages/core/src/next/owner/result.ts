@@ -1,4 +1,5 @@
 /** Canonical client Result over transferred frames. Nothing decodes until requested. */
+import { markMinnowError, type MinnowError } from "../../minnow-error.js";
 import type { ColumnView, Result, ResultColumn, Row, Value } from "./api.js";
 import { resultColumn } from "./api.js";
 import { StreamDictionaries, type FramePayload, type WireVector, type WireFlat } from "./frame.js";
@@ -61,7 +62,10 @@ function setField(row: Record<string, Value>, name: string, value: Value): void 
   else row[name] = value;
 }
 /** A duplicate label cannot select a unique positional column. Constructed locally, never owner-sent. */
-export class AmbiguousResultColumnError extends TypeError {
+export class AmbiguousResultColumnError extends TypeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
   readonly code = "MINNOW_AMBIGUOUS_RESULT_COLUMN";
   override readonly name = "AmbiguousResultColumnError";
   constructor(readonly columnName: string) {

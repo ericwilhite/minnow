@@ -7,8 +7,8 @@
  */
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
   type StoragePlatform,
 } from "../../../packages/core/src/next/owner/entries/worker/auto.ts";
 import type { WebLockManager } from "../../../packages/core/src/next/owner/web-locks.ts";
@@ -22,8 +22,8 @@ const platform: StoragePlatform =
     ? globalThis
     : { indexedDB: self.indexedDB, navigator: { locks: navigator.locks } };
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database) => {
     const chosen = await chooseBackend(database, platform);
     if (chosen.kind !== store)

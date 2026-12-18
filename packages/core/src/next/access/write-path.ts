@@ -1,3 +1,4 @@
+import { MinnowError } from "../../minnow-error.js";
 import type { ChangeFeed } from "./changes.js";
 /**
  * The write path as the owner composes it: transactions, group commit, durability and delivery,
@@ -581,7 +582,7 @@ export interface ExtentDeltaSink {
  */
 export type OpenWritePath = (input: OpenWritePathInput) => Promise<WritePath>;
 
-export class WritePathFailedError extends Error {
+export class WritePathFailedError extends MinnowError {
   readonly code = "MINNOW_WRITE_PATH_FAILED";
   constructor(options?: ErrorOptions) {
     super("A commit or publish could not be made durable; close and reopen the database", options);

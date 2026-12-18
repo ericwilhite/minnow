@@ -1,12 +1,12 @@
 /** Dedicated worker hosting the 1.0 Minnow engine for the interactive home-page console. */
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database) => (await chooseBackend(database, globalThis)).backend,
   {},
   { locks: navigator.locks },

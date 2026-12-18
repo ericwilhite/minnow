@@ -18,7 +18,10 @@ const OPFS_MARKER = "OPFS refused to grow a file";
 const IDB_MARKER = "Native fence read did not complete";
 const CLIENT_MARKER = "The database client is closed";
 const SQL_COMPILER_MARKER = "Unterminated dollar-quoted string";
-const EXECUTOR_MODULES = /\/dist\/next\/(?:exec\/(?!frame-buffers\.js)|lower\/|write\/)/u;
+// The client's error registry rebuilds SQL execution errors from exec/errors.js, an error-only
+// module that carries no executor code.
+const EXECUTOR_MODULES =
+  /\/dist\/next\/(?:exec\/(?!frame-buffers\.js|errors\.js)|lower\/|write\/)/u;
 const LEGACY_RUNTIME_MODULES =
   /\/dist\/(?:engine\/(?:database|client|worker|worker-host|live|typed-live)|storage\/(?:opfs|indexeddb|memory))\.js$/u;
 const LEGACY_EVAL_MODULES =
@@ -35,12 +38,14 @@ const MAIN_THREAD_RAW_BUDGET = 260 * 1024;
 const MAIN_THREAD_GZIP_BUDGET = 80 * 1024;
 const SCHEMA_DSL_RAW_BUDGET = 60 * 1024;
 const SCHEMA_DSL_GZIP_BUDGET = 20 * 1024;
-const LIVE_ENTRY_GZIP_BUDGET = 29 * 1024;
+// The live entry carries the client error registry, which rebuilds every SQL and constraint error
+// class across the port (measured 29,843 bytes gzip with them).
+const LIVE_ENTRY_GZIP_BUDGET = 30 * 1024;
 
 /** A worker-hosted 1.0 application's main-thread imports: connect, declare, catch, and query. */
 const MAIN_THREAD_APPLICATION = `
   import {
-    connectNativeWorkerClient,
+    connectWorkerClient,
     MinnowDatabaseClient,
     MemoryAdmissionError,
     SessionLostError,
@@ -53,7 +58,7 @@ const MAIN_THREAD_APPLICATION = `
   } from "@minnowdb/kysely";
   import { useLiveQuery, useSuspenseLiveQuery } from "@minnowdb/react";
   console.log(
-    connectNativeWorkerClient, MinnowDatabaseClient, MemoryAdmissionError, SessionLostError,
+    connectWorkerClient, MinnowDatabaseClient, MemoryAdmissionError, SessionLostError,
     DatabaseReplacedError, LegacyDataError, column, schema, table,
     MinnowDialect, createKyselyLiveQueries, jsonArrayFrom, jsonBuildObject, jsonObjectFrom,
     useLiveQuery, useSuspenseLiveQuery,

@@ -2,7 +2,7 @@
  * Classifies any Minnow 1.0 error (including worker-rehydrated errors, cross-realm clones,
  * wrapped cause chains, platform DOMExceptions, and PostgreSQL SQLSTATE errors) into the
  * caller-facing decision tuple: `kind`, `retryable`, `mayHavePublished`, `connectionUsable`,
- * and `sqlstate`.
+ * and `sqlState`.
  *
  * Safety invariant for offline mutation queues: whenever a write or publish may have taken
  * effect (`OutcomeUnknownError`, `ImportOutcomeUnknownError`, `CommittedWithoutResultError`,
@@ -68,7 +68,7 @@ export interface ErrorClassification {
   readonly retryable: boolean;
   readonly mayHavePublished: boolean;
   readonly connectionUsable: boolean;
-  readonly sqlstate: string | null;
+  readonly sqlState: string | null;
 }
 
 const MAX_CAUSE_DEPTH = 8;
@@ -115,50 +115,50 @@ function matchIdentity(
   return false;
 }
 
-function classifySqlState(sqlstate: string): ErrorClassification {
-  if (sqlstate.startsWith("23")) {
+function classifySqlState(sqlState: string): ErrorClassification {
+  if (sqlState.startsWith("23")) {
     return {
       kind: "constraint",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
-  if (sqlstate === "40001" || sqlstate === "40P01") {
+  if (sqlState === "40001" || sqlState === "40P01") {
     return {
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
-  if (sqlstate === "40003") {
+  if (sqlState === "40003") {
     return {
       kind: "unknown-outcome",
       retryable: false,
       mayHavePublished: true,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
-  if (sqlstate === "57014") {
+  if (sqlState === "57014") {
     return {
       kind: "cancelled",
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
-  if (sqlstate.startsWith("53")) {
+  if (sqlState.startsWith("53")) {
     return {
       kind: "transient",
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   return {
@@ -166,7 +166,7 @@ function classifySqlState(sqlstate: string): ErrorClassification {
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate,
+    sqlState,
   };
 }
 
@@ -207,28 +207,28 @@ const RECORDED_CODE_CLASSIFICATIONS: Readonly<Record<string, ErrorClassification
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: null,
+    sqlState: null,
   },
   MINNOW_SPILL_QUOTA: {
     kind: "quota",
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: null,
+    sqlState: null,
   },
   MINNOW_PLANNING: {
     kind: "sql",
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: null,
+    sqlState: null,
   },
   MINNOW_PARAMETER_BIND: {
     kind: "sql",
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: null,
+    sqlState: null,
   },
   MINNOW_DIVISION_BY_ZERO: classifySqlState("22012"),
   MINNOW_NUMERIC_OUT_OF_RANGE: classifySqlState("22003"),
@@ -247,7 +247,7 @@ const RECORDED_CODE_CLASSIFICATIONS: Readonly<Record<string, ErrorClassification
     retryable: true,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: "25P03",
+    sqlState: "25P03",
   },
 };
 
@@ -277,7 +277,7 @@ function classifyDirect(
 ): ErrorClassification | null {
   const record = asRecord(error);
   if (record === null) return null;
-  const sqlstate = readSqlState(record);
+  const sqlState = readSqlState(record);
   const name = safeGet(record, "name");
   const code = safeGet(record, "code");
   const effect = safeGet(record, "effect");
@@ -300,7 +300,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: reason === "expired",
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -317,7 +317,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlstate: sqlstate ?? "40003",
+      sqlState: sqlState ?? "40003",
     };
   }
   if (
@@ -341,7 +341,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -358,7 +358,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   if (matchIdentity(error, record, SessionLostError, "SessionLostError", "MINNOW_SESSION_LOST")) {
@@ -368,7 +368,7 @@ function classifyDirect(
         retryable: true,
         mayHavePublished: false,
         connectionUsable: true,
-        sqlstate,
+        sqlState,
       };
     }
     return {
@@ -376,7 +376,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -394,7 +394,7 @@ function classifyDirect(
         retryable: true,
         mayHavePublished: false,
         connectionUsable: false,
-        sqlstate,
+        sqlState,
       };
     }
     return {
@@ -402,7 +402,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -422,7 +422,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: true,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -444,7 +444,7 @@ function classifyDirect(
         retryable: false,
         mayHavePublished: false,
         connectionUsable,
-        sqlstate: sqlstate ?? causeClass.sqlstate,
+        sqlState: sqlState ?? causeClass.sqlState,
       };
     }
     return {
@@ -452,7 +452,7 @@ function classifyDirect(
       retryable: connectionUsable,
       mayHavePublished: false,
       connectionUsable,
-      sqlstate: sqlstate ?? "58030",
+      sqlState: sqlState ?? "58030",
     };
   }
 
@@ -463,7 +463,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -481,7 +481,7 @@ function classifyDirect(
         retryable: false,
         mayHavePublished: false,
         connectionUsable: false,
-        sqlstate,
+        sqlState,
       };
     }
     return {
@@ -489,7 +489,7 @@ function classifyDirect(
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -508,7 +508,7 @@ function classifyDirect(
       retryable: true,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -527,7 +527,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -538,7 +538,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (matchIdentity(error, record, LegacySnapshotError, "LegacySnapshotError")) {
@@ -547,7 +547,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   if (matchIdentity(error, record, LegacyDataError, "LegacyDataError", "MINNOW_LEGACY_DATA")) {
@@ -556,7 +556,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -567,7 +567,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -593,7 +593,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
   if (
@@ -609,7 +609,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -624,7 +624,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -641,7 +641,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: false,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -658,7 +658,7 @@ function classifyDirect(
       retryable: false,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -677,7 +677,7 @@ function classifyDirect(
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: sqlstate ?? "53200",
+      sqlState: sqlState ?? "53200",
     };
   }
   if (
@@ -694,7 +694,7 @@ function classifyDirect(
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate: sqlstate ?? "25P03",
+      sqlState: sqlState ?? "25P03",
     };
   }
   if (
@@ -713,7 +713,7 @@ function classifyDirect(
       retryable: true,
       mayHavePublished: false,
       connectionUsable: true,
-      sqlstate,
+      sqlState,
     };
   }
 
@@ -728,12 +728,12 @@ function classifyDirect(
 
   // 11. PostgreSQL SQLSTATE errors (constraint violations, serialization, cancellation, SQL errors).
   // Never let a wrapper's SQLSTATE downgrade an unknown-outcome cause to mayHavePublished: false.
-  if (sqlstate !== null) {
+  if (sqlState !== null) {
     if (checkCauseBeforeSqlState) {
       const unknownOutcome = findUnknownOutcomeInCause(error);
       if (unknownOutcome !== null) return unknownOutcome;
     }
-    return classifySqlState(sqlstate);
+    return classifySqlState(sqlState);
   }
 
   return null;
@@ -742,11 +742,11 @@ function classifyDirect(
 /**
  * Classifies any thrown value into a structured `ErrorClassification`.
  *
- * Recognizes 1.0 error classes by `instanceof`, `name`, `code`, and `sqlState`/`sqlstate` so
+ * Recognizes 1.0 error classes by `instanceof`, `name`, `code`, and `sqlState`/`sqlState` so
  * worker-rehydrated and cross-realm errors classify identically. Unrecognized wrapper errors
  * unwrap their `cause` chain (cycle-safe, bounded depth). Unrecognized plain errors and non-Error
  * values default to `{ kind: "unknown", retryable: false, mayHavePublished: false,
- * connectionUsable: true, sqlstate: null }`.
+ * connectionUsable: true, sqlState: null }`.
  */
 export function classifyError(error: unknown): ErrorClassification {
   const direct = classifyDirect(error);
@@ -774,6 +774,6 @@ export function classifyError(error: unknown): ErrorClassification {
     retryable: false,
     mayHavePublished: false,
     connectionUsable: true,
-    sqlstate: null,
+    sqlState: null,
   };
 }

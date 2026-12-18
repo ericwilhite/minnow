@@ -12,7 +12,7 @@ import { StorageCore } from "./storage-core.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
 import { Governor } from "../memory/governor.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { decodeResult } from "../owner/result.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -294,7 +294,7 @@ it("keeps the direct plan where the native owner's admission bound refuses the g
       paths.push(this);
       maintain.call(this);
     });
-  const owner = await openNativeOwner({ backend: new MemoryBackend(), memoryLimitBytes: 27 << 20 }),
+  const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 27 << 20 }),
     client = new ProtocolClient(),
     channel = new MessageChannel();
   start.mockRestore();

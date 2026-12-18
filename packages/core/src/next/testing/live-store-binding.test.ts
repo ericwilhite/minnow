@@ -8,7 +8,7 @@ import {
   LIVE_STORE_BINDING_REACH,
   LIVE_STORE_DISPOSAL_REACH,
 } from "../../testing/reach.js";
-import { NativeLiveStore, type NativeLiveOptions } from "../owner/live-store.js";
+import { LiveStore, type LiveStoreOptions } from "../owner/live-store.js";
 import type { Param } from "../owner/api.js";
 import { captureLiveParams } from "../owner/live-params.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -37,7 +37,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
               key: "id",
               table: "t",
               memoryBytes: 4 * 1048576,
-            } satisfies NativeLiveOptions<{ id: number; n: bigint }>;
+            } satisfies LiveStoreOptions<{ id: number; n: bigint }>;
             const store = db.liveQuery<{ id: number; n: bigint }>(
               "SELECT id,n FROM t ORDER BY id",
               [],
@@ -157,7 +157,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
               refreshSettled = false;
             let releaseRefresh: (() => void) | undefined;
             let refreshing: Promise<void> | undefined;
-            const reentrant = new NativeLiveStore(f.client, "SELECT id FROM t", [], {
+            const reentrant = new LiveStore(f.client, "SELECT id FROM t", [], {
               decode: async (result) => {
                 calls++;
                 if (calls === 1 && failDecode) throw new Error("first decode rejected");
@@ -195,7 +195,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
             const gate: { release?: () => void } = {};
             let entered = false;
             let decoders = 0;
-            const slow = new NativeLiveStore<{ id: number }>(f.client, "SELECT id FROM t", [], {
+            const slow = new LiveStore<{ id: number }>(f.client, "SELECT id FROM t", [], {
               decode: async (result) => {
                 entered = true;
                 decoders++;
@@ -262,7 +262,7 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
           const db = new MinnowDatabaseClient(f.client, { ready: Promise.resolve() });
           let closed: Promise<void> | null = null;
           if (phase === "capture") {
-            const escaped: { store?: NativeLiveStore } = {};
+            const escaped: { store?: LiveStore } = {};
             try {
               expect(() => {
                 escaped.store = db.liveQuery("SELECT 1", [], {
@@ -274,7 +274,7 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
               }).toThrow(/closed/i);
               expect(closed).toBeInstanceOf(Promise);
               await Promise.resolve(closed);
-              expect(NativeLiveStore.clientUsedBytes(f.client)).toBe(0);
+              expect(LiveStore.clientUsedBytes(f.client)).toBe(0);
               reach.reach("capture teardown");
               reach.reach("zero charge");
             } finally {
@@ -388,36 +388,36 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
       fc.asyncProperty(fc.constantFrom(8, 32, 128), async (width) => {
         reach.beginHistory();
         const client = new ProtocolClient();
-        const stores: NativeLiveStore[] = [];
+        const stores: LiveStore[] = [];
         let refused = false;
         try {
-          const escaped: { store?: NativeLiveStore } = {};
+          const escaped: { store?: LiveStore } = {};
           const view = new Uint8Array(new ArrayBuffer(16 * 1048576), 0, 1);
           try {
             expect(() => {
-              escaped.store = new NativeLiveStore(client, "SELECT $1 v", [view]);
+              escaped.store = new LiveStore(client, "SELECT $1 v", [view]);
             }).toThrow(/live source/);
           } finally {
             await escaped.store?.close();
           }
-          expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+          expect(LiveStore.clientUsedBytes(client)).toBe(0);
           reach.reach("wide source view refused");
           const shadow = new Uint8Array(new ArrayBuffer(16 * 1048576), 0, 1);
           Object.defineProperty(shadow, "buffer", { value: new ArrayBuffer(1) });
           try {
             expect(() => {
-              escaped.store = new NativeLiveStore(client, "SELECT $1", [shadow]);
+              escaped.store = new LiveStore(client, "SELECT $1", [shadow]);
             }).toThrow(/live source/);
           } finally {
             await escaped.store?.close();
           }
-          expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+          expect(LiveStore.clientUsedBytes(client)).toBe(0);
           reach.reach("shadowed source view refused");
           const metadata: { close?: () => Promise<void> } = {};
           for (const kind of ["table", "key"] as const) {
             try {
               expect(() => {
-                const store = new NativeLiveStore<Record<string, number>>(client, "SELECT 1", [], {
+                const store = new LiveStore<Record<string, number>>(client, "SELECT 1", [], {
                   [kind]: "x".repeat(16 * 1048576),
                 });
                 metadata.close = () => store.close();
@@ -426,12 +426,12 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
               await metadata.close?.();
               delete metadata.close;
             }
-            expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+            expect(LiveStore.clientUsedBytes(client)).toBe(0);
           }
           reach.reach("wide source metadata refused");
           for (let i = 0; i < 4096; i++) {
             try {
-              stores.push(new NativeLiveStore(client, "SELECT $1 v", ["x".repeat(width)]));
+              stores.push(new LiveStore(client, "SELECT $1 v", ["x".repeat(width)]));
             } catch (error) {
               expect(error).toMatchObject({ code: "MINNOW_MEMORY_ADMISSION" });
               refused = true;
@@ -453,7 +453,7 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
           client.close();
         }
         expect(stores.every((store) => store.usedBytes === 0)).toBe(true);
-        expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+        expect(LiveStore.clientUsedBytes(client)).toBe(0);
         reach.reach("all credit returned");
       }),
       { seed, numRuns: 2 },
@@ -515,11 +515,7 @@ for (const seed of seedsFor("next-live-store-capture", [8898, 8899]))
           else {
             expect(captured).toEqual([n]);
             const f = await setup();
-            const store = new NativeLiveStore<{ v: number }>(
-              f.client,
-              "SELECT $1::integer v",
-              captured,
-            );
+            const store = new LiveStore<{ v: number }>(f.client, "SELECT $1::integer v", captured);
             try {
               await store.refresh();
               expect(store.getSnapshot().rows).toEqual([{ v: n }]);

@@ -1,0 +1,41 @@
+/** Public 1.0 schema entry: the declarative schema DSL, its row types, and `typedTable()`. */
+export { column, schema, table, view } from "../../../engine/schema.js";
+export type {
+  AnyColumn,
+  AnySchema,
+  AnyTable,
+  AnyView,
+  ColumnBuilder,
+  ColumnReferenceSpec,
+  InferInsertRow,
+  InferRow,
+  InferUpdateChanges,
+  InferViewRow,
+  JsonShape,
+  PrimaryKeyKeys,
+  PrimaryKeyValue,
+  ReferentialAction,
+  SchemaColumnType,
+  SchemaDeclaredType,
+  SchemaDefinition,
+  SchemaValue,
+  TableCheck,
+  TableForeignKey,
+  TableIndex,
+  TableIndexColumn,
+  TableName,
+  TableOf,
+  TableOptions,
+  TableSchema,
+  ViewSchema,
+} from "../../../engine/schema.js";
+export { typedTable } from "../typed-table.js";
+export type {
+  TypedTable,
+  TypedTableChanges,
+  TypedTableExecutor,
+  TypedTableFilter,
+  TypedTableInsertOptions,
+  TypedTableOrder,
+  TypedTableQueryOptions,
+} from "../typed-table.js";

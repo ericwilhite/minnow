@@ -16,7 +16,6 @@ import {
   planMigration,
   schema,
   table,
-  typedTable,
   view,
   type AnyTable,
   type InferInsertRow,
@@ -271,7 +270,7 @@ describe("SQL-domain and composite-key schema declarations", () => {
     expect(restored.tables[1]?.foreignKeys).toEqual(entries.foreignKeys);
   });
 
-  it("creates composite keys and relations and supports typed composite mutations", async () => {
+  it("creates composite keys and relations and supports composite-key mutations", async () => {
     const store = new MemoryBlockStore();
     const database = new MinnowDatabase(store);
     const entries = table(
@@ -296,27 +295,31 @@ describe("SQL-domain and composite-key schema declarations", () => {
     );
     await database.migrate(schema([entries, accounts]));
     const tenant = "9b2c7c8f-6f56-4a78-a8e1-7936cc12bd83";
-    await typedTable(database, accounts).insert([{ tenant_id: tenant, account_no: 7 }]);
-    const handle = typedTable(database, entries);
-    await handle.insert([{ tenant_id: tenant, account_no: 7, entry_no: 1, memo: "before" }]);
+    await database.execute("INSERT INTO accounts (tenant_id, account_no) VALUES ($1, 7)", [tenant]);
+    await database.execute(
+      "INSERT INTO entries (tenant_id, account_no, entry_no, memo) VALUES ($1, 7, 1, 'before')",
+      [tenant],
+    );
     await expect(
-      handle.update({
-        keys: [{ tenant_id: tenant, account_no: 7, entry_no: 1 }],
-        changes: { memo: ["after"] },
-      }),
+      database.execute(
+        "UPDATE entries SET memo = 'after' WHERE tenant_id = $1 AND account_no = 7 AND entry_no = 1",
+        [tenant],
+      ),
     ).resolves.toMatchObject({ kind: "update", rowCount: 1 });
-    expect(
+    const read = async () =>
       (
         await database.query("SELECT tenant_id, account_no, entry_no, memo FROM entries", {
           memoize: false,
         })
-      ).rows,
-    ).toEqual([{ tenant_id: tenant, account_no: 7, entry_no: 1, memo: "after" }]);
-    expect(await handle.rows()).toEqual([
+      ).rows;
+    expect(await read()).toEqual([
       { tenant_id: tenant, account_no: 7, entry_no: 1, memo: "after" },
     ]);
-    await handle.delete({ keys: [{ tenant_id: tenant, account_no: 7, entry_no: 1 }] });
-    expect(await handle.rows()).toEqual([]);
+    await database.execute(
+      "DELETE FROM entries WHERE tenant_id = $1 AND account_no = 7 AND entry_no = 1",
+      [tenant],
+    );
+    expect(await read()).toEqual([]);
     store.close();
   });
 
@@ -419,36 +422,6 @@ describe("SQL-domain and composite-key schema declarations", () => {
       ),
     ).rejects.toThrow("Backfills cannot be removed: flags.state");
     store.close();
-  });
-});
-
-describe("typedTable SQL execution", () => {
-  it("routes inserts, updates, deletes, and reads through SQL", async () => {
-    const definition = table("typed_rows", {
-      id: column.number().unique(),
-      value: column.string(),
-      note: column.string().nullable(),
-    });
-    const database = new MinnowDatabase(new MemoryBlockStore());
-    await database.migrate(schema([definition]));
-    const execute = vi.spyOn(database, "execute");
-    const query = vi.spyOn(database, "query");
-    const handle = typedTable(database, definition);
-
-    await handle.insert([
-      { id: 1, value: "a" },
-      { id: 2, value: "b", note: "old" },
-    ]);
-    await handle.update({ keys: [1, 2], changes: { value: ["A", "B"], note: [undefined, "new"] } });
-    await handle.delete({ keys: [1] });
-    await expect(handle.rows()).resolves.toEqual([{ id: 2, value: "B", note: "new" }]);
-
-    expect(execute.mock.calls.map(([sql]) => sql.split(" ")[0])).toEqual([
-      "INSERT",
-      "UPDATE",
-      "DELETE",
-    ]);
-    expect(query).toHaveBeenCalledWith(expect.stringMatching(/^SELECT /));
   });
 });
 
@@ -1133,13 +1106,11 @@ for (const implementation of implementations()) {
     const again = await database.migrate(schema([people, orders]));
     expect(again.steps).toEqual([]);
 
-    const handle = typedTable(database, people);
-    await handle.insert([
+    await database.insertBatch("people", [
       { name: "Ada", score: 10, joined: new Date("2026-01-01T00:00:00.000Z") },
       { name: "Grace", score: 20 },
     ]);
-    const rows = await handle.rows();
-    expectTypeOf(rows).toEqualTypeOf<Array<{ name: string; score: number; joined: Date | null }>>();
+    const rows = (await database.query("SELECT name, score, joined FROM people")).rows;
     expect(rows.find((row) => row.name === "Grace")?.joined).toBeNull();
 
     // Evolve: add a nullable column, rename one, widen nullability.
@@ -1154,13 +1125,14 @@ for (const implementation of implementations()) {
     expect(evolution.steps.map(({ kind }) => kind).sort()).toEqual(["add-column", "rename-column"]);
     expect((await database.migrate(schema([evolved, orders]))).steps).toEqual([]);
 
-    const evolvedHandle = typedTable(database, evolved);
-    const evolvedRows = await evolvedHandle.rows();
-    expect(evolvedRows.find((row) => row.name === "Ada")).toMatchObject({
+    const evolvedRows = async () =>
+      (await database.query("SELECT name, points, joined, city FROM people", { memoize: false }))
+        .rows;
+    expect((await evolvedRows()).find((row) => row.name === "Ada")).toMatchObject({
       points: 10,
       city: null,
     });
-    await evolvedHandle.insert([{ name: "Katherine", points: 30, city: "DC" }]);
+    await database.insertBatch("people", [{ name: "Katherine", points: 30, city: "DC" }]);
     const sql = await database.query(
       "SELECT name, points, city FROM people WHERE city = 'DC' ORDER BY name",
     );
@@ -1171,9 +1143,8 @@ for (const implementation of implementations()) {
     expect(nullFilled.rows).toEqual([{ present: 1, total: 3 }]);
 
     // Upserts written before the column existed replay as NULL for it afterwards.
-    await evolvedHandle.upsert([{ name: "Grace", points: 21 }]);
-    const graceRows = await evolvedHandle.rows();
-    expect(graceRows.find((row) => row.name === "Grace")).toMatchObject({
+    await database.upsertBatch("people", [{ name: "Grace", points: 21 }]);
+    expect((await evolvedRows()).find((row) => row.name === "Grace")).toMatchObject({
       points: 21,
       city: null,
     });

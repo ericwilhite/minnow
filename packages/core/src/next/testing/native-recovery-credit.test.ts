@@ -9,7 +9,7 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { WriteCredits } from "../write/credits.js";
 import { yieldTask } from "../task.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 
@@ -32,7 +32,7 @@ for (const seed of seedsFor("next-native-recovery-credit", [47223, 47224]))
             observe = false,
             denied = 0;
           let db: Awaited<ReturnType<typeof MinnowDatabase.open>> | undefined,
-            owner: Awaited<ReturnType<typeof openNativeOwner>> | undefined,
+            owner: Awaited<ReturnType<typeof openOwner>> | undefined,
             client: MinnowDatabaseClient | undefined,
             channel: MessageChannel | undefined;
           const reads = new Set<Promise<Uint8Array>>();
@@ -158,7 +158,7 @@ for (const seed of seedsFor("next-native-recovery-credit", [47223, 47224]))
             await db.close();
             db = undefined;
             reopening = true;
-            owner = await openNativeOwner(options);
+            owner = await openOwner(options);
             expect(readChecked).toBe(true);
             channel = new MessageChannel();
             const raw = new ProtocolClient();

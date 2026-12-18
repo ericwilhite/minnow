@@ -8,7 +8,7 @@ import {
   WRITE_PIN_HOLDINGS_REACH,
   WRITE_RECOVERY_HOLDINGS_REACH,
 } from "../../testing/reach.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
@@ -49,7 +49,7 @@ it("binds the storage floor and the owner's scratch control into write growth", 
     bound.mockRestore();
     retained.mockRestore();
   });
-  const owner = await openNativeOwner({
+  const owner = await openOwner({
     backend: new SimBackend(new SimDisk()),
     memoryLimitBytes: 64 << 20,
   });

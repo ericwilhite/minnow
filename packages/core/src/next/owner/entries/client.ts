@@ -9,43 +9,41 @@ export type {
   MemoryStats,
   MigrationOptions,
   ReindexReport,
-  StorageStats,
   WireMigrationPlan,
   WireMigrationStep,
   WritePathStats,
 } from "../database-client.js";
-export { connectNativeClient, subscribeClientStatus } from "../client-connect.js";
-export type { NativeClientConnectionOptions } from "../client-connect.js";
+export { connectClient, subscribeClientStatus } from "../client-connect.js";
+export type { ClientConnectionOptions } from "../client-connect.js";
 export { classifyError } from "../classify-error.js";
 export type { ErrorClassification, ErrorKind } from "../classify-error.js";
-export { connectNativeWorkerClient } from "../client-worker-connect.js";
-export type { NativeWorkerClientOptions } from "../client-worker-connect.js";
-export { NativeLiveStore } from "../live-store.js";
+export { MinnowError } from "../../../minnow-error.js";
+export { connectWorkerClient } from "../client-worker-connect.js";
+export type { WorkerClientOptions } from "../client-worker-connect.js";
+export { LiveStore } from "../live-store.js";
 export type {
-  NativeKeyedLiveStore,
-  NativeLiveDriver,
-  NativeLiveOptions,
-  NativeStoreSnapshot,
+  KeyedLiveStore,
+  LiveDriver,
+  LiveStoreOptions,
+  LiveStoreSnapshot,
 } from "../live-store.js";
 export type {
   CallOptions,
-  ClientOptions,
   ClientStatus,
   ColumnView,
   ColumnarInput,
   Cursor,
   CursorOptions,
   InsertOptions,
-  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Re-exported for compatibility until removal.
-  LiveQuery,
   MinnowClient,
   Param,
   PreparedStatement,
-  RelayLifecycle,
   Result,
   ResultColumn,
   Row,
+  SchemaCatalog,
   SqlExecutor,
+  StorageStats,
   Transaction,
   TransactionOptions,
   UpsertConflictOperator,
@@ -60,7 +58,9 @@ export type { MinnowSqlDriver, MinnowSqlExecutor } from "../sql-driver.js";
 export type {
   SnapshotApi,
   SnapshotExportOptions,
+  SnapshotExportProgress,
   SnapshotImportOptions,
+  SnapshotImportProgress,
   SnapshotSummary,
 } from "../snapshot-api.js";
 
@@ -89,6 +89,7 @@ export {
   ClientClosedError,
   CommittedWithoutResultError,
   ConnectionRefusedError,
+  type ConnectionRefusedReason,
   DatabaseReplacedError,
   DurableFormatError,
   ImportNotPublishedError,
@@ -129,5 +130,26 @@ export {
   SnapshotVersionError,
 } from "../../snapshot-errors.js";
 export { DatabaseIdentityExhaustedError, UnsupportedPlanError } from "../../errors.js";
+export { PlanningError } from "../../planning-error.js";
+export {
+  CannotConvertError,
+  CardinalityError,
+  DatetimeOverflowError,
+  DivisionByZeroError,
+  ExecutionError,
+  NumericOutOfRangeError,
+  ParameterBindError,
+  QueryCancelledError,
+} from "../../exec/errors.js";
+export {
+  BatchTooLargeError,
+  CardinalityViolationError,
+  CheckViolationError,
+  ClosedSetViolationError,
+  ForeignKeyViolationError,
+  NotNullViolationError,
+  RestrictViolationError,
+  UniqueViolationError,
+} from "../../access/modify.js";
 export { MemoryAdmissionError } from "../../memory-values.js";
 export { InvalidStoreNameError } from "../../store-name.js";

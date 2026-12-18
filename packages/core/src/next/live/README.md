@@ -39,7 +39,7 @@ package exports stay unchanged until cutover. The unreleased 1.0 behavior notes 
   result deliveries share the same active job and replacement slot. Error acknowledgements
   release credit without accepting data or advancing the rekey watermark. The next successful
   read delivers ready even when its rows equal the last good rows.
-- `NativeLiveState` supplies stable loading/ready/error snapshot cells and charged listeners.
+- `LiveState` supplies stable loading/ready/error snapshot cells and charged listeners.
   Loading and error keep the last good rows. B6 supplies the row payload's account, refresh
   promise sharing and adapter lifecycle. `LiveRows` supplies unique-key validation, stable row
   identity, window result-bound enforcement, keyed changes, and reset/retained-position patches.
@@ -185,7 +185,7 @@ which keeps the durable database identity and re-subscribes with a fresh read.
 
 ## Private receiving bindings
 
-`owner/live-store.ts` connects canonical `Result` decoding to `NativeLiveState` and `LiveRows`.
+`owner/live-store.ts` connects canonical `Result` decoding to `LiveState` and `LiveRows`.
 `MinnowDatabaseClient.liveQuery` owns store shutdown; the private React helper supplies this
 store to the existing structural hooks, and Kysely compiles SELECTs and applies configured
 native decoding and the supplied database's result plugins. No package exports are switched.

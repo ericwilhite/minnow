@@ -1,7 +1,7 @@
 import {
   createOpfsBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "../../dist/next/owner/entries/worker/opfs.js";
 import { Governor, type NativeGrantGroupOptions } from "../../dist/next/memory/governor.js";
 import { webLocks } from "../../dist/next/storage/opfs.js";
@@ -16,8 +16,8 @@ Governor.prototype.admitGroup = function (this: Governor, options: NativeGrantGr
   return admitGroup.call(this, options);
 };
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (name) => {
     const root = await navigator.storage.getDirectory();
     const directory = await root.getDirectoryHandle(name, { create: true });

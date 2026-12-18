@@ -2,9 +2,9 @@
 import { act, createElement, StrictMode, Suspense, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it } from "vitest";
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
+import { installOwnerWorker, type OwnerWorkerScope } from "@minnowdb/core/worker/memory";
 import { MinnowDialect, createKyselyLiveQueries } from "@minnowdb/kysely";
 import { Kysely } from "kysely";
 import { useSuspenseLiveQuery } from "./index.js";
@@ -125,11 +125,11 @@ function createWorkerFixture(): {
 
   const createOwnerWorker = (): Worker => {
     let listener: ((event: { data: unknown }) => void) | null = null;
-    const scope: NativeWorkerScope = {
+    const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (data) => queueMicrotask(() => listener?.({ data })),
     };
-    const service = installNativeOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
+    const service = installOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
     return {
       get onmessage() {
         return listener;
@@ -156,7 +156,7 @@ it.each([false, true])(
   "a Kysely live query loaded by Suspense reaches the engine once when the boundary commits later (StrictMode %s)",
   async (strict) => {
     const { createOwnerWorker, locks } = createWorkerFixture();
-    const client = connectNativeWorkerClient({
+    const client = connectWorkerClient({
       database: `react-suspense-stack-${String(strict)}`,
       locks,
       createOwnerWorker,

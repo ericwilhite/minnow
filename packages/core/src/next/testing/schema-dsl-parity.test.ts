@@ -19,13 +19,13 @@ import { deserializeSchema, serializeSchema } from "../../engine/schema-wire.js"
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
-import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
+import { openOwner, type Owner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import type { CatalogOwnerEngine } from "../owner/compose.js";
 
-async function connectClient(owner: NativeOwner): Promise<{
+async function connectClient(owner: Owner): Promise<{
   readonly client: MinnowDatabaseClient;
   readonly close: () => Promise<void>;
 }> {
@@ -909,8 +909,8 @@ describe("1.0 Schema DSL full parity", () => {
       );
       expect(roundTripped.tables[0]?.columns.checksum?.nativeBackfillValue).toEqual(rawBackfill);
 
-      const directOwner = await openNativeOwner({ backend: new MemoryBackend() });
-      const wireOwner = await openNativeOwner({ backend: new MemoryBackend() });
+      const directOwner = await openOwner({ backend: new MemoryBackend() });
+      const wireOwner = await openOwner({ backend: new MemoryBackend() });
       try {
         const directConn = await connectClient(directOwner);
         const wireConn = await connectClient(wireOwner);

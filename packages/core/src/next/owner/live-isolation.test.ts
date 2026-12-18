@@ -10,7 +10,7 @@ it("bundles page live decoding, reconciliation and diagnostics without native wr
       contents: `
         export { decodeLiveColumn } from "./live-column.js";
         export { LiveRows } from "../live/rows.js";
-        export { NativeLiveState } from "../live/state.js";
+        export { LiveState } from "../live/state.js";
         export { prepareLiveError } from "../live/errors.js";
         export { MemoryAdmissionError } from "../memory-values.js";
       `,

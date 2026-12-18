@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 
 function sqlStateOf(error: unknown): string | undefined {
@@ -326,7 +326,7 @@ describe("guarded columnar upsert(..., { conflictWhere })", () => {
   });
 
   it("works across the worker protocol boundary via MinnowDatabaseClient", async () => {
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const channel = new MessageChannel();
     const protocol = new ProtocolClient();
     owner.accept(channel.port2);

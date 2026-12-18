@@ -11,7 +11,7 @@
  * corpus's own recorded results, so a browser-only divergence is reported as a plain failure
  * against ground truth rather than as a difference from Node.
  */
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 import {
   SqlLogicFailure,
   parseSqlLogicTest,
@@ -107,7 +107,7 @@ async function openDatabase(
   progress: MutableSqlLogicBrowserProgress,
   memoryMiB?: number,
 ): Promise<SqlLogicDatabase> {
-  const client = connectNativeWorkerClient({
+  const client = connectWorkerClient({
     database: uniqueName(`sqllogictest-${kind}`),
     locks: navigator.locks,
     createOwnerWorker: () => spawn(kind, memoryMiB),

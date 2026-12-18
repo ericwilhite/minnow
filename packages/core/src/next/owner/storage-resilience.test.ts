@@ -6,10 +6,10 @@ import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { createOpfsBackend, type OpfsDirectoryLike } from "../storage/opfs.js";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "./native-worker.js";
+import { installOwnerWorker, type OwnerWorkerScope } from "./native-worker.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
-import { connectNativeClient, subscribeClientStatus } from "./client-connect.js";
+import { connectClient, subscribeClientStatus } from "./client-connect.js";
 import { OwnerConnector, workerOwner, type OwnerHandle, type StartOwner } from "./connector.js";
 import {
   OwnerUnreachableError,
@@ -359,7 +359,7 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
     const subEvents: ClientStatus[] = [];
     const unsubEvents: ClientStatus[] = [];
 
-    const client = connectNativeClient({
+    const client = connectClient({
       database: "status-transitions",
       locks,
       openBroker: null,
@@ -428,7 +428,7 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
   it("emits unresponsive on terminal StoreLockedError startup failure and on unresponsiveAfterMs timeout", async () => {
     // Case 1: terminal StoreLockedError
     const terminalEvents: ClientStatus[] = [];
-    const terminalClient = connectNativeClient({
+    const terminalClient = connectClient({
       database: "status-terminal",
       locks: makeLocks(),
       openBroker: null,
@@ -457,7 +457,7 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
 
     // Case 2: unresponsiveAfterMs timeout (non-hosting context with no broker)
     const timeoutEvents: ClientStatus[] = [];
-    const timeoutClient = connectNativeClient({
+    const timeoutClient = connectClient({
       database: "status-timeout",
       locks: makeLocks(),
       openBroker: null,
@@ -485,7 +485,7 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
 
   it("emits superseded when an owner refuses the handshake for a newer protocol", async () => {
     const events: ClientStatus[] = [];
-    const client = connectNativeClient({
+    const client = connectClient({
       database: "status-superseded",
       locks: makeLocks(),
       openBroker: null,
@@ -601,18 +601,18 @@ describe("client status subscription (onStatusChange & subscribeClientStatus)", 
     }
   });
 
-  it("installNativeOwnerWorker forwards indexeddb.durability options to backendFor", async () => {
+  it("installOwnerWorker forwards indexeddb.durability options to backendFor", async () => {
     const locks = makeLocks();
     const { port1: clientPort, port2: pagePort } = new MessageChannel();
     const received: Array<{
       readonly database: string;
       readonly options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } };
     }> = [];
-    const scope: NativeWorkerScope = {
+    const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: () => undefined,
     };
-    const worker = installNativeOwnerWorker(
+    const worker = installOwnerWorker(
       scope,
       async (database, options) => {
         received.push({ database, ...(options === undefined ? {} : { options }) });
@@ -715,7 +715,7 @@ describe("IndexedDB unexpected close / versionchange read-only recovery", () => 
       };
 
       const openClient = () =>
-        connectNativeClient({
+        connectClient({
           database: dbName,
           locks,
           openBroker: null,

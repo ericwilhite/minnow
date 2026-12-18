@@ -69,8 +69,9 @@ import {
   SupersededError,
   fromWireError,
   ownerErrorRegistry,
+  sqlErrorRegistry,
+  type ErrorRegistry,
 } from "./errors.js";
-import type { ErrorRegistry } from "../../worker-protocol/index.js";
 import {
   StreamDictionaries,
   payloadBytes,
@@ -573,7 +574,9 @@ export class ProtocolClient {
     )
       throw new RangeError("minProtocol and protocol must be positive integers, min ≤ max");
     this.capabilities = Object.freeze([...(options.capabilities ?? PROTOCOL_CAPABILITIES)]);
-    const errors = new Map(options.errorRegistry);
+    // SQL errors default to Minnow's classes; the caller may replace them; owner errors never.
+    const errors = new Map(sqlErrorRegistry);
+    for (const [name, constructor] of options.errorRegistry ?? []) errors.set(name, constructor);
     for (const [name, constructor] of ownerErrorRegistry) errors.set(name, constructor);
     this.#errors = errors;
   }
@@ -2632,7 +2635,7 @@ export class ProtocolClient {
         const live = this.#liveBySeq.get(message.seq);
         if (message.t === "error" && live !== undefined && message.liveVersion !== undefined) {
           if (live.generation !== this.#generation) return;
-          const error = fromWireError(message.error, ownerErrorRegistry);
+          const error = fromWireError(message.error, this.#errors);
           const pending = this.#pending.get(message.seq);
           if (pending !== undefined) {
             live.initialErrorHandled = true;
@@ -2642,7 +2645,7 @@ export class ProtocolClient {
           return;
         }
         if (message.t === "error" && live !== undefined && !this.#pending.has(message.seq)) {
-          this.#liveError(live, fromWireError(message.error, ownerErrorRegistry));
+          this.#liveError(live, fromWireError(message.error, this.#errors));
           return;
         }
         const pending = this.#pending.get(message.seq);

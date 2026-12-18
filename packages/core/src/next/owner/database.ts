@@ -4,11 +4,11 @@ import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
 import { createLocalChannel } from "./local-port.js";
-import { openNativeOwner, type NativeBootOptions } from "./native-boot.js";
+import { openOwner, type OwnerBootOptions } from "./native-boot.js";
 export class MinnowDatabase extends MinnowDatabaseClient {
-  static async open(input: NativeBootOptions): Promise<MinnowDatabase> {
+  static async open(input: OwnerBootOptions): Promise<MinnowDatabase> {
     const options = { ...input };
-    const owner = await openNativeOwner(options);
+    const owner = await openOwner(options);
     let activeChannel = createLocalChannel();
     const client = new ProtocolClient();
     const statusListeners = new Set<(status: ClientStatus) => void>();

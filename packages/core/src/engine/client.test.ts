@@ -34,7 +34,7 @@ import { QueryMemoryBudgetError } from "./memory.js";
 import { withoutPackedSegments } from "./storage-test-helpers.js";
 import { TYPED_COLUMN_MIN_ROWS } from "./result-wire.js";
 import { compileQuery, compileStatement, type QueryResult } from "./query.js";
-import { column, schema, table, typedTable } from "./schema.js";
+import { column, schema, table } from "./schema.js";
 import {
   attachDatabaseWorker,
   exposeDatabase,
@@ -2767,9 +2767,10 @@ describe("MinnowDatabaseClient", () => {
     ]);
     const second = await client.migrate(schema([people]));
     expect(second.steps).toEqual([]);
-    const handle = typedTable(client, people);
-    await handle.insert([{ id: 1, name: "Ada" }]);
-    expect(await handle.rows()).toEqual([{ id: 1, name: "Ada", nickname: null }]);
+    await client.execute("INSERT INTO people (id, name) VALUES (1, 'Ada')");
+    expect((await client.query("SELECT id, name, nickname FROM people")).rows).toEqual([
+      { id: 1, name: "Ada", nickname: null },
+    ]);
   });
 
   it("has the worker check a declaration's SQL expressions and reports the engine's error", async () => {

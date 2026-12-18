@@ -71,7 +71,7 @@ export function defaultMemoryLimitBytes(
   return DEFAULT_MEMORY_LIMIT_BYTES;
 }
 
-export interface NativeBootOptions {
+export interface OwnerBootOptions {
   readonly backend: StorageBackend;
   /**
    * Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB), or less
@@ -120,7 +120,7 @@ function resolveMemoryLimit(value: unknown): number {
     throw new RangeError("memoryLimitBytes must be a positive finite safe integer");
   return value;
 }
-function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBootOptions {
+function validate(options: Omit<OwnerBootOptions, "backend">): ResolvedNativeBootOptions {
   const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
   const indexeddb = validateIndexedDbOptions(options.indexeddb);
@@ -795,7 +795,7 @@ async function openResources(
     throw error;
   }
 }
-export interface NativeOwner {
+export interface Owner {
   readonly server: OwnerServer;
   readonly engine: OwnerEngine;
   readonly governor: Governor;
@@ -803,7 +803,7 @@ export interface NativeOwner {
   accept(port: ServerPort): void;
   close(): Promise<void>;
 }
-export async function openNativeOwner(input: NativeBootOptions): Promise<NativeOwner> {
+export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
   const options = { ...input };
   const resolved = validate(options);
   const lease = await options.backend.acquire();
@@ -879,7 +879,7 @@ export async function startNativeOwnerHost(
     database: string,
     options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
   ) => StorageBackend | Promise<StorageBackend>,
-  options: Omit<NativeBootOptions, "backend" | "signal">,
+  options: Omit<OwnerBootOptions, "backend" | "signal">,
   deps: OwnerHostDeps,
 ) {
   const supplied = { ...init.settings },

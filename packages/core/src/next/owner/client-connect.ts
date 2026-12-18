@@ -10,7 +10,7 @@ import {
 import { MinnowDatabaseClient, type ClientLifecycle } from "./database-client.js";
 import { ClientClosedError, OwnerUnreachableError } from "./errors.js";
 import type { ClientStatus } from "./api.js";
-export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, "client"> {
+export interface ClientConnectionOptions extends Omit<ConnectorOptions, "client"> {
   readonly protocolOptions?: ProtocolClientOptions;
   readonly onOwnerError?: ProtocolClient["onOwnerError"];
   /** Called whenever the derived `ClientStatus` transitions to a different value. */
@@ -25,7 +25,7 @@ const clientStatusSubscribers = new WeakMap<
 >();
 
 /**
- * Subscribes to derived `ClientStatus` transitions on a client created by `connectNativeClient`.
+ * Subscribes to derived `ClientStatus` transitions on a client created by `connectClient`.
  * Listeners are deduped (only called when the status changes) and errors thrown by one listener
  * are isolated from the connector and other listeners.
  */
@@ -34,12 +34,12 @@ export function subscribeClientStatus(
   listener: (status: ClientStatus) => void,
 ): () => void {
   const subscribe = clientStatusSubscribers.get(client);
-  if (subscribe === undefined) throw new TypeError("Client was not created by connectNativeClient");
+  if (subscribe === undefined) throw new TypeError("Client was not created by connectClient");
   return subscribe(listener);
 }
 
 /** A single existing protocol/election state machine; never a second dispatcher or executor. */
-export function connectNativeClient(options: NativeClientConnectionOptions): MinnowDatabaseClient {
+export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
   const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
   const protocol = new ProtocolClient({

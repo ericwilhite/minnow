@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_STORE_METADATA_REACH } from "../../testing/reach.js";
 import { MetadataClient } from "./live-store-result.test-support.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 
 for (const seed of seedsFor("next-live-store-metadata", [8906, 8907]))
   it(`admits retained canonical headers seed=${String(seed)}`, async () => {
@@ -34,7 +34,7 @@ for (const seed of seedsFor("next-live-store-metadata", [8906, 8907]))
             catalogVersion: 1,
           },
         });
-        const store = new NativeLiveStore(client, "SELECT value", [], { memoryBytes: 65536 });
+        const store = new LiveStore(client, "SELECT value", [], { memoryBytes: 65536 });
         try {
           await store.refresh();
           if (width > 65536) {
@@ -59,7 +59,7 @@ for (const seed of seedsFor("next-live-store-metadata", [8906, 8907]))
           client.close();
         }
         expect(store.usedBytes).toBe(0);
-        expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+        expect(LiveStore.clientUsedBytes(client)).toBe(0);
         reach.reach("zero charge");
       }),
       {

@@ -20,12 +20,12 @@ export type {
   DevtoolsIntegrityReport,
   DevtoolsInvalidIndexReport,
   DevtoolsMemoryStats,
-  DevtoolsNativeLiveStore,
-  DevtoolsNativeResult,
+  DevtoolsLiveStore,
+  DevtoolsResult,
   DevtoolsReindexReport,
   DevtoolsStorageStats,
   DevtoolsTarget,
-  NativeDevtoolsAttachable,
+  DevtoolsClient,
 } from "./target.js";
 
 export interface MountOptions extends DevtoolsOptions {

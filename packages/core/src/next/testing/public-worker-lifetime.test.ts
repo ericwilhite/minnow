@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, PUBLIC_WORKER_LIFETIME_REACH } from "../../testing/reach.js";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "../owner/native-worker.js";
+import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 for (const seed of seedsFor("next-public-worker-lifetime", [0xb744, 0xb745]))
@@ -18,7 +18,7 @@ for (const seed of seedsFor("next-public-worker-lifetime", [0xb744, 0xb745]))
             acquire = vi.spyOn(backend, "acquire"),
             registry = new FakeLockRegistry();
           const channel = new MessageChannel(),
-            scope: NativeWorkerScope = { onmessage: null, postMessage: () => undefined };
+            scope: OwnerWorkerScope = { onmessage: null, postMessage: () => undefined };
           let entered: () => void = () => undefined,
             release: () => void = () => undefined;
           const entering = new Promise<void>((done) => {
@@ -27,7 +27,7 @@ for (const seed of seedsFor("next-public-worker-lifetime", [0xb744, 0xb745]))
           const blocked = new Promise<void>((done) => {
             release = done;
           });
-          const service = installNativeOwnerWorker(
+          const service = installOwnerWorker(
             scope,
             async () => {
               entered();

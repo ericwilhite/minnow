@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { MinnowDatabase, column, schema, table } from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
-import type { NativeLiveDriver, NativeLiveStore } from "@minnowdb/core/live";
+import type { LiveDriver, LiveStore } from "@minnowdb/core/live";
 import { Kysely, sql } from "kysely";
 import { MinnowDialect, createKysely, createKyselyLiveQueries } from "./index.js";
 import { decodedRows } from "./driver.js";
@@ -103,8 +103,8 @@ describe("kysely P1 audit regressions", () => {
       subscribe: innerSubscribe,
       refresh: () => Promise.resolve(),
       close: () => Promise.resolve(),
-    } as unknown as NativeLiveStore<object>;
-    const mockDriver: NativeLiveDriver = {
+    } as unknown as LiveStore<object>;
+    const mockDriver: LiveDriver = {
       liveQuery: () => mockStore as never,
     };
     const mockLive = createKyselyLiveQueries({

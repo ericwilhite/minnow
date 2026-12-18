@@ -7,7 +7,7 @@ import { column, schema, table } from "../../engine/schema.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
-import { connectNativeClient } from "../owner/client-connect.js";
+import { connectClient } from "../owner/client-connect.js";
 import { OwnerConnector, type OwnerHandle } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -20,7 +20,7 @@ import {
   SessionLostError,
   SupersededError,
 } from "../owner/errors.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { PROTOCOL_VERSION, type StepDown } from "../owner/protocol.js";
 import { isResendable } from "../owner/sequence.js";
 import type { WebLockManager } from "../owner/web-locks.js";
@@ -161,8 +161,8 @@ describe("Lane B robustness regressions", () => {
     expect(isResendable({ t: "admin", op: "reindex" }, idle)).toBe(false);
 
     const sharedBackend = new MemoryBackend();
-    const owner1 = await openNativeOwner({ backend: sharedBackend });
-    let owner2: Awaited<ReturnType<typeof openNativeOwner>> | null = null;
+    const owner1 = await openOwner({ backend: sharedBackend });
+    let owner2: Awaited<ReturnType<typeof openOwner>> | null = null;
     const ch1 = new MessageChannel();
     const ch2 = new MessageChannel();
     const client = new ProtocolClient();
@@ -202,7 +202,7 @@ describe("Lane B robustness regressions", () => {
       ch1.port2.close();
       await owner1.close();
 
-      owner2 = await openNativeOwner({ backend: sharedBackend });
+      owner2 = await openOwner({ backend: sharedBackend });
       let owner2AdminCalls = 0;
       const origAdmin = owner2.engine.admin.bind(owner2.engine);
       owner2.engine.admin = (op, args, ctx, session) => {
@@ -305,7 +305,7 @@ describe("Lane B robustness regressions", () => {
       const registry = new FakeLockRegistry();
       const sharedBackend = new MemoryBackend();
       const client = new ProtocolClient();
-      const servers: Array<Awaited<ReturnType<typeof openNativeOwner>>> = [];
+      const servers: Array<Awaited<ReturnType<typeof openOwner>>> = [];
       let startCount = 0;
       const connector = new OwnerConnector({
         database: `lifecycle-${event}`,
@@ -325,7 +325,7 @@ describe("Lane B robustness regressions", () => {
           const stopped = new Promise<StepDown["reason"]>((resolve) => {
             resolveStopped = resolve;
           });
-          const ownerReady = openNativeOwner({ backend: sharedBackend }).then((owner) => {
+          const ownerReady = openOwner({ backend: sharedBackend }).then((owner) => {
             servers.push(owner);
             owner.accept(init.clientPort);
             return owner;
@@ -375,7 +375,7 @@ describe("Lane B robustness regressions", () => {
   });
 
   it("7 [P1]: SupersededError is surfaced by ready(), new calls, and active liveQuery stores while preserving unknown-outcome on in-flight writes", async () => {
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const registry = new FakeLockRegistry();
     const ownerLocks = registry.context();
     let releaseHostLock!: () => void;
@@ -392,7 +392,7 @@ describe("Lane B robustness regressions", () => {
     const brokerPorts: MessagePort[] = [];
     const ownerPorts: MessagePort[] = [];
 
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "superseded-db",
       locks: registry.context(),
       lifecycleTarget: null,
@@ -482,7 +482,7 @@ describe("Lane B robustness regressions", () => {
     // Verify already-sent mutation fails with OutcomeUnknownError (mayHavePublished: true) on markSuperseded().
     const raw = new ProtocolClient();
     const ch = new MessageChannel();
-    const silentOwner = await openNativeOwner({ backend: new MemoryBackend() });
+    const silentOwner = await openOwner({ backend: new MemoryBackend() });
     const origPost = ch.port2.postMessage.bind(ch.port2);
     try {
       silentOwner.accept(ch.port2);
@@ -511,7 +511,7 @@ describe("Lane B robustness regressions", () => {
 
   it("8 [P1]: client.close() during in-flight reindex and snapshotImportFinish reports OutcomeUnknownError (mayHavePublished: true)", async () => {
     // 8a: reindex
-    const owner1 = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner1 = await openOwner({ backend: new MemoryBackend() });
     const ch1 = new MessageChannel();
     const raw1 = new ProtocolClient();
     const db1 = new MinnowDatabaseClient(raw1, { ready: Promise.resolve() });
@@ -543,7 +543,7 @@ describe("Lane B robustness regressions", () => {
 
     // 8b: snapshotImportFinish
     const src = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    const owner2 = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner2 = await openOwner({ backend: new MemoryBackend() });
     const ch2 = new MessageChannel();
     const raw2 = new ProtocolClient();
     const origPost2 = ch2.port2.postMessage.bind(ch2.port2);
@@ -728,7 +728,7 @@ describe("Lane B robustness regressions", () => {
   });
 
   it("11 [P1]: early-closed cursor immediately releases owner-side stream.posted frames (outstandingFrames === 0)", async () => {
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const ch = new MessageChannel();
     const client = new ProtocolClient();
     const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
@@ -817,7 +817,7 @@ describe("Lane B robustness regressions", () => {
     }
 
     // 12B: liveEnded while state.delivering === true defers resubscribe until decode finishes
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const ch = new MessageChannel();
     const client = new ProtocolClient();
     const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
@@ -969,7 +969,7 @@ describe("Lane B robustness regressions", () => {
   });
 
   it("13 [P3]: resent snapshotImportFinish with cancelled: true refuses with MINNOW_SNAPSHOT_HANDLE, never false-safe CancelledError", async () => {
-    const owner = await openNativeOwner({ backend: new MemoryBackend() });
+    const owner = await openOwner({ backend: new MemoryBackend() });
     const ch = new MessageChannel();
     const replies: Array<{ t: string; seq?: number; error?: { code?: string; name?: string } }> =
       [];

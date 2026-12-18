@@ -209,6 +209,35 @@ function moduleSymbol(
 }
 
 /**
+ * The mode of `export { Foo };`, which has no module to look `Foo` up in: follow the local binding.
+ * An `import type` binding is a type; an imported one has the mode its module exports it with; a
+ * local declaration has its own.
+ */
+function localExportMode(
+  checker: ts.TypeChecker,
+  element: ts.ExportSpecifier,
+  cache: Map<ts.SourceFile, Map<string, number>>,
+  active: Set<ts.SourceFile>,
+): number {
+  const local = checker.getExportSpecifierLocalTargetSymbol(element);
+  if (local === undefined) return TYPE_MODE;
+  const declaration = local.declarations?.[0];
+  if (declaration !== undefined && ts.isImportSpecifier(declaration)) {
+    const importDeclaration = declaration.parent.parent.parent;
+    if (declaration.isTypeOnly || importDeclaration.importClause?.isTypeOnly === true) {
+      return TYPE_MODE;
+    }
+    const module = checker.getSymbolAtLocation(importDeclaration.moduleSpecifier);
+    const source = module?.declarations?.find(ts.isSourceFile);
+    const imported = (declaration.propertyName ?? declaration.name).text;
+    const mode =
+      source === undefined ? undefined : exportModes(checker, source, cache, active).get(imported);
+    if (mode !== undefined) return mode;
+  }
+  return inherentMode(checker, local);
+}
+
+/**
  * TypeScript's module symbol flattens `export type *`, losing whether a value declaration is
  * reachable only as a type. Reconstruct that one piece of public syntax through the declaration
  * graph so the snapshot distinguishes `import type` from a runtime import.
@@ -251,10 +280,13 @@ function exportModes(
       } else if (ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
           const importedName = (element.propertyName ?? element.name).text;
-          const targetSymbol = targetExports.get(importedName);
           const targetMode =
-            targetModes.get(importedName) ??
-            (targetSymbol === undefined ? TYPE_MODE : inherentMode(checker, targetSymbol));
+            statement.moduleSpecifier === undefined
+              ? localExportMode(checker, element, cache, active)
+              : (targetModes.get(importedName) ??
+                (targetExports.has(importedName)
+                  ? inherentMode(checker, targetExports.get(importedName) as ts.Symbol)
+                  : TYPE_MODE));
           add(
             element.name.text,
             statement.isTypeOnly || element.isTypeOnly ? TYPE_MODE : targetMode,

@@ -1,5 +1,4 @@
 import { copyDate, dateMilliseconds } from "../date-value.js";
-import { quoteSqlIdentifier } from "./sql-quote.js";
 import {
   validateEnumValues,
   validateSqlDomain,
@@ -20,8 +19,12 @@ import {
 import type { ComparisonOperator } from "../plan/model.js";
 import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
-import type { DatabaseRow, DeleteBatchInput, UpdateBatchInput, UpsertOptions } from "./database.js";
-import type { QueryParameter, QueryValue } from "./query.js";
+import type {
+  DatabaseRow,
+  DeleteBatchInput,
+  UpdateBatchInput,
+  UpsertOptions,
+} from "./batch-types.js";
 import {
   coerceMigrationBackfill,
   planNativeSchema,
@@ -2045,7 +2048,7 @@ export function planMigration(
   };
 }
 
-// --- Typed table handles ------------------------------------------------------------------------
+// --- Key value types --------------------------------------------------------------------------
 
 type ScalarUniqueKeyValue<TTable extends AnyTable> = {
   [K in keyof TTable["columns"]]: TTable["columns"][K]["isUnique"] extends true
@@ -2063,195 +2066,6 @@ export type PrimaryKeyValue<TTable extends AnyTable> = TTable["primaryKey"] exte
   : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
     ? ColumnValue<TTable["columns"][TOnly]>
     : DeclaredPrimaryKeyValue<TTable>;
-
-type ColumnArrays<TShape> = { [K in keyof TShape]: ReadonlyArray<TShape[K]> };
-
-interface TypedTableDatabase {
-  execute(sql: string, params?: readonly QueryParameter[]): Promise<unknown>;
-  query(
-    sql: string,
-    options?: { params?: readonly QueryParameter[] },
-  ): Promise<{ rows: Array<Record<string, unknown>> }>;
-}
-
-/**
- * A thin, fully typed SQL handle: inserts require every non-nullable column, updates exclude the
- * unique key, and reads return the complete inferred row shape. Every operation is rendered as
- * parameterized SQL and goes through the parser/planner/executor; this helper has no private
- * batch or table-read semantics that can drift from SQL.
- */
-export function typedTable<TTable extends AnyTable>(
-  database: TypedTableDatabase,
-  definition: TTable,
-): {
-  definition: TTable;
-  insert(rows: ReadonlyArray<InferInsertRow<TTable>>): Promise<unknown>;
-  upsert(rows: ReadonlyArray<InferInsertRow<TTable>>): Promise<unknown>;
-  update(input: {
-    keys: ReadonlyArray<PrimaryKeyValue<TTable>>;
-    changes: Partial<ColumnArrays<InferUpdateChanges<TTable>>>;
-  }): Promise<unknown>;
-  delete(input: { keys: ReadonlyArray<PrimaryKeyValue<TTable>> }): Promise<unknown>;
-  rows(): Promise<Array<InferRow<TTable>>>;
-} {
-  const columnNames = Object.keys(definition.columns);
-  const quote = quoteSqlIdentifier;
-  const scalarUniqueKey = Object.entries(definition.columns).find(
-    ([, columnDefinition]) => columnDefinition.isUnique,
-  )?.[0];
-  const keyColumns =
-    definition.primaryKey.length > 0
-      ? [...definition.primaryKey]
-      : scalarUniqueKey === undefined
-        ? []
-        : [scalarUniqueKey];
-  const normalizedRows = (
-    rows: ReadonlyArray<Record<string, unknown>>,
-  ): { names: string[]; rows: ReadonlyArray<Record<string, unknown>> } => {
-    if (rows.length === 0) throw new TypeError("A batch needs at least one row");
-    // Keep extra runtime keys in the SQL column list. TypeScript normally excludes them, but a
-    // cast or JavaScript caller must still get the engine's "column does not exist" error rather
-    // than having data silently discarded by this facade.
-    const names = new Set(columnNames);
-    for (const row of rows) for (const name of Object.keys(row)) names.add(name);
-    const ordered = [...names];
-    return { names: ordered, rows };
-  };
-  const insert = (
-    rows: ReadonlyArray<Record<string, unknown>>,
-    replace: boolean,
-  ): Promise<unknown> => {
-    const normalized = normalizedRows(rows);
-    const params: QueryValue[] = [];
-    const values = normalized.rows
-      .map((row) => {
-        const placeholders = normalized.names.map((name) => {
-          const value = row[name];
-          if (!Object.hasOwn(row, name) || value === undefined) return "DEFAULT";
-          params.push(value as QueryValue);
-          return `$${String(params.length)}`;
-        });
-        return `(${placeholders.join(", ")})`;
-      })
-      .join(", ");
-    let sql = `INSERT INTO ${quote(definition.name)} (${normalized.names.map(quote).join(", ")}) VALUES ${values}`;
-    if (replace) {
-      if (keyColumns.length === 0) {
-        throw new TypeError(`Upsert requires a unique key: ${definition.name}`);
-      }
-      sql += ` ON CONFLICT (${keyColumns.map(quote).join(", ")}) DO REPLACE`;
-    }
-    return database.execute(sql, params);
-  };
-  const requireUniqueKey = (operation: string): readonly string[] => {
-    if (keyColumns.length === 0) {
-      throw new TypeError(`${operation} requires a table with a unique key: ${definition.name}`);
-    }
-    return keyColumns;
-  };
-  const keyParts = (key: unknown): unknown[] => {
-    if (keyColumns.length === 1) return [key];
-    if (typeof key !== "object" || key === null) {
-      throw new TypeError(`Composite key for ${definition.name} must be an object`);
-    }
-    return keyColumns.map((name) => (key as Record<string, unknown>)[name]);
-  };
-  const keyToken = (value: unknown): string => {
-    const parts = keyParts(value);
-    return JSON.stringify(
-      parts.map((part) =>
-        part instanceof Date ? ["date", dateMilliseconds(part)] : [typeof part, String(part)],
-      ),
-    );
-  };
-  const assertKeys = (keys: readonly unknown[], operation: "update" | "delete"): void => {
-    if (keys.length === 0) throw new TypeError(`A ${operation} batch needs at least one key`);
-    const seen = new Set<string>();
-    for (const key of keys) {
-      if (keyParts(key).some((part) => part === undefined || part === null)) {
-        throw new TypeError(`Missing ${operation} key value for ${definition.name}`);
-      }
-      const token = keyToken(key);
-      if (seen.has(token))
-        throw new TypeError(`Duplicate key in ${operation} batch: ${String(key)}`);
-      seen.add(token);
-    }
-  };
-  return {
-    definition,
-    insert: (rows) => insert(rows, false),
-    upsert: (rows) => insert(rows, true),
-    update: (input) => {
-      const keys = requireUniqueKey("UPDATE");
-      assertKeys(input.keys, "update");
-      const assignments: string[] = [];
-      const params: QueryValue[] = [];
-      for (const [name, rawValues] of Object.entries(input.changes)) {
-        if (!(name in definition.columns)) {
-          // Render it anyway so SQL owns the public validation error.
-        }
-        const values = rawValues as readonly unknown[];
-        if (values.length !== input.keys.length) {
-          throw new TypeError(
-            `Update column ${name} has ${String(values.length)} values for ${String(input.keys.length)} keys`,
-          );
-        }
-        const branches: string[] = [];
-        values.forEach((value, index) => {
-          if (value === undefined) return;
-          const keyValue = input.keys[index];
-          if (keyValue === undefined) {
-            throw new TypeError(`Missing update key at position ${String(index)}`);
-          }
-          const conditions = keyParts(keyValue).map((part, keyIndex) => {
-            params.push(part as QueryValue);
-            return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-          });
-          params.push(value as QueryValue);
-          branches.push(`WHEN ${conditions.join(" AND ")} THEN $${String(params.length)}`);
-        });
-        if (branches.length > 0) {
-          assignments.push(`${quote(name)} = CASE ${branches.join(" ")} ELSE ${quote(name)} END`);
-        }
-      }
-      if (assignments.length === 0)
-        throw new TypeError("An update batch needs at least one change");
-      const predicates = input.keys.map((keyValue) => {
-        const conditions = keyParts(keyValue).map((part, keyIndex) => {
-          params.push(part as QueryValue);
-          return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-        });
-        return `(${conditions.join(" AND ")})`;
-      });
-      return database.execute(
-        `UPDATE ${quote(definition.name)} SET ${assignments.join(", ")} WHERE ${predicates.join(" OR ")}`,
-        params,
-      );
-    },
-    delete: (input) => {
-      const keys = requireUniqueKey("DELETE");
-      assertKeys(input.keys, "delete");
-      const params: QueryValue[] = [];
-      const predicates = input.keys.map((keyValue) => {
-        const conditions = keyParts(keyValue).map((part, keyIndex) => {
-          params.push(part as QueryValue);
-          return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-        });
-        return `(${conditions.join(" AND ")})`;
-      });
-      return database.execute(
-        `DELETE FROM ${quote(definition.name)} WHERE ${predicates.join(" OR ")}`,
-        params,
-      );
-    },
-    rows: async () =>
-      (
-        await database.query(
-          `SELECT ${columnNames.map(quote).join(", ")} FROM ${quote(definition.name)}`,
-        )
-      ).rows as Array<InferRow<TTable>>,
-  };
-}
 
 /** Applies one table's alteration steps onto its current column records. */
 export function applyColumnSteps(

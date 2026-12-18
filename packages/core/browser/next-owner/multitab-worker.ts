@@ -5,8 +5,8 @@
  */
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
   type StoragePlatform,
 } from "../../dist/next/owner/entries/worker/auto.js";
 
@@ -27,8 +27,8 @@ hang.onmessage = (event: MessageEvent<{ ms: number }>) => {
   }
 };
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database) => {
     const chosen = await chooseBackend(database, platform);
     if (chosen.kind !== store) throw new Error(`Asked for ${store}, got ${chosen.kind}`);

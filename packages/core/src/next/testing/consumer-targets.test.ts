@@ -23,7 +23,7 @@ import { SimLocks } from "../storage/sim-disk.js";
 import type { HeldLock, LockManagerLike } from "../storage/fence.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 import type { ChunkReads } from "../exec/scan.js";
@@ -75,7 +75,7 @@ it("a live decoder's signal is its own: a nested read leaves no engine listener 
     await store.close();
     await owner.close();
   }
-  expect(NativeLiveStore.clientUsedBytes(owner.client)).toBe(0);
+  expect(LiveStore.clientUsedBytes(owner.client)).toBe(0);
   expect(owner.core.harness.governor.usedBytes).toBe(0);
 });
 
@@ -120,7 +120,7 @@ it("a decoder's signal kept past its decode is followed as itself by a later que
     await store.close();
     await owner.close();
   }
-  expect(NativeLiveStore.clientUsedBytes(owner.client)).toBe(0);
+  expect(LiveStore.clientUsedBytes(owner.client)).toBe(0);
   expect(owner.core.harness.governor.usedBytes).toBe(0);
 });
 

@@ -1,5 +1,5 @@
 /**
- * Replay of a crash tail through the native open (owner/native-boot.ts `openNativeOwner`), over
+ * Replay of a crash tail through the native open (owner/native-boot.ts `openOwner`), over
  * generated tails, memory caps, competing memory and outcomes.
  *
  * Law: the governor contract (memory/governor.ts rules 2/4/5/7, PROPOSAL "One memory governor")
@@ -43,7 +43,7 @@ import type { WritePath } from "../access/write-path.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
+import { openOwner, type Owner } from "../owner/native-boot.js";
 import { pinBytes } from "../storage/root-pins.js";
 import { SimDisk, type SimBackend, type SimDiskOptions } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
@@ -1755,7 +1755,7 @@ async function checkView(path: WritePath, model: Model, full: Full): Promise<voi
 }
 
 /** The admitted owner answers each lookup exactly, through a client of its own. */
-async function checkLookups(owner: NativeOwner, lookups: readonly Lookup[]): Promise<void> {
+async function checkLookups(owner: Owner, lookups: readonly Lookup[]): Promise<void> {
   if (lookups.length === 0) return;
   const ports = new MessageChannel();
   const raw = new ProtocolClient();
@@ -1874,10 +1874,10 @@ async function nativeOpen(
     path = opened;
     return opened;
   });
-  let owner: NativeOwner | null = null;
+  let owner: Owner | null = null;
   let error: unknown = null;
   try {
-    owner = await openNativeOwner({
+    owner = await openOwner({
       backend: h.backend,
       memoryLimitBytes: capMiB * MiB,
       ...(signal === undefined ? {} : { signal }),
@@ -3315,7 +3315,7 @@ function namedTails(): void {
       });
     let error: unknown = null;
     try {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: h.backend,
         memoryLimitBytes: 64 * MiB,
         signal: controller.signal,
@@ -3406,7 +3406,7 @@ function namedTails(): void {
       });
     let error: unknown = null;
     try {
-      const owner = await openNativeOwner({
+      const owner = await openOwner({
         backend: h.backend,
         memoryLimitBytes: 64 * MiB,
         signal: controller.signal,
