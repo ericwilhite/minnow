@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
-import { KeyDelta } from "./key-hash.js";
-import { MemtableMemoryError } from "./bytes.js";
+import { KeyDelta } from "../write/key-hash.js";
+import { MemtableMemoryError } from "../write/bytes.js";
 
 function encodeInt32Keys(values: number[]): { bytes: Uint8Array; offsets: Int32Array } {
   const parts = values.map((value) =>
