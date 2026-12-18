@@ -931,7 +931,8 @@ describe("dynamic index lookup for col = ANY($1)", () => {
 
     // Repro P1-a #2 & P1-b: Production MinnowDatabase with 100k rows inside db.transaction,
     // large fallback arrays (2001 PK keys, 601 secondary keys), and literal arrays without stats.
-    const db = await openMinnow();
+    const backend = new MemoryBackend();
+    let db = await MinnowDatabase.open({ backend });
     try {
       await db.execute(
         "CREATE TABLE prod_big (id INT PRIMARY KEY, g INT NOT NULL, h INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL)",
@@ -958,6 +959,11 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         }
         await db.insert("prod_big", { columns: { id: ids, g: gs, h: hs, k: ks, pad: pads } });
       }
+      // Close and reopen on the same MemoryBackend so the 100k-row bulk load's background log
+      // recycle settles before paired query timings run (avoids overlapping flush/recycle slices
+      // on the same JS event loop under slow CI runners).
+      await db.close();
+      db = await MinnowDatabase.open({ backend });
 
       // P1-b: Without planning statistics, literal arrays still plan keyLookup (not scan).
       expect(
