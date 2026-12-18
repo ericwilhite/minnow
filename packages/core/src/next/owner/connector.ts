@@ -73,9 +73,11 @@ import {
   LIVENESS_IDLE_RELEASE_MS,
   NO_BROKER_HOST_WAIT_MS,
   STEP_DOWN_BOUND_MS,
+  brokerMismatchReason,
   canHost,
   clientLockName,
   compareProtocol,
+  compareProtocolRanges,
   hostLockName,
   openChannel,
   skewChannelName,
@@ -787,7 +789,7 @@ export class OwnerConnector {
       done();
       this.#throwIfClosed();
       this.#everConnected = true;
-      this.#ownerProtocol = welcome.protocol;
+      this.#ownerProtocol = this.#client.negotiatedProtocol ?? welcome.protocol;
       this.#fresh = false;
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
@@ -999,7 +1001,24 @@ export class OwnerConnector {
 
   #brokerMessage(port: MessagePort, message: BrokerMessage): void {
     if (this.#status === "closed") return;
+    if (message.t === "versionMismatch") {
+      this.#brokerIncompatible(
+        brokerMismatchReason(message.supportedMin, message.supportedMax) ??
+          `the broker refused this build's broker protocol ${String(BROKER_PROTOCOL)}`,
+        port,
+        typeof message.nonce === "number" ? message.nonce : null,
+      );
+      return;
+    }
     if (message.t === "instance") {
+      const reason = brokerMismatchReason(
+        message.supportedMin ?? message.v ?? BROKER_PROTOCOL,
+        message.v ?? BROKER_PROTOCOL,
+      );
+      if (reason !== null) {
+        this.#brokerIncompatible(reason, port, null);
+        return;
+      }
       // Every request still unanswered goes again to the instance that announced itself here: a
       // port opened while a broker was being replaced may have had its request dropped, and
       // its first announcement is the new instance's, so no id change would show it. The
@@ -1033,6 +1052,25 @@ export class OwnerConnector {
         message.port.close();
       }
     }
+  }
+
+  /**
+   * The broker on `port` cannot serve this build (another build's broker script still runs the
+   * SharedWorker): the request `nonce` (or, when null, every unanswered request) fails now with
+   * `OwnerUnreachableError` instead of waiting out `BROKER_REQUEST_BOUND_MS`. The port is retired
+   * so this context does not keep that broker alive: the next request opens a fresh one, which
+   * reaches a compatible broker once the other build's tabs are gone, or fails as fast again.
+   */
+  #brokerIncompatible(reason: string, port: MessagePort, nonce: number | null): void {
+    const error = new OwnerUnreachableError(reason);
+    if (port === this.#broker) {
+      this.#broker = null;
+      this.#oldBrokers.push(port);
+    }
+    if (nonce !== null) this.#brokerReplies.get(nonce)?.fail(error);
+    else for (const pending of [...this.#brokerReplies.values()]) pending.fail(error);
+    // Nothing left to answer on retired ports (`#ask`'s finish closes them only on a reply).
+    if (this.#brokerReplies.size === 0) for (const old of this.#oldBrokers.splice(0)) old.close();
   }
 
   /**
@@ -1150,7 +1188,11 @@ export class OwnerConnector {
   #supersedeOlderOwner(): void {
     const channel = openChannel(skewChannelName(this.#options.database));
     if (channel === null) return;
-    channel.postMessage({ t: "supersede", protocol: this.#client.protocol } satisfies SkewSignal);
+    channel.postMessage({
+      t: "supersede",
+      protocol: this.#client.protocol,
+      minProtocol: this.#client.minProtocol,
+    } satisfies SkewSignal);
     channel.close();
   }
 
@@ -1161,37 +1203,44 @@ export class OwnerConnector {
     this.#throwIfClosed();
     const channel = openChannel(skewChannelName(this.#options.database));
     if (channel === null) return;
-    const owner = await new Promise<number | null>((resolve) => {
-      let finished = false;
-      const finish = (owner: number | null) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        ownedSignal(signal).removeEventListener("abort", cancel);
-        this.#registered = this.#registered.filter((wake) => wake !== cancel);
-        channel.close();
-        resolve(owner);
-      };
-      const cancel = () => finish(null);
-      const timer = setTimeout(cancel, 200);
-      this.#registered.push(cancel);
-      // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
-      // this timer and channel alive until the discovery timeout.
-      ownedSignal(signal).addEventListener("abort", cancel, { once: true });
-      if (signal.aborted) {
-        cancel();
-        return;
-      }
-      channel.onmessage = (event: MessageEvent) => {
-        const message = event.data as SkewSignal;
-        if (message.t === "owner") finish(message.protocol);
-      };
-      channel.postMessage({ t: "whoOwns", protocol: this.#client.protocol } satisfies SkewSignal);
-    });
+    const owner = await new Promise<{ readonly min: number; readonly max: number } | null>(
+      (resolve) => {
+        let finished = false;
+        const finish = (owner: { readonly min: number; readonly max: number } | null) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          ownedSignal(signal).removeEventListener("abort", cancel);
+          this.#registered = this.#registered.filter((wake) => wake !== cancel);
+          channel.close();
+          resolve(owner);
+        };
+        const cancel = () => finish(null);
+        const timer = setTimeout(cancel, 200);
+        this.#registered.push(cancel);
+        // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
+        // this timer and channel alive until the discovery timeout.
+        ownedSignal(signal).addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) {
+          cancel();
+          return;
+        }
+        channel.onmessage = (event: MessageEvent) => {
+          const message = event.data as SkewSignal;
+          if (message.t === "owner")
+            finish({ min: message.minProtocol ?? message.protocol, max: message.protocol });
+        };
+        channel.postMessage({ t: "whoOwns", protocol: this.#client.protocol } satisfies SkewSignal);
+      },
+    );
     if (owner === null || signal.aborted || this.#status === "closed") return;
-    const relation = compareProtocol(this.#client.protocol, owner);
+    // Overlapping ranges can talk (the handshake negotiates): only a disjoint owner is skew.
+    const relation = compareProtocolRanges(
+      { min: this.#client.minProtocol, max: this.#client.protocol },
+      owner,
+    );
     if (relation === "clientNewer") this.#supersedeOlderOwner();
-    else if (relation === "clientOlder") this.#superseded(owner);
+    else if (relation === "clientOlder") this.#superseded(owner.max);
   }
 
   #superseded(ownerProtocol: number): void {

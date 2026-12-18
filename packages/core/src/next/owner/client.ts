@@ -83,6 +83,8 @@ import {
   DEFAULT_UNRESPONSIVE_AFTER_MS,
   RELEASE_DELAY_MS,
   LEASE_RELEASE_FAILURE_CONTEXT,
+  MIN_PROTOCOL_VERSION,
+  PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
   type OwnerMessage,
@@ -143,8 +145,17 @@ export interface ClientResult {
 
 export interface ProtocolClientOptions {
   readonly clientId?: string;
-  /** The protocol this client speaks; `PROTOCOL_VERSION` (other values are for skew tests). */
+  /**
+   * The newest protocol this client speaks; `PROTOCOL_VERSION` (other values are for skew tests).
+   */
   readonly protocol?: number;
+  /**
+   * The oldest protocol this client speaks: `MIN_PROTOCOL_VERSION` by default, or `protocol` when
+   * only `protocol` is overridden (a single-version client, as skew tests expect).
+   */
+  readonly minProtocol?: number;
+  /** The optional features this client offers (default `PROTOCOL_CAPABILITIES`). */
+  readonly capabilities?: readonly string[];
   readonly build?: string;
   readonly livenessLock?: string;
   readonly now?: () => number;
@@ -443,7 +454,14 @@ export class ProtocolClient {
   livenessLock: string;
   readonly #now: () => number;
   readonly #errors: ErrorRegistry;
+  /** The newest protocol this client speaks (its hello's `protocol` and `maxProtocol`). */
   readonly protocol: number;
+  /** The oldest protocol this client speaks (its hello's `minProtocol`). */
+  readonly minProtocol: number;
+  /** The optional features this client offers in its hello. */
+  readonly capabilities: readonly string[];
+  #negotiatedProtocol: number | null = null;
+  #negotiatedCapabilities: readonly string[] = [];
   readonly #sequencer = new RequestSequencer();
   /** Each session's transaction state, from replies: a non-idle session pins a snapshot. */
   readonly #sessions = new Map<number, TransactionState>();
@@ -544,6 +562,17 @@ export class ProtocolClient {
     this.livenessLock = options.livenessLock ?? `client:${this.clientId}`;
     this.#now = options.now ?? Date.now;
     this.protocol = options.protocol ?? PROTOCOL_VERSION;
+    this.minProtocol =
+      options.minProtocol ??
+      (options.protocol === undefined ? MIN_PROTOCOL_VERSION : this.protocol);
+    if (
+      !Number.isSafeInteger(this.minProtocol) ||
+      !Number.isSafeInteger(this.protocol) ||
+      this.minProtocol < 1 ||
+      this.minProtocol > this.protocol
+    )
+      throw new RangeError("minProtocol and protocol must be positive integers, min ≤ max");
+    this.capabilities = Object.freeze([...(options.capabilities ?? PROTOCOL_CAPABILITIES)]);
     const errors = new Map(options.errorRegistry);
     for (const [name, constructor] of ownerErrorRegistry) errors.set(name, constructor);
     this.#errors = errors;
@@ -597,6 +626,16 @@ export class ProtocolClient {
   /** The current owner's id (`Welcome.ownerId`), or null before the first welcome. */
   get ownerId(): string | null {
     return this.#ownerId;
+  }
+
+  /** The protocol version negotiated with the current owner (`Welcome.protocol`), or null before. */
+  get negotiatedProtocol(): number | null {
+    return this.#negotiatedProtocol;
+  }
+
+  /** The capabilities negotiated with the current owner (`Welcome.capabilities`). */
+  get negotiatedCapabilities(): readonly string[] {
+    return this.#negotiatedCapabilities;
   }
 
   /** The current owner's fence epoch (`Welcome.epoch`), 0 before the first welcome. */
@@ -955,6 +994,9 @@ export class ProtocolClient {
         t: "hello",
         databaseId: this.#databaseId,
         protocol: this.protocol,
+        minProtocol: this.minProtocol,
+        maxProtocol: this.protocol,
+        capabilities: this.capabilities,
         build: this.#build,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
@@ -2306,10 +2348,32 @@ export class ProtocolClient {
           this.#welcome = null;
           return;
         }
+        // The owner answers with a version inside the range this client offered, never outside.
+        // A welcome without one is from an owner that welcomed only its own, equal version.
+        const negotiated: unknown = (message as Partial<Welcome>).protocol ?? this.protocol;
+        if (
+          typeof negotiated !== "number" ||
+          !Number.isSafeInteger(negotiated) ||
+          negotiated < this.minProtocol ||
+          negotiated > this.protocol
+        ) {
+          this.#welcome?.reject(
+            new ProtocolError(
+              `Owner negotiated protocol ${String(negotiated)} outside [${String(this.minProtocol)}, ${String(this.protocol)}]`,
+            ),
+          );
+          this.#welcome = null;
+          return;
+        }
         if (this.#databaseId !== null && this.#databaseId !== message.databaseId) {
           this.#markDatabaseReplaced();
           return;
         }
+        this.#negotiatedProtocol = negotiated;
+        // Only what this client offered: an owner naming anything else grants nothing more.
+        this.#negotiatedCapabilities = Array.isArray(message.capabilities)
+          ? this.capabilities.filter((capability) => message.capabilities?.includes(capability))
+          : [];
         this.#databaseId = message.databaseId;
         this.#ownerId = message.ownerId;
         this.#ownerLockHolder = message.lockHolder;

@@ -33,6 +33,10 @@ export interface HarnessOptions {
   readonly rowsPerFrame?: number;
   /** The owner's `alive` interval (protocol.ts `ALIVE_INTERVAL_MS` when absent). */
   readonly aliveIntervalMs?: number;
+  /** The owner's protocol range and capabilities (server.ts defaults when absent). */
+  readonly protocol?: number;
+  readonly minProtocol?: number;
+  readonly capabilities?: readonly string[];
 }
 
 export function harness(options: HarnessOptions = {}) {
@@ -62,6 +66,9 @@ export function harness(options: HarnessOptions = {}) {
     ownerId: "owner-1",
     epoch: 1,
     build: "test",
+    ...(options.protocol === undefined ? {} : { protocol: options.protocol }),
+    ...(options.minProtocol === undefined ? {} : { minProtocol: options.minProtocol }),
+    ...(options.capabilities === undefined ? {} : { capabilities: options.capabilities }),
     ...(options.aliveIntervalMs === undefined ? {} : { aliveIntervalMs: options.aliveIntervalMs }),
     ...(options.idleMs === undefined ? {} : { transactionIdleTimeoutMs: options.idleMs }),
     ...(options.abandonedStreamMs === undefined

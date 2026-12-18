@@ -48,7 +48,10 @@
  *   that, `OwnerUnreachableError`. A retry carries the same request id (`nonce`), and the broker
  *   answers a request id once: a duplicate never makes a second connection.
  * - The broker script has no imports and its own `BROKER_PROTOCOL`, so builds that share it share
- *   one SharedWorker (same script URL). The owner tab's own client skips the broker: it talks to
+ *   one SharedWorker (same script URL). Its `instance` announcement carries `v`, and it answers a
+ *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
+ *   once, never by silence: a context on the other side of a broker format change fails fast
+ *   (`OwnerUnreachableError` naming both versions) instead of after `BROKER_REQUEST_BOUND_MS`. The owner tab's own client skips the broker: it talks to
  *   its owner worker over a MessageChannel it creates.
  * - Without a broker (`openBroker: null`, or no SharedWorker on old Chrome Android) a context can
  *   host but cannot reach another host. It waits for a held host lock at most
@@ -79,8 +82,9 @@
  * - A host returning (`pageshow`, `resume`, `visible`) does nothing: it is a client again and
  *   elects lazily on its next request.
  *
- * ## Version skew (`compareProtocol`)
- * - The owner refuses a `hello` from another protocol version.
+ * ## Version skew (`compareProtocolRanges`)
+ * - The owner refuses a `hello` whose protocol range shares no version with its own
+ *   (protocol.ts "Version skew"); overlapping ranges negotiate the highest common version.
  * - A newer client asks the owner to step aside (`SkewSignal` `supersede` on the BroadcastChannel
  *   `minnow:<db>`). The owner steps down with reason `superseded`; its clients (the older build)
  *   are superseded and reload, at most once a minute (0.19's `whenSuperseded`). The newer client
@@ -107,6 +111,41 @@ export const randomId = (): string => {
 
 /** The broker message format version, independent of `PROTOCOL_VERSION`. */
 export const BROKER_PROTOCOL = 1;
+/** The oldest broker message format this build still reads (its range ends at `BROKER_PROTOCOL`). */
+export const MIN_BROKER_PROTOCOL = 1;
+
+/**
+ * Whether a broker message's `v` is one this build reads. A message without `v` is from an older
+ * shape that never carried one (only `instance` did not, before it gained `v`): `legacy` says
+ * whether to accept that as the current version.
+ */
+export function brokerVersionSupported(v: unknown, legacy = false): boolean {
+  if (v === undefined) return legacy;
+  return (
+    typeof v === "number" &&
+    Number.isSafeInteger(v) &&
+    v >= MIN_BROKER_PROTOCOL &&
+    v <= BROKER_PROTOCOL
+  );
+}
+
+/**
+ * Why this build cannot use a broker that reads formats `[supportedMin, supportedMax]`, or null
+ * when the ranges overlap. Malformed bounds are incompatible.
+ */
+export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknown): string | null {
+  const valid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+  if (
+    valid(supportedMin) &&
+    valid(supportedMax) &&
+    supportedMin <= supportedMax &&
+    supportedMin <= BROKER_PROTOCOL &&
+    supportedMax >= MIN_BROKER_PROTOCOL
+  )
+    return null;
+  return `the broker reads broker protocol ${String(supportedMin)}–${String(supportedMax)}, this build ${String(MIN_BROKER_PROTOCOL)}–${String(BROKER_PROTOCOL)}: another build of this app still runs the shared broker; reload or close its other tabs`;
+}
 
 /**
  * How long a page waits for its owner worker to step down gracefully (drain, close its session,
@@ -245,9 +284,31 @@ export type BrokerMessage =
   | { readonly t: "registered"; readonly db: string; readonly ownerId: string }
   /**
    * Broker → every port it accepts, first: the instance's random id. A new id on a port means the
-   * broker was replaced and lost its registrations and pending requests.
+   * broker was replaced and lost its registrations and pending requests. `v` is the broker's
+   * message format; a context that cannot read it fails at once instead of waiting for answers
+   * that will never come (an announcement without `v` is read as `BROKER_PROTOCOL`).
    */
-  | { readonly t: "instance"; readonly instance: string }
+  | {
+      readonly t: "instance";
+      /** The broker's newest format; absent (an older shape) means `BROKER_PROTOCOL`. */
+      readonly v?: number;
+      /** The broker's oldest readable format; absent means `v`. */
+      readonly supportedMin?: number;
+      readonly instance: string;
+    }
+  /**
+   * Broker → a port whose message carried no `v` or a `v` outside
+   * `[MIN_BROKER_PROTOCOL, BROKER_PROTOCOL]`: the broker's own range, sent at once so the sender
+   * fails instead of retrying into silence (a mixed deploy where an older tab's broker script
+   * serves a newer page, or the reverse). `nonce` echoes the refused message's, when it had one.
+   */
+  | {
+      readonly t: "versionMismatch";
+      readonly v: number;
+      readonly supportedMin: number;
+      readonly supportedMax: number;
+      readonly nonce?: number;
+    }
   /** Diagnostics: a bare round trip to the broker (the latency lane's platform baseline). */
   | { readonly t: "ping"; readonly v: number; readonly nonce: number }
   | { readonly t: "pong"; readonly nonce: number };
@@ -259,7 +320,10 @@ export type SkewSignal =
   | { readonly t: "whoOwns"; readonly protocol: number }
   | {
       readonly t: "owner";
+      /** The newest protocol the owner speaks. */
       readonly protocol: number;
+      /** The oldest protocol the owner speaks; absent means `protocol`. */
+      readonly minProtocol?: number;
       readonly build: string;
       readonly ownerId: string;
       /**
@@ -269,8 +333,12 @@ export type SkewSignal =
        */
       readonly epoch?: number;
     }
-  /** From a newer client: owners of an older protocol step aside. */
-  | { readonly t: "supersede"; readonly protocol: number };
+  /**
+   * From a newer client: owners whose newest protocol is below the client's oldest
+   * (`minProtocol`, absent means `protocol`) step aside. An owner whose range overlaps the
+   * client's keeps owning: they can talk.
+   */
+  | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number };
 
 export function compareProtocol(
   client: number,
@@ -278,6 +346,19 @@ export function compareProtocol(
 ): "same" | "clientNewer" | "clientOlder" {
   if (client === owner) return "same";
   return client > owner ? "clientNewer" : "clientOlder";
+}
+
+/**
+ * How a client's protocol range relates to an owner's: `compatible` when they overlap (the
+ * handshake negotiates a version both speak), otherwise which side is entirely newer.
+ */
+export function compareProtocolRanges(
+  client: { readonly min: number; readonly max: number },
+  owner: { readonly min: number; readonly max: number },
+): "compatible" | "clientNewer" | "clientOlder" {
+  if (client.min > owner.max) return "clientNewer";
+  if (client.max < owner.min) return "clientOlder";
+  return "compatible";
 }
 
 // --- Lifecycle ---------------------------------------------------------------------------------

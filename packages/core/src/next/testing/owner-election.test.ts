@@ -23,13 +23,19 @@ import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/connector.js";
 import {
+  BROKER_PROTOCOL,
   LIVENESS_IDLE_RELEASE_MS,
   hostLockName,
   skewChannelName,
   type HostContext,
 } from "../owner/election.js";
 import { SupersededError } from "../owner/errors.js";
-import { startOwnerHost, type OwnerEngineFactory, type OwnerHost } from "../owner/host.js";
+import {
+  startOwnerHost,
+  type OwnerEngineFactory,
+  type OwnerHost,
+  type OwnerHostStatus,
+} from "../owner/host.js";
 import { PROTOCOL_VERSION, type StepDown } from "../owner/protocol.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { FakeLockRegistry, type FakeLockContext } from "./fake-locks.js";
@@ -227,6 +233,7 @@ function tab(
   options: {
     readonly settings?: Readonly<Record<string, unknown>>;
     readonly protocol?: number;
+    readonly minProtocol?: number;
     readonly mobile?: boolean;
     readonly onSuperseded?: () => void;
     readonly silenceDeadlineMs?: number;
@@ -238,9 +245,10 @@ function tab(
   } = {},
 ): Tab {
   const locks = world.registry.context();
-  const client = new ProtocolClient(
-    options.protocol === undefined ? {} : { protocol: options.protocol },
-  );
+  const client = new ProtocolClient({
+    ...(options.protocol === undefined ? {} : { protocol: options.protocol }),
+    ...(options.minProtocol === undefined ? {} : { minProtocol: options.minProtocol }),
+  });
   const state = { visible: true, superseded: false };
   const connector = new OwnerConnector({
     database: "db",
@@ -513,6 +521,133 @@ describe("step-down and version skew", () => {
     await late.connector.start();
     expect(lateSuperseded).toBe(1);
     expect(late.connector.status).toBe("superseded");
+  });
+
+  // A newer build that still speaks the owner's version connects at that version: a mixed deploy
+  // keeps one owner, and nobody reloads.
+  it("a newer build whose range overlaps the owner's connects without superseding it", async () => {
+    const w = world();
+    let olderSuperseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    await older.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    const newer = tab(w, { protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION });
+    await newer.connector.start();
+    expect(newer.connector.status).toBe("connected");
+    expect(newer.connector.hosting).toBe(false);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION);
+    expect(newer.client.ownerId).toBe(older.client.ownerId);
+    expect((await newer.client.query("SELECT * FROM t")).rows()).toEqual([]);
+    await sleep(50);
+    expect(olderSuperseded).toBe(0);
+    expect(older.connector.status).toBe("connected");
+    expect(older.connector.hosting).toBe(true);
+  });
+
+  it("an owner steps aside only for a supersede signal it cannot talk to", async () => {
+    const w = world();
+    let superseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        superseded++;
+      },
+    });
+    await older.connector.start();
+    const signal = (message: Record<string, unknown>) => {
+      const channel = new BroadcastChannel(skewChannelName("db"));
+      channel.postMessage(message);
+      channel.close();
+    };
+    // Overlapping: this owner's version is in the sender's range.
+    signal({ t: "supersede", protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION });
+    await sleep(100);
+    expect(older.connector.hosting).toBe(true);
+    expect(superseded).toBe(0);
+    // A legacy single-version signal from a newer build: disjoint, so the owner steps aside.
+    signal({ t: "supersede", protocol: PROTOCOL_VERSION + 1 });
+    await until(() => superseded === 1);
+  });
+
+  it.each([
+    ["announces a format it cannot read", "instance"],
+    ["answers its register with versionMismatch", "versionMismatch"],
+  ])("an owner whose broker %s fails registration at once", async (_name, kind) => {
+    const w = world();
+    const broker = new MessageChannel();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      for (const port of [broker.port1, broker.port2, client.port1, client.port2]) port.close();
+    });
+    broker.port1.onmessage = (event: MessageEvent) => {
+      const message = event.data as { t?: string };
+      if (kind === "versionMismatch" && message.t === "register")
+        broker.port1.postMessage({
+          t: "versionMismatch",
+          v: BROKER_PROTOCOL + 1,
+          supportedMin: BROKER_PROTOCOL + 1,
+          supportedMax: BROKER_PROTOCOL + 1,
+        });
+    };
+    const statuses: OwnerHostStatus[] = [];
+    const stopped = new Promise<void>((resolve) => {
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "db",
+          build: "test",
+          clientPort: client.port2,
+          brokerPort: broker.port2,
+          settings: {},
+        },
+        factory(w),
+        {
+          locks: w.registry.context(),
+          // The bound a silent broker would cost; the mismatch must fail long before it.
+          registrationBoundMs: 10_000,
+          post: (status) => {
+            statuses.push(status);
+            if (status.t === "minnow:stopped") resolve();
+          },
+        },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    const started = performance.now();
+    broker.port1.postMessage(
+      kind === "instance"
+        ? {
+            t: "instance",
+            v: BROKER_PROTOCOL + 1,
+            supportedMin: BROKER_PROTOCOL + 1,
+            instance: "i",
+          }
+        : { t: "instance", v: BROKER_PROTOCOL, instance: "i" },
+    );
+    await stopped;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    const failed = statuses.find((status) => status.t === "minnow:failed");
+    expect(failed?.t === "minnow:failed" ? failed.error.message : "").toMatch(/broker protocol/u);
+  });
+
+  it("a newer build whose oldest version is past the owner's supersedes it", async () => {
+    const w = world();
+    let olderSuperseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    const newer = tab(w, { protocol: PROTOCOL_VERSION + 2, minProtocol: PROTOCOL_VERSION + 1 });
+    await newer.connector.start();
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION + 2);
+    await until(() => olderSuperseded === 1);
+    expect(older.connector.status).toBe("superseded");
+    await expect(older.client.query("SELECT 1")).rejects.toBeInstanceOf(SupersededError);
   });
 });
 

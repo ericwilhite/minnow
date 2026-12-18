@@ -86,8 +86,13 @@ import {
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   DEFAULT_RESULT_WINDOW_BYTES,
   LEASE_RELEASE_FAILURE_CONTEXT,
+  MIN_PROTOCOL_VERSION,
+  PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
+  helloProtocolRange,
+  negotiateCapabilities,
+  negotiateProtocol,
   parseClientMessage,
   type ClientMessage,
   type Hello,
@@ -121,8 +126,17 @@ export interface OwnerServerOptions {
   /** The storage fence epoch held. */
   readonly epoch: number;
   readonly build: string;
-  /** The protocol this owner speaks; `PROTOCOL_VERSION` (other values are for skew tests). */
+  /**
+   * The newest protocol this owner speaks; `PROTOCOL_VERSION` (other values are for skew tests).
+   */
   readonly protocol?: number;
+  /**
+   * The oldest protocol this owner speaks: `MIN_PROTOCOL_VERSION` by default, or `protocol` when
+   * only `protocol` is overridden (a single-version owner, as skew tests expect).
+   */
+  readonly minProtocol?: number;
+  /** The optional features this owner supports (default `PROTOCOL_CAPABILITIES`). */
+  readonly capabilities?: readonly string[];
   readonly now?: () => number;
   readonly transactionIdleTimeoutMs?: number;
   readonly aliveIntervalMs?: number;
@@ -491,6 +505,10 @@ class Connection {
   readonly #port: ServerPort;
   clientId = "";
   generation = 0;
+  /** The protocol version negotiated in the handshake (0 before `welcome`). */
+  protocol = 0;
+  /** The capabilities negotiated in the handshake (empty before `welcome`). */
+  capabilities: readonly string[] = [];
   #clientBytes: Uint8Array = new Uint8Array(16);
   #livenessLock = "";
   #state: "handshake" | "open" | "closed" = "handshake";
@@ -784,13 +802,33 @@ class Connection {
   #hello(hello: Hello): void {
     const server = this.#server;
     const protocol = server.options.protocol ?? PROTOCOL_VERSION;
+    const minProtocol =
+      server.options.minProtocol ??
+      (server.options.protocol === undefined ? MIN_PROTOCOL_VERSION : protocol);
+    let negotiated: number | null;
+    let capabilities: readonly string[];
+    try {
+      negotiated = negotiateProtocol(helloProtocolRange(hello), {
+        min: minProtocol,
+        max: protocol,
+      });
+      capabilities = negotiateCapabilities(
+        server.options.capabilities ?? PROTOCOL_CAPABILITIES,
+        hello.capabilities,
+      );
+    } catch (error) {
+      this.#protocolFailure(hello, error);
+      return;
+    }
     // A refusal is terminal: the connection ends here, whether or not the client says `bye`
-    // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
-    if (hello.protocol !== protocol) {
+    // (a refused client drops its port, owner/client.ts `#refuseHandshake`). Only disjoint ranges
+    // refuse: an overlap is served at the highest version both speak.
+    if (negotiated === null) {
       this.post({
         t: "refused",
         reason: "version",
         ownerProtocol: protocol,
+        ownerMinProtocol: minProtocol,
         ownerBuild: server.options.build,
       });
       this.end("refused");
@@ -839,7 +877,7 @@ class Connection {
       this.post({
         t: "refused",
         reason: "staleGeneration",
-        ownerProtocol: PROTOCOL_VERSION,
+        ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
       this.end("refused");
@@ -849,12 +887,15 @@ class Connection {
     this.#clientBytes = hexToBytes(hello.clientId);
     this.generation = hello.generation;
     this.#livenessLock = hello.livenessLock;
+    this.protocol = negotiated;
+    this.capabilities = capabilities;
     this.#state = "open";
     server.supersede(this.clientId, this.generation, this);
     this.post({
       t: "welcome",
       databaseId: this.#databaseId,
-      protocol,
+      protocol: negotiated,
+      capabilities,
       build: server.options.build,
       ownerId: server.options.ownerId,
       epoch: server.options.epoch,

@@ -187,8 +187,16 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   generation, resolving through the ledger.
  *
  * ## Version skew
- * - `PROTOCOL_VERSION` changes with any change to these messages or to frame.ts. The owner refuses
- *   a `hello` with another version (`refused { reason: "version" }`).
+ * - `PROTOCOL_VERSION` changes with any change to these messages or to frame.ts. Each side speaks
+ *   a range, `[MIN_PROTOCOL_VERSION, PROTOCOL_VERSION]`: a `hello` offers
+ *   `[minProtocol ?? protocol, maxProtocol ?? protocol]`, and the owner answers `welcome` with the
+ *   highest version both ranges hold (`negotiateProtocol`). It refuses (`refused { reason:
+ *   "version" }`, carrying its own range) only when the ranges are disjoint. A build that adds a
+ *   message the older side cannot read keeps the older version in its range, or advertises it as
+ *   a capability, so a mixed deploy keeps working.
+ * - Optional features are named capabilities (`PROTOCOL_CAPABILITIES`). The `welcome` carries the
+ *   intersection of the owner's and the client's lists; a side uses a capability only when it is
+ *   in that intersection.
  * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
  *   superseded and reloads (0.19's `whenSuperseded` behaviour, engine/client.ts).
  *
@@ -244,6 +252,17 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  * build between the two merges is unsupported against either neighbour; no build of it is deployed.
  */
 export const PROTOCOL_VERSION = 12;
+/**
+ * The oldest protocol version this build still speaks (owner and client alike). 1.0 is the first
+ * release of the 1.0 protocol chain, so its range is the one version; a later build that keeps
+ * reading 12's messages keeps 12 here.
+ */
+export const MIN_PROTOCOL_VERSION = 12;
+/**
+ * Optional protocol features this build supports, offered in `hello` and intersected in
+ * `welcome`. Additive features land here instead of bumping `PROTOCOL_VERSION`; 1.0 has none.
+ */
+export const PROTOCOL_CAPABILITIES: readonly string[] = Object.freeze([]);
 
 /** The owner sends `alive` at least this often while a client has requests in flight. */
 export const ALIVE_INTERVAL_MS = 1_000;
@@ -323,6 +342,12 @@ export interface Hello {
    * older connections to this owner.
    */
   readonly generation: number;
+  /** The oldest version this client speaks; absent means `protocol` (a single-version client). */
+  readonly minProtocol?: number;
+  /** The newest version this client speaks; absent means `protocol`. Equals `protocol` if sent. */
+  readonly maxProtocol?: number;
+  /** The optional features this client supports (`PROTOCOL_CAPABILITIES`); absent means none. */
+  readonly capabilities?: readonly string[];
 }
 
 export interface RequestHeader {
@@ -597,7 +622,10 @@ export interface OwnerLimits {
 export interface Welcome {
   readonly t: "welcome";
   readonly databaseId: bigint;
+  /** The negotiated version: the highest both the client's and the owner's ranges hold. */
   readonly protocol: number;
+  /** The negotiated capabilities: those both sides listed, in the owner's order. */
+  readonly capabilities?: readonly string[];
   readonly build: string;
   /** Random per owner worker; changes on every election. */
   readonly ownerId: string;
@@ -616,7 +644,8 @@ export interface Welcome {
 export interface Refused {
   readonly t: "refused";
   /**
-   * - `version`: protocol mismatch; `ownerProtocol` says which side is newer.
+   * - `version`: the client's and the owner's protocol ranges are disjoint; `ownerProtocol` (the
+   *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
    * - `superseded`: a newer build owns (or is taking) the database; this client must reload.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
@@ -624,7 +653,10 @@ export interface Refused {
    */
   readonly reason:
     "version" | "steppingDown" | "superseded" | "staleGeneration" | "databaseReplaced";
+  /** The newest version the owner speaks. */
   readonly ownerProtocol: number;
+  /** The oldest version the owner speaks; absent means `ownerProtocol`. */
+  readonly ownerMinProtocol?: number;
   readonly ownerBuild: string;
 }
 
@@ -869,6 +901,63 @@ const HEADER_KINDS = new Set<string>([
   "subscribe",
   "admin",
 ]);
+
+/** An inclusive range of protocol versions one side speaks. */
+export interface ProtocolRange {
+  readonly min: number;
+  readonly max: number;
+}
+
+const isProtocolVersion = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+
+/**
+ * The range a `hello` offers: `[minProtocol ?? protocol, maxProtocol ?? protocol]`. A hello from
+ * a single-version client (no `minProtocol`/`maxProtocol`) offers just `protocol`. Throws
+ * `ProtocolError` on a malformed range: a bound that is not a positive safe integer, `min > max`,
+ * or a `protocol` outside it.
+ */
+export function helloProtocolRange(hello: Hello): ProtocolRange {
+  const protocol: unknown = hello.protocol;
+  if (!isProtocolVersion(protocol))
+    throw new ProtocolError("Hello protocol must be a positive integer");
+  const min: unknown = hello.minProtocol ?? protocol;
+  const max: unknown = hello.maxProtocol ?? protocol;
+  if (!isProtocolVersion(min) || !isProtocolVersion(max))
+    throw new ProtocolError("Hello minProtocol and maxProtocol must be positive integers");
+  if (min > max) throw new ProtocolError("Hello minProtocol must not exceed maxProtocol");
+  if (protocol < min || protocol > max)
+    throw new ProtocolError("Hello protocol must lie within [minProtocol, maxProtocol]");
+  return { min, max };
+}
+
+/**
+ * The version a client and an owner agree on: the highest both ranges hold, or `null` when they
+ * are disjoint (the owner refuses with `version`).
+ */
+export function negotiateProtocol(client: ProtocolRange, owner: ProtocolRange): number | null {
+  const negotiated = Math.min(client.max, owner.max);
+  return negotiated >= Math.max(client.min, owner.min) ? negotiated : null;
+}
+
+/**
+ * The capabilities both sides support, in `owner`'s order, without duplicates. `client` is wire
+ * input: anything but an array of strings (absent included) offers none, and a non-array that is
+ * present throws `ProtocolError`.
+ */
+export function negotiateCapabilities(
+  owner: readonly string[],
+  client: unknown,
+): readonly string[] {
+  if (client === undefined) return [];
+  if (!Array.isArray(client) || client.some((item) => typeof item !== "string"))
+    throw new ProtocolError("Hello capabilities must be an array of strings");
+  const offered = new Set<unknown>(client);
+  const agreed: string[] = [];
+  for (const capability of owner)
+    if (offered.has(capability) && !agreed.includes(capability)) agreed.push(capability);
+  return agreed;
+}
 
 const isSeq = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 1;

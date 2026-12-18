@@ -15,6 +15,8 @@
  *   it asked about (or its `close` event, where the platform fires one), so closed tabs are not
  *   kept or broadcast to.
  * - It takes no locks itself.
+ * - A message with no `v`, or a `v` outside `[MIN_BROKER_PROTOCOL, BROKER_PROTOCOL]`, is answered
+ *   at once with `versionMismatch` (echoing its `nonce`), never dropped: its sender fails fast.
  * - Each instance has a random id (`instance`), announced first on every port it accepts: a port
  *   that sees a new id was reattached to a replaced broker (WebKit 26.6, owner/webkit-sharedworker.md)
  *   with no registrations, so owners register again and clients ask again.
@@ -25,7 +27,14 @@
  *   answered, or after it got a port, it is dropped (the client keeps the port it asked on until
  *   it is answered); after `noOwner` or `unreachable` the same answer is sent again.
  */
-import { BROKER_PROTOCOL, hostLockName, randomId, type BrokerMessage } from "./election.js";
+import {
+  BROKER_PROTOCOL,
+  MIN_BROKER_PROTOCOL,
+  brokerVersionSupported,
+  hostLockName,
+  randomId,
+  type BrokerMessage,
+} from "./election.js";
 
 /** Request ids remembered per instance (oldest forgotten first). */
 const ANSWERED_LIMIT = 1_024;
@@ -78,7 +87,12 @@ export class Broker {
         this.#forget(port);
       });
     };
-    this.#post(port, { t: "instance", instance: this.instance });
+    this.#post(port, {
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: MIN_BROKER_PROTOCOL,
+      instance: this.instance,
+    });
     // Where the platform reports an entangled port's closing (a closed tab), forget it at once.
     if (typeof port.addEventListener === "function")
       port.addEventListener("close", () => {
@@ -120,7 +134,20 @@ export class Broker {
   }
 
   async #receive(port: MessagePort, message: BrokerMessage): Promise<void> {
-    if (!("v" in message) || message.v !== BROKER_PROTOCOL) return;
+    if (typeof message !== "object" || (message as unknown) === null) return;
+    const v = (message as { v?: unknown }).v;
+    if (!brokerVersionSupported(v)) {
+      // Never silence: a sender of another format would retry until its bound (15 s) first.
+      const nonce = (message as { nonce?: unknown }).nonce;
+      this.#post(port, {
+        t: "versionMismatch",
+        v: BROKER_PROTOCOL,
+        supportedMin: MIN_BROKER_PROTOCOL,
+        supportedMax: BROKER_PROTOCOL,
+        ...(typeof nonce === "number" ? { nonce } : {}),
+      });
+      return;
+    }
     switch (message.t) {
       case "ping":
         port.postMessage({ t: "pong", nonce: message.nonce } satisfies BrokerMessage);

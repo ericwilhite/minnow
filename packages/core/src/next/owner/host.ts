@@ -41,6 +41,7 @@ import { OwnershipLostError, type OwnerLease } from "../storage/contract.js";
 import { acquireFenced, type HeldLock } from "../storage/fence.js";
 import {
   BROKER_PROTOCOL,
+  brokerMismatchReason,
   BROKER_REQUEST_TIMEOUT_MS,
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
@@ -57,7 +58,7 @@ import {
 } from "./election.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
-import { PROTOCOL_VERSION, type StepDown } from "./protocol.js";
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, type StepDown } from "./protocol.js";
 import { OwnerServer } from "./server.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
 
@@ -202,6 +203,13 @@ async function startHost<F>(
   const database = init.database;
   const protocol =
     typeof init.settings.protocol === "number" ? init.settings.protocol : PROTOCOL_VERSION;
+  // A test overriding only `protocol` hosts a single-version owner (server.ts `minProtocol`).
+  const minProtocol =
+    typeof init.settings.minProtocol === "number"
+      ? init.settings.minProtocol
+      : typeof init.settings.protocol === "number"
+        ? protocol
+        : MIN_PROTOCOL_VERSION;
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
   deps.progress?.("acquiring storage");
@@ -311,6 +319,7 @@ async function startHost<F>(
     epoch,
     build: init.build,
     protocol,
+    minProtocol,
     ...(typeof idle === "number" ? { transactionIdleTimeoutMs: idle } : {}),
     ...(typeof init.settings.aliveIntervalMs === "number"
       ? { aliveIntervalMs: init.settings.aliveIntervalMs }
@@ -327,6 +336,8 @@ async function startHost<F>(
   let registrationError: OwnerUnreachableError | null = null;
   let registrationTimer: ReturnType<typeof setTimeout> | null = null;
   let registrationDeadline: ReturnType<typeof setTimeout> | null = null;
+  /** Fails the registration in progress now (a broker this build cannot read), if any. */
+  let failRegistration: ((reason: string) => void) | null = null;
   const cancelRegistration = () => {
     if (registrationTimer !== null) clearTimeout(registrationTimer);
     registrationTimer = null;
@@ -343,7 +354,7 @@ async function startHost<F>(
       const timeout = Math.max(1, deps.registrationTimeoutMs ?? BROKER_REQUEST_TIMEOUT_MS);
       const bound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
       let attempts = 0;
-      const fail = () => {
+      const fail = (reason?: string) => {
         if (instance !== target || confirmedInstance === target || stopped !== null) return;
         if (!fenced()) {
           void stop("lockLost", false);
@@ -351,13 +362,15 @@ async function startHost<F>(
         }
         cancelRegistration();
         registrationError = new OwnerUnreachableError(
-          `broker ${target} did not acknowledge registration within ${String(bound)} ms; reload if it is an older broker`,
+          reason ??
+            `broker ${target} did not acknowledge registration within ${String(bound)} ms; reload if it is an older broker`,
         );
         console.error("Owner broker registration failed", registrationError);
         deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
         // Do not strand a live, unreachable owner holding both locks after terminal failure.
         void stop("closing", true);
       };
+      failRegistration = fail;
       // Independent of retries and repeated announcements, including a lost acknowledgement.
       registrationDeadline = setTimeout(fail, bound);
       const attempt = () => {
@@ -388,8 +401,21 @@ async function startHost<F>(
       if (message.t === "client") {
         if (stopped === null) server.accept(message.port);
         else message.port.close();
+      } else if (message.t === "versionMismatch") {
+        // The broker cannot read our register: fail now, not at the registration bound.
+        failRegistration?.(
+          brokerMismatchReason(message.supportedMin, message.supportedMax) ??
+            `the broker refused this build's broker protocol ${String(BROKER_PROTOCOL)}`,
+        );
       } else if (message.t === "instance" && message.instance !== instance) {
-        if (fenced()) beginRegistration(message.instance);
+        if (!fenced()) return;
+        const mismatch = brokerMismatchReason(
+          message.supportedMin ?? message.v ?? BROKER_PROTOCOL,
+          message.v ?? BROKER_PROTOCOL,
+        );
+        beginRegistration(message.instance);
+        // A broker this build cannot read would never acknowledge: fail at once.
+        if (mismatch !== null) failRegistration?.(mismatch);
       } else if (
         message.t === "registrationAck" &&
         message.instance === instance &&
@@ -529,11 +555,14 @@ async function startHost<F>(
         skew.postMessage({
           t: "owner",
           protocol,
+          minProtocol,
           build: init.build,
           ownerId,
           epoch,
         } satisfies SkewSignal);
-      else if (signal.t === "supersede" && signal.protocol > protocol)
+      // Only a client that cannot talk to this owner (its oldest version is newer than this
+      // owner's newest) supersedes it; an overlapping range negotiates instead.
+      else if (signal.t === "supersede" && (signal.minProtocol ?? signal.protocol) > protocol)
         void stop("superseded", true);
     };
 
