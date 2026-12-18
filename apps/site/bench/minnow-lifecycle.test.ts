@@ -29,7 +29,7 @@ describe("minnow benchmark driver lifecycle", () => {
         events.push("acquire");
         const release = lease.release.bind(lease);
         let released = false;
-        (lease as { release: () => Promise<void> }).release = async () => {
+        (lease as { release: typeof release }).release = async () => {
           if (!released) {
             released = true;
             held--;
