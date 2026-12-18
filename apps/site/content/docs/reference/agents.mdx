@@ -51,7 +51,7 @@ Paste this block into your repository's `AGENTS.md` or cursor/assistant rules so
 
 ## Memory, Live Queries, Snapshots & Companion Packages
 
-- One `memoryLimitBytes` cap (256 MiB default) governs the engine; large sorts, joins, aggregates, and windows spill to disk automatically. Pass `{ signal: AbortSignal }` to cancel long queries (rejects with `CancelledError`, SQLSTATE `57014`).
+- One `memoryLimitBytes` cap (256 MiB default; 128 MiB or 64 MiB on devices reporting 4 GB or 2 GB of RAM) governs the engine; large sorts, joins, aggregates, and windows spill to disk automatically. Pass `{ signal: AbortSignal }` to cancel long queries (rejects with `CancelledError`, SQLSTATE `57014`).
 - Live queries: `const store = db.liveQuery(sql, params, { key: "col_name" })` (`key` is a column property name, not a callback) or `createKyselyLiveQueries({ driver: db, db: kysely })` (`live(q)`, `live.changes(q, { key })`, `live.window(q, { key, limit, offset })`). Pass stores to `useLiveQuery`, `useSuspenseLiveQuery`, or `useLiveSelector(store, { select, isEqual? })` from `@minnowdb/react`. Always call `store.close()` when unmounting non-deduped dynamic subscriptions; when `dedupe: true` or `idleTimeoutMs` is set on `createKyselyLiveQueries`, unsubscribe on unmount instead and let `idleTimeoutMs` or `live.close()` own teardown (calling `store.close()` closes the shared store for all active subscribers).
 - Streaming exports: `streamCsv` and `streamNdjson` from `@minnowdb/export`.
 - Devtools: `mountMinnowDevtools(db, { mode: "launcher" | "inline", defaultOpen, theme })` (cleanup with `devtools.destroy()`) or `defineMinnowDevtools()` for `<minnow-devtools>`.

@@ -61,7 +61,7 @@ Minnow 1.0 keeps configuration intentionally small — no manual compaction knob
 
 | Option                     | Default                 | What it controls                                                                                                                                                                                  |
 | -------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `memoryLimitBytes`         | `268_435_456` (256 MiB) | Single working-memory cap shared across memtables, page caches, query operators, and live stores. See [Memory & cancellation](/docs/engine/memory).                                               |
+| `memoryLimitBytes`         | `268_435_456` (256 MiB) | Single working-memory cap shared across memtables, page caches, query operators, and live stores. Lower on low-memory phones. See [Memory & cancellation](/docs/engine/memory).                   |
 | `durability`               | `"strict"`              | `"strict"` flushes every commit to durable storage before resolving; `"relaxed"` batches flushes for higher throughput when losing the last few milliseconds on a sudden tab crash is acceptable. |
 | `transactionIdleTimeoutMs` | `30_000` (30 s)         | Rolls back an open transaction that sits idle without activity so one forgotten transaction can't hold the writer slot forever (SQLSTATE `25P03`).                                                |
 

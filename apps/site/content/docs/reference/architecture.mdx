@@ -36,4 +36,4 @@ Both OPFS and IndexedDB implement the exact same `StorageBackend` contract:
 
 - **PostgreSQL-style planner & vectorized operators:** Queries are parsed, lowered, decorrelated, and executed in columnar batches using encoded page reductions, hash joins, radix/hybrid grouping, and bounded top-N / window operators.
 - **Cooperative yielding:** Long scans, joins, and bulk writes yield back to the worker event loop periodically so concurrent short reads stay fast.
-- **Single memory cap:** A central `Governor` accounts for memtables, page caches, active query operators, and retained live stores under `memoryLimitBytes` (256 MiB default). Heavy sorts, joins, aggregates, and window functions spill temporary runs to scratch extents on storage whenever memory gets tight.
+- **Single memory cap:** A central `Governor` accounts for memtables, page caches, active query operators, and retained live stores under `memoryLimitBytes` (256 MiB default, less on low-memory phones). Heavy sorts, joins, aggregates, and window functions spill temporary runs to scratch extents on storage whenever memory gets tight.

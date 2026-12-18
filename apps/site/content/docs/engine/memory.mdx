@@ -7,7 +7,7 @@ Browser tabs have strict memory limits and no graceful OOM handler — if a data
 
 ## One cap: `memoryLimitBytes`
 
-By default, Minnow caps its working memory at **256 MiB** (`268_435_456` bytes). You can raise or lower it when opening the database or booting the worker:
+By default, Minnow caps its working memory at **256 MiB** (`268_435_456` bytes). On a phone that reports little memory through `navigator.deviceMemory` (Chromium browsers), the default is lower: **128 MiB** at 4 GB or less and **64 MiB** at 2 GB or less. Browsers that do not report it (Firefox, Safari) and Node get 256 MiB. A `memoryLimitBytes` you pass always wins. You can raise or lower it when opening the database or booting the worker:
 
 ```ts
 const db = await MinnowDatabase.open({
@@ -18,9 +18,9 @@ const db = await MinnowDatabase.open({
 
 <Callout title="Mobile browsers and total JS heap">
   `memoryLimitBytes` bounds **engine-managed working memory**, not the browser's total JavaScript
-  heap or DOM footprint. On memory-constrained mobile browsers such as iOS Safari, pass a lower cap
-  like `memoryLimitBytes: 128 * 1024 * 1024` (128 MiB) or `64 * 1024 * 1024` (64 MiB) so the tab
-  keeps generous headroom for your application UI.
+  heap or DOM footprint. Safari does not report device memory, so on iOS pass a lower cap like
+  `memoryLimitBytes: 128 * 1024 * 1024` (128 MiB) or `64 * 1024 * 1024` (64 MiB) so the tab keeps
+  generous headroom for your application UI.
 </Callout>
 
 Every major consumer in the engine is accounted under this one cap:
