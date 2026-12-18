@@ -257,7 +257,7 @@ export type SqlDomainKind = SqlDomain["kind"];
 
 type LegacySchemaValue = boolean | number | string | Date;
 type NativeSchemaValue = bigint | Uint8Array;
-export type SchemaValue = LegacySchemaValue | NativeSchemaValue;
+export type SchemaValue = LegacySchemaValue | NativeSchemaValue | ReadonlyArray<SchemaValue | null>;
 
 /**
  * Metadata shared by every concrete ColumnBuilder. Schema collections need an existential
@@ -542,6 +542,45 @@ export function columnFromState(
   return createColumn(data.type, data);
 }
 
+/** Maps a declared SQL array element type name to its 1.0 JavaScript element type. */
+export type ArrayElementValue<TElement extends string> =
+  Lowercase<TElement> extends
+    | "text"
+    | "varchar"
+    | "char"
+    | "character varying"
+    | "uuid"
+    | "numeric"
+    | "decimal"
+    | "json"
+    | "jsonb"
+    | "date"
+    | "time"
+    | "interval"
+    | "timestamp"
+    | "timestamptz"
+    | "timestamp with time zone"
+    | "timestamp without time zone"
+    ? string
+    : Lowercase<TElement> extends
+          | "int"
+          | "int2"
+          | "int4"
+          | "smallint"
+          | "integer"
+          | "real"
+          | "float4"
+          | "double precision"
+          | "float8"
+      ? number
+      : Lowercase<TElement> extends "bigint" | "int8"
+        ? bigint
+        : Lowercase<TElement> extends "boolean" | "bool"
+          ? boolean
+          : Lowercase<TElement> extends "bytea"
+            ? Uint8Array
+            : SchemaValue;
+
 export const column = {
   boolean: () => createColumn("boolean"),
   number: () => createColumn("number"),
@@ -614,9 +653,14 @@ export const column = {
     createColumn<"string", string, string, "interval">("string", {
       sqlDomain: { kind: "interval" },
     }),
-  /** JSON array text at the JavaScript boundary, with the SQL element type retained in metadata. */
-  array: (element: string) =>
-    createColumn<"string", string, string, "array">("string", {
+  /** Native JavaScript array at the 1.0 boundary, with the SQL element type retained in metadata. */
+  array: <const TElement extends string>(element: TElement) =>
+    createColumn<
+      "string",
+      Array<ArrayElementValue<TElement> | null>,
+      ReadonlyArray<ArrayElementValue<TElement> | null>,
+      "array"
+    >("string", {
       sqlDomain: validateSqlDomain({ kind: "array", element }, "array column"),
     }),
   /** A named SQL enum domain, distinct from the lightweight `column.enum()` restriction. */

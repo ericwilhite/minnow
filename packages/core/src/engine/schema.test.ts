@@ -197,7 +197,7 @@ describe("SQL-domain and composite-key schema declarations", () => {
       balance: string;
       profile: string | null;
       state: "open" | "closed";
-      tags: string | null;
+      tags: Array<string | null> | null;
     }>();
     expectTypeOf<InferInsertRow<typeof accounts>>().toEqualTypeOf<
       {
@@ -207,7 +207,7 @@ describe("SQL-domain and composite-key schema declarations", () => {
         balance?: string | number;
         profile?: string | null;
         state?: "open" | "closed";
-        tags?: string | null;
+        tags?: ReadonlyArray<string | null> | null;
       }
     >();
     expectTypeOf<InferUpdateChanges<typeof accounts>>().toEqualTypeOf<{
@@ -216,7 +216,7 @@ describe("SQL-domain and composite-key schema declarations", () => {
       balance?: string | number;
       profile?: string | null;
       state?: "open" | "closed";
-      tags?: string | null;
+      tags?: ReadonlyArray<string | null> | null;
     }>();
   });
 

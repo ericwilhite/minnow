@@ -47,7 +47,7 @@
  *   with backoff on the same port once, then on fresh ports, up to `BROKER_REQUEST_BOUND_MS`; past
  *   that, `OwnerUnreachableError`. A retry carries the same request id (`nonce`), and the broker
  *   answers a request id once: a duplicate never makes a second connection.
- * - The broker script has no imports and its own `BROKER_PROTOCOL`, so builds that share it share
+ * - The broker uses its own `BROKER_PROTOCOL` (importing only constants/types from `election.js`), so builds that share it share
  *   one SharedWorker (same script URL). Its `instance` announcement carries `v`, and it answers a
  *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
  *   once, never by silence: a context on the other side of a broker format change fails fast
@@ -114,13 +114,8 @@ export const BROKER_PROTOCOL = 1;
 /** The oldest broker message format this build still reads (its range ends at `BROKER_PROTOCOL`). */
 export const MIN_BROKER_PROTOCOL = 1;
 
-/**
- * Whether a broker message's `v` is one this build reads. A message without `v` is from an older
- * shape that never carried one (only `instance` did not, before it gained `v`): `legacy` says
- * whether to accept that as the current version.
- */
-export function brokerVersionSupported(v: unknown, legacy = false): boolean {
-  if (v === undefined) return legacy;
+/** Whether a broker message's `v` is within this build's supported range. */
+export function brokerVersionSupported(v: unknown): boolean {
   return (
     typeof v === "number" &&
     Number.isSafeInteger(v) &&

@@ -30,6 +30,7 @@
  *   before then loses only deferred frames, which no caller waited for durably.
  *   `abandonRecycle` writes them into the old log instead.
  */
+import { MinnowError } from "../../minnow-error.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import { WritePathFailedError } from "../access/write-path.js";
 import {
@@ -87,7 +88,7 @@ interface Boundary {
  * The log has used every committed LSN (`MAX_LSN`, 2^52 − 1): the transaction was not appended and
  * nothing changed. Unreachable in practice (a million commits a second for 142 years).
  */
-export class LogExhaustedError extends Error {
+export class LogExhaustedError extends MinnowError {
   readonly code = "MINNOW_LOG_EXHAUSTED";
   constructor(
     readonly lastLsn: number,

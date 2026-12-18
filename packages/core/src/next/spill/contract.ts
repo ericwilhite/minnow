@@ -57,6 +57,7 @@
  *   close every file the query opened; a query is restarted, never resumed.
  * - Only the engine owner touches spill space. Helpers receive page bytes by transfer.
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { ByteBudget } from "../storage/extents.js";
 
 export interface SpillPageRef {
@@ -90,7 +91,7 @@ export interface SpillService {
   readonly bytesInUse: number;
 }
 
-export class SpillCorruptionError extends Error {
+export class SpillCorruptionError extends MinnowError {
   readonly code = "MINNOW_SPILL_CORRUPT";
   constructor(message: string) {
     super(message);

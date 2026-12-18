@@ -54,6 +54,7 @@
  * - Cancellation: calls are bounded (one batch, one block read per run); callers check their
  *   signal between calls. A cursor is abandoned with `close()`.
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { Grant } from "../memory/governor.js";
 import { compareBytes } from "../vector/varlen.js";
 import type { KeyBatch } from "../keys/key-encoding.js";
@@ -222,7 +223,7 @@ export interface IndexEntry {
   readonly tombstone: boolean;
 }
 
-export class IndexCorruptionError extends Error {
+export class IndexCorruptionError extends MinnowError {
   readonly code = "MINNOW_INDEX_CORRUPT";
   constructor(message: string) {
     super(message);

@@ -6,7 +6,7 @@
  * public runtime entry reaches. JavaScript comment stripping (of the modules that ship) and
  * embedded CSS compaction are explicit, package-specific flags.
  */
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
@@ -148,6 +148,22 @@ function runtimeSpecifiers(file) {
     ts.isMetaProperty(node.expression) &&
     node.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
   /** @param {ts.Node} node */
+  const isUrlCtor = (node) =>
+    (ts.isIdentifier(node) && node.text === "URL") ||
+    (ts.isPropertyAccessExpression(node) &&
+      node.name.text === "URL" &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "globalThis" ||
+        node.expression.text === "self" ||
+        node.expression.text === "window"));
+  /** @param {ts.Node} node */
+  const isImportScripts = (node) =>
+    (ts.isIdentifier(node) && node.text === "importScripts") ||
+    (ts.isPropertyAccessExpression(node) &&
+      node.name.text === "importScripts" &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "globalThis" || node.expression.text === "self"));
+  /** @param {ts.Node} node */
   function visit(node) {
     if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
@@ -167,10 +183,16 @@ function runtimeSpecifiers(file) {
         throw new Error(`Computed import.meta.resolve in shipped module ${file}`);
       }
       specifiers.push(argument.text);
+    } else if (ts.isCallExpression(node) && isImportScripts(node.expression)) {
+      for (const argument of node.arguments) {
+        if (!ts.isStringLiteralLike(argument)) {
+          throw new Error(`Computed importScripts in shipped module ${file}`);
+        }
+        specifiers.push(argument.text);
+      }
     } else if (
       ts.isNewExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "URL" &&
+      isUrlCtor(node.expression) &&
       node.arguments?.length === 2 &&
       node.arguments[1] !== undefined &&
       isImportMetaUrl(node.arguments[1])
@@ -233,6 +255,9 @@ export function unusedRuntimeFiles(packageRoot) {
         const target = resolve(dirname(file), specifier.split(/[?#]/u)[0] ?? specifier);
         if (!existsSync(target)) {
           throw new Error(`Unresolved runtime import ${specifier} in ${file}`);
+        }
+        if (statSync(target).isDirectory()) {
+          throw new Error(`Directory runtime import ${specifier} in ${file}`);
         }
         visit(target);
       } else if (name !== null && (specifier === name || specifier.startsWith(name + "/"))) {

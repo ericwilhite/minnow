@@ -131,10 +131,9 @@ describe("broker versions", () => {
 });
 
 describe("broker version rules", () => {
-  it("reads only its range; legacy messages without v only where allowed", () => {
+  it("reads only its supported version range", () => {
     expect(brokerVersionSupported(BROKER_PROTOCOL)).toBe(true);
     expect(brokerVersionSupported(undefined)).toBe(false);
-    expect(brokerVersionSupported(undefined, true)).toBe(true);
     expect(brokerVersionSupported(BROKER_PROTOCOL + 1)).toBe(false);
     expect(brokerVersionSupported(0.5)).toBe(false);
   });

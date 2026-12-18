@@ -590,7 +590,7 @@ export class WritePathFailedError extends MinnowError {
   }
 }
 
-export class WritePathClosedError extends Error {
+export class WritePathClosedError extends MinnowError {
   readonly code = "MINNOW_WRITE_PATH_CLOSED";
   constructor() {
     super("The write path is closed");
@@ -599,7 +599,7 @@ export class WritePathClosedError extends Error {
 }
 
 /** A call on a transaction that is no longer open, or out of order (a statement still open). */
-export class TransactionStateError extends Error {
+export class TransactionStateError extends MinnowError {
   readonly code = "MINNOW_TRANSACTION_STATE";
   constructor(message: string) {
     super(message);
@@ -608,9 +608,9 @@ export class TransactionStateError extends Error {
 }
 
 /** 2200H: a non-cycling sequence reached its bound. */
-export class SequenceExhaustedError extends Error {
+export class SequenceExhaustedError extends MinnowError {
   readonly code = "MINNOW_SEQUENCE_EXHAUSTED";
-  readonly sqlState = "2200H";
+  override readonly sqlState = "2200H";
   constructor(readonly sequenceId: number) {
     super(`Sequence ${String(sequenceId)} reached its limit`);
     this.name = "SequenceExhaustedError";

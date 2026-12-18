@@ -5,6 +5,7 @@ export type {
   AnySchema,
   AnyTable,
   AnyView,
+  ArrayElementValue,
   ColumnBuilder,
   ColumnReferenceSpec,
   InferInsertRow,

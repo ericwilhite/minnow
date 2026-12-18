@@ -56,6 +56,7 @@
  * writer puts up to 7 zero bytes before it), so pages read together into one buffer are viewed
  * in place.
  */
+import { MinnowError } from "../../minnow-error.js";
 import { DURABLE_CODECS, DURABLE_FORMATS, PAGE_CODEC } from "../durable-format.js";
 import type { PhysicalType } from "../types.js";
 
@@ -86,7 +87,7 @@ export const PageFlag = DURABLE_CODECS.pageFlag;
 export const MIXED_SCALE = PAGE_CODEC.mixedScale;
 
 /** Stored bytes that cannot be what the writer wrote: checksum, structure or range failures. */
-export class PageCorruptionError extends Error {
+export class PageCorruptionError extends MinnowError {
   readonly code = "MINNOW_PAGE_CORRUPT";
   constructor(message: string) {
     super(message);

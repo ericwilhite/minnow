@@ -1,10 +1,11 @@
 /** Streaming structured-value grammar for portable snapshots. One forward pass,
  * bounded workspace, no decoded graph. Parts stay borrowed until the consume callback settles. */
+import { MinnowError } from "../../minnow-error.js";
 import { DURABLE_FORMATS } from "../durable-format.js";
 import type { PhysicalType } from "../types.js";
 import { arrayElementTag, MAX_ARRAY_ELEMENTS, numericFits } from "../vector/array-value.js";
 
-export class StructuredValueCorruptionError extends Error {
+export class StructuredValueCorruptionError extends MinnowError {
   readonly code = "MINNOW_VALUE_CORRUPT";
   constructor(message: string) {
     super(message);

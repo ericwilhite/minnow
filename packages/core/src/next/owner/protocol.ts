@@ -1,3 +1,4 @@
+import { MinnowError } from "../../minnow-error.js";
 import type { RekeyEffect } from "../access/changes.js";
 import type { SnapshotOp } from "./snapshot-api.js";
 /**
@@ -863,7 +864,7 @@ export function isTerminal(message: OwnerMessage): boolean {
 // --- Parsing -----------------------------------------------------------------------------------
 
 /** A message that is not a protocol message or breaks its shape: the connection is closed. */
-export class ProtocolError extends Error {
+export class ProtocolError extends MinnowError {
   readonly code = "MINNOW_PROTOCOL";
   constructor(message: string) {
     super(message);

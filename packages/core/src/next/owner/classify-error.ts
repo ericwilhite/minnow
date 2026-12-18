@@ -742,7 +742,7 @@ function classifyDirect(
 /**
  * Classifies any thrown value into a structured `ErrorClassification`.
  *
- * Recognizes 1.0 error classes by `instanceof`, `name`, `code`, and `sqlState`/`sqlState` so
+ * Recognizes 1.0 error classes by `instanceof`, `name`, `code`, and `sqlState` (or legacy `sqlstate`) so
  * worker-rehydrated and cross-realm errors classify identically. Unrecognized wrapper errors
  * unwrap their `cause` chain (cycle-safe, bounded depth). Unrecognized plain errors and non-Error
  * values default to `{ kind: "unknown", retryable: false, mayHavePublished: false,

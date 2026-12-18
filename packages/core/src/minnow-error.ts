@@ -24,7 +24,8 @@ export abstract class MinnowError extends Error {
 
   /**
    * True for an instance of any Minnow error: one that extends this class, or one branded with
-   * `markMinnowError`. Subclasses keep ordinary prototype-chain `instanceof`.
+   * `markMinnowError` (including `MINNOW_…`-coded errors rebuilt onto `MinnowError.prototype` when
+   * crossing the worker port). Subclasses keep ordinary prototype-chain `instanceof`.
    */
   static override [Symbol.hasInstance](value: unknown): boolean {
     if (this !== MinnowError) return Function.prototype[Symbol.hasInstance].call(this, value);

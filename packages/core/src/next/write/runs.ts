@@ -43,6 +43,7 @@
  * row was inserted and deleted within the merged layers); a run written to the bottom level also
  * drops the tombstones left (no older put can exist below it).
  */
+import { markMinnowError } from "../../minnow-error.js";
 import { ownedController } from "../signals.js";
 import { DURABLE_CODECS, RUN_CODEC, requireHeader, requireBits } from "../durable-format.js";
 
@@ -80,6 +81,9 @@ export const MAX_KEY_BYTES = BLOCK_BYTES / 2;
 /** Inline encoding 1 cannot hold this encoded key. */
 export class IndexKeyTooLongError extends RangeError {
   readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
+  static {
+    markMinnowError(this);
+  }
   constructor(readonly bytes: number) {
     super("An index key is longer than 2 KiB");
     this.name = "IndexKeyTooLongError";

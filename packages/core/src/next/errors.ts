@@ -2,7 +2,7 @@
  * Errors that cross module and track boundaries, defined once so every side (storage acquisition,
  * the owner, the client) throws and recognizes the same class and `code`.
  */
-import { MinnowError } from "../minnow-error.js";
+import { markMinnowError, MinnowError } from "../minnow-error.js";
 
 /** Raised when a persisted durable format header or feature flag is unsupported. */
 export class DurableFormatError extends MinnowError {
@@ -129,5 +129,23 @@ export class DatabaseReplacedError extends MinnowError {
   constructor() {
     super("The database was replaced from a snapshot. Close this client and open a new client.");
     this.name = "DatabaseReplacedError";
+  }
+}
+
+/** An indexed key value exceeds the index key length limit. */
+export class IndexKeyLimitError extends RangeError {
+  readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
+  static {
+    markMinnowError(this);
+  }
+  constructor(
+    readonly indexId: number,
+    readonly units: number,
+    readonly maximum: number,
+  ) {
+    super(
+      `Index ${String(indexId)} key needs ${String(units)} units; this path permits ${String(maximum)}`,
+    );
+    this.name = "IndexKeyLimitError";
   }
 }

@@ -8,7 +8,7 @@ import {
   SnapshotSourceChangedError,
   SnapshotVersionError,
 } from "../snapshot-errors.js";
-import { WritePathFailedError } from "../access/write-path.js";
+import { SequenceExhaustedError, WritePathFailedError } from "../access/write-path.js";
 import {
   BatchTooLargeError,
   CardinalityViolationError,
@@ -64,6 +64,7 @@ import {
 import {
   DatabaseIdentityExhaustedError,
   DurableFormatError,
+  IndexKeyLimitError,
   OwnerUnresponsiveError,
   RequestExpiredError,
   SessionLostError,
@@ -153,6 +154,11 @@ function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Err
       typeof builtin === "function"
         ? (Object.create((builtin as { prototype: object }).prototype) as Error)
         : new Error(serialized.message);
+  } else if (
+    typeof serialized.props?.code === "string" &&
+    serialized.props.code.startsWith("MINNOW_")
+  ) {
+    error = Object.create(MinnowError.prototype) as Error;
   } else {
     error = new Error(serialized.message);
   }
@@ -623,6 +629,8 @@ export const sqlErrorRegistry: ErrorRegistry = new Map<string, new (...args: nev
   ["CheckViolationError", CheckViolationError],
   ["CardinalityViolationError", CardinalityViolationError],
   ["BatchTooLargeError", BatchTooLargeError],
+  ["SequenceExhaustedError", SequenceExhaustedError],
+  ["IndexKeyLimitError", IndexKeyLimitError],
 ]);
 
 /** Every error a client rebuilds by default: the SQL errors, then the owner's own. */

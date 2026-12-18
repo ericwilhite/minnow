@@ -1,8 +1,15 @@
+/* eslint-disable no-restricted-imports -- Node-only completeness scan inspects source files; never shipped. */
 /**
  * SQL errors raised inside the owner cross a real `MessageChannel` and arrive on the client as
  * their own classes: `instanceof MinnowError` and `instanceof` the specific class both hold, and
  * `code` and `sqlState` (PostgreSQL's SQLSTATE for the condition) are preserved.
+ *
+ * Also enforces registry completeness: every `MINNOW_*`-coded error class in `next/` must be
+ * either registered in `defaultErrorRegistry` or explicitly listed as an internal-only class,
+ * and even unregistered `MINNOW_*` errors cross the wire as `instanceof MinnowError`.
  */
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MinnowError } from "../../minnow-error.js";
 import {
@@ -10,6 +17,8 @@ import {
   NotNullViolationError,
   UniqueViolationError,
 } from "../access/modify.js";
+import { SequenceExhaustedError } from "../access/write-path.js";
+import { IndexKeyLimitError } from "../errors.js";
 import {
   CannotConvertError,
   CardinalityError,
@@ -20,7 +29,12 @@ import {
 import { PlanningError } from "../planning-error.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { ClientClosedError, defaultErrorRegistry } from "../owner/errors.js";
+import {
+  ClientClosedError,
+  defaultErrorRegistry,
+  fromWireError,
+  toWireError,
+} from "../owner/errors.js";
 import { openOwner, type Owner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import type { Param } from "../owner/api.js";
@@ -32,8 +46,8 @@ interface Case {
   readonly write?: boolean;
   readonly type: abstract new (...args: never[]) => Error;
   readonly code: string;
-  /** PostgreSQL's SQLSTATE for the condition (Appendix A, "PostgreSQL Error Codes"). */
-  readonly sqlState: string;
+  /** PostgreSQL's SQLSTATE for the condition (Appendix A, "PostgreSQL Error Codes"), when defined. */
+  readonly sqlState?: string;
 }
 
 const CASES: readonly Case[] = [
@@ -104,7 +118,104 @@ const CASES: readonly Case[] = [
     code: "MINNOW_CHECK_VIOLATION",
     sqlState: "23514",
   },
+  {
+    name: "sequence exhausted past MAXVALUE",
+    sql: "SELECT nextval('bounded_seq') AS v",
+    write: true,
+    type: SequenceExhaustedError,
+    code: "MINNOW_SEQUENCE_EXHAUSTED",
+    sqlState: "2200H",
+  },
+  {
+    name: "oversized primary key value",
+    sql: "INSERT INTO wide_pk (id) VALUES ($1)",
+    params: ["x".repeat(20_000)],
+    write: true,
+    type: IndexKeyLimitError,
+    code: "MINNOW_INDEX_KEY_TOO_LONG",
+  },
 ];
+
+/**
+ * Internal engine, governor, storage-contract, and test-invariant error classes with `MINNOW_*`
+ * codes that are intentionally NOT bundled into the thin browser client's wire registry. If any
+ * ever crosses the owner port, `fromWireError` still rebuilds it onto `MinnowError.prototype` so
+ * `error instanceof MinnowError` holds and `name`/`code`/`sqlState` stay intact.
+ */
+const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
+  "CachedBytesWrittenError",
+  "CatalogChangeError",
+  "ExtentSinkError",
+  "FrameBufferError",
+  "GovernorCallbackError",
+  "GovernorStallError",
+  "GrantClosedError",
+  "GrowthObserverReentryError",
+  "HolderChainInvariantError",
+  "IndexCorruptionError",
+  "IndexKeyTooLongError",
+  "IndexUnavailableError",
+  "KnotCacheInvariantError",
+  "LoanBackedReleaseError",
+  "LogExhaustedError",
+  "MalformedArrayError",
+  "MemoDeclinedError",
+  "MemtableMemoryError",
+  "MetadataAllocationTooLargeError",
+  "NativeWriteStepChangedError",
+  "OriginPersistenceRequiredError",
+  "OwnerFigureContractError",
+  "OwnerPlacementRequiredError",
+  "OwnershipLostError",
+  "PageBudgetError",
+  "PageCorruptionError",
+  "ParseBudgetError",
+  "ProtocolError",
+  "ReadDeniedError",
+  "ReadStepBoundaryError",
+  "ReaderClosedError",
+  "ReleaseUnsettledError",
+  "RetirementClosedError",
+  "RetrySpinError",
+  "RuleCompileError",
+  "SnapshotReleasedError",
+  "SpillClosedError",
+  "SpillCorruptionError",
+  "StaleKnotLedgerError",
+  "StalePinFigureError",
+  "StoreClosedError",
+  "StructuredValueCorruptionError",
+  "TransactionStateError",
+  "TranslationReentryError",
+  "UnindexableTypeError",
+  "UnknownTableError",
+  "UnsupportedCatalogError",
+  "UnsupportedEncodingError",
+  "UnsupportedPageLayoutError",
+  "Utf8CapacityError",
+  "ValueNotLoadedError",
+  "ValueTooLargeError",
+  "WriteOwnerConflictError",
+  "WritePathClosedError",
+  "WritePathInvariantError",
+  "WriterInventoryRequiredError",
+]);
+
+function walkTs(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkTs(full));
+    else if (
+      full.endsWith(".ts") &&
+      !full.endsWith(".test.ts") &&
+      !full.endsWith(".d.ts") &&
+      !full.includes("/testing/")
+    )
+      out.push(full);
+  }
+  return out;
+}
 
 describe("SQL errors crossing the owner port", () => {
   let owner: Owner;
@@ -128,6 +239,10 @@ describe("SQL errors crossing the owner port", () => {
       "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT NOT NULL, CHECK (id > 0))",
     );
     await client.execute("INSERT INTO t (id, label) VALUES (1, 'one'), (2, 'two')");
+    await client.execute("CREATE SEQUENCE bounded_seq START 1 MINVALUE 1 MAXVALUE 2 NO CYCLE");
+    await client.execute("SELECT nextval('bounded_seq')");
+    await client.execute("SELECT nextval('bounded_seq')");
+    await client.execute("CREATE TABLE wide_pk (id TEXT PRIMARY KEY)");
   });
 
   afterAll(async () => {
@@ -136,7 +251,7 @@ describe("SQL errors crossing the owner port", () => {
   });
 
   for (const testCase of CASES) {
-    it(`${testCase.name}: ${testCase.type.name} ${testCase.sqlState}`, async () => {
+    it(`${testCase.name}: ${testCase.type.name} ${testCase.sqlState ?? testCase.code}`, async () => {
       const run = testCase.write === true ? client.execute.bind(client) : client.query.bind(client);
       const error = await run(testCase.sql, testCase.params).then(
         () => {
@@ -149,17 +264,57 @@ describe("SQL errors crossing the owner port", () => {
       expect(error instanceof MinnowError).toBe(true);
       // Rebuilt from the client's registry on the class's own prototype, not the owner's object.
       expect(Object.getPrototypeOf(error)).toBe(testCase.type.prototype);
-      expect(defaultErrorRegistry.get(testCase.type.name)).toBe(testCase.type);
       expect(error).toMatchObject({
         name: testCase.type.name,
         code: testCase.code,
-        sqlState: testCase.sqlState,
+        ...(testCase.sqlState === undefined ? {} : { sqlState: testCase.sqlState }),
       });
     });
   }
 
   it("keeps the client healthy after every refusal", async () => {
     expect((await client.query("SELECT count(*) AS n FROM t")).rows()).toEqual([{ n: 2 }]);
+  });
+
+  it("rehydrates unregistered MINNOW_* wire errors as MinnowError instances", () => {
+    const internal = Object.assign(new Error("internal invariant"), {
+      name: "WritePathInvariantError",
+      code: "MINNOW_WRITE_PATH_INVARIANT",
+      sqlState: "XX000",
+    });
+    const rebuilt = fromWireError(toWireError(internal), defaultErrorRegistry);
+    expect(rebuilt).toBeInstanceOf(MinnowError);
+    expect(rebuilt).toMatchObject({
+      name: "WritePathInvariantError",
+      code: "MINNOW_WRITE_PATH_INVARIANT",
+      sqlState: "XX000",
+      message: "internal invariant",
+    });
+  });
+
+  it("accounts for every MINNOW_*-coded error class in next/ against the wire registry", () => {
+    const nextDir = join(import.meta.dirname, "..");
+    const discovered = new Set<string>();
+    const classRe = /class\s+(\w+Error)\s+extends\s+[\w.]+\s*\{([\s\S]*?)^\}/gm;
+    for (const file of walkTs(nextDir)) {
+      const source = readFileSync(file, "utf8");
+      let match: RegExpExecArray | null;
+      while ((match = classRe.exec(source)) !== null) {
+        const [, name, body] = match;
+        if (name !== undefined && body !== undefined && /code\s*=\s*"MINNOW_/.test(body))
+          discovered.add(name);
+      }
+    }
+    expect(discovered.size).toBeGreaterThan(50);
+    const unaccounted = [...discovered].filter(
+      (name) => !defaultErrorRegistry.has(name) && !INTERNAL_ONLY_MINNOW_ERRORS.has(name),
+    );
+    expect(unaccounted, "Every MINNOW_* error must be registered or allowlisted").toEqual([]);
+    // Stale allowlist entries fail too, so removing/registering a class keeps the list honest.
+    const stale = [...INTERNAL_ONLY_MINNOW_ERRORS].filter(
+      (name) => defaultErrorRegistry.has(name) || !discovered.has(name),
+    );
+    expect(stale, "Stale or duplicate entries in INTERNAL_ONLY_MINNOW_ERRORS").toEqual([]);
   });
 
   it("recognises client-side Minnow errors and rejects foreign ones", () => {

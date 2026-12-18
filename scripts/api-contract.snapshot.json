@@ -44,6 +44,13 @@
               ]
             },
             {
+              "name": "ArrayElementValue",
+              "kind": "type",
+              "declarations": [
+                "export type ArrayElementValue<TElement extends string> = Lowercase<TElement> extends \"text\" | \"varchar\" | \"char\" | \"character varying\" | \"uuid\" | \"numeric\" | \"decimal\" | \"json\" | \"jsonb\" | \"date\" | \"time\" | \"interval\" | \"timestamp\" | \"timestamptz\" | \"timestamp with time zone\" | \"timestamp without time zone\" ? string : Lowercase<TElement> extends \"int\" | \"int2\" | \"int4\" | \"smallint\" | \"integer\" | \"real\" | \"float4\" | \"double precision\" | \"float8\" ? number : Lowercase<TElement> extends \"bigint\" | \"int8\" ? bigint : Lowercase<TElement> extends \"boolean\" | \"bool\" ? boolean : Lowercase<TElement> extends \"bytea\" ? Uint8Array : SchemaValue;"
+              ]
+            },
+            {
               "name": "BatchTooLargeError",
               "kind": "type-and-value",
               "declarations": [
@@ -173,7 +180,7 @@
               "name": "column",
               "kind": "value",
               "declarations": [
-                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
+                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: <const TElement extends string>(element: TElement) => ColumnBuilder<(ArrayElementValue<TElement> | null)[], false, false, false, readonly (ArrayElementValue<TElement> | null)[], \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
               ]
             },
             {
@@ -370,6 +377,13 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class ImportOutcomeUnknownError extends MinnowError {\n    readonly code = \"MINNOW_IMPORT_OUTCOME_UNKNOWN\";\n    readonly sqlState = \"40003\";\n    readonly name = \"ImportOutcomeUnknownError\";\n    constructor(options?: ErrorOptions);\n}"
+              ]
+            },
+            {
+              "name": "IndexKeyLimitError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
               ]
             },
             {
@@ -674,6 +688,13 @@
               ]
             },
             {
+              "name": "PlanStaleError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class PlanStaleError extends ExecutionError {\n    constructor(planVersion: number, snapshotVersion: number);\n}"
+              ]
+            },
+            {
               "name": "PreparedStatement",
               "kind": "type",
               "declarations": [
@@ -817,7 +838,14 @@
               "name": "SchemaValue",
               "kind": "type",
               "declarations": [
-                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue;"
+                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue | ReadonlyArray<SchemaValue | null>;"
+              ]
+            },
+            {
+              "name": "SequenceExhaustedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class SequenceExhaustedError extends MinnowError {\n    readonly sequenceId: number;\n    readonly code = \"MINNOW_SEQUENCE_EXHAUSTED\";\n    readonly sqlState = \"2200H\";\n    constructor(sequenceId: number);\n}"
               ]
             },
             {
@@ -1604,6 +1632,13 @@
               ]
             },
             {
+              "name": "IndexKeyLimitError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
+              ]
+            },
+            {
               "name": "InFailedTransactionError",
               "kind": "type-and-value",
               "declarations": [
@@ -1835,6 +1870,13 @@
               ]
             },
             {
+              "name": "PlanStaleError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class PlanStaleError extends ExecutionError {\n    constructor(planVersion: number, snapshotVersion: number);\n}"
+              ]
+            },
+            {
               "name": "PreparedStatement",
               "kind": "type",
               "declarations": [
@@ -1916,6 +1958,13 @@
               "kind": "type",
               "declarations": [
                 "export type SchemaCatalog = Catalog;"
+              ]
+            },
+            {
+              "name": "SequenceExhaustedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class SequenceExhaustedError extends MinnowError {\n    readonly sequenceId: number;\n    readonly code = \"MINNOW_SEQUENCE_EXHAUSTED\";\n    readonly sqlState = \"2200H\";\n    constructor(sequenceId: number);\n}"
               ]
             },
             {
@@ -2496,10 +2545,17 @@
               ]
             },
             {
+              "name": "ArrayElementValue",
+              "kind": "type",
+              "declarations": [
+                "export type ArrayElementValue<TElement extends string> = Lowercase<TElement> extends \"text\" | \"varchar\" | \"char\" | \"character varying\" | \"uuid\" | \"numeric\" | \"decimal\" | \"json\" | \"jsonb\" | \"date\" | \"time\" | \"interval\" | \"timestamp\" | \"timestamptz\" | \"timestamp with time zone\" | \"timestamp without time zone\" ? string : Lowercase<TElement> extends \"int\" | \"int2\" | \"int4\" | \"smallint\" | \"integer\" | \"real\" | \"float4\" | \"double precision\" | \"float8\" ? number : Lowercase<TElement> extends \"bigint\" | \"int8\" ? bigint : Lowercase<TElement> extends \"boolean\" | \"bool\" ? boolean : Lowercase<TElement> extends \"bytea\" ? Uint8Array : SchemaValue;"
+              ]
+            },
+            {
               "name": "column",
               "kind": "value",
               "declarations": [
-                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: (element: string) => ColumnBuilder<string, false, false, false, string, \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
+                "column: {\n    boolean: () => ColumnBuilder<boolean, false, false, false, boolean, undefined, false>;\n    number: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    double: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    real: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    smallint: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    integer: () => ColumnBuilder<number, false, false, false, number, undefined, false>;\n    bigint: () => ColumnBuilder<bigint, false, false, false, number | bigint, undefined, false>;\n    string: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    text: () => ColumnBuilder<string, false, false, false, string, undefined, false>;\n    bytea: () => ColumnBuilder<Uint8Array<ArrayBufferLike>, false, false, false, Uint8Array<ArrayBufferLike>, undefined, false>;\n    datetime: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamptz: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    timestamp: () => ColumnBuilder<Date, false, false, false, Date, undefined, false>;\n    numeric: (options?: {\n        precision?: number;\n        scale?: number;\n    }) => ColumnBuilder<string, false, false, false, string | number, \"numeric\", false>;\n    json: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"json\", false>;\n    jsonb: <TShape = never>() => ColumnBuilder<JsonColumnValue<TShape>, false, false, false, string, \"jsonb\", false>;\n    uuid: () => ColumnBuilder<string, false, false, false, string, \"uuid\", false>;\n    date: () => ColumnBuilder<string, false, false, false, string, \"date\", false>;\n    time: () => ColumnBuilder<string, false, false, false, string, \"time\", false>;\n    interval: () => ColumnBuilder<string, false, false, false, string, \"interval\", false>;\n    array: <const TElement extends string>(element: TElement) => ColumnBuilder<(ArrayElementValue<TElement> | null)[], false, false, false, readonly (ArrayElementValue<TElement> | null)[], \"array\", false>;\n    sqlEnum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(name: string, values: TValues) => ColumnBuilder<TValues[number], false, false, false, TValues[number], \"enum\">;\n    enum: <const TValues extends readonly [\n        string,\n        ...string[]\n    ]>(values: TValues) => ColumnBuilder<TValues[number], false>;\n}"
               ]
             },
             {
@@ -2604,7 +2660,7 @@
               "name": "SchemaValue",
               "kind": "type",
               "declarations": [
-                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue;"
+                "export type SchemaValue = LegacySchemaValue | NativeSchemaValue | ReadonlyArray<SchemaValue | null>;"
               ]
             },
             {

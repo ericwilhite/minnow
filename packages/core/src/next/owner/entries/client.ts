@@ -129,7 +129,12 @@ export {
   SnapshotSourceChangedError,
   SnapshotVersionError,
 } from "../../snapshot-errors.js";
-export { DatabaseIdentityExhaustedError, UnsupportedPlanError } from "../../errors.js";
+export {
+  DatabaseIdentityExhaustedError,
+  IndexKeyLimitError,
+  UnsupportedPlanError,
+} from "../../errors.js";
+export { SequenceExhaustedError } from "../../access/write-path.js";
 export { PlanningError } from "../../planning-error.js";
 export {
   CannotConvertError,
@@ -139,6 +144,7 @@ export {
   ExecutionError,
   NumericOutOfRangeError,
   ParameterBindError,
+  PlanStaleError,
   QueryCancelledError,
 } from "../../exec/errors.js";
 export {

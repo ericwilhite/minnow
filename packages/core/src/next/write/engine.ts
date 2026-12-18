@@ -1,3 +1,4 @@
+import { MinnowError } from "../../minnow-error.js";
 import { ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 import { idleGarbageOverBound } from "./idle-garbage.js";
 import { RetrySpinError, retryGuard } from "../memory/retry-guard.js";
@@ -8322,11 +8323,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // back to flushing each table individually through the retrying metadata budget path.
     for (const entry of entries) {
       this.#check();
-      if (
-        this.#catalog.table(entry.state.tableId) === undefined ||
-        this.#tables.get(entry.state.tableId) !== entry.state
-      )
-        continue;
+      if (this.#catalog.table(entry.state.tableId) === undefined) continue;
       const set = entry.set.filter(awaitsFlush);
       if (set.length === 0 && quietTable(entry.state)) continue;
       await this.#metadataAsync(() =>
@@ -11693,9 +11690,9 @@ function awaitsFlush(memtable: Memtable): boolean {
  * A write-path invariant that does not hold (a programming error, never a user's input): the
  * write path fails with it, typed, instead of with the bare TypeError or RangeError that found it.
  */
-export class WritePathInvariantError extends Error {
+export class WritePathInvariantError extends MinnowError {
   readonly code = "MINNOW_WRITE_PATH_INVARIANT";
-  readonly sqlState = "XX000";
+  override readonly sqlState = "XX000";
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = "WritePathInvariantError";

@@ -263,4 +263,26 @@ describe("typedTable on a 1.0 MinnowDatabase", () => {
       typedTable(db, people).insert([{ id: 1, name: "Ada", extra: 1 } as never]),
     ).rejects.toMatchObject({ sqlState: "42703" });
   });
+
+  it("round-trips column.array() as native JS arrays and rejects mixed number/bigint duplicate keys", async () => {
+    const tagged = table("tagged", {
+      id: column.integer().unique(),
+      tags: column.array("text").nullable(),
+      scores: column.array("integer"),
+    });
+    await db.migrate(schema([tagged]));
+    const handle = typedTable(db, tagged);
+    await handle.insert([
+      { id: 1, tags: ["alpha", "beta"], scores: [10, 20] },
+      { id: 2, tags: null, scores: [] },
+    ]);
+    expect(await handle.get(1)).toEqual({ id: 1, tags: ["alpha", "beta"], scores: [10, 20] });
+    expect(await handle.get(2)).toEqual({ id: 2, tags: null, scores: [] });
+    await handle.update({ keys: [1], changes: { tags: [["gamma", null]] } });
+    expect(await handle.get(1)).toEqual({ id: 1, tags: ["gamma", null], scores: [10, 20] });
+    // 1 and 1n refer to the same numeric key and must be rejected as duplicates.
+    await expect(
+      handle.update({ keys: [1, 1n as unknown as number], changes: { scores: [[1], [2]] } }),
+    ).rejects.toThrow("Duplicate key");
+  });
 });

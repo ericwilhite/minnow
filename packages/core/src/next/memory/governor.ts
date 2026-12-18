@@ -30,6 +30,7 @@
  * bigintBytes per retained BigInt; collation-fallback strings use stringBytes. Managed memory
  * only; browser RSS is measured separately at Gate D.
  */
+import { MinnowError } from "../../minnow-error.js";
 import { ownedOrNone } from "../signals.js";
 import { BATCH_TARGET_BYTES } from "../vector/vector.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "./retry-guard.js";
@@ -689,7 +690,7 @@ function keptBeside(figure: number, share: number | null, outside: number): numb
     : Math.max(0, Math.min(figure - share, outside));
 }
 
-export class ValueTooLargeError extends Error {
+export class ValueTooLargeError extends MinnowError {
   readonly code = "MINNOW_VALUE_TOO_LARGE";
   constructor(bytes: number, reserve: number) {
     super(`A ${String(bytes)}-byte value exceeds the memory reserve of ${String(reserve)} bytes`);

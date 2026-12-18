@@ -67,6 +67,9 @@ Errors from planning and running a statement are their own classes, so `instance
 | `UniqueViolationError` / `NotNullViolationError` / `ForeignKeyViolationError` / `RestrictViolationError` / `CheckViolationError` / `ClosedSetViolationError` | `23505` / `23502` / `23503` / `23001` / `23514` / `23514` | A write broke a constraint.                                                        |
 | `CardinalityViolationError`                                                                                                                                  | `21000`                                                   | A write touched the same row twice in one statement.                               |
 | `BatchTooLargeError`                                                                                                                                         | `54000`                                                   | One write batch has more than 65,536 rows.                                         |
+| `SequenceExhaustedError`                                                                                                                                     | `2200H`                                                   | `nextval()` reached a non-cycling sequence's `MINVALUE`/`MAXVALUE` bound.          |
+| `IndexKeyLimitError`                                                                                                                                         | — (`MINNOW_INDEX_KEY_TOO_LONG`)                           | An indexed key value exceeds the index key length limit.                           |
+| `PlanStaleError`                                                                                                                                             | — (`MINNOW_PLAN_STALE`)                                   | A cached plan's catalog version no longer matches the active view.                 |
 
 ## Common SQL constraint errors (SQLSTATE)
 

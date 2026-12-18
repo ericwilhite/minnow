@@ -1,6 +1,10 @@
 import { column, schema, table } from "@minnowdb/core";
 import { connectWorkerClient, type MinnowDatabaseClient } from "@minnowdb/core/client";
 import { readSnapshotSummary } from "@minnowdb/core/snapshots";
+import {
+  ensureOriginPersistence,
+  OriginPersistenceRequiredError,
+} from "@minnowdb/core/storage/persistence";
 import { mountMinnowDevtools } from "@minnowdb/devtools";
 import { streamCsv, streamNdjson } from "@minnowdb/export";
 import { createKysely } from "@minnowdb/kysely";
@@ -14,6 +18,8 @@ const items = table("items", {
   score: column.number(),
 });
 const appSchema = schema([items]);
+void ensureOriginPersistence;
+void OriginPersistenceRequiredError;
 
 interface SmokeResult {
   migrationTables: string[];

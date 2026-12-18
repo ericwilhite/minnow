@@ -146,7 +146,11 @@ export function typedTable<TTable extends AnyTable>(
   const keyToken = (key: unknown): string =>
     JSON.stringify(
       keyParts(key).map((part) =>
-        part instanceof Date ? ["date", dateMilliseconds(part)] : [typeof part, String(part)],
+        part instanceof Date
+          ? ["date", dateMilliseconds(part)]
+          : typeof part === "number" || typeof part === "bigint"
+            ? ["num", String(part)]
+            : [typeof part, String(part)],
       ),
     );
   const assertKeys = (keys: readonly unknown[], operation: "update" | "delete"): void => {

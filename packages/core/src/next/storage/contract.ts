@@ -121,6 +121,7 @@
  * - `select.ts` (`chooseBackend`): OPFS where sync handles work, else IndexedDB, else memory.
  * Every implementation runs `storage/conformance.ts`.
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { CacheMemory } from "./extents.js";
 
 /** Data-space extents start at multiples of this. */
@@ -384,7 +385,7 @@ export function isBusyError(error: unknown): boolean {
 }
 
 /** A mutation from a session whose ownership has been lost (stolen lock or moved epoch). */
-export class OwnershipLostError extends Error {
+export class OwnershipLostError extends MinnowError {
   readonly code = "MINNOW_OWNERSHIP_LOST";
   constructor(epoch: number) {
     super(`Store ownership of epoch ${String(epoch)} was lost`);
@@ -403,7 +404,7 @@ export {
   StoreQuotaError,
 } from "../storage-errors.js";
 
-export class StoreClosedError extends Error {
+export class StoreClosedError extends MinnowError {
   readonly code = "MINNOW_STORE_CLOSED";
   constructor(message = "Store session is closed") {
     super(message);

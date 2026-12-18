@@ -235,4 +235,38 @@ describe("embedded CSS publication", () => {
       "static string",
     );
   });
+
+  it("refuses directory runtime imports and inspects globalThis.URL and importScripts", () => {
+    const root = mkdtempSync(join(tmpdir(), "minnow-prepare-runtime-"));
+    try {
+      mkdirSync(join(root, "dist", "sub"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({
+          name: "@test/pkg",
+          exports: { ".": { default: "./dist/index.js", types: "./dist/index.d.ts" } },
+        }),
+      );
+      writeFileSync(join(root, "dist", "index.d.ts"), "export {};\n");
+      writeFileSync(join(root, "dist", "sub", "index.js"), "export const a = 1;\n");
+      // Directory specifier must fail closed instead of silently pruning sub/index.js.
+      writeFileSync(join(root, "dist", "index.js"), 'import "./sub";\n');
+      expect(() => unusedRuntimeFiles(root)).toThrow("Directory runtime import");
+
+      // globalThis.URL and importScripts keep referenced files reachable and fail on computed args.
+      writeFileSync(join(root, "dist", "worker.js"), "export const w = 1;\n");
+      writeFileSync(join(root, "dist", "helper.js"), "export const h = 1;\n");
+      writeFileSync(join(root, "dist", "dead.js"), "export const d = 1;\n");
+      writeFileSync(
+        join(root, "dist", "index.js"),
+        'const u = new globalThis.URL("./worker.js", import.meta.url);\nimportScripts("./helper.js");\nexport { u };\n',
+      );
+      expect(unusedRuntimeFiles(root)).toEqual(["dist/dead.js", "dist/sub/index.js"]);
+
+      writeFileSync(join(root, "dist", "index.js"), "importScripts(target);\n");
+      expect(() => unusedRuntimeFiles(root)).toThrow("Computed importScripts");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

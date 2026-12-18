@@ -23,24 +23,28 @@ for the semver and stored-format compatibility policy.
   `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
 - **Removed (`@minnowdb/core`):** the deprecated `LiveQuery` type (use `LiveStore`), and the
   unused `ClientOptions` and `RelayLifecycle` types.
-- **`MinnowError` and typed SQL errors (`@minnowdb/core`):** Every Minnow error is now an
-  `instanceof MinnowError` (exported from `@minnowdb/core` and `@minnowdb/core/client`), with a
-  stable `code` and, where one applies, PostgreSQL's `sqlState`. SQL failures cross the worker
-  boundary as their own classes, now exported: `PlanningError`, `ExecutionError`,
-  `DivisionByZeroError`, `NumericOutOfRangeError`, `CardinalityError`, `CannotConvertError`,
-  `DatetimeOverflowError`, `ParameterBindError`, `QueryCancelledError`, and the constraint errors
-  `UniqueViolationError`, `NotNullViolationError`, `ForeignKeyViolationError`,
+- **`MinnowError` and typed SQL errors (`@minnowdb/core`):** Every Minnow error crossing the
+  worker boundary (and every public Minnow error) is now an `instanceof MinnowError` (exported from
+  `@minnowdb/core` and `@minnowdb/core/client`), with a stable `code` and, where one applies,
+  PostgreSQL's `sqlState`. SQL failures cross the worker boundary as their own classes, now
+  exported: `PlanningError`, `ExecutionError`, `DivisionByZeroError`, `NumericOutOfRangeError`,
+  `CardinalityError`, `CannotConvertError`, `DatetimeOverflowError`, `ParameterBindError`,
+  `PlanStaleError`, `QueryCancelledError`, `SequenceExhaustedError`, `IndexKeyLimitError`, and the
+  constraint errors `UniqueViolationError`, `NotNullViolationError`, `ForeignKeyViolationError`,
   `RestrictViolationError`, `CheckViolationError`, `ClosedSetViolationError`,
   `CardinalityViolationError`, and `BatchTooLargeError`. Before, they arrived as plain `Error`s
-  with `code` and `sqlState` copied on. `DatetimeSyntaxError` now has `code`
-  `MINNOW_DATETIME_SYNTAX`, `sqlState` `22007`, and its own `name`; `SqlCompileError` has `code`
-  `MINNOW_SQL_COMPILE`.
+  with `code` and `sqlState` copied on. `DatetimeSyntaxError` (thrown by `parseDate` /
+  `parseTimestamp`) now has `code` `MINNOW_DATETIME_SYNTAX`, `sqlState` `22007`, and its own
+  `name` (invalid SQL casts such as `'x'::timestamp` raise `ExecutionError` with the same `code`
+  and `sqlState`); `SqlCompileError` has `code` `MINNOW_SQL_COMPILE`.
 - **`classifyError` (`@minnowdb/core`):** the result's `sqlstate` field is renamed `sqlState`, to
   match the errors. `ConnectionRefusedError.reason` is typed by the new `ConnectionRefusedReason`.
-- **`typedTable()` works on 1.0 (`@minnowdb/core`):** it takes a `MinnowDatabase`,
-  `MinnowDatabaseClient` or transaction and adds `get(key)` and `all({ where, orderBy, limit })`
-  (replacing `rows()`) and `insert(rows, { ignoreConflicts })`. `upsert()` now renders standard
-  `ON CONFLICT (key) DO UPDATE SET`. See [typed table handles](/docs/schema#typed-table-handles).
+- **`typedTable()` and `column.array()` on 1.0 (`@minnowdb/core`):** `typedTable()` takes a
+  `MinnowDatabase`, `MinnowDatabaseClient` or transaction and adds `get(key)` and
+  `all({ where, orderBy, limit })` (replacing `rows()`) and `insert(rows, { ignoreConflicts })`.
+  `upsert()` now renders standard `ON CONFLICT (key) DO UPDATE SET`, and `column.array(element)`
+  infers native JavaScript arrays (`Array<T | null>`) matching 1.0 runtime behavior. See
+  [typed table handles](/docs/schema#typed-table-handles).
 - **Smaller public entry points (`@minnowdb/core`):** `@minnowdb/core/schema` now exports the
   schema DSL, its row types, and `typedTable` only. The migration planner internals
   (`planMigration`, `applyColumnSteps`, `assertColumnDroppable`, `isDestructiveStep`,
@@ -66,10 +70,9 @@ for the semver and stored-format compatibility policy.
   unreachable runtime JavaScript alongside unused declarations, and splitting lightweight value
   codecs out of the durable format registry cuts `@minnowdb/core/live` by ~21% and
   `@minnowdb/core/client` by ~9%.
-- **Write-path concurrency fix (`@minnowdb/core`):** `#writeFlushBatch` now skips table states
-  already replaced by `TRUNCATE`/`DROP` and pins every plan's `GroupDirectory` synchronously before
-  its first `await`, eliminating a race where a concurrent `TRUNCATE` finalizing mid-batch could
-  release a directory before the batch retained it.
+- **Write-path concurrency fix (`@minnowdb/core`):** Fixed a race where committing `TRUNCATE`
+  during a concurrent multi-table background flush or funding-refusal fallback could fail the write
+  path with an internal invariant error (`"A released group directory was retained"`).
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before.
 

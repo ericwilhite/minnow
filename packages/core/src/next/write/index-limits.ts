@@ -8,23 +8,12 @@ import type { IndexDef, TableDef, ColumnDef } from "../access/catalog.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import { int128At } from "../vector/int128.js";
 import { sourceSlot } from "./columns.js";
+import { IndexKeyLimitError } from "../errors.js";
 import { need } from "./bytes.js";
+export { IndexKeyLimitError };
 export const INDEXED_UTF16_UNITS = 16_384;
 export const INDEX_TUPLE_TERM_UNITS = 65_536;
 const DOMAIN = "\u0000minnow-domain:";
-export class IndexKeyLimitError extends RangeError {
-  readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
-  constructor(
-    readonly indexId: number,
-    readonly units: number,
-    readonly maximum: number,
-  ) {
-    super(
-      `Index ${String(indexId)} key needs ${String(units)} units; this path permits ${String(maximum)}`,
-    );
-    this.name = "IndexKeyLimitError";
-  }
-}
 export function scalarIndexLimit(index: IndexDef): boolean {
   return (
     index.keyLimit === "scalar" ||

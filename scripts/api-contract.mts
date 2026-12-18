@@ -453,24 +453,49 @@ function printReport(
   }
 }
 
-const entries = publishedEntries();
-const policy = apiPolicy(entries);
-const snapshot = generateSnapshot(entries, policy);
-const generated = `${JSON.stringify(snapshot, null, 2)}\n`;
-printReport(snapshot, entries, policy);
+/** Classifies the exports of a single declaration file (exported for unit tests). */
+export function classifyDeclarationExports(
+  declarationFile: string,
+): Array<{ name: string; kind: ExportKind }> {
+  const entry: PublishedEntry = {
+    packageName: "@test/pkg",
+    subpath: ".",
+    target: { types: declarationFile },
+    declarationFile: path.resolve(declarationFile),
+  };
+  const policy = new Map<string, ApiPolicyEntry>([
+    [
+      entryKey(entry.packageName, entry.subpath),
+      { subpath: ".", audience: "application", description: "test" },
+    ],
+  ]);
+  const snapshot = generateSnapshot([entry], policy);
+  return (snapshot.packages[0]?.entries[0]?.exports ?? []).map(({ name, kind }) => ({
+    name,
+    kind,
+  }));
+}
 
-if (mode === "write") {
-  writeFileSync(snapshotFile, generated);
-  console.log(`Wrote ${path.relative(repoRoot, snapshotFile)}.`);
-} else if (mode === "check") {
-  if (!existsSync(snapshotFile) || readFileSync(snapshotFile, "utf8") !== generated) {
-    console.error(
-      "Published declarations changed. Review compatibility and changelog impact, then run `npm run api:update`.",
-    );
-    process.exitCode = 1;
-  } else {
-    console.log("Published declaration contract matches the checked snapshot.");
+if (process.env.VITEST === undefined) {
+  const entries = publishedEntries();
+  const policy = apiPolicy(entries);
+  const snapshot = generateSnapshot(entries, policy);
+  const generated = `${JSON.stringify(snapshot, null, 2)}\n`;
+  printReport(snapshot, entries, policy);
+
+  if (mode === "write") {
+    writeFileSync(snapshotFile, generated);
+    console.log(`Wrote ${path.relative(repoRoot, snapshotFile)}.`);
+  } else if (mode === "check") {
+    if (!existsSync(snapshotFile) || readFileSync(snapshotFile, "utf8") !== generated) {
+      console.error(
+        "Published declarations changed. Review compatibility and changelog impact, then run `pnpm run api:update`.",
+      );
+      process.exitCode = 1;
+    } else {
+      console.log("Published declaration contract matches the checked snapshot.");
+    }
+  } else if (mode !== "report") {
+    throw new Error(`Unknown API contract mode: ${mode}`);
   }
-} else if (mode !== "report") {
-  throw new Error(`Unknown API contract mode: ${mode}`);
 }
