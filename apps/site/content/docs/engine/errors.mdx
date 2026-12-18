@@ -5,7 +5,7 @@ description: Classify Minnow errors by code and SQLSTATE, know when a write took
 
 Minnow errors carry stable `.code` strings and (for SQL/runtime errors) PostgreSQL `.sqlState` codes. All typed errors survive the worker boundary with their exact class identity (`instanceof` works even in minified production builds).
 
-Every Minnow error is an instance of `MinnowError`, exported from `@minnowdb/core` and `@minnowdb/core/client`. Use it to tell Minnow's errors apart from your own, then narrow by class, `.code`, or `.sqlState`:
+Every coded Minnow error crossing the worker boundary — and every documented error class exported from `@minnowdb/core` and `@minnowdb/core/client` — is an instance of `MinnowError` (ordinary JavaScript argument validation errors throw standard `TypeError`s). Use `MinnowError` to tell Minnow's errors apart from your own, then narrow by class, `.code`, or `.sqlState`:
 
 ```ts
 import { MinnowError, UniqueViolationError } from "@minnowdb/core/client";

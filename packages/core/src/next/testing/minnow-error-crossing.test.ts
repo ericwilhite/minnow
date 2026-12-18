@@ -143,6 +143,7 @@ const CASES: readonly Case[] = [
  * `error instanceof MinnowError` holds and `name`/`code`/`sqlState` stay intact.
  */
 const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
+  "AmbiguousResultColumnError", // Client-side only (Result.rows / Result.column); never crosses wire.
   "CachedBytesWrittenError",
   "CatalogChangeError",
   "ExtentSinkError",
@@ -295,13 +296,18 @@ describe("SQL errors crossing the owner port", () => {
   it("accounts for every MINNOW_*-coded error class in next/ against the wire registry", () => {
     const nextDir = join(import.meta.dirname, "..");
     const discovered = new Set<string>();
-    const classRe = /class\s+(\w+Error)\s+extends\s+[\w.]+\s*\{([\s\S]*?)^\}/gm;
+    const classRe =
+      /class\s+(\w+Error)\s+extends\s+[\w.]+(?:\s+implements\s+[^{]+)?\s*\{([\s\S]*?)^\}/gm;
     for (const file of walkTs(nextDir)) {
       const source = readFileSync(file, "utf8");
       let match: RegExpExecArray | null;
       while ((match = classRe.exec(source)) !== null) {
         const [, name, body] = match;
-        if (name !== undefined && body !== undefined && /code\s*=\s*"MINNOW_/.test(body))
+        if (
+          name !== undefined &&
+          body !== undefined &&
+          (/code(?:\s*:\s*string)?\s*=\s*"MINNOW_/.test(body) || /super\([^)]*"MINNOW_/.test(body))
+        )
           discovered.add(name);
       }
     }

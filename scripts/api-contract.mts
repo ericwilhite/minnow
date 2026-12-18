@@ -476,7 +476,10 @@ export function classifyDeclarationExports(
   }));
 }
 
-if (process.env.VITEST === undefined) {
+if (
+  process.env.VITEST === undefined ||
+  process.argv.some((arg) => arg.endsWith("api-contract.mts"))
+) {
   const entries = publishedEntries();
   const policy = apiPolicy(entries);
   const snapshot = generateSnapshot(entries, policy);
