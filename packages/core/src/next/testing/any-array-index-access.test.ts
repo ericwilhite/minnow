@@ -997,112 +997,155 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         expect(bigG.rows()).toHaveLength(60_100);
       });
 
-      // Interleaved paired timing check: non-unique low-cardinality literal and parameter
-      // `g = ANY(...)` (100 rows/key on 100k rows -> 200-400 matched rows) fall back to scan
-      // rather than paying 2-3x scattered-fetch overhead, while selective `k = ANY('{k5,k77}')`
-      // stays fast. Interleaving candidate and baseline queries within each round keeps both
-      // sides under the same background CPU contention when Vitest shards run in parallel.
-      const measureGroup = async <
-        const T extends Record<string, readonly [string] | readonly [string, readonly unknown[]]>,
-      >(
-        queries: T,
-        rounds = 7,
-      ): Promise<{ [K in keyof T]: { ms: number; rows: number } }> => {
-        const keys = Object.keys(queries) as Array<keyof T>;
-        const samples = Object.fromEntries(keys.map((k) => [k, [] as number[]])) as Record<
-          keyof T,
-          number[]
-        >;
-        const rows = Object.fromEntries(keys.map((k) => [k, 0])) as Record<keyof T, number>;
-        for (const key of keys) {
-          const entry = queries[key];
-          if (!entry) continue;
-          await db.query(entry[0], (entry[1] ?? []) as never);
+      // Back-to-back interleaved paired timing check: non-unique low-cardinality literal and
+      // parameter `g = ANY(...)` (100 rows/key on 100k rows -> 200-400 matched rows) fall back
+      // to scan rather than paying 2-3x scattered-fetch overhead, while selective
+      // `k = ANY('{k5,k77}')` stays fast. Pairing each candidate directly against its baseline
+      // scan within every round and taking the median per-round ratio cancels shared CPU
+      // contention bursts from sibling Vitest workers on hosted CI runners.
+      type QuerySpec = readonly [string] | readonly [string, readonly unknown[]];
+      const measureAgainstScan = async (
+        candidate: QuerySpec,
+        baseline: QuerySpec,
+        rounds = 9,
+      ): Promise<{ ms: number; scanMs: number; ratio: number; rows: number; scanRows: number }> => {
+        for (let w = 0; w < 2; w++) {
+          await db.query(candidate[0], (candidate[1] ?? []) as never);
+          await db.query(baseline[0], (baseline[1] ?? []) as never);
         }
+        const candSamples: number[] = [];
+        const scanSamples: number[] = [];
+        const ratios: number[] = [];
+        let rows = 0;
+        let scanRows = 0;
         for (let r = 0; r < rounds; r++) {
-          const order = r % 2 === 0 ? keys : [...keys].reverse();
-          for (const key of order) {
-            const entry = queries[key];
-            if (!entry) continue;
-            const start = performance.now();
-            rows[key] = (await db.query(entry[0], (entry[1] ?? []) as never)).rows().length;
-            samples[key].push(performance.now() - start);
+          let cMs: number;
+          let sMs: number;
+          if (r % 2 === 0) {
+            const t0 = performance.now();
+            rows = (await db.query(candidate[0], (candidate[1] ?? []) as never)).rows().length;
+            cMs = performance.now() - t0;
+            const t1 = performance.now();
+            scanRows = (await db.query(baseline[0], (baseline[1] ?? []) as never)).rows().length;
+            sMs = performance.now() - t1;
+          } else {
+            const t1 = performance.now();
+            scanRows = (await db.query(baseline[0], (baseline[1] ?? []) as never)).rows().length;
+            sMs = performance.now() - t1;
+            const t0 = performance.now();
+            rows = (await db.query(candidate[0], (candidate[1] ?? []) as never)).rows().length;
+            cMs = performance.now() - t0;
           }
+          candSamples.push(cMs);
+          scanSamples.push(sMs);
+          ratios.push(cMs / Math.max(sMs, 0.001));
         }
-        return Object.fromEntries(
-          keys.map((key) => {
-            const sorted = [...samples[key]].sort((a, b) => a - b);
-            return [key, { ms: sorted[Math.floor(sorted.length / 2)] ?? 0, rows: rows[key] }];
-          }),
-        ) as { [K in keyof T]: { ms: number; rows: number } };
+        candSamples.sort((a, b) => a - b);
+        scanSamples.sort((a, b) => a - b);
+        ratios.sort((a, b) => a - b);
+        const mid = Math.floor(rounds / 2);
+        return {
+          ms: candSamples[mid] ?? 0,
+          scanMs: scanSamples[mid] ?? 0,
+          ratio: ratios[mid] ?? 0,
+          rows,
+          scanRows,
+        };
       };
-      const { litG1, litG2, litG4, paramG4, scanG4 } = await measureGroup({
-        litG1: ["SELECT id, pad FROM prod_big WHERE g = ANY('{3}')"],
-        litG2: ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')"],
-        litG4: ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')"],
-        paramG4: ["SELECT id, pad FROM prod_big WHERE g = ANY($1)", [[3, 4, 5, 6]]],
-        scanG4: ["SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')"],
-      });
+      const scanG4Spec: QuerySpec = ["SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')"];
+      const litG1 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3}')"],
+        scanG4Spec,
+      );
+      const litG2 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')"],
+        scanG4Spec,
+      );
+      const litG4 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')"],
+        scanG4Spec,
+      );
+      const paramG4 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE g = ANY($1)", [[3, 4, 5, 6]]],
+        scanG4Spec,
+      );
       const ids66 = Array.from({ length: 66 }, (_, i) => 1 + i * 37);
       const ids67 = Array.from({ length: 67 }, (_, i) => 1 + i * 37);
       const ids200 = Array.from({ length: 200 }, (_, i) => 1 + i * 37);
-      const { pk66, pk67, pk200, scanPk200 } = await measureGroup({
-        pk66: ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids66]],
-        pk67: ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids67]],
-        pk200: ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids200]],
-        scanPk200: ["SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)", [ids200]],
-      });
+      const scanPk200Spec: QuerySpec = [
+        "SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)",
+        [ids200],
+      ];
+      const pk66 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids66]],
+        scanPk200Spec,
+      );
+      const pk67 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids67]],
+        scanPk200Spec,
+      );
+      const pk200 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids200]],
+        scanPk200Spec,
+      );
       const hs8 = Array.from({ length: 8 }, (_, i) => 3 + i * 7);
       const hs14 = Array.from({ length: 14 }, (_, i) => 3 + i * 7);
       const hs40 = Array.from({ length: 40 }, (_, i) => 3 + i * 7);
-      const { h8, h14, h40, scanH40 } = await measureGroup({
-        h8: ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs8]],
-        h14: ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]],
-        h40: ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]],
-        scanH40: ["SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)", [hs40]],
-      });
-      const { litK2, scanK2 } = await measureGroup({
-        litK2: ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')"],
-        scanK2: ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false"],
-      });
+      const scanH40Spec: QuerySpec = ["SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)", [hs40]];
+      const h8 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs8]],
+        scanH40Spec,
+      );
+      const h14 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]],
+        scanH40Spec,
+      );
+      const h40 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]],
+        scanH40Spec,
+      );
+      const litK2 = await measureAgainstScan(
+        ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')"],
+        ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false"],
+      );
       expect(litG1.rows).toBe(100);
       expect(litG2.rows).toBe(200);
       expect(litG4.rows).toBe(400);
       expect(paramG4.rows).toBe(400);
-      expect(scanG4.rows).toBe(400);
+      expect(litG4.scanRows).toBe(400);
       expect(pk66.rows).toBe(66);
       expect(pk67.rows).toBe(67);
       expect(pk200.rows).toBe(200);
-      expect(scanPk200.rows).toBe(200);
+      expect(pk200.scanRows).toBe(200);
       expect(h8.rows).toBe(40);
       expect(h14.rows).toBe(70);
       expect(h40.rows).toBe(200);
-      expect(scanH40.rows).toBe(200);
+      expect(h40.scanRows).toBe(200);
       expect(litK2.rows).toBe(2);
-      expect(scanK2.rows).toBe(2);
+      expect(litK2.scanRows).toBe(2);
       console.log(
         `[perf 100k MinnowDatabase, non-unique literal, boundary & param]\n` +
-          `  g = ANY('{3}')        ${litG1.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG1.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  g = ANY('{3,4}')      ${litG2.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG2.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  g = ANY('{3,4,5,6}')  ${litG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(litG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  g = ANY($1 [4 keys])  ${paramG4.ms.toFixed(2)}ms vs scan ${scanG4.ms.toFixed(2)}ms (${(paramG4.ms / Math.max(scanG4.ms, 0.001)).toFixed(2)}x)\n` +
-          `  id = ANY($1 [66])     ${pk66.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk66.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
-          `  id = ANY($1 [67])     ${pk67.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk67.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
-          `  id = ANY($1 [200])    ${pk200.ms.toFixed(2)}ms vs scan ${scanPk200.ms.toFixed(2)}ms (${(pk200.ms / Math.max(scanPk200.ms, 0.001)).toFixed(2)}x)\n` +
-          `  h = ANY($1 [8k])      ${h8.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h8.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
-          `  h = ANY($1 [14k])     ${h14.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h14.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
-          `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${scanH40.ms.toFixed(2)}ms (${(h40.ms / Math.max(scanH40.ms, 0.001)).toFixed(2)}x)\n` +
-          `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${scanK2.ms.toFixed(2)}ms (${(litK2.ms / Math.max(scanK2.ms, 0.001)).toFixed(2)}x)`,
+          `  g = ANY('{3}')        ${litG1.ms.toFixed(2)}ms vs scan ${litG1.scanMs.toFixed(2)}ms (median ratio ${litG1.ratio.toFixed(2)}x)\n` +
+          `  g = ANY('{3,4}')      ${litG2.ms.toFixed(2)}ms vs scan ${litG2.scanMs.toFixed(2)}ms (median ratio ${litG2.ratio.toFixed(2)}x)\n` +
+          `  g = ANY('{3,4,5,6}')  ${litG4.ms.toFixed(2)}ms vs scan ${litG4.scanMs.toFixed(2)}ms (median ratio ${litG4.ratio.toFixed(2)}x)\n` +
+          `  g = ANY($1 [4 keys])  ${paramG4.ms.toFixed(2)}ms vs scan ${paramG4.scanMs.toFixed(2)}ms (median ratio ${paramG4.ratio.toFixed(2)}x)\n` +
+          `  id = ANY($1 [66])     ${pk66.ms.toFixed(2)}ms vs scan ${pk66.scanMs.toFixed(2)}ms (median ratio ${pk66.ratio.toFixed(2)}x)\n` +
+          `  id = ANY($1 [67])     ${pk67.ms.toFixed(2)}ms vs scan ${pk67.scanMs.toFixed(2)}ms (median ratio ${pk67.ratio.toFixed(2)}x)\n` +
+          `  id = ANY($1 [200])    ${pk200.ms.toFixed(2)}ms vs scan ${pk200.scanMs.toFixed(2)}ms (median ratio ${pk200.ratio.toFixed(2)}x)\n` +
+          `  h = ANY($1 [8k])      ${h8.ms.toFixed(2)}ms vs scan ${h8.scanMs.toFixed(2)}ms (median ratio ${h8.ratio.toFixed(2)}x)\n` +
+          `  h = ANY($1 [14k])     ${h14.ms.toFixed(2)}ms vs scan ${h14.scanMs.toFixed(2)}ms (median ratio ${h14.ratio.toFixed(2)}x)\n` +
+          `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${h40.scanMs.toFixed(2)}ms (median ratio ${h40.ratio.toFixed(2)}x)\n` +
+          `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${litK2.scanMs.toFixed(2)}ms (median ratio ${litK2.ratio.toFixed(2)}x)`,
       );
-      expect(litG1.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
-      expect(litG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
-      expect(paramG4.ms / Math.max(scanG4.ms, 0.001)).toBeLessThan(1.8);
-      expect(pk67.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.9);
-      expect(pk200.ms / Math.max(scanPk200.ms, 0.001)).toBeLessThan(1.8);
-      expect(h8.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
-      expect(h14.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
-      expect(h40.ms / Math.max(scanH40.ms, 0.001)).toBeLessThan(1.8);
-      expect(litK2.ms).toBeLessThan(scanK2.ms);
+      expect(litG1.ratio).toBeLessThan(1.8);
+      expect(litG4.ratio).toBeLessThan(1.8);
+      expect(paramG4.ratio).toBeLessThan(1.8);
+      expect(pk67.ratio).toBeLessThan(1.9);
+      expect(pk200.ratio).toBeLessThan(1.8);
+      expect(h8.ratio).toBeLessThan(1.8);
+      expect(h14.ratio).toBeLessThan(1.8);
+      expect(h40.ratio).toBeLessThan(1.8);
+      expect(litK2.ratio).toBeLessThan(1.0);
     } finally {
       await db.close();
     }
