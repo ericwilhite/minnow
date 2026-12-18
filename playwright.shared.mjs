@@ -103,10 +103,13 @@ export function partTestMatch(testDir, testIgnore) {
     .map((file) => relative(root, file).split("\\").join("/"))
     .sort();
   const fallback = defaultWeight(weights);
-  // The first part also runs the engine's owner and site suites in CI, so it takes correspondingly
-  // less of the library. The reserve lives in the table every part reads, never in one part's
-  // environment: parts that computed different assignments would skip specs or run them twice.
-  const reserve = table.firstPartReserve?.[browser] ?? 0;
+  // The first library part also runs the engine's owner and site suites in CI, so it takes
+  // correspondingly less of the library. Conformance parts run only the library suite under
+  // MINNOW_BROWSER_CONFORMANCE=1, so they split evenly with zero reserve. The reserve lives in
+  // the table every part reads, never in one part's environment: parts that computed different
+  // assignments would skip specs or run them twice.
+  const conformance = process.env.MINNOW_BROWSER_CONFORMANCE === "1";
+  const reserve = conformance ? 0 : (table.firstPartReserve?.[browser] ?? 0);
   const parts = assignParts(
     specs,
     specs.map((spec) => weights[spec] ?? fallback),
@@ -122,7 +125,8 @@ export function partTestMatch(testDir, testIgnore) {
 
 /**
  * In a CI part, a JSON report of its per-spec durations in `durations/`, which CI uploads for
- * `npm run test:durations` to refresh the part weights from. Nothing otherwise.
+ * `npm run test:durations` to refresh the part weights from (and for `check-parts.mts` to prove
+ * completeness). Nothing otherwise.
  *
  * @returns {import("@playwright/test").ReporterDescription[]}
  */
@@ -130,5 +134,7 @@ export function partReporters() {
   const part = parsePart(process.env.MINNOW_BROWSER_PART);
   if (part === null || !process.env.CI) return [];
   const browser = process.env.MINNOW_BROWSER ?? "browser";
-  return [["json", { outputFile: `durations/playwright-${browser}-${String(part.index)}.json` }]];
+  const prefix =
+    process.env.MINNOW_BROWSER_CONFORMANCE === "1" ? "playwright-conformance" : "playwright";
+  return [["json", { outputFile: `durations/${prefix}-${browser}-${String(part.index)}.json` }]];
 }

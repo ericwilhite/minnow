@@ -48,10 +48,10 @@ const FULL_CI_INFRA_PATTERNS: readonly RegExp[] = [
   /^eslint\.config\./u,
   /(?:^|\/)tsconfig[^/]*\.json$/u,
   /^scripts\/ci-install\.sh$/u,
-  /^scripts\/(version|publish-packages|release-preflight|consumer-smoke|fast-check|pr-gate|check-package-coverage)\.mts$/u,
+  /^scripts\/(version|publish-packages|release-preflight|consumer-smoke|fast-check|pr-gate|check-package-coverage|build-artifact|verify-release-ci)\.mts$/u,
   /^scripts\/(prepare-package|strip-dist-comments|test-parts|test-shards|check-parts)\.m?js$/u,
   /^scripts\/(test-parts|test-shards|check-parts|browser-gate)\.mts$/u,
-  /^scripts\/lib\/(release|pr-gate|affected-tests|r6-acceptance|browser-gate)\.mts$/u,
+  /^scripts\/lib\/(release|release-ci-gate|pr-gate|affected-tests|r6-acceptance|browser-gate)\.mts$/u,
 ];
 
 export function planPrGate(input: PrGateInput): PrGatePlan {

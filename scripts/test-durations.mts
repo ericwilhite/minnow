@@ -158,10 +158,10 @@ for (const run of runs) {
       for (const file of (report as VitestReport).testResults)
         into[repositoryPath(file.name)] = Math.max(0, Math.round(file.endTime - file.startTime));
       vitest.set(profile, into);
-    } else if (name.startsWith("playwright-")) {
+    } else if (name.startsWith("playwright-") && !name.startsWith("playwright-conformance-")) {
       const { config, suites } = report as PlaywrightReport;
       for (const suite of suites) addPlaywright(suite, config.rootDir, browsers);
-    } else if (name !== "commit")
+    } else if (name !== "commit" && !name.startsWith("playwright-conformance-"))
       console.warn(`skipping ${input}: not a vitest-* or playwright-* report`);
   }
   vitestRuns.push(vitest);
