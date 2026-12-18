@@ -40,7 +40,11 @@ export type {
   WireVector,
 } from "../exec/result.js";
 
-/** Client-encoded input for a batch write: one per input column, `rowCount` slots each. Cloned. */
+/**
+ * Client-encoded input for a batch write: one per input column, `rowCount` slots each.
+ * Read-only on the receiver side: in-process `owned` deliveries share these buffers directly
+ * with the client's retained resend body, so the owner must never mutate them.
+ */
 export type WireInputColumn =
   | { readonly kind: "bool"; readonly values: Uint8Array; readonly validity: Uint32Array | null }
   | { readonly kind: "i32"; readonly values: Int32Array; readonly validity: Uint32Array | null }

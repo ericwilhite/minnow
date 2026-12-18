@@ -443,9 +443,9 @@ export interface WireUpsertConflictWhere {
 }
 
 /**
- * A batch write without SQL: rows as cloned columns (frame.ts; the client keeps them to resend).
- * One transaction unless it runs inside an open session transaction. Counts come back in
- * `done.summary.counts`.
+ * A batch write without SQL: rows as client-owned read-only columns (frame.ts; the client keeps
+ * them to resend, so the receiver must never mutate request columns). One transaction unless it
+ * runs inside an open session transaction. Counts come back in `done.summary.counts`.
  */
 export interface WriteRequest extends RequestHeader {
   readonly t: "write";

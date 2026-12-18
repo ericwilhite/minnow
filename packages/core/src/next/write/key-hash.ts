@@ -1161,7 +1161,7 @@ export class KeyDelta implements OrderHost {
           let forward = true;
           let reverse = true;
           for (let entry = head; entry >= 0; entry = next[entry] ?? -1) {
-            if ((walked++ & 127) === 0) yield* checkpoint(check);
+            if ((++walked & 127) === 0) yield* checkpoint(check);
             if ((seqs[entry] ?? 0) > bound) continue;
             const rowId = rowIds[entry] ?? 0;
             const tombstone = tombstones[entry] === 1;
@@ -1186,7 +1186,7 @@ export class KeyDelta implements OrderHost {
           }
           if (!forward && !reverse) yield* sortIndices(scratch, count, compareEntries, check);
           for (let from = 0; from < count; from += 128) {
-            yield* checkpoint(check);
+            if (from > 0) yield* checkpoint(check);
             emitEntries(
               scratch,
               from,

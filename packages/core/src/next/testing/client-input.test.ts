@@ -564,27 +564,51 @@ describe("writeColumns client-side columnar packing", () => {
       expect(got).toHaveLength(3);
       // The owner reads the client's one copy: the local port did not copy it a second time.
       for (let i = 0; i < 3; i++) expect(got[i]?.columns).toBe(sent[i]?.columns);
+      const snapshotCols = (value: unknown): string =>
+        JSON.stringify(value, (_k, v: unknown) =>
+          ArrayBuffer.isView(v)
+            ? Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength))
+            : v,
+        );
+      // Verify the owner did not mutate the shared read-only write columns while executing.
+      const beforeCols = snapshotCols(sent[0]?.columns);
       const counts = await db.query(
         "SELECT COUNT(*) AS c, MIN(id) AS lo, MAX(id) AS hi, SUM(CASE WHEN label = 'changed' THEN 1 ELSE 0 END) AS changed FROM once_t",
       );
       expect(counts.rows()[0]).toEqual({ c: 2 * n + 2, lo: 1, hi: 2_000 + n, changed: 0 });
+      expect(snapshotCols(sent[0]?.columns)).toBe(beforeCols);
 
-      // A write lost before admission is resent from that same copy over a new local channel,
-      // and lands once with what the caller passed.
+      // A write whose reply is lost AFTER the owner executed the first delivery is resent from
+      // that exact same retained copy over a new local channel; the bytes are unchanged and the
+      // ledger deduplicates it cleanly.
       const lost = rows(3_001);
-      const original = local.port1.postMessage.bind(local.port1);
-      let drop = true;
-      local.port1.postMessage = (message: unknown, transfer?: Transferable[]) => {
-        if (drop && (message as WriteMessage).t === "write") {
-          drop = false;
+      let firstDeliveredCols: unknown;
+      let firstSnapshot = "";
+      const state = { dropped: false };
+      const onClientReply = local.port1.onmessage;
+      local.port1.onmessage = (event) => {
+        if (!state.dropped && (event.data as { t?: string }).t === "done") {
+          state.dropped = true;
           return;
         }
-        original(message, transfer);
+        onClientReply?.(event);
+      };
+      const prevServe = local.port2.onmessage;
+      local.port2.onmessage = (event) => {
+        if ((event.data as WriteMessage).t === "write" && firstDeliveredCols === undefined) {
+          firstDeliveredCols = (event.data as WriteMessage).columns;
+          firstSnapshot = snapshotCols(firstDeliveredCols);
+        }
+        prevServe(event);
       };
       const resent = db.insert("once_t", lost);
       lost[0] = { id: -3, label: "changed" };
-      await Promise.resolve();
-      expect(drop).toBe(false);
+      for (let t = 0; t < 200 && !state.dropped; t++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(state.dropped).toBe(true);
+      // After the owner executed the first delivery, the retained columns are byte-identical.
+      expect(snapshotCols(firstDeliveredCols)).toBe(firstSnapshot);
       const next = createLocalChannel();
       owner.server.accept(next.port2);
       await client.reconnect(next.port1);

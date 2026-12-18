@@ -639,8 +639,8 @@ async function openHandles(
 }
 
 /**
- * Opens every file's handle in order and advances the epoch; on any failure closes every handle it
- * opened, then throws (quota failures as `StoreQuotaError`), so a retry finds the files free.
+ * Opens every file's handle in parallel and advances the epoch; on any failure closes every handle
+ * it opened, then throws (quota failures as `StoreQuotaError`), so a retry finds the files free.
  */
 async function openFiles(
   directory: OpfsDirectoryLike,

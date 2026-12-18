@@ -939,7 +939,7 @@ export class GroupedRows {
     yield* this.#byRank(ids, starts, rankOf, groups, radix, slice);
     for (let r = 0; r < groups; r++) {
       yield* this.#sortRange(ids, breaks, starts[r] ?? 0, starts[r + 1] ?? 0, radix, slice);
-      if (slice.due()) yield;
+      if ((r & 63) === 63 && slice.due()) yield;
     }
     const groupOf = Int32Array.from(order);
     allocations.push(groupOf);
@@ -1168,6 +1168,7 @@ export class GroupedRows {
     }
     // Peer breaks and ties: a run equal on the first key is ordered by the others.
     let start = s;
+    let checked = s;
     for (let i = s + 1; i <= e; i++) {
       if (
         i < e &&
@@ -1192,7 +1193,10 @@ export class GroupedRows {
           breaks[j] = this.#compare(ids[j - 1] ?? 0, ids[j] ?? 0, 1) === 0 ? 0 : 1;
       }
       start = i;
-      if ((i & (SLICE_ROWS - 1)) === 0 && slice.tick()) yield;
+      if (i - checked >= SLICE_ROWS) {
+        checked = i;
+        if (slice.due()) yield;
+      }
     }
   }
 

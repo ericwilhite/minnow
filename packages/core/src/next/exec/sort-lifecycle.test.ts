@@ -606,6 +606,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
       new RadixScratch(),
     );
     expect(job.next().done).toBe(false);
+    expect(TICKS).toBeLessThanOrEqual(64);
     expect(now).toBeLessThanOrEqual(2 * TICKS);
     let steps = 0;
     while (job.next().done !== true) steps++;
