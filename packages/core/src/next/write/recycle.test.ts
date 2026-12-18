@@ -22,6 +22,8 @@ import {
   ints,
   locators,
   tableInput,
+  TEXT,
+  texts,
 } from "./test-support.js";
 
 const FREE = { allocate: () => true, free: () => undefined };
@@ -310,6 +312,57 @@ describe("log recycling", () => {
     expect(await present(view, t, [1, 2, 3, 4])).toEqual([1, 1, 1, 0]);
     view.release();
     await harness.close();
+  });
+
+  it("drains an overdue recycle on close after writes, but skips it on a read-only open", async () => {
+    // 1. Write session crosses logRecycleBytes and closes immediately: close drains the recycle.
+    const writer = new Harness("strict", "memory", 1000, undefined, { logRecycleBytes: 2048 });
+    const wpath = await writer.open();
+    const wt = await create(wpath, "t", [column("id", INT, false), column("v", TEXT)]);
+    await autocommit(wpath, (s) =>
+      s
+        .table(wt)
+        .insert(
+          batch(ints([1, 2, 3, 4]), texts(Array.from({ length: 4 }, () => "x".repeat(900)))),
+          null,
+        ),
+    );
+    await writer.close();
+    const afterWrite = await writer.open();
+    expect(afterWrite.stats().logBytes).toBe(0);
+    await writer.close();
+
+    // 2. Crash tail left unrecycled (> logRecycleBytes): a read-only open+close leaves it intact.
+    const crashWriter = new Harness("strict", "sim", 1000, undefined, {
+      logRecycleBytes: 1 << 30,
+    });
+    const cpath = await crashWriter.open();
+    const ct = await create(cpath, "t", [column("id", INT, false), column("v", TEXT)]);
+    await autocommit(cpath, (s) =>
+      s
+        .table(ct)
+        .insert(
+          batch(ints([1, 2, 3, 4]), texts(Array.from({ length: 4 }, () => "y".repeat(900)))),
+          null,
+        ),
+    );
+    const tailBytes = cpath.stats().logBytes;
+    expect(tailBytes).toBeGreaterThan(2048);
+    await crashWriter.abandon();
+
+    const reader = new Harness("strict", "sim", 1000, crashWriter.disk, {
+      logRecycleBytes: 2048,
+    });
+    const rpath = await reader.open();
+    expect(rpath.stats().logBytes).toBe(tailBytes);
+    await reader.close();
+
+    const reopened = new Harness("strict", "sim", 1000, crashWriter.disk, {
+      logRecycleBytes: 1 << 30,
+    });
+    const check = await reopened.open();
+    expect(check.stats().logBytes).toBe(tailBytes);
+    await reopened.close();
   });
 });
 

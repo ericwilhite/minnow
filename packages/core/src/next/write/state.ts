@@ -93,10 +93,8 @@ export class GroupDeletes {
 
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */
   between(groupId: number, after: number, bound: number): number[] {
-    const out: number[] = [];
-    for (const [position, seq] of this.byGroup.get(groupId) ?? [])
-      if (seq > after && seq <= bound) out.push(position);
-    return out;
+    const marks = this.byGroup.get(groupId);
+    return marks === undefined ? [] : marks.collectBetween(after, bound);
   }
 
   /** Forgets positions deleted with seq ≤ `through` (folded into bitmaps every reader uses). */
@@ -158,9 +156,7 @@ export function resolveTableView(view: TableView, bound: number): TableView {
 export function groupDeletions(view: TableView, groupId: number, bound: number): number[] {
   const out = view.groupDeletes.between(groupId, view.foldedThrough, bound);
   const source = view.groupSources.get(groupId);
-  if (source !== undefined)
-    for (const [position, seq] of source.deletions)
-      if (seq > view.foldedThrough && seq <= bound) out.push(position);
+  if (source !== undefined) source.deletions.collectBetween(view.foldedThrough, bound, out);
   return out;
 }
 

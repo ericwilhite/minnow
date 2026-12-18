@@ -610,10 +610,7 @@ export class Memtable {
 
   /** Deleted positions under `bound` within `[0, rows)`. */
   deletedUnder(bound: number, rows: number): number[] {
-    const out: number[] = [];
-    for (const [position, seq] of this.deletions)
-      if (seq <= bound && position < rows) out.push(position);
-    return out;
+    return this.deletions.collectUnder(bound, rows);
   }
 
   /**

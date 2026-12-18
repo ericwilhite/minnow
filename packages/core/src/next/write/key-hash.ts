@@ -298,6 +298,28 @@ export class KeyDelta implements OrderHost {
     const length = (this._keyEnd[index] ?? 0) - keyStart;
     if (length !== end - start) return false;
     const arena = this._arena;
+    if (length === 5) {
+      return (
+        arena[keyStart] === key[start] &&
+        arena[keyStart + 1] === key[start + 1] &&
+        arena[keyStart + 2] === key[start + 2] &&
+        arena[keyStart + 3] === key[start + 3] &&
+        arena[keyStart + 4] === key[start + 4]
+      );
+    }
+    if (length === 9) {
+      return (
+        arena[keyStart] === key[start] &&
+        arena[keyStart + 1] === key[start + 1] &&
+        arena[keyStart + 2] === key[start + 2] &&
+        arena[keyStart + 3] === key[start + 3] &&
+        arena[keyStart + 4] === key[start + 4] &&
+        arena[keyStart + 5] === key[start + 5] &&
+        arena[keyStart + 6] === key[start + 6] &&
+        arena[keyStart + 7] === key[start + 7] &&
+        arena[keyStart + 8] === key[start + 8]
+      );
+    }
     for (let k = 0; k < length; k++) if (arena[keyStart + k] !== key[start + k]) return false;
     return true;
   }
@@ -591,6 +613,157 @@ export class KeyDelta implements OrderHost {
       for (let k = 0; k < count; k++) this._ordered.add(entryBase + k, true);
     }
     return true;
+  }
+
+  /**
+   * Bulk-inserts a batch of non-tombstone entries into a fresh backfill delta without maintaining
+   * `OrderedEntries` per row; the caller must finalize with `buildBulkOrder()` before exposing
+   * the delta to range scans.
+   */
+  addUnorderedBatch(
+    bytes: Uint8Array,
+    offsets: Int32Array,
+    count: number,
+    rowIds: readonly number[] | number,
+    rowOffset: number,
+    seq: number,
+    skip?: (k: number) => boolean,
+  ): void {
+    if (count === 0) return;
+    if (this._ordered !== null) {
+      for (let k = 0; k < count; k++) {
+        if (skip?.(k) === true) continue;
+        const rowId =
+          typeof rowIds === "number" ? rowIds + rowOffset + k : (rowIds[rowOffset + k] ?? 0);
+        this.add(bytes, offsets[k] ?? 0, offsets[k + 1] ?? 0, rowId, seq, false);
+      }
+      return;
+    }
+    const entryBase = this.entryCount;
+    if (entryBase + count > this._rowIds.length) this.#growEntriesTo(entryBase + count);
+    const computed = this._computed;
+    const contiguous = typeof rowIds === "number";
+    const baseRowId = contiguous ? rowIds + rowOffset : 0;
+    for (let k = 0; k < count; k++) {
+      if (skip?.(k) === true) continue;
+      const start = offsets[k] ?? 0;
+      const end = offsets[k + 1] ?? 0;
+      hashKey(bytes, start, end, computed);
+      const hash = computed.first | 0;
+      const bloomHash = computed.second | 0;
+      let keySlot = this.find(bytes, start, end, hash);
+      if (keySlot < 0) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash);
+      const entry = this.entryCount;
+      this._rowIds[entry] = contiguous ? baseRowId + k : (rowIds[rowOffset + k] ?? 0);
+      this._seqs[entry] = seq;
+      this._tombstones[entry] = 0;
+      this._next[entry] = this._head[keySlot] ?? -1;
+      this._keyOf[entry] = keySlot;
+      this._head[keySlot] = entry;
+      this.entryCount = entry + 1;
+    }
+  }
+
+  /**
+   * Builds `OrderedEntries` once after a bulk backfill (`addUnorderedBatch`): sorts only the
+   * distinct key slots (`keyCount`), then packs each key's entry chain in ascending `(key, rowId)`
+   * order straight into 64/64 leaves.
+   */
+  buildBulkOrder(): void {
+    if (this._ordered !== null || this.entryCount === 0) return;
+    this.#reserve(ORDER_OBJECT_BYTES);
+    const ordered = new OrderedEntries(this);
+    this._ordered = ordered;
+    try {
+      if (this._ascendingKeys && this.keyCount === this.entryCount) {
+        // Strictly ascending unique keys added in ascending rowId order: implicit linear prefix.
+        let orderedRows = true;
+        for (let k = 0; k < this.entryCount; k++) {
+          if (this._keyOf[k] !== k) {
+            orderedRows = false;
+            break;
+          }
+        }
+        if (orderedRows && ordered.addLinearBatch(0, this.entryCount)) {
+          this._ascendingEntryPrefix = this.entryCount;
+          return;
+        }
+      }
+      const keyCount = this.keyCount;
+      const keyOrder = new Int32Array(keyCount);
+      for (let i = 0; i < keyCount; i++) keyOrder[i] = i;
+      if (!this._ascendingKeys && keyCount > 1) {
+        const arena = this._arena;
+        const starts = this._keyStart;
+        const ends = this._keyEnd;
+        keyOrder.sort((a, b) =>
+          compareBytes(arena, starts[a] ?? 0, ends[a] ?? 0, arena, starts[b] ?? 0, ends[b] ?? 0),
+        );
+      }
+      const heads = this._head;
+      const nexts = this._next;
+      const rowIds = this._rowIds;
+      const tombstones = this._tombstones;
+      let chain = new Int32Array(64);
+      const flushBuf = new Int32Array(1024);
+      let flushLen = 0;
+      for (let i = 0; i < keyCount; i++) {
+        const keySlot = keyOrder[i] ?? 0;
+        let len = 0;
+        let ascendingRev = true;
+        let prevRowId = Infinity;
+        let prevEntry = Infinity;
+        for (let e = heads[keySlot] ?? -1; e >= 0; e = nexts[e] ?? -1) {
+          if (len === chain.length) {
+            const grown = new Int32Array(chain.length * 2);
+            grown.set(chain);
+            chain = grown;
+          }
+          chain[len++] = e;
+          const r = rowIds[e] ?? 0;
+          if (r > prevRowId || (r === prevRowId && e > prevEntry)) ascendingRev = false;
+          prevRowId = r;
+          prevEntry = e;
+        }
+        if (len === 0) continue;
+        if (len === 1) {
+          flushBuf[flushLen++] = chain[0] ?? 0;
+          if (flushLen === flushBuf.length) {
+            ordered.appendSortedBatch(flushBuf, flushLen);
+            flushLen = 0;
+          }
+        } else if (ascendingRev) {
+          for (let j = len - 1; j >= 0; j--) {
+            flushBuf[flushLen++] = chain[j] ?? 0;
+            if (flushLen === flushBuf.length) {
+              ordered.appendSortedBatch(flushBuf, flushLen);
+              flushLen = 0;
+            }
+          }
+        } else {
+          const slice = chain.subarray(0, len);
+          slice.sort(
+            (a, b) =>
+              (rowIds[a] ?? 0) - (rowIds[b] ?? 0) ||
+              (tombstones[a] ?? 0) - (tombstones[b] ?? 0) ||
+              a - b,
+          );
+          for (let j = 0; j < len; j++) {
+            flushBuf[flushLen++] = slice[j] ?? 0;
+            if (flushLen === flushBuf.length) {
+              ordered.appendSortedBatch(flushBuf, flushLen);
+              flushLen = 0;
+            }
+          }
+        }
+      }
+      if (flushLen > 0) ordered.appendSortedBatch(flushBuf, flushLen);
+    } catch (error) {
+      ordered.release();
+      this._ordered = null;
+      this.#free(ORDER_OBJECT_BYTES);
+      throw error;
+    }
   }
 
   #addEntry(

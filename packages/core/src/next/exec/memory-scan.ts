@@ -149,6 +149,14 @@ export class MemorySegmentScan implements BatchSource {
         continue;
       }
       if (this.#deletions === undefined) {
+        if (segment.liveRowCount === 0) {
+          this.#segment += 1;
+          this.#chunk = 0;
+          this.#start = 0;
+          this.#liveEnd = MEMORY_CHUNK_ROWS;
+          this.#prefilteredChunk = -1;
+          continue;
+        }
         const deletions = segment.deletions();
         if (isPromise(deletions))
           return deletions.then((value) => {

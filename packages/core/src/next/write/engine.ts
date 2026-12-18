@@ -1253,9 +1253,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Standalone frames count toward the log bound too (review B3-p2b-1 #5).
       if (lsn instanceof Promise)
         return lsn.then((value) => {
+          this.#wroteInSession = true;
           this.#afterAppend();
           return value;
         });
+      this.#wroteInSession = true;
       this.#afterAppend();
       return lsn;
     } finally {
@@ -5609,6 +5611,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async begin(options: BeginOptions = {}): Promise<TransactionImpl> {
+    if (this.#drainingClose) throw new WritePathClosedError();
     this.#check();
     // A new transaction holds nothing yet: past continuous writers, a waiting new admission may
     // close the turnstile (bounded fairness, GOVERNOR-WAIT-POLICY).
@@ -6593,6 +6596,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     this.sequences.commitTxResets(lsn);
     this.#changes?.install(tx, lsn);
+    this.#wroteInSession = true;
     this.#afterAppend();
     this.#lastCommitAt = performance.now();
     const receipt = new Receipt(lsn, this.#appender);
@@ -7690,8 +7694,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#closing ??= this.#closeNow().finally(() => this.#ownerClaim?.release()));
   }
 
+  #drainingClose = false;
+  #wroteInSession = false;
+
   async #closeNow(): Promise<void> {
     if (this.#closed) return;
+    // If this session wrote to the log and a log recycle is already running or due
+    // (`>= logRecycleBytes`) on an idle, healthy database (no open/queued writer), let it
+    // finish before marking closed so reopen avoids replaying an oversized WAL and restarting
+    // the same multi-table recycle on top of queries. Read-only opens skip this so opening and
+    // closing over a crash tail neither stalls close nor mutates the unrecycled log.
+    const isHealthy = (): boolean => this.failure === null;
+    if (this.#wroteInSession && this.#holder === null && isHealthy() && this.#queue.length === 0) {
+      this.#drainingClose = true;
+      if (this.#commitRuns.size > 0) await Promise.allSettled(this.#commitRuns);
+      if (
+        isHealthy() &&
+        (this.#recycling !== null || this.#appender.end >= this.#logRecycleBytes)
+      ) {
+        if (this.#recycling === null) this.#maybeRecycle();
+        await this.#recycling;
+      }
+    }
     this.#closed = true;
     this.#unregisterLifetime?.();
     this.#unregisterLifetime = null;
@@ -8417,6 +8441,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }> = [];
 
       for (const plan of plans) {
+        if (taskClock.due()) {
+          await yieldTask();
+          this.#check();
+        }
         const { state, set, through, historical } = plan;
         let def: TableDef = plan.def;
         // DROP changes the current schema, not the older catalog selected for this root. The

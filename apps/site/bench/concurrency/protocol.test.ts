@@ -208,4 +208,47 @@ describe("concurrency benchmark protocol & invariants", () => {
     expect(extraRow.passed).toBe(false);
     expect(extraRow.unexpectedExtraTransfers).toBe(1);
   });
+
+  it("permits atomic tail-commit rollback on abrupt crash only under relaxed durability with failover", () => {
+    const tab1 = makeReport(); // committed tab-1:1 and tab-1:2
+    // tab-1:2 was an un-flushed tail commit lost on abrupt worker crash, balance still conserved
+    const relaxedWithFailover = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [tab1],
+      storedTransfers: [{ transferId: "tab-1:1", tabId: "tab-1", seq: 1 }],
+      storageCheckOk: true,
+      durability: "relaxed",
+      hadFailover: true,
+    });
+    expect(relaxedWithFailover.passed).toBe(true);
+    expect(relaxedWithFailover.relaxedCrashLossAllowed).toBe(true);
+    expect(relaxedWithFailover.missingCommitIds).toEqual(["tab-1:2"]);
+
+    // Under strict durability, any missing commit MUST still fail even after failover
+    const strictWithFailover = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [tab1],
+      storedTransfers: [{ transferId: "tab-1:1", tabId: "tab-1", seq: 1 }],
+      storageCheckOk: true,
+      durability: "strict",
+      hadFailover: true,
+    });
+    expect(strictWithFailover.passed).toBe(false);
+    expect(strictWithFailover.relaxedCrashLossAllowed).toBeFalsy();
+
+    // Under relaxed durability WITHOUT failover, a missing commit MUST still fail
+    const relaxedNoFailover = verifyLedgerIntegrity({
+      expectedTotalBalance: 80_000,
+      observedTotalBalance: 80_000,
+      reports: [tab1],
+      storedTransfers: [{ transferId: "tab-1:1", tabId: "tab-1", seq: 1 }],
+      storageCheckOk: true,
+      durability: "relaxed",
+      hadFailover: false,
+    });
+    expect(relaxedNoFailover.passed).toBe(false);
+    expect(relaxedNoFailover.relaxedCrashLossAllowed).toBeFalsy();
+  });
 });

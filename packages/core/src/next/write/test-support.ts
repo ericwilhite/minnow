@@ -535,16 +535,32 @@ export async function locatedRowsOf(
       await reader.load(pages);
       await reader.loadValues(0, segment.rowCount);
       const { allocateData } = await import("../vector/vector.js");
+      const decimalInt128 = def.type.kind === "decimal" && reader.needsInt128;
+      const decimalSpecials = def.type.kind === "decimal" && reader.hasDecimalSpecials;
       const target: FlatVector = {
         form: "flat",
         type: def.type,
         length: segment.rowCount,
         validity: new Uint32Array(Math.ceil(segment.rowCount / 32)),
-        data: allocateData(
-          def.type,
-          segment.rowCount,
-          def.type.kind === "text" ? reader.varlenBytes(0, segment.rowCount) : 0,
-        ),
+        data:
+          def.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
+            ? {
+                layout: "decimal",
+                scale: def.type.scale === null ? null : Math.max(0, def.type.scale),
+                scales: def.type.scale === null ? new Uint16Array(segment.rowCount) : null,
+                coefficients: decimalInt128
+                  ? { repr: "int128", limbs: new Uint32Array(segment.rowCount * 4) }
+                  : { repr: "int64", values: new BigInt64Array(segment.rowCount) },
+                specials: decimalSpecials ? new Uint8Array(segment.rowCount) : null,
+              }
+            : allocateData(
+                def.type,
+                segment.rowCount,
+                def.type.kind === "text" || def.type.kind === "bytes" || def.type.kind === "json"
+                  ? reader.varlenBytes(0, segment.rowCount)
+                  : 0,
+                "int64",
+              ),
       };
       reader.decodeRange(0, segment.rowCount, target, 0);
       reader.close();

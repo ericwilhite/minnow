@@ -533,6 +533,52 @@ export class OrderedEntries {
     return true;
   }
 
+  /**
+   * Bulk-appends `entries[0 .. count)` that are already strictly sorted after every existing entry
+   * in `orderCompare` order, packing leaves 64/64 without binary searches or leaf shifts.
+   */
+  appendSortedBatch(entries: Int32Array, count: number): void {
+    if (count <= 0) return;
+    let pos = 0;
+    while (pos < count) {
+      let i = this.#count - 1;
+      let slab: Int32Array;
+      let base: number;
+      let filled: number;
+      if (i >= 0) {
+        const id = this.#id(i);
+        slab = this.#slab(id);
+        base = this.#base(id);
+        filled = slab[base] ?? 0;
+      } else {
+        filled = LEAF;
+        slab = NO_ORDER;
+        base = 0;
+      }
+      if (filled === LEAF) {
+        const leaf = this.#leaf();
+        if (this.#solo !== null) {
+          this.#order = SOLO_ORDER;
+          this.#count = 1;
+        } else {
+          this.#place(leaf);
+          this.#order[this.#count++] = leaf;
+        }
+        i = this.#count - 1;
+        slab = this.#slab(leaf);
+        base = this.#base(leaf);
+        filled = 0;
+      }
+      const take = Math.min(LEAF - filled, count - pos);
+      const dst = base + 1 + filled;
+      for (let k = 0; k < take; k++) slab[dst + k] = entries[pos + k] ?? 0;
+      slab[base] = filled + take;
+      this.#lastLeaf = i;
+      pos += take;
+    }
+    this.version += count;
+  }
+
   add(entry: number, afterLast = false): void {
     if (
       this.#count === 0 &&
@@ -634,6 +680,27 @@ export class OrderedEntries {
     } else {
       this.#lastLeaf = i;
     }
+    this.version++;
+  }
+  /** Frees every slab, directory, and order list held by this order (used when abandoning a failed bulk build). */
+  release(): void {
+    if (this.#solo !== null) {
+      this.#solo = null;
+      this.host.orderFree(ORDERED_SOLO_BYTES);
+    } else if (this.#dir !== null) {
+      for (const slab of this.#dir.slabs)
+        if (slab !== undefined) this.host.orderFree(slabBytes((slab.length - 1) / STRIDE));
+      this.#dir = null;
+      this.host.orderFree(DIRECTORY_BYTES);
+    }
+    if (this.#capacity > 0) {
+      this.host.orderFree(ORDER_HEADER_BYTES + this.#capacity * 4);
+      this.#capacity = 0;
+    }
+    this.#order = NO_ORDER;
+    this.#count = 0;
+    this.#linear = 0;
+    this.#lastLeaf = -1;
     this.version++;
   }
 }

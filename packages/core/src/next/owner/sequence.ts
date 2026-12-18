@@ -55,6 +55,15 @@ export class RequestSequencer {
     return this.#resolvedThrough;
   }
 
+  get maxOutstanding(): number {
+    return this.#maxOutstanding;
+  }
+
+  /** Remaining sequence slots before `canIssue` turns false (0 when window is full). */
+  get remainingWindow(): number {
+    return Math.max(0, this.#resolvedThrough + this.#maxOutstanding - (this.#next - 1));
+  }
+
   /** Issued seqs not yet resolved. */
   get outstanding(): number {
     return this.#next - 1 - this.#resolvedThrough - this.#resolvedAbove.size;

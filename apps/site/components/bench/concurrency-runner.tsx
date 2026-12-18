@@ -569,16 +569,26 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
 
   const markFailoverRecovered = useCallback(
     (commitStartedWallMs: number, commitFinishedWallMs: number, fallbackLabel: string) => {
-      const pending = pendingFailoverRef.current;
-      if (pending === null) return;
-      // Only count commits that started after the confirmed kill timestamp so pre-kill in-flight
-      // replies from the old owner cannot falsely close failover recovery in ~1 ms.
-      if (commitStartedWallMs < pending.triggeredAtMs) return;
+      if (
+        pendingFailoverRef.current === null &&
+        failoversRef.current.every((e) => e.recoveredAtMs !== null)
+      )
+        return;
       const ownerEntry = activeHandlesRef.current.find((h) => h.tracked.isHostingOwner());
-      pending.recoveredAtMs = commitFinishedWallMs;
-      pending.recoveryMs = Math.max(0, commitFinishedWallMs - pending.triggeredAtMs);
-      pending.recoveredByLabel = ownerEntry?.label ?? fallbackLabel;
-      pendingFailoverRef.current = null;
+      let resolvedAny = false;
+      for (const event of failoversRef.current) {
+        if (event.recoveredAtMs !== null) continue;
+        // Only count commits that started after the confirmed kill timestamp so pre-kill in-flight
+        // replies from the old owner cannot falsely close failover recovery in ~1 ms.
+        if (commitStartedWallMs < event.triggeredAtMs) continue;
+        event.recoveredAtMs = commitFinishedWallMs;
+        event.recoveryMs = Math.max(0, commitFinishedWallMs - event.triggeredAtMs);
+        event.recoveredByLabel = ownerEntry?.label ?? fallbackLabel;
+        resolvedAny = true;
+      }
+      if (resolvedAny && pendingFailoverRef.current?.recoveredAtMs !== null) {
+        pendingFailoverRef.current = null;
+      }
     },
     [],
   );
@@ -776,6 +786,8 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
           primary.tracked.client,
           EXPECTED_TOTAL_BALANCE,
           reports,
+          [],
+          { durability, hadFailover: failoversRef.current.length > 0 },
         );
         const result = aggregateRunSummary({
           runId,
@@ -945,6 +957,7 @@ function ControllerBenchRunner({ sessionId }: { sessionId: string }) {
           EXPECTED_TOTAL_BALANCE,
           allReports,
           closedTabIds,
+          { durability, hadFailover: failoversRef.current.length > 0 },
         );
         const result = aggregateRunSummary({
           runId,
