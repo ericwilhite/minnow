@@ -17,6 +17,7 @@ import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
 import { createReach, MARK_TABLE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { MemtableMemoryError } from "./bytes.js";
 import { MarkTable } from "./mark-table.js";
 import { MARK_ARRAY_BYTES, MARK_SLOT_BYTES, MARK_TABLE_BYTES } from "./step-charge.js";
@@ -192,3 +193,79 @@ for (const seed of seedsFor("next-mark-table", [0x70d1, 0x70d2]))
       { seed, numRuns: 200 },
     );
   });
+
+it("countUnder, countBetween, collect*, fillBitsUnder, and prunedBytes match Map across pending and committed marks", () => {
+  const charge = { allocate: () => true, free: () => undefined };
+  const table = new MarkTable(charge);
+  const model = new Map<number, number>();
+  const ALL = PENDING_BASE + MAX_STATEMENTS;
+
+  const checkAll = () => {
+    const bounds = [0, 5, 10, 50, PENDING_BASE - 1, PENDING_BASE + 1, ALL];
+    const rowLimits = [0, 1, 10, 64, 500];
+    for (const bound of bounds) {
+      for (const rows of rowLimits) {
+        const expected = [...model.entries()]
+          .filter(([p, s]) => p < rows && s <= bound)
+          .map(([p]) => p)
+          .sort((a, b) => a - b);
+        expect(table.countUnder(bound, rows)).toBe(expected.length);
+        expect(table.collectUnder(bound, rows).sort((a, b) => a - b)).toEqual(expected);
+        const bits = new Uint32Array(Math.ceil(rows / 32));
+        expect(table.fillBitsUnder(bits, rows, bound)).toBe(expected.length);
+        const setPositions: number[] = [];
+        for (let p = 0; p < rows; p++)
+          if (((bits[p >>> 5] ?? 0) & (1 << (p & 31))) !== 0) setPositions.push(p);
+        expect(setPositions).toEqual(expected);
+      }
+      for (const after of [0, 5, 10, 50]) {
+        const expected = [...model.entries()]
+          .filter(([, s]) => s > after && s <= bound)
+          .map(([p]) => p)
+          .sort((a, b) => a - b);
+        expect(table.countBetween(after, bound)).toBe(expected.length);
+        expect(table.collectBetween(after, bound).sort((a, b) => a - b)).toEqual(expected);
+      }
+      const allLe = [...model.values()].every((s) => s <= bound);
+      expect(table.prunedBytes(bound)).toBe(allLe ? table.bytes : 0);
+    }
+  };
+
+  checkAll();
+  // Insert committed marks
+  for (let i = 0; i < 40; i++) {
+    const seq = 1 + (i % 15);
+    table.set(i * 3, seq);
+    model.set(i * 3, seq);
+  }
+  checkAll();
+
+  // Add pending marks
+  for (let i = 0; i < 20; i++) {
+    const pos = 200 + i;
+    const seq = PENDING_BASE + 1 + (i % 3);
+    table.set(pos, seq);
+    model.set(pos, seq);
+  }
+  checkAll();
+
+  // Restamp half of pending marks to committed LSN 25; delete the other half (rollback)
+  for (let i = 0; i < 10; i++) {
+    table.set(200 + i, 25);
+    model.set(200 + i, 25);
+  }
+  for (let i = 10; i < 20; i++) {
+    expect(table.delete(200 + i)).toBe(true);
+    model.delete(200 + i);
+  }
+  checkAll();
+
+  // Prune committed marks <= 10
+  table.prune(10);
+  for (const [p, s] of model) if (s <= 10) model.delete(p);
+  checkAll();
+
+  table.clear();
+  model.clear();
+  checkAll();
+});

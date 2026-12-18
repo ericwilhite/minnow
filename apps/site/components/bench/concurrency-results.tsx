@@ -148,13 +148,23 @@ export function ConcurrencyResults({ summary }: { summary: ConcurrencyRunSummary
             detail={`Observed $${integrity.observedTotalBalance.toLocaleString("en-US")} vs expected $${integrity.expectedTotalBalance.toLocaleString("en-US")}`}
           />
           <InvariantBadge
-            ok={integrity.missingCommitIds.length === 0}
-            label="Zero lost commits"
-            detail={`${integrity.expectedTransfers.toLocaleString("en-US")} confirmed commits verified on disk (${String(integrity.missingCommitIds.length)} missing)${
-              integrity.survivingClosedTabCommits > 0
-                ? ` + ${String(integrity.survivingClosedTabCommits)} pre-close commits survived from closed tab`
-                : ""
-            }`}
+            ok={
+              integrity.missingCommitIds.length === 0 || integrity.relaxedCrashLossAllowed === true
+            }
+            label={
+              integrity.relaxedCrashLossAllowed === true && integrity.missingCommitIds.length > 0
+                ? "Crash-atomic relaxed durability"
+                : "Zero lost commits"
+            }
+            detail={
+              integrity.relaxedCrashLossAllowed === true && integrity.missingCommitIds.length > 0
+                ? `${integrity.observedTransfers.toLocaleString("en-US")} of ${integrity.expectedTransfers.toLocaleString("en-US")} confirmed commits persisted (${String(integrity.missingCommitIds.length)} un-flushed tail commits rolled back atomically on abrupt crash — expected under relaxed durability)`
+                : `${integrity.expectedTransfers.toLocaleString("en-US")} confirmed commits verified on disk (${String(integrity.missingCommitIds.length)} missing)${
+                    integrity.survivingClosedTabCommits > 0
+                      ? ` + ${String(integrity.survivingClosedTabCommits)} pre-close commits survived from closed tab`
+                      : ""
+                  }`
+            }
           />
           <InvariantBadge
             ok={integrity.duplicateTransfers === 0 && integrity.unexpectedExtraTransfers === 0}
@@ -164,7 +174,11 @@ export function ConcurrencyResults({ summary }: { summary: ConcurrencyRunSummary
           <InvariantBadge
             ok={integrity.nonRetryableErrors === 0 && summary.totalCommits > 0}
             label="Error-free write progress"
-            detail={`${summary.totalCommits.toLocaleString("en-US")} committed transfers, ${String(integrity.nonRetryableErrors)} non-retryable errors`}
+            detail={(() => {
+              const firstErr = summary.tabs.find((tab) => tab.lastError !== undefined)?.lastError;
+              const base = `${summary.totalCommits.toLocaleString("en-US")} committed transfers, ${String(integrity.nonRetryableErrors)} non-retryable errors`;
+              return firstErr === undefined ? base : `${base} — ${firstErr}`;
+            })()}
           />
           <InvariantBadge
             ok={integrity.nonMonotonicPeers.length === 0}

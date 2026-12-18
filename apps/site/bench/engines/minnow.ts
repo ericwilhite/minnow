@@ -34,23 +34,30 @@ export interface MinnowStorageBackend {
 const MINNOW_VERSION =
   librarySizes.engines.find((entry) => entry.id === "minnow")?.version ?? "1.0.0";
 
-function recordByteLength(value: unknown): number {
-  if (typeof value === "number") return value;
+function indexEntryPayloadBytes(value: unknown): number {
+  if (value !== null && typeof value === "object") {
+    const length = (value as { length?: unknown }).length;
+    if (typeof length === "number" && Number.isFinite(length) && length > 0) return length;
+  }
+  return 0;
+}
+
+function metadataRecordByteLength(value: unknown): number {
   if (value instanceof ArrayBuffer) return value.byteLength;
   if (ArrayBuffer.isView(value)) return value.byteLength;
   if (typeof value === "string") return value.length;
-  if (value !== null && typeof value === "object") {
-    const length = (value as { length?: unknown }).length;
-    if (typeof length === "number") return length;
-    return JSON.stringify(value).length;
-  }
+  if (typeof value === "number") return 8;
+  if (typeof value === "boolean") return 1;
+  if (value !== null && typeof value === "object") return JSON.stringify(value).length;
   return 0;
 }
 
 /**
  * Sums the actual persisted payload bytes inside Minnow's IndexedDB database (`minnow-core:<name>`):
- * `data-index`, `log-index`, and `spill-index` hold the exact byte length of every stored extent,
- * WAL record, and spill range; `roots` and `meta` hold the root slots and header metadata.
+ * `data-index`, `log-index`, and `spill-index` hold `{ offset, length }` metadata giving the exact
+ * payload byte length of every stored extent, WAL record, and spill range; `roots` and `meta` hold
+ * the root slots and small scalar header metadata (e.g. `log-length`, which must be counted as its
+ * 8-byte scalar size rather than added again as payload bytes).
  */
 async function measureIndexedDbStoredBytes(storageName: string): Promise<number> {
   if (typeof globalThis.indexedDB === "undefined") return 0;
@@ -78,7 +85,11 @@ async function measureIndexedDbStoredBytes(storageName: string): Promise<number>
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error ?? new Error(`Failed to read ${storeName}`));
       });
-      for (const value of values) total += recordByteLength(value);
+      const isPayloadIndex =
+        storeName === "data-index" || storeName === "log-index" || storeName === "spill-index";
+      for (const value of values) {
+        total += isPayloadIndex ? indexEntryPayloadBytes(value) : metadataRecordByteLength(value);
+      }
     }
     return total;
   } finally {

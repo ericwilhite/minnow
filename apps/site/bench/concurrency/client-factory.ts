@@ -38,6 +38,7 @@ export async function connectTrackedMinnowClient(options: {
   const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
   const usesBroker = typeof SharedWorker === "function";
   let activeWorker: Worker | null = null;
+  let activeWorkerReady = false;
   let ownerBoots = 0;
 
   const notifyOwner = () => {
@@ -69,12 +70,20 @@ export async function connectTrackedMinnowClient(options: {
     createOwnerWorker: () => {
       const worker = createOwnerWorkerFor(options.storage);
       activeWorker = worker;
+      activeWorkerReady = false;
       ownerBoots += 1;
+      worker.addEventListener("message", (event: MessageEvent) => {
+        const data = event.data as { t?: unknown } | null;
+        if (activeWorker === worker && data?.t === "minnow:ready") {
+          activeWorkerReady = true;
+        }
+      });
       // Mirror graceful or error termination so UI host badges stay accurate.
       const originalTerminate = worker.terminate.bind(worker);
       worker.terminate = () => {
         if (activeWorker === worker) {
           activeWorker = null;
+          activeWorkerReady = false;
           notifyOwner();
         }
         originalTerminate();
@@ -82,6 +91,7 @@ export async function connectTrackedMinnowClient(options: {
       worker.addEventListener("error", () => {
         if (activeWorker === worker) {
           activeWorker = null;
+          activeWorkerReady = false;
           notifyOwner();
         }
       });
@@ -106,13 +116,26 @@ export async function connectTrackedMinnowClient(options: {
     terminateActiveOwnerWorker: () => {
       const target = activeWorker;
       if (target === null) return false;
+      const wasReady = activeWorkerReady;
       activeWorker = null;
+      activeWorkerReady = false;
       notifyOwner();
       target.terminate();
+      // When killed mid-startup (before the worker stole the host Web Lock and posted
+      // `minnow:ready`), DOM `Worker.terminate()` suppresses `error` events even though a real
+      // worker process crash fires `onerror`. Dispatching `error` in that boot window lets the
+      // host release its startup lock immediately; once ready, keep silent termination so real
+      // Web Lock release + silence detection drives failover.
+      if (!wasReady) {
+        target.dispatchEvent(
+          new ErrorEvent("error", { message: "Abrupt owner worker crash during startup" }),
+        );
+      }
       return true;
     },
     close: async () => {
       activeWorker = null;
+      activeWorkerReady = false;
       await client.close();
     },
   };

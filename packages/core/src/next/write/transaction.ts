@@ -85,7 +85,7 @@ import type { Memtable } from "./memtable.js";
 import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
-import { readRows } from "./rows.js";
+import { readRows, scanProjectedSegments } from "./rows.js";
 import type { TxSequenceOverlay } from "./sequences.js";
 import { validateAlterNullability } from "./alter-validation.js";
 import type { GroupDeletes, Shared, ViewPinSpace, WriteState } from "./state.js";
@@ -1634,22 +1634,19 @@ export class StatementImpl implements Statement {
     const current = this.current();
     const table = current.internalTable(index.tableId);
     const def = need(this.tx.catalog.table(index.tableId));
+    const wanted = new Set(index.columnIds);
     const work = async () => {
-      const rowIds: number[] = [];
-      for (const segment of table.segments) {
-        const deletions = await this.readWithBudget(() => segment.deletions());
-        for (let position = 0; position < segment.rowCount; position++)
-          if (!deletions?.isDeleted(position))
-            rowIds.push(table.rowId(segment.index * 65_536 + position));
-      }
       const writer = new TableWriterImpl(this, def, {});
-      for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-        const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
-        const vectors = await this.readRows(table, ids);
-        // Rolled back during the reads: no entries for it (the guard refuses).
-        const put = this.guard(() => writer.putKeys([index], vectors, null, ids, memtable));
-        if (put instanceof Promise) await put;
-      }
+      await scanProjectedSegments(
+        table,
+        wanted,
+        (read) => this.readWithBudget(read),
+        (vectors, rows, rowIds, count) =>
+          // Rolled back during the reads: no entries for it (the guard refuses).
+          this.guard(() => writer.putBackfillKeys(index, vectors, rows, rowIds, memtable, count)),
+      );
+      const finalize = this.guard(() => writer.finishBackfill(index, memtable));
+      if (finalize instanceof Promise) await finalize;
     };
     return work();
   }
@@ -2131,11 +2128,16 @@ export class TableWriterImpl implements TableWriter {
           locator = table.locator(oldRowId),
           segment = table.segments[Math.floor(locator / 65536)],
           position = locator % 65536;
-        if (
-          !segment ||
-          position >= segment.rowCount ||
-          (await segment.deletions())?.isDeleted(position) === true
-        )
+        const deleted =
+          segment?.kind === "memory"
+            ? (() => {
+                const seq = (segment as unknown as { memtable: Memtable }).memtable.deletions.get(
+                  position,
+                );
+                return seq !== undefined && seq <= pin.bound;
+              })()
+            : (await segment?.deletions())?.isDeleted(position) === true;
+        if (!segment || position >= segment.rowCount || deleted)
           throw new TransactionStateError("Native primary target changed before continuation");
         signal.throwIfAborted();
         checkCommand();
@@ -2791,6 +2793,81 @@ export class TableWriterImpl implements TableWriter {
     return this.statement.after(this.#prepareKeyLimits(indexes, columns, rows, from, count), () =>
       this.#putValidKeys(indexes, columns, rows, rowIds, memtable, from, count),
     );
+  }
+
+  /**
+   * Bulk-inserts one projected segment chunk for `CREATE INDEX` backfill into a fresh `KeyDelta`,
+   * deferring `OrderedEntries` construction until `finishBackfill()`.
+   */
+  putBackfillKeys(
+    index: IndexDef,
+    columns: readonly Vector[],
+    rows: Uint16Array | null,
+    rowIds: readonly number[] | number,
+    memtable: Memtable,
+    count: number,
+  ): MaybePromise<void> {
+    if (count === 0 || this.statement.catalog.index(index.id)?.invalid === true) return undefined;
+    return this.statement.after(this.#prepareKeyLimits([index], columns, rows, 0, count), () => {
+      if (this.statement.catalog.index(index.id)?.invalid === true) return;
+      const delta = memtable.deltas.get(index.id);
+      if (delta === undefined) return;
+      const tx = this.statement.tx;
+      const seq = this.statement.seq;
+      const noNulls = index.columnIds.every((id) => {
+        const vector = columns[this.#columnIndex(id)];
+        return vector?.form === "flat" && vector.validity === null;
+      });
+      const first = delta.entryCount;
+      try {
+        for (const { keys, offset, count: part } of this.#encode(
+          index,
+          columns,
+          rows,
+          columns[0]?.length ?? count,
+          0,
+          count,
+        )) {
+          delta.addUnorderedBatch(
+            keys.writer.bytes,
+            keys.offsets,
+            part,
+            rowIds,
+            offset,
+            seq,
+            noNulls
+              ? undefined
+              : (k) => {
+                  const row = rows === null ? offset + k : (rows[offset + k] ?? 0);
+                  return this.#hasNullKey(index, columns, row);
+                },
+          );
+        }
+      } finally {
+        const added = delta.entryCount - first;
+        if (added > 0)
+          tx.undo.push({
+            kind: "delta",
+            statement: this.statement.ordinal,
+            delta,
+            entry: first,
+            count: added,
+          });
+      }
+    });
+  }
+
+  /** Finalizes `OrderedEntries` and unique-index duplicate checks after `CREATE INDEX` backfill. */
+  finishBackfill(index: IndexDef, memtable: Memtable): MaybePromise<void> {
+    if (this.statement.catalog.index(index.id)?.invalid === true) return undefined;
+    const delta = memtable.deltas.get(index.id);
+    if (delta === undefined || delta.entryCount === 0) return undefined;
+    delta.buildBulkOrder();
+    // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
+    if (index.unique && delta.entryCount > delta.keyCount) {
+      return this.#suspect(index, delta, 0, delta.entryCount);
+    }
+    return undefined;
   }
 
   #prepareKeyLimits(

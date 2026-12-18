@@ -483,3 +483,223 @@ async function readGroupRows(
     sourceIndex[row.slot] = k;
   });
 }
+
+const BACKFILL_CHUNK_ROWS = 4096;
+
+/**
+ * Sequentially scans every live row of `table`, reading ONLY the columns in `wanted` (every other
+ * column is a zero-copy constant placeholder). Opens durable `ChunkReader`s once per segment per
+ * indexed column, borrows in-memory chunks directly without copying, and yields contiguous
+ * `baseRowId` whenever a chunk has no deletions.
+ */
+export async function scanProjectedSegments(
+  table: TableSnapshotImpl,
+  wanted: ReadonlySet<number>,
+  readWithBudget: <T>(read: () => MaybePromise<T>) => MaybePromise<T>,
+  onChunk: (
+    vectors: readonly Vector[],
+    rows: Uint16Array | null,
+    rowIds: readonly number[] | number,
+    count: number,
+  ) => MaybePromise<void>,
+): Promise<void> {
+  const columns = table.columns;
+  const shared = table.snapshot.shared;
+  const budget = shared.budget;
+  const directories = directoryCacheFor(shared.space);
+  const wantedIndices: number[] = [];
+  for (let c = 0; c < columns.length; c++) {
+    const col = columns[c];
+    if (col !== undefined && wanted.has(col.id)) wantedIndices.push(c);
+  }
+  for (const segment of table.segments) {
+    if (segment.liveRowCount === 0) continue;
+    const deletions = await readWithBudget(() => segment.deletions());
+    const segFirstRowId = table.rowId(segment.index * 65_536);
+    if (segment.kind === "memory") {
+      const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+      if (memtable.published === null) {
+        const chunkCount = Math.ceil(segment.rowCount / MEMORY_CHUNK_ROWS);
+        const colMap = wantedIndices.map((c) => {
+          const column = need(columns[c]);
+          return memtable.schemaVersion === table.schemaVersion
+            ? c
+            : memtable.columns.findIndex((stored) => stored.id === column.id);
+        });
+        for (let chunk = 0; chunk < chunkCount; chunk++) {
+          const basePos = chunk * MEMORY_CHUNK_ROWS;
+          const chunkLen = Math.min(MEMORY_CHUNK_ROWS, segment.rowCount - basePos);
+          let deletedCount = 0;
+          if (deletions !== null) {
+            for (let p = 0; p < chunkLen; p++) {
+              if (deletions.isDeleted(basePos + p)) deletedCount++;
+            }
+          }
+          if (deletedCount === chunkLen) continue;
+          memtable.borrow(chunk, -1);
+          try {
+            const vectors: Vector[] = columns.map((column) => missingVector(column, chunkLen));
+            for (let wi = 0; wi < wantedIndices.length; wi++) {
+              const c = wantedIndices[wi] ?? 0;
+              const mc = colMap[wi] ?? -1;
+              if (mc < 0) continue;
+              const stored = memtable.chunks[mc]?.[chunk];
+              if (stored === undefined) throw new RangeError("A memtable row is missing");
+              vectors[c] = stored.view();
+            }
+            if (deletedCount === 0) {
+              const out = onChunk(vectors, null, segFirstRowId + basePos, chunkLen);
+              if (out instanceof Promise) await out;
+            } else {
+              const liveCount = chunkLen - deletedCount;
+              const liveRows = new Uint16Array(liveCount);
+              const liveIds = new Array<number>(liveCount);
+              let outIdx = 0;
+              for (let p = 0; p < chunkLen; p++) {
+                if (deletions?.isDeleted(basePos + p) === true) continue;
+                liveRows[outIdx] = p;
+                liveIds[outIdx] = segFirstRowId + basePos + p;
+                outIdx++;
+              }
+              const out = onChunk(vectors, liveRows, liveIds, liveCount);
+              if (out instanceof Promise) await out;
+            }
+          } finally {
+            memtable.unborrow(chunk);
+          }
+        }
+        continue;
+      }
+      const root = await readWithBudget(() =>
+        groupRootOf(need(memtable.published).groupRoot, budget),
+      );
+      await scanDurableGroup(
+        table,
+        root,
+        segment.rowCount,
+        segFirstRowId,
+        deletions,
+        wantedIndices,
+        directories,
+        readWithBudget,
+        onChunk,
+      );
+      continue;
+    }
+    const root = await readWithBudget(() => segment.root(budget));
+    await scanDurableGroup(
+      table,
+      root,
+      segment.rowCount,
+      segFirstRowId,
+      deletions,
+      wantedIndices,
+      directories,
+      readWithBudget,
+      onChunk,
+    );
+  }
+}
+
+async function scanDurableGroup(
+  table: TableSnapshotImpl,
+  root: import("../format/manifest.js").GroupRoot,
+  rowCount: number,
+  segFirstRowId: number,
+  deletions: import("../access/snapshot.js").DeletionVector | null,
+  wantedIndices: readonly number[],
+  directories: ReturnType<typeof directoryCacheFor>,
+  readWithBudget: <T>(read: () => MaybePromise<T>) => MaybePromise<T>,
+  onChunk: (
+    vectors: readonly Vector[],
+    rows: Uint16Array | null,
+    rowIds: readonly number[] | number,
+    count: number,
+  ) => MaybePromise<void>,
+): Promise<void> {
+  const columns = table.columns;
+  const shared = table.snapshot.shared;
+  const budget = shared.budget;
+  const readers: Array<{
+    readonly colIdx: number;
+    readonly column: (typeof columns)[number];
+    readonly stored: NonNullable<(typeof root.columns)[number]>;
+    readonly reader: ChunkReader;
+  }> = [];
+  try {
+    for (const colIdx of wantedIndices) {
+      const column = need(columns[colIdx]);
+      const stored = root.columns.find((chunk) => chunk.columnId === column.id);
+      if (stored === undefined) continue;
+      const reader = await readWithBudget(() =>
+        ChunkReader.open(shared.space, stored, {
+          budget,
+          ...(directories === undefined ? {} : { directories }),
+        }),
+      );
+      readers.push({ colIdx, column, stored, reader });
+    }
+    for (let from = 0; from < rowCount; from += BACKFILL_CHUNK_ROWS) {
+      const end = Math.min(rowCount, from + BACKFILL_CHUNK_ROWS);
+      const span = end - from;
+      let deletedCount = 0;
+      if (deletions !== null) {
+        for (let p = from; p < end; p++) if (deletions.isDeleted(p)) deletedCount++;
+      }
+      if (deletedCount === span) continue;
+      const liveCount = span - deletedCount;
+      const positions = new Int32Array(liveCount);
+      let rowIds: number | number[];
+      if (deletedCount === 0) {
+        for (let k = 0; k < liveCount; k++) positions[k] = from + k;
+        rowIds = segFirstRowId + from;
+      } else {
+        const ids = new Array<number>(liveCount);
+        let k = 0;
+        for (let p = from; p < end; p++) {
+          if (deletions?.isDeleted(p) === true) continue;
+          positions[k] = p;
+          ids[k] = segFirstRowId + p;
+          k++;
+        }
+        rowIds = ids;
+      }
+      const vectors: Vector[] = columns.map((column) => missingVector(column, liveCount));
+      for (const entry of readers) {
+        const { colIdx, column, stored, reader } = entry;
+        await readWithBudget(() => reader.load(reader.pagesForRows(positions)));
+        await readWithBudget(() => reader.loadValuesOf(positions));
+        const bytes = reader.gatherBytes(positions);
+        const decimalInt128 = column.type.kind === "decimal" && reader.needsInt128;
+        const decimalSpecials = column.type.kind === "decimal" && reader.hasDecimalSpecials;
+        const targetData: VectorData =
+          column.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
+            ? {
+                layout: "decimal",
+                scale: column.type.scale === null ? null : Math.max(0, column.type.scale),
+                scales: column.type.scale === null ? new Uint16Array(liveCount) : null,
+                coefficients: decimalInt128
+                  ? { repr: "int128", limbs: new Uint32Array(liveCount * 4) }
+                  : { repr: "int64", values: new BigInt64Array(liveCount) },
+                specials: decimalSpecials ? new Uint8Array(liveCount) : null,
+              }
+            : allocateData(column.type, liveCount, bytes, "int64");
+        const target: FlatVector = {
+          form: "flat",
+          type: column.type,
+          length: 0,
+          validity:
+            stored.statistics.nullCount === 0 ? null : new Uint32Array(Math.ceil(liveCount / 32)),
+          data: targetData,
+        };
+        reader.gather(positions, target, 0);
+        target.length = liveCount;
+        vectors[colIdx] = target;
+      }
+      const out = onChunk(vectors, null, rowIds, liveCount);
+      if (out instanceof Promise) await out;
+    }
+  } finally {
+    for (const entry of readers) entry.reader.close();
+  }
+}

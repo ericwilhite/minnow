@@ -2936,6 +2936,198 @@ function resolveBatchReturning(
   return { exprs, output, columns };
 }
 
+const BATCH_KEY_LOOKUP_MAX = 8;
+const BATCH_UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function isBatchLookupKeyType(type: PhysicalType): boolean {
+  switch (type.kind) {
+    case "bool":
+    case "int32":
+    case "int64":
+    case "float32":
+    case "float64":
+    case "decimal":
+    case "date":
+    case "time":
+    case "timestamp":
+    case "text":
+    case "bytes":
+    case "uuid":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function wireColumnLiteral(
+  col: WireInputColumn,
+  row: number,
+  def: ColumnDef,
+): ScalarExpr | null | "fallback" {
+  const type = def.type;
+  if (col.kind === "values") {
+    const value = col.values[row];
+    if (value === null || value === undefined) return null;
+    if (
+      (type.kind === "float64" || type.kind === "float32") &&
+      typeof value === "number" &&
+      Number.isNaN(value)
+    )
+      return "fallback";
+    try {
+      const bound = bindParameter(type, value, 0, LITERAL_BIND_CHARGE);
+      return { op: "literal", value: bound, type };
+    } catch {
+      return "fallback";
+    }
+  }
+  if (col.validity !== null && ((col.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+    return null;
+  }
+  if (col.kind === "i32" && type.kind === "int32" && type.bits === 32) {
+    const value = col.values[row] ?? 0;
+    return {
+      op: "literal",
+      value: {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "i32", values: Int32Array.of(value) },
+      },
+      type,
+    };
+  }
+  if (col.kind === "i64" && type.kind === "int64") {
+    const value = col.values[row] ?? 0n;
+    return {
+      op: "literal",
+      value: {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "int64", values: { repr: "int64", values: BigInt64Array.of(value) } },
+      },
+      type,
+    };
+  }
+  if (col.kind === "utf8" && type.kind === "text" && type.maxLength === undefined && !type.fixed) {
+    const start = col.offsets[row] ?? 0;
+    const end = col.offsets[row + 1] ?? start;
+    return {
+      op: "literal",
+      value: {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: {
+          layout: "varlen",
+          bytes: col.bytes.slice(start, end),
+          offsets: Int32Array.of(0, end - start),
+        },
+      },
+      type,
+    };
+  }
+  let raw: WireValue;
+  switch (col.kind) {
+    case "bool":
+      raw = (col.values[row] ?? 0) !== 0;
+      break;
+    case "i32":
+      raw = col.values[row] ?? 0;
+      break;
+    case "f64": {
+      const value = col.values[row] ?? 0;
+      if ((type.kind === "float64" || type.kind === "float32") && Number.isNaN(value))
+        return "fallback";
+      raw = value;
+      break;
+    }
+    case "date_ms":
+      raw = new Date(col.values[row] ?? 0);
+      break;
+    case "i64":
+      raw = col.values[row] ?? 0n;
+      break;
+    case "utf8": {
+      const start = col.offsets[row] ?? 0;
+      const end = col.offsets[row + 1] ?? start;
+      raw = BATCH_UTF8_DECODER.decode(col.bytes.subarray(start, end));
+      break;
+    }
+  }
+  try {
+    const bound = bindParameter(type, raw, 0, LITERAL_BIND_CHARGE);
+    return { op: "literal", value: bound, type };
+  } catch {
+    return "fallback";
+  }
+}
+
+function extractBatchKeyLookupTuples(
+  input: BatchWritePayload,
+  primary: TableDef["indexes"][number],
+  pkDefs: readonly ColumnDef[],
+  pkInputPositions: readonly number[],
+): ScalarExpr[][] | null {
+  if (input.rowCount <= 0 || input.rowCount > BATCH_KEY_LOOKUP_MAX || primary.invalid === true)
+    return null;
+  for (const def of pkDefs) if (!isBatchLookupKeyType(def.type)) return null;
+
+  const tuples: ScalarExpr[][] = [];
+  const singleCol = pkDefs.length === 1;
+  const singleColData = singleCol ? input.columns[pkInputPositions[0] ?? 0] : undefined;
+  const seenI32 =
+    singleCol && singleColData?.kind === "i32" && pkDefs[0]?.type.kind === "int32"
+      ? new Set<number>()
+      : null;
+  const seenI64 =
+    singleCol && singleColData?.kind === "i64" && pkDefs[0]?.type.kind === "int64"
+      ? new Set<bigint>()
+      : null;
+
+  for (let row = 0; row < input.rowCount; row++) {
+    if (seenI32 !== null && singleColData?.kind === "i32") {
+      if (
+        singleColData.validity !== null &&
+        ((singleColData.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0
+      )
+        continue;
+      const v = singleColData.values[row] ?? 0;
+      if (seenI32.has(v)) continue;
+      seenI32.add(v);
+    } else if (seenI64 !== null && singleColData?.kind === "i64") {
+      if (
+        singleColData.validity !== null &&
+        ((singleColData.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0
+      )
+        continue;
+      const v = singleColData.values[row] ?? 0n;
+      if (seenI64.has(v)) continue;
+      seenI64.add(v);
+    }
+    const tuple: ScalarExpr[] = [];
+    let hasNull = false;
+    for (let i = 0; i < pkDefs.length; i++) {
+      const col = input.columns[pkInputPositions[i] ?? 0];
+      const def = pkDefs[i];
+      if (col === undefined || def === undefined) return null;
+      const lit = wireColumnLiteral(col, row, def);
+      if (lit === "fallback") return null;
+      if (lit === null) {
+        hasNull = true;
+        break;
+      }
+      tuple.push(lit);
+    }
+    if (!hasNull) tuples.push(tuple);
+  }
+  return tuples;
+}
+
 function buildKeyedBatchModify(
   input: BatchWritePayload,
   table: TableDef,
@@ -3055,59 +3247,121 @@ function buildKeyedBatchModify(
     return pos;
   });
 
-  const targetScan: Rel = {
-    op: "scan",
-    id: 1,
-    tableId: table.id,
-    columns: scanCols.map((def) => def.id),
-    filter: null,
-    runtimeFilters: [],
-    emitLocator: true,
-    output: [
-      ...scanCols.map((def) => ({ name: def.name, type: def.type, nullable: def.nullable })),
-      locatorCol,
-    ],
-  };
+  const targetOutput: OutputColumn[] = [
+    ...scanCols.map((def) => ({ name: def.name, type: def.type, nullable: def.nullable })),
+    locatorCol,
+  ];
+  const lookupKeys = extractBatchKeyLookupTuples(input, primary, pkDefs, pkInputPositions);
+  const targetScan: Rel =
+    lookupKeys === null
+      ? {
+          op: "scan",
+          id: 1,
+          tableId: table.id,
+          columns: scanCols.map((def) => def.id),
+          filter: null,
+          runtimeFilters: [],
+          emitLocator: true,
+          output: targetOutput,
+        }
+      : lookupKeys.length === 0
+        ? {
+            op: "values",
+            id: 1,
+            rows: [],
+            output: targetOutput,
+          }
+        : {
+            op: "keyLookup",
+            id: 1,
+            tableId: table.id,
+            indexId: primary.id,
+            keys: lookupKeys,
+            columns: scanCols.map((def) => def.id),
+            emitLocator: true,
+            output: targetOutput,
+          };
 
-  const inputRel: Rel = {
-    op: "input",
-    id: 2,
-    output: targets.map((def) => ({ name: def.name, type: def.type, nullable: true })),
-  };
+  let joinSource: Rel;
+  let leftWidth: number;
+  let directUpdateExprs: ScalarExpr[] | null = null;
+  if (input.rowCount === 1 && lookupKeys !== null) {
+    if (op === "delete") {
+      directUpdateExprs = [];
+    } else {
+      const exprs: ScalarExpr[] = [];
+      let ok = true;
+      for (const def of nonPkTargets) {
+        const inputPos = targets.indexOf(def);
+        const col = input.columns[inputPos];
+        if (col === undefined) {
+          ok = false;
+          break;
+        }
+        const lit = wireColumnLiteral(col, 0, def);
+        if (lit === "fallback") {
+          ok = false;
+          break;
+        }
+        exprs.push(lit ?? nullLiteral(def.type));
+      }
+      if (ok) directUpdateExprs = exprs;
+    }
+  }
 
-  const joinRel: Rel = {
-    op: "join",
-    id: 3,
-    kind: "inner",
-    algorithm: "hash",
-    left: targetScan,
-    right: inputRel,
-    leftKeys: pkDefs.map((def, i) => ({
-      op: "column",
-      index: pkScanPositions[i] ?? 0,
-      type: def.type,
-    })),
-    rightKeys: pkDefs.map((def, i) => ({
-      op: "column",
-      index: pkInputPositions[i] ?? 0,
-      type: def.type,
-    })),
-    nullSafe: pkDefs.map(() => false),
-    residual: null,
-    publishes: [],
-    output: [...targetScan.output, ...inputRel.output],
-  };
+  if (directUpdateExprs !== null) {
+    joinSource = targetScan;
+    leftWidth = targetScan.output.length;
+  } else {
+    const inputRel: Rel = {
+      op: "input",
+      id: 2,
+      output: targets.map((def) => ({ name: def.name, type: def.type, nullable: true })),
+    };
 
-  const leftWidth = targetScan.output.length;
+    joinSource = {
+      op: "join",
+      id: 3,
+      kind: "inner",
+      algorithm: "hash",
+      left: targetScan,
+      right: inputRel,
+      leftKeys: pkDefs.map((def, i) => ({
+        op: "column",
+        index: pkScanPositions[i] ?? 0,
+        type: def.type,
+      })),
+      rightKeys: pkDefs.map((def, i) => ({
+        op: "column",
+        index: pkInputPositions[i] ?? 0,
+        type: def.type,
+      })),
+      nullSafe: pkDefs.map(() => false),
+      residual: null,
+      publishes: [],
+      output: [...targetScan.output, ...inputRel.output],
+    };
+    leftWidth = targetScan.output.length;
+  }
+
   const locatorIndex = leftWidth - 1;
   const projectExprs: ScalarExpr[] = [{ op: "column", index: locatorIndex, type: locatorType }];
   const projectOutput: OutputColumn[] = [locatorCol];
 
   const assignedDefs: ColumnDef[] = [];
   if (op === "update") {
-    for (const def of nonPkTargets) {
-      const inputPos = targets.indexOf(def);
-      projectExprs.push({ op: "column", index: leftWidth + inputPos, type: def.type });
+    for (let i = 0; i < nonPkTargets.length; i++) {
+      const def = nonPkTargets[i];
+      if (def === undefined) continue;
+      if (directUpdateExprs !== null) {
+        const expr = directUpdateExprs[i];
+        if (expr === undefined)
+          throw new PlanningError("Missing direct update expression", "XX000");
+        projectExprs.push(expr);
+      } else {
+        const inputPos = targets.indexOf(def);
+        projectExprs.push({ op: "column", index: leftWidth + inputPos, type: def.type });
+      }
       projectOutput.push({ name: def.name, type: def.type, nullable: true });
       assignedDefs.push(def);
     }
@@ -3128,7 +3382,7 @@ function buildKeyedBatchModify(
   const projectRel: Rel = {
     op: "project",
     id: 4,
-    input: joinRel,
+    input: joinSource,
     exprs: projectExprs,
     output: projectOutput,
   };

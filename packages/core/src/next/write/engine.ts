@@ -5609,6 +5609,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async begin(options: BeginOptions = {}): Promise<TransactionImpl> {
+    if (this.#drainingClose) throw new WritePathClosedError();
     this.#check();
     // A new transaction holds nothing yet: past continuous writers, a waiting new admission may
     // close the turnstile (bounded fairness, GOVERNOR-WAIT-POLICY).
@@ -7690,8 +7691,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#closing ??= this.#closeNow().finally(() => this.#ownerClaim?.release()));
   }
 
+  #drainingClose = false;
+
   async #closeNow(): Promise<void> {
     if (this.#closed) return;
+    // If a log recycle is already running or due (`>= logRecycleBytes`) on an idle, healthy
+    // database (no open/queued writer), let it finish before marking closed so reopen avoids
+    // replaying an oversized WAL and restarting the same multi-table recycle on top of queries.
+    const isHealthy = (): boolean => this.failure === null;
+    if (this.#holder === null && isHealthy() && this.#queue.length === 0) {
+      this.#drainingClose = true;
+      if (this.#commitRuns.size > 0) await Promise.allSettled(this.#commitRuns);
+      if (
+        isHealthy() &&
+        (this.#recycling !== null || this.#appender.end >= this.#logRecycleBytes)
+      ) {
+        if (this.#recycling === null) this.#maybeRecycle();
+        await this.#recycling;
+      }
+    }
     this.#closed = true;
     this.#unregisterLifetime?.();
     this.#unregisterLifetime = null;
@@ -8417,6 +8435,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }> = [];
 
       for (const plan of plans) {
+        if (taskClock.due()) {
+          await yieldTask();
+          this.#check();
+        }
         const { state, set, through, historical } = plan;
         let def: TableDef = plan.def;
         // DROP changes the current schema, not the older catalog selected for this root. The

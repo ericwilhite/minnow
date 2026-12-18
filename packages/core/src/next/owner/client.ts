@@ -408,6 +408,21 @@ function makeResult(
   };
 }
 
+const WINDOW_PRIORITY_HEADROOM = 64;
+
+interface WindowWaiter {
+  readonly body: Body;
+  readonly options: ProtocolCallOptions;
+  readonly signal: AbortSignal | undefined;
+  readonly transfer: Transferable[] | null;
+  readonly priority: boolean;
+  readonly resolve: (result: ClientResult) => void;
+  readonly reject: (error: unknown) => void;
+  readonly retire: () => void;
+  readonly onPromoted: (task: ProtocolTask) => void;
+  cleanup: (() => void) | null;
+}
+
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
@@ -443,6 +458,7 @@ export class ProtocolClient {
   #livenessWaiter: Pending | null = null;
   #cursors = 0;
   readonly #pending = new Map<number, Pending>();
+  readonly #windowWaiters: WindowWaiter[] = [];
   readonly #live = new Set<ClientLiveState>();
   readonly #liveBySeq = new Map<number, ClientLiveState>();
   readonly #session0 = { transaction: "idle" as TransactionState, unresolvedControl: 0 };
@@ -524,9 +540,9 @@ export class ProtocolClient {
     this.#errors = errors;
   }
 
-  /** Requests sent and not yet answered. */
+  /** Requests sent and not yet answered (including those queued behind a full sequence window). */
   get pendingCount(): number {
-    return this.#pending.size;
+    return this.#pending.size + this.#windowWaiters.length;
   }
 
   /** Retained transaction-state entries (ordinary diagnostics, not live subscriptions). */
@@ -798,6 +814,7 @@ export class ProtocolClient {
       if (live.closed || pendingLiveSeqs.has(live.seq)) continue;
       this.#liveError(live, formatted(new OwnerUnreachableError(detail, { effect: "none" })));
     }
+    this.#rejectWindowWaiters(formatted(new OwnerUnreachableError(detail, { effect: "none" })));
   }
 
   /** Whether the client gave up (`giveUp`) and has not connected since. */
@@ -850,6 +867,7 @@ export class ProtocolClient {
         this.#fail(pending, error);
       }
     }
+    this.#rejectWindowWaiters(error);
     this.#takeReleases();
     const port = this.#port;
     this.#port = null;
@@ -965,6 +983,7 @@ export class ProtocolClient {
           : formatted(new ClientClosedError()),
       );
     }
+    this.#rejectWindowWaiters(formatted(new ClientClosedError()));
     this.#sessions.clear();
     this.#retiredSessions.clear();
     this.#lostCauses.clear();
@@ -1681,6 +1700,27 @@ export class ProtocolClient {
     // session stays lost until the owner's reply confirms it.
     if (session !== null && this.#isLost(session) && kind !== "rollback")
       return this.#refuse(new SessionLostError("transaction", undefined, "none"), cursor);
+    const maxOutstanding = this.#sequencer.maxOutstanding;
+    const totalInFlight = this.#pending.size + this.#windowWaiters.length;
+    if (totalInFlight >= maxOutstanding)
+      return this.#refuse(new RangeError("Outstanding request window is full"), cursor);
+    const blocking = this.#pending.get(this.#sequencer.resolvedThrough + 1);
+    const cursorBlocked = blocking !== undefined && blocking.cursor !== null;
+    const priority =
+      cursor !== null ||
+      body.t === "subscribe" ||
+      (session !== null && session > 0 && body.t !== "begin") ||
+      kind === "rollback" ||
+      kind === "commit";
+    const needsWindowWait =
+      !this.#sequencer.canIssue ||
+      (!priority && !cursorBlocked && this.#sequencer.remainingWindow <= WINDOW_PRIORITY_HEADROOM);
+    if (needsWindowWait) {
+      if (!this.#sequencer.canIssue && (cursorBlocked || cursor !== null || body.t === "subscribe"))
+        return this.#refuse(new RangeError("Outstanding request window is full"), cursor);
+      if (cursor === null && body.t !== "subscribe")
+        return this.#enqueueWindowWaiter(body, options, signal, transfer, priority);
+    }
     const seq = this.#sequencer.issue();
     if (seq === null)
       return this.#refuse(new RangeError("Outstanding request window is full"), cursor);
@@ -1976,8 +2016,130 @@ export class ProtocolClient {
     this.#sequencer.resolve(seq);
     if (pending.control && pending.session === 0) this.#session0.unresolvedControl--;
     pending.retire();
+    if (!this.#closed) this.#drainWindowWaiters();
     if (unblocked && !this.#closed) this.#pump();
     queueMicrotask(() => this.onActivity?.());
+  }
+
+  /**
+   * Queues a non-cursor, non-subscribe request locally while an earlier server-bound request pins
+   * `resolvedThrough` near `MAX_OUTSTANDING_REQUESTS` (sequence.ts "Rules": beyond the window, the
+   * client queues locally). Reserving `WINDOW_PRIORITY_HEADROOM` slots prevents fast standalone
+   * reads from starving an open transaction's statements, COMMIT, or ROLLBACK.
+   */
+  #enqueueWindowWaiter(
+    body: Body,
+    options: ProtocolCallOptions,
+    signal: AbortSignal | undefined,
+    transfer: Transferable[] | null,
+    priority: boolean,
+  ): ProtocolTask {
+    let resolve: (result: ClientResult) => void = () => undefined;
+    let reject: (error: unknown) => void = () => undefined;
+    const promise = new Promise<ClientResult>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    let retire: () => void = () => undefined;
+    const retired = new Promise<void>((res) => {
+      retire = res;
+    });
+    let promoted: ProtocolTask | null = null;
+    const waiter: WindowWaiter = {
+      body,
+      options,
+      signal,
+      transfer,
+      priority,
+      resolve,
+      reject,
+      retire,
+      onPromoted: (task) => {
+        promoted = task;
+      },
+      cleanup: null,
+    };
+    if (signal !== undefined) {
+      const onAbort = () => {
+        const at = this.#windowWaiters.indexOf(waiter);
+        if (at < 0) return;
+        this.#windowWaiters.splice(at, 1);
+        waiter.cleanup?.();
+        waiter.cleanup = null;
+        waiter.retire();
+        waiter.reject(signal.reason);
+        queueMicrotask(() => this.onActivity?.());
+      };
+      ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
+      waiter.cleanup = () => {
+        ownedOrNone(signal)?.removeEventListener("abort", onAbort);
+      };
+    }
+    this.#windowWaiters.push(waiter);
+    this.onActivity?.();
+    return {
+      get seq() {
+        return promoted === null ? -1 : promoted.seq;
+      },
+      promise,
+      retired,
+      sent: () => (promoted === null ? false : promoted.sent()),
+    };
+  }
+
+  #rejectWindowWaiters(error: Error): void {
+    if (this.#windowWaiters.length === 0) return;
+    const waiters = this.#windowWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter.cleanup?.();
+      waiter.cleanup = null;
+      waiter.retire();
+      waiter.reject(error);
+    }
+  }
+
+  #drainWindowWaiters(): void {
+    if (this.#windowWaiters.length === 0) return;
+    while (this.#windowWaiters.length > 0) {
+      const blocking = this.#pending.get(this.#sequencer.resolvedThrough + 1);
+      const cursorBlocked = blocking !== undefined && blocking.cursor !== null;
+      let idx = this.#windowWaiters.findIndex(
+        (w) =>
+          w.priority &&
+          this.#sequencer.canIssue &&
+          (!cursorBlocked || this.#sequencer.remainingWindow > 0),
+      );
+      if (idx < 0) {
+        idx = this.#windowWaiters.findIndex(
+          (w) =>
+            !w.priority &&
+            this.#sequencer.canIssue &&
+            (cursorBlocked || this.#sequencer.remainingWindow > WINDOW_PRIORITY_HEADROOM),
+        );
+      }
+      if (idx < 0) {
+        // If an open user cursor now sits at the head of a completely full window, waiting would
+        // deadlock the caller: reject queued waiters with the same full-window RangeError.
+        if (!this.#sequencer.canIssue && cursorBlocked) {
+          this.#rejectWindowWaiters(
+            formatted(new RangeError("Outstanding request window is full")),
+          );
+        }
+        return;
+      }
+      const [waiter] = this.#windowWaiters.splice(idx, 1);
+      if (waiter === undefined) return;
+      waiter.cleanup?.();
+      waiter.cleanup = null;
+      const opts: ProtocolCallOptions =
+        waiter.transfer === null
+          ? waiter.options
+          : { ...waiter.options, transfer: waiter.transfer };
+      const task = this.#request(waiter.body, null, opts);
+      waiter.onPromoted(task);
+      task.promise.then(waiter.resolve, waiter.reject);
+      void task.retired.then(waiter.retire);
+    }
   }
 
   /** No frame payload or dictionary survives a caller's unknown outcome. */
@@ -2090,6 +2252,7 @@ export class ProtocolClient {
     this.#welcome?.reject(error);
     this.#welcome = null;
     for (const pending of [...this.#pending.values()]) this.#fail(pending, error);
+    this.#rejectWindowWaiters(error);
     this.#takeReleases();
     const port = this.#port;
     this.#port = null;

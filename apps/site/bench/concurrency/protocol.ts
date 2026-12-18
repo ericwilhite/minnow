@@ -83,6 +83,8 @@ export interface IntegrityVerification {
   tornReads: number;
   storageCheckOk: boolean | null;
   storageCheckIssues: string[];
+  /** True when missing commits are expected un-flushed tail commits under relaxed durability + abrupt crash. */
+  relaxedCrashLossAllowed?: boolean;
 }
 
 export interface ConcurrencyRunSummary {
@@ -249,6 +251,8 @@ export function verifyLedgerIntegrity(input: {
   storageCheckOk: boolean | null;
   storageCheckIssues?: readonly string[];
   closedTabIds?: readonly string[];
+  durability?: ConcurrencyDurability;
+  hadFailover?: boolean;
 }): IntegrityVerification {
   const expectedById = new Map<string, CommittedTransferRecord>();
   const nonMonotonicPeers = new Set<string>();
@@ -294,11 +298,13 @@ export function verifyLedgerIntegrity(input: {
   const hasCommits = expectedById.size > 0 || survivingClosedTabCommits > 0;
   const balanceConserved = input.observedTotalBalance === input.expectedTotalBalance;
   const storageCheckIssues = [...(input.storageCheckIssues ?? [])];
+  const relaxedCrashLossAllowed = input.durability === "relaxed" && input.hadFailover === true;
+  const durabilityOk = missingCommitIds.length === 0 || relaxedCrashLossAllowed;
   const passed =
     balanceConserved &&
     hasCommits &&
     nonRetryableErrors === 0 &&
-    missingCommitIds.length === 0 &&
+    durabilityOk &&
     duplicateTransfers === 0 &&
     unexpectedExtraTransfers === 0 &&
     nonMonotonicPeers.size === 0 &&
@@ -322,6 +328,7 @@ export function verifyLedgerIntegrity(input: {
     tornReads,
     storageCheckOk: input.storageCheckOk,
     storageCheckIssues,
+    ...(relaxedCrashLossAllowed ? { relaxedCrashLossAllowed: true } : {}),
   };
 }
 

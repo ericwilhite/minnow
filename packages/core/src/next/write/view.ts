@@ -9,6 +9,7 @@ import type { TaskWork } from "../task.js";
 import { ParseBudgetError, decodeGroupRoot } from "../format/manifest-codec.js";
 import { compareRunBound, runOutsideKeys } from "./run-bounds.js";
 import { hashKey } from "./key-hashes.js";
+import { xxHash32 } from "../hash/xxhash32.js";
 import { GroupRead } from "../page/group-read.js";
 import { MemoryReads } from "./memory-read.js";
 import { missingScalar, missingVector } from "./missing-value.js";
@@ -32,6 +33,8 @@ import {
   type ProbeResume,
 } from "../access/key-index.js";
 import {
+  MAX_STATEMENTS,
+  PENDING_BASE,
   PUBLISHED_RECIPE_BYTES,
   SnapshotReleasedError,
   UnknownTableError,
@@ -114,14 +117,64 @@ export class BitDeletions implements DeletionVector {
   }
 
   liveRows(from: number, length: number, input: Selection | null, out: Selection): void {
+    const bits = this.bits;
+    const outRows = out.rows;
     let count = 0;
-    const total = input === null ? length : input.count;
-    for (let k = 0; k < total; k++) {
-      const row = input === null ? k : (input.rows[k] ?? 0);
-      if (!this.isDeleted(from + row)) out.rows[count++] = row;
+    if (input !== null) {
+      const inRows = input.rows;
+      const total = input.count;
+      for (let k = 0; k < total; k++) {
+        const row = inRows[k] ?? 0;
+        const pos = from + row;
+        if (((bits[pos >>> 5] ?? 0) & (1 << (pos & 31))) === 0) outRows[count++] = row;
+      }
+      out.count = count;
+      return;
+    }
+    let k = 0;
+    const startBit = from & 31;
+    if (startBit !== 0) {
+      const prefix = Math.min(length, 32 - startBit);
+      const word = bits[from >>> 5] ?? 0;
+      if (word === 0) {
+        for (; k < prefix; k++) outRows[count++] = k;
+      } else if ((word | 0) !== -1) {
+        for (; k < prefix; k++) if ((word & (1 << (startBit + k))) === 0) outRows[count++] = k;
+      } else {
+        k = prefix;
+      }
+    }
+    while (k + 32 <= length) {
+      const word = bits[(from + k) >>> 5] ?? 0;
+      if (word === 0) {
+        for (let b = 0; b < 32; b++) outRows[count++] = k + b;
+      } else if ((word | 0) !== -1) {
+        let live = ~word;
+        while (live !== 0) {
+          const lsb = live & -live;
+          outRows[count++] = k + (31 - Math.clz32(lsb));
+          live ^= lsb;
+        }
+      }
+      k += 32;
+    }
+    if (k < length) {
+      const word = bits[(from + k) >>> 5] ?? 0;
+      const rem = length - k;
+      if (word === 0) {
+        for (let b = 0; b < rem; b++) outRows[count++] = k + b;
+      } else if ((word | 0) !== -1) {
+        for (let b = 0; b < rem; b++) if ((word & (1 << b)) === 0) outRows[count++] = k + b;
+      }
     }
     out.count = count;
   }
+}
+
+function popcount32(x: number): number {
+  let v = x - ((x >>> 1) & 0x55555555);
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
 }
 
 function deletionVector(
@@ -130,14 +183,21 @@ function deletionVector(
   positions: readonly number[],
 ): BitDeletions | null {
   if (base === null && positions.length === 0) return null;
-  const bits = new Uint32Array(Math.ceil(rows / 32));
-  if (base !== null) bits.set(base.subarray(0, bits.length));
-  for (const position of positions)
+  const wordCount = Math.ceil(rows / 32);
+  const bits = new Uint32Array(wordCount);
+  if (base !== null) bits.set(base.subarray(0, wordCount));
+  for (const position of positions) {
     if (position < rows)
       bits[position >>> 5] = (bits[position >>> 5] ?? 0) | (1 << (position & 31));
+  }
+  const rem = rows & 31;
+  if (rem !== 0 && wordCount > 0)
+    bits[wordCount - 1] = (bits[wordCount - 1] ?? 0) & ((1 << rem) - 1);
   let count = 0;
-  for (let position = 0; position < rows; position++)
-    if (((bits[position >>> 5] ?? 0) & (1 << (position & 31))) !== 0) count += 1;
+  for (let w = 0; w < wordCount; w++) {
+    const word = bits[w] ?? 0;
+    if (word !== 0) count += popcount32(word);
+  }
   return count === 0 ? null : new BitDeletions(bits, count);
 }
 
@@ -154,12 +214,11 @@ function missingStatistics(column: ColumnDef | undefined, rows: number): ColumnS
 
 /** Count without allocating a deletion-position array during table totals. */
 function groupDeletedCount(view: TableView, groupId: number, bound: number): number {
-  let count = 0;
-  for (const seq of view.groupDeletes.byGroup.get(groupId)?.values() ?? [])
-    if (seq > view.foldedThrough && seq <= bound) count++;
-  for (const seq of view.groupSources.get(groupId)?.deletions.values() ?? [])
-    if (seq > view.foldedThrough && seq <= bound) count++;
-  return count;
+  const after = view.foldedThrough;
+  return (
+    (view.groupDeletes.byGroup.get(groupId)?.countBetween(after, bound) ?? 0) +
+    (view.groupSources.get(groupId)?.deletions.countBetween(after, bound) ?? 0)
+  );
 }
 
 class GroupSegmentImpl implements GroupSegment {
@@ -549,17 +608,17 @@ class MemorySegmentImpl implements MemorySegment {
   get liveRowCount(): number {
     this.view.snapshot.checkRead();
     return (
-      this.rowCount - this.memtable.deletedUnder(this.view.snapshot.bound, this.rowCount).length
+      this.rowCount - this.memtable.deletions.countUnder(this.view.snapshot.bound, this.rowCount)
     );
   }
 
   deletions(): DeletionVector | null {
     this.view.snapshot.checkRead();
-    return deletionVector(
-      this.rowCount,
-      null,
-      this.memtable.deletedUnder(this.view.snapshot.bound, this.rowCount),
-    );
+    const bound = this.view.snapshot.bound;
+    if (this.memtable.deletions.countUnder(bound, this.rowCount) === 0) return null;
+    const bits = new Uint32Array(Math.ceil(this.rowCount / 32));
+    const count = this.memtable.deletions.fillBitsUnder(bits, this.rowCount, bound);
+    return count === 0 ? null : new BitDeletions(bits, count);
   }
 
   statistics(): ColumnStatistics | null {
@@ -1151,9 +1210,7 @@ export class TableSnapshotImpl implements TableSnapshot {
         groupDeletedCount(this.tableView, groups.groupId(position), this.snapshot.bound);
     for (const memtable of this.tableView.memtables) {
       const rows = memtable.visibleRows(this.snapshot.bound);
-      total += rows;
-      for (const [position, seq] of memtable.deletions)
-        if (position < rows && seq <= this.snapshot.bound) total--;
+      total += rows - memtable.deletions.countUnder(this.snapshot.bound, rows);
     }
     return total;
   }
@@ -1717,12 +1774,16 @@ export class ViewIndex implements IndexReader {
     if (delta === undefined) return false;
     const keySlot = delta.find(bytes, start, end, this.#hashes.first);
     if (keySlot < 0) return false;
-    for (let entry = delta.head(keySlot); entry >= 0; entry = delta.nextEntry(entry))
-      if (delta.isTombstone(entry) && delta.seq(entry) <= bound) this.#dead.add(delta.rowId(entry));
+    // Entries on a key's chain are linked newest-first, and every tombstone follows its put, so a
+    // single newest-first walk encounters each rowId's tombstone before its put.
     let added = false;
     for (let entry = delta.head(keySlot); entry >= 0; entry = delta.nextEntry(entry)) {
-      if (delta.isTombstone(entry) || delta.seq(entry) > bound) continue;
+      if (delta.seq(entry) > bound) continue;
       const rowId = delta.rowId(entry);
+      if (delta.isTombstone(entry)) {
+        this.#dead.add(rowId);
+        continue;
+      }
       if (this.#deadRows?.has(rowId) === true) continue;
       this.#hit(rowId);
       added = true;
@@ -1864,7 +1925,89 @@ export class ViewIndex implements IndexReader {
   planProbe(key: Uint8Array): IndexRangePlan {
     this.table.snapshot.check();
     if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
+    if (
+      this.def.unique &&
+      this.def.columnIds.length === 1 &&
+      key.length > 0 &&
+      this.table.snapshot.bound < PENDING_BASE + MAX_STATEMENTS
+    ) {
+      const hit = this.#probeUniqueResident(key);
+      if (hit !== undefined) return this.#singleProbePlan(hit);
+    }
     return planIndexRange(this, prefixRange(key), "asc");
+  }
+
+  /**
+   * O(1) resident hash probe for a 1-column unique index under a non-`readOwn` bound:
+   * - `number`: live `rowId` found in a resident memtable delta (unique, so no older layer can add one)
+   * - `null`: confirmed absent (all layers are resident memtables with no durable/staged runs)
+   * - `undefined`: durable, published, or staged runs may hold the key; fall back to `planIndexRange`.
+   */
+  #probeUniqueResident(key: Uint8Array): number | null | undefined {
+    const bound = this.table.snapshot.bound;
+    const memtables = this.table.tableView.memtables;
+    const hash = xxHash32(key, 0, 0, key.length) | 0;
+    let dead: Set<number> | null = null;
+    for (let m = memtables.length - 1; m >= 0; m--) {
+      const memtable = need(memtables[m]);
+      if (memtable.published !== null && memtable.deltasDropped) return undefined;
+      const delta = memtable.deltas.get(this.def.id);
+      if (delta !== undefined) {
+        const keySlot = delta.find(key, 0, key.length, hash);
+        if (keySlot >= 0) {
+          for (let entry = delta.head(keySlot); entry >= 0; entry = delta.nextEntry(entry)) {
+            if (delta.seq(entry) > bound) continue;
+            const rowId = delta.rowId(entry);
+            if (delta.isTombstone(entry)) {
+              (dead ??= new Set()).add(rowId);
+              continue;
+            }
+            if (!dead?.has(rowId)) return rowId;
+          }
+        }
+      }
+      if (memtable.staged !== null) return undefined;
+    }
+    const runs = this.table.tableView.runs.get(this.def.id);
+    return runs === undefined || runs.length === 0 ? null : undefined;
+  }
+
+  #singleProbePlan(rowId: number | null): IndexRangePlan {
+    const table = this.table;
+    return {
+      minimumBytes: 0,
+      open: ({ signal }): IndexCursor => {
+        table.snapshot.checkRead();
+        if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        let remaining = rowId !== null;
+        let closed = false;
+        return {
+          next(out: Float64Array): number {
+            if (closed) return 0;
+            table.snapshot.checkRead();
+            if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+            if (!remaining || rowId === null || out.length === 0) return 0;
+            out[0] = table.locator(rowId);
+            remaining = false;
+            return 1;
+          },
+          skip(count: number): number {
+            if (!Number.isSafeInteger(count) || count < 0)
+              throw new RangeError("Index cursor skip count must be a non-negative safe integer");
+            if (closed) return 0;
+            table.snapshot.checkRead();
+            if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+            if (!remaining || count === 0) return 0;
+            remaining = false;
+            return 1;
+          },
+          close(): void {
+            closed = true;
+            remaining = false;
+          },
+        };
+      },
+    };
   }
 
   planRange(range: KeyRange, direction: "asc" | "desc"): IndexRangePlan {

@@ -57,14 +57,46 @@ function isRetryableFailoverError(error: unknown): {
     name === "OutcomeUnknownError" ||
     name === "OwnerUnreachableError" ||
     name === "OwnerUnresponsiveError" ||
+    name === "RequestExpiredError" ||
     code === "MINNOW_SESSION_LOST" ||
     code === "MINNOW_OUTCOME_UNKNOWN" ||
     code === "MINNOW_OWNER_UNREACHABLE" ||
-    code === "MINNOW_OWNER_UNRESPONSIVE"
+    code === "MINNOW_OWNER_UNRESPONSIVE" ||
+    code === "MINNOW_REQUEST_EXPIRED"
   ) {
     return { retryable: true, effect };
   }
   return { retryable: false, effect: "unknown" };
+}
+
+/**
+ * Waits until the client reconnects to a live owner (unlike `client.ready()`, which resolves
+ * immediately once the initial connection succeeded). Bounded by `stopAtMs` / `shouldStop`.
+ */
+async function waitForClientReady(
+  client: MinnowDatabaseClient,
+  stopAtMs?: number,
+  shouldStop?: () => boolean,
+): Promise<void> {
+  if (client.status === "ready") return;
+  if (client.status === "closed" || shouldStop?.() === true) return;
+  const remaining =
+    stopAtMs === undefined ? 2_000 : Math.max(25, Math.min(2_000, stopAtMs - sharedWallNowMs()));
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsub();
+      resolve();
+    };
+    const timer = setTimeout(finish, remaining);
+    const unsub = client.onStatusChange((status) => {
+      if (status === "ready" || status === "closed") finish();
+    });
+    if (client.status === "ready" || client.status === "closed") finish();
+  });
 }
 
 export async function executeAtomicTransfer(
@@ -140,7 +172,7 @@ export async function executeAtomicTransfer(
     const info = isRetryableFailoverError(error);
     if (!info.retryable) throw error;
     // Wait for automatic owner failover and inspect the ledger if effect was unknown.
-    await client.ready();
+    await waitForClientReady(client);
     if (info.effect === "unknown") {
       try {
         const check = await client.query<{ transfer_id: string }>(
@@ -283,10 +315,10 @@ export async function runPeerWorkload(options: RunPeerWorkloadOptions): Promise<
         const info = isRetryableFailoverError(error);
         if (info.retryable) {
           retries += 1;
-          await options.client.ready().catch(() => undefined);
+          await waitForClientReady(options.client, options.stopAtMs, options.shouldStop);
         } else {
           errors += 1;
-          lastError = error instanceof Error ? error.message : String(error);
+          lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
           // Brief backoff on unexpected errors so we don't tight-spin.
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
@@ -312,10 +344,10 @@ export async function runPeerWorkload(options: RunPeerWorkloadOptions): Promise<
         const info = isRetryableFailoverError(error);
         if (info.retryable) {
           retries += 1;
-          await options.client.ready().catch(() => undefined);
+          await waitForClientReady(options.client, options.stopAtMs, options.shouldStop);
         } else {
           errors += 1;
-          lastError = error instanceof Error ? error.message : String(error);
+          lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
       }
@@ -363,8 +395,13 @@ export async function verifyDatabaseLedger(
   expectedTotalBalance: number,
   reports: readonly TabRunReport[],
   closedTabIds: readonly string[] = [],
+  options?: {
+    durability?: "strict" | "relaxed";
+    hadFailover?: boolean;
+  },
 ): Promise<IntegrityVerification> {
   await client.ready();
+  await waitForClientReady(client);
   const [balanceRes, transfersRes] = await Promise.all([
     client.query<{ total: number }>("SELECT SUM(balance) AS total FROM accounts"),
     client.query<{ transfer_id: string; tab_id: string; seq: number }>(
@@ -397,5 +434,7 @@ export async function verifyDatabaseLedger(
     storageCheckOk,
     storageCheckIssues,
     closedTabIds,
+    ...(options?.durability === undefined ? {} : { durability: options.durability }),
+    ...(options?.hadFailover === undefined ? {} : { hadFailover: options.hadFailover }),
   });
 }
