@@ -202,6 +202,75 @@ describe("runtime publication", () => {
     expect(() => preparePackage(self)).toThrow("Unresolved self-reference @fixture/pkg/missing");
   });
 
+  it("resolves URL edges by URL rules, so a bare relative asset URL stays a sibling file", () => {
+    const root = fixture({
+      "package.json": runtimeManifest,
+      "dist/index.d.ts": "export {};",
+      "dist/index.js": [
+        // A bare relative URL is the sibling file, not a package named "worker.js".
+        'const a = new URL("worker.js", import.meta.url);',
+        // Nested bare paths, query strings, fragments, and percent-encoding resolve as URLs do.
+        'const b = new URL("assets/engine.wasm?v=1#x", import.meta.url);',
+        'const c = new URL("spaced%20name.js", import.meta.url);',
+        'const d = new globalThis.URL("../dist/shared/up.js", import.meta.url);',
+        // URLs with their own scheme load nothing from the package.
+        'const e = new URL("https://cdn.example/x.js", import.meta.url);',
+        'const f = new URL("data:text/javascript,export{}", import.meta.url);',
+        'importScripts("classic.js");',
+        "export { a, b, c, d, e, f };",
+      ].join("\n"),
+      "dist/worker.js": 'importScripts("sibling-of-worker.js");',
+      "dist/sibling-of-worker.js": "self.x = 1;",
+      "dist/assets/engine.wasm": "",
+      "dist/spaced name.js": "export {};",
+      "dist/shared/up.js": "export {};",
+      "dist/classic.js": "self.y = 1;",
+      "dist/dead.js": "export {};",
+    });
+    expect(unusedRuntimeFiles(root)).toEqual(["dist/dead.js"]);
+  });
+
+  it("refuses a missing bare relative asset URL instead of treating it as a package", () => {
+    const missing = fixture({
+      "package.json": runtimeManifest,
+      "dist/index.d.ts": "export {};",
+      "dist/index.js": 'export const u = new URL("missing-worker.js", import.meta.url);',
+      "dist/worker.js": "export {};",
+    });
+    expect(() => unusedRuntimeFiles(missing)).toThrow(
+      "Unresolved runtime import missing-worker.js",
+    );
+    const scripts = fixture({
+      "package.json": runtimeManifest,
+      "dist/index.d.ts": "export {};",
+      "dist/index.js": 'importScripts("gone.js");',
+      "dist/worker.js": "export {};",
+    });
+    expect(() => unusedRuntimeFiles(scripts)).toThrow("Unresolved runtime import gone.js");
+    for (const spec of ["/root.js", "file:///etc/x.js", "//host/x.js"]) {
+      const absolute = fixture({
+        "package.json": runtimeManifest,
+        "dist/index.d.ts": "export {};",
+        "dist/index.js": `export const u = new URL(${JSON.stringify(spec)}, import.meta.url);`,
+        "dist/worker.js": "export {};",
+      });
+      expect(() => unusedRuntimeFiles(absolute)).toThrow(`Absolute runtime URL ${spec}`);
+    }
+  });
+
+  it("keeps module specifiers package-relative: a bare import names another package", () => {
+    const root = fixture({
+      "package.json": runtimeManifest,
+      "dist/index.d.ts": "export {};",
+      // Module resolution, unlike URL resolution, reads "worker.js" as a package name.
+      "dist/index.js": 'import "worker.js"; const r = import.meta.resolve("helper.js");',
+      "dist/worker.js": "export {};",
+      "dist/helper.js": "export {};",
+    });
+    // dist/worker.js stays reachable through the "./worker" export, not the bare import.
+    expect(unusedRuntimeFiles(root)).toEqual(["dist/helper.js"]);
+  });
+
   it("excludes no module from a package without runtime entries", () => {
     const root = fixture({
       "package.json": JSON.stringify({ exports: { ".": { types: "./dist/index.d.ts" } } }),

@@ -2223,7 +2223,7 @@
       "status": "unsupported",
       "example": "CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BYTEA)",
       "error": "type \"bytea\" does not exist",
-      "notes": "BYTEA columns and bytea literals, casts, and functions (encode, decode, sha256) are not supported; store binary data as base64 or hex TEXT."
+      "notes": "The SQL spelling of BYTEA is refused: CREATE TABLE and ALTER TABLE column types, ::bytea and CAST(... AS BYTEA), and the bytea functions (encode, decode, sha256, length, octet_length). Binary columns are supported through the TypeScript schema DSL: declare them with column.bytea() and apply with db.migrate(); they bind and return Uint8Array values."
     },
     {
       "id": "ddl.foreign-key-on-update",

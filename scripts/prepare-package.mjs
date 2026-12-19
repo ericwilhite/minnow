@@ -8,7 +8,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
 import ts from "typescript";
 import { stripComments } from "./strip-dist-comments.mjs";
@@ -119,11 +119,19 @@ function runtimeExports(exports) {
 }
 
 /**
- * The module specifiers a JavaScript file loads: static imports and re-exports, `import("…")`,
- * and `new URL("…", import.meta.url)` / `import.meta.resolve("…")` (worker and asset URLs).
- * A dynamic import of a computed specifier fails, since no walk can see what it loads.
+ * @typedef {{ kind: "module" | "url", specifier: string }} RuntimeEdge
+ * `module` edges are module specifiers (static imports and re-exports, `import("…")`,
+ * `import.meta.resolve("…")`): only `./` and `../` are relative, and anything else names a package.
+ * `url` edges are URL references (`new URL("…", import.meta.url)`, `importScripts("…")`): they
+ * resolve by URL rules against the importing file, so `new URL("worker.js", import.meta.url)`
+ * is the sibling file `./worker.js`, never a package.
+ */
+
+/**
+ * The runtime edges a JavaScript file loads, each tagged with how it resolves.
+ * A computed specifier fails, since no walk can see what it loads.
  * @param {string} file
- * @returns {string[]}
+ * @returns {RuntimeEdge[]}
  */
 function runtimeSpecifiers(file) {
   const source = ts.createSourceFile(
@@ -133,8 +141,8 @@ function runtimeSpecifiers(file) {
     false,
     ts.ScriptKind.JS,
   );
-  /** @type {string[]} */
-  const specifiers = [];
+  /** @type {RuntimeEdge[]} */
+  const edges = [];
   /** @param {ts.Node} node */
   const isImportMetaUrl = (node) =>
     ts.isPropertyAccessExpression(node) &&
@@ -170,25 +178,25 @@ function runtimeSpecifiers(file) {
       node.moduleSpecifier !== undefined &&
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
-      specifiers.push(node.moduleSpecifier.text);
+      edges.push({ kind: "module", specifier: node.moduleSpecifier.text });
     } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       const [argument] = node.arguments;
       if (argument === undefined || !ts.isStringLiteralLike(argument)) {
         throw new Error(`Computed dynamic import in shipped module ${file}`);
       }
-      specifiers.push(argument.text);
+      edges.push({ kind: "module", specifier: argument.text });
     } else if (ts.isCallExpression(node) && isImportMetaResolve(node.expression)) {
       const [argument] = node.arguments;
       if (argument === undefined || !ts.isStringLiteralLike(argument)) {
         throw new Error(`Computed import.meta.resolve in shipped module ${file}`);
       }
-      specifiers.push(argument.text);
+      edges.push({ kind: "module", specifier: argument.text });
     } else if (ts.isCallExpression(node) && isImportScripts(node.expression)) {
       for (const argument of node.arguments) {
         if (!ts.isStringLiteralLike(argument)) {
           throw new Error(`Computed importScripts in shipped module ${file}`);
         }
-        specifiers.push(argument.text);
+        edges.push({ kind: "url", specifier: argument.text });
       }
     } else if (
       ts.isNewExpression(node) &&
@@ -201,12 +209,37 @@ function runtimeSpecifiers(file) {
       if (argument === undefined || !ts.isStringLiteralLike(argument)) {
         throw new Error(`Computed module URL in shipped module ${file}`);
       }
-      specifiers.push(argument.text);
+      edges.push({ kind: "url", specifier: argument.text });
     }
     ts.forEachChild(node, visit);
   }
   visit(source);
-  return specifiers;
+  return edges;
+}
+
+/**
+ * Resolves a `url` edge the way the browser does: relative to the importing file's URL. A
+ * reference with its own scheme (`https:`, `data:`, `blob:`) loads nothing from the package. A
+ * root-relative (`/x`), network-path (`//host/x`), or absolute `file:` reference names a
+ * location the package cannot ship, so it fails packing.
+ * @param {string} specifier
+ * @param {string} file
+ * @returns {string | null} The local file the URL names, or null when it is not ours.
+ */
+function resolveRuntimeUrl(specifier, file) {
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(specifier)) {
+    if (/^file:/iu.test(specifier)) {
+      throw new Error(`Absolute runtime URL ${specifier} in ${file}`);
+    }
+    return null;
+  }
+  if (specifier.startsWith("/") || specifier.startsWith("\\")) {
+    throw new Error(`Absolute runtime URL ${specifier} in ${file}`);
+  }
+  const url = new URL(specifier, pathToFileURL(file));
+  url.search = "";
+  url.hash = "";
+  return fileURLToPath(url);
 }
 
 /**
@@ -250,22 +283,28 @@ export function unusedRuntimeFiles(packageRoot) {
     if (!existsSync(file)) throw new Error(`Missing runtime dependency: ${file}`);
     reachable.add(file);
     if (!runtimePattern.test(file)) return;
-    for (const specifier of runtimeSpecifiers(file)) {
-      if (specifier.startsWith("./") || specifier.startsWith("../")) {
-        const target = resolve(dirname(file), specifier.split(/[?#]/u)[0] ?? specifier);
-        if (!existsSync(target)) {
-          throw new Error(`Unresolved runtime import ${specifier} in ${file}`);
-        }
-        if (statSync(target).isDirectory()) {
-          throw new Error(`Directory runtime import ${specifier} in ${file}`);
-        }
-        visit(target);
+    /** @param {string} target @param {string} specifier */
+    function visitLocal(target, specifier) {
+      if (!existsSync(target)) {
+        throw new Error(`Unresolved runtime import ${specifier} in ${file}`);
+      }
+      if (statSync(target).isDirectory()) {
+        throw new Error(`Directory runtime import ${specifier} in ${file}`);
+      }
+      visit(target);
+    }
+    for (const { kind, specifier } of runtimeSpecifiers(file)) {
+      if (kind === "url") {
+        const target = resolveRuntimeUrl(specifier, file);
+        if (target !== null) visitLocal(target, specifier);
+      } else if (specifier.startsWith("./") || specifier.startsWith("../")) {
+        visitLocal(resolve(dirname(file), specifier.split(/[?#]/u)[0] ?? specifier), specifier);
       } else if (name !== null && (specifier === name || specifier.startsWith(name + "/"))) {
         for (const target of selfReference("." + specifier.slice(name.length), file)) visit(target);
       } else if (specifier.startsWith("/")) {
         throw new Error(`Absolute runtime import ${specifier} in ${file}`);
       }
-      // Anything else is another package or a platform module (`node:`, URLs): not ours.
+      // Any other module specifier is another package or a platform module (`node:`): not ours.
     }
   }
 
