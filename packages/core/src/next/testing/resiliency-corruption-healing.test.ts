@@ -158,6 +158,7 @@ describe("oversized torn root slot fallback and refusal", () => {
       shim.writeFileBytes(`db/${badSlot}`, oversized);
       shim.writeFileBytes(`db/${goodSlot}`, valid);
       shim.writeFileBytes("db/epoch", encodeEpochSlot(1));
+      shim.writeFileBytes("db/log", new Uint8Array(LOG_HEADER_SLOT_BYTES * 2));
       const dir = await shim.root.getDirectoryHandle("db");
       const backend = createOpfsBackend({ name: "db", directory: dir, locks: new SimLocks() });
       const lease = await backend.acquire();
