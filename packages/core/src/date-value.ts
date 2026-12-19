@@ -27,6 +27,17 @@ const intrinsicDateSetUtcMonth = Date.prototype.setUTCMonth;
 /** Rebuild parser provenance only. Weak keys follow literal lifetime; no Date or published type changes. */
 export const timestampLiteralSources = new WeakMap<Date, string>();
 
+/** Whether `value` is a `Date` of any realm, by its internal `[[DateValue]]` slot. */
+export function isDateValue(value: unknown): value is Date {
+  if (typeof value !== "object" || value === null) return false;
+  try {
+    intrinsicDateGetTime.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Returns a Date's internal millisecond value without invoking an instance override. */
 export function dateMilliseconds(value: Date): number {
   return intrinsicDateGetTime.call(value);

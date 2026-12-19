@@ -2,6 +2,7 @@
  * `typedTable()` against a real 1.0 `MinnowDatabase`: every handle operation is checked against
  * what plain SQL reads back, so the handle cannot drift from the engine it renders SQL for.
  */
+import vm from "node:vm";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { column, schema, table, type AnyColumn, type AnyTable } from "../../engine/schema.js";
@@ -1270,6 +1271,124 @@ describe("typedTable binds the key values it checked, whatever caller code chang
       { id: 1, scores: [1, 2] },
       { id: 2, scores: [3] },
     ]);
+  });
+
+  it("snapshots and deduplicates cross-realm Date and Uint8Array keys", async () => {
+    // Astra final audit P2: cross-realm Date and Uint8Array bypassed `instanceof` checks in
+    // snapshotKeyPart / keyIdentity / bindTimestamp, allowing getter mutation to lose updates
+    // and equal mixed-realm keys to slip past duplicate rejection.
+    const foreignDate = (iso: string): Date =>
+      vm.runInNewContext(`new Date(${JSON.stringify(iso)})`) as Date;
+    const foreignBytes = (...values: number[]): Uint8Array =>
+      vm.runInNewContext(`Uint8Array.of(${values.join(", ")})`) as Uint8Array;
+
+    // 1. Cross-realm Date keys mutated in a changes getter
+    const d1 = foreignDate("2026-03-04T05:06:07.000Z");
+    const d2 = foreignDate("2026-03-04T05:06:08.000Z");
+    expect(d1 instanceof Date).toBe(false);
+    const stampedHandle = typedTable(db, stamped);
+    await stampedHandle.insert([
+      { at: d1, label: "a" },
+      { at: d2, label: "b" },
+    ]);
+    const updatedDates = await stampedHandle.update({
+      keys: [d1, d2],
+      changes: {
+        get label() {
+          d1.setTime(d2.getTime());
+          return ["first", "second"];
+        },
+      },
+    });
+    expect(updatedDates.affectedRows).toBe(2);
+    expect(
+      (await db.query("SELECT label FROM stamped ORDER BY at")).rows().map(({ label }) => label),
+    ).toEqual(["first", "second"]);
+
+    // Mixed-realm equal Date keys refused without any getter
+    await expect(
+      stampedHandle.update({
+        keys: [new Date("2026-03-04T05:06:08.000Z"), foreignDate("2026-03-04T05:06:08.000Z")],
+        changes: { label: ["x", "y"] },
+      }),
+    ).rejects.toThrow("Duplicate key in update");
+    await expect(
+      stampedHandle.delete({
+        keys: [foreignDate("2026-03-04T05:06:08.000Z"), "2026-03-04T05:06:08.000Z"],
+      }),
+    ).rejects.toThrow("Duplicate key in delete");
+
+    // 2. Cross-realm Uint8Array keys mutated in a changes getter
+    const k1 = foreignBytes(1, 2);
+    const k2 = foreignBytes(3, 4);
+    expect(k1 instanceof Uint8Array).toBe(false);
+    const blobsHandle = typedTable(db, blobs);
+    await blobsHandle.insert([
+      { id: foreignBytes(1, 2), label: "a" },
+      { id: foreignBytes(3, 4), label: "b" },
+    ]);
+    const updatedBlobs = await blobsHandle.update({
+      keys: [k1, k2],
+      changes: {
+        get label() {
+          k1.set(k2);
+          return ["first", "second"];
+        },
+      },
+    });
+    expect(updatedBlobs.affectedRows).toBe(2);
+    expect(
+      (await db.query("SELECT label FROM blobs ORDER BY id")).rows().map(({ label }) => label),
+    ).toEqual(["first", "second"]);
+
+    // Mixed-realm equal Uint8Array keys refused without any getter
+    await expect(
+      blobsHandle.update({
+        keys: [Uint8Array.of(1, 2), foreignBytes(1, 2)],
+        changes: { label: ["x", "y"] },
+      }),
+    ).rejects.toThrow("Duplicate key in update");
+    await expect(
+      blobsHandle.delete({
+        keys: [foreignBytes(1, 2), Uint8Array.of(1, 2)],
+      }),
+    ).rejects.toThrow("Duplicate key in delete");
+
+    // Cross-realm SharedArrayBuffer-backed Uint8Array refused
+    const foreignShared = vm.runInNewContext(
+      "new Uint8Array(new SharedArrayBuffer(2))",
+    ) as Uint8Array;
+    await expect(blobsHandle.get(foreignShared)).rejects.toThrow(
+      /does not accept SharedArrayBuffer/u,
+    );
+
+    // Cross-realm Date rejected as composite key object
+    const pairsHandle = typedTable(db, pairs);
+    await expect(
+      pairsHandle.get(foreignDate("2026-03-04T05:06:07.000Z") as unknown as never),
+    ).rejects.toThrow("A composite key for pairs must be an object");
+
+    // Cross-realm Uint8Array mutated by a later row's getter during insert
+    const b1 = foreignBytes(9, 1);
+    const b2 = foreignBytes(9, 2);
+    await blobsHandle.insert([
+      { id: b1, label: "first-bytea" },
+      {
+        get id() {
+          b1.set(b2);
+          return b2;
+        },
+        label: "second-bytea",
+      },
+    ]);
+    expect(await blobsHandle.get(Uint8Array.of(9, 1))).toEqual({
+      id: Uint8Array.of(9, 1),
+      label: "first-bytea",
+    });
+    expect(await blobsHandle.get(Uint8Array.of(9, 2))).toEqual({
+      id: Uint8Array.of(9, 2),
+      label: "second-bytea",
+    });
   });
 });
 

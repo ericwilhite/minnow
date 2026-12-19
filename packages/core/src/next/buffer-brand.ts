@@ -21,6 +21,7 @@ const typedArrayBuffer = intrinsicGetter<ArrayBufferLike>(typedArrayPrototype, "
 const typedArrayByteOffset = intrinsicGetter<number>(typedArrayPrototype, "byteOffset");
 const typedArrayByteLength = intrinsicGetter<number>(typedArrayPrototype, "byteLength");
 const typedArrayLength = intrinsicGetter<number>(typedArrayPrototype, "length");
+const typedArrayToStringTag = intrinsicGetter<string>(typedArrayPrototype, Symbol.toStringTag);
 const dataViewBuffer = intrinsicGetter<ArrayBufferLike>(DataView.prototype, "buffer");
 const arrayBufferByteLength = intrinsicGetter<number>(ArrayBuffer.prototype, "byteLength");
 const arrayBufferResizable = intrinsicGetter<boolean>(ArrayBuffer.prototype, "resizable");
@@ -93,6 +94,28 @@ export function typedArrayGeometry(
   if (byteOffset === undefined || byteLength === undefined || length === undefined)
     return undefined;
   return { byteOffset, byteLength, length };
+}
+
+/** Whether `value` is a `Uint8Array` of any realm, by its internal `[[TypedArrayName]]` slot. */
+export function isUint8ArrayBrand(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && read(typedArrayToStringTag, value) === "Uint8Array";
+}
+
+/**
+ * Copies a `Uint8Array` of any realm into a fresh local `Uint8Array` using only internal slots
+ * (never reading own `length`, `buffer`, `byteOffset`, `Symbol.iterator` or `@@species`).
+ * Callers must refuse shared buffers first (`isSharedView`).
+ */
+export function copyUint8Array(value: Uint8Array): Uint8Array {
+  const buffer = read(typedArrayBuffer, value);
+  const byteOffset = read(typedArrayByteOffset, value);
+  const byteLength = read(typedArrayByteLength, value);
+  if (buffer === undefined || byteOffset === undefined || byteLength === undefined) {
+    throw new TypeError("Value is not a Uint8Array");
+  }
+  const copy = new Uint8Array(byteLength);
+  copy.set(new Uint8Array(buffer, byteOffset, byteLength));
+  return copy;
 }
 
 /** An `ArrayBuffer`'s intrinsic `byteLength`, `resizable` and `detached` (false when unsupported). */

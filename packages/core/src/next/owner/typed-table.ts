@@ -4,7 +4,7 @@
  * through `query()` / `execute()`, so it has no write or read semantics of its own that could
  * drift from SQL.
  */
-import { copyDate, dateMilliseconds } from "../../date-value.js";
+import { copyDate, dateMilliseconds, isDateValue } from "../../date-value.js";
 import { quoteSqlIdentifier as quote } from "../../engine/sql-quote.js";
 import {
   validateArrayColumnValue,
@@ -29,6 +29,7 @@ import {
   unixMillisFromTimestamp,
 } from "../temporal.js";
 import { numericInput } from "../types.js";
+import { copyUint8Array, isUint8ArrayBrand } from "../buffer-brand.js";
 import type { CallOptions, Param, Result, SqlExecutor } from "./api.js";
 import { refuseSharedView } from "./local-clone.js";
 
@@ -191,18 +192,20 @@ function decodeTimestamp(raw: string): Date | undefined {
  * `Date` as a private copy, so a caller's later `setTime` cannot change what was bound.
  */
 const bindTimestamp = (value: unknown): unknown =>
-  value instanceof Date ? (exactTimestamp(value)?.raw ?? copyDate(value)) : value;
+  isDateValue(value) ? (exactTimestamp(value)?.raw ?? copyDate(value)) : value;
 
 /**
  * A key part the caller can no longer change. A `Date` and a `Uint8Array` are mutable in place,
  * so caller code that runs after the duplicate check (a getter in an update's `changes`, or an
  * index getter on one of its arrays) could turn two checked-distinct keys into one row's two
- * predicates, and one key's update would be silently lost (Astra final audit P2). The check and every predicate read this
- * copy instead: a `Date` keeps the exact SQL timestamp a read gave it, and bytes are copied (shared
- * memory is refused, as the owner protocol refuses it, rather than copied out of sharing).
+ * predicates, and one key's update would be silently lost (Astra final audit P2). Brand checks
+ * read internal slots so values from another realm are snapshotted and normalized to local
+ * instances too. The check and every predicate read this copy instead: a `Date` keeps the exact
+ * SQL timestamp a read gave it, and bytes are copied (shared memory is refused, as the owner
+ * protocol refuses it, rather than copied out of sharing).
  */
 function snapshotKeyPart(part: unknown): unknown {
-  if (part instanceof Date) {
+  if (isDateValue(part)) {
     const exact = exactTimestamp(part);
     const copy = copyDate(part);
     if (exact !== undefined) exactTimestamps.set(copy, exact);
@@ -210,8 +213,7 @@ function snapshotKeyPart(part: unknown): unknown {
   }
   if (ArrayBuffer.isView(part)) {
     refuseSharedView(part);
-    // The typed-array constructor copies by internal slots; own `length`/`buffer` say nothing.
-    if (part instanceof Uint8Array) return new Uint8Array(part);
+    if (isUint8ArrayBrand(part)) return copyUint8Array(part);
   }
   return part;
 }
@@ -475,7 +477,7 @@ const intervalIdentity: KeyIdentity = (value) => {
 const timestampIdentity =
   (zoned: boolean): KeyIdentity =>
   (value) => {
-    if (value instanceof Date) {
+    if (isDateValue(value)) {
       const exact = exactTimestamp(value);
       if (exact !== undefined) return String(exact.micros);
       return Number.isFinite(dateMilliseconds(value))
@@ -500,7 +502,7 @@ function copyArray(source: readonly unknown[]): unknown[] {
 
 const hex = (bytes: Uint8Array): string => {
   let text = "";
-  for (const byte of bytes) text += byte.toString(16).padStart(2, "0");
+  for (let i = 0; i < bytes.length; i++) text += (bytes[i] ?? 0).toString(16).padStart(2, "0");
   return text;
 };
 
@@ -510,7 +512,7 @@ function keyIdentity(column: AnyColumn | undefined): KeyIdentity {
   if (column.type === "datetime") return timestampIdentity(column.withoutTimeZone !== true);
   switch (column.declaredTypeName) {
     case "bytea":
-      return (value) => (value instanceof Uint8Array ? hex(value) : undefined);
+      return (value) => (isUint8ArrayBrand(value) ? hex(value) : undefined);
     case "bigint":
       return integerIdentity(64);
     case "smallint":
@@ -579,9 +581,9 @@ function keyIdentity(column: AnyColumn | undefined): KeyIdentity {
 
 /** A value no identity reads: distinct by type and text, so it can only match itself. */
 const rawIdentity = (value: unknown): string =>
-  value instanceof Uint8Array
+  isUint8ArrayBrand(value)
     ? `bytes:${hex(value)}`
-    : value instanceof Date
+    : isDateValue(value)
       ? `date:${String(dateMilliseconds(value))}`
       : `${typeof value}:${String(value)}`;
 
@@ -637,19 +639,24 @@ export function typedTable<TTable extends AnyTable>(
    */
   const keyParts = (key: unknown): readonly unknown[] => {
     if (keyColumns.length === 1) return [snapshotKeyPart(key)];
-    if (typeof key !== "object" || key === null || key instanceof Date) {
+    if (typeof key !== "object" || key === null || isDateValue(key)) {
       throw new TypeError(`A composite key for ${definition.name} must be an object`);
     }
     return keyColumns.map((name) => snapshotKeyPart((key as Record<string, unknown>)[name]));
   };
   /**
    * A value as a parameter for `name`: a `Date` a read returned binds as its exact timestamp
-   * text, and an array must have the dimensions its declaration types. The array is checked and
-   * bound as a copy, so a getter that runs later in the call cannot nest it after the check.
+   * text, a `Uint8Array` for bytea is copied out of caller mutation (and cross-realm normalized),
+   * and an array must have the dimensions its declaration types. The array is checked and bound as
+   * a copy, so a getter that runs later in the call cannot nest it after the check.
    */
   const bindValue = (name: string, value: unknown, context: string): Param => {
     const column = declared.get(name);
     if (column?.type === "datetime") return bindTimestamp(value) as Param;
+    if (column?.declaredTypeName === "bytea" && ArrayBuffer.isView(value)) {
+      refuseSharedView(value);
+      if (isUint8ArrayBrand(value)) return copyUint8Array(value);
+    }
     if (column?.sqlDomain?.kind === "array" && Array.isArray(value)) {
       const copy = copyArray(value as readonly unknown[]);
       validateArrayColumnValue(column, copy, context);
