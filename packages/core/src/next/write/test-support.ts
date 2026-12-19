@@ -13,7 +13,12 @@ import type {
   WritePath,
   WriteTransaction,
 } from "../access/write-path.js";
-import { Governor, type MemoryGovernor, type Grant } from "../memory/governor.js";
+import {
+  Governor,
+  returnIdleOnReclaim,
+  type MemoryGovernor,
+  type Grant,
+} from "../memory/governor.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { linkSignals, ownedController } from "../signals.js";
 import type { PhysicalType } from "../types.js";
@@ -262,6 +267,8 @@ export class Harness {
         minimumBytes: 8 * 1024 * 1024,
         spillable: true,
       });
+      // As the native owner's (owner/native-boot.ts): the space's budget returns its idle credit.
+      returnIdleOnReclaim(startup);
       const started = performance.now();
       // Ruling R25: startup reads the roots' extent lists; every open (and audit) cross-checks
       // them against the full walk.

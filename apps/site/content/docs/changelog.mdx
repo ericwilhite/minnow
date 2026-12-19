@@ -121,9 +121,10 @@ for the semver and stored-format compatibility policy.
     missing or truncated WAL log over an existing published root without creating files.
 - **Bulk `UPDATE` no longer hangs beside its own writer (`@minnowdb/core`):** an `UPDATE` whose
   row read could not fit beside what its writer keeps (60 rows of 5 MiB at the default cap, after
-  an earlier `UPDATE`) waited forever and blocked every later statement. It is now refused with
-  `MemoryAdmissionError` (`53200`) at once, and the database stays usable. See
-  [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+  an earlier `UPDATE`, with a live query open, after an earlier `UPDATE` in the same transaction,
+  or after `checkIntegrity()`) waited forever and blocked every later statement. It is now
+  refused with `MemoryAdmissionError` (`53200`, `overCap: true`) in well under a second, and the
+  database stays usable. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 - **64 MiB single-value limit (`@minnowdb/core`):** writing one value larger than 64 MiB
   (67,108,864 bytes) now fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE
   `54000`) before anything is stored. See [data types](/docs/sql/ddl#data-types--javascript-mapping).

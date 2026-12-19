@@ -208,6 +208,7 @@ import {
   type MemoryGovernor,
   type WaitingHoldings,
 } from "../memory/governor.js";
+import { deterministicAdmissionError } from "../memory-values.js";
 import { CommandMaintenance, waitCommandMaintenance } from "./command-wait.js";
 import { WriteCredits, WRITE_ROW_STEP_BYTES, type PreparedWriteCredit } from "./credits.js";
 import { NATIVE_WRITE_STEP_BYTES, NativeWriteSteps } from "./native-step.js";
@@ -744,6 +745,11 @@ export const REPLAY_ACTIVITY = {
    * dropped (#70 round 10 review: the decoder's working set was sampled only at the next step). */
   decoded: null as (() => void) | null,
 };
+
+/** The write path wait backstop's tick (`WritePathImpl.#admitBeside`). */
+const QUIET_TICK_MS = 100;
+/** Ticks in a row a write path wait must find nothing that could free memory before it is refused. */
+const QUIET_TICKS = 3;
 
 export class ReplayMemoryError extends MemoryAdmissionError {
   /**
@@ -3540,7 +3546,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The emptied memtable leaves: its memory returns once no older reader can reach it.
     if (memtables.length !== state.view.memtables.length) {
       const held = this.#claimRelease([created]);
-      this.shared.readers.holdUntilOlderClose(
+      this.#holdRelease(
         () => {
           for (const memtable of held) memtable.releaseAll();
         },
@@ -3710,6 +3716,45 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** States whose memory a TRUNCATE, rollback or DROP already handed to `#releaseTableState`. */
   readonly #releasedStates = new WeakSet<TableState>();
+  /** Of those, the ones whose memory has not been released yet (`#unknownReleases`). */
+  #statesReleasing = 0;
+  /** Held releases running now (`#holdRelease`): each free in one drains the governor. */
+  #releasesRunning = 0;
+
+  /**
+   * `ReaderRegistry.holdUntilOlderClose`, counted while its release runs: the registry forgets a
+   * hold before running it, and each free inside wakes the governor, which reads the writer's
+   * figure with part of it freed (`#unknownReleases`). Once it has run the queue is woken: the
+   * conservative figures count again, and a waiting request is decided again beside them.
+   */
+  #holdRelease(release: () => void, bytes?: () => number, figure?: "resident" | "live"): void {
+    this.shared.readers.holdUntilOlderClose(
+      () => {
+        this.#releasesRunning++;
+        try {
+          release();
+        } finally {
+          this.#releasesRunning--;
+          if (!this.#closed) this.#credits.notifyReclaimable();
+        }
+      },
+      bytes,
+      figure,
+    );
+  }
+
+  /**
+   * Whether memory a finite holder's release returns lies in the writer's accounts without an
+   * account naming it: an older reader's held release (`ReaderRegistry.holdUntilOlderClose`), or a
+   * replaced or dropped table state whose release waits (`#releaseTableState`). The conservative
+   * figures (`#stayingRowBytes`, `#stayingMetadataBytes`) then count only what they name, never
+   * more than stays; the release wakes the queue when it runs.
+   */
+  #unknownReleases(): boolean {
+    return (
+      this.shared.readers.heldPins > 0 || this.#statesReleasing > 0 || this.#releasesRunning > 0
+    );
+  }
 
   /**
    * Gives back a state no longer current (a committed TRUNCATE's predecessor, a rolled-back
@@ -3719,21 +3764,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #releaseTableState(state: TableState): void {
     if (this.#releasedStates.has(state)) return;
     this.#releasedStates.add(state);
+    // Neither owned nor current from here until `release` runs, which may wait for older readers
+    // and then for its flush: what it returns is finite, but no account names it meanwhile.
+    this.#statesReleasing++;
     for (const staging of state.stagings.values())
       for (const source of staging.sources) source.release();
     state.stagings.clear();
-    this.shared.readers.holdUntilOlderClose(
+    this.#holdRelease(
       () => {
         const release = () => {
-          for (const memtable of state.view.memtables) memtable.releaseAll();
-          // Its deletion marks, which those readers also read: durable rows', and those of
-          // published memtables still a group source.
-          state.view.groupDeletes.clear();
-          for (const source of state.view.groupSources.values()) source.deletions.clear();
-          this.#chargeMetadata(-state.metadataBytes);
-          state.metadataBytes = 0;
-          residentChanged();
-          this.#dropRunReaders([...state.view.runs.values()].flat());
+          try {
+            for (const memtable of state.view.memtables) memtable.releaseAll();
+            // Its deletion marks, which those readers also read: durable rows', and those of
+            // published memtables still a group source.
+            state.view.groupDeletes.clear();
+            for (const source of state.view.groupSources.values()) source.deletions.clear();
+            this.#chargeMetadata(-state.metadataBytes);
+            state.metadataBytes = 0;
+            residentChanged();
+            this.#dropRunReaders([...state.view.runs.values()].flat());
+          } finally {
+            this.#statesReleasing--;
+            if (!this.#closed) this.#credits.notifyReclaimable();
+          }
         };
         const flushing = this.#flushing.get(state);
         if (flushing === undefined) release();
@@ -4297,32 +4350,47 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * publication settles them), pooled arenas (reclaim clears them), memtable content (the idle
    * spill flushes it), or anything a statement, commit, flush or merge holds while it runs. */
   #lifetimeBytes(): number {
+    return (
+      FIXED_CACHE_BYTES +
+      this.#space.stats.permanentBytes +
+      this.#metadataLifetimeBytes() +
+      this.#rowsLifetimeBytes() +
+      this.#marksLifetimeBytes() +
+      this.#commitsLifetimeBytes()
+    );
+  }
+
+  /**
+   * The part of `#lifetimeBytes` charged to the metadata account: the current root, the FTS
+   * metadata and mutation base, the owned states' metadata and group directories, the run readers
+   * the owned states' runs use, the change feed (its base and the rekey history it keeps for live
+   * queries; listener cells are their subscribers' holdings) and the current state's pin.
+   */
+  #metadataLifetimeBytes(): number {
     let metadata =
       (this.#roots.get(this.#root)?.bytes ?? 0) +
       this.#ftsMetadataBytes +
       (this.#ftsMutations === null ? 0 : FTS_MUTATION_BASE_BYTES);
-    const readers = new Set<RunReader>();
-    for (const state of this.#ownedStates()) {
+    for (const state of this.#ownedStates())
       metadata += state.metadataBytes + state.view.groups.chargedBytes;
+    for (const reader of this.#lifetimeReaders()) metadata += reader.bytes;
+    return (
+      metadata +
+      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
+      (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0))
+    );
+  }
+
+  /** The open run readers the owned states' runs use (each once). */
+  #lifetimeReaders(): Set<RunReader> {
+    const readers = new Set<RunReader>();
+    for (const state of this.#ownedStates())
       for (const runs of state.view.runs.values())
         for (const run of runs) {
           const reader = this.#runReaders.get(blobKey(run.entries));
           if (reader !== undefined && !(reader instanceof Promise)) readers.add(reader);
         }
-    }
-    for (const reader of readers) metadata += reader.bytes;
-    return (
-      FIXED_CACHE_BYTES +
-      this.#space.stats.permanentBytes +
-      metadata +
-      // The change feed, created on first use, lives until close: its base and the rekey history
-      // it keeps for live queries. Listener cells are their subscribers' (finite) holdings.
-      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
-      (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0)) +
-      this.#rowsLifetimeBytes() +
-      this.#marksLifetimeBytes() +
-      this.#commitsLifetimeBytes()
-    );
+    return readers;
   }
 
   /**
@@ -5170,12 +5238,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             setHold(freeNow());
             let credit: Grant | undefined;
             try {
-              [credit] = await governor.admitGroup({
-                label: "write path row read",
-                grants: [{ label: "write path row read", minimumBytes: deficit, spillable: false }],
-                holdings,
-                ...(signal === undefined ? {} : { signal }),
-              });
+              credit = await this.#admitBeside("write path row read", deficit, holdings, signal);
             } catch (error) {
               if (error instanceof MemoryAdmissionError) {
                 // If an estimate overshot usable capacity, clamp once to the maximum that fits
@@ -5241,6 +5304,90 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * One admission of a write path wait (`#retryReadWithBudget`, `#waitForRows`) for `bytes`,
+   * carrying the statement's `holdings`: served once finite holders release, refused (53200) when
+   * no finite holder's release could ever serve it (GOVERNOR-WAIT-POLICY point 5, `#breakKnots`),
+   * cancelled with the statement.
+   *
+   * The production no-progress backstop. The governor's refusal is only as exact as every
+   * holder's figure: a byte held for good that some figure leaves out is counted as finite, the
+   * row read clamps its ask to exactly what that says can come back, and waits for it forever,
+   * holding the writer turn, so every later statement queues behind it. Three such gaps were found
+   * (60 rows of 5 MiB at the default cap, then `UPDATE t SET n = n + 1`): an earlier UPDATE's
+   * rollback pin in the same transaction (now in `#stayingMetadataBytes`), the idle credit the
+   * storage space's startup budget kept after `checkIntegrity` (now returned on a reclaim request,
+   * native-boot.ts), and an open live query's per-subscription records, which nothing evicts. So
+   * the wait is also refused, 53200 and deterministic (`overCap`), once nothing could still free
+   * memory for it: the governor finds nothing running or queued beside it (`quiescentBeside`: no
+   * other grant holding credit outside what it and its writer keep and the lifetime grants, no
+   * other waiting statement, no evictable cache), the writer runs no work of its own
+   * (`#ownWorkIdle`), and the governor makes no progress for `QUIET_TICKS` ticks in a row. What
+   * still holds memory then is held by nothing running here (an open subscription, an idle
+   * transaction's snapshot): only an outside event could free it.
+   *
+   * Never beside running work: a statement, flush, merge or export holds a grant while it runs
+   * (a query between batches keeps its minimum), and its end wakes the queue, so the wait is
+   * served then or decided again. The ticks give an outside release already under way (a live
+   * result's acknowledgement crossing the port) time to land. Without `quiescentBeside` (a
+   * wrapping governor) it is the plain admission.
+   */
+  async #admitBeside(
+    label: string,
+    bytes: number,
+    holdings: () => WaitingHoldings,
+    signal: AbortSignal | undefined,
+  ): Promise<Grant | undefined> {
+    const governor = this.#credits.governor;
+    const options = {
+      label,
+      grants: [{ label, minimumBytes: bytes, spillable: false }],
+      holdings,
+    };
+    if (governor.quiescentBeside === undefined || governor.progressStamp === undefined)
+      return (
+        await governor.admitGroup({ ...options, ...(signal === undefined ? {} : { signal }) })
+      )[0];
+    signal?.throwIfAborted();
+    const stop = new AbortController();
+    const forward = () => {
+      stop.abort(signal?.reason);
+    };
+    signal?.addEventListener("abort", forward, { once: true });
+    let stamp = governor.progressStamp,
+      quiet = 0;
+    const timer = setInterval(() => {
+      const now = governor.progressStamp ?? 0;
+      if (
+        this.#closed ||
+        now !== stamp ||
+        !this.#ownWorkIdle() ||
+        !(governor.quiescentBeside?.(holdings) ?? false)
+      ) {
+        stamp = now;
+        quiet = 0;
+        return;
+      }
+      if (++quiet < QUIET_TICKS) return;
+      clearInterval(timer);
+      stop.abort(
+        deterministicAdmissionError(
+          label,
+          bytes,
+          this.governorFree(),
+          "needs memory that nothing running beside it will free: plan smaller batches",
+        ),
+      );
+    }, QUIET_TICK_MS);
+    (timer as { unref?: () => void }).unref?.();
+    try {
+      return (await governor.admitGroup({ ...options, signal: stop.signal }))[0];
+    } finally {
+      clearInterval(timer);
+      signal?.removeEventListener("abort", forward);
+    }
+  }
+
+  /**
    * Waits for the rows a step needs beyond what relief freed, as an ordinary admission carrying
    * the statement's holdings: refused (53200, before the step's effect) when it could never be
    * served beside them (GOVERNOR-WAIT-POLICY point 5), else served once finite holders release,
@@ -5278,12 +5425,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // step asked again forever), nor a later admission's before the append (G1).
         this.#holdNeed(need);
         const deficit = need - (this.#grant.held - this.#grant.allocated);
-        const [credit] = await governor.admitGroup({
-          label: "write path memtable",
-          grants: [{ label: "write path memtable", minimumBytes: deficit, spillable: false }],
-          holdings,
-          ...(signal === undefined ? {} : { signal }),
-        });
+        const credit = await this.#admitBeside("write path memtable", deficit, holdings, signal);
         try {
           this.#check();
           // Served after its statement ended and a later step began: the credit is closed, and
@@ -5943,18 +6085,79 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Its rows and their deletion marks (charged beside `bytes`, `Memtable.deletions`).
       for (const memtable of state.view.memtables)
         total += memtable.bytes + memtable.deletions.bytes;
-    return total;
+    // Counted conservatively, as `#stayingMetadataBytes` counts the metadata account: every
+    // allocated byte of the row account except its lifetime controls and marks and the pooled
+    // arenas its reclaim clears, named or not (the memtable rows above, a statement's own row
+    // read caches, an earlier statement's rows its transaction keeps). Left out, 32 B of an
+    // earlier write in the same transaction were counted as finite and a request waited for them
+    // forever (servable-beside-writer.test.ts). While an older reader's release is held, what it
+    // returns (a retired memtable, a dropped table's rows) is not known by account: the memtable
+    // rows alone then.
+    if (this.#unknownReleases()) return total;
+    return Math.max(
+      total,
+      this.#grant.allocated -
+        this.#rowsLifetimeBytes() -
+        this.#marksLifetimeBytes() -
+        this.#arenaPool.bytes,
+    );
   }
 
   /**
    * Metadata allocations that stay while a statement holds the writer turn and the writer runs no
-   * work of its own, beyond the lifetime holding (`#lifetimeBytes` counts the FTS mutation base):
-   * the FTS mutation records of commits no publication has covered (`FtsMutations.keptBytes`).
-   * Only a publication's root adoption covers them (`FtsMutations.covered`), and none runs then
-   * (as for `#stayingRowBytes`): the metadata reclaim frees only covered records.
+   * work of its own, beyond the lifetime holding (`#metadataLifetimeBytes`), counted
+   * conservatively: every allocated byte of the metadata account except the lifetime holding and
+   * what a finite holder's release or the metadata reclaim returns. What returns:
+   * - the FTS mutation records the metadata reclaim frees (covered by a publication; the rest,
+   *   `FtsMutations.keptBytes`, stay: only a publication covers them, and none runs then);
+   * - what older snapshots keep (`#blockedStateBytes` of every pinned state that is not the
+   *   current one: their pins, roots and group directories), and the open run readers no owned
+   *   state's runs use: they go as those snapshots close;
+   * - the change feed's listener cells: their subscribers' holdings (a live runtime registers its
+   *   own as a lifetime holding; counted here too, they were counted twice).
+   * Everything else stays, named or not: a transaction's rollback pins and pending index records,
+   * the rekeys it prepared for the feed, the FTS records above. Left out, each was counted as
+   * finite, and a write path row read asked for the last bytes the order said would come back and
+   * waited forever beside its own writer (60 rows of 5 MiB at the default cap: the FTS records, then
+   * an earlier UPDATE's rollback pin in the same transaction).
+   *
+   * While a finite release is pending (`#unknownReleases`: an older reader's held release, a
+   * state a TRUNCATE, rollback or DROP replaced), what it returns is not known by account: only
+   * the FTS records are counted then (never more than stays), and the figure is conservative again
+   * once it runs (its release wakes the queue).
    */
   #stayingMetadataBytes(): number {
-    return this.#ftsMutations?.keptBytes ?? 0;
+    const mutations = this.#ftsMutations;
+    const kept = mutations?.keptBytes ?? 0;
+    if (this.#unknownReleases()) return kept;
+    const reclaimable =
+      mutations === null ? 0 : Math.max(0, mutations.bytes - FTS_MUTATION_BASE_BYTES - kept);
+    const older: WriteState[] = [];
+    for (const state of this.#statePins.keys()) if (state !== this.#state) older.push(state);
+    let readers = 0;
+    const lifetime = this.#lifetimeReaders();
+    for (const reader of this.#runReaders.values())
+      if (!(reader instanceof Promise) && !lifetime.has(reader)) readers += reader.bytes;
+    const finite =
+      reclaimable +
+      (older.length === 0 ? 0 : this.#blockedStateBytes(older)) +
+      readers +
+      (this.#changes?.listenerBytes ?? 0);
+    return Math.max(
+      kept,
+      this.#credits.metadata.allocated - this.#metadataLifetimeBytes() - finite,
+    );
+  }
+
+  /** Test entry only: one write path wait's admission (`#admitBeside`) for `bytes` beside
+   * `holdings`, its credit closed once served. */
+  async waitBeside(
+    bytes: number,
+    holdings: () => WaitingHoldings,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const credit = await this.#admitBeside("write path wait", bytes, holdings, signal);
+    credit?.close();
   }
 
   /** Test observation only: the metadata a waiting statement's writer keeps beyond its lifetime
@@ -7824,7 +8027,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Readers keep the closed engine's rows; a new engine may take the governor.
       this.#ownerClaim?.release();
       const owned = [...this.#ownedStates()];
-      this.shared.readers.holdUntilOlderClose(() => {
+      this.#holdRelease(() => {
         for (const state of owned)
           for (const memtable of state.view.memtables) memtable.releaseAll();
         for (const memtable of this.#published) memtable.releaseAll();
@@ -8887,7 +9090,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         // Folded deletions stay for readers older than this publication, then go (with the pin).
         const folded = state.view.groupDeletes;
-        this.shared.readers.holdUntilOlderClose(
+        this.#holdRelease(
           () => {
             folded.prune(through);
             pin.release();
@@ -8953,7 +9156,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         // Its marks go once no view that reads it as a source remains.
         if (dropped.length > 0)
-          this.shared.readers.holdUntilOlderClose(
+          this.#holdRelease(
             () => {
               for (const source of dropped) source.deletions.clear();
             },
@@ -9781,7 +9984,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       memtables: state.view.memtables.filter((memtable) => !gone.has(memtable)),
     });
     const held = this.#claimRelease(gone);
-    this.shared.readers.holdUntilOlderClose(
+    this.#holdRelease(
       () => {
         for (const memtable of held) memtable.releaseAll();
       },
@@ -10543,7 +10746,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#setView(state, { ...state.view, runs: viewRuns }, funding.budget);
       // Readers older than this publication may still read the inputs (their pins keep the
       // extents); the inputs' resident parts go once they close.
-      this.shared.readers.holdUntilOlderClose(
+      this.#holdRelease(
         () => {
           this.#dropRunReaders(inputs);
         },
@@ -11266,7 +11469,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // retires these inputs (#86 r3 review: retired twice, the extent sink refused it).
           retireOnce(retired, index.runs.map(runExtent));
           const runs = index.runs;
-          this.shared.readers.holdUntilOlderClose(
+          this.#holdRelease(
             () => {
               this.#dropRunReaders(runs);
             },
