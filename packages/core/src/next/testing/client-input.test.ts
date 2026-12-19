@@ -1056,4 +1056,173 @@ describe("writeColumns client-side columnar packing", () => {
     }
     expect(protoOut.columns.map((c) => c.kind)).toEqual(["i32", "utf8"]);
   });
+
+  // The owner protocol has no shared memory (protocol.ts): a structured clone of a
+  // SharedArrayBuffer still shares it, so a request "copied" from the caller's input would change
+  // when the caller wrote to it after the call, and in a resend after a reconnect. Every capture
+  // path refuses it at the call, as live parameters do (live-params.ts), and nothing is sent.
+  it.each(["MessageChannel", "local channel"] as const)(
+    "refuses SharedArrayBuffer-backed input on every write and statement path, over a %s",
+    async (transport) => {
+      const owner = await publicOwner();
+      const local = transport === "local channel" ? createLocalChannel() : null;
+      let protocol = owner.client;
+      if (local !== null) {
+        protocol = new ProtocolClient();
+        owner.server.accept(local.port2);
+        await protocol.connect(local.port1);
+      }
+      const db = new MinnowDatabaseClient(protocol, { ready: Promise.resolve() });
+      const refusal = /does not accept SharedArrayBuffer/u;
+      const sharedBytes = () => new Uint8Array(new SharedArrayBuffer(8), 2, 4).fill(7);
+      const n = COLUMNAR_PACK_THRESHOLD + 8;
+      try {
+        await db.execute(
+          // The refusal is the client's, before any type is known: `b` only names a place for the
+          // caller's bytes (this build has no BYTEA DDL).
+          "CREATE TABLE sab_t (id INT PRIMARY KEY, b TEXT, n INT, doc JSONB)",
+        );
+        const sharedIds = new Int32Array(new SharedArrayBuffer(4 * n));
+        for (let i = 0; i < n; i++) sharedIds[i] = i + 1;
+        const sharedValidity = new Uint8Array(new SharedArrayBuffer(Math.ceil(n / 8))).fill(0xff);
+        const plainIds = Int32Array.from({ length: n }, (_, i) => 1_000 + i);
+        const writes: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+          ["a bytea cell of a row", () => db.insert("sab_t", [{ id: 1, b: sharedBytes() }])],
+          [
+            "a bytea cell of a packed row batch",
+            () =>
+              db.insert(
+                "sab_t",
+                Array.from({ length: n }, (_, i) => ({ id: 1 + i, b: sharedBytes() })),
+              ),
+          ],
+          ["a typed numeric column", () => db.insert("sab_t", { columns: { id: sharedIds } })],
+          [
+            "a validity mask",
+            () =>
+              db.insert("sab_t", {
+                columns: { id: plainIds, n: { values: plainIds, validity: sharedValidity } },
+              }),
+          ],
+          [
+            "a nested value",
+            () => db.insert("sab_t", [{ id: 2, doc: { inner: [sharedBytes()] } as never }]),
+          ],
+          ["an upsert", () => db.upsert("sab_t", [{ id: 3, b: sharedBytes() }])],
+          [
+            "an execute() parameter",
+            () => db.execute("INSERT INTO sab_t (id, b) VALUES (4, $1)", [sharedBytes()]),
+          ],
+          ["a query() parameter", () => db.query("SELECT $1 AS b", [sharedBytes()])],
+          ["a nested parameter", () => db.query("SELECT $1 AS v", [[sharedBytes()] as never])],
+          [
+            "a transaction's statement",
+            () =>
+              db.transaction(async (tx) => {
+                await tx.insert("sab_t", [{ id: 5, b: sharedBytes() }]);
+              }),
+          ],
+          [
+            "a prepared statement's parameter",
+            async () => {
+              const prepared = await db.prepare("INSERT INTO sab_t (id, b) VALUES (6, $1)");
+              try {
+                await prepared.execute([sharedBytes()]);
+              } finally {
+                prepared.close();
+              }
+            },
+          ],
+          [
+            "a cursor's parameter",
+            async () => {
+              const cursor = db.cursor("SELECT $1 AS b", [sharedBytes()]);
+              try {
+                for await (const _ of cursor) void _;
+              } finally {
+                await cursor.close();
+              }
+            },
+          ],
+        ];
+        for (const [label, write] of writes) {
+          let failure: unknown = null;
+          try {
+            await write();
+          } catch (error) {
+            failure = error;
+          }
+          expect(failure, label).toBeInstanceOf(TypeError);
+          expect((failure as Error).message, label).toMatch(refusal);
+        }
+        // Nothing reached the table, and the caller's shared memory is untouched and usable.
+        expect((await db.query("SELECT COUNT(*) AS c FROM sab_t")).rows()).toEqual([{ c: 0 }]);
+        expect(sharedIds[0]).toBe(1);
+        expect(sharedValidity[0]).toBe(0xff);
+        // The same values in private memory are accepted and kept, whatever the caller does next.
+        const privateIds = Int32Array.from(sharedIds.subarray(0, 3), (v) => v + 10_000);
+        const privateMask = new Uint8Array(1).fill(0b101);
+        const pending = db.insert("sab_t", {
+          columns: { id: privateIds, n: { values: privateIds, validity: privateMask } },
+        });
+        privateIds.fill(-1);
+        privateMask.fill(0);
+        await pending;
+        expect((await db.query("SELECT id, n FROM sab_t ORDER BY id")).rows()).toEqual([
+          { id: 10_001, n: 10_001 },
+          { id: 10_002, n: null },
+          { id: 10_003, n: 10_003 },
+        ]);
+      } finally {
+        await db.close();
+        local?.port1.close();
+        local?.port2.close();
+        await owner.close();
+      }
+    },
+  );
+
+  it("never queues SharedArrayBuffer input for a resend after a reconnect", async () => {
+    const owner = await publicOwner();
+    const local = createLocalChannel();
+    const client = new ProtocolClient();
+    owner.server.accept(local.port2);
+    await client.connect(local.port1);
+    const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    try {
+      await db.execute("CREATE TABLE sab_r (id INT PRIMARY KEY, b TEXT)");
+      const shared = new Uint8Array(new SharedArrayBuffer(4)).fill(5);
+      // The owner's replies are dropped from here, so both writes stay unanswered until the
+      // reconnect: only the private one was captured, and only it is resent.
+      const reply = local.port1.onmessage;
+      let dropping = true;
+      local.port1.onmessage = (event) => {
+        if (dropping && (event.data as { t?: string }).t === "done") return;
+        reply?.(event);
+      };
+      const refused = db.insert("sab_r", [{ id: 1, b: shared }]).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      const kept = db.insert("sab_r", [{ id: 2, b: "nine" }]);
+      expect(await refused).toBeInstanceOf(TypeError);
+      shared.fill(1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      dropping = false;
+      const next = createLocalChannel();
+      owner.server.accept(next.port2);
+      await client.reconnect(next.port1);
+      expect((await kept).affectedRows).toBe(1);
+      expect((await db.query("SELECT id, b FROM sab_r ORDER BY id")).rows()).toEqual([
+        { id: 2, b: "nine" },
+      ]);
+      next.port1.close();
+      next.port2.close();
+    } finally {
+      await db.close();
+      local.port1.close();
+      local.port2.close();
+      await owner.close();
+    }
+  });
 });

@@ -69,6 +69,8 @@ import {
   RequestExpiredError,
   SessionLostError,
   DatabaseReplacedError,
+  UnsupportedCatalogError,
+  UnsupportedEncodingError,
   UnsupportedPlanError,
 } from "../errors.js";
 export interface WireError {
@@ -117,8 +119,15 @@ function serializeWireError(error: unknown, depth = 0): WireError {
       // Drop non-cloneable fields so postMessage succeeds.
     }
   }
+  // A non-Error object cause (MemoryAdmissionError's figures, say) has nothing an `Error` could
+  // carry but "[object Object]": it is dropped, and the error's own fields cross instead.
   const cause =
-    error.cause === undefined || depth >= MAX_SERIALIZED_CAUSE_DEPTH
+    error.cause === undefined ||
+    depth >= MAX_SERIALIZED_CAUSE_DEPTH ||
+    (typeof error.cause === "object" &&
+      error.cause !== null &&
+      !(error.cause instanceof Error) &&
+      !(typeof DOMException !== "undefined" && error.cause instanceof DOMException))
       ? undefined
       : serializeWireError(error.cause, depth + 1);
   return {
@@ -597,8 +606,8 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["LogCorruptionError", LogCorruptionError],
   ["ManifestCorruptionError", ManifestCorruptionError],
   ["DurableFormatError", DurableFormatError],
-  ["UnsupportedCatalogError", DurableFormatError],
-  ["UnsupportedEncodingError", DurableFormatError],
+  ["UnsupportedCatalogError", UnsupportedCatalogError],
+  ["UnsupportedEncodingError", UnsupportedEncodingError],
   ["LegacyDataError", LegacyDataError],
   ["DatabaseIdentityExhaustedError", DatabaseIdentityExhaustedError],
   ["MemoryAdmissionError", MemoryAdmissionError],

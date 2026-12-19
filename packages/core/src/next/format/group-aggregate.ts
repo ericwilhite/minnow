@@ -10,6 +10,7 @@ import { DURABLE_CODECS, DURABLE_FORMATS, requireHeader } from "../durable-forma
 import { MAX_BLOB_BYTES, type ByteBudget } from "../storage/extents.js";
 import type { ColumnChunk, BlobRef, ChunkData } from "./manifest.js";
 import type { PhysicalType } from "../types.js";
+import { DurableFormatError } from "../errors.js";
 import { ManifestCorruptionError, valid } from "./bytes.js";
 import { parseCharge, ParseBudgetError, type Parsed } from "./manifest-codec.js";
 
@@ -424,7 +425,10 @@ export function decodeGroupAggregateRecord(
     return { value: { nonNullCount, sum }, charge };
   } catch (error) {
     budget.free(charge);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     throw new ManifestCorruptionError("Group aggregate does not decode", { cause: error });
   }
 }

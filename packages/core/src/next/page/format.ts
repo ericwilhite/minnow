@@ -98,10 +98,12 @@ export class PageCorruptionError extends MinnowError {
 /**
  * A value layout the page format does not store (yet): decimal coefficients past 128 bits
  * (`bigint[]`), and locators (query-local by design). Raised by the writer, never by a
- * reader of stored pages.
+ * reader of stored pages: a value this build cannot write, not a newer stored format, so it is
+ * SQLSTATE 0A000 (feature_not_supported) and `classifyError` reports it as `sql`.
  */
-export class UnsupportedPageLayoutError extends Error {
+export class UnsupportedPageLayoutError extends MinnowError {
   readonly code = "MINNOW_PAGE_UNSUPPORTED_LAYOUT";
+  override readonly sqlState = "0A000";
   constructor(message: string) {
     super(message);
     this.name = "UnsupportedPageLayoutError";

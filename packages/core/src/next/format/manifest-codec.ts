@@ -49,6 +49,7 @@ import { LIST_PAGE_EXTENTS, type ExtentListPage } from "../storage/extent-list.j
 import { MAX_BLOB_BYTES } from "../storage/extents.js";
 import type { ByteBudget, ExtentWriter } from "../storage/extents.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
+import { DurableFormatError } from "../errors.js";
 import { ByteReader, ByteWriter, ManifestCorruptionError, valid } from "./bytes.js";
 import type { ClientLedgerEntry } from "./ledger.js";
 import {
@@ -124,7 +125,10 @@ function charged<T>(
     return { value, charge };
   } catch (error) {
     budget.free(charge);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     // Anything else from a damaged blob (none is expected) is still corruption, never a crash.
     throw new ManifestCorruptionError(`Manifest blob does not decode: ${String(error)}`, {
       cause: error,
@@ -685,7 +689,10 @@ export function tryDecodeGroupRootView(
     return { value, charge };
   } catch (error) {
     budget.free(maximum);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     throw new ManifestCorruptionError(`Manifest blob does not decode: ${String(error)}`, {
       cause: error,
     });

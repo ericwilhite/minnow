@@ -33,6 +33,8 @@ import {
   ClientClosedError,
   defaultErrorRegistry,
   fromWireError,
+  ownerErrorRegistry,
+  sqlErrorRegistry,
   toWireError,
 } from "../owner/errors.js";
 import { openOwner, type Owner } from "../owner/native-boot.js";
@@ -133,6 +135,7 @@ const CASES: readonly Case[] = [
     write: true,
     type: IndexKeyLimitError,
     code: "MINNOW_INDEX_KEY_TOO_LONG",
+    sqlState: "54000",
   },
 ];
 
@@ -164,6 +167,8 @@ const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
   "MemtableMemoryError",
   "MetadataAllocationTooLargeError",
   "NativeWriteStepChangedError",
+  // Thrown only on the page by `ensureOriginPersistence` (storage/persistence.ts), never by an
+  // owner; registering it would pull next/storage/ into the thin client (client-isolation.test.ts).
   "OriginPersistenceRequiredError",
   "OwnerFigureContractError",
   "OwnerPlacementRequiredError",
@@ -320,6 +325,61 @@ describe("SQL errors crossing the owner port", () => {
     );
     expect(stale, "Stale or duplicate entries in INTERNAL_ONLY_MINNOW_ERRORS").toEqual([]);
   });
+
+  // Behavioral, not by name: an instance of each registered class crosses `toWireError` /
+  // `fromWireError` and comes back on that very class, under every class it extends. A registry
+  // entry naming one class but holding another (a subclass registered as its base) fails here.
+  describe.each([
+    ["ownerErrorRegistry", ownerErrorRegistry],
+    ["sqlErrorRegistry", sqlErrorRegistry],
+  ] as const)(
+    "every %s entry round-trips under its own class and superclasses",
+    (_label, registry) => {
+      it.each([...registry.keys()])("%s", (name) => {
+        const ctor = registry.get(name);
+        if (ctor === undefined) throw new Error(`${name} is not registered`);
+        // The key is the class's own name: the entry holds exactly the class it names.
+        expect(ctor.name).toBe(name);
+        // An instance of the class as the owner would hold it (fields set, constructor not run:
+        // every constructor takes different arguments).
+        const original = Object.assign(Object.create(ctor.prototype as object) as Error, {
+          message: `${name} crossed`,
+          code: "MINNOW_TEST_CROSSING",
+          detailValue: 7,
+        });
+        Object.defineProperty(original, "name", {
+          value: name,
+          writable: true,
+          configurable: true,
+        });
+        const rebuilt = fromWireError(structuredClone(toWireError(original)), defaultErrorRegistry);
+        expect(Object.getPrototypeOf(rebuilt)).toBe(ctor.prototype);
+        expect(rebuilt).toBeInstanceOf(ctor);
+        expect(rebuilt).toBeInstanceOf(Error);
+        expect(rebuilt instanceof MinnowError).toBe(true);
+        // Every superclass up to Error holds as well (DurableFormatError for the format refusals,
+        // RangeError for MemoryAdmissionError, and so on).
+        const superclasses: string[] = [];
+        for (
+          let proto = Object.getPrototypeOf(ctor.prototype) as object | null;
+          proto !== null && proto !== Object.prototype;
+          proto = Object.getPrototypeOf(proto) as object | null
+        ) {
+          const superclass = (proto as { constructor: new (...args: never[]) => Error })
+            .constructor;
+          expect(rebuilt).toBeInstanceOf(superclass);
+          superclasses.push(superclass.name);
+        }
+        expect(superclasses).toContain("Error");
+        expect(rebuilt).toMatchObject({
+          name,
+          message: `${name} crossed`,
+          code: "MINNOW_TEST_CROSSING",
+          detailValue: 7,
+        });
+      });
+    },
+  );
 
   it("recognises client-side Minnow errors and rejects foreign ones", () => {
     expect(new ClientClosedError()).toBeInstanceOf(MinnowError);

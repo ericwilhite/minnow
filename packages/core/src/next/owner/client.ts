@@ -30,7 +30,9 @@ import {
  * during its handshake.
  *
  * ## Giving up (connector.ts "unresponsive")
- * `giveUp(detail)`: no owner was reachable for `DEFAULT_UNRESPONSIVE_AFTER_MS`. Every waiting
+ * `giveUp(detail, cause?)`: no owner was reachable for `DEFAULT_UNRESPONSIVE_AFTER_MS` (the
+ * connector passes `OwnerUnresponsiveError`), or the owner is gone for a known reason (an
+ * in-process owner stopped: `detail` says why, and is the cause by default). Every waiting
  * sent classified mutation fails with `OutcomeUnknownError` and keeps its wire seq for late
  * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent
  * or a read proven outside any transaction (`changesNothing`), `unknown` if sent and unanswered
@@ -64,7 +66,6 @@ import {
   ConnectionRefusedError,
   OwnerUnreachableError,
   OutcomeUnknownError,
-  OwnerUnresponsiveError,
   RequestExpiredError,
   SupersededError,
   fromWireError,
@@ -81,7 +82,6 @@ import {
 } from "./frame.js";
 import {
   DEFAULT_RESULT_WINDOW_BYTES,
-  DEFAULT_UNRESPONSIVE_AFTER_MS,
   RELEASE_DELAY_MS,
   LEASE_RELEASE_FAILURE_CONTEXT,
   MIN_PROTOCOL_VERSION,
@@ -796,11 +796,12 @@ export class ProtocolClient {
    * Other requests retain `OwnerUnreachableError`, effect `none` if never sent or a read proven
    * outside any transaction (`changesNothing`), `unknown` if sent otherwise. A sent BEGIN or
    * unknown statement leaves its session lost (a cause at its place, as on a reconnect). New requests fail at once until the next connection.
+   *
+   * `cause` is why: the connector's deadline passes `OwnerUnresponsiveError`. Without one, the
+   * cause is `detail` itself (an `OwnerUnreachableError`): an in-process owner that stopped is
+   * reported with its stop reason, never as a timeout that did not happen.
    */
-  giveUp(
-    detail: string,
-    cause: Error = new OwnerUnresponsiveError(DEFAULT_UNRESPONSIVE_AFTER_MS),
-  ): void {
+  giveUp(detail: string, cause: Error = new OwnerUnreachableError(detail)): void {
     if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
     const pendingLiveSeqs = new Set<number>();

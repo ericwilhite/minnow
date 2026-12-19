@@ -75,6 +75,7 @@ import { ByteWriter as MetadataWriter } from "../format/bytes.js";
 import { readKeyPointer, writeKeyPointer } from "../format/key-pointer.js";
 import { readRunKey, writeRunKey } from "../format/run-key.js";
 import { OverflowKeys, overflowKeyBytes } from "../write/overflow-keys.js";
+import { DurableFormatError } from "../errors.js";
 import { ByteReader as MetadataReader, ManifestCorruptionError } from "../format/bytes.js";
 import { decodeDeletionBitmap } from "../format/deletion-bitmap.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -1757,7 +1758,9 @@ for (const seed of seedsFor("next-durable-embedded-octets", [0xb2ab, 0xb2ac]))
               expect(() => readRunEncoding(value)).toThrow(
                 expect.objectContaining({ code: "MINNOW_UNSUPPORTED_ENCODING" }),
               );
-              expect(() => readRunEncoding(value)).toThrow(ManifestCorruptionError);
+              // A newer build's encoding: refused as an unsupported format, never as corruption.
+              expect(() => readRunEncoding(value)).toThrow(DurableFormatError);
+              expect(() => readRunEncoding(value)).not.toThrow(ManifestCorruptionError);
               expect(() => readRunEncoding(value)).toThrow(/^Unknown run encoding/u);
             }
           }

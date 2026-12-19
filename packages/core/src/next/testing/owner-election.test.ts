@@ -26,8 +26,10 @@ import {
   BROKER_PROTOCOL,
   LIVENESS_IDLE_RELEASE_MS,
   hostLockName,
+  ownerLockName,
   skewChannelName,
   type HostContext,
+  type SkewSignal,
 } from "../owner/election.js";
 import { SupersededError } from "../owner/errors.js";
 import {
@@ -548,6 +550,145 @@ describe("step-down and version skew", () => {
     expect(older.connector.hosting).toBe(true);
   });
 
+  // The reverse of the above: the newer build boots the owner first. Its owner speaks the newer
+  // build's whole range, so an older tab still inside it connects at the older version.
+  it("an owner booted by a newer build with an overlapping range serves an older tab without superseding it", async () => {
+    const w = world();
+    let newerSuperseded = 0;
+    let olderSuperseded = 0;
+    const newer = tab(w, {
+      protocol: PROTOCOL_VERSION + 1,
+      minProtocol: PROTOCOL_VERSION,
+      onSuperseded: () => {
+        newerSuperseded++;
+      },
+    });
+    await newer.connector.start();
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION + 1);
+    await newer.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    expect(older.connector.status).toBe("connected");
+    expect(older.connector.hosting).toBe(false);
+    expect(older.client.negotiatedProtocol).toBe(PROTOCOL_VERSION);
+    expect(older.client.ownerId).toBe(newer.client.ownerId);
+    expect((await older.client.query("SELECT * FROM t")).rows()).toEqual([]);
+    await sleep(50);
+    expect(olderSuperseded).toBe(0);
+    expect(newerSuperseded).toBe(0);
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.connector.status).toBe("connected");
+  });
+
+  it("an overlapping owner's startup announcement, read while settling skew, does not supersede an older tab", async () => {
+    const w = world();
+    const V = PROTOCOL_VERSION;
+    // The announcement a real [V, V + 1] owner makes when it starts, captured off its channel.
+    const announced = await new Promise<SkewSignal>((resolve) => {
+      const channel = new BroadcastChannel(skewChannelName("announcing"));
+      const client = new MessageChannel();
+      cleanups.push(() => {
+        channel.close();
+        client.port1.close();
+        client.port2.close();
+      });
+      channel.onmessage = (event: MessageEvent) => {
+        if ((event.data as SkewSignal).t === "owner") resolve(event.data as SkewSignal);
+      };
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "announcing",
+          build: "newer",
+          clientPort: client.port2,
+          brokerPort: null,
+          settings: { protocol: V + 1, minProtocol: V },
+        },
+        factory(w),
+        { locks: w.registry.context(), post: () => undefined },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    expect(announced).toMatchObject({ t: "owner", protocol: V + 1, minProtocol: V });
+    // An older [V, V] tab is told the owner is unreachable, so it asks who owns (connector.ts
+    // `#settleSkew`); the announcement above arrives as its answer, as a starting owner's does.
+    const skew = new BroadcastChannel(skewChannelName("db"));
+    let asked = 0;
+    skew.onmessage = (event: MessageEvent) => {
+      if ((event.data as SkewSignal).t !== "whoOwns") return;
+      asked++;
+      skew.postMessage(announced);
+    };
+    const { server } = ownerHarness({ protocol: V + 1, minProtocol: V });
+    // That owner holds the host lock, as a live owner does (the connector watches it).
+    void w.registry
+      .context()
+      .request(hostLockName("db"), {}, () => new Promise<void>(() => undefined));
+    let connects = 0;
+    let superseded = 0;
+    const client = new ProtocolClient({ protocol: V, minProtocol: V });
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks: w.registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "i" });
+        port1.onmessage = (event: MessageEvent) => {
+          const message = event.data as { t?: string; nonce?: number };
+          if (message.t !== "connect") return;
+          connects++;
+          if (connects === 1) {
+            port1.postMessage({ t: "unreachable", nonce: message.nonce });
+            return;
+          }
+          const channel = new MessageChannel();
+          server.accept(channel.port1);
+          cleanups.push(() => {
+            channel.port1.close();
+            channel.port2.close();
+          });
+          port1.postMessage(
+            { t: "port", nonce: message.nonce, ownerId: "owner-1", port: channel.port2 },
+            [channel.port2],
+          );
+        };
+        cleanups.push(() => {
+          port1.close();
+          port2.close();
+        });
+        return port2;
+      },
+      startOwner: null,
+      context: (): HostContext => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      announcements: false,
+      retryMs: 20,
+      onSuperseded: () => {
+        superseded++;
+      },
+    });
+    cleanups.push(() => {
+      skew.close();
+      connector.close();
+      client.close();
+    });
+    await connector.start();
+    expect(asked).toBeGreaterThanOrEqual(1);
+    expect(superseded).toBe(0);
+    expect(connector.status).toBe("connected");
+    expect(client.negotiatedProtocol).toBe(V);
+    expect(client.supersededError).toBeNull();
+  });
+
   it("an owner steps aside only for a supersede signal it cannot talk to", async () => {
     const w = world();
     let superseded = 0;
@@ -630,6 +771,93 @@ describe("step-down and version skew", () => {
     expect(performance.now() - started).toBeLessThan(1_000);
     const failed = statuses.find((status) => status.t === "minnow:failed");
     expect(failed?.t === "minnow:failed" ? failed.error.message : "").toMatch(/broker protocol/u);
+  });
+
+  it("an owner whose broker never announces itself fails at the registration bound and releases both locks", async () => {
+    const w = world();
+    const broker = new MessageChannel();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      for (const port of [broker.port1, broker.port2, client.port1, client.port2]) port.close();
+    });
+    // A broker port to nothing: no `instance` announcement ever arrives, so no registration
+    // starts (the registration's own deadline is never armed).
+    const registers: unknown[] = [];
+    broker.port1.onmessage = (event: MessageEvent) => {
+      registers.push(event.data);
+    };
+    const statuses: OwnerHostStatus[] = [];
+    const stopped = new Promise<void>((resolve) => {
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "db",
+          build: "test",
+          clientPort: client.port2,
+          brokerPort: broker.port2,
+          settings: {},
+        },
+        factory(w),
+        {
+          locks: w.registry.context(),
+          registrationBoundMs: 60,
+          post: (status) => {
+            statuses.push(status);
+            if (status.t === "minnow:stopped") resolve();
+          },
+        },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    await stopped;
+    expect(statuses.map((status) => status.t)).toEqual([
+      "minnow:ready",
+      "minnow:failed",
+      "minnow:stopped",
+    ]);
+    const failed = statuses.find((status) => status.t === "minnow:failed");
+    expect(failed?.t === "minnow:failed" ? failed.error.message : "").toMatch(
+      /broker did not announce itself within 60 ms/u,
+    );
+    expect(registers.filter((m) => (m as { t?: string }).t === "register")).toEqual([]);
+    // Both locks go with the stop (released as `minnow:stopped` is posted, freed a turn later).
+    await until(
+      () => !w.registry.held(hostLockName("db")) && !w.registry.held(ownerLockName("db")),
+      1_000,
+    );
+  });
+
+  it("an owner without a broker keeps serving past the registration bound", async () => {
+    const w = world();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      client.port1.close();
+      client.port2.close();
+    });
+    const statuses: OwnerHostStatus[] = [];
+    const host = await startOwnerHost(
+      {
+        t: "minnow:host",
+        database: "db",
+        build: "test",
+        clientPort: client.port2,
+        brokerPort: null,
+        settings: {},
+      },
+      factory(w),
+      {
+        locks: w.registry.context(),
+        registrationBoundMs: 20,
+        post: (status) => {
+          statuses.push(status);
+        },
+      },
+    );
+    cleanups.push(() => void host.stop("closing", false));
+    await sleep(80);
+    expect(statuses.map((status) => status.t)).toEqual(["minnow:ready"]);
+    expect(host.registration).toEqual({ instance: null, confirmed: false, error: null });
+    expect(w.registry.held(hostLockName("db"))).toBe(true);
+    expect(w.registry.held(ownerLockName("db"))).toBe(true);
   });
 
   it("a newer build whose oldest version is past the owner's supersedes it", async () => {

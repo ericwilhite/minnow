@@ -86,6 +86,9 @@ import {
   type LifecycleEvent,
   type SkewSignal,
 } from "./election.js";
+import { DatabaseIdentityExhaustedError } from "../errors.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { InvalidStoreNameError } from "../store-name.js";
 import {
   ClientClosedError,
   ConnectionRefusedError,
@@ -98,6 +101,7 @@ import {
   StoreConflictError,
   StoreCorruptionError,
   StoreLockedError,
+  StoreQuotaError,
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
@@ -113,9 +117,16 @@ import {
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
 
 /**
- * Non-retryable storage/format refusals reported during owner startup: retrying the same legacy,
- * corrupt, or incompatible store cannot succeed and must surface the typed refusal immediately
- * instead of retrying for the discovery bound and wrapping it in `OwnerUnreachableError`.
+ * Deterministic refusals reported during owner startup: starting the same owner again on the same
+ * store, settings and origin fails the same way, so the typed refusal surfaces on the first
+ * failure (one spawn, its locks released) instead of being retried for the discovery bound and
+ * wrapped in `OwnerUnreachableError`. A legacy, corrupt or newer-format store (`DurableFormatError`
+ * covers `UnsupportedCatalogError` and `UnsupportedEncodingError`); a store another adapter or
+ * process holds; a full origin (`StoreQuotaError`); an exhausted database identity; an invalid
+ * store name; a memory minimum above the cap (`overCap`; plain memory pressure is transient and
+ * retried). (`OriginPersistenceRequiredError` is thrown only on the page, by
+ * `ensureOriginPersistence`, never by an owner.) Automatic retries stop; an explicit `start()` after
+ * the condition changed (space freed, a larger cap) tries again.
  */
 function isTerminalStartupError(error: unknown): error is Error {
   return (
@@ -125,7 +136,11 @@ function isTerminalStartupError(error: unknown): error is Error {
     error instanceof StoreLockedError ||
     error instanceof LogCorruptionError ||
     error instanceof ManifestCorruptionError ||
-    error instanceof DurableFormatError
+    error instanceof DurableFormatError ||
+    error instanceof StoreQuotaError ||
+    error instanceof DatabaseIdentityExhaustedError ||
+    error instanceof InvalidStoreNameError ||
+    (error instanceof MemoryAdmissionError && error.overCap)
   );
 }
 
@@ -896,22 +911,29 @@ export class OwnerConnector {
     let handle: OwnerHandle;
     // From here until ready or failure, startup is bounded by its progress (`ConnectorStatus`).
     const own = this.#awaitOwnStartup();
+    let brokerPort: MessagePort | null = null;
     try {
+      brokerPort = this.#options.openBroker?.() ?? null;
       handle = start({
         database,
         build: this.#options.build ?? "",
         clientPort: channel.port2,
-        brokerPort: this.#options.openBroker?.() ?? null,
+        brokerPort,
         // The no-progress bound, so the worker reports progress well inside it (native-worker.ts).
+        // The client's whole range: an owner given only `protocol` would speak that one version
+        // and refuse (or supersede) an older tab whose range still overlaps this build's.
         settings: {
           ...this.#options.settings,
           protocol: this.#client.protocol,
+          minProtocol: this.#client.minProtocol,
           progressBoundMs: this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS,
         },
       });
     } catch (error) {
+      // Nothing started: the ports it would have taken are this context's to close.
       channel.port1.close();
       channel.port2.close();
+      brokerPort?.close();
       throw error; // start() releases the pending election and arms the waiting-SQL deadline.
     }
     starting.handle = handle;
@@ -1603,7 +1625,20 @@ export function workerOwner(
   platform: HostContext["platform"],
 ): StartOwner {
   return (init) => {
-    const worker = createWorker();
+    // The ports go to the worker only once `minnow:host` is posted. A worker that cannot be
+    // created, or a post that throws (a port already transferred, a detached buffer in the
+    // settings), leaves no worker running and no port open behind the thrown error.
+    const closeInitPorts = () => {
+      init.clientPort.close();
+      init.brokerPort?.close();
+    };
+    let worker: Worker;
+    try {
+      worker = createWorker();
+    } catch (error) {
+      closeInitPorts();
+      throw error;
+    }
     let resolveReady: (ownerId: string) => void = () => undefined;
     let rejectReady: (error: Error) => void = () => undefined;
     let resolveStopped: (reason: StepDown["reason"]) => void = () => undefined;
@@ -1655,7 +1690,17 @@ export function workerOwner(
     };
     const transfer: Transferable[] = [init.clientPort];
     if (init.brokerPort !== null) transfer.push(init.brokerPort);
-    worker.postMessage({ ...init, t: "minnow:host" } satisfies OwnerHostInit, transfer);
+    try {
+      worker.postMessage({ ...init, t: "minnow:host" } satisfies OwnerHostInit, transfer);
+    } catch (error) {
+      finished = true;
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+      // A post that throws transfers nothing (the structured clone fails before any transfer).
+      closeInitPorts();
+      throw error;
+    }
     void stopped.then(() => {
       finished = true;
     });

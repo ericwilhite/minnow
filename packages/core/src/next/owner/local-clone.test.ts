@@ -287,4 +287,45 @@ describe("localClone", () => {
     expect(copy.list[0]).toBe(copy);
     expect(copy).not.toBe(node);
   });
+
+  // The one deliberate difference from structuredClone (local-clone.ts module comment): shared
+  // memory would stay shared through the copy, so the protocol refuses it on every path.
+  it("refuses a SharedArrayBuffer or a view of one anywhere, before anything moves", () => {
+    const shared = new SharedArrayBuffer(16);
+    const refusal = /does not accept SharedArrayBuffer/u;
+    for (const value of [
+      shared,
+      new Uint8Array(shared),
+      new Int32Array(shared, 4, 2),
+      new DataView(shared),
+      { nested: [{ deep: new Float64Array(shared) }] },
+      [1, "a", new BigInt64Array(shared)],
+      // Values the walk leaves to structuredClone: checked on the clone.
+      new Map([["k", new Uint8Array(shared)]]),
+      new Set([shared]),
+    ]) {
+      // structuredClone keeps the memory shared, which is what the protocol cannot allow.
+      expect(() => localClone(value)).toThrow(TypeError);
+      expect(() => localClone(value)).toThrow(refusal);
+    }
+    // An Error's own extra fields are not cloned (structuredClone keeps name, message, stack and
+    // cause), so nothing shared survives into its copy.
+    expect(
+      (
+        localClone(Object.assign(new Error("boom"), { payload: new Uint8Array(shared) })) as {
+          payload?: unknown;
+        }
+      ).payload,
+    ).toBeUndefined();
+    // A refused walk detaches nothing it was asked to move.
+    const moving = new Uint8Array([1, 2, 3]);
+    expect(() => localClone({ moving, shared: new Uint8Array(shared) }, [moving.buffer])).toThrow(
+      refusal,
+    );
+    expect(detached(moving.buffer)).toBe(false);
+    // The caller's memory stays as it was and private buffers still copy.
+    expect(new Uint8Array(shared)[0]).toBe(0);
+    const copy = localClone({ plain: Uint8Array.of(4) });
+    expect(copy.plain).toEqual(Uint8Array.of(4));
+  });
 });

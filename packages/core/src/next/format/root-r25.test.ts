@@ -5,11 +5,7 @@ import { manifestReader, MetadataReader } from "./metadata-reader.js";
 import { describe, expect, it } from "vitest";
 import fixture from "./root-r25.fixture.json";
 import development from "./root-before-r25.fixture.json";
-import {
-  decodeManifestRoot,
-  encodeManifestRoot,
-  ManifestCorruptionError,
-} from "./manifest-codec.js";
+import { decodeManifestRoot, encodeManifestRoot } from "./manifest-codec.js";
 import { listedRootExtents, reachableExtents } from "./reachable.js";
 import { MANIFEST_FORMAT_VERSION, type ManifestRoot } from "./manifest.js";
 import { UnsupportedEncodingError } from "./encoding.js";
@@ -246,8 +242,10 @@ for (const kind of ["opfs", "indexeddb"] as const)
       const lease = await store.acquire();
       try {
         const session = await store.open(lease);
+        // Its manifest encoding is one this build does not read: refused as an unsupported format
+        // (a DurableFormatError, never corruption), and left exactly as it was.
         await expect(openExtentSpace(session, options())).rejects.toBeInstanceOf(
-          ManifestCorruptionError,
+          UnsupportedEncodingError,
         );
         expect(await session.readRoot()).toEqual(bytes(development.rootHex));
         await session.close();

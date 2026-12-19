@@ -21,11 +21,18 @@
  *   where `structuredClone` refuses every proxy with `DataCloneError` (a revoked proxy throws
  *   `TypeError` here). A proxy cannot be told apart from its target without a host API.
  *
- * Anything else — a class instance, a `Map`, an `Error`, a `DataView`, a sparse array, a shared
- * or resizable buffer, a transfer list it cannot honour — falls back to `structuredClone` for
+ * Anything else — a class instance, a `Map`, an `Error`, a `DataView`, a sparse array, a
+ * resizable buffer, a transfer list it cannot honour — falls back to `structuredClone` for
  * the whole value, which copies, refuses or throws exactly as it always has. The walk detaches
  * nothing, so the fallback always sees the value untouched; only a getter on a plain object runs
  * twice when the walk passed it before falling back.
+ *
+ * One deliberate difference: a `SharedArrayBuffer`, or a view of one, anywhere in the value is
+ * refused with `TypeError` (the owner protocol has no shared memory: protocol.ts). `structuredClone`
+ * would keep sharing its memory, so a request "copied" from the caller's input would still change
+ * when the caller wrote to it, after the call returned and in a resend after a reconnect. Live
+ * parameters refuse it the same way (live-params.ts). The walk refuses before it detaches
+ * anything; a value that falls back is checked on its clone (the clone has no getters to run).
  */
 
 type Target = Record<string, unknown> | unknown[];
@@ -66,6 +73,58 @@ const canTransfer =
 
 function transferBuffer(buffer: ArrayBuffer): ArrayBuffer {
   return (buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer();
+}
+
+/** The refusal of shared memory anywhere in a protocol value (see the module comment). */
+export function sharedMemoryRefusal(): TypeError {
+  return new TypeError("The owner protocol does not accept SharedArrayBuffer values");
+}
+
+/** Whether `buffer` is a `SharedArrayBuffer` (of any realm). */
+function isShared(buffer: unknown): boolean {
+  return (
+    typeof buffer === "object" &&
+    buffer !== null &&
+    Object.prototype.toString.call(buffer) === "[object SharedArrayBuffer]"
+  );
+}
+
+/**
+ * Throws `sharedMemoryRefusal()` if `value` is a `SharedArrayBuffer` or a view of one. For input
+ * the client reads and repacks before `localClone` sees it (a columnar write's validity mask), so
+ * it is refused as every other capture path refuses it, not silently copied.
+ */
+export function refuseSharedView(value: unknown): void {
+  if (isShared(value) || (ArrayBuffer.isView(value) && isShared(value.buffer)))
+    throw sharedMemoryRefusal();
+}
+
+/** Throws `sharedMemoryRefusal()` if a structured-clone result reaches shared memory. */
+function refuseSharedIn(root: unknown): void {
+  if (typeof SharedArrayBuffer === "undefined") return;
+  const seen = new Set<object>();
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (typeof value !== "object" || value === null || seen.has(value)) continue;
+    seen.add(value);
+    if (isShared(value)) throw sharedMemoryRefusal();
+    if (ArrayBuffer.isView(value)) {
+      if (isShared(value.buffer)) throw sharedMemoryRefusal();
+      continue;
+    }
+    if (value instanceof Map) {
+      for (const [key, item] of value) stack.push(key, item);
+      continue;
+    }
+    if (value instanceof Set) {
+      for (const item of value) stack.push(item);
+      continue;
+    }
+    // A clone's objects and arrays have only own data properties: reading them runs nothing.
+    for (const key of Object.keys(value)) stack.push((value as Record<string, unknown>)[key]);
+    if ("cause" in value) stack.push((value as { cause?: unknown }).cause);
+  }
 }
 
 /** Thrown inside the walk to fall back to `structuredClone`; never escapes. One instance. */
@@ -139,6 +198,7 @@ class Walk {
       return copy;
     }
     if (proto === ArrayBuffer.prototype) return this.#buffer(value as ArrayBuffer, target, key);
+    if (isShared(value)) throw sharedMemoryRefusal();
     throw BAIL;
   }
 
@@ -195,6 +255,7 @@ class Walk {
     // DataView and Float16Array have no entry: structuredClone takes them.
     const ctor = VIEWS.get(typedArrayName(source));
     const buffer = source.buffer;
+    if (isShared(buffer)) throw sharedMemoryRefusal();
     if (ctor === undefined || !plainBuffer(buffer)) throw BAIL;
     let copy: View;
     if (this.#moving.has(buffer)) {
@@ -216,9 +277,12 @@ class Walk {
 }
 
 function fallback<T>(value: T, transfer: readonly Transferable[] | undefined): T {
-  return transfer === undefined || transfer.length === 0
-    ? structuredClone(value)
-    : structuredClone(value, { transfer: [...transfer] });
+  const copy =
+    transfer === undefined || transfer.length === 0
+      ? structuredClone(value)
+      : structuredClone(value, { transfer: [...transfer] });
+  refuseSharedIn(copy);
+  return copy;
 }
 
 const NOTHING_MOVES: ReadonlySet<ArrayBuffer> = new Set();
