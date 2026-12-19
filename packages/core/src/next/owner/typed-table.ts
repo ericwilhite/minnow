@@ -502,6 +502,7 @@ function copyArray(source: readonly unknown[]): unknown[] {
 
 const hex = (bytes: Uint8Array): string => {
   let text = "";
+  // eslint-disable-next-line @typescript-eslint/prefer-for-of -- Index loop avoids Symbol.iterator on Uint8Array.
   for (let i = 0; i < bytes.length; i++) text += (bytes[i] ?? 0).toString(16).padStart(2, "0");
   return text;
 };

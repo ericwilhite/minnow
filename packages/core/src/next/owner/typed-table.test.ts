@@ -2,6 +2,7 @@
  * `typedTable()` against a real 1.0 `MinnowDatabase`: every handle operation is checked against
  * what plain SQL reads back, so the handle cannot drift from the engine it renders SQL for.
  */
+// eslint-disable-next-line no-restricted-imports -- Test-only cross-realm Date/Uint8Array fixtures.
 import vm from "node:vm";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
