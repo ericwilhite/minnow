@@ -5198,50 +5198,86 @@ export class WritePathImpl implements WritePath, EngineHooks {
     wait?: RowsWait,
     knownBytes?: () => number,
   ): MaybePromise<T> {
+    const verifyKnown = (value: T): T => {
+      if (knownBytes !== undefined) {
+        const overflow = this.#knownReadOverflow(knownBytes, wait?.holdings);
+        if (overflow !== null) throw overflow;
+      }
+      return value;
+    };
     try {
       const result = read();
-      if (!(result instanceof Promise)) return result;
-      return result.catch((error: unknown) => {
+      if (!(result instanceof Promise)) return verifyKnown(result);
+      return result.then(verifyKnown, (error: unknown) => {
         if (!isBudgetRefusal(error)) throw error;
-        return this.#retryReadWithBudget(read, error, wait, knownBytes);
+        return this.#retryReadWithBudget(read, error, wait, knownBytes).then(verifyKnown);
       });
     } catch (error) {
       if (!isBudgetRefusal(error)) throw error;
-      return this.#retryReadWithBudget(read, error, wait, knownBytes);
+      return this.#retryReadWithBudget(read, error, wait, knownBytes).then(verifyKnown);
     }
   }
 
   /**
-   * A row read's refusal, deterministic (`overCap`) when what the read is known to hold at once
-   * (`knownBytes`, a lower bound: `KnownReadBytes`) exceeds what an ordinary request may ever be
-   * granted beside the registered lifetime holdings (`usableCapacity`: they are held for good, on
-   * an idle database too, and the read's output is none of them). The read learns its need one
-   * page at a time, so a refusal judged on the page it asks for next (fits once a live query
-   * closes) said nothing of the rows still to come: a bulk UPDATE of 60 rows of 5 MiB, which never
-   * fits at the default cap, was refused as transient beside a live query, and only once it closed
-   * as deterministic (Astra High P2). With 45 rows (225 MiB, the cap admitting 224 less 3 MB held
-   * for good) the read knew only 220 MiB: the row still in a memtable counted nothing, and the
-   * lifetime holdings were left out (Astra P2, second round). Every other refusal is returned as
-   * is.
+   * Maximum row-read working set an ordinary request can fit beside registered lifetime holdings,
+   * the calling statement's own active grants (counted once on underlying `GrantImpl`s), and the
+   * writer's non-reclaimable open-transaction metadata headroom. All three remain charged on an
+   * idle database too.
    */
-  #readRefusal(error: unknown, knownBytes: (() => number) | undefined): unknown {
-    if (!(error instanceof MemoryAdmissionError) || error.overCap || knownBytes === undefined)
-      return error;
+  #readAdmits(holdings: (() => WaitingHoldings) | undefined): number {
+    const governor = this.#credits.governor;
+    const usable = governor.capBytes - governor.reserveBytes - (governor.permanentBytes ?? 0);
+    let statementOwn = 0;
+    if (holdings !== undefined) {
+      try {
+        statementOwn = governor.grantsHeldBytes?.(holdings().grants) ?? 0;
+      } catch {
+        statementOwn = 0;
+      }
+    }
+    return Math.max(0, usable - statementOwn - this.#credits.openMetadataFloorBytes);
+  }
+
+  /**
+   * Returns a deterministic admission error when `knownBytes()` (strict lower bound from
+   * `KnownReadBytes`) exceeds `#readAdmits(holdings)`, independent of whether `PageCache` was warm
+   * or cold.
+   */
+  #knownReadOverflow(
+    knownBytes: () => number,
+    holdings: (() => WaitingHoldings) | undefined,
+  ): MemoryAdmissionError | null {
     let known: number;
     try {
       known = knownBytes();
     } catch {
-      return error;
+      return null;
     }
-    const governor = this.#credits.governor;
-    const admits = governor.capBytes - governor.reserveBytes - (governor.permanentBytes ?? 0);
-    if (!(known > admits)) return error;
+    const admits = this.#readAdmits(holdings);
+    if (!(known > admits)) return null;
     return deterministicAdmissionError(
       "write path row read",
       known,
       admits,
       "reads more rows at once than the memory cap admits: plan smaller batches",
     );
+  }
+
+  /**
+   * A row read's refusal, deterministic (`overCap`) when what the read is known to hold at once
+   * (`knownBytes`, a strict lower bound: `KnownReadBytes`) exceeds `#readAdmits(holdings)` (the
+   * cap less reserve, registered lifetime holdings, the statement's own active grants, and the
+   * writer's non-reclaimable open-transaction metadata headroom). Every other refusal is returned
+   * as is.
+   */
+  #readRefusal(
+    error: unknown,
+    knownBytes: (() => number) | undefined,
+    holdings: (() => WaitingHoldings) | undefined,
+  ): unknown {
+    if (!(error instanceof MemoryAdmissionError) || error.overCap || knownBytes === undefined)
+      return error;
+    return this.#knownReadOverflow(knownBytes, holdings) ?? error;
   }
 
   async #retryReadWithBudget<T>(
@@ -5304,7 +5340,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           signal?.throwIfAborted();
           this.#check();
           if (!reclaimed && !this.#headroom(target))
-            throw this.#readRefusal(refusalOf(lastError), knownBytes);
+            throw this.#readRefusal(refusalOf(lastError), knownBytes, holdings);
           extraCreditHeld = true;
         } else {
           const deficit = target - freeNow();
@@ -5327,7 +5363,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   continue;
                 }
               }
-              throw this.#readRefusal(error, knownBytes);
+              throw this.#readRefusal(error, knownBytes, holdings);
             }
             try {
               signal?.throwIfAborted();
@@ -5398,9 +5434,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * lifetime grants, no queued maintenance, no evictable cache; a request waiting beside it frees
    * nothing and does not count), the writer runs no work of its own (`#ownWorkIdle`), and the
    * governor makes no progress for `QUIET_TICKS` ticks in a row. What still holds memory then is
-   * held by nothing running here (an open subscription, an idle transaction's snapshot): only an
-   * outside event could free it. Deterministic (`overCap`): what is missing is held by something
-   * no figure names, so whether the statement could ever fit is unknown.
+   * held by nothing running here (an open subscription, a parked cursor, or an idle transaction's
+   * snapshot): only an outside event could free it. Transient (`overCap: false`) when
+   * `otherWorkHeldBytes` shows parked cursors or live queries hold enough memory to satisfy the
+   * ask once closed (`otherWork > 0 && free + otherWork >= bytes`), and deterministic (`overCap`)
+   * otherwise.
    *
    * Never beside running work: a statement, flush, merge or export holds a grant while it runs
    * (a query between batches keeps its minimum), and its end wakes the queue, so the wait is

@@ -330,6 +330,8 @@ export interface MemoryGovernor {
   readonly evictableCacheBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
   otherWorkHeldBytes?(holdings: WaitingHoldings): number;
+  /** Bytes held by the unique open underlying grants in `grants` (never double-counting wrappers). */
+  grantsHeldBytes?(grants: readonly Grant[]): number;
   admit(options: AdmitOptions): Promise<Grant>;
   /** One FIFO admission, then an atomic split. A zero-total group needs no shared capacity. */
   admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]>;
@@ -2376,7 +2378,9 @@ export class Governor implements MemoryGovernor {
     /**
      * Optional breakdown for lifetime bytes held inside shared grants outside `#permanentGrants`
      * (e.g. the write path's accounts) so `otherWorkHeldBytes` does not count them as releasable
-     * concurrent work.
+     * concurrent work. When `grants` is omitted, the bytes are assumed to live on the lent owner's
+     * grants and are subtracted only when `holdings.lent === undefined` (e.g. `LiveRuntime`'s
+     * `CHANGE_LISTENER_BYTES` on the write path's metadata account).
      */
     grantHoldings?: {
       readonly grants?: readonly Grant[];
@@ -2608,6 +2612,24 @@ export class Governor implements MemoryGovernor {
       if (included > 0) permanentInOtherGrants += Math.min(included, permanentBytes);
     }
     return this.pinnedCacheBytes + Math.max(0, grantsTotal - permanentInOtherGrants);
+  }
+
+  /** Sum of `grant.held` across unique open underlying grants belonging to this governor. */
+  grantsHeldBytes(grants: readonly Grant[]): number {
+    const seen = new Set<GrantImpl>();
+    let total = 0;
+    for (const grant of grants) {
+      if (
+        grant instanceof GrantImpl &&
+        grant.governor === this &&
+        !grant.closed &&
+        !seen.has(grant)
+      ) {
+        seen.add(grant);
+        total += grant.held;
+      }
+    }
+    return total;
   }
 
   /** Evictable bytes currently held across all registered caches. */

@@ -1053,6 +1053,56 @@ it("terminal abort followed by ROLLBACK without draining or cursor.close() relea
   await sessionClean(db, "after terminal abort + ROLLBACK without close()");
 });
 
+it("server releases cancelled-stream posted frames even when client release messages are suppressed", async () => {
+  // Fable P3 @ 9e2825fff: pin server.ts cancelled-stream release independently of client.ts #fail
+  // by dropping outgoing client "release" messages on the port after frames are buffered.
+  const { db, owner, port } = await setup();
+  port.postMessage({ t: "liveness", held: true });
+  const post = port.postMessage.bind(port);
+  let dropRelease = false;
+  port.postMessage = ((message: unknown, transfer?: Transferable[]) => {
+    if (
+      dropRelease &&
+      typeof message === "object" &&
+      message !== null &&
+      (message as { t?: unknown }).t === "release"
+    ) {
+      return;
+    }
+    return transfer === undefined ? post(message) : post(message, transfer);
+  }) as typeof port.postMessage;
+  try {
+    await db.execute("BEGIN");
+    await db.execute("UPDATE u SET v = v + 1 WHERE id = 7");
+    const controller = new AbortController();
+    const cursor = db.cursor(SELECT, [], { frameRows: 1000, signal: controller.signal });
+    const iter = cursor[Symbol.asyncIterator]();
+    expect((await iter.next()).done).toBe(false);
+    const fillDeadline = performance.now() + 2_000;
+    while (owner.server.stats.outstandingFrames === 0 && performance.now() < fillDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(owner.server.stats.outstandingFrames).toBeGreaterThan(0);
+    dropRelease = true;
+    controller.abort();
+    let failed: unknown = undefined;
+    const abortDeadline = performance.now() + 5_000;
+    while (performance.now() < abortDeadline) {
+      failed = await db.execute("SELECT 1").catch((error: unknown) => error);
+      if ((failed as { sqlState?: string } | undefined)?.sqlState === "25P02") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(failed).toMatchObject({ sqlState: "25P02" });
+    await db.execute("ROLLBACK");
+    const deadline = performance.now() + 2_000;
+    while (owner.server.stats.outstandingFrames > 0 && performance.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(owner.server.stats.outstandingFrames).toBe(0);
+  } finally {
+    port.postMessage = post;
+  }
+  await sessionClean(db, "after server-side cancelled-stream release");
+});
+
 it("a raw queryOnly ROLLBACK behind a full-window cursor is refused without closing the holder", async () => {
   // Fable P3-C / Neon P3-2: an older/raw wire client sending queryOnly: true ROLLBACK must not
   // trigger #endHolderForRollback before the server refuses the statement.

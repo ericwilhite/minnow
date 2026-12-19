@@ -2948,7 +2948,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   },
                   grow: async (bytes: number) => {
                     const ownNeed = grant.allocated + bytes;
-                    const ok = await grant.reclaimRoom?.(bytes, runtime.signal);
+                    const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
                     if (ok && allocatableFree(grant) >= bytes) return null;
                     const afterFree = allocatableFree(grant);
                     const borrowBytes = Math.max(0, bytes - afterFree);
@@ -2965,10 +2965,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
                     const permanent = runtime.governor.permanentBytes ?? 0;
-                    const slack = runtime.growthSlackFor(grant);
                     const ordinaryUsable = Math.max(
                       0,
-                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent - slack,
+                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
                     );
                     const maxProgress =
                       grant instanceof ReservedGrant && !grant.bounded
@@ -2995,16 +2994,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       0,
                       runtime.governor.capBytes -
                         runtime.governor.reserveBytes -
-                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)) -
-                        slack,
+                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
                     );
                     const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
+                    // Only classify as deterministic (`overCap: true`) when retry on an unchanged
+                    // idle database is guaranteed to fail the same way: a bounded reservation, a
+                    // single expression buffer above `grantCap`, or an already-idle/evicted owner
+                    // (`otherWork === 0 && evictableCache === 0`). When `otherWork > 0` (including
+                    // an unflushed memtable whose idle spill shrinks the scan reservation on
+                    // retry), leave the refusal transient so callers can retry safely.
                     if (
                       (grant instanceof ReservedGrant && grant.bounded) ||
                       ownNeed > grantCap ||
-                      ownStatementNeed > grantCap ||
-                      (otherWork === 0 && evictableCache === 0) ||
-                      available + evictableCache + otherWork < borrowBytes
+                      (otherWork === 0 && evictableCache === 0)
                     ) {
                       throw deterministicAdmissionError(
                         "projection expression",

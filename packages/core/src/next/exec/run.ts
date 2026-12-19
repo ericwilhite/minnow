@@ -505,11 +505,24 @@ export class QueryRuntime {
   projectionAvailable(grant: Grant): number {
     return Math.max(0, grant.held - grant.allocated - grant.loaned) + this.#growthRoom();
   }
-  /** Optional-growth slack held back from `grant` by this statement's plan (0 for fixed grants). */
-  growthSlackFor(grant: Grant): number {
-    if (this.#growthSlack <= 0) return 0;
-    const target = grant instanceof ReservedGrant ? grant.extra : grant;
-    return target.label.endsWith("/growth") ? this.#growthSlack : 0;
+  /**
+   * Reclaims room for a required single-row step whose denial would raise a typed 53200 refusal
+   * (rather than selecting a split or spill). Speculative `#growthSlack` must never turn a fitting
+   * required step into a typed refusal, so it is suspended only for this required reclaim call.
+   */
+  async reclaimForRequiredStep(
+    grant: Grant,
+    bytes: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (grant.reclaimRoom === undefined) return false;
+    const saved = this.#growthSlack;
+    this.#growthSlack = 0;
+    try {
+      return await grant.reclaimRoom(bytes, signal);
+    } finally {
+      this.#growthSlack = saved;
+    }
   }
   /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the

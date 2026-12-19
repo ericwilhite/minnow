@@ -102,6 +102,19 @@ export class WriteCredits {
     this.#changed = changed;
   }
 
+  /** Non-reclaimable metadata headroom held across open write transactions (`#metadataHeadroom`). */
+  get openMetadataFloorBytes(): number {
+    const floor = Math.max(
+      this.metadata.allocated + this.#metadataHeadroom,
+      this.#commitMetadataFunding,
+      this.#mergeMetadataFunding,
+    );
+    return Math.max(
+      0,
+      Math.min(this.metadata.held, floor) - this.metadata.allocated - this.metadata.loaned,
+    );
+  }
+
   /** Potential next safe step. Its metadata headroom must be funded before publication
    * as a boundary; a provisional publication can temporarily make it exceed holdings.
    * The active merge and its remaining prepaid credit form ONE working minimum. */

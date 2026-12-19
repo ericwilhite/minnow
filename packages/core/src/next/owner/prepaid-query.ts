@@ -38,6 +38,7 @@ export interface PrepaidQueryScope {
     | "loanedBytes"
     | "evictableCacheBytes"
     | "otherWorkHeldBytes"
+    | "grantsHeldBytes"
   >;
   readonly source: Grant;
   readonly metadata: ByteCharge;
@@ -98,6 +99,9 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
   }
   otherWorkHeldBytes(holdings: WaitingHoldings) {
     return this.scope.governor.otherWorkHeldBytes?.(holdings) ?? 0;
+  }
+  grantsHeldBytes(grants: readonly Grant[]) {
+    return this.scope.governor.grantsHeldBytes?.(grants) ?? 0;
   }
   #check(signal?: AbortSignal) {
     // The link's sources themselves first (next/signals.ts: its listener can be kept from running).

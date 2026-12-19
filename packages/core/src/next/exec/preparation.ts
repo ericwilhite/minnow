@@ -131,6 +131,9 @@ export class PreparationGovernor implements MemoryGovernor {
   otherWorkHeldBytes(holdings: WaitingHoldings): number {
     return this.governor.otherWorkHeldBytes(holdings);
   }
+  grantsHeldBytes(grants: readonly Grant[]): number {
+    return this.governor.grantsHeldBytes(grants);
+  }
   /** Bytes currently held in this attempt's preparation credit (available to fund fixed buffers). */
   get preparationCreditBytes(): number {
     return this.#credit?.held ?? 0;
