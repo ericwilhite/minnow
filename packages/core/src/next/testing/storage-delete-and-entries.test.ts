@@ -29,6 +29,7 @@ import { deleteHostLockName } from "../storage/owner-identity.js";
 import {
   LEGACY_OPFS_NAMESPACE,
   StoreConflictError,
+  chooseBackend,
   deleteDatabase,
   deleteLegacyDatabase,
   encodeLegacySegment,
@@ -36,6 +37,9 @@ import {
   type StoragePlatform,
 } from "../storage/select.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { MemoryOpfs } from "../../testing/opfs-shim.js";
+import { SimLocks } from "../storage/sim-disk.js";
+import { xxHash32 } from "../hash/xxhash32.js";
 import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
 import { IndexedDbBlockStore } from "../../storage/indexeddb.js";
 import { LegacyDataError, StoreCorruptionError } from "../storage-errors.js";
@@ -865,6 +869,77 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
     expect(await deleteLegacyDatabase("minnow-core:orders", platform)).toBe(true);
     expect(await databaseNames(factory)).toEqual(["minnow-core:foreign"]);
   }, 30_000);
+
+  it("refuses to delete a 1.0 OPFS store beside a minnow-core:orders IndexedDB database that is not 1.0, deleting nothing from either", async () => {
+    for (const neighbour of ["0.x", "foreign"] as const) {
+      const shim = new MemoryOpfs();
+      const factory: IDBFactory = new FakeIdbFactory();
+      const opfsPlatform: StoragePlatform = {
+        navigator: { storage: { getDirectory: async () => shim.root } },
+        FileSystemFileHandle: class {
+          createSyncAccessHandle(): void {
+            /* Capability only; the shim supplies the real handles. */
+          }
+        },
+      };
+      const locks = new SimLocks();
+      const openOpfs = async () => {
+        const { kind, backend } = await chooseBackend("orders", opfsPlatform, locks);
+        expect(kind).toBe("opfs");
+        return MinnowDatabase.open({ backend });
+      };
+      // A real 1.0 OPFS database "orders" with committed rows.
+      const db = await openOpfs();
+      await db.execute("CREATE TABLE orders (id INT PRIMARY KEY, item TEXT NOT NULL)");
+      await db.execute("INSERT INTO orders VALUES (1, 'kettle'), (2, 'grinder'), (3, 'scale')");
+      await db.close();
+      const opfsFiles = () => {
+        const directory = `${OPFS_NAMESPACE}/${encodeStoreName("orders")}`;
+        return ["log", "data", "root-0", "root-1", "epoch"]
+          .map((file) => {
+            const bytes = shim.readFileBytes(`${directory}/${file}`);
+            return `${file}:${bytes === undefined ? "-" : `${String(bytes.length)}/${String(xxHash32(bytes))}`}`;
+          })
+          .join(" ");
+      };
+      const opfsBefore = opfsFiles();
+      expect(opfsBefore).not.toMatch(/data:-/u);
+      // Beside it, an IndexedDB database of the prefixed name that 1.0 does not own.
+      if (neighbour === "0.x") await (await legacyWriter(factory, "minnow-core:orders")).close();
+      else await foreignDatabase(factory, "minnow-core:orders");
+      const idbBefore = await idbImage(factory, "minnow-core:orders");
+
+      const both: StoragePlatform = { ...opfsPlatform, indexedDB: factory };
+      const refusal = deleteDatabase("orders", both);
+      if (neighbour === "0.x") await expect(refusal).rejects.toBeInstanceOf(LegacyDataError);
+      else
+        await expect(refusal).rejects.toThrow(
+          expect.objectContaining({
+            name: "StoreCorruptionError",
+            message: expect.stringMatching(/does not hold the Minnow 1\.0 layout/u) as string,
+          }),
+        );
+      // Both survive whole: the OPFS store's every byte, the IndexedDB database's every record.
+      expect(opfsFiles(), neighbour).toBe(opfsBefore);
+      expect(await idbImage(factory, "minnow-core:orders"), neighbour).toBe(idbBefore);
+      if (neighbour === "0.x")
+        expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
+          { id: 1, item: "kettle" },
+          { id: 2, item: "grinder" },
+        ]);
+      const reopened = await openOpfs();
+      try {
+        expect((await reopened.query("SELECT id, item FROM orders ORDER BY id")).rows()).toEqual([
+          { id: 1, item: "kettle" },
+          { id: 2, item: "grinder" },
+          { id: 3, item: "scale" },
+        ]);
+        expect((await reopened.checkIntegrity()).ok).toBe(true);
+      } finally {
+        await reopened.close();
+      }
+    }
+  }, 60_000);
 
   it("refuses concurrent deletes and lists correctly while the 0.x writer holds its database open", async () => {
     const factory: IDBFactory = new FakeIdbFactory();

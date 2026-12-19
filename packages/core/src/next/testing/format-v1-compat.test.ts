@@ -102,6 +102,15 @@ interface Copy {
   edit(file: "root-0" | "root-1" | "epoch", change: (bytes: Uint8Array) => void): Promise<void>;
   /** Every stored byte, the epoch fence included: a refusal must not even advance the epoch. */
   image(): Promise<string>;
+  /**
+   * Takes both root slots away (OPFS: emptied files, or removed files with `remove`; IndexedDB:
+   * deleted records) and returns what puts the original slots back.
+   */
+  dropRoots(remove?: boolean): Promise<() => Promise<void>>;
+  /** The data space: its size (OPFS bytes / IndexedDB records) and a hash of all of it. */
+  data(): Promise<{ readonly size: number; readonly sha256: string }>;
+  /** The log's bytes or records, hashed. */
+  log(): Promise<string>;
 }
 
 function opfsCopy(): Copy & { readonly shim: MemoryOpfs } {
@@ -150,6 +159,33 @@ function opfsCopy(): Copy & { readonly shim: MemoryOpfs } {
           return `${file}:${bytes === undefined ? "-" : sha256(bytes)}`;
         })
         .join(" ");
+    },
+    async dropRoots(remove = false) {
+      const [first, second] = opfsImage.directory.split("/");
+      const parent = await (
+        await shim.root.getDirectoryHandle(first ?? "")
+      ).getDirectoryHandle(second ?? "");
+      const originals = new Map<string, Uint8Array>();
+      for (const file of ["root-0", "root-1"]) {
+        const path = `${opfsImage.directory}/${file}`;
+        const bytes = shim.readFileBytes(path);
+        if (bytes === undefined || bytes.length === 0)
+          throw new Error(`The fixture has no ${file}`);
+        originals.set(path, Uint8Array.from(bytes));
+        if (remove) await parent.removeEntry(file);
+        else shim.writeFileBytes(path, new Uint8Array(0));
+      }
+      return async () => {
+        for (const [path, bytes] of originals) shim.writeFileBytes(path, bytes);
+      };
+    },
+    async data() {
+      const bytes = shim.readFileBytes(`${opfsImage.directory}/data`) ?? new Uint8Array(0);
+      return { size: bytes.length, sha256: sha256(bytes) };
+    },
+    async log() {
+      const bytes = shim.readFileBytes(`${opfsImage.directory}/log`);
+      return bytes === undefined ? "-" : sha256(bytes);
     },
   };
 }
@@ -268,6 +304,60 @@ async function idbCopy(): Promise<Copy> {
           parts.push(`${store}:${sha256(Buffer.from(JSON.stringify(values, replacer)))}`);
         }
         return parts.join(" ");
+      } finally {
+        native.close();
+      }
+    },
+    async dropRoots() {
+      const native = await nativeIdb(factory);
+      const originals: Array<readonly [IDBValidKey, unknown]> = [];
+      try {
+        for (const key of ["slot-0", "slot-1"]) {
+          const value = await request<unknown>(() =>
+            native.transaction("roots").objectStore("roots").get(key),
+          );
+          if (value === undefined) throw new Error(`The fixture has no ${key}`);
+          originals.push([key, value]);
+          await request(() =>
+            native.transaction("roots", "readwrite").objectStore("roots").delete(key),
+          );
+        }
+      } finally {
+        native.close();
+      }
+      return async () => {
+        const again = await nativeIdb(factory);
+        try {
+          for (const [key, value] of originals)
+            await request(() =>
+              again.transaction("roots", "readwrite").objectStore("roots").put(value, key),
+            );
+        } finally {
+          again.close();
+        }
+      };
+    },
+    async data() {
+      const native = await nativeIdb(factory);
+      try {
+        const values = await request(() => native.transaction("data").objectStore("data").getAll());
+        const keys = await request(() =>
+          native.transaction("data").objectStore("data").getAllKeys(),
+        );
+        return {
+          size: values.length,
+          sha256: sha256(Buffer.from(JSON.stringify([keys, values], replacer))),
+        };
+      } finally {
+        native.close();
+      }
+    },
+    async log() {
+      const native = await nativeIdb(factory);
+      try {
+        const values = await request(() => native.transaction("log").objectStore("log").getAll());
+        const keys = await request(() => native.transaction("log").objectStore("log").getAllKeys());
+        return sha256(Buffer.from(JSON.stringify([keys, values], replacer)));
       } finally {
         native.close();
       }
@@ -930,6 +1020,31 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
       const db = await copy.open();
       try {
         await expectDataset(db);
+      } finally {
+        await db.close();
+      }
+    }, 60_000);
+
+  for (const remove of backend === "opfs" ? [false, true] : [false])
+    it(`refuses both root slots ${remove ? "removed" : backend === "opfs" ? "emptied" : "deleted"} over an intact log, then opens whole once they are back`, async () => {
+      const copy = await copyOf(backend);
+      const data = await copy.data();
+      const log = await copy.log();
+      // The fixture's data space and log both hold the dataset.
+      expect(data.size).toBeGreaterThan(0);
+      const restore = await copy.dropRoots(remove);
+      const refusal = await rejection(copy.open());
+      expect(refusal).toMatchObject({ name: "StoreCorruptionError", code: "MINNOW_STORE_CORRUPT" });
+      expect(refusal.message).toMatch(/durable WAL exists with no valid root/);
+      // Never a fresh store over it: not one data byte or record was released, nor the log.
+      expect(await copy.data()).toEqual(data);
+      expect(await copy.log()).toBe(log);
+      // Putting the roots back opens the whole database.
+      await restore();
+      const db = await copy.open();
+      try {
+        await expectDataset(db);
+        expect((await db.checkIntegrity()).ok).toBe(true);
       } finally {
         await db.close();
       }

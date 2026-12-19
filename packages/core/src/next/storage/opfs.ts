@@ -850,19 +850,27 @@ function checkOpenedFormats(
         }
       } else if (name === "log") {
         const logSize = handle.getSize();
-        // Each slot is read on its own: a failed read of one never hides the other's format.
+        // Each slot is read on its own, and the slots that read are decoded before any read
+        // failure is thrown: a failed read of one (a zero-progress read, say) never hides the
+        // other's newer format, in either slot order. An unread slot counts as absent.
         const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
-        inspectEvery(
-          ([0, 1] as const).map((slot) => () => {
-            const start = slot * LOG_HEADER_SLOT_BYTES;
+        const readFailures: Array<() => void> = [];
+        for (const slot of [0, 1] as const) {
+          const start = slot * LOG_HEADER_SLOT_BYTES;
+          try {
             logSlots[slot] = readAll(
               handle,
               start,
               Math.min(LOG_HEADER_SLOT_BYTES, Math.max(0, logSize - start)),
             );
-          }),
-        );
-        checkLogHeaderSlots(logSlots);
+          } catch (error) {
+            if (error instanceof DurableFormatError) throw error;
+            readFailures.push(() => {
+              throw error;
+            });
+          }
+        }
+        inspectEvery([...readFailures, () => checkLogHeaderSlots(logSlots)]);
         if (
           logSize > 2 * LOG_HEADER_SLOT_BYTES ||
           logSlots.some((slot) => slot?.some((byte) => byte !== 0) === true)

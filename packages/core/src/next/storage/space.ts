@@ -197,6 +197,22 @@ async function snapshotRoot(
     lease?.release();
   }
 }
+/**
+ * Refuses a store that has no valid root while its log holds frames or a written header: its
+ * data is the log's and the lost root's, so it must never be opened as a fresh, empty store.
+ */
+async function refuseLogWithoutRoot(session: StoreSession): Promise<void> {
+  if (session.logLength() > 0)
+    throw new StoreCorruptionError(
+      "Cannot initialize a fresh store: durable WAL exists with no valid root",
+    );
+  const headers = await session.readLogHeaders();
+  if (headers.some((header) => header?.some((byte) => byte !== 0) === true))
+    throw new StoreCorruptionError(
+      "Cannot initialize a fresh store: durable WAL exists with no valid root",
+    );
+}
+
 export const openExtentSpace: OpenExtentSpace = async (session, options) => {
   options.signal?.throwIfAborted();
   const cache = new PageCache(session);
@@ -276,6 +292,11 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     } else if (nonEmptyInvalidRoots === 2) {
       throw new StoreCorruptionError("Both root slots are corrupt");
     }
+    // No valid root over a durable log is a damaged store, not a fresh one. Refuse it here,
+    // before the opening audit, the tail release or the orphan reclaim below can shrink or
+    // delete a single data byte: with no root nothing is reachable, so they would free it all,
+    // and putting the roots back could no longer recover the data the log refers to.
+    if (currentSlot === null) await refuseLogWithoutRoot(session);
     cache.activateReadSlab();
     const dataLength = await session.dataLength();
     workspace = MetadataWorkspace.create(options.budget);

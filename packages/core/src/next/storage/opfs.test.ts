@@ -830,6 +830,85 @@ describe("OPFS refusal precedence: 0.x data, then another version's format, then
       ownerLock.release();
     }
   });
+
+  it("in-lock: a newer format in one slot outranks a zero-progress read of its sibling, in both slot orders", async () => {
+    // A handle that makes no progress inside one slot's bytes: `read` returns 0 there. The
+    // simulated directory has no `getFile`, so the pre-lock Blob checks pass the files through
+    // ("raw") and only the in-lock handle checks see them.
+    const stalled = (disk: SimDisk, file: string, from: number, to: number) =>
+      createOpfsBackend({
+        name: "db",
+        locks: new SimLocks(),
+        directory: simDirectory(disk, (name, handle) =>
+          name !== file
+            ? handle
+            : {
+                read: (buffer, options) => {
+                  const at = options.at;
+                  return at >= from && at < to ? 0 : handle.read(buffer, options);
+                },
+                write: (buffer, options) => handle.write(buffer, options),
+                truncate: (size) => handle.truncate(size),
+                getSize: () => handle.getSize(),
+                flush: () => handle.flush(),
+                close: () => handle.close(),
+              },
+        ),
+      });
+    const used = async (): Promise<SimDisk> => {
+      const disk = new SimDisk();
+      await (await backendOver(disk).acquire()).release();
+      return disk;
+    };
+    const write = (disk: SimDisk, name: string, bytes: Uint8Array) => {
+      const file = disk.open(name, true);
+      file.truncate(0);
+      file.write(bytes, { at: 0 });
+      file.close();
+    };
+    const current = logHeader(DURABLE_FORMATS.logHeader.version);
+    for (const [futureSlot, stalledSlot] of [
+      [1, 0],
+      [0, 1],
+    ] as const) {
+      // Log headers: the newer header in one slot, a current one in the stalled slot.
+      const log = await used();
+      const bytes = new Uint8Array(2 * LOG_HEADER_SLOT_BYTES + 64);
+      bytes.set(future("log"), futureSlot * LOG_HEADER_SLOT_BYTES);
+      bytes.set(current, stalledSlot * LOG_HEADER_SLOT_BYTES);
+      write(log, "log", bytes);
+      const start = stalledSlot * LOG_HEADER_SLOT_BYTES;
+      await expect(
+        stalled(log, "log", start, start + LOG_HEADER_SLOT_BYTES).acquire({ timeoutMs: 500 }),
+        `log: future slot ${String(futureSlot)}, stalled slot ${String(stalledSlot)}`,
+      ).rejects.toMatchObject({ name: "DurableFormatError", code: "MINNOW_FORMAT_UNSUPPORTED" });
+      // Root slots: the newer root in one file, a stalled read of the other.
+      const roots = await used();
+      write(roots, `root-${String(futureSlot)}`, future("root-0"));
+      write(roots, `root-${String(stalledSlot)}`, encodeRootSlot(4, new Uint8Array(32)));
+      await expect(
+        stalled(roots, `root-${String(stalledSlot)}`, 0, Infinity).acquire({ timeoutMs: 500 }),
+        `root: future slot ${String(futureSlot)}, stalled slot ${String(stalledSlot)}`,
+      ).rejects.toMatchObject({ name: "DurableFormatError", code: "MINNOW_FORMAT_UNSUPPORTED" });
+      // Without the newer sibling, the stalled read itself is the refusal.
+      write(
+        log,
+        "log",
+        (() => {
+          const plain = new Uint8Array(2 * LOG_HEADER_SLOT_BYTES + 64);
+          plain.set(current, 0);
+          plain.set(current, LOG_HEADER_SLOT_BYTES);
+          return plain;
+        })(),
+      );
+      await expect(
+        stalled(log, "log", start, start + LOG_HEADER_SLOT_BYTES).acquire({ timeoutMs: 500 }),
+      ).rejects.toMatchObject({
+        name: "StoreCorruptionError",
+        message: expect.stringMatching(/no progress/) as string,
+      });
+    }
+  });
 });
 
 describe("a published root requires its log", () => {

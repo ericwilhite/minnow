@@ -2073,6 +2073,23 @@ export async function deleteIndexedDbUnlocked(
   blockedTimeoutMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (!(await inspectIndexedDbDelete(name, factory, blockedTimeoutMs, signal))) return;
+  signal?.throwIfAborted();
+  await deleteRawIndexedDbUnlocked(`${INDEXEDDB_PREFIX}${name}`, factory, blockedTimeoutMs, signal);
+}
+
+/**
+ * The read-only half of `deleteIndexedDbUnlocked`: inspects `minnow-core:<name>` and throws the
+ * refusal a deletion would meet (`LegacyDataError` for a 0.x layout, `StoreCorruptionError` for
+ * any other), deleting nothing. Resolves `true` when a deletable database exists, `false` when
+ * there is none. `select.ts:deleteDatabase` runs it before removing anything from either backend.
+ */
+export async function inspectIndexedDbDelete(
+  name: string,
+  factory: IDBFactory,
+  blockedTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const databaseName = `${INDEXEDDB_PREFIX}${name}`;
   signal?.throwIfAborted();
   const stores = await indexedDbStores(
@@ -2080,11 +2097,10 @@ export async function deleteIndexedDbUnlocked(
     databaseName,
     Math.max(blockedTimeoutMs, DELETE_PROBE_MIN_MS),
   );
-  if (stores === null) return;
+  if (stores === null) return false;
   const refusal = indexedDbLayoutRefusal(databaseName, idbLayout(stores), "delete");
   if (refusal !== null) throw refusal;
-  signal?.throwIfAborted();
-  await deleteRawIndexedDbUnlocked(databaseName, factory, blockedTimeoutMs, signal);
+  return true;
 }
 
 /**

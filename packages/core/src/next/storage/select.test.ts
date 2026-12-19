@@ -14,6 +14,7 @@ import {
   type StoragePlatform,
 } from "./select.js";
 import { SimLocks } from "./sim-disk.js";
+import { StoreCorruptionError } from "./contract.js";
 import { IDB_STORES } from "./idb-like.js";
 
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
@@ -682,6 +683,47 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       deleteLegacyDatabase("keep-old", platform, { signal: aborted.signal }),
     ).rejects.toThrow("cancelled");
     expect(legacyNs.children.has(encodeLegacySegment("keep-old"))).toBe(true);
+  });
+
+  it("deleteDatabase refuses a minnow-core:<name> IndexedDB database that is not 1.0 before removing the OPFS store", async () => {
+    for (const [layout, stores, refusal] of [
+      ["0.x", ["catalog", "manifests", "blocks"], LegacyDataError],
+      ["foreign", ["notes"], StoreCorruptionError],
+    ] as const) {
+      const root = directory();
+      const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+      const store = await nativeNs.getDirectoryHandle(encodeStoreName("orders"), {
+        create: true,
+      });
+      for (const file of ["log", "data", "root-0", "root-1", "epoch"])
+        await store.getFileHandle(file, { create: true });
+      const idb = new IDBFactory();
+      await createFakeIdb(idb, "minnow-core:orders", [...stores]);
+      const platform: StoragePlatform = {
+        navigator: { storage: { getDirectory: async () => root } },
+        indexedDB: idb,
+      };
+      await expect(deleteDatabase("orders", platform), layout).rejects.toBeInstanceOf(refusal);
+      // Nothing was removed from either backend.
+      expect(nativeNs.children.get(encodeStoreName("orders")), layout).toBe(store);
+      expect([...store.files].sort(), layout).toEqual(["data", "epoch", "log", "root-0", "root-1"]);
+      expect(
+        (await idb.databases()).map((entry) => entry.name),
+        layout,
+      ).toEqual(["minnow-core:orders"]);
+    }
+    // A 1.0 layout on both is deleted from both.
+    const root = directory();
+    const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("orders"), { create: true });
+    const idb = new IDBFactory();
+    await createFakeIdb(idb, "minnow-core:orders", [...IDB_STORES]);
+    await deleteDatabase("orders", {
+      navigator: { storage: { getDirectory: async () => root } },
+      indexedDB: idb,
+    });
+    expect(nativeNs.children.has(encodeStoreName("orders"))).toBe(false);
+    expect(await idb.databases()).toEqual([]);
   });
 
   it("deleteLegacyDatabase honors blockedTimeoutMs when bare legacy IDB delete is blocked", async () => {

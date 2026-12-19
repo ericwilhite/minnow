@@ -33,6 +33,7 @@ import {
   createIndexedDbBackend,
   DEFAULT_IDB_DELETE_BLOCKED_MS,
   deleteIndexedDbUnlocked,
+  inspectIndexedDbDelete,
   deleteRawIndexedDbUnlocked,
   INDEXEDDB_PREFIX,
   type IndexedDbBackendOptions,
@@ -533,7 +534,8 @@ export interface DeleteDatabaseOptions {
  * or in memory-only contexts, and never touches the 0.x `minnowdb/` namespace or unprefixed 0.x
  * IndexedDB databases. `minnow-core:<name>` is inspected first and deleted only when it holds the
  * 1.0 layout: a 0.x database that happens to be named `minnow-core:<name>` is refused with
- * `LegacyDataError`, another layout with `StoreCorruptionError`, before anything is deleted.
+ * `LegacyDataError`, another layout with `StoreCorruptionError`, before anything is deleted from
+ * either backend (the OPFS store of the same name included).
  */
 export async function deleteDatabase(
   name: string,
@@ -554,11 +556,17 @@ export async function deleteDatabase(
       ...(signal === undefined ? {} : { signal }),
     },
     async () => {
+      // Every refusal comes before any removal, from either backend: a `minnow-core:<name>`
+      // IndexedDB database that is not the 1.0 layout (0.x or another application's) refuses
+      // here, while the OPFS store of the same name is still whole.
+      const factory = readIndexedDbFactory(platform);
+      if (factory !== undefined)
+        await inspectIndexedDbDelete(name, factory, blockedTimeoutMs, signal);
       const { root } = await probeOpfsRoot(platform);
       if (root !== null) {
         await removeOpfsDatabaseUnlocked(encoded, root as unknown as OpfsRootDirectoryLike, signal);
       }
-      const factory = readIndexedDbFactory(platform);
+      // Inspected again under the same delete lock: only a 1.0 layout is ever deleted.
       if (factory !== undefined) {
         await deleteIndexedDbUnlocked(name, factory, blockedTimeoutMs, signal);
       }

@@ -456,6 +456,80 @@ describe("extent space: open walk and audit", () => {
     await expect(openOver(backend, { reuseLock: true })).rejects.toThrow(StoreCorruptionError);
   });
 
+  it("refuses no valid root over a durable log before releasing a byte, and opens whole once the roots are back", async () => {
+    const backend = new MemoryBackend();
+    const { space } = await openOver(backend);
+    const writer = space.beginWrite("t");
+    const { blobs } = await writer.write([bytesOf(3 * DATA_ALIGN, 1)]);
+    await space.publish(rootOf(blobs), { writers: [writer], retired: [] });
+    await space.close();
+    // Each kind of durable log: frames in its body, or only a written header.
+    for (const log of ["frames", "header"] as const) {
+      const mutations: string[] = [];
+      /** The session as it opens with both root slots lost, recording every write it is asked. */
+      const rootless = (opened: StoreSession): StoreSession =>
+        new Proxy(opened, {
+          get(target, property) {
+            const value = Reflect.get(target, property, target) as unknown;
+            if (property === "readRootSlot") return async () => null;
+            if (typeof value !== "function") return value;
+            return (...args: unknown[]) => {
+              if (
+                typeof property === "string" &&
+                /^(publish|writeData|releaseData|truncateLog|resetLog|appendLog|writeLogHeader)$/u.test(
+                  property,
+                )
+              )
+                mutations.push(property);
+              return (value as (...args: unknown[]) => unknown).apply(target, args);
+            };
+          },
+        });
+      const writable = await openOver(backend, { reuseLock: true });
+      if (log === "frames") {
+        await writable.session.appendLog(bytesOf(64, 9));
+      } else {
+        await writable.session.resetLog();
+        await writable.session.writeLogHeader(0, bytesOf(52, 8));
+      }
+      await writable.session.flushLog();
+      const dataLength = await writable.session.dataLength();
+      expect(dataLength).toBeGreaterThanOrEqual(3 * DATA_ALIGN);
+      await writable.space.close();
+      await expect(openOver(backend, { reuseLock: true, wrap: rootless })).rejects.toThrow(
+        /durable WAL exists with no valid root/u,
+      );
+      expect(mutations, log).toEqual([]);
+      // The roots are back: every byte the root reaches is still there.
+      const again = await openOver(backend, { reuseLock: true });
+      expect(await again.session.dataLength()).toBe(dataLength);
+      expect(again.space.root).toEqual(rootOf(blobs));
+      const lease = await again.space.read(blobs, { budget: again.budget });
+      expectBytes(lease.bytes[0], bytesOf(3 * DATA_ALIGN, 1), log);
+      lease.release();
+      await again.space.audit();
+      await again.session.resetLog();
+      await again.session.flushLog();
+      await again.space.close();
+    }
+    // With an empty log and no root, the store is fresh (torn before its first root).
+    const fresh = await openOver(backend, {
+      reuseLock: true,
+      wrap: (opened) =>
+        new Proxy(opened, {
+          get(target, property) {
+            if (property === "readRootSlot") return async () => null;
+            const value = Reflect.get(target, property, target) as unknown;
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }),
+    });
+    expect(fresh.space.root).toBeNull();
+    await fresh.space.close();
+  });
+
   it("audit finds a published extent the root does not reach (a leak)", async () => {
     const { space } = await openOver(new MemoryBackend());
     // Deliberately break allocator ownership, rather than supply unused writer output (which
