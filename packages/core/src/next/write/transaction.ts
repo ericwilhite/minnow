@@ -1137,13 +1137,21 @@ export class StatementImpl implements Statement {
     }
   }
 
-  /** Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. */
-  readRows(table: TableSnapshotImpl, rowIds: readonly number[]): MaybePromise<FlatVector[]> {
+  /**
+   * Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. When `unchanged`
+   * is provided (UPDATE), those columns keep their old values in the staged new rows, so UPDATE
+   * holds both the read output and the new memtable copy simultaneously (`KnownReadBytes.totalFor`).
+   */
+  readRows(
+    table: TableSnapshotImpl,
+    rowIds: readonly number[],
+    unchanged?: ReadonlySet<number>,
+  ): MaybePromise<FlatVector[]> {
     // What the read learns it holds at once, kept across its retries (`KnownReadBytes`).
     const known = new KnownReadBytes();
     return this.readWithBudget(
       () => readRows(table, rowIds, undefined, true, known),
-      () => known.total,
+      () => (unchanged === undefined ? known.total : known.totalFor(unchanged)),
     );
   }
   /** Whether this statement inserted row `rowId` of `tableId` (ON CONFLICT `statement`). */
@@ -3302,121 +3310,132 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
-    return this.statement.after(prefetched ?? this.statement.readRows(table, rowIds), (old) => {
-      const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
-      const one = new Uint16Array(1);
-      const columns: FlatVector[] = this.def.columns.map((column, c) => {
-        const k = assigned.get(c);
-        // Generated outputs replace data in this wrapper. OLD must keep its own wrapper
-        // for deletion, parent-key comparisons and rollback; underlying bytes stay borrowed.
-        if (k === undefined) {
-          const previous = need(old[c]);
-          return generate && column.generatedSql !== null ? { ...previous } : previous;
-        }
-        const source = need(sources[k]);
-        const chunk = new ColumnChunk(column.type);
-        for (const row of source.rows) {
-          one[0] = row;
-          chunk.append(source.vector, one, 0, 1);
-        }
-        return chunk.view();
-      });
-      const all = Uint16Array.from({ length: rowIds.length }, (_, k) => k);
-      const rules = this.statement.rules(this.tableId);
-      const generated = generate
-        ? rules.generateAsync
-          ? rules.generateAsync({ length: rowIds.length, columns, selection: null }, columnIds)
-          : rules.generate({ length: rowIds.length, columns, selection: null }, columnIds)
-        : undefined;
-      return this.statement.after(generated, () =>
-        this.statement.after(this.#validate(columns, all, rowIds.length, columnIds), () => {
-          const tx = this.statement.tx;
-          const liveStart = tx.undo.length;
-          const removal: stepCharges.DeleteStep = {
-            old,
-            next: columns,
-            plan: { rows: null, from: 0, count: rowIds.length },
-            referenced: this.#referenced,
-            kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
-          };
-          // Every old version is tombstoned before any new version is inserted (unique-key swaps,
-          // trigger and change-feed order, arbiters against old versions rely on it). A delete half
-          // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
-          // (first) step, admitted for all of them before any allocates (LIVE_KEY_WRITER_UNSTEPPED):
-          // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
-          // all before the first insert slice.
-          const slices = this.#deleteSlices(removal);
-          const remove = (plan: RowPlan) => {
-            this.#deleteRows(
-              this.statement.current().internalTable(this.tableId),
-              rowIds,
+    const assignedIds = new Set(columnIds);
+    const unchangedIds = new Set<number>();
+    for (const column of this.def.columns) {
+      if (!assignedIds.has(column.id) && !(generate && column.generatedSql !== null)) {
+        unchangedIds.add(column.id);
+      }
+    }
+    return this.statement.after(
+      prefetched ?? this.statement.readRows(table, rowIds, unchangedIds),
+      (old) => {
+        const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
+        const one = new Uint16Array(1);
+        const columns: FlatVector[] = this.def.columns.map((column, c) => {
+          const k = assigned.get(c);
+          // Generated outputs replace data in this wrapper. OLD must keep its own wrapper
+          // for deletion, parent-key comparisons and rollback; underlying bytes stay borrowed.
+          if (k === undefined) {
+            const previous = need(old[c]);
+            return generate && column.generatedSql !== null ? { ...previous } : previous;
+          }
+          const source = need(sources[k]);
+          const chunk = new ColumnChunk(column.type);
+          for (const row of source.rows) {
+            one[0] = row;
+            chunk.append(source.vector, one, 0, 1);
+          }
+          return chunk.view();
+        });
+        const all = Uint16Array.from({ length: rowIds.length }, (_, k) => k);
+        const rules = this.statement.rules(this.tableId);
+        const generated = generate
+          ? rules.generateAsync
+            ? rules.generateAsync({ length: rowIds.length, columns, selection: null }, columnIds)
+            : rules.generate({ length: rowIds.length, columns, selection: null }, columnIds)
+          : undefined;
+        return this.statement.after(generated, () =>
+          this.statement.after(this.#validate(columns, all, rowIds.length, columnIds), () => {
+            const tx = this.statement.tx;
+            const liveStart = tx.undo.length;
+            const removal: stepCharges.DeleteStep = {
               old,
-              plan.from,
-              plan.count,
-            );
-            this.#parentChecksForChange(old, columns, rowIds.length, plan.from, plan.count);
-          };
-          const combined: stepCharges.DeleteStep = { ...removal, combined: true };
-          const deleted =
-            slices.length === 1 ? undefined : this.#deleteSteps(removal, rowIds, slices, remove);
-          const added = this.statement.after(deleted, () =>
-            this.insertRows(
-              columns,
-              all,
-              all.length,
-              this.#sameKeys(columnIds, generate),
-              slices.length > 1
-                ? undefined
-                : {
-                    bytes: stepCharges.deleteMetadata(this.#step, combined),
-                    growth: (plan) => {
-                      const marks = this.#markBytes(rowIds);
-                      return (
-                        stepCharges.deleteGrowth(this.#step, combined, marks) +
-                        stepCharges.updateInsertGrowth(this.#step, columns, plan, combined, marks)
-                      );
+              next: columns,
+              plan: { rows: null, from: 0, count: rowIds.length },
+              referenced: this.#referenced,
+              kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
+            };
+            // Every old version is tombstoned before any new version is inserted (unique-key swaps,
+            // trigger and change-feed order, arbiters against old versions rely on it). A delete half
+            // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
+            // (first) step, admitted for all of them before any allocates (LIVE_KEY_WRITER_UNSTEPPED):
+            // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
+            // all before the first insert slice.
+            const slices = this.#deleteSlices(removal);
+            const remove = (plan: RowPlan) => {
+              this.#deleteRows(
+                this.statement.current().internalTable(this.tableId),
+                rowIds,
+                old,
+                plan.from,
+                plan.count,
+              );
+              this.#parentChecksForChange(old, columns, rowIds.length, plan.from, plan.count);
+            };
+            const combined: stepCharges.DeleteStep = { ...removal, combined: true };
+            const deleted =
+              slices.length === 1 ? undefined : this.#deleteSteps(removal, rowIds, slices, remove);
+            const added = this.statement.after(deleted, () =>
+              this.insertRows(
+                columns,
+                all,
+                all.length,
+                this.#sameKeys(columnIds, generate),
+                slices.length > 1
+                  ? undefined
+                  : {
+                      bytes: stepCharges.deleteMetadata(this.#step, combined),
+                      growth: (plan) => {
+                        const marks = this.#markBytes(rowIds);
+                        return (
+                          stepCharges.deleteGrowth(this.#step, combined, marks) +
+                          stepCharges.updateInsertGrowth(this.#step, columns, plan, combined, marks)
+                        );
+                      },
+                      run: () => remove(removal.plan),
                     },
-                    run: () => remove(removal.plan),
-                  },
-              tx.hooks.liveRekeys
-                ? () => {
-                    // No optional credit is taken before the last mandatory row slice. Recover the
-                    // new row ids from the append undo instead of retaining scratch across slices.
-                    const credit = this.#reserveRekeys(rowIds.length, 64 + 16 * rowIds.length);
-                    try {
-                      const nextRowIds = credit === null ? null : new Array<number>(rowIds.length);
-                      if (nextRowIds !== null) {
-                        let at = rowIds.length;
-                        // A contiguous append may have extended an undo entry from an earlier chunk.
-                        for (let i = tx.undo.length - 1; i >= 0 && at > 0; i--) {
-                          const entry = tx.undo[i];
-                          if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
-                          for (let j = entry.count - 1; j >= 0 && at > 0; j--)
-                            nextRowIds[--at] = entry.memtable.firstRowId + entry.before + j;
+                tx.hooks.liveRekeys
+                  ? () => {
+                      // No optional credit is taken before the last mandatory row slice. Recover the
+                      // new row ids from the append undo instead of retaining scratch across slices.
+                      const credit = this.#reserveRekeys(rowIds.length, 64 + 16 * rowIds.length);
+                      try {
+                        const nextRowIds =
+                          credit === null ? null : new Array<number>(rowIds.length);
+                        if (nextRowIds !== null) {
+                          let at = rowIds.length;
+                          // A contiguous append may have extended an undo entry from an earlier chunk.
+                          for (let i = tx.undo.length - 1; i >= 0 && at > 0; i--) {
+                            const entry = tx.undo[i];
+                            if (entry?.kind !== "rows" || entry.tableId !== this.tableId) continue;
+                            for (let j = entry.count - 1; j >= 0 && at > 0; j--)
+                              nextRowIds[--at] = entry.memtable.firstRowId + entry.before + j;
+                          }
                         }
+                        this.#captureLiveRekeys(
+                          old,
+                          columns,
+                          rowIds,
+                          liveStart,
+                          nextRowIds,
+                          "update",
+                          credit,
+                        );
+                      } finally {
+                        this.#retireRekeys(credit);
                       }
-                      this.#captureLiveRekeys(
-                        old,
-                        columns,
-                        rowIds,
-                        liveStart,
-                        nextRowIds,
-                        "update",
-                        credit,
-                      );
-                    } finally {
-                      this.#retireRekeys(credit);
                     }
-                  }
-                : undefined,
-            ),
-          );
-          return this.statement.after(added, () => {
-            if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
-          });
-        }),
-      );
-    });
+                  : undefined,
+              ),
+            );
+            return this.statement.after(added, () => {
+              if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
+            });
+          }),
+        );
+      },
+    );
   }
 
   /**

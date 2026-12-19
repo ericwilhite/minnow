@@ -38,24 +38,26 @@ export function clientCursor<TRow = Row>(
   // Cloning can run the caller's code, which may abort: checked again, nothing sent then.
   const input = localClone(params);
   options.signal?.throwIfAborted();
-  const raw = client.cursor(sql, input, {
-    session,
-    queryOnly: true,
-    ...(prepared === null ? {} : { prepared }),
-    ...(options.frameRows === undefined ? {} : { frameRows: options.frameRows }),
-    ...(options.prefetchBytes === undefined ? {} : { windowBytes: options.prefetchBytes }),
-  });
-  const abort = () => client.cancel(raw.seq);
   let ended = false,
     cleaned = false,
     pulling = false,
     closing: Promise<void> | null = null;
+  let abort = (): void => undefined;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     ownedOrNone(options.signal)?.removeEventListener("abort", abort);
     retired();
   };
+  const raw = client.cursor(sql, input, {
+    session,
+    queryOnly: true,
+    onClose: cleanup,
+    ...(prepared === null ? {} : { prepared }),
+    ...(options.frameRows === undefined ? {} : { frameRows: options.frameRows }),
+    ...(options.prefetchBytes === undefined ? {} : { windowBytes: options.prefetchBytes }),
+  });
+  abort = () => client.cancel(raw.seq);
   const end = () => {
     ended = true;
     cleanup();

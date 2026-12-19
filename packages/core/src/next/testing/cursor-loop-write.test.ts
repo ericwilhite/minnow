@@ -954,3 +954,48 @@ it("after an abort the client sends no close; the owner ignores one that follows
   expect(await abortQueuedThenClose(db, protocol)).toMatchObject({ name: "CancelledError" });
   expect(await v7(db)).toBe(0);
 });
+
+it("abort followed by close releases owner frame records with liveness held (no outstandingFrames leak)", async () => {
+  // Astra P2 @ 8ab2442e4: suppressing close after abort left posted frame records retained
+  // indefinitely on the owner (16 -> 32 -> 48 -> 64 -> 80) when liveness was held.
+  const { db, owner, port } = await setup();
+  port.postMessage({ t: "liveness", held: true });
+  for (let i = 0; i < 5; i++) {
+    const err = await abortThenClose(db);
+    expect(err).toMatchObject({ sqlState: "25P02" });
+    const deadline = performance.now() + 2_000;
+    while (owner.server.stats.outstandingFrames > 0 && performance.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(owner.server.stats.outstandingFrames, `iteration ${String(i)}`).toBe(0);
+  }
+  await sessionClean(db, "after repeated abort+close cycles");
+});
+
+it("automatic ROLLBACK retires public cursor wrappers (no db.shared.cursors leak)", async () => {
+  // Astra P2 @ 8ab2442e4: repeating BEGIN -> cursor.next() -> ROLLBACK 25 times left 25 cursor
+  // wrappers registered because queue.close() did not invoke clientCursor's retirement callback.
+  const { db } = await setup(4);
+  const shared = (db as unknown as { shared: { cursors: Set<unknown> } }).shared;
+  for (let i = 0; i < 25; i++) {
+    await db.execute("BEGIN");
+    const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+    const it = cursor[Symbol.asyncIterator]();
+    expect((await it.next()).done).toBe(false);
+    await db.execute("ROLLBACK");
+  }
+  expect(shared.cursors.size).toBe(0);
+  await sessionClean(db, "after 25 rollback-retired cursors");
+});
+
+it("un-awaited multi-statement text in autocommit does not falsely hold session 0", async () => {
+  // Fable P3-3 @ 8ab2442e4: multi-statement text is rejected with 42601 by the planner and can
+  // never open a transaction, so it must not cause a same-tick cursor to refuse an autocommit write.
+  const { db } = await setup(4);
+  const bad = db.execute("SELECT 1; SELECT 2").catch((error: unknown) => error);
+  const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+  const write = db.execute("UPDATE u SET v = v + 1 WHERE id = 3");
+  await expect(bad).resolves.toMatchObject({ sqlState: "42601" });
+  await expect(write).resolves.toBeDefined();
+  await cursor.close();
+  expect(await v3(db)).toBe(1);
+});

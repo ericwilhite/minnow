@@ -77,6 +77,7 @@ export function readRows(
  */
 export class KnownReadBytes {
   readonly #bytes = new Map<string, number>();
+  readonly #byColumn = new Map<number, number>();
   #total = 0;
 
   /** The total learned so far. */
@@ -84,12 +85,25 @@ export class KnownReadBytes {
     return this.#total;
   }
 
+  /**
+   * The total learned so far, counting each column in `doubledColumnIds` twice: an UPDATE that
+   * leaves a column unchanged holds both the read output vector and the staged new memtable copy
+   * simultaneously before the step completes.
+   */
+  totalFor(doubledColumnIds: ReadonlySet<number>): number {
+    let total = this.#total;
+    for (const columnId of doubledColumnIds) total += this.#byColumn.get(columnId) ?? 0;
+    return total;
+  }
+
   record(group: number, columnId: number, bytes: number): void {
     const key = `${String(group)}:${String(columnId)}`;
     const before = this.#bytes.get(key) ?? 0;
     if (bytes <= before) return;
+    const delta = bytes - before;
     this.#bytes.set(key, bytes);
-    this.#total += bytes - before;
+    this.#byColumn.set(columnId, (this.#byColumn.get(columnId) ?? 0) + delta);
+    this.#total += delta;
   }
 }
 

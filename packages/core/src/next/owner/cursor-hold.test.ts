@@ -156,11 +156,12 @@ it("a cursor issued behind a BEGIN in flight holds session 0 at once; a cursor i
 
 it("a cursor held as it was issued is released by a reply that does not say it holds the session", async () => {
   const owner = await handDriven();
-  // Text that may do anything (two statements) counts as a BEGIN in flight.
-  expect(await issue(owner.client, "SELECT 1; SELECT 2")).toBe("sent");
+  // A BEGIN in flight holds the cursor from issue; if that BEGIN ends idle (e.g. refused), the
+  // cursor's reply without holdsSession releases the hold.
+  expect(await issue(owner.client, "BEGIN")).toBe("sent");
   const cursor = owner.client.cursor(CURSOR, [], { queryOnly: true });
   expect(await issue(owner.client, "SELECT 3")).toBe("TypeError");
-  owner.done("SELECT 1; SELECT 2", "idle");
+  owner.done("BEGIN", "idle");
   // The cursor ran outside a transaction after all.
   owner.rows(CURSOR, false);
   await settle();

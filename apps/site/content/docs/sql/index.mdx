@@ -84,7 +84,7 @@ for await (const frame of cursor) {
 }
 ```
 
-Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, it aborts the transaction, even if you `break` or call `cursor.close()` right after.
+Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, if the cancellation takes effect before the query finishes, it aborts the transaction even if you `break` or call `cursor.close()` right after.
 
 ### Writing while a cursor is open
 
@@ -101,7 +101,7 @@ for await (const frame of db.cursor<{ order_id: number }>(
 }
 ```
 
-An open cursor keeps memory while it waits for you to read its next frame. If that leaves too little memory for a large write, the write is refused at once with a retryable `MemoryAdmissionError` (`overCap: false`), and the cursor keeps working. Retry the write after reading further or closing the cursor. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+An open cursor keeps memory while it waits for you to read its next frame. If that leaves too little memory for a write, the write is refused at once with a retryable `MemoryAdmissionError` (`overCap: false`), and the cursor keeps working. Retry the write after reading further or closing the cursor. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 
 Some cursors keep their session busy until they end:
 

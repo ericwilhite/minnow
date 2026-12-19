@@ -99,6 +99,7 @@ import {
   type ReadBound,
 } from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
+import { deterministicAdmissionError } from "../memory-values.js";
 import { batchTargetFor, MemoryAdmissionError, type Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import {
@@ -2946,12 +2947,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     if (idle > 0) grant.release(idle);
                   },
                   grow: async (bytes: number) => {
-                    const free = allocatableFree(grant);
-                    const shortfall = Math.max(0, bytes - free);
-                    const totalNeed = Math.max(
-                      grant.allocated + bytes,
-                      runtime.governor.usedBytes + shortfall,
-                    );
+                    const ownNeed = grant.allocated + bytes;
                     const ok = await grant.reclaimRoom?.(bytes, runtime.signal);
                     if (ok && allocatableFree(grant) >= bytes) return null;
                     const afterFree = allocatableFree(grant);
@@ -2968,10 +2964,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
+                    if (ownNeed > runtime.governor.capBytes) {
+                      throw deterministicAdmissionError(
+                        "projection expression",
+                        ownNeed,
+                        runtime.governor.capBytes,
+                        "needs a minimum above the cap: plan smaller batches",
+                      );
+                    }
                     throw new MemoryAdmissionError(
                       "projection expression",
-                      totalNeed,
-                      runtime.governor.capBytes,
+                      bytes,
+                      Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes),
+                      "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
                     );
                   },
                 }

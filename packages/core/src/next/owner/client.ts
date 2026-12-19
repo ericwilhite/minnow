@@ -1484,6 +1484,7 @@ export class ProtocolClient {
       readonly frameRows?: number;
       readonly queryOnly?: boolean;
       readonly prepared?: number;
+      readonly onClose?: () => void;
     } = {},
   ): OrdinaryCursor {
     const queue = new CursorQueue();
@@ -1513,17 +1514,25 @@ export class ProtocolClient {
     done.catch(() => {
       this.#unhold(queue);
     });
+    const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
     const stop = () => {
       this.#unhold(queue);
       if (queue.stopped) return;
       queue.stopped = true;
+      const last = queue.frames.at(-1);
       queue.frames.length = 0;
+      // When an AbortSignal cancel already went out, `cancel(seq, true)` is suppressed so the
+      // abort is not downgraded to a clean close; release any unread frames already buffered here
+      // so the owner does not retain their `stream.posted` records indefinitely (Astra P2).
+      if (last !== undefined && this.#pending.get(seq)?.cancelRequested === true) {
+        this.#queueRelease(seq, last.sequence, window, window);
+      }
       this.cancel(seq, true);
       queue.dictionaries = new StreamDictionaries();
       queue.wake?.();
+      options.onClose?.();
     };
     queue.close = stop;
-    const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
     const release = (frame: FramePayload) => {
       this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
     };
@@ -1582,7 +1591,7 @@ export class ProtocolClient {
     if (this.#session0.unresolvedControl === 0) return open;
     for (const pending of this.#pending.values()) {
       if (pending.session !== 0 || pending.seq >= seq) continue;
-      if (pending.kind === "begin" || pending.kind === "unknown") open = true;
+      if (pending.kind === "begin") open = true;
       else if (pending.kind === "commit" || pending.kind === "rollback") open = false;
     }
     return open;
@@ -2666,8 +2675,19 @@ export class ProtocolClient {
         }
         const last = message.frames.at(-1);
         if (pending.cursor !== null) {
-          if (!(pending.cursor instanceof ExportQueue) && !pending.cursor.stopped)
-            for (const frame of message.frames) pending.cursor.frames.push(frame);
+          if (!(pending.cursor instanceof ExportQueue)) {
+            if (!pending.cursor.stopped) {
+              for (const frame of message.frames) pending.cursor.frames.push(frame);
+            } else if (last !== undefined) {
+              // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
+              // never be read by the caller: release them immediately on the owner.
+              const window =
+                "result" in pending.body
+                  ? pending.body.result.windowBytes
+                  : DEFAULT_RESULT_WINDOW_BYTES;
+              this.#queueRelease(message.seq, last.sequence, window, window);
+            }
+          }
           if (message.frames.length > 0) pending.handedOut = true;
           if (message.t === "rows") this.#releaseWatermark(pending);
         } else {

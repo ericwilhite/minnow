@@ -1190,8 +1190,16 @@ class Connection {
       return;
     }
     // PostgreSQL: ROLLBACK closes the transaction's cursors. One that holds the session would
-    // otherwise keep the ROLLBACK waiting for its caller, who waits for the ROLLBACK.
-    const rollback = request.t === "rollback" || classified.control === "rollback";
+    // otherwise keep the ROLLBACK waiting for its caller, who waits for the ROLLBACK. Only a
+    // protocol rollback or a session-0 non-queryOnly SQL ROLLBACK closes a holder; illegal SQL
+    // ROLLBACK inside a callback transaction or queryOnly call is refused normally.
+    const rollback =
+      request.t === "rollback" ||
+      (slot.id === 0 &&
+        request.t === "statement" &&
+        request.scopedTransaction !== true &&
+        request.queryOnly !== true &&
+        classified.control === "rollback");
     if (rollback) this.#endHolderForRollback(slot);
     if (!ending && this.#holderWaitsForCaller(slot)) {
       this.#refuseBehindCursor(request.seq);
@@ -1371,6 +1379,7 @@ class Connection {
   #holderWaitsForCaller(slot: SessionSlot): boolean {
     const holder = slot.holder;
     if (holder === null) return false;
+    if (this.#running.get(holder.seq)?.cancelled === true) return false;
     const stream = this.#streams.get(holder.seq);
     if (stream === undefined || stream.finished) return false;
     let bytes = 0;
@@ -2627,8 +2636,18 @@ class Connection {
     }
     // Past the commit boundary the target's own reply answers the cancel.
     if (running.run?.reachedCommit === true) return;
-    // An abort already sent stands: a later close never turns it into a clean close.
-    if (close && running.cancelled) return;
+    // An abort already sent stands: a later close never turns it into a clean close, though it
+    // still frees any frames the caller is discarding so `stream.posted` is not leaked.
+    if (close && running.cancelled) {
+      const stream = this.#streams.get(target);
+      if (stream !== undefined) {
+        for (const frame of stream.posted.splice(0)) frame.release();
+        if (stream.finished) this.#streams.delete(target);
+      }
+      this.#sweepIfNeeded();
+      this.#watchIfNeeded();
+      return;
+    }
     running.cancelled = true;
     if (close) {
       running.closeEarly = true;
