@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, LOCAL_CLONE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { localClone } from "./local-clone.js";
+import { localClone, refuseSharedView } from "./local-clone.js";
 
 /** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */
 function detached(buffer: ArrayBufferLike): boolean {
@@ -290,6 +290,87 @@ describe("localClone", () => {
 
   // The one deliberate difference from structuredClone (local-clone.ts module comment): shared
   // memory would stay shared through the copy, so the protocol refuses it on every path.
+  // Astra re-audit #4: the checks read `view.buffer` and the buffer's `Symbol.toStringTag`, both
+  // of which a caller can override on the instance, so shared memory passed. The internal slots
+  // decide now, whatever own properties, tag or prototype the value carries.
+  it("refuses shared memory whatever a view's own buffer, the buffer's tag or its prototype claim", () => {
+    const refusal = /does not accept SharedArrayBuffer/u;
+    const shadowBuffer = <T extends ArrayBufferView>(view: T): T =>
+      Object.defineProperty(view, "buffer", { get: () => new ArrayBuffer(8) });
+    const variants: ReadonlyArray<readonly [string, () => unknown]> = [
+      ["a Uint8Array with an own buffer getter", () => shadowBuffer(new Uint8Array(sab(), 2, 4))],
+      [
+        "a whole-buffer Int32Array with own buffer, byteOffset and length",
+        () =>
+          Object.defineProperties(new Int32Array(sab()), {
+            buffer: { get: () => new ArrayBuffer(16) },
+            byteOffset: { value: 0 },
+            length: { value: 4 },
+          }),
+      ],
+      ["a DataView with an own buffer getter", () => shadowBuffer(new DataView(sab()))],
+      [
+        "a SharedArrayBuffer tagged ArrayBuffer",
+        () => Object.defineProperty(sab(), Symbol.toStringTag, { value: "ArrayBuffer" }),
+      ],
+      [
+        "a SharedArrayBuffer with ArrayBuffer.prototype",
+        () => Object.setPrototypeOf(sab(), ArrayBuffer.prototype) as unknown,
+      ],
+      [
+        "a SharedArrayBuffer with ArrayBuffer.prototype and its tag",
+        () =>
+          Object.defineProperty(
+            Object.setPrototypeOf(sab(), ArrayBuffer.prototype) as object,
+            Symbol.toStringTag,
+            { value: "ArrayBuffer" },
+          ),
+      ],
+      [
+        "a SharedArrayBuffer with Object.prototype",
+        () => Object.setPrototypeOf(sab(), Object.prototype) as unknown,
+      ],
+      [
+        "a SharedArrayBuffer with no prototype",
+        () => Object.setPrototypeOf(sab(), null) as unknown,
+      ],
+      [
+        "a view of one with Object.prototype",
+        () => Object.setPrototypeOf(new Uint8Array(sab()), Object.prototype) as unknown,
+      ],
+    ];
+    for (const [label, make] of variants) {
+      expect(() => refuseSharedView(make()), label).toThrow(refusal);
+      for (const wrap of [
+        (value: unknown) => value,
+        (value: unknown) => ({ nested: [{ deep: value }] }),
+        // Left to structuredClone by the walk: checked on the clone.
+        (value: unknown) => new Map([["k", value]]),
+      ]) {
+        let failure: unknown = null;
+        try {
+          localClone(wrap(make()));
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, label).toBeInstanceOf(TypeError);
+        expect((failure as Error).message, label).toMatch(refusal);
+      }
+    }
+    // The other way round: private memory that claims a shared buffer is private, and is copied
+    // from the memory it really views.
+    const real = Uint8Array.of(1, 2, 3, 4);
+    const claiming = Object.defineProperty(real.subarray(1, 3), "buffer", {
+      get: () => new SharedArrayBuffer(8),
+    });
+    expect(() => {
+      refuseSharedView(claiming);
+    }).not.toThrow();
+    const copied = localClone({ claiming }).claiming;
+    expect(copied).toEqual(Uint8Array.of(2, 3));
+    expect(copied.buffer).toBeInstanceOf(ArrayBuffer);
+  });
+
   it("refuses a SharedArrayBuffer or a view of one anywhere, before anything moves", () => {
     const shared = new SharedArrayBuffer(16);
     const refusal = /does not accept SharedArrayBuffer/u;
@@ -329,3 +410,10 @@ describe("localClone", () => {
     expect(copy.plain).toEqual(Uint8Array.of(4));
   });
 });
+
+/** A fresh SharedArrayBuffer with recognizable bytes. */
+function sab(): SharedArrayBuffer {
+  const buffer = new SharedArrayBuffer(16);
+  new Uint8Array(buffer).set([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  return buffer;
+}

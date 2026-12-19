@@ -941,6 +941,112 @@ describe("minnow-core:* IndexedDB databases are classified by layout, never by n
     }
   }, 60_000);
 
+  it("a 0.x minnow-core:orders database created while deleteDatabase runs never leaves the 1.0 OPFS store removed behind a refusal", async () => {
+    // The race: a 0.x writer creates `minnow-core:orders` while `deleteDatabase("orders")` is
+    // already running against a 1.0 OPFS store of the same name. Whatever the timing, a refusal
+    // must leave OPFS whole, and the 0.x database must always survive with its rows.
+    for (const when of ["inside the delete lock", "just before OPFS removal"] as const) {
+      const shim = new MemoryOpfs();
+      const factory: IDBFactory = new FakeIdbFactory();
+      let armed = false;
+      let injected = false;
+      const injectLegacy = async (at: typeof when) => {
+        if (!armed || injected || at !== when) return;
+        injected = true;
+        await (await legacyWriter(factory, "minnow-core:orders")).close();
+      };
+      const opfsPlatform: StoragePlatform = {
+        navigator: {
+          storage: {
+            getDirectory: async () => {
+              await injectLegacy("just before OPFS removal");
+              return shim.root;
+            },
+          },
+        },
+        FileSystemFileHandle: class {
+          createSyncAccessHandle(): void {
+            /* Capability only; the shim supplies the real handles. */
+          }
+        },
+      };
+      const locks = new SimLocks();
+      const openOpfs = async () => {
+        const { kind, backend } = await chooseBackend("orders", opfsPlatform, locks);
+        expect(kind).toBe("opfs");
+        return MinnowDatabase.open({ backend });
+      };
+      const db = await openOpfs();
+      await db.execute("CREATE TABLE orders (id INT PRIMARY KEY, item TEXT NOT NULL)");
+      await db.execute("INSERT INTO orders VALUES (1, 'kettle'), (2, 'grinder'), (3, 'scale')");
+      await db.close();
+      const directory = `${OPFS_NAMESPACE}/${encodeStoreName("orders")}`;
+      const opfsFiles = () =>
+        ["log", "data", "root-0", "root-1", "epoch"]
+          .map((file) => {
+            const bytes = shim.readFileBytes(`${directory}/${file}`);
+            return `${file}:${bytes === undefined ? "-" : `${String(bytes.length)}/${String(xxHash32(bytes))}`}`;
+          })
+          .join(" ");
+      const opfsBefore = opfsFiles();
+      expect(opfsBefore).not.toMatch(/data:-/u);
+      expect(await databaseNames(factory)).toEqual([]);
+
+      // Locks that let the 0.x writer in once the delete lock is held, before any backend is read.
+      const lockManager = {
+        request: async (
+          _name: string,
+          _options: { signal?: AbortSignal; ifAvailable?: boolean },
+          callback: (lock: unknown) => Promise<void>,
+        ) => {
+          await injectLegacy("inside the delete lock");
+          return callback({});
+        },
+      };
+      armed = true;
+      const outcome = await deleteDatabase("orders", {
+        ...opfsPlatform,
+        navigator: { ...opfsPlatform.navigator, locks: lockManager },
+        indexedDB: factory,
+      }).then(
+        () => ({ status: "fulfilled" as const }),
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      );
+      armed = false;
+      expect(injected, when).toBe(true);
+
+      if (when === "inside the delete lock") {
+        // Seen before anything was removed: refused, and both stores are whole.
+        expect(outcome, when).toMatchObject({
+          status: "rejected",
+          reason: expect.any(LegacyDataError) as unknown,
+        });
+        expect(opfsFiles(), when).toBe(opfsBefore);
+        const reopened = await openOpfs();
+        try {
+          expect((await reopened.query("SELECT id, item FROM orders ORDER BY id")).rows()).toEqual([
+            { id: 1, item: "kettle" },
+            { id: 2, item: "grinder" },
+            { id: 3, item: "scale" },
+          ]);
+        } finally {
+          await reopened.close();
+        }
+      } else {
+        // Created after IndexedDB was handled: the deletion already happened from IndexedDB's
+        // point of view, so OPFS removal completes and no refusal is raised after it.
+        expect(outcome, when).toEqual({ status: "fulfilled" });
+        expect(opfsFiles(), when).toBe("log:- data:- root-0:- root-1:- epoch:-");
+      }
+      // Either way the 0.x database is untouched and its writer still reads its rows.
+      expect(await databaseNames(factory), when).toEqual(["minnow-core:orders"]);
+      expect(await legacyRows(factory, "minnow-core:orders"), when).toEqual([
+        { id: 1, item: "kettle" },
+        { id: 2, item: "grinder" },
+      ]);
+    }
+  }, 60_000);
+
   it("refuses concurrent deletes and lists correctly while the 0.x writer holds its database open", async () => {
     const factory: IDBFactory = new FakeIdbFactory();
     const writer = await legacyWriter(factory, "minnow-core:orders");

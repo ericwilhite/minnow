@@ -942,6 +942,127 @@ describe("typedTable REAL and NUMERIC key parts in composite keys", () => {
   });
 });
 
+describe("typedTable reads each caller value once", () => {
+  // Astra re-audit #3: a composite key's getter was read by the duplicate check and again by
+  // each predicate (3 times in update, 2 in delete). One returning 1 to the check and the float
+  // midpoint 1.0000001192092896 afterwards passed the check as a distinct key, then bound two
+  // predicates for the same row, and one key's update was silently lost.
+  let db: MinnowDatabase;
+  const readings = table(
+    "readings",
+    { amount: column.numeric(), level: column.real(), memo: column.string() },
+    { primaryKey: ["amount", "level"] },
+  );
+  const MIDPOINT = 1.0000001192092896;
+  interface Handle {
+    insert(rows: unknown[]): Promise<unknown>;
+    update(input: { keys: unknown[]; changes: { memo: string[] } }): Promise<{
+      affectedRows: number;
+    }>;
+    delete(input: { keys: unknown[] }): Promise<{ affectedRows: number }>;
+    get(key: unknown): Promise<unknown>;
+    all(options: unknown): Promise<unknown[]>;
+  }
+  let handle: Handle;
+  /** A key whose `level` is 1 on its first read and the midpoint on every later one. */
+  const flipping = () => {
+    const reads = { level: 0, amount: 0 };
+    const key = {
+      get amount() {
+        reads.amount++;
+        return 10n;
+      },
+      get level() {
+        reads.level++;
+        return reads.level === 1 ? 1 : MIDPOINT;
+      },
+    };
+    return { key, reads };
+  };
+  const memos = async () =>
+    (await db.query("SELECT level, memo FROM readings ORDER BY level")).rows();
+
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.migrate(schema([readings]));
+    handle = typedTable(db, readings) as unknown as Handle;
+    await handle.insert([
+      { amount: 10n, level: 1, memo: "one" },
+      { amount: 10n, level: MIDPOINT, memo: "next" },
+    ]);
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  it("update reads each key part once and writes exactly the keys it checked", async () => {
+    const { key, reads } = flipping();
+    const updated = await handle.update({
+      keys: [key, { amount: 10n, level: MIDPOINT }],
+      changes: { memo: ["ONE", "NEXT"] },
+    });
+    expect(reads).toEqual({ level: 1, amount: 1 });
+    // The checked key was level 1: both rows change, each to its own value.
+    expect(updated.affectedRows).toBe(2);
+    expect(await memos()).toEqual([
+      { level: 1, memo: "ONE" },
+      { level: MIDPOINT, memo: "NEXT" },
+    ]);
+  });
+
+  it("update refuses a duplicate whatever a getter returns after the check", async () => {
+    // Read once as the midpoint: a duplicate of the second key, refused before any change.
+    let levelReads = 0;
+    const key = {
+      amount: 10n,
+      get level() {
+        levelReads++;
+        return levelReads === 1 ? MIDPOINT : 1;
+      },
+    };
+    await expect(
+      handle.update({
+        keys: [key, { amount: 10n, level: MIDPOINT }],
+        changes: { memo: ["A", "B"] },
+      }),
+    ).rejects.toThrow("Duplicate key in update");
+    expect(levelReads).toBe(1);
+    expect(await memos()).toEqual([
+      { level: 1, memo: "one" },
+      { level: MIDPOINT, memo: "next" },
+    ]);
+  });
+
+  it("delete reads each key part once and deletes exactly the keys it checked", async () => {
+    const { key, reads } = flipping();
+    const deleted = await handle.delete({ keys: [key] });
+    expect(reads).toEqual({ level: 1, amount: 1 });
+    expect(deleted.affectedRows).toBe(1);
+    expect(await memos()).toEqual([{ level: MIDPOINT, memo: "next" }]);
+  });
+
+  it("get reads each key part once", async () => {
+    const { key, reads } = flipping();
+    expect(await handle.get(key)).toEqual({ amount: "10", level: 1, memo: "one" });
+    expect(reads).toEqual({ level: 1, amount: 1 });
+  });
+
+  it("all reads its limit once: a getter cannot pass the check and write other SQL text", async () => {
+    let limitReads = 0;
+    const options = {
+      get limit() {
+        limitReads++;
+        // Valid for as many reads as a validation could take, then other SQL text.
+        return limitReads <= 3 ? 1 : ("1; DELETE FROM readings" as unknown as number);
+      },
+    };
+    expect(await handle.all(options)).toHaveLength(1);
+    expect(limitReads).toBe(1);
+    expect(await memos()).toHaveLength(2);
+  });
+});
+
 describe("typedTable key identity agrees with the engine's parameter input", () => {
   const SEEDS = seedsFor("next-typed-table-key-identity", [0x7a61, 0x51f3]);
   /** A handle on a `.unique()` key whose executor never runs: delete() refuses duplicates first. */

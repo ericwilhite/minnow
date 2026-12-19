@@ -2082,9 +2082,10 @@ export async function deleteIndexedDbUnlocked(
  * The read-only half of `deleteIndexedDbUnlocked`: inspects `minnow-core:<name>` and throws the
  * refusal a deletion would meet (`LegacyDataError` for a 0.x layout, `StoreCorruptionError` for
  * any other), deleting nothing. Resolves `true` when a deletable database exists, `false` when
- * there is none. `select.ts:deleteDatabase` runs it before removing anything from either backend.
+ * there is none. (`select.ts:deleteDatabase` runs the whole `deleteIndexedDbUnlocked` before it
+ * touches OPFS, so this refusal never follows an OPFS removal.)
  */
-export async function inspectIndexedDbDelete(
+async function inspectIndexedDbDelete(
   name: string,
   factory: IDBFactory,
   blockedTimeoutMs: number,

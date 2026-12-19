@@ -6,6 +6,10 @@ import type { ClientLiveHandle } from "../owner/client.js";
 import { decodeColumn } from "../write/columns.js";
 import { autocommit, batch, texts } from "../write/test-support.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { classifyError } from "../owner/classify-error.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
 
 const reach = createReach("next-live-runtime", LIVE_RUNTIME_REACH);
 afterAll(() => reach.assertReached());
@@ -744,4 +748,124 @@ describe("native live-query runtime and MessageChannel transport", () => {
       expect(active.h.governor.usedBytes).toBe(0);
     },
   );
+});
+
+describe("live runtime parameters", () => {
+  it("refuses a SharedArrayBuffer view whose own buffer property claims private memory", async () => {
+    // Astra re-audit #4: `view.buffer` can be shadowed on the instance; the runtime sized and
+    // cloned the parameter by it, so a view of shared memory passed as private.
+    const active = await setup();
+    const runtime = active.engine.live;
+    if (runtime === undefined) throw new Error("Live runtime missing");
+    try {
+      const shared = Object.defineProperty(new Uint8Array(new SharedArrayBuffer(8)), "buffer", {
+        get: () => new ArrayBuffer(8),
+      });
+      const tagged = Object.defineProperty(new SharedArrayBuffer(8), Symbol.toStringTag, {
+        value: "ArrayBuffer",
+      });
+      for (const param of [shared, [shared], tagged])
+        expect(() =>
+          runtime.subscribe(
+            "SELECT $1 AS v",
+            [param as never],
+            () => undefined,
+            () => undefined,
+            () => undefined,
+          ),
+        ).toThrow(/does not accept SharedArrayBuffer/u);
+      expect(runtime.subscriptionCount).toBe(0);
+    } finally {
+      await runtime.close();
+      await active.close();
+    }
+  });
+});
+
+describe("live subscription memory refusals say whether a retry can succeed", () => {
+  interface Snapshot {
+    readonly status: string;
+    readonly rows: readonly unknown[];
+  }
+  interface Store {
+    getSnapshot(): Snapshot;
+    subscribe(listener: () => void): () => void;
+  }
+  /** Subscribes and waits until the store leaves `loading`. */
+  async function settled(store: Store) {
+    const unsubscribe = store.subscribe(() => undefined);
+    await until(() => store.getSnapshot().status !== "loading");
+    return { snapshot: store.getSnapshot(), unsubscribe };
+  }
+  const refusal = (snapshot: Snapshot) => {
+    expect(snapshot.status).toBe("error");
+    const error = (snapshot as { readonly error?: unknown }).error;
+    expect(error).toBeInstanceOf(MemoryAdmissionError);
+    return error as MemoryAdmissionError;
+  };
+
+  it("a second identical subscription refused beside the first is transient and succeeds once the first closes", async () => {
+    // Astra re-audit #2: at a 32 MiB cap, two identical live queries with a 2 MiB text parameter.
+    // The second was refused with `overCap: true` (permanent, not retryable), yet closing the
+    // first made the same request succeed at once.
+    const owner = await publicOwner({ capBytes: 32 << 20 });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const text = "x".repeat(2 << 20);
+    const sql = "SELECT length($1) AS n";
+    try {
+      const first = db.liveQuery(sql, [text]);
+      const a = await settled(first);
+      expect(a.snapshot.status).toBe("ready");
+      expect(a.snapshot.rows).toEqual([{ n: 2 << 20 }]);
+
+      const second = db.liveQuery(sql, [text]);
+      const b = await settled(second);
+      const error = refusal(b.snapshot);
+      expect(error.sqlState).toBe("53200");
+      expect(error.overCap, error.message).toBe(false);
+      expect(classifyError(error)).toMatchObject({ kind: "transient", retryable: true });
+      b.unsubscribe();
+      await second.close();
+
+      // The first closes: the identical retry is admitted.
+      a.unsubscribe();
+      await first.close();
+      const retry = db.liveQuery(sql, [text]);
+      const c = await settled(retry);
+      expect(c.snapshot.status).toBe("ready");
+      expect(c.snapshot.rows).toEqual([{ n: 2 << 20 }]);
+      c.unsubscribe();
+      await retry.close();
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  }, 60_000);
+
+  it("a subscription whose own minimum is above the live cap is deterministic: not retryable, idle or not", async () => {
+    const owner = await publicOwner({ capBytes: 32 << 20 });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    // 4 MiB of text needs ~8 MB of live metadata: above the 32 MiB cap's live share on its own.
+    const text = "x".repeat(4 << 20);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const store = db.liveQuery("SELECT length($1) AS n", [text]);
+        const { snapshot, unsubscribe } = await settled(store);
+        const error = refusal(snapshot);
+        expect(error.overCap, error.message).toBe(true);
+        expect(error.bytes).toBeGreaterThan(error.capacity);
+        expect(error.message).toMatch(/needs a minimum above the cap/u);
+        expect(classifyError(error)).toMatchObject({
+          kind: "sql",
+          retryable: false,
+          sqlState: "53200",
+        });
+        unsubscribe();
+        await store.close();
+      }
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  }, 60_000);
 });

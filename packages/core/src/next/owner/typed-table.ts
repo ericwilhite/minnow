@@ -148,8 +148,10 @@ export interface TypedTable<TTable extends AnyTable> {
   all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;
 }
 
-const callOptions = (options: CallOptions | undefined): CallOptions | undefined =>
-  options?.signal === undefined ? undefined : { signal: options.signal };
+const callOptions = (options: CallOptions | undefined): CallOptions | undefined => {
+  const signal = options?.signal;
+  return signal === undefined ? undefined : { signal };
+};
 
 // --- Exact timestamps ----------------------------------------------------------------------------
 
@@ -592,7 +594,12 @@ export function typedTable<TTable extends AnyTable>(
     }
     return keyColumns;
   };
-  const keyParts = (key: unknown): unknown[] => {
+  /**
+   * A key's parts, read once. Every check and every predicate of one call uses these captured
+   * parts, never the key object again: a getter on a composite key is read exactly once, so it
+   * cannot pass the duplicate check with one value and bind another (Astra re-audit #3).
+   */
+  const keyParts = (key: unknown): readonly unknown[] => {
     if (keyColumns.length === 1) return [key];
     if (typeof key !== "object" || key === null || key instanceof Date) {
       throw new TypeError(`A composite key for ${definition.name} must be an object`);
@@ -609,9 +616,8 @@ export function typedTable<TTable extends AnyTable>(
     if (column?.sqlDomain?.kind === "array") validateArrayColumnValue(column, value, context);
     return value as Param;
   };
-  /** `"k1" = $n AND "k2" = $m`, pushing the key's parts onto `params`. */
-  const keyPredicate = (key: unknown, params: Param[]): string => {
-    const parts = keyParts(key);
+  /** `"k1" = $n AND "k2" = $m`, pushing the key's captured parts onto `params`. */
+  const keyPredicate = (parts: readonly unknown[], params: Param[]): string => {
     if (parts.some((part) => part === undefined || part === null)) {
       throw new TypeError(`A key of ${definition.name} is missing a value`);
     }
@@ -624,18 +630,26 @@ export function typedTable<TTable extends AnyTable>(
       .join(" AND ");
   };
   /** The key's identity under SQL `=`: two keys that address one row have the same token. */
-  const keyToken = (key: unknown): string =>
+  const keyToken = (parts: readonly unknown[]): string =>
     JSON.stringify(
-      keyParts(key).map((part, index) => {
+      parts.map((part, index) => {
         const identity = keyIdentities[index]?.(part);
         return identity === undefined ? ["raw", rawIdentity(part)] : ["sql", identity];
       }),
     );
-  const assertKeys = (keys: readonly unknown[], operation: "update" | "delete"): void => {
+  /**
+   * Reads every key of an update or delete once and refuses two that address one row. Returns
+   * the captured parts: the statement is built from exactly what was checked.
+   */
+  const resolveKeys = (
+    input: readonly unknown[],
+    operation: "update" | "delete",
+  ): ReadonlyArray<readonly unknown[]> => {
+    const keys = Array.from(input, keyParts);
     if (keys.length === 0) throw new TypeError(`An ${operation} needs at least one key`);
     const seen = new Map<string, number>();
-    keys.forEach((key, index) => {
-      const token = keyToken(key);
+    keys.forEach((parts, index) => {
+      const token = keyToken(parts);
       const first = seen.get(token);
       if (first !== undefined) {
         throw new TypeError(
@@ -645,6 +659,7 @@ export function typedTable<TTable extends AnyTable>(
       }
       seen.set(token, index);
     });
+    return keys;
   };
   const decodeRows = (result: Result): Array<InferRow<TTable>> => {
     const rows = result.rows() as Array<Record<string, unknown>>;
@@ -718,21 +733,22 @@ export function typedTable<TTable extends AnyTable>(
     upsert: (rows, options) => insert(rows, "replace", options),
     update: async (input, options) => {
       requireKey("update");
-      assertKeys(input.keys, "update");
+      const keys = resolveKeys(input.keys, "update");
       const params: Param[] = [];
       const assignments: string[] = [];
       for (const [name, raw] of Object.entries(input.changes)) {
         if (raw === undefined) continue;
-        const values = raw as readonly unknown[];
-        if (values.length !== input.keys.length) {
+        // Each change value is read once, like each key part.
+        const values: readonly unknown[] = Array.isArray(raw) ? Array.from(raw) : [];
+        if (!Array.isArray(raw) || values.length !== keys.length) {
           throw new TypeError(
-            `Update column ${name} has ${String(values.length)} values for ${String(input.keys.length)} keys`,
+            `Update column ${name} has ${String(values.length)} values for ${String(keys.length)} keys`,
           );
         }
         const branches: string[] = [];
         values.forEach((value, index) => {
           if (value === undefined) return;
-          const predicate = keyPredicate(input.keys[index], params);
+          const predicate = keyPredicate(keys[index] ?? [], params);
           params.push(bindValue(name, value, `${definition.name}.${name} change ${String(index)}`));
           branches.push(`WHEN ${predicate} THEN $${String(params.length)}`);
         });
@@ -741,7 +757,7 @@ export function typedTable<TTable extends AnyTable>(
         }
       }
       if (assignments.length === 0) throw new TypeError("An update needs at least one change");
-      const where = input.keys.map((key) => `(${keyPredicate(key, params)})`).join(" OR ");
+      const where = keys.map((parts) => `(${keyPredicate(parts, params)})`).join(" OR ");
       return database.execute(
         `UPDATE ${table} SET ${assignments.join(", ")} WHERE ${where}`,
         params,
@@ -750,15 +766,15 @@ export function typedTable<TTable extends AnyTable>(
     },
     delete: async (input, options) => {
       requireKey("delete");
-      assertKeys(input.keys, "delete");
+      const keys = resolveKeys(input.keys, "delete");
       const params: Param[] = [];
-      const where = input.keys.map((key) => `(${keyPredicate(key, params)})`).join(" OR ");
+      const where = keys.map((parts) => `(${keyPredicate(parts, params)})`).join(" OR ");
       return database.execute(`DELETE FROM ${table} WHERE ${where}`, params, callOptions(options));
     },
     get: async (key, options) => {
       requireKey("get");
       const params: Param[] = [];
-      const where = keyPredicate(key, params);
+      const where = keyPredicate(keyParts(key), params);
       const result = await database.query(
         `SELECT ${selectList} FROM ${table} WHERE ${where} LIMIT 1`,
         params,
@@ -767,8 +783,11 @@ export function typedTable<TTable extends AnyTable>(
       return decodeRows(result)[0];
     },
     all: async (options = {}) => {
+      // Each option is read once: `limit` is validated and then written into the SQL text, so a
+      // getter must not pass the check with one value and be interpolated with another.
+      const { where: filters, orderBy, limit } = options;
       const params: Param[] = [];
-      const conditions = Object.entries(options.where ?? {}).flatMap(([name, value]) => {
+      const conditions = Object.entries(filters ?? {}).flatMap(([name, value]) => {
         if (value === undefined) return [];
         if (value === null) return [`${quote(name)} IS NULL`];
         const domain = declared.get(name)?.sqlDomain?.kind;
@@ -781,22 +800,19 @@ export function typedTable<TTable extends AnyTable>(
         params.push(bindValue(name, value, `${definition.name}.${name} filter`));
         return [`${quote(name)} = $${String(params.length)}`];
       });
-      const order = (options.orderBy ?? keyColumns).map((term) =>
-        typeof term === "string"
-          ? `${quote(term)} ASC`
-          : `${quote(term[0])} ${term[1] === "desc" ? "DESC" : "ASC"}`,
-      );
-      if (
-        options.limit !== undefined &&
-        (!Number.isSafeInteger(options.limit) || options.limit < 0)
-      ) {
+      const order = (orderBy ?? keyColumns).map((term) => {
+        if (typeof term === "string") return `${quote(term)} ASC`;
+        const [column, direction] = term;
+        return `${quote(column)} ${direction === "desc" ? "DESC" : "ASC"}`;
+      });
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
         throw new RangeError("limit must be a non-negative safe integer");
       }
       const sql =
         `SELECT ${selectList} FROM ${table}` +
         (conditions.length === 0 ? "" : ` WHERE ${conditions.join(" AND ")}`) +
         (order.length === 0 ? "" : ` ORDER BY ${order.join(", ")}`) +
-        (options.limit === undefined ? "" : ` LIMIT ${String(options.limit)}`);
+        (limit === undefined ? "" : ` LIMIT ${String(limit)}`);
       return decodeRows(await database.query(sql, params, callOptions(options)));
     },
   };

@@ -10,6 +10,13 @@ import {
   type RekeyEffect,
 } from "../access/changes.js";
 import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
+import { deterministicAdmissionError } from "../memory-values.js";
+import {
+  arrayBufferState,
+  isArrayBufferBrand,
+  isSharedMemory,
+  viewedBuffer,
+} from "../buffer-brand.js";
 import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
@@ -73,6 +80,8 @@ interface Entry {
   estimatedBytes: number;
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
+/** The runtime's own base charge, held from construction until close. */
+const LIVE_RUNTIME_BASE_BYTES = 512;
 const F64_SCRATCH = new Float64Array(1);
 const U32_SCRATCH = new Uint32Array(F64_SCRATCH.buffer);
 
@@ -255,12 +264,16 @@ function valueBytes(value: unknown): number {
   if (typeof value === "string") return stringBytes(value);
   if (typeof value === "bigint") return 64 + value.toString(16).length;
   if (value === null || typeof value !== "object") return 32;
-  if (value instanceof ArrayBuffer) return 128 + value.byteLength;
+  if (isSharedMemory(value))
+    throw new TypeError("The owner protocol does not accept SharedArrayBuffer values");
+  if (isArrayBufferBrand(value)) return 128 + (arrayBufferState(value)?.byteLength ?? 0);
   if (ArrayBuffer.isView(value)) {
-    if (!(value.buffer instanceof ArrayBuffer))
-      throw new TypeError("The owner protocol does not accept SharedArrayBuffer values");
-    // Structured clone copies the complete backing store, even for a narrow parameter view.
-    return 128 + value.buffer.byteLength;
+    // Structured clone copies the complete backing store, even for a narrow parameter view: its
+    // real buffer (internal slot), not what an own `buffer` property claims.
+    const buffer = viewedBuffer(value);
+    return (
+      128 + (buffer === undefined ? 0 : (arrayBufferState(buffer as ArrayBuffer)?.byteLength ?? 0))
+    );
   }
   if (value instanceof Date) return 64;
   let bytes = 128;
@@ -375,14 +388,14 @@ export class LiveRuntime {
       },
     });
     try {
-      this.#charge(512);
+      this.#charge(LIVE_RUNTIME_BASE_BYTES);
       this.#seen = feed.probe();
       this.#stop = feed.observe((event) => this.#invalidate(event));
       // Lifetime holdings until close (database replacement or engine close): its 512 B base and
       // its feed listener cell. A request only their release could serve is refused at once.
       this.#unregisterLifetime =
         governor.registerPermanent?.(
-          () => (this.#closed ? 0 : 512 + CHANGE_LISTENER_BYTES),
+          () => (this.#closed ? 0 : LIVE_RUNTIME_BASE_BYTES + CHANGE_LISTENER_BYTES),
           "live runtime",
         ) ?? null;
     } catch (error) {
@@ -445,10 +458,42 @@ export class LiveRuntime {
   get subscriptionCount(): number {
     return this.#entries.size;
   }
-  #charge(bytes: number): void {
+  /**
+   * Charges `bytes` to the live runtime. `own` is what the same subscription already holds at this
+   * point and would hold again on a retry (its metadata, dependency index and staged result), so
+   * the refusal can say whether a retry could ever succeed.
+   */
+  #charge(bytes: number, label = "live retained result", own = 0): void {
     if (this.#used + bytes > this.#limit || !this.#cache.charge(bytes))
-      throw new MemoryAdmissionError("live retained result", bytes, this.#limit - this.#used);
+      throw this.#refusal(label, bytes, own);
     this.#used += bytes;
+  }
+  /**
+   * The refusal for a live charge of `bytes` beside `own`. Deterministic (`overCap`) only when the
+   * subscription could not fit even alone, beside nothing but the runtime's own lifetime base: the
+   * same request then fails the same way on every retry. Otherwise the room is taken by other live
+   * queries or other work, which a retry can find again once they close: transient. (Reporting
+   * `this.#limit - this.#used` as the capacity with no reason made the error's constructor call
+   * any request above the room left `overCap`, so a second identical subscription was refused as
+   * permanent while closing the first made the same request succeed.)
+   */
+  #refusal(label: string, bytes: number, own: number): MemoryAdmissionError {
+    const alone = this.#limit - LIVE_RUNTIME_BASE_BYTES;
+    if (own + bytes > alone)
+      return own > 0
+        ? deterministicAdmissionError(
+            label,
+            bytes,
+            Math.max(0, alone - own),
+            "needs memory its own live query keeps beside it: plan a smaller result",
+          )
+        : new MemoryAdmissionError(label, bytes, Math.max(1, alone));
+    return new MemoryAdmissionError(
+      label,
+      bytes,
+      Math.max(0, this.#limit - this.#used),
+      "needs memory other live queries or statements hold: retry once they close",
+    );
   }
   #free(bytes: number): void {
     this.#used -= bytes;
@@ -464,7 +509,7 @@ export class LiveRuntime {
     if (this.#closed) throw new Error("Live runtime is closed");
     // Entry state and the bounded cohort/launcher continuations coexist with diagnostic scratch.
     const metadata = 2560 + LIVE_ERROR_SCRATCH_BYTES + stringBytes(sql) + valueBytes(params);
-    this.#charge(metadata);
+    this.#charge(metadata, "live subscription");
     let entry: Entry;
     try {
       // Admission can synchronously retire this owner through an eviction callback.
@@ -606,7 +651,7 @@ export class LiveRuntime {
       return;
     }
     const bytes = 256 * tables.length;
-    this.#charge(bytes);
+    this.#charge(bytes, "live dependency index", entry.metadata);
     if (entry.closed) {
       this.#free(bytes);
       return;
@@ -869,7 +914,11 @@ export class LiveRuntime {
         }
         try {
           const cloneBytes = valueBytes(result);
-          this.#charge(cloneBytes);
+          this.#charge(
+            cloneBytes,
+            "live retained result",
+            entry.metadata + entry.dependencyBytes + entry.stageBytes,
+          );
           entry.cloneBytes = cloneBytes;
           // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- cache admission can dispose reentrantly before returning credit.
           if (entry.closed) continue;
@@ -985,11 +1034,14 @@ export class LiveRuntime {
           if (durable !== null) await durable;
           entry.abort.signal.throwIfAborted();
           let takeAttempted = false;
-          const markAttempted = () => {
+          // The credit `adopt` asked to take: what the refusal must name, not the frame's size.
+          let takeCharge = 0;
+          const markAttempted = (charge: number) => {
             takeAttempted = true;
+            takeCharge = charge;
           };
           const adopted = frame.adopt?.((source, charge) => {
-            markAttempted();
+            markAttempted(charge);
             if (
               this.#used + charge > this.#limit ||
               this.#cache.takeFrom?.(source, charge) !== true
@@ -1007,22 +1059,19 @@ export class LiveRuntime {
             // charge the live cache and clone an owned copy so `frame.release()` frees the source
             // frame and repays any loan at once.
             const copyCharge = valueBytes(frame.payload);
-            if (this.#used + copyCharge > this.#limit || !this.#cache.charge(copyCharge)) {
-              throw new MemoryAdmissionError(
-                "live frame adoption",
-                copyCharge,
-                Math.max(0, this.#limit - this.#used),
-              );
-            }
-            this.#used += copyCharge;
+            this.#charge(
+              copyCharge,
+              "live frame adoption",
+              entry.metadata + entry.dependencyBytes + bytes,
+            );
             bytes += copyCharge;
             entry.abort.signal.throwIfAborted();
             frames.push(structuredClone(frame.payload));
           } else {
-            throw new MemoryAdmissionError(
+            throw this.#refusal(
               "live frame adoption",
-              frame.byteLength,
-              Math.max(0, this.#limit - this.#used),
+              takeCharge,
+              entry.metadata + entry.dependencyBytes + bytes,
             );
           }
         } finally {
@@ -1040,7 +1089,11 @@ export class LiveRuntime {
         entry.abort.signal.throwIfAborted();
       }
       const historyCharge = 2048 + 2 * this.feed.historyBytes;
-      this.#charge(historyCharge);
+      this.#charge(
+        historyCharge,
+        "live result history",
+        entry.metadata + entry.dependencyBytes + bytes,
+      );
       bytes += historyCharge;
       const history = this.feed.rekeysSince(entry.acknowledgedLsn ?? -1, snapshotLsn);
       entry.stage = {

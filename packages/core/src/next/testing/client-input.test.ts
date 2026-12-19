@@ -1368,6 +1368,95 @@ describe("writeColumns client-side columnar packing", () => {
     }
   });
 
+  // Astra re-audit #4: the client's checks read `view.buffer` and the buffer's tag, both of which
+  // the caller can override on the instance: three variants inserted rows from a genuine
+  // SharedArrayBuffer. The internal slots decide now, on every path.
+  it("refuses SharedArrayBuffer memory behind a shadowed buffer, a spoofed tag or a replaced prototype", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const refusal = /SharedArrayBuffer/u;
+    const ids = Int32Array.of(1, 2, 3);
+    const shadowBuffer = <T extends ArrayBufferView>(view: T): T =>
+      Object.defineProperty(view, "buffer", { get: () => new ArrayBuffer(view.byteLength) });
+    const sharedMask = () => shadowBuffer(new Uint8Array(new SharedArrayBuffer(4), 1, 1).fill(7));
+    const sharedInts = () => {
+      const view = new Int32Array(new SharedArrayBuffer(16), 4, 3);
+      view.set([1, 2, 3]);
+      return shadowBuffer(view);
+    };
+    // Values a cell or a parameter can carry.
+    const cells: ReadonlyArray<readonly [string, () => unknown]> = [
+      [
+        "a Uint8Array with an own buffer getter",
+        () => shadowBuffer(new Uint8Array(new SharedArrayBuffer(8), 2, 4).fill(7)),
+      ],
+      [
+        "a DataView with an own buffer getter",
+        () => shadowBuffer(new DataView(new SharedArrayBuffer(8))),
+      ],
+      [
+        "a SharedArrayBuffer tagged ArrayBuffer",
+        () =>
+          Object.defineProperty(new SharedArrayBuffer(8), Symbol.toStringTag, {
+            value: "ArrayBuffer",
+          }),
+      ],
+      [
+        "a SharedArrayBuffer with ArrayBuffer.prototype",
+        () => Object.setPrototypeOf(new SharedArrayBuffer(8), ArrayBuffer.prototype) as unknown,
+      ],
+    ];
+    try {
+      await db.execute("CREATE TABLE sab_s (id INT PRIMARY KEY, n INT, b TEXT)");
+      const attempts: Array<readonly [string, () => Promise<unknown>]> = [
+        [
+          "a validity mask with an own buffer getter",
+          () =>
+            db.insert("sab_s", {
+              columns: { id: ids, n: { values: ids, validity: sharedMask() } },
+            }),
+        ],
+        [
+          "values with an own buffer getter",
+          () =>
+            db.insert("sab_s", {
+              columns: { id: ids, n: { values: sharedInts(), validity: Uint8Array.of(0xff) } },
+            }),
+        ],
+        [
+          "a column with an own buffer getter",
+          () => db.insert("sab_s", { columns: { id: ids, n: sharedInts() } }),
+        ],
+      ];
+      for (const [label, cell] of cells)
+        attempts.push(
+          [`${label} as a row value`, () => db.insert("sab_s", [{ id: 9, b: cell() as never }])],
+          [
+            `${label} as an execute() parameter`,
+            () => db.execute("INSERT INTO sab_s (id, b) VALUES (9, $1)", [cell() as never]),
+          ],
+          [`${label} as a query() parameter`, () => db.query("SELECT $1 AS v", [cell() as never])],
+        );
+      for (const [label, attempt] of attempts) {
+        let failure: unknown = null;
+        try {
+          await attempt();
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, label).toBeInstanceOf(TypeError);
+        expect((failure as Error).message, label).toMatch(refusal);
+      }
+      // A live query refuses them at the call, synchronously.
+      for (const [label, cell] of cells)
+        expect(() => db.liveQuery("SELECT $1 AS v", [cell() as never]), label).toThrow(TypeError);
+      expect((await db.query("SELECT COUNT(*) AS c FROM sab_s")).rows()).toEqual([{ c: 0 }]);
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  });
+
   it("never queues SharedArrayBuffer input for a resend after a reconnect", async () => {
     const owner = await publicOwner();
     const local = createLocalChannel();

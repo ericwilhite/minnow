@@ -47,8 +47,9 @@ for the semver and stored-format compatibility policy.
   startup refusals (including `StoreQuotaError`, `DatabaseIdentityExhaustedError`,
   `OriginPersistenceRequiredError`, `InvalidStoreNameError`, and over-cap `MemoryAdmissionError`)
   now fail fast on the first attempt instead of retrying into `OwnerUnreachableError`.
-  `SharedArrayBuffer`-backed views are rejected with `TypeError` on write, query, and parameter
-  inputs for strict input isolation.
+  `SharedArrayBuffer`s and views backed by one are rejected with `TypeError` on write, query, and
+  parameter inputs for strict input isolation, told by the value's internal buffer: an overridden
+  `buffer` property, `Symbol.toStringTag`, or prototype does not hide shared memory.
 - **`typedTable()` and `column.array()` on 1.0 (`@minnowdb/core`):** `typedTable()` takes a
   `MinnowDatabase`, `MinnowDatabaseClient` or transaction and adds `get(key)` and
   `all({ where, orderBy, limit })` (replacing `rows()`) and `insert(rows, { ignoreConflicts })`,
@@ -119,6 +120,9 @@ for the semver and stored-format compatibility policy.
     deleting `minnow-core:*` names (preventing accidental deletion of 0.x or unrelated databases),
     IndexedDB refuses unrelated non-empty layouts without schema mutation, and OPFS refuses a
     missing or truncated WAL log over an existing published root without creating files.
+    `deleteDatabase()` finishes with IndexedDB (its layout check and deletion) before it removes
+    the OPFS store, so a 0.x `minnow-core:<name>` database created while it runs can no longer
+    make it refuse after the OPFS store is already gone.
 - **Bulk `UPDATE` no longer hangs beside its own writer (`@minnowdb/core`):** an `UPDATE` whose
   row read could not fit beside what its writer keeps (60 rows of 5 MiB at the default cap, after
   an earlier `UPDATE`) waited forever and blocked every later statement. It is now refused with
@@ -132,6 +136,15 @@ for the semver and stored-format compatibility policy.
   Minnow now shows a specific "written by a newer Minnow" message (`SnapshotVersionError`)
   instead of being reported as an invalid file; a damaged file is still refused as damaged. Both
   are refused before the confirmation dialog.
+- **Live query memory refusals say whether a retry can work (`@minnowdb/core`):** a live query
+  refused because other live queries hold the room now fails with `MemoryAdmissionError`
+  `overCap: false`, which `classifyError()` reports as `kind: "transient"`, `retryable: true`.
+  Before, it reported `overCap: true` (not retryable), though the same query succeeded once
+  another closed. A live query too large to fit even alone is still `overCap: true`.
+- **`typedTable()` reads each value once (`@minnowdb/core`):** `update()`, `delete()` and `get()`
+  read every key part once and build the statement from exactly what they checked, so a getter
+  on a composite key can no longer pass the duplicate-key check with one value and write another.
+  `all()` reads its `limit`, `where` and `orderBy` options once.
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before. Callers matching `StoreCorruptionError` or `kind === "corruption"` on future-format
   stores will now observe `DurableFormatError` and `kind === "unsupported-format"`.

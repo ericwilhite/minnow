@@ -33,7 +33,17 @@
  * when the caller wrote to it, after the call returned and in a resend after a reconnect. Live
  * parameters refuse it the same way (live-params.ts). The walk refuses before it detaches
  * anything; a value that falls back is checked on its clone (the clone has no getters to run).
+ * Every such check reads internal slots through intrinsic accessors (buffer-brand.ts): a view's
+ * own `buffer` getter, a buffer's replaced `Symbol.toStringTag` or prototype hides nothing.
  */
+import {
+  arrayBufferState,
+  isArrayBufferBrand,
+  isSharedArrayBufferBrand,
+  isSharedMemory,
+  typedArrayGeometry,
+  viewedBuffer,
+} from "../buffer-brand.js";
 
 type Target = Record<string, unknown> | unknown[];
 type View = ArrayBufferView & { readonly length: number };
@@ -71,8 +81,18 @@ function typedArrayName(view: object): string {
 const canTransfer =
   typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
 
+/* eslint-disable @typescript-eslint/unbound-method -- Intrinsics, called with their receiver. */
+/** The intrinsic methods: an own `slice`/`transfer`/`getTime` on the instance is never called. */
+const intrinsicTransfer = (
+  ArrayBuffer.prototype as { transfer?: (this: ArrayBuffer) => ArrayBuffer }
+).transfer;
+const intrinsicSlice = ArrayBuffer.prototype.slice;
+const intrinsicGetTime = Date.prototype.getTime;
+/* eslint-enable @typescript-eslint/unbound-method */
+
 function transferBuffer(buffer: ArrayBuffer): ArrayBuffer {
-  return (buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer();
+  if (intrinsicTransfer === undefined) throw new TypeError("ArrayBuffer transfer is unsupported");
+  return intrinsicTransfer.call(buffer);
 }
 
 /** The refusal of shared memory anywhere in a protocol value (see the module comment). */
@@ -80,23 +100,14 @@ export function sharedMemoryRefusal(): TypeError {
   return new TypeError("The owner protocol does not accept SharedArrayBuffer values");
 }
 
-/** Whether `buffer` is a `SharedArrayBuffer` (of any realm). */
-function isShared(buffer: unknown): boolean {
-  return (
-    typeof buffer === "object" &&
-    buffer !== null &&
-    Object.prototype.toString.call(buffer) === "[object SharedArrayBuffer]"
-  );
-}
-
 /**
- * Throws `sharedMemoryRefusal()` if `value` is a `SharedArrayBuffer` or a view of one. For input
+ * Throws `sharedMemoryRefusal()` if `value` is a `SharedArrayBuffer` or a view of one, told by
+ * their internal slots (a shadowed `buffer`, a replaced tag or prototype cannot hide it). For input
  * the client reads and repacks before `localClone` sees it (a columnar write's validity mask), so
  * it is refused as every other capture path refuses it, not silently copied.
  */
 export function refuseSharedView(value: unknown): void {
-  if (isShared(value) || (ArrayBuffer.isView(value) && isShared(value.buffer)))
-    throw sharedMemoryRefusal();
+  if (isSharedMemory(value)) throw sharedMemoryRefusal();
 }
 
 /** Throws `sharedMemoryRefusal()` if a structured-clone result reaches shared memory. */
@@ -108,11 +119,8 @@ function refuseSharedIn(root: unknown): void {
     const value = stack.pop();
     if (typeof value !== "object" || value === null || seen.has(value)) continue;
     seen.add(value);
-    if (isShared(value)) throw sharedMemoryRefusal();
-    if (ArrayBuffer.isView(value)) {
-      if (isShared(value.buffer)) throw sharedMemoryRefusal();
-      continue;
-    }
+    if (isSharedMemory(value)) throw sharedMemoryRefusal();
+    if (ArrayBuffer.isView(value)) continue;
     if (value instanceof Map) {
       for (const [key, item] of value) stack.push(key, item);
       continue;
@@ -144,15 +152,13 @@ class Moving {
   ) {}
 }
 
-/** A plain, fixed-length, attached `ArrayBuffer`: anything else is left to `structuredClone`
- * (a detached one throws `DataCloneError` there). */
+/** A plain, fixed-length, attached `ArrayBuffer` of this realm, by its internal slots: anything
+ * else is left to `structuredClone` (a detached one throws `DataCloneError` there). */
 function plainBuffer(buffer: unknown): buffer is ArrayBuffer {
-  return (
-    buffer instanceof ArrayBuffer &&
-    Object.getPrototypeOf(buffer) === ArrayBuffer.prototype &&
-    (buffer as { resizable?: boolean }).resizable !== true &&
-    (buffer as { detached?: boolean }).detached !== true
-  );
+  if (!(buffer instanceof ArrayBuffer) || Object.getPrototypeOf(buffer) !== ArrayBuffer.prototype)
+    return false;
+  const state = arrayBufferState(buffer);
+  return state !== undefined && !state.resizable && !state.detached;
 }
 
 /** Sets an own data property: plain assignment to `"__proto__"` would set the prototype. */
@@ -188,17 +194,19 @@ class Walk {
       return seen;
     }
     const proto: unknown = Object.getPrototypeOf(value);
-    if (proto === Array.prototype) return this.#array(value as unknown[]);
+    // `Array.isArray` and `ArrayBuffer.isView` read internal slots: an object given another
+    // prototype is not walked as what its prototype claims.
+    if (proto === Array.prototype && Array.isArray(value)) return this.#array(value as unknown[]);
+    if (ArrayBuffer.isView(value)) return this.#view(value as View, target, key);
     if (proto === Object.prototype || proto === null)
       return this.#object(value as Record<string, unknown>);
-    if (ArrayBuffer.isView(value)) return this.#view(value as View, target, key);
     if (proto === Date.prototype) {
-      const copy = new Date((value as Date).getTime());
+      const copy = new Date(intrinsicGetTime.call(value));
       this.#seen.set(value, copy);
       return copy;
     }
+    if (isSharedArrayBufferBrand(value)) throw sharedMemoryRefusal();
     if (proto === ArrayBuffer.prototype) return this.#buffer(value as ArrayBuffer, target, key);
-    if (isShared(value)) throw sharedMemoryRefusal();
     throw BAIL;
   }
 
@@ -220,9 +228,16 @@ class Walk {
   }
 
   #object(source: Record<string, unknown>): Record<string, unknown> {
+    const keys = Object.keys(source);
+    // A buffer has no own keys: one given `Object.prototype` (or none) is told by its slots, not
+    // copied as an empty object. Only key-less objects pay for the check.
+    if (keys.length === 0) {
+      if (isSharedArrayBufferBrand(source)) throw sharedMemoryRefusal();
+      if (isArrayBufferBrand(source)) throw BAIL;
+    }
     const copy: Record<string, unknown> = {};
     this.#seen.set(source, copy);
-    for (const key of Object.keys(source)) put(copy, key, this.value(source[key], copy, key));
+    for (const key of keys) put(copy, key, this.value(source[key], copy, key));
     return copy;
   }
 
@@ -237,7 +252,7 @@ class Walk {
   #copied(buffer: ArrayBuffer): ArrayBuffer {
     const copy = this.#buffers.get(buffer);
     if (copy !== undefined) return ArrayBuffer.isView(copy) ? (copy.buffer as ArrayBuffer) : copy;
-    const made = buffer.slice(0);
+    const made = intrinsicSlice.call(buffer, 0);
     this.#buffers.set(buffer, made);
     return made;
   }
@@ -252,25 +267,31 @@ class Walk {
   }
 
   #view(source: View, target: Target, key: string | number): unknown {
+    // The view's real buffer and geometry, from its internal slots: own `buffer`, `byteOffset`
+    // or `length` properties on the instance say nothing about the memory it views.
+    const buffer = viewedBuffer(source);
+    if (buffer === undefined) throw BAIL;
+    if (!isArrayBufferBrand(buffer)) throw sharedMemoryRefusal();
     // DataView and Float16Array have no entry: structuredClone takes them.
     const ctor = VIEWS.get(typedArrayName(source));
-    const buffer = source.buffer;
-    if (isShared(buffer)) throw sharedMemoryRefusal();
     if (ctor === undefined || !plainBuffer(buffer)) throw BAIL;
+    const geometry = typedArrayGeometry(source);
+    const bufferBytes = arrayBufferState(buffer)?.byteLength;
+    if (geometry === undefined || bufferBytes === undefined) throw BAIL;
     let copy: View;
     if (this.#moving.has(buffer)) {
-      const moving = new Moving(buffer, ctor, source.byteOffset, source.length);
+      const moving = new Moving(buffer, ctor, geometry.byteOffset, geometry.length);
       return this.#move(source, moving, target, key);
     } else if (
-      source.byteOffset === 0 &&
-      source.byteLength === buffer.byteLength &&
+      geometry.byteOffset === 0 &&
+      geometry.byteLength === bufferBytes &&
       !this.#buffers.has(buffer)
     ) {
       // A view of its whole buffer (every result frame's): copied element-wise, far cheaper than
       // copying the buffer and viewing it again. A later view of the same buffer views this copy.
       copy = new (ctor as unknown as new (source: View) => View)(source);
       this.#buffers.set(buffer, copy);
-    } else copy = new ctor(this.#copied(buffer), source.byteOffset, source.length);
+    } else copy = new ctor(this.#copied(buffer), geometry.byteOffset, geometry.length);
     this.#seen.set(source, copy);
     return copy;
   }
