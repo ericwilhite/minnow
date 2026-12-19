@@ -22,6 +22,9 @@ const typedArrayByteOffset = intrinsicGetter<number>(typedArrayPrototype, "byteO
 const typedArrayByteLength = intrinsicGetter<number>(typedArrayPrototype, "byteLength");
 const typedArrayLength = intrinsicGetter<number>(typedArrayPrototype, "length");
 const typedArrayToStringTag = intrinsicGetter<string>(typedArrayPrototype, Symbol.toStringTag);
+const typedArraySet = (
+  typedArrayPrototype as { set: (this: Uint8Array, source: ArrayLike<number>) => void }
+).set;
 const dataViewBuffer = intrinsicGetter<ArrayBufferLike>(DataView.prototype, "buffer");
 const arrayBufferByteLength = intrinsicGetter<number>(ArrayBuffer.prototype, "byteLength");
 const arrayBufferResizable = intrinsicGetter<boolean>(ArrayBuffer.prototype, "resizable");
@@ -104,17 +107,19 @@ export function isUint8ArrayBrand(value: unknown): value is Uint8Array {
 /**
  * Copies a `Uint8Array` of any realm into a fresh local `Uint8Array` using only internal slots
  * (never reading own `length`, `buffer`, `byteOffset`, `Symbol.iterator` or `@@species`).
+ * Throws `TypeError` if `value` is not a `Uint8Array`, or if its buffer is detached or shrunk
+ * out of bounds (where `byteLength` reads as `0` and must never masquerade as empty bytes).
  * Callers must refuse shared buffers first (`isSharedView`).
  */
 export function copyUint8Array(value: Uint8Array): Uint8Array {
-  const buffer = read(typedArrayBuffer, value);
-  const byteOffset = read(typedArrayByteOffset, value);
   const byteLength = read(typedArrayByteLength, value);
-  if (buffer === undefined || byteOffset === undefined || byteLength === undefined) {
+  if (byteLength === undefined || read(typedArrayToStringTag, value) !== "Uint8Array") {
     throw new TypeError("Value is not a Uint8Array");
   }
   const copy = new Uint8Array(byteLength);
-  copy.set(new Uint8Array(buffer, byteOffset, byteLength));
+  // SetTypedArrayFromTypedArray validates `value` (throwing TypeError if detached or out-of-bounds
+  // over a shrunk ResizableArrayBuffer) and copies purely from internal slots across any realm.
+  typedArraySet.call(copy, value);
   return copy;
 }
 

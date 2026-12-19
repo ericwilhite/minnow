@@ -1391,6 +1391,68 @@ describe("typedTable binds the key values it checked, whatever caller code chang
       label: "second-bytea",
     });
   });
+
+  it("refuses detached and out-of-bounds Uint8Array keys instead of matching empty bytes", async () => {
+    // Astra audit @ 6770d33e1: an out-of-bounds Uint8Array over a shrunk ResizableArrayBuffer
+    // reports byteLength 0 and previously copied as empty bytes, updating the empty-bytea row.
+    const blobsHandle = typedTable(db, blobs);
+    await blobsHandle.insert([
+      { id: new Uint8Array(0), label: "empty" },
+      { id: Uint8Array.of(7, 8), label: "pair" },
+    ]);
+
+    interface ResizableBuffer extends ArrayBuffer {
+      resize(newByteLength: number): void;
+      transfer(): ArrayBuffer;
+    }
+    const ResizableArrayBuffer = ArrayBuffer as unknown as new (
+      byteLength: number,
+      options?: { maxByteLength: number },
+    ) => ResizableBuffer;
+
+    const resizable = new ResizableArrayBuffer(16, { maxByteLength: 32 });
+    const oob = new Uint8Array(resizable, 8, 4);
+    resizable.resize(4);
+
+    const detachable = new ResizableArrayBuffer(4);
+    const detached = new Uint8Array(detachable);
+    detachable.transfer();
+
+    const foreignOob = vm.runInNewContext(
+      `(() => { const ab = new ArrayBuffer(16, { maxByteLength: 32 }); const u = new Uint8Array(ab, 8, 4); ab.resize(4); return u; })()`,
+    ) as Uint8Array;
+    const foreignDetached = vm.runInNewContext(
+      `(() => { const ab = new ArrayBuffer(4); const u = new Uint8Array(ab); ab.transfer(); return u; })()`,
+    ) as Uint8Array;
+
+    const execute = vi.spyOn(db, "execute");
+    const query = vi.spyOn(db, "query");
+    for (const bad of [oob, detached, foreignOob, foreignDetached]) {
+      await expect(
+        blobsHandle.update({ keys: [bad], changes: { label: ["corrupted"] } }),
+      ).rejects.toThrow(TypeError);
+      await expect(blobsHandle.delete({ keys: [bad] })).rejects.toThrow(TypeError);
+      await expect(blobsHandle.get(bad)).rejects.toThrow(TypeError);
+      await expect(blobsHandle.insert([{ id: bad, label: "bad" }])).rejects.toThrow(TypeError);
+      await expect(blobsHandle.all({ where: { id: bad } })).rejects.toThrow(TypeError);
+    }
+    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(await blobsHandle.get(new Uint8Array(0))).toEqual({
+      id: new Uint8Array(0),
+      label: "empty",
+    });
+
+    // A shrunk-but-still-in-bounds ResizableArrayBuffer view still works normally.
+    const stillInBoundsBuf = new ResizableArrayBuffer(8, { maxByteLength: 16 });
+    new Uint8Array(stillInBoundsBuf).set([0, 0, 7, 8, 9, 9]);
+    const stillInBounds = new Uint8Array(stillInBoundsBuf, 2);
+    stillInBoundsBuf.resize(4);
+    expect(await blobsHandle.get(stillInBounds)).toEqual({
+      id: Uint8Array.of(7, 8),
+      label: "pair",
+    });
+  });
 });
 
 describe("typedTable key identity agrees with the engine's parameter input", () => {
