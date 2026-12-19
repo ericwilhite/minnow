@@ -1583,8 +1583,8 @@ export class ProtocolClient {
   /**
    * Whether a session-0 request issued now as `seq` runs inside a transaction, as far as this
    * client knows: the session's state, then the BEGIN, COMMIT and ROLLBACK still in flight before
-   * it, in issue order. Text that may do anything (`unknown`) counts as a BEGIN: a cursor held by
-   * mistake is released by its first reply (#heldBy).
+   * it, in issue order. If an in-flight BEGIN later fails on the owner, the cursor's first reply
+   * without `holdsSession` releases the hold (#heldBy).
    */
   #session0InTransactionAt(seq: number): boolean {
     let open = this.#session0.transaction !== "idle";
@@ -2428,6 +2428,18 @@ export class ProtocolClient {
           window,
           pending.sentOn === this.#generation,
         );
+      } else if (pending.cancelRequested) {
+        // The caller aborted this cursor via AbortSignal: release any buffered unread frames now
+        // so they do not stay pinned on the owner if the caller never calls cursor.close().
+        const last = pending.cursor.frames.at(-1);
+        pending.cursor.frames.length = 0;
+        if (last !== undefined && pending.sentOn === this.#generation) {
+          const window =
+            "result" in pending.body
+              ? pending.body.result.windowBytes
+              : DEFAULT_RESULT_WINDOW_BYTES;
+          this.#queueRelease(pending.seq, last.sequence, window, window);
+        }
       }
       pending.cursor.rejectColumns(error);
       pending.cursor.error = error;

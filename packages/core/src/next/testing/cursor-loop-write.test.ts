@@ -999,3 +999,80 @@ it("un-awaited multi-statement text in autocommit does not falsely hold session 
   await cursor.close();
   expect(await v3(db)).toBe(1);
 });
+
+it("terminal abort followed by ROLLBACK without cursor.close() releases owner frame records", async () => {
+  // Astra P2 @ 7d70d4d41: aborting a streaming transaction cursor, awaiting its terminal error,
+  // and issuing ROLLBACK without explicitly calling cursor.close() leaked stream.posted records
+  // (16 -> 32 -> 48 -> 64 -> 80) when liveness was held.
+  const { db, owner, port } = await setup();
+  const shared = (db as unknown as { shared: { cursors: Set<unknown> } }).shared;
+  port.postMessage({ t: "liveness", held: true });
+  for (let i = 0; i < 5; i++) {
+    await db.execute("BEGIN");
+    await db.execute("UPDATE u SET v = v + 1 WHERE id = 7");
+    const controller = new AbortController();
+    const cursor = db.cursor(SELECT, [], { frameRows: 1000, signal: controller.signal });
+    const iter = cursor[Symbol.asyncIterator]();
+    expect((await iter.next()).done).toBe(false);
+    controller.abort();
+    let terminal: unknown = null;
+    try {
+      while (!(await iter.next()).done) {
+        /* drain until abort error */
+      }
+    } catch (error) {
+      terminal = error;
+    }
+    expect(terminal).toBeDefined();
+    const failed = await db.execute("SELECT 1").catch((error: unknown) => error);
+    expect(failed).toMatchObject({ sqlState: "25P02" });
+    await db.execute("ROLLBACK");
+    const deadline = performance.now() + 2_000;
+    while (owner.server.stats.outstandingFrames > 0 && performance.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(owner.server.stats.outstandingFrames, `iteration ${String(i)}`).toBe(0);
+    expect(shared.cursors.size, `wrappers iteration ${String(i)}`).toBe(0);
+  }
+  expect(await v7(db)).toBe(0);
+  await sessionClean(db, "after terminal abort + ROLLBACK without close()");
+});
+
+it("a raw queryOnly ROLLBACK behind a full-window cursor is refused without closing the holder", async () => {
+  // Fable P3-C / Neon P3-2: an older/raw wire client sending queryOnly: true ROLLBACK must not
+  // trigger #endHolderForRollback before the server refuses the statement.
+  const { db, owner, port } = await setup();
+  const post = port.postMessage.bind(port);
+  let intercept = false;
+  let capturedBefore = 0;
+  let droppedCancel: unknown = null;
+  vi.spyOn(port, "postMessage").mockImplementation(
+    (message: unknown, transfer?: Transferable[] | StructuredSerializeOptions) => {
+      const m = message as { t?: string; close?: boolean; text?: string };
+      if (intercept && m.t === "cancel" && m.close === true) {
+        droppedCancel = message;
+        return;
+      }
+      if (intercept && m.t === "statement" && m.text === "ROLLBACK") {
+        capturedBefore = owner.server.stats.outstandingFrames;
+        post({ ...(message as Record<string, unknown>), queryOnly: true });
+        return;
+      }
+      post(message, transfer as Transferable[]);
+    },
+  );
+  await db.execute("BEGIN");
+  const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+  const iter = cursor[Symbol.asyncIterator]();
+  expect((await iter.next()).done).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  intercept = true;
+  const err = await db.execute("ROLLBACK").catch((error: unknown) => error);
+  intercept = false;
+  expect(err).toBeInstanceOf(TypeError);
+  expect(capturedBefore).toBeGreaterThan(0);
+  expect(owner.server.stats.outstandingFrames).toBe(capturedBefore);
+  if (droppedCancel !== null) post(droppedCancel);
+  await cursor.close();
+  await db.execute("ROLLBACK");
+  await sessionClean(db, "after raw queryOnly ROLLBACK");
+});

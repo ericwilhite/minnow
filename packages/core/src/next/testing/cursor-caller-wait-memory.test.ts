@@ -81,8 +81,11 @@ afterEach(() => {
 type Db = MinnowDatabaseClient;
 
 /** The production owner over a memory backend, and clients over real ports (tabs). */
-async function productionOwner() {
-  const owner = await openOwner({ backend: new MemoryBackend() });
+async function productionOwner(memoryLimitBytes?: number) {
+  const owner = await openOwner({
+    backend: new MemoryBackend(),
+    ...(memoryLimitBytes === undefined ? {} : { memoryLimitBytes }),
+  });
   const closers: Array<() => void> = [];
   const connect = async () => {
     const channel = new MessageChannel();
@@ -595,3 +598,86 @@ describe.each([
     });
   },
 );
+
+describe("overwritten large-column UPDATE and DELETE boundary beside a live query", () => {
+  // Astra P2 @ 7d70d4d41: 44 x 5 MiB UPDATE SET body = NULL / DELETE fails deterministically on
+  // an idle database (output + last durable segment reader buffer exceeds admits), so it must also
+  // report overCap: true beside a live query, while 43 x 5 MiB stays transient and succeeds idle.
+  it.each([
+    { rows: 44, sql: "UPDATE t SET body = NULL", parameter: 1 * MiB, fits: false },
+    { rows: 44, sql: "UPDATE t SET body = NULL", parameter: 5 * MiB, fits: false },
+    { rows: 44, sql: "DELETE FROM t", parameter: 5 * MiB, fits: false },
+    { rows: 43, sql: "UPDATE t SET body = NULL", parameter: 5 * MiB, fits: true },
+  ])(
+    "$sql over $rows x 5 MiB beside $parameter-byte live query (fits: $fits)",
+    async ({ rows, sql, parameter, fits }) => {
+      Governor.stallAfterMs = null;
+      const opened = await productionOwner();
+      try {
+        await fillWide(opened.db, rows);
+        const store = opened.db.liveQuery("SELECT length($1) AS l", [
+          "x".repeat(parameter),
+        ] as never);
+        await new Promise<void>((resolve) => {
+          store.subscribe(() => {
+            if (store.getSnapshot().status === "ready") resolve();
+          });
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        let closed = false;
+        try {
+          const beside = await timed("stmt beside", opened.db.execute(sql));
+          expect(beside.ms).toBeLessThan(QUICK_MS);
+          expect(beside.error).toMatchObject(fits ? TRANSIENT : DETERMINISTIC);
+          expect(classifyError(beside.error)).toMatchObject({ retryable: fits });
+          await store.close();
+          closed = true;
+          const after = await timed("stmt after", opened.db.execute(sql));
+          if (fits) expect(after.error).toBeNull();
+          else expect(after.error).toMatchObject(DETERMINISTIC);
+        } finally {
+          if (!closed) await store.close();
+        }
+      } finally {
+        await opened.close();
+      }
+    },
+  );
+});
+
+describe("projection expression memory classification", () => {
+  it("reports overCap: true on an idle 64 MiB owner when a projection exceeds usable capacity", async () => {
+    // Astra P2 @ 7d70d4d41: 62 MiB repeat on an idle 64 MiB owner must report overCap: true.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      const res = await timed(
+        "62 MiB repeat",
+        opened.db.query("SELECT length(repeat('x', g * 65011712)) FROM generate_series(1,1) AS g"),
+      );
+      expect(res.error).toMatchObject(DETERMINISTIC);
+      expect(classifyError(res.error)).toMatchObject({ retryable: false });
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("reports overCap: true on an idle 256 MiB owner when JOIN + projection exhausts the cap alone", async () => {
+    // Fable P3-B @ 7d70d4d41: self-held JOIN + repeat on an idle database must not blame other queries.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      await fillWide(opened.db, 40);
+      const res = await timed(
+        "JOIN + repeat",
+        opened.db.query(
+          "SELECT max(length(repeat(a.body, 6))) FROM t a JOIN t b ON a.body = b.body",
+        ),
+      );
+      expect(res.error).toMatchObject(DETERMINISTIC);
+      expect(classifyError(res.error)).toMatchObject({ retryable: false });
+    } finally {
+      await opened.close();
+    }
+  });
+});

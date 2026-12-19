@@ -326,6 +326,9 @@ export interface MemoryGovernor {
    * request (`Governor.usableCapacity`). Without it, a caller counts none.
    */
   readonly permanentBytes?: number;
+  readonly loanedBytes?: number;
+  /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
+  otherWorkHeldBytes?(holdings: WaitingHoldings): number;
   admit(options: AdmitOptions): Promise<Grant>;
   /** One FIFO admission, then an atomic split. A zero-total group needs no shared capacity. */
   admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]>;
@@ -2531,6 +2534,28 @@ export class Governor implements MemoryGovernor {
         return false;
       }
     return true;
+  }
+
+  /**
+   * Bytes held by work outside `holdings` that closing or finishing other statements, live queries,
+   * or open cursors could release: other non-permanent grants (including parked cursors), plus
+   * cache-pinned bytes (live queries). Excludes lifetime holdings (`#permanentGrants`) and
+   * `holdings`'s own grants (and lent writer grants).
+   */
+  otherWorkHeldBytes(holdings: WaitingHoldings): number {
+    const keeps = new Set<Grant>([...holdings.grants, ...(holdings.lent?.grants ?? [])]);
+    let total = this.pinnedCacheBytes;
+    for (const grant of this.#grants) {
+      if (
+        !grant.closed &&
+        grant.held > 0 &&
+        !keeps.has(grant) &&
+        !this.#permanentGrants.has(grant)
+      ) {
+        total += grant.held;
+      }
+    }
+    return total;
   }
 
   /** Lifetime holdings registered by owners (`registerPermanent`). */

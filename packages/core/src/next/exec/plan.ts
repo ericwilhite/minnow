@@ -2964,18 +2964,53 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
-                    if (ownNeed > runtime.governor.capBytes) {
+                    const permanent = runtime.governor.permanentBytes ?? 0;
+                    const ordinaryUsable = Math.max(
+                      0,
+                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
+                    );
+                    const maxProgress =
+                      grant instanceof ReservedGrant && !grant.bounded
+                        ? (grant.progress?.capacity ?? 0)
+                        : 0;
+                    const grantCap = Math.min(
+                      Math.max(0, runtime.governor.capBytes - permanent),
+                      ordinaryUsable + maxProgress,
+                    );
+                    const ownQueryHeld = runtime.ownHeldBytes;
+                    const otherWork =
+                      runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
+                      Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
+                    const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
+                    const physicalFree = Math.max(
+                      0,
+                      runtime.governor.capBytes - runtime.governor.usedBytes,
+                    );
+                    const ordinaryFree = Math.max(
+                      0,
+                      runtime.governor.capBytes -
+                        runtime.governor.reserveBytes -
+                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
+                    );
+                    const available = Math.min(physicalFree, ordinaryFree + maxProgress);
+                    if (
+                      ownNeed > grantCap ||
+                      ownStatementNeed > grantCap ||
+                      otherWork === 0 ||
+                      available >= borrowBytes ||
+                      available + otherWork < borrowBytes
+                    ) {
                       throw deterministicAdmissionError(
                         "projection expression",
-                        ownNeed,
-                        runtime.governor.capBytes,
-                        "needs a minimum above the cap: plan smaller batches",
+                        Math.max(ownNeed, ownStatementNeed),
+                        grantCap,
+                        "needs more memory than the cap admits beside its own statement: plan smaller batches",
                       );
                     }
                     throw new MemoryAdmissionError(
                       "projection expression",
                       bytes,
-                      Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes),
+                      available,
                       "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
                     );
                   },

@@ -2099,6 +2099,28 @@ export class QueryRuntime {
     readonly value: StatementHoldings;
   } | null = null;
 
+  /** Bytes currently held by this statement's own accounted grants (and lent writer, if any). */
+  get ownHeldBytes(): number {
+    const holdings = this.waitingHoldings();
+    const seen = new Set<Grant>();
+    let total = 0;
+    for (const grant of holdings.grants) {
+      if (!seen.has(grant)) {
+        seen.add(grant);
+        total += grant.held;
+      }
+    }
+    if (holdings.lent !== undefined) {
+      for (const grant of holdings.lent.grants) {
+        if (!seen.has(grant)) {
+          seen.add(grant);
+          total += grant.held;
+        }
+      }
+    }
+    return total;
+  }
+
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
   resultGrant(grant: Grant): void {
     this.#meter(grant, undefined, this.#atomicResult === null);

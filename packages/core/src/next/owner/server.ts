@@ -2463,7 +2463,14 @@ class Connection {
         seq: request.seq,
         error: toWireError(this.#mapError(failure, running)),
       });
-      if (stream.posted.length === 0) this.#streams.delete(request.seq);
+      if (running.cancelled) {
+        for (const frame of stream.posted.splice(0)) frame.release();
+      }
+      if (stream.posted.length === 0) {
+        this.#streams.delete(request.seq);
+        this.#sweepIfNeeded();
+        this.#watchIfNeeded();
+      }
       if (isFatalWriteFailure(failure)) this.#server.reportFatal(failure);
     }
   }
