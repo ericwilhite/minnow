@@ -581,6 +581,29 @@ export type ArrayElementValue<TElement extends string> =
             ? Uint8Array
             : SchemaValue;
 
+/**
+ * Rejects a `column.array()` value with more dimensions than its type: `column.array("integer")`
+ * selects as `Array<number | null>`, so a nested array (`[[1, 2], [3, 4]]`, which SQL stores as a
+ * two-dimensional array) would break that type. An element type that is itself an array
+ * (`"integer[]"`) infers any schema value and is left to SQL. Non-array values pass through.
+ */
+export function validateArrayColumnValue(
+  definition: AnyColumn,
+  value: unknown,
+  context: string,
+): void {
+  const domain = definition.sqlDomain;
+  if (domain?.kind !== "array" || !Array.isArray(value) || domain.element.endsWith("]")) return;
+  for (const item of value as readonly unknown[]) {
+    if (Array.isArray(item)) {
+      throw new TypeError(
+        `${context} is a multidimensional array, but column.array("${domain.element}") ` +
+          `values are one-dimensional`,
+      );
+    }
+  }
+}
+
 export const column = {
   boolean: () => createColumn("boolean"),
   number: () => createColumn("number"),
@@ -804,6 +827,7 @@ export function table(
             continue;
           }
           try {
+            validateArrayColumnValue(definition, columnValue, `${name}.${columnName}`);
             validateDeclaredColumnValue(definition, columnValue, `${name}.${columnName}`, "Value");
           } catch (error) {
             const message =

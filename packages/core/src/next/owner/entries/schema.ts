@@ -37,6 +37,8 @@ export type {
   TypedTableExecutor,
   TypedTableFilter,
   TypedTableInsertOptions,
+  TypedTableInsertRow,
+  TypedTableKey,
   TypedTableOrder,
   TypedTableQueryOptions,
 } from "../typed-table.js";

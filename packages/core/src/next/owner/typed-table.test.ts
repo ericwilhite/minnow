@@ -3,12 +3,12 @@
  * what plain SQL reads back, so the handle cannot drift from the engine it renders SQL for.
  */
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { column, schema, table } from "../../engine/schema.js";
+import { column, schema, table, type AnyColumn, type AnyTable } from "../../engine/schema.js";
 import { MinnowError } from "../../minnow-error.js";
 import { UniqueViolationError } from "../access/modify.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "./database.js";
-import { typedTable } from "./typed-table.js";
+import { typedTable, type TypedTableFilter, type TypedTableKey } from "./typed-table.js";
 
 const people = table("people", {
   id: column.integer().unique(),
@@ -32,6 +32,13 @@ const entries = table(
 const notes = table("notes", { body: column.string() });
 
 const TENANT = "9b2c7c8f-6f56-4a78-a8e1-7936cc12bd83";
+
+/** `rows[index]`, failing the test when the read returned fewer rows. */
+function nth<T>(rows: readonly T[], index: number): T {
+  const row = rows[index];
+  if (row === undefined) throw new Error(`expected a row at ${String(index)}`);
+  return row;
+}
 
 describe("typedTable on a 1.0 MinnowDatabase", () => {
   let db: MinnowDatabase;
@@ -284,5 +291,580 @@ describe("typedTable on a 1.0 MinnowDatabase", () => {
     await expect(
       handle.update({ keys: [1, 1n as unknown as number], changes: { scores: [[1], [2]] } }),
     ).rejects.toThrow("Duplicate key");
+  });
+});
+
+describe("typedTable keys address exactly the rows SQL equality does", () => {
+  let db: MinnowDatabase;
+
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  const migrate = async (...tables: AnyTable[]) => {
+    await db.migrate(schema(tables));
+  };
+  const sqlRows = async (sql: string, params: Array<string | number> = []) =>
+    (await db.query(sql, params)).rows();
+
+  const MICRO = "2026-03-04T05:06:07.890123";
+  const MILLI = "2026-03-04T05:06:07.890000";
+
+  describe.each([
+    { kind: "column.timestamp()", at: () => column.timestamp(), zone: "" },
+    { kind: "column.timestamptz()", at: () => column.timestamptz(), zone: "+00" },
+    { kind: "column.datetime()", at: () => column.datetime(), zone: "Z" },
+  ])("a $kind key with microseconds", ({ at, zone }) => {
+    const events = table("events", { at: at().unique(), n: column.integer() });
+    const copies = table("copies", { at: at().unique(), n: column.integer() });
+
+    const seed = async () => {
+      await migrate(events, copies);
+      await db.execute(`INSERT INTO events (at, n) VALUES ($1, 1), ($2, 2)`, [
+        MICRO + zone,
+        MILLI + zone,
+      ]);
+      const handle = typedTable(db, events);
+      const rows = await handle.all({ orderBy: ["n"] });
+      const micro = nth(rows, 0);
+      const milli = nth(rows, 1);
+      // Both read as the same millisecond: a Date cannot tell them apart by value.
+      expect(micro.at.getTime()).toBe(milli.at.getTime());
+      return { handle, micro, milli };
+    };
+    const remaining = async () =>
+      (await sqlRows("SELECT n FROM events ORDER BY n")).map(({ n }) => n);
+
+    it("delete() with a read Date removes that row, not its millisecond twin", async () => {
+      const { handle, micro } = await seed();
+      expect((await handle.delete({ keys: [micro.at] })).affectedRows).toBe(1);
+      expect(await remaining()).toEqual([2]);
+    });
+
+    it("update(), get() and all({ where }) with a read Date address that row", async () => {
+      const { handle, micro, milli } = await seed();
+      expect(await handle.get(micro.at)).toMatchObject({ n: 1 });
+      expect(await handle.get(milli.at)).toMatchObject({ n: 2 });
+      expect((await handle.all({ where: { at: micro.at } })).map(({ n }) => n)).toEqual([1]);
+      expect((await handle.all({ where: { at: milli.at } })).map(({ n }) => n)).toEqual([2]);
+      const updated = await handle.update({
+        keys: [micro.at, milli.at],
+        changes: { n: [10, 20] },
+      });
+      expect(updated.affectedRows).toBe(2);
+      expect(await remaining()).toEqual([10, 20]);
+      expect((await handle.get(micro.at))?.n).toBe(10);
+    });
+
+    it("accepts exact timestamp text as the key, filter and written value", async () => {
+      const { handle } = await seed();
+      expect(await handle.get(MICRO + zone)).toMatchObject({ n: 1 });
+      expect((await handle.all({ where: { at: `${MICRO}Z` } })).map(({ n }) => n)).toEqual([1]);
+      await handle.update({ keys: [MILLI], changes: { n: [20] } });
+      await handle.delete({ keys: [`${MICRO}+00:00`] });
+      expect(await remaining()).toEqual([20]);
+      await handle.insert([{ at: "2026-03-04T05:06:07.890001", n: 3 }]);
+      await handle.upsert([{ at: "2026-03-04T05:06:07.890001", n: 4 }]);
+      expect((await handle.get("2026-03-04 05:06:07.890001"))?.n).toBe(4);
+      expect(await remaining()).toEqual([4, 20]);
+    });
+
+    it("writes a read Date back with its microseconds on insert, upsert and update", async () => {
+      const { micro, milli } = await seed();
+      const target = typedTable(db, copies);
+      await target.insert([{ at: micro.at, n: 1 }]);
+      await target.upsert([{ at: milli.at, n: 2 }]);
+      await target.upsert([{ at: micro.at, n: 3 }]);
+      const copied = await sqlRows("SELECT at, n FROM copies ORDER BY n");
+      expect(copied).toEqual([
+        { at: `${MILLI}${zone === "" ? "" : "Z"}`, n: 2 },
+        { at: `${MICRO}${zone === "" ? "" : "Z"}`, n: 3 },
+      ]);
+      // Rekeying the .890000 row to the read .890123 Date collides with the .890123 row; bound
+      // as its millisecond, it would rekey the row onto itself instead.
+      await expect(
+        target.update({ keys: [milli.at], changes: { at: [micro.at] } }),
+      ).rejects.toBeInstanceOf(UniqueViolationError);
+      // A second handle (and a transaction's) honours a Date read through another handle.
+      await db.transaction(async (tx) => {
+        expect(await typedTable(tx, copies).get(micro.at)).toMatchObject({ n: 3 });
+      });
+    });
+
+    it("treats a Date made or changed in JavaScript as the millisecond it holds", async () => {
+      const { handle, micro } = await seed();
+      // A copy holds only milliseconds: it addresses the .890000 row, as its value says.
+      const copy = new Date(micro.at.getTime());
+      expect(await handle.get(copy)).toMatchObject({ n: 2 });
+      // A changed Date is the millisecond it now holds; while it holds the millisecond it was
+      // read with, it is still the exact value it was read as.
+      micro.at.setTime(micro.at.getTime());
+      expect(await handle.get(micro.at)).toMatchObject({ n: 1 });
+      micro.at.setTime(micro.at.getTime() + 1);
+      expect(await handle.get(micro.at)).toBeUndefined();
+      expect(await handle.get(new Date(micro.at.getTime() - 1))).toMatchObject({ n: 2 });
+      micro.at.setTime(micro.at.getTime() - 1);
+      expect(await handle.get(micro.at)).toMatchObject({ n: 1 });
+    });
+
+    it("rejects keys naming one timestamp twice and accepts microsecond neighbours", async () => {
+      const { handle, micro, milli } = await seed();
+      const cases: Array<[unknown, unknown]> = [
+        [milli.at, new Date("2026-03-04T05:06:07.890Z")],
+        [MILLI, new Date("2026-03-04T05:06:07.890Z")],
+        [micro.at, MICRO],
+        [`${MICRO}Z`, `${MICRO}+00:00`],
+        [micro.at, nth(await handle.all({ where: { at: micro.at } }), 0).at],
+      ];
+      for (const [a, b] of cases) {
+        await expect(
+          handle.update({ keys: [a, b] as never, changes: { n: [7, 8] } }),
+        ).rejects.toThrow(/Duplicate key in update: keys\[0\] and keys\[1\]/u);
+        await expect(handle.delete({ keys: [a, b] as never })).rejects.toThrow(
+          "Duplicate key in delete",
+        );
+      }
+      expect(await remaining()).toEqual([1, 2]);
+      await handle.update({ keys: [MICRO, milli.at], changes: { n: [5, 6] } });
+      expect(await remaining()).toEqual([5, 6]);
+    });
+  });
+
+  it("applies a written offset to TIMESTAMPTZ keys and discards it for TIMESTAMP, as SQL does", async () => {
+    const zoned = table("zoned", { at: column.timestamptz().unique(), n: column.integer() });
+    const wall = table("wall", { at: column.timestamp().unique(), n: column.integer() });
+    await migrate(zoned, wall);
+    const zonedHandle = typedTable(db, zoned);
+    const wallHandle = typedTable(db, wall);
+    await zonedHandle.insert([{ at: `${MICRO}Z`, n: 1 }]);
+    await wallHandle.insert([{ at: MICRO, n: 1 }]);
+    const shifted = "2026-03-04T07:06:07.890123+02:00";
+    // SQL: the shifted text is the same instant, but not the same wall-clock time.
+    expect(await zonedHandle.get(shifted)).toMatchObject({ n: 1 });
+    expect(await wallHandle.get(shifted)).toBeUndefined();
+    expect(await wallHandle.get(`${MICRO}+02:00`)).toMatchObject({ n: 1 });
+    // Duplicates follow the same rule.
+    await expect(
+      zonedHandle.update({ keys: [shifted, `${MICRO}Z`], changes: { n: [2, 3] } }),
+    ).rejects.toThrow("Duplicate key");
+    await expect(
+      wallHandle.update({ keys: [`${MICRO}+02:00`, MICRO], changes: { n: [2, 3] } }),
+    ).rejects.toThrow("Duplicate key");
+    await wallHandle.insert([{ at: "2026-03-04T07:06:07.890123", n: 2 }]);
+    await wallHandle.update({ keys: [shifted, MICRO], changes: { n: [20, 10] } });
+    expect(await sqlRows("SELECT at, n FROM wall ORDER BY at")).toEqual([
+      { at: MICRO, n: 10 },
+      { at: "2026-03-04T07:06:07.890123", n: 20 },
+    ]);
+  });
+
+  it("addresses pre-1970 microsecond keys, where flooring to milliseconds matters", async () => {
+    const early = table("early", { at: column.timestamp().unique(), n: column.integer() });
+    await migrate(early);
+    await db.execute(`INSERT INTO early (at, n) VALUES ($1, 1), ($2, 2), ($3, 3), ($4, 4)`, [
+      "1969-12-31T23:59:59.999999",
+      "1969-12-31T23:59:59.999000",
+      "1970-01-01T00:00:00.000000",
+      "1969-12-31T23:59:59.998999",
+    ]);
+    const handle = typedTable(db, early);
+    const rows = await handle.all({ orderBy: ["n"] });
+    // .999999 and .999000 floor to the same millisecond; .998999 floors to the one before.
+    expect(rows.map(({ at }) => at.toISOString())).toEqual([
+      "1969-12-31T23:59:59.999Z",
+      "1969-12-31T23:59:59.999Z",
+      "1970-01-01T00:00:00.000Z",
+      "1969-12-31T23:59:59.998Z",
+    ]);
+    for (const row of rows) expect(await handle.get(row.at)).toMatchObject({ n: row.n });
+    await expect(
+      handle.delete({ keys: [nth(rows, 1).at, new Date("1969-12-31T23:59:59.999Z")] }),
+    ).rejects.toThrow("Duplicate key");
+    await handle.delete({ keys: [nth(rows, 0).at] });
+    expect((await sqlRows("SELECT n FROM early ORDER BY n")).map(({ n }) => n)).toEqual([2, 3, 4]);
+    await handle.delete({ keys: [nth(rows, 3).at, nth(rows, 1).at] });
+    expect((await sqlRows("SELECT n FROM early ORDER BY n")).map(({ n }) => n)).toEqual([3]);
+    await handle.delete({ keys: [nth(rows, 2).at] });
+    expect(await handle.all()).toEqual([]);
+  });
+
+  it("addresses an infinite timestamp key through the Date a read returned", async () => {
+    const bounds = table("bounds", { at: column.timestamptz().unique(), n: column.integer() });
+    await migrate(bounds);
+    await db.execute(`INSERT INTO bounds (at, n) VALUES ('infinity', 1), ('-infinity', 2)`);
+    const handle = typedTable(db, bounds);
+    const rows = await handle.all({ orderBy: [["n", "asc"]] });
+    const high = nth(rows, 0);
+    const low = nth(rows, 1);
+    expect(Number.isNaN(high.at.getTime())).toBe(true);
+    expect(await handle.get(low.at)).toMatchObject({ n: 2 });
+    await handle.update({ keys: [high.at, low.at], changes: { n: [10, 20] } });
+    await handle.delete({ keys: [high.at] });
+    expect(await sqlRows("SELECT n FROM bounds")).toEqual([{ n: 20 }]);
+  });
+
+  it("addresses composite keys with a microsecond timestamp part", async () => {
+    const ledger = table(
+      "ledger",
+      { tenant: column.uuid(), at: column.timestamp(), memo: column.string() },
+      { primaryKey: ["tenant", "at"] },
+    );
+    await migrate(ledger);
+    const handle = typedTable(db, ledger);
+    expectTypeOf<TypedTableKey<typeof ledger>>().toEqualTypeOf<{
+      tenant: string;
+      at: Date | string;
+    }>();
+    await handle.insert([
+      { tenant: TENANT, at: MICRO, memo: "micro" },
+      { tenant: TENANT, at: MILLI, memo: "milli" },
+    ]);
+    const micro = nth(await handle.all({ where: { memo: "micro" } }), 0);
+    await expect(
+      handle.update({
+        keys: [
+          { tenant: TENANT, at: micro.at },
+          { tenant: TENANT.toUpperCase(), at: MICRO },
+        ],
+        changes: { memo: ["a", "b"] },
+      }),
+    ).rejects.toThrow("Duplicate key");
+    await handle.update({
+      keys: [
+        { tenant: TENANT.toUpperCase(), at: micro.at },
+        { tenant: TENANT, at: MILLI },
+      ],
+      changes: { memo: ["micro2", "milli2"] },
+    });
+    await handle.delete({ keys: [{ tenant: TENANT, at: micro.at }] });
+    expect(await sqlRows("SELECT memo FROM ledger")).toEqual([{ memo: "milli2" }]);
+  });
+
+  // Each case: a key column, a key `a` a row is written under, a key SQL holds equal to it, and
+  // a key SQL holds distinct from it. SQL decides equality (`get` finds the row by each spelling);
+  // the handle must then refuse the pair in one update or delete instead of keeping one change.
+  const equalityCases: Array<{
+    readonly name: string;
+    /** The key column, already `.unique()`. */
+    readonly key: () => AnyColumn;
+    readonly a: unknown;
+    readonly equal: readonly unknown[];
+    readonly distinct: unknown;
+    /** Spellings SQL holds distinct from `a` that match no row: never refused as duplicates. */
+    readonly unmatched?: readonly unknown[];
+  }> = [
+    {
+      name: "uuid case and spelling",
+      key: () => column.uuid().unique(),
+      a: "550e8400-e29b-41d4-a716-446655440000",
+      equal: ["550E8400-E29B-41D4-A716-446655440000", "{550e8400e29b41d4a716446655440000}"],
+      distinct: "550e8400-e29b-41d4-a716-446655440001",
+    },
+    {
+      name: "numeric display scale",
+      key: () => column.numeric().unique(),
+      a: "1.0",
+      equal: ["1.00", 1, "+01.000", 1n, " 1 "],
+      distinct: "1.01",
+    },
+    {
+      name: "numeric zero sign",
+      key: () => column.numeric().unique(),
+      a: "0",
+      equal: ["-0", -0, "0.000", "-0.0"],
+      distinct: "0.0001",
+    },
+    {
+      name: "numeric with a declared scale",
+      key: () => column.numeric({ precision: 10, scale: 2 }).unique(),
+      a: "1.01",
+      equal: ["1.010", 1.01],
+      distinct: "1.02",
+      // SQL compares a parameter unrounded: 1.005 is not the stored 1.01.
+      unmatched: ["1.005", "1.0100001"],
+    },
+    {
+      name: "real rounding",
+      key: () => column.real().unique(),
+      a: 1,
+      equal: [1.000000001, "1.000000001", " 1.0 "],
+      distinct: 1.5,
+      unmatched: [1.0000001, "1.0000001"],
+    },
+    {
+      name: "real negative zero",
+      key: () => column.real().unique(),
+      a: 0,
+      equal: [-0, "-0"],
+      distinct: 1e-30,
+    },
+    {
+      name: "double negative zero",
+      key: () => column.double().unique(),
+      a: 0,
+      equal: [-0, "-0.0", 0n],
+      distinct: 5e-324,
+    },
+    {
+      name: "double NaN",
+      key: () => column.double().unique(),
+      a: Number.NaN,
+      equal: ["NaN", Number.NaN],
+      distinct: Number.POSITIVE_INFINITY,
+    },
+    {
+      name: "bigint and number",
+      key: () => column.bigint().unique(),
+      a: 1n,
+      equal: [1, "1", " +01 "],
+      distinct: 2n,
+    },
+    {
+      name: "integer and bigint",
+      key: () => column.integer().unique(),
+      a: 1,
+      equal: [1n, "1"],
+      distinct: 2,
+    },
+    {
+      name: "smallint and bigint",
+      key: () => column.smallint().unique(),
+      a: 7,
+      equal: [7n],
+      distinct: -7,
+    },
+    {
+      name: "bytea bytes",
+      key: () => column.bytea().unique(),
+      a: Uint8Array.of(1, 2),
+      equal: [new Uint8Array([1, 2])],
+      distinct: Uint8Array.of(1, 2, 0),
+    },
+    {
+      name: "text",
+      key: () => column.text().unique(),
+      a: "a",
+      equal: ["a"],
+      distinct: "a ",
+    },
+    {
+      name: "text and number",
+      key: () => column.text().unique(),
+      a: "1",
+      equal: [1],
+      distinct: "1.0",
+    },
+    {
+      name: "date",
+      key: () => column.date().unique(),
+      a: "2026-01-02",
+      equal: [" 2026-01-02 "],
+      distinct: "2026-01-03",
+    },
+    {
+      name: "time",
+      key: () => column.time().unique(),
+      a: "05:06:07",
+      equal: ["5:06:07.000000", "5:06:07 AM", "05:06:07.0000004"],
+      distinct: "17:06:07",
+      unmatched: ["05:06:07.000001", "5:06:07 PM"],
+    },
+    {
+      name: "interval span",
+      key: () => column.interval().unique(),
+      a: "1 day",
+      equal: ["24 hours", "P1D"],
+      distinct: "1 day 1 microsecond",
+    },
+  ];
+
+  it.each(equalityCases)("refuses SQL-equal keys and keeps distinct ones: $name", async (c) => {
+    const keyed = table("keyed", { k: c.key(), v: column.integer() });
+    const booleans = table("booleans", { k: column.boolean().unique(), v: column.integer() });
+    await migrate(keyed, booleans);
+    const handle = typedTable(db, keyed) as unknown as ReturnType<typeof typedTable<AnyTable>> & {
+      insert(rows: unknown[]): Promise<unknown>;
+      get(key: unknown): Promise<Record<string, unknown> | undefined>;
+      update(input: {
+        keys: unknown[];
+        changes: { v: number[] };
+      }): Promise<{ affectedRows: number }>;
+      delete(input: { keys: unknown[] }): Promise<{ affectedRows: number }>;
+    };
+    await handle.insert([{ k: c.a, v: 1 }]);
+    for (const equal of c.equal) {
+      // SQL's verdict: this spelling finds the row written under `a`.
+      expect(await handle.get(equal), `get(${String(equal)})`).toMatchObject({ v: 1 });
+      await expect(
+        handle.update({ keys: [c.a, equal], changes: { v: [2, 3] } }),
+        `update [a, ${String(equal)}]`,
+      ).rejects.toThrow(/^Duplicate key in update/u);
+      await expect(handle.delete({ keys: [equal, c.a] })).rejects.toThrow(
+        /^Duplicate key in delete/u,
+      );
+    }
+    for (const unmatched of c.unmatched ?? []) {
+      expect(await handle.get(unmatched), `get(${String(unmatched)})`).toBeUndefined();
+      const result = await handle.update({ keys: [c.a, unmatched], changes: { v: [1, 9] } });
+      expect(result.affectedRows).toBe(1);
+    }
+    // The distinct key is a different row to SQL, and to the handle.
+    expect(await handle.get(c.distinct)).toBeUndefined();
+    await handle.insert([{ k: c.distinct, v: 2 }]);
+    const updated = await handle.update({ keys: [c.a, c.distinct], changes: { v: [10, 20] } });
+    expect(updated.affectedRows).toBe(2);
+    expect(await handle.get(c.a)).toMatchObject({ v: 10 });
+    expect(await handle.get(c.distinct)).toMatchObject({ v: 20 });
+    expect((await handle.delete({ keys: [c.distinct, c.a] })).affectedRows).toBe(2);
+
+    // Booleans have one spelling each.
+    const flags = typedTable(db, booleans);
+    await flags.insert([
+      { k: true, v: 1 },
+      { k: false, v: 2 },
+    ]);
+    await expect(flags.delete({ keys: [true, true] })).rejects.toThrow("Duplicate key");
+    expect((await flags.update({ keys: [true, false], changes: { v: [3, 4] } })).affectedRows).toBe(
+      2,
+    );
+  });
+
+  it("refuses SQL-equal composite keys whose parts differ only in spelling", async () => {
+    const entries = table(
+      "entries",
+      { tenant: column.uuid(), entry_no: column.bigint(), amount: column.numeric() },
+      { primaryKey: ["tenant", "entry_no"] },
+    );
+    await migrate(entries);
+    const handle = typedTable(db, entries);
+    await handle.insert([
+      { tenant: TENANT, entry_no: 1n, amount: "1.00" },
+      { tenant: TENANT, entry_no: 2n, amount: "2.00" },
+    ]);
+    await expect(
+      handle.update({
+        keys: [
+          { tenant: TENANT, entry_no: 1n },
+          { tenant: TENANT.toUpperCase(), entry_no: 1n },
+        ],
+        changes: { amount: ["5", "6"] },
+      }),
+    ).rejects.toThrow("Duplicate key in update");
+    await expect(
+      handle.delete({
+        keys: [
+          { tenant: TENANT, entry_no: 1 as unknown as bigint },
+          { tenant: TENANT, entry_no: 1n },
+        ],
+      }),
+    ).rejects.toThrow("Duplicate key in delete");
+    await handle.update({
+      keys: [
+        { tenant: TENANT.toUpperCase(), entry_no: 1n },
+        { tenant: TENANT, entry_no: 2n },
+      ],
+      changes: { amount: ["5", "6"] },
+    });
+    expect(await sqlRows("SELECT entry_no, amount FROM entries ORDER BY entry_no")).toEqual([
+      { entry_no: 1n, amount: "5" },
+      { entry_no: 2n, amount: "6" },
+    ]);
+  });
+});
+
+describe("typedTable array and JSON columns", () => {
+  let db: MinnowDatabase;
+
+  const tagged = table("tagged", {
+    id: column.integer().unique(),
+    tags: column.array("text").nullable(),
+    scores: column.array("integer"),
+    meta: column.jsonb().nullable(),
+    doc: column.json(),
+  });
+
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.migrate(schema([tagged]));
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  it("writes one-dimensional arrays, empty and with nulls, and refuses nested ones", async () => {
+    const handle = typedTable(db, tagged);
+    await handle.insert([
+      { id: 1, tags: [], scores: [1, null, 3], doc: "{}" },
+      { id: 2, tags: [null], scores: [], doc: "[]" },
+    ]);
+    expect(await handle.all()).toMatchObject([
+      { id: 1, tags: [], scores: [1, null, 3] },
+      { id: 2, tags: [null], scores: [] },
+    ]);
+    const execute = vi.spyOn(db, "execute");
+    const nested = [
+      [1, 2],
+      [3, 4],
+    ] as unknown as number[];
+    await expect(handle.insert([{ id: 3, scores: nested, doc: "{}" }])).rejects.toThrow(
+      'tagged.scores in rows[0] is a multidimensional array, but column.array("integer") values are one-dimensional',
+    );
+    await expect(handle.upsert([{ id: 1, scores: nested, doc: "{}" }])).rejects.toThrow(TypeError);
+    await expect(
+      handle.update({ keys: [1, 2], changes: { scores: [[5], nested] } }),
+    ).rejects.toThrow("tagged.scores change 1 is a multidimensional array");
+    await expect(
+      handle.update({ keys: [1], changes: { tags: [[["x"]] as unknown as string[]] } }),
+    ).rejects.toThrow(TypeError);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await handle.get(1)).toMatchObject({ scores: [1, null, 3] });
+  });
+
+  it("refuses to read a multidimensional array SQL stored into a one-dimensional column", async () => {
+    await db.execute(`INSERT INTO tagged (id, scores, doc) VALUES (1, $1, '{}')`, [
+      [
+        [1, 2],
+        [3, 4],
+      ],
+    ]);
+    const handle = typedTable(db, tagged);
+    await expect(handle.get(1)).rejects.toThrow("tagged.scores read is a multidimensional array");
+    await expect(handle.all()).rejects.toThrow(TypeError);
+  });
+
+  it("filters JSON, JSONB and array columns by null only", async () => {
+    const handle = typedTable(db, tagged);
+    await handle.insert([
+      { id: 1, tags: ["a"], scores: [], meta: '{"a": 1}', doc: "{}" },
+      { id: 2, tags: null, scores: [], meta: null, doc: "{}" },
+    ]);
+    expectTypeOf<TypedTableFilter<typeof tagged>["meta"]>().toEqualTypeOf<null | undefined>();
+    expectTypeOf<TypedTableFilter<typeof tagged>["tags"]>().toEqualTypeOf<null | undefined>();
+    expectTypeOf<TypedTableFilter<typeof tagged>["doc"]>().toEqualTypeOf<undefined>();
+    expectTypeOf<TypedTableFilter<typeof tagged>["id"]>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<TypedTableFilter<typeof people>["joined"]>().toEqualTypeOf<
+      Date | string | null | undefined
+    >();
+    expect((await handle.all({ where: { meta: null } })).map(({ id }) => id)).toEqual([2]);
+    expect((await handle.all({ where: { tags: null } })).map(({ id }) => id)).toEqual([2]);
+    expect((await handle.all({ where: { tags: undefined } })).map(({ id }) => id)).toEqual([1, 2]);
+
+    const query = vi.spyOn(db, "query");
+    // @ts-expect-error -- SQL has no equality for JSONB values here.
+    await expect(handle.all({ where: { meta: '{"a": 1}' } })).rejects.toThrow(
+      "A where filter on jsonb column tagged.meta takes only null (IS NULL)",
+    );
+    // @ts-expect-error -- nor for arrays.
+    await expect(handle.all({ where: { tags: ["a"] } })).rejects.toThrow(
+      "A where filter on array column tagged.tags takes only null",
+    );
+    // @ts-expect-error -- nor for JSON.
+    await expect(handle.all({ where: { doc: "{}" } })).rejects.toThrow(TypeError);
+    expect(query).not.toHaveBeenCalled();
   });
 });
