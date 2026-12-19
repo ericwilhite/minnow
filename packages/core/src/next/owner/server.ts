@@ -179,6 +179,8 @@ interface Running {
 
 interface PostedFrame {
   readonly sequence: number;
+  /** Its bytes in the result window (`ResultFrame.byteLength`). */
+  readonly bytes: number;
   release(): void;
 }
 
@@ -190,6 +192,17 @@ interface Stream {
   finished: boolean;
   live: boolean;
   lastActivityMs: number;
+}
+
+/** A request waiting in its session's queue (#request). */
+interface QueuedRequest {
+  readonly session: number;
+  /** COMMIT or ROLLBACK (`t: "commit"`/`"rollback"`): never refused behind a cursor. */
+  readonly ending: boolean;
+  cancelled: boolean;
+  close: boolean;
+  /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
+  refused: boolean;
 }
 
 interface SessionSlot {
@@ -207,8 +220,19 @@ interface SessionSlot {
    * no transaction, a read-only statement need not wait behind the queue (see #bypasses).
    */
   blocking: number;
-  /** Bypassing reads still running: requests queued after them wait for them (#serveBeside). */
+  /** Reads running beside the queue (#serveBeside): drain and close wait for every one. */
   readonly bypassing: Set<Promise<void>>;
+  /**
+   * The buffered ones among them: requests queued after one wait for it (#request). A streaming
+   * cursor is not here: its view is fixed when it starts, and it ends only when its caller takes
+   * its frames, which may wait for those very requests (#detaches).
+   */
+  readonly ordered: Set<Promise<void>>;
+  /**
+   * The streaming cursor running as this session's queue task, which the session's later
+   * requests wait for: one that did not detach (#detaches), inside a transaction or row-locking.
+   */
+  holder: { readonly seq: number; readonly windowBytes: number } | null;
 }
 
 const hexToBytes = (hex: string): Uint8Array => {
@@ -518,7 +542,7 @@ class Connection {
   /** Runs whose outcome is answered but whose resources are still retiring (`Run.cleaned`). */
   readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
-  readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  readonly #queued = new Map<number, QueuedRequest>();
   /**
    * Seq numbers whose non-close `cancel` arrived before the request itself (e.g., abort during
    * structured clone of `postMessage` parameters). Pruned by `resolvedThrough` and capped.
@@ -925,6 +949,8 @@ class Connection {
         pending: 0,
         blocking: 0,
         bypassing: new Set(),
+        ordered: new Set(),
+        holder: null,
         retireSequence: null,
         timer: new IdleTransactionTimer(timeoutMs, () => {
           created.engine?.expire();
@@ -1147,7 +1173,11 @@ class Connection {
     }
     const classified = this.#classify(slot, request);
     if (classified.kind === "read" && this.#bypasses(slot)) {
-      this.#serveBeside(slot, request, classified.planned);
+      this.#serveBeside(slot, request, classified.planned, !this.#detaches(request));
+      return;
+    }
+    if (!ending && this.#holderWaitsForCaller(slot)) {
+      this.#refuseBehindCursor(request.seq);
       return;
     }
     const blocks = classified.kind !== "dml";
@@ -1155,14 +1185,25 @@ class Connection {
     const unblock = (): void => {
       if (blocks) slot.blocking--;
     };
-    const queued = { cancelled: false, close: false };
+    const queued: QueuedRequest = {
+      session: slot.id,
+      ending,
+      cancelled: false,
+      close: false,
+      refused: false,
+    };
     this.#queued.set(request.seq, queued);
     // A read that bypassed the queue was issued before this request: whatever this is (BEGIN,
     // DDL, another write), it waits for those reads to settle, as strict order would have made it.
-    // Only the write already ahead of a bypassing read runs beside it.
-    const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
+    // Only the write already ahead of a bypassing read runs beside it. A streaming cursor is not
+    // waited for (#detaches).
+    const earlier = slot.ordered.size === 0 ? null : [...slot.ordered];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
+      if (queued.refused) {
+        unblock();
+        return;
+      }
       // A cancelled queued request never ran here. A resend may have run on its old connection,
       // and a request the ledger knows (held, running, expired or stale) is answered as admission
       // would, however it was sent: whether a replacement's drain or its caller cancelled it,
@@ -1175,15 +1216,39 @@ class Connection {
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
+      if (
+        this.#detaches(request) &&
+        (slot.engine?.transaction ?? "idle") === "idle" &&
+        this.#state === "open" &&
+        !this.#drainingForRestore
+      ) {
+        // Its turn came outside a transaction: it starts here, in order, and the queue moves on
+        // once it has taken its snapshot, as for a cursor that bypassed the queue (#detaches).
+        // Classified again: one that did not plan when it arrived (its table created by DDL
+        // queued ahead of it) may plan now.
+        const now = classified.kind === "read" ? classified : this.#classify(slot, request);
+        if (now.kind === "read") {
+          unblock();
+          this.#serveBeside(slot, request, now.planned, false);
+          return;
+        }
+      }
+      // A streaming cursor that runs here holds the session until it ends (#holderWaitsForCaller).
+      const holds = this.#detaches(request) && "result" in request;
+      if (holds) slot.holder = { seq: request.seq, windowBytes: request.result.windowBytes };
+      const release = (): void => {
+        if (holds && slot.holder?.seq === request.seq) slot.holder = null;
+        unblock();
+      };
       let result: void | Promise<void>;
       try {
         result = this.#serveOne(request, slot);
       } catch (error) {
-        unblock();
+        release();
         throw error;
       }
-      if (isPromise(result)) return result.finally(unblock);
-      unblock();
+      if (isPromise(result)) return result.finally(release);
+      release();
       return result;
     };
     this.#enqueue(slot, () =>
@@ -1247,17 +1312,88 @@ class Connection {
     );
   }
 
-  /** Serves a bypassing read beside its session's queue; drain and close still wait for it. */
+  /**
+   * Whether a read, once started outside a transaction, releases its session's queue before it
+   * ends: a streaming cursor (`cursor()`, `exportStream()`), not a buffered read.
+   *
+   * engine/transactions.mdx and PostgreSQL: a cursor reads the snapshot it took when it opened.
+   * Here that pin is taken synchronously as it starts (owner/compose.ts `#query`), so nothing
+   * issued after it can change what it returns, and its failure fails no transaction opened
+   * after it (compose.ts `#abortOnFailure`). Strict order would add nothing but a wait, and a
+   * cursor larger than its result window cannot end until its caller takes the next frame: a
+   * write issued between frames (`for await (const frame of db.cursor(...)) await
+   * db.execute(...)`) would wait for the cursor that waits for it, until the abandoned-stream
+   * sweep failed the cursor 30 s later. So requests after it run as if it had ended; drain and
+   * close still wait for it (`bypassing`).
+   */
+  #detaches(request: Request): boolean {
+    return request.t === "statement" && request.result.buffered !== true;
+  }
+
+  /**
+   * Whether `slot`'s queue is held by a streaming cursor that cannot go on until its caller takes
+   * frames: a full result window of frames posted and not released. A request queued behind it
+   * would wait for that caller; a caller that waits for the request (a statement between frames
+   * of `for await (const frame of tx.cursor(...))`) never takes another frame. Inside a
+   * transaction the cursor's statement and the next one cannot overlap (one statement at a time,
+   * write/transaction.ts `statement`), and a row-locking cursor holds the writer turn, so the
+   * request is refused at once (#refuseBehindCursor) instead of waiting for the abandoned-stream
+   * sweep. A cursor whose rows fit in its window ends without its caller: requests behind it wait.
+   */
+  #holderWaitsForCaller(slot: SessionSlot): boolean {
+    const holder = slot.holder;
+    if (holder === null) return false;
+    const stream = this.#streams.get(holder.seq);
+    if (stream === undefined || stream.finished) return false;
+    let bytes = 0;
+    for (const frame of stream.posted) bytes += frame.bytes;
+    return bytes >= holder.windowBytes;
+  }
+
+  /** Answers a request that would wait for a cursor that waits for its caller. */
+  #refuseBehindCursor(seq: number): void {
+    this.post({
+      t: "error",
+      seq,
+      error: toWireError(
+        new TypeError(
+          "This session's cursor is still open and waits for its caller to read more rows. Inside a transaction, or behind a row-locking cursor, no other statement can run on the session until the cursor ends: read the cursor to its end first, or run the statement on another session",
+        ),
+      ),
+    });
+  }
+
+  /** The holder of `session`'s queue now waits for its caller: refuse what queued behind it. */
+  #refuseQueuedBehindCursor(session: number): void {
+    const slot = this.#sessions.get(session);
+    if (slot === undefined || !this.#holderWaitsForCaller(slot)) return;
+    for (const [seq, queued] of this.#queued) {
+      if (queued.session !== session || queued.ending || queued.cancelled || queued.refused)
+        continue;
+      queued.refused = true;
+      this.#queued.delete(seq);
+      this.#refuseBehindCursor(seq);
+    }
+  }
+
+  /**
+   * Serves a read beside its session's queue; drain and close still wait for it. Requests queued
+   * after it wait for it when `ordered` (#request).
+   */
   #serveBeside(
     slot: SessionSlot,
     request: Request,
-    preplanned: PlannedStatement | null = null,
+    preplanned: PlannedStatement | null,
+    ordered: boolean,
   ): void {
     slot.pending++;
     slot.timer.start();
     const entry: { promise?: Promise<void> } = {};
     const done = (): void => {
-      if (entry.promise !== undefined) slot.bypassing.delete(entry.promise);
+      if (entry.promise !== undefined) {
+        slot.bypassing.delete(entry.promise);
+        slot.ordered.delete(entry.promise);
+      }
       this.#afterTask(slot);
       if (this.#state === "closed" && !slot.busy && slot.bypassing.size === 0)
         this.#closeSession(slot);
@@ -1276,6 +1412,7 @@ class Connection {
     const settled = result.then(done, done);
     entry.promise = settled;
     slot.bypassing.add(settled);
+    if (ordered) slot.ordered.add(settled);
   }
 
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
@@ -1994,7 +2131,11 @@ class Connection {
     const posted: PostedFrame[] = [];
     for (const frame of frames) {
       payloads.push(frame.payload);
-      posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+      posted.push({
+        sequence: frame.payload.sequence,
+        bytes: frame.byteLength,
+        release: () => frame.release(),
+      });
       for (const b of frame.transfer) transfer.push(b);
     }
     if (posted.length > 0)
@@ -2084,11 +2225,16 @@ class Connection {
         !recycle && columns === null,
       );
       for (const frame of pending)
-        stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+        stream.posted.push({
+          sequence: frame.payload.sequence,
+          bytes: frame.byteLength,
+          release: () => frame.release(),
+        });
       stream.lastActivityMs = this.#server.now();
       pending = [];
       pendingBytes = 0;
       this.#sweepIfNeeded();
+      if (running.session !== null) this.#refuseQueuedBehindCursor(running.session);
     };
     try {
       for (;;) {
@@ -2206,6 +2352,11 @@ class Connection {
         for (const frame of stream.posted.splice(0)) frame.release();
         this.#streams.delete(request.seq);
         run.results.cancel();
+        // The session's next request starts once this one ends: only after its run has ended
+        // too. Inside a transaction its statement must have ended (write/transaction.ts
+        // `statement`: one at a time), or the next one fails with "The previous statement has
+        // not ended".
+        await run.done.catch(() => undefined);
         this.#finishLedger(request, planned, before, session, null, false, null, run);
         const outcome: RunOutcome = {
           command: planned?.lowered.command ?? "",
@@ -2272,7 +2423,11 @@ class Connection {
     const transfer: ArrayBuffer[] = [];
     for (const frame of frames) for (const buffer of frame.transfer) transfer.push(buffer);
     for (const frame of frames)
-      stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+      stream.posted.push({
+        sequence: frame.payload.sequence,
+        bytes: frame.byteLength,
+        release: () => frame.release(),
+      });
     if (stream.posted.length === 0) this.#streams.delete(request.seq);
     // A finished stream with frames outstanding stays watched (live) or swept (not live).
     this.#sweepIfNeeded();

@@ -86,6 +86,23 @@ for await (const frame of cursor) {
 
 Breaking out of `for await` closes the cursor automatically on the owner and releases its memory.
 
+### Writing while a cursor is open
+
+A cursor reads one snapshot, taken when it opens. Outside a transaction, you can write, change the schema, or run a transaction on the same `db` between frames. Those statements run and commit at once, and the cursor keeps returning the rows of its original snapshot:
+
+```ts
+for await (const frame of db.cursor<{ order_id: number }>(
+  `SELECT order_id FROM orders WHERE status = 'pending' ORDER BY order_id`,
+  [],
+  { frameRows: 1000 },
+)) {
+  const ids = frame.rows().map((row) => row.order_id);
+  await db.execute(`UPDATE orders SET status = 'processing' WHERE order_id = ANY($1)`, [ids]);
+}
+```
+
+Inside a transaction (`db.transaction()` or `BEGIN`), statements run one at a time, so a cursor keeps its transaction busy until the cursor ends. A `FOR UPDATE` or `FOR SHARE` cursor does the same outside a transaction. While such a cursor waits for you to read more rows, any other statement on the same transaction or `db` is refused at once with a `TypeError`, and nothing of it runs. Read the cursor to its end first, or run the statement outside that transaction.
+
 ## Prepared statements
 
 When you run the same query repeatedly in a loop, prepare it once so parsing and planning happen upfront:
