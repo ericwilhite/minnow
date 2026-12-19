@@ -6,6 +6,7 @@
  * request order, built in `ColumnChunk`s (so at most `MEMORY_CHUNK_ROWS` rows per call).
  */
 import type { MaybePromise } from "../access/key-index.js";
+import type { PageEntry } from "../format/manifest.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ByteBudget } from "../storage/extents.js";
@@ -47,8 +48,65 @@ export function readRows(
   rowIds: readonly number[],
   budget: ByteBudget = table.snapshot.shared.budget,
   shareDirectories = true,
+  /** Records what the read learns it holds at once (`KnownReadBytes`). */
+  known?: KnownReadBytes,
 ): MaybePromise<FlatVector[]> {
-  return readColumns(table, rowIds, budget, shareDirectories, null) as MaybePromise<FlatVector[]>;
+  return readColumns(table, rowIds, budget, shareDirectories, null, null, known) as MaybePromise<
+    FlatVector[]
+  >;
+}
+
+/**
+ * What one row read (`readRows`) has learned it holds at once, a lower bound: the out-of-line
+ * values (page/large-value.ts) of every stored page all of whose rows it requests. Such a page's
+ * `largeRegion` is exactly its large values' bytes (stored raw, in parts that tile it), and the
+ * read copies every requested value into its output, which it holds whole until it returns.
+ * Recorded per group and column as each chunk's directory opens, before its values load, so a
+ * read refused partway has recorded what it learned of every group it reached; a retry records the
+ * same keys again, never adding twice. Anything not learned counts 0 (an unpublished memtable's
+ * rows, a group whose directory was refused), so the total is never too large.
+ *
+ * A bulk UPDATE whose rows read at once exceed what the cap admits can never be served, whatever
+ * else is released (Astra High P2: 60 rows of 5 MiB beside a live query were refused as transient,
+ * the read judged one 1 MiB page at a time).
+ */
+export class KnownReadBytes {
+  readonly #bytes = new Map<string, number>();
+  #total = 0;
+
+  /** The total learned so far. */
+  get total(): number {
+    return this.#total;
+  }
+
+  record(group: number, columnId: number, bytes: number): void {
+    const key = `${String(group)}:${String(columnId)}`;
+    const before = this.#bytes.get(key) ?? 0;
+    if (bytes <= before) return;
+    this.#bytes.set(key, bytes);
+    this.#total += bytes - before;
+  }
+}
+
+/** The large values of the pages of `pages` all of whose rows `positions` (ascending) names. */
+function wholePagesLargeBytes(pages: readonly PageEntry[], positions: Int32Array): number {
+  let total = 0,
+    k = 0;
+  for (const page of pages) {
+    const end = page.firstRow + page.rowCount;
+    while (k < positions.length && (positions[k] ?? 0) < page.firstRow) k++;
+    let requested = 0,
+      last = -1;
+    while (k < positions.length && (positions[k] ?? 0) < end) {
+      const position = positions[k] ?? 0;
+      if (position !== last) requested++;
+      last = position;
+      k++;
+    }
+    if (requested === page.rowCount && page.rowCount > 0) total += page.largeRegion?.length ?? 0;
+    if (k >= positions.length) break;
+  }
+  return total;
 }
 
 /**
@@ -80,6 +138,7 @@ function readColumns(
   read: ReadonlySet<number> | null,
   /** When set, the vectors gathered and assembled are charged to `budget` (replay). */
   charges: { gathered: number; assembled: number } | null = null,
+  known?: KnownReadBytes,
 ): MaybePromise<Vector[]> {
   if (rowIds.length > MEMORY_CHUNK_ROWS) throw new RangeError("readRows reads one chunk of rows");
   const columns = table.columns;
@@ -224,6 +283,8 @@ function readColumns(
                   shareDirectories,
                   wanted,
                   charges,
+                  known,
+                  segmentIndex,
                 ),
               )
             : readGroupRows(
@@ -236,6 +297,8 @@ function readColumns(
                 shareDirectories,
                 wanted,
                 charges,
+                known,
+                segmentIndex,
               ),
         );
         continue;
@@ -254,6 +317,8 @@ function readColumns(
               shareDirectories,
               wanted,
               charges,
+              known,
+              segmentIndex,
             ),
           ),
         );
@@ -269,6 +334,8 @@ function readColumns(
             shareDirectories,
             wanted,
             charges,
+            known,
+            segmentIndex,
           ),
         );
     }
@@ -403,6 +470,8 @@ async function readGroupRows(
   shareDirectories: boolean,
   wanted: (columnId: number) => boolean,
   charges: { gathered: number; assembled: number } | null,
+  known: KnownReadBytes | undefined,
+  segmentIndex: number,
 ): Promise<void> {
   const shared = table.snapshot.shared;
   const positions = Int32Array.from(
@@ -429,6 +498,12 @@ async function readGroupRows(
       ...(directories === undefined ? {} : { directories }),
     });
     try {
+      // Learned from the directory alone, before any value loads (`KnownReadBytes`).
+      known?.record(
+        segmentIndex,
+        column.id,
+        wholePagesLargeBytes(reader.directory.pages, positions),
+      );
       await reader.load(reader.pagesForRows(positions));
       // Out-of-line values decode only once loaded.
       await reader.loadValuesOf(positions);

@@ -26,7 +26,13 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
+import type {
+  CallerHoldings,
+  Grant,
+  LentHoldings,
+  MemoryGovernor,
+  StatementHoldings,
+} from "../memory/governor.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   CardinalityError,
@@ -2547,6 +2553,9 @@ export class QueryExecution implements Execution {
     this.results = new ResultChannel(plan.columns, {
       windowBytes,
       onCancel: (reason) => this.cancel(reason),
+      onParked: (parked) => {
+        this.#parked(parked);
+      },
     });
     const watchSignal =
       request.signal !== undefined && request.signal !== NEVER_ABORTED_SIGNAL
@@ -2644,6 +2653,50 @@ export class QueryExecution implements Execution {
     } catch (error) {
       this.#fail(error);
     }
+  }
+
+  /** The unregistration of this execution's grants as held for its caller, while parked. */
+  #unpark: (() => void) | null = null;
+
+  /**
+   * Its stream waits for its caller (a cursor's client has not taken its window of frames) or
+   * stopped waiting: while it waits, everything this execution holds (its runtime's grants and
+   * its result grant) is held for that caller, not by work running here
+   * (`MemoryGovernor.waitForCaller`; Astra High P1, Fable High P3: an UPDATE beside a paused
+   * cursor waited for the abandoned-stream sweep).
+   */
+  #parked(parked: boolean): void {
+    if (!parked) {
+      const unpark = this.#unpark;
+      this.#unpark = null;
+      unpark?.();
+      return;
+    }
+    if (this.#unpark !== null) return;
+    const governor = this.request.governor;
+    if (governor.waitForCaller === undefined) return;
+    this.#unpark = governor.waitForCaller(() => this.#callerHoldings());
+  }
+
+  /**
+   * What this execution holds while it waits for its caller: its runtime's accounted grants, its
+   * result grant, and what its snapshot keeps from release (its pins, by identity).
+   */
+  #callerHoldings(): CallerHoldings {
+    const runtime = this.#runtime;
+    const held = runtime?.waitingHoldings() ?? null;
+    const view = this.request.statement?.view ?? this.request.snapshot ?? undefined;
+    const pins = held?.pins ?? pinsOf(view).pins;
+    const result = this.#result;
+    const grants =
+      held === null
+        ? result === null
+          ? []
+          : [result]
+        : result === null
+          ? held.grants
+          : [...held.grants, result];
+    return pins === undefined ? { grants } : { grants, pins };
   }
 
   /** Resource retirement is independent of all existing outcome/delivery completions. */

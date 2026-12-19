@@ -92,7 +92,7 @@ import type { Memtable } from "./memtable.js";
 import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
 import { FTS_ROW_UNDO_BYTES, type RowPlan, type StepTable } from "./step-charge.js";
-import { readRows, scanProjectedSegments } from "./rows.js";
+import { KnownReadBytes, readRows, scanProjectedSegments } from "./rows.js";
 import type { TxSequenceOverlay } from "./sequences.js";
 import { validateAlterNullability } from "./alter-validation.js";
 import type { GroupDeletes, Shared, ViewPinSpace, WriteState } from "./state.js";
@@ -220,8 +220,14 @@ export interface EngineHooks {
    * Runs a write-path row read (`readRows` / `segment.deletions`) on the writer's row budget,
    * retrying with grown/reclaimed/session-tier headroom on `ReadDeniedError`, `PageBudgetError`,
    * or `ParseBudgetError`, and surfacing genuine cap exhaustion as `MemoryAdmissionError` (53200).
+   * `knownBytes`, when given, is a lower bound on what the read holds at once (`KnownReadBytes`):
+   * a refusal it shows can never be served beside anything is deterministic (`overCap`).
    */
-  readWithBudget?<T>(read: () => MaybePromise<T>, wait?: RowsWait): MaybePromise<T>;
+  readWithBudget?<T>(
+    read: () => MaybePromise<T>,
+    wait?: RowsWait,
+    knownBytes?: () => number,
+  ): MaybePromise<T>;
   /** Reserves a state pin for a rollback's republication before an undo that needs one may be
    * recorded (a memtable freeze, a table created): its rollback never needs memory. */
   reserveRollback?(): void;
@@ -1108,7 +1114,7 @@ export class StatementImpl implements Statement {
    * signal so transient concurrent read pressure waits cleanly in the session tier and genuine
    * cap exhaustion surfaces typed `MemoryAdmissionError` (53200).
    */
-  readWithBudget<T>(read: () => MaybePromise<T>): MaybePromise<T> {
+  readWithBudget<T>(read: () => MaybePromise<T>, knownBytes?: () => number): MaybePromise<T> {
     const signal = this.#combinedSignal();
     const attempt = (): MaybePromise<T> => {
       this.#checkOpen();
@@ -1121,7 +1127,7 @@ export class StatementImpl implements Statement {
         holdings: () => this.waitingHoldings(),
         ...(signal === undefined ? {} : { signal }),
       };
-      return hooks.readWithBudget(attempt, wait);
+      return hooks.readWithBudget(attempt, wait, knownBytes);
     }
     try {
       const result = attempt();
@@ -1133,7 +1139,12 @@ export class StatementImpl implements Statement {
 
   /** Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. */
   readRows(table: TableSnapshotImpl, rowIds: readonly number[]): MaybePromise<FlatVector[]> {
-    return this.readWithBudget(() => readRows(table, rowIds));
+    // What the read learns it holds at once, kept across its retries (`KnownReadBytes`).
+    const known = new KnownReadBytes();
+    return this.readWithBudget(
+      () => readRows(table, rowIds, undefined, true, known),
+      () => known.total,
+    );
   }
   /** Whether this statement inserted row `rowId` of `tableId` (ON CONFLICT `statement`). */
   inserted(tableId: number, rowId: number): boolean {

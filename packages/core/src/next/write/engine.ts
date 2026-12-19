@@ -5157,24 +5157,58 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * any extra unused credit on exit, and surfaces genuine cap exhaustion as a typed
    * `MemoryAdmissionError` (53200).
    */
-  readWithBudget<T>(read: () => MaybePromise<T>, wait?: RowsWait): MaybePromise<T> {
+  readWithBudget<T>(
+    read: () => MaybePromise<T>,
+    wait?: RowsWait,
+    knownBytes?: () => number,
+  ): MaybePromise<T> {
     try {
       const result = read();
       if (!(result instanceof Promise)) return result;
       return result.catch((error: unknown) => {
         if (!isBudgetRefusal(error)) throw error;
-        return this.#retryReadWithBudget(read, error, wait);
+        return this.#retryReadWithBudget(read, error, wait, knownBytes);
       });
     } catch (error) {
       if (!isBudgetRefusal(error)) throw error;
-      return this.#retryReadWithBudget(read, error, wait);
+      return this.#retryReadWithBudget(read, error, wait, knownBytes);
     }
+  }
+
+  /**
+   * A row read's refusal, deterministic (`overCap`) when what the read is known to hold at once
+   * (`knownBytes`, a lower bound: `KnownReadBytes`) exceeds what the cap admits for an ordinary
+   * request. The read learns its need one page at a time, so a refusal judged on the page it asks
+   * for next (fits once a live query closes) said nothing of the rows still to come: a bulk UPDATE
+   * of 60 rows of 5 MiB, which never fits at the default cap, was refused as transient beside a
+   * live query, and only once it closed as deterministic (Astra High P2). Every other refusal is
+   * returned as is.
+   */
+  #readRefusal(error: unknown, knownBytes: (() => number) | undefined): unknown {
+    if (!(error instanceof MemoryAdmissionError) || error.overCap || knownBytes === undefined)
+      return error;
+    let known: number;
+    try {
+      known = knownBytes();
+    } catch {
+      return error;
+    }
+    const governor = this.#credits.governor;
+    const admits = governor.capBytes - governor.reserveBytes;
+    if (!(known > admits)) return error;
+    return deterministicAdmissionError(
+      "write path row read",
+      known,
+      admits,
+      "reads more rows at once than the memory cap admits: plan smaller batches",
+    );
   }
 
   async #retryReadWithBudget<T>(
     read: () => MaybePromise<T>,
     firstError: PageBudgetError | ReadDeniedError | ParseBudgetError,
     wait?: RowsWait,
+    knownBytes?: () => number,
   ): Promise<T> {
     const signal = wait?.signal;
     const holdings = wait?.holdings;
@@ -5229,7 +5263,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           const reclaimed = (await this.#grant.reclaimRoom?.(target, signal)) ?? false;
           signal?.throwIfAborted();
           this.#check();
-          if (!reclaimed && !this.#headroom(target)) throw refusalOf(lastError);
+          if (!reclaimed && !this.#headroom(target))
+            throw this.#readRefusal(refusalOf(lastError), knownBytes);
           extraCreditHeld = true;
         } else {
           const deficit = target - freeNow();
@@ -5252,7 +5287,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   continue;
                 }
               }
-              throw error;
+              throw this.#readRefusal(error, knownBytes);
             }
             try {
               signal?.throwIfAborted();

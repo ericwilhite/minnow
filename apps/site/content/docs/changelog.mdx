@@ -133,6 +133,21 @@ for the semver and stored-format compatibility policy.
   with a 5 MiB parameter) is refused with `overCap: false` (`classifyError()`: `retryable`), and
   runs once those live queries close; before, it was reported as `overCap: true`. See
   [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+- **Writes no longer wait for a cursor's reader (`@minnowdb/core`):** a statement that could not
+  fit beside the memory an open `cursor()` keeps while it waits for its caller to read the next
+  frame (an `UPDATE` of 21 rows of 5 MiB inside a `for await` loop over those rows, an `UPDATE`
+  rewriting an 11 MB table in every frame of a cursor over it, or a write beside an unread or slow
+  cursor on another client) waited 30–45 s, until the cursor was dropped as abandoned and failed
+  with `SessionLostError`, and forever while the client kept the connection alive. It is now
+  refused at once with `MemoryAdmissionError` (`53200`, `overCap: false`, `classifyError()`:
+  `retryable`), and the cursor reads on to its end. Retry after reading further or closing the
+  cursor. A statement too large to fit even with every cursor closed is refused with
+  `overCap: true`. See [memory](/docs/engine/memory#large-values-and-the-cap).
+- **Bulk `UPDATE` beside a live query reports `overCap` correctly (`@minnowdb/core`):** an
+  `UPDATE` of 60 rows of 5 MiB beside a live query with a 1 MiB or 5 MiB parameter was refused
+  with `overCap: false` (`retryable`), though it failed the same way after the live query closed.
+  It is now refused with `overCap: true`. An `UPDATE` that fits once the live query closes (21
+  rows of 5 MiB) is still refused with `overCap: false`, and runs after the close.
 - **64 MiB single-value limit (`@minnowdb/core`):** writing one value larger than 64 MiB
   (67,108,864 bytes) now fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE
   `54000`) before anything is stored. See [data types](/docs/sql/ddl#data-types--javascript-mapping).

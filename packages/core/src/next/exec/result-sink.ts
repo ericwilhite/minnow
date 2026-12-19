@@ -143,10 +143,7 @@ export class ResultSink implements Operator {
       }
       if (this.#frames.size === 0)
         throw new Error("Result-owned allocation exceeds its admitted delivery minimum");
-      await abortable(
-        new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abortSignal(),
-      );
+      await abortable(this.#credit(), this.#abortSignal());
     }
   }
 
@@ -191,10 +188,7 @@ export class ResultSink implements Operator {
     await this.ready();
     while (this.#frames.size > 0) {
       this.#check();
-      await abortable(
-        new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abortSignal(),
-      );
+      await abortable(this.#credit(), this.#abortSignal());
     }
     this.#check();
     this.#dictionaries.close();
@@ -324,9 +318,7 @@ export class ResultSink implements Operator {
       }
       if (this.#frames.size > 0) {
         this.#free(frame);
-        return new Promise<void>((resolve) => this.#creditWaiters.add(resolve)).then(() =>
-          this.#emptyFrames(),
-        );
+        return this.#credit().then(() => this.#emptyFrames());
       }
       this.#pending = frame;
       return this.grant.borrow(this.#metadataBytes, this.#abortSignal()).then((loan) => {
@@ -345,7 +337,7 @@ export class ResultSink implements Operator {
         this.#offer(frame, rows);
         this.#zeroSent += rows;
         // Loan-backed metadata is returned on credit before asking for another loan.
-        return returned.then(() => this.#emptyFrames());
+        return this.channel.waitForRelease(returned).then(() => this.#emptyFrames());
       });
     }
     this.#finishFrames();
@@ -604,7 +596,7 @@ export class ResultSink implements Operator {
           // construction scratch and wait for consumer credit before asking for another
           // bounded step; never retain one frame while seeking another execution's memory.
           this.#free(frame);
-          this.#wait(new Promise<void>((resolve) => this.#creditWaiters.add(resolve)));
+          this.#wait(this.#credit());
           return "blocked";
         }
         this.#pending = frame;
@@ -653,7 +645,7 @@ export class ResultSink implements Operator {
               frame.returned = resolve;
             });
             this.#offer(frame, 1);
-            this.#wait(returned);
+            this.#wait(this.channel.waitForRelease(returned));
           }),
         );
         return "blocked";
@@ -677,6 +669,13 @@ export class ResultSink implements Operator {
     const transfer = this.#transfer;
     this.#transfer = null;
     transfer?.release();
+  }
+
+  /** Settles when the consumer returns a frame: that wait is on the consumer, never on memory. */
+  #credit(): Promise<void> {
+    return this.channel.waitForRelease(
+      new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
+    );
   }
 
   #abortSignal(): AbortSignal {

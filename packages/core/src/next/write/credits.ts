@@ -978,6 +978,9 @@ export class WriteCredits {
           // The writer holds its floors (and, inside a native step, the root its retained base)
           // through this wait and cannot release them: holder growth (GOVERNOR-WAIT-POLICY).
           holdsCredit: this.holderChain,
+          // A commit's preparation: its statement waits for it (refused, transient, rather than
+          // left waiting for a cursor's caller or a live query's close).
+          ...(funding === "commit" ? { statementWaits: true as const } : {}),
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
           // Joined only for the wait: most growth is served at once, and a statement's signal is

@@ -2204,6 +2204,10 @@ class Connection {
       lastActivityMs: this.#server.now(),
     };
     this.#streams.set(request.seq, stream);
+    // A streaming cursor's frames return only as its caller reads them: once its window is full,
+    // what its execution holds waits for that caller, not for work running here
+    // (`ResultStream.pacedByCaller`, `MemoryGovernor.waitForCaller`).
+    if ("result" in request && request.result.buffered !== true) run.results.pacedByCaller?.();
     let pending: ResultFrame[] = [];
     let pendingBytes = 0;
     const buffered =

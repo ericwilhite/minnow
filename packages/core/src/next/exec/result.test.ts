@@ -284,6 +284,49 @@ describe("ResultChannel", () => {
     expect(await channel.next()).toBeNull();
   });
 
+  it("reports a caller-paced stream parked only while it waits for its caller", async () => {
+    const changes: boolean[] = [];
+    const channel = new ResultChannel(COLUMNS, {
+      windowBytes: 4,
+      onParked: (parked) => changes.push(parked),
+    });
+    // Not paced by its caller (a buffered query): a full window never parks.
+    expect(channel.offer(offerOf([1]))).toBe("blocked");
+    const first = channel.ready();
+    expect(channel.parked).toBe(false);
+    channel.pacedByCaller();
+    channel.pacedByCaller();
+    expect(channel.parked).toBe(true);
+    (await channel.next())?.release();
+    await first;
+    expect(channel.parked).toBe(false);
+    // A wait outside ready() that only a release settles parks until it settles.
+    let release: () => void = () => undefined;
+    const credit = channel.waitForRelease(new Promise<void>((resolve) => (release = resolve)));
+    expect(channel.parked).toBe(true);
+    release();
+    await credit;
+    expect(channel.parked).toBe(false);
+    // Ended with a frame the caller has not released: parked until it does.
+    channel.offer(offerOf([2]));
+    channel.end();
+    const last = await channel.next();
+    expect(channel.parked).toBe(true);
+    last?.release();
+    expect(channel.parked).toBe(false);
+    expect(await channel.next()).toBeNull();
+    // A cancelled stream never parks.
+    const cancelled = new ResultChannel(COLUMNS, { windowBytes: 4 });
+    cancelled.pacedByCaller();
+    cancelled.offer(offerOf([3]));
+    const producer = cancelled.ready();
+    expect(cancelled.parked).toBe(true);
+    cancelled.cancel();
+    await producer.catch(() => undefined);
+    expect(cancelled.parked).toBe(false);
+    expect(changes).toEqual([true, false, true, false, true, false]);
+  });
+
   it("refuses a second next(), a poll while one waits, and an offer after end", async () => {
     const channel = new ResultChannel(COLUMNS);
     const first = channel.next();

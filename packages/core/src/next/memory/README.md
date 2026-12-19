@@ -833,6 +833,39 @@ read keeps its private lane until it drains and releases a late lease; cleanup w
 that lane before returning the execution's reservation. Task pacing uses the shared
 `next/task.ts` clock; no read step starts an operator-local slice.
 
+## Waiting for the caller
+
+The consumer a result-credit wait depends on can be outside the engine: a cursor's frames come
+back only as its caller reads them, and a caller may never read again while it waits for a write
+it issued inside the loop. Such a stream reports itself (`ResultStream.pacedByCaller`, set by the
+owner server for every unbuffered stream). While its producer waits for a frame release (in
+`ResultChannel.ready()` or `ResultChannel.waitForRelease`, which `ResultSink` uses for its credit
+and progress-loan waits) or it has ended with frames not yet returned, the execution registers
+`MemoryGovernor.waitForCaller(holdings)`: its waiting grants, result grant and snapshot pins.
+
+The governor counts those holdings as staying, like `pinnedCacheBytes`: no engine progress frees
+them. `#bank`, `#allFit`, `#needsSession` and `#knotInputs` see the grants and the pin sets (pin
+sets join the per-space unions as pseudo-members, so older row versions a cursor's snapshot still
+pins are counted once). `quiescentBeside` ignores parked grants, so a write that waits beside a
+cursor is not kept alive by the cursor's quiet. A request that cannot fit beside them is refused
+at once (`overCap: false`, retryable: "open cursors keep while they wait for their caller") instead
+of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
+cursor itself is untouched. `callerHeldBytes` reports the parked total.
+
+Owner work is no member of a knot, but a statement can wait for it: its commit's preparation
+(`write/credits.ts` `prepareCommit`, admitted with `statementWaits`). Under load, an UPDATE's commit
+preparation queued while a second client's cursor ran; the cursor parked, and the UPDATE waited
+until that cursor's reader finished. `#refuseBesideOutside` refuses the oldest such job the safety
+order never serves when it would fit without the outside bytes (parked cursors, pinned cache
+bytes): transient, like a member. Other owner work (a flush, a merge) waits for those events. `memory/caller-wait.test.ts`
+holds the governor laws; `testing/cursor-caller-wait-memory.test.ts` the production repros.
+
+`#breakKnots` decides `overCap` from the unclamped room: a request that does not fit even after
+every staying byte (pinned cache, parked cursors) leaves is deterministic, never transient. The
+write path's row read records the large out-of-line bytes of whole pages it reads
+(`KnownReadBytes`); a transient refusal whose known need exceeds the usable cap is reported as
+deterministic, because no retry can fit it.
+
 ## Legacy isolated grants
 
 EXCEPT and hash joins preflight a compound transition before their first loan: key encoding,

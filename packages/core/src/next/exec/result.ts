@@ -150,6 +150,13 @@ export interface ResultStream {
   poll(): ResultFrame | null | undefined;
   /** The consumer no longer wants results: cancels the execution. Idempotent. */
   cancel(reason?: unknown): void;
+  /**
+   * The consumer releases frames only as its caller reads them (a streaming cursor's client), not
+   * on its own: once the window is full, the producer waits for that caller, and the execution
+   * reports its memory as held for an outside caller (`MemoryGovernor.waitForCaller`). Optional;
+   * idempotent. A consumer that releases frames itself (a buffered query) never calls it.
+   */
+  pacedByCaller?(): void;
 }
 
 /** A payload without its sequence number (the channel numbers frames). */
@@ -168,6 +175,14 @@ export interface ResultChannelOptions {
   readonly windowBytes?: number;
   /** Called once when the consumer cancels an open stream; the execution aborts its pipelines. */
   readonly onCancel?: (reason: unknown) => void;
+  /**
+   * Called with true when a stream paced by its caller (`pacedByCaller`) starts waiting for that
+   * caller (its producer waits in `ready()` or in `waitForRelease`, or it ended with frames not yet
+   * released), and with false when it stops (a release resumed the producer or returned the last
+   * frame, or a cancel).
+   * Never twice with the same value in a row.
+   */
+  readonly onParked?: (parked: boolean) => void;
 }
 
 type State =
@@ -190,6 +205,11 @@ export class ResultChannel implements ResultStream {
   /** Settles as "Credits and the result grant" says; the execution closes the grant on it. */
   readonly delivered: Promise<void>;
   readonly #onCancel: ((reason: unknown) => void) | undefined;
+  readonly #onParked: ((parked: boolean) => void) | undefined;
+  #pacedByCaller = false;
+  #parked = false;
+  /** Producer waits for a frame release outside `ready()` (`waitForRelease`). */
+  #releaseWaits = 0;
   readonly #queue: ResultFrame[] = [];
   #state: State = { kind: "open" };
   #outstanding = 0;
@@ -205,6 +225,7 @@ export class ResultChannel implements ResultStream {
   ) {
     this.windowBytes = options.windowBytes ?? RESULT_WINDOW_BYTES;
     this.#onCancel = options.onCancel;
+    this.#onParked = options.onParked;
     let settle: Waiter<void> | null = null;
     this.delivered = new Promise<void>((resolve, reject) => {
       settle = { resolve, reject };
@@ -216,6 +237,46 @@ export class ResultChannel implements ResultStream {
   /** Unreleased frame bytes (queued or handed out). */
   get outstandingBytes(): number {
     return this.#outstanding;
+  }
+
+  /** Whether the stream waits for its caller (`ResultChannelOptions.onParked`). */
+  get parked(): boolean {
+    return this.#parked;
+  }
+
+  pacedByCaller(): void {
+    if (this.#pacedByCaller) return;
+    this.#pacedByCaller = true;
+    this.#syncParked();
+  }
+
+  /**
+   * The producer waits for `waiting`, which only the consumer's release of an offered frame
+   * settles (a sink at its admitted minimum waits for its frames' credit). For a stream paced by
+   * its caller, that wait is on the caller just as one in `ready()` is: the stream is parked
+   * until it settles.
+   */
+  waitForRelease<T>(waiting: Promise<T>): Promise<T> {
+    this.#releaseWaits++;
+    this.#syncParked();
+    return waiting.finally(() => {
+      this.#releaseWaits--;
+      this.#syncParked();
+    });
+  }
+
+  /** Reports a change of `parked` (`ResultChannelOptions.onParked`). */
+  #syncParked(): void {
+    const kind = this.#state.kind;
+    const parked =
+      this.#pacedByCaller &&
+      kind !== "cancelled" &&
+      (this.#producer !== null ||
+        this.#releaseWaits > 0 ||
+        (kind !== "open" && this.#outstanding > 0));
+    if (parked === this.#parked) return;
+    this.#parked = parked;
+    this.#onParked?.(parked);
   }
 
   /** The consumer is waiting and nothing is queued: seal a partial frame now. */
@@ -252,9 +313,11 @@ export class ResultChannel implements ResultStream {
     if (this.#state.kind === "cancelled") return Promise.reject(this.#state.error);
     if (this.#outstanding < this.windowBytes) return Promise.resolve();
     if (this.#producer !== null) throw new TypeError("ready() is already pending");
-    return new Promise<void>((resolve, reject) => {
+    const waiting = new Promise<void>((resolve, reject) => {
       this.#producer = { resolve, reject };
     });
+    this.#syncParked();
+    return waiting;
   }
 
   /** The last frame was offered. */
@@ -263,6 +326,7 @@ export class ResultChannel implements ResultStream {
     this.#state = { kind: "ended" };
     this.#settleConsumer();
     this.#maybeSettle();
+    this.#syncParked();
   }
 
   /** The execution failed: queued frames are still delivered, then `next()` rejects. */
@@ -274,6 +338,7 @@ export class ResultChannel implements ResultStream {
     };
     this.#settleConsumer();
     this.#maybeSettle();
+    this.#syncParked();
   }
 
   // ---- consumer side (the owner) ----
@@ -326,6 +391,7 @@ export class ResultChannel implements ResultStream {
       this.#settled = true;
       this.#settle.reject(error);
     }
+    this.#syncParked();
     if (wasOpen) this.#onCancel?.(reason);
   }
 
@@ -356,6 +422,7 @@ export class ResultChannel implements ResultStream {
           producer.resolve();
         }
         this.#maybeSettle();
+        this.#syncParked();
       },
     };
   }

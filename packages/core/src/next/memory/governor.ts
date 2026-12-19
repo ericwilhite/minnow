@@ -347,6 +347,21 @@ export interface MemoryGovernor {
    */
   quiescentBeside?(holdings: () => WaitingHoldings): boolean;
   /**
+   * Registers work parked on an outside caller: a streaming result whose window of frames is full
+   * (or whose last frames are posted) waits for its client to take them, and nothing running here
+   * makes it go on. While registered, the open grants `grants` lists (read live) hold credit no
+   * finite holder's release returns: the safety order counts them as staying, like a cache's
+   * pinned bytes (`EvictableCache.pinnedBytes`), so a wait only their release could serve is
+   * refused at once (GOVERNOR-WAIT-POLICY point 5), transient (`overCap` false: it fits once the
+   * caller reads or closes the result), never left waiting for the abandoned-stream sweep; and
+   * `quiescentBeside` does not count them as running work. So does what its snapshot keeps from
+   * release (`pins`, by identity, joined to the waiting statements' pins of its space): old row
+   * versions a flush or rewrite left for it (Fable High P3: rewrites beside a paused cursor kept
+   * 198 MB of retired memtables for it, counted as finite). Returns the unregistration
+   * (idempotent). Optional for wrapping governors.
+   */
+  waitForCaller?(holdings: () => CallerHoldings): () => void;
+  /**
    * A number that changes whenever the governor makes progress: credit taken or returned, a
    * request queued, served or withdrawn, or any grant allocated, freed or moved (what the test
    * builds' stall detector watches, `Governor.stallAfterMs`). Optional for wrapping governors.
@@ -454,6 +469,14 @@ export interface StatementHoldings extends WaitingHoldings {
  */
 export interface PinSet {
   readonly space: PinSpace;
+}
+
+/** What work parked on an outside caller holds (`MemoryGovernor.waitForCaller`), read live. */
+export interface CallerHoldings {
+  /** Its grants (closed and foreign grants are skipped). */
+  readonly grants: Iterable<Grant>;
+  /** What its snapshot keeps from release, by identity (as `WaitingHoldings.pins`). */
+  readonly pins?: () => PinSet;
 }
 
 /** Where pins lie: a write engine's readers and state pins (`LentHoldings.pins`). */
@@ -580,6 +603,15 @@ export interface NativeGrantGroupOptions {
    * inventory").
    */
   readonly nameless?: true;
+  /**
+   * Holder growth only: owner work a statement waits for (its commit's preparation). Like all
+   * owner work it is not a member of a knot. But when it cannot be served even once every finite
+   * holder has released, and it would fit without the memory held for outside events (cursors
+   * waiting for their caller, `waitForCaller`; the caches' pinned bytes), it is refused at once,
+   * transient (`overCap: false`), rather than left waiting for those events: the statement fails
+   * and its caller can read its cursor on. Other owner work (a flush, a merge) waits for them.
+   */
+  readonly statementWaits?: true;
   /**
    * Holder growth only: the owner's holdings its work holds while it waits, as the owner lends
    * them to a statement holding its turn (`LentHoldings`: its grants, and `retained(pinned)`, what
@@ -853,6 +885,17 @@ interface Member {
    */
   readonly named?: readonly Grant[];
 }
+
+/** The key a parked work's pins join a union under in the safety order (copied per set). */
+const PARKED_MEMBER: Member = {
+  request: null,
+  holdings: { grants: [] },
+  demand: 0,
+  whole: false,
+  unasked: false,
+  tier: TIER_SESSION,
+  seq: -1,
+};
 
 /**
  * A waiting statement's holdings as the safety order reads them (#71 r4 H2): its pin read once,
@@ -1137,6 +1180,12 @@ class KnotLedger {
    * What the members keep, values read now: their grants (each once), figure pins, retained input
    * and unions (`members`' spaces); and the figure pins in each lent owner.
    */
+  /** The members' pin sets of `space` (`sync`ed). */
+  setsOf(space: PinSpace): readonly PinSet[] {
+    const entry = this.#spaces.get(space);
+    return entry === undefined ? [] : [...entry.sets.values()];
+  }
+
   totals(): {
     used: number;
     loaned: number;
@@ -1232,6 +1281,8 @@ interface Request {
   readonly owner?: LentHoldings;
   /** The holder chain of holder growth (`holdsCredit`). */
   readonly chain?: HolderChain;
+  /** `NativeGrantGroupOptions.statementWaits`. */
+  readonly statementWaits?: true;
   /** `NativeGrantGroupOptions.onLeave`. */
   readonly onLeave?: () => void;
   /** Its signal aborted, outside the first attempt an `endsWaitOnly` admission gets. */
@@ -1777,6 +1828,8 @@ export class Governor implements MemoryGovernor {
     state: RoomState;
     blocked: Member[];
     jobsLeft: number;
+    /** The jobs never served, oldest first (`jobsLeft` of them). */
+    left: readonly Request[];
     /** Jobs whose owner's figure threw were refused here (`refuse`): `blocked` is stale. */
     refusedJobs: boolean;
   } {
@@ -1990,6 +2043,15 @@ export class Governor implements MemoryGovernor {
           owners.delete(key);
       }
     };
+    // What work parked on an outside caller keeps (`waitForCaller`), read once: its pins join
+    // their space's union under keys of their own, which no member's leaving removes; its grants
+    // count in `computeState`, beside everything else counted.
+    const parkedNow = this.#parkedReads();
+    for (const set of parkedNow.pins) {
+      let union = unions.get(set.space);
+      if (union === undefined) unions.set(set.space, (union = { members: new Map(), value: null }));
+      union.members.set({ ...PARKED_MEMBER }, set);
+    }
     for (const member of live) join(member);
     // Queued jobs' owners (each once, with any live member that is lent it).
     for (const owner of ownerOfJob.values()) {
@@ -2000,6 +2062,7 @@ export class Governor implements MemoryGovernor {
     }
     const entryOf = (owner: LentHoldings) => owners.get(ownerKey(owner));
     let jobsHeld: { used: number; loaned: number } | null = null;
+    let jobsGrants: Set<GrantImpl> | null = null;
     const state = (): RoomState => (stateCache ??= computeState());
     const computeState = (): RoomState => {
       let used = this.#staying + grantsUsed + plainPins + inputs,
@@ -2074,13 +2137,25 @@ export class Governor implements MemoryGovernor {
         for (const job of jobs)
           for (const { grant } of returnsOf.get(job) ?? [])
             if (open(grant) && !grantRefs.has(grant) && !lentGrants.has(grant)) held.add(grant);
+        jobsGrants = held;
         jobsHeld = { used: 0, loaned: 0 };
         for (const grant of held) {
           jobsHeld.used += Math.max(0, grant.held - (credited.get(grant) ?? 0));
           jobsHeld.loaned += grant.loan;
         }
       }
-      return { used: used + jobsHeld.used, loaned: loaned + jobsHeld.loaned, idle: 0 };
+      // What work parked on an outside caller holds stays (`waitForCaller`), each grant once
+      // beside everything counted above.
+      const parked = this.#callerHeld(
+        (grant) =>
+          grantRefs.has(grant) || lentGrants.has(grant) || (jobsGrants?.has(grant) ?? false),
+        parkedNow.grants,
+      );
+      return {
+        used: used + jobsHeld.used + parked.used,
+        loaned: loaned + jobsHeld.loaned + parked.loaned,
+        idle: 0,
+      };
     };
     // Members of each tier still live: a tier is reached once every tier above it is empty.
     const tiers = [0, 0, 0];
@@ -2112,7 +2187,8 @@ export class Governor implements MemoryGovernor {
             all = false;
             break;
           }
-      if (all && faultless()) return { state: full, blocked: [], jobsLeft: 0, refusedJobs: false };
+      if (all && faultless())
+        return { state: full, blocked: [], jobsLeft: 0, left: [], refusedJobs: false };
     }
     for (let moved = true; moved;) {
       moved = false;
@@ -2159,6 +2235,7 @@ export class Governor implements MemoryGovernor {
       state: state(),
       blocked: [...live],
       jobsLeft: jobs.size,
+      left: [...jobs],
       refusedJobs: false,
     };
     // An owner that broke the placement contract: the members keeping its grants are refused,
@@ -2263,6 +2340,97 @@ export class Governor implements MemoryGovernor {
   /** Grants that hold a registered lifetime holding (`registerPermanent`'s `grant`). */
   readonly #permanentGrants = new Set<GrantImpl>();
 
+  /** Work parked on an outside caller (`waitForCaller`): each registration's holdings. */
+  readonly #callerWaits = new Set<() => CallerHoldings>();
+
+  waitForCaller(holdings: () => CallerHoldings): () => void {
+    this.assertMutable();
+    // Its own function object: one callback registered twice is two parked works.
+    const entry = () => holdings();
+    this.#callerWaits.add(entry);
+    this.#progress++;
+    this.#drain();
+    return () => {
+      if (!this.#callerWaits.delete(entry)) return;
+      this.#progress++;
+      this.#drain();
+    };
+  }
+
+  /**
+   * What work parked on an outside caller holds, read once: its open grants of this governor
+   * (each once) and its snapshots' pin sets. Holdings that throw name nothing (they then count as
+   * finite, as before the work parked).
+   */
+  #parkedReads(): { readonly grants: Set<GrantImpl>; readonly pins: readonly PinSet[] } {
+    const grants = new Set<GrantImpl>();
+    const pins: PinSet[] = [];
+    for (const read of this.#callerWaits)
+      try {
+        const holdings = read();
+        const own: GrantImpl[] = [];
+        for (const grant of holdings.grants)
+          if (grant instanceof GrantImpl && grant.governor === this && !grant.closed)
+            own.push(grant);
+        const set = holdings.pins?.();
+        for (const grant of own) grants.add(grant);
+        if (set !== undefined) pins.push(set);
+      } catch {
+        // Names nothing.
+      }
+    return { grants, pins };
+  }
+
+  /** The parked works' open grants (`#parkedReads`). */
+  #callerGrants(): Set<GrantImpl> {
+    return this.#callerWaits.size === 0 ? new Set() : this.#parkedReads().grants;
+  }
+
+  /**
+   * What the parked works' grants hold (`waitForCaller`), each grant once, leaving out the grants
+   * `skip` says are counted already (a member's own, a lent owner's, a queued job's). Staying,
+   * beside `#staying`.
+   */
+  #callerHeld(
+    skip?: (grant: GrantImpl) => boolean,
+    grants: Set<GrantImpl> = this.#callerGrants(),
+  ): { used: number; loaned: number } {
+    let used = 0,
+      loaned = 0;
+    for (const grant of grants) {
+      if (skip?.(grant) === true) continue;
+      used += grant.held;
+      loaned += grant.loan;
+    }
+    return { used, loaned };
+  }
+
+  /**
+   * Each space's union over `sets` (the waiting statements' pins of it, as given) and the parked
+   * works' pins of it (`#parkedReads`): every space either names. Each held object once.
+   */
+  static #withParkedPins(
+    sets: ReadonlyMap<PinSpace, readonly PinSet[]>,
+    parked: readonly PinSet[],
+  ): Map<PinSpace, readonly PinSet[]> {
+    const out = new Map<PinSpace, readonly PinSet[]>(sets);
+    for (const set of parked) out.set(set.space, [...(out.get(set.space) ?? []), set]);
+    return out;
+  }
+
+  /**
+   * What work parked on an outside caller holds (`waitForCaller`): its grants, each once, and what
+   * its snapshots keep from release (each space's union of their pins). Observation only.
+   */
+  get callerHeldBytes(): number {
+    if (this.#callerWaits.size === 0) return 0;
+    const { grants, pins } = this.#parkedReads();
+    let total = this.#callerHeld(undefined, grants).used;
+    for (const [space, sets] of Governor.#withParkedPins(new Map(), pins))
+      total += unionValue(space, sets);
+    return total;
+  }
+
   /** `MemoryGovernor.progressStamp`: what the stall detector watches (`#watchStall`). */
   get progressStamp(): number {
     return this.#progress + this.activity;
@@ -2305,8 +2473,18 @@ export class Governor implements MemoryGovernor {
       return false;
     }
     const keeps = new Set<Grant>([...kept.grants, ...lent]);
+    // Work parked on an outside caller (a cursor whose client has not taken its frames) is not
+    // running: nothing here makes it go on (Astra High P1: an UPDATE inside a same-client cursor
+    // loop waited beside the cursor's grants until the abandoned-stream sweep, 45 s).
+    const parked = this.#callerGrants();
     for (const grant of this.#grants)
-      if (!grant.closed && grant.held > 0 && !keeps.has(grant) && !this.#permanentGrants.has(grant))
+      if (
+        !grant.closed &&
+        grant.held > 0 &&
+        !keeps.has(grant) &&
+        !this.#permanentGrants.has(grant) &&
+        !parked.has(grant)
+      )
         return false;
     for (const cache of this.#caches)
       try {
@@ -2405,6 +2583,16 @@ export class Governor implements MemoryGovernor {
       this.reserveBytes,
       members.length,
     ];
+    // Work parked on an outside caller: each grant by identity, with what it holds and lends, and
+    // each pin set by identity with its space's version (a space without one: never cached).
+    const parked = this.#parkedReads();
+    out.push(parked.grants.size, parked.pins.length);
+    for (const g of parked.grants) out.push(g.serial, g.held, g.loan);
+    for (const set of parked.pins) {
+      const version = set.space.version?.();
+      if (version === undefined) return null;
+      out.push(this.#inputId(set.space), this.#inputId(set), version);
+    }
     const grant = (g: Grant) => {
       const live = g instanceof GrantImpl && g.governor === this && !g.closed;
       out.push(
@@ -2529,6 +2717,25 @@ export class Governor implements MemoryGovernor {
     const totals = ledger.totals();
     let used = this.#staying + totals.used,
       loaned = totals.loaned;
+    // What work parked on an outside caller keeps (`waitForCaller`): its pins join their space's
+    // union (as `#bank` joins them), its grants count below.
+    const parkedNow = this.#parkedReads();
+    let unionValues: ReadonlyMap<PinSpace, number> = totals.unions;
+    if (parkedNow.pins.length > 0) {
+      const merged = new Map(totals.unions);
+      const bySpace = new Map<PinSpace, PinSet[]>();
+      for (const set of parkedNow.pins) {
+        let sets = bySpace.get(set.space);
+        if (sets === undefined) bySpace.set(set.space, (sets = []));
+        sets.push(set);
+      }
+      for (const [space, sets] of bySpace) {
+        const value = unionValue(space, [...ledger.setsOf(space), ...sets]);
+        used += value - (totals.unions.get(space) ?? 0);
+        merged.set(space, value);
+      }
+      unionValues = merged;
+    }
     // Owners in the order's order: the members' lent owners, then the queued jobs' owners.
     const owners = this.#allFitOwners;
     owners.clear();
@@ -2572,7 +2779,7 @@ export class Governor implements MemoryGovernor {
     this.#boundReads = reads;
     // Pins by identity lie in the owner of their space (the first counted), else in none.
     const unionIn = new Map<unknown, number>();
-    for (const [space, value] of totals.unions)
+    for (const [space, value] of unionValues)
       for (const [key, owner] of owners)
         if (owner.pins === space) {
           unionIn.set(key, (unionIn.get(key) ?? 0) + value);
@@ -2624,6 +2831,13 @@ export class Governor implements MemoryGovernor {
       used += grant.held;
       loaned += grant.loan;
     }
+    // What work parked on an outside caller holds stays, each grant once (as `#bank`).
+    const parked = this.#callerHeld(
+      (grant) => ledger.kept(grant) || lentGrants.has(grant) || held.has(grant),
+      parkedNow.grants,
+    );
+    used += parked.used;
+    loaned += parked.loaned;
     const state: RoomState = { used, loaned, idle: 0 };
     let now: RoomState | null = null;
     for (const { job, returns } of jobs) {
@@ -2710,6 +2924,10 @@ export class Governor implements MemoryGovernor {
     let refused = false;
     for (;;) {
       const members = this.#members();
+      if (this.#refuseBesideOutside(members)) {
+        refused = true;
+        continue;
+      }
       if (members.length === 0) {
         this.#ledger.clear();
         this.#allFitOwners.clear();
@@ -2815,8 +3033,12 @@ export class Governor implements MemoryGovernor {
       if (request === null || request === undefined) return refused;
       const queue = this.#queueOf(request);
       if (queue === null) return refused;
-      const available = Math.max(0, roomMost(this, state, request.includesProgress));
-      const pinned = this.pinnedCacheBytes;
+      // The room left beside what stays, unclamped: a negative room is a shortfall the external
+      // bytes must cover too before the request could fit (Neon High P3: clamped to 0, a request
+      // that cannot fit even once they go was named transient).
+      const rawRoom = roomMost(this, state, request.includesProgress);
+      const available = Math.max(0, rawRoom);
+      const pinned = this.pinnedCacheBytes + this.callerHeldBytes;
       this.#reject(
         queue,
         request,
@@ -2836,15 +3058,49 @@ export class Governor implements MemoryGovernor {
           // query's 5 MiB parameter ran once the live query closed).
           core.length > 1
             ? "knot"
-            : pinned > 0 && request.bytes <= available + pinned
+            : pinned > 0 && request.bytes <= rawRoom + pinned
               ? "external"
-              : this.permanentBytes > 0 && request.bytes <= available + pinned + this.permanentBytes
+              : this.permanentBytes > 0 && request.bytes <= rawRoom + pinned + this.permanentBytes
                 ? "lifetime"
                 : "own",
         ),
       );
       refused = true;
     }
+  }
+
+  /**
+   * `NativeGrantGroupOptions.statementWaits`: the oldest such job the safety order never serves
+   * (judged beside every waiting member, every finite holder released) that would fit without the
+   * memory held for outside events is refused, transient. A job that would not fit even without
+   * them is left as other owner work is. Read only while such a job waits beside such memory.
+   */
+  #refuseBesideOutside(members: readonly Member[]): boolean {
+    const candidate = (request: Request) =>
+      request.statementWaits === true &&
+      request.holdings === null &&
+      request.pending.size === 0 &&
+      request.reclaimTried;
+    if (!this.#holders.some(candidate)) return false;
+    const outside = this.pinnedCacheBytes + this.callerHeldBytes;
+    if (outside <= 0) return false;
+    const progress = this.#progress;
+    const { state, left } = this.#bank(members, false);
+    if (this.#progress !== progress) return false;
+    for (const job of left) {
+      if (!candidate(job)) continue;
+      const rawRoom = roomMost(this, state, job.includesProgress);
+      if (job.bytes > rawRoom + outside) continue;
+      const queue = this.#queueOf(job);
+      if (queue === null) continue;
+      this.#reject(
+        queue,
+        job,
+        this.#refusal(job.label, job.bytes, job.includesProgress, Math.max(0, rawRoom), "external"),
+      );
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -2930,13 +3186,22 @@ export class Governor implements MemoryGovernor {
         capacity,
         "needs memory other waiting statements keep: retry once they finish",
       );
-    if (cause === "external")
+    if (cause === "external") {
+      // Who keeps it: open live queries (a cache's pinned bytes), open cursors waiting for their
+      // caller (`waitForCaller`), or both.
+      const live = this.pinnedCacheBytes > 0,
+        cursors = this.callerHeldBytes > 0;
       return new MemoryAdmissionError(
         label,
         bytes,
         capacity,
-        "needs memory open live queries keep: close unused live queries, or retry once they close",
+        cursors && !live
+          ? "needs memory open cursors keep while they wait for their caller to read: read or close them, or retry once they finish"
+          : cursors
+            ? "needs memory open live queries and cursors waiting for their caller keep: close unused live queries, read or close open cursors, or retry once they finish"
+            : "needs memory open live queries keep: close unused live queries, or retry once they close",
       );
+    }
     return deterministicAdmissionError(
       label,
       bytes,
@@ -3474,6 +3739,14 @@ export class Governor implements MemoryGovernor {
         if (set === undefined) entry.pins += pinned;
       }
     }
+    // What work parked on an outside caller keeps (`waitForCaller`): its pins join their space's
+    // union, its grants count below.
+    const parkedNow = this.#parkedReads();
+    for (const set of parkedNow.pins) {
+      let sets = unions.get(set.space);
+      if (sets === undefined) unions.set(set.space, (sets = []));
+      sets.push(set);
+    }
     const unionOf = new Map<PinSpace, number>();
     for (const [space, sets] of unions) {
       const value = unionValue(space, sets);
@@ -3494,6 +3767,10 @@ export class Governor implements MemoryGovernor {
       used += grant.held;
       loaned += grant.loan;
     }
+    // What work parked on an outside caller holds stays (never too little).
+    const parked = this.#callerHeld((grant) => grants.has(grant), parkedNow.grants);
+    used += parked.used;
+    loaned += parked.loaned;
     return (
       roomShortfall(this, { used, loaned, idle: 0 }, request.bytes, request.includesProgress) > 0
     );
@@ -3975,6 +4252,7 @@ export class Governor implements MemoryGovernor {
         ...(options.returns === undefined ? {} : { returns: options.returns }),
         ...(options.owner === undefined ? {} : { owner: options.owner }),
         ...(options.holdsCredit === undefined ? {} : { chain: options.holdsCredit }),
+        ...(options.statementWaits === true ? { statementWaits: true } : {}),
         ...(options.onLeave === undefined ? {} : { onLeave: options.onLeave }),
       },
       signal,
