@@ -47,7 +47,7 @@ In-memory deletion marks are held in a table of 16-byte slots that is at most th
 Pass an `AbortSignal` to any `query()`, `execute()`, `cursor()`, `transaction()`, or batch write call:
 
 ```ts
-import { CancelledError } from "@minnowdb/core/client";
+import { classifyError } from "@minnowdb/core/client";
 
 const ac = new AbortController();
 setTimeout(() => ac.abort(), 5_000);
@@ -58,13 +58,14 @@ try {
   });
   console.log(res.rowCount);
 } catch (error) {
-  if (error instanceof CancelledError) {
+  if (classifyError(error).kind === "cancelled") {
     console.log("Query timed out");
   }
 }
 ```
 
 - Aborting stops execution cooperatively on the worker (SQLSTATE `57014`) and returns its memory immediately.
+- A confirmed cancellation rejects with the signal's own `reason` (by default a `DOMException` named `AbortError`; `AbortSignal.timeout()` gives a `TimeoutError`), not with `CancelledError`. `classifyError(error).kind` is `"cancelled"` for all of them.
 - If a write already reached its commit point before the cancel arrived, the promise resolves cleanly instead of pretending the commit didn't happen.
 
 ## Inspecting live memory usage

@@ -12,17 +12,17 @@
  * sibling release this package was built against and a ceiling at the next shared major, so npm
  * refuses an incompatible engine version on its own.
  *
- *   npm run version:check                      verify the workspace agrees with itself
- *   npm run version:set -- minor @minnowdb/core  move one package inside the shared major
- *   npm run version:set -- 0.1.1 @minnowdb/kysely
- *   npm run version:set -- major               move every package to the next major, together
+ *   pnpm run version:check                      verify the workspace agrees with itself
+ *   pnpm run version:set -- minor @minnowdb/core  move one package inside the shared major
+ *   pnpm run version:set -- 0.1.1 @minnowdb/kysely
+ *   pnpm run version:set -- major               move every package to the next major, together
  *
  * The private packages — the repository root and the docs site — mirror `@minnowdb/core`, which
  * is the version the site documents.
  *
- * None of this describes the data the engine writes. The on-disk encoding carries its own
- * `BLOCK_FORMAT_VERSION`, which moves on its own schedule and is what the fixtures in
- * packages/core/format-fixtures/ are keyed to.
+ * None of this describes the data the engine writes. Stored formats carry their own versions
+ * (`DURABLE_FORMATS` in packages/core/src/next/durable-format.ts), which move on their own
+ * schedule; the frozen fixtures in packages/core/format-fixtures/ are keyed to those.
  */
 import { assertR6ReleaseReady } from "./lib/r6-acceptance.mts";
 import {

@@ -81,26 +81,44 @@ describe("minnow benchmark driver lifecycle", () => {
 
   it("forwards dataset durability to the IndexedDB backend via chooseBackend", async () => {
     vi.resetModules();
+    // A functioning backend, so the session opens for real: any failure on the way (a bad
+    // argument, a broken open, a driver regression) fails this test instead of being swallowed.
+    const { MemoryBackend: FreshMemoryBackend } = await import("@minnowdb/core/storage/memory");
+    const backend = new FreshMemoryBackend();
     const chooseBackend = vi.fn(() =>
-      Promise.resolve({ kind: "indexeddb" as const, backend: {}, opfsRefused: null }),
+      Promise.resolve({ kind: "indexeddb" as const, backend, opfsRefused: null }),
     );
     vi.doMock("@minnowdb/core/storage/auto", () => ({
       chooseBackend,
       deleteDatabase: vi.fn(),
     }));
-    vi.stubGlobal("navigator", { locks: {} });
-    vi.stubGlobal("indexedDB", {});
+    const locks = {};
+    const indexedDB = {};
+    vi.stubGlobal("navigator", { locks });
+    vi.stubGlobal("indexedDB", indexedDB);
     try {
       const { minnowDriver } = await import("./engines/minnow");
-      await minnowDriver
-        .openSession({ id: "durability-check", durability: "relaxed" } as never)
-        .catch(() => undefined);
-      expect(chooseBackend).toHaveBeenCalledWith(
-        "mdb-v1-minnow-durability-check",
-        expect.anything(),
-        undefined,
-        { indexeddb: { durability: "relaxed" } },
-      );
+      const session = await minnowDriver.openSession({
+        ...makeRecord("none"),
+        id: "durability-check",
+        durability: "relaxed",
+      });
+      try {
+        expect(session.engine).toBe("minnow");
+        expect(chooseBackend).toHaveBeenCalledTimes(1);
+        expect(chooseBackend).toHaveBeenCalledWith(
+          "mdb-v1-minnow-durability-check",
+          { navigator: { locks }, indexedDB },
+          undefined,
+          { indexeddb: { durability: "relaxed" } },
+        );
+        // The session runs on the backend chooseBackend returned.
+        const statement = await session.prepare("SELECT 1 AS one");
+        expect(statement.plan?.length).toBeGreaterThan(0);
+        expect(await statement.execute()).toEqual([{ one: 1 }]);
+      } finally {
+        await session.close();
+      }
     } finally {
       vi.doUnmock("@minnowdb/core/storage/auto");
       vi.unstubAllGlobals();

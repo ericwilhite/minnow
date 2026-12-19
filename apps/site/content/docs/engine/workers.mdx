@@ -24,16 +24,21 @@ See [Installation](/docs/installation#standard-browser-setup-recommended) for th
 
 Inspect `db.status` at any time:
 
-| Status           | Meaning                                                                                              |
-| ---------------- | ---------------------------------------------------------------------------------------------------- |
-| `"connecting"`   | Discovering an existing owner or booting a new owner worker.                                         |
-| `"ready"`        | Connected and serving queries.                                                                       |
-| `"reconnecting"` | Previous owner stepped down or crashed; automatically moving to a new owner.                         |
-| `"unresponsive"` | No owner responded within `unresponsiveAfterMs`; in-flight reads fail with `OwnerUnresponsiveError`. |
-| `"superseded"`   | Another tab opened the database with a newer build/protocol version.                                 |
-| `"closed"`       | `db.close()` was called.                                                                             |
+| Status           | Meaning                                                                                                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"connecting"`   | Discovering an existing owner or booting a new owner worker.                                                                                                       |
+| `"ready"`        | Connected and serving queries.                                                                                                                                     |
+| `"reconnecting"` | Previous owner stepped down or crashed; automatically moving to a new owner.                                                                                       |
+| `"unresponsive"` | No owner responded within `unresponsiveAfterMs`; reads and unsent requests fail with `OwnerUnreachableError`; writes already sent fail with `OutcomeUnknownError`. |
+| `"superseded"`   | Another tab runs a build whose protocol range no longer overlaps this one; this tab must reload.                                                                   |
+| `"closed"`       | `db.close()` was called.                                                                                                                                           |
 
-If a user leaves an old tab open after you deploy a new version of your app, pass `build` in your connection options and listen for `"superseded"` (or prompt the user to reload).
+Each build speaks a range of wire protocol versions, `[minProtocol, maxProtocol]`. When a client connects, it and the owner negotiate the highest version both ranges hold, so tabs running different builds of your app keep sharing one database while their ranges overlap. A deploy only supersedes a tab when the ranges no longer overlap:
+
+- A newer build whose oldest version is newer than the owner's newest asks the older owner to step aside, and then hosts the database itself. The older owner's tabs become `"superseded"`.
+- An older build whose newest version is older than the owner's oldest is `"superseded"` at once.
+
+A superseded tab cannot reach the database again until it reloads. If a user may leave an old tab open after you deploy, listen for `"superseded"` and reload the page or prompt the user to. Pass `build` in your connection options to label which build of your app each tab runs.
 
 ## Single-tab / no-broker mode
 

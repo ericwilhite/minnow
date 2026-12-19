@@ -61,7 +61,10 @@ import {
 
 installOwnerWorker(
   self as unknown as OwnerWorkerScope,
-  async (database) => (await chooseBackend(database, globalThis)).backend,
+  // Forward `options`: it carries settings such as `indexeddb: { durability: "relaxed" }`
+  // from the client to the IndexedDB fallback.
+  async (database, options) =>
+    (await chooseBackend(database, globalThis, undefined, options)).backend,
   {},
   { locks: navigator.locks },
 );

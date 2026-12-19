@@ -62,8 +62,12 @@ for the semver and stored-format compatibility policy.
   file the package does not ship, so projects compile with `skipLibCheck: false`.
 - **Wire & broker protocol negotiation (`@minnowdb/core`):** Owner handshakes (`Hello`/`Welcome`)
   now negotiate `[minProtocol, maxProtocol]` ranges and capability sets rather than requiring exact
-  version equality, and SharedWorker brokers version all messages and reply immediately with
-  `versionMismatch` on protocol mismatches instead of silently dropping frames until timeout.
+  version equality; an owner refuses a client (`reason: "version"`) only when the two ranges share
+  no version, and only then does a newer build supersede an older one. Every request a page or
+  owner sends to the SharedWorker broker now carries a broker format version `v`. The broker
+  answers a request with no `v`, or one outside its supported range, at once with
+  `versionMismatch` (naming that range) instead of dropping it until the caller times out. The
+  broker's other replies are not versioned.
 - **Companion peer dependencies & slimmer packages (`@minnowdb/core`, `@minnowdb/kysely`,
   `@minnowdb/react`, `@minnowdb/export`, `@minnowdb/devtools`):** All companion packages now declare
   `@minnowdb/core` as a peer dependency so apps never pull duplicate core copies. Packing prunes
@@ -85,13 +89,25 @@ for the semver and stored-format compatibility policy.
   - Newer or incompatible OPFS/IndexedDB formats (including future `MNLH` log headers, future
     fences, future stores with additional files, unsupported required catalog features, and
     unsupported encodings) now consistently refuse as `instanceof DurableFormatError` (including
-    across the worker boundary) rather than `StoreCorruptionError`.
+    across the worker boundary) rather than `StoreCorruptionError`. `UnsupportedCatalogError`
+    (`MINNOW_CATALOG_UNSUPPORTED`) and `UnsupportedEncodingError` (`MINNOW_UNSUPPORTED_ENCODING`)
+    are subclasses of `DurableFormatError` and keep their exact class both in-process and across
+    the worker boundary.
   - Added `kind: "unsupported-format"` to `classifyError()`'s `ErrorKind` union for
     `DurableFormatError` (and its catalog/encoding refusals) and `SnapshotVersionError` (distinct
     from `"corruption"`, so reset-on-corruption flows never wipe a healthy database written by a
     newer build).
-  - Added the barrier-first automatic format upgrade runner and frozen 1.0 OPFS, IndexedDB, and
-    portable snapshot compatibility fixtures.
+  - Added the barrier-first automatic format upgrade runner (`runFormatUpgrade`), which opening a
+    database runs before it serves anything, and frozen 1.0 OPFS, IndexedDB, and portable snapshot
+    compatibility fixtures.
+- **64 MiB single-value limit (`@minnowdb/core`):** writing one value larger than 64 MiB
+  (67,108,864 bytes) now fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE
+  `54000`) before anything is stored. See [data types](/docs/sql/ddl#data-types--javascript-mapping).
+- **Snapshot restore in devtools (`@minnowdb/devtools`):** the restore control reads a picked
+  file with core's `readSnapshotSummary` instead of its own parser. A snapshot written by a newer
+  Minnow now shows a specific "written by a newer Minnow" message (`SnapshotVersionError`)
+  instead of being reported as an invalid file; a damaged file is still refused as damaged. Both
+  are refused before the confirmation dialog.
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before. Callers matching `StoreCorruptionError` or `kind === "corruption"` on future-format
   stores will now observe `DurableFormatError` and `kind === "unsupported-format"`.
