@@ -582,7 +582,6 @@ function classifyDirect(
     };
   }
 
-  // 5. Corruption and unsupported stored formats.
   // 5. Unsupported format (newer/incompatible database or snapshot) vs. corruption.
   if (
     matchIdentity(

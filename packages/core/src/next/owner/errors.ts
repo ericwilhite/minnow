@@ -597,6 +597,8 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["LogCorruptionError", LogCorruptionError],
   ["ManifestCorruptionError", ManifestCorruptionError],
   ["DurableFormatError", DurableFormatError],
+  ["UnsupportedCatalogError", DurableFormatError],
+  ["UnsupportedEncodingError", DurableFormatError],
   ["LegacyDataError", LegacyDataError],
   ["DatabaseIdentityExhaustedError", DatabaseIdentityExhaustedError],
   ["MemoryAdmissionError", MemoryAdmissionError],

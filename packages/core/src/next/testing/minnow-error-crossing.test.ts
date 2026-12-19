@@ -190,8 +190,6 @@ const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
   "TranslationReentryError",
   "UnindexableTypeError",
   "UnknownTableError",
-  "UnsupportedCatalogError",
-  "UnsupportedEncodingError",
   "UnsupportedPageLayoutError",
   "Utf8CapacityError",
   "ValueNotLoadedError",

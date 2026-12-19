@@ -7,6 +7,7 @@
  * requests via `ProtocolClient.giveUp()` instead of waiting for `unresponsiveAfterMs`.
  */
 import { describe, expect, it } from "vitest";
+import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner, type OwnerHandle } from "../owner/connector.js";
@@ -118,6 +119,12 @@ describe("terminal owner startup error propagation", () => {
       make: () => new DurableFormatError("Unsupported future root format"),
       ctor: DurableFormatError,
       code: "MINNOW_FORMAT_UNSUPPORTED",
+    },
+    {
+      label: "UnsupportedCatalogError (rehydrates as DurableFormatError)",
+      make: () => new UnsupportedCatalogError("future-catalog-feature"),
+      ctor: DurableFormatError,
+      code: "MINNOW_CATALOG_UNSUPPORTED",
     },
   ])(
     "workerOwner rehydrates $label on minnow:failed, terminates worker, and resolves stopped",

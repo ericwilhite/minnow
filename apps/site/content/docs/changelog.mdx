@@ -76,20 +76,20 @@ for the semver and stored-format compatibility policy.
 - **Mobile-friendly defaults & storage startup speed (`@minnowdb/core`):** Default
   `memoryLimitBytes` now scales with `navigator.deviceMemory` (`64 MiB` on `≤ 2 GB` devices,
   `128 MiB` on `≤ 4 GB`, `256 MiB` otherwise). In-process writes avoid a duplicate buffer copy,
-  OPFS opens read headers and open sync handles in parallel (cutting reopen Blob reads from 18 to
-  5), and cooperative sort/window deadline checks are amortized for faster large sorts.
+  OPFS opens read headers in a single pass and open all nine sync handles in parallel, and
+  cooperative sort/window deadline checks are amortized for faster large sorts.
 - **1.0 stored-format refusal & snapshot version errors (`@minnowdb/core`):**
   - Added `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`) for portable snapshots written by a
     newer incompatible Minnow build (exported from `@minnowdb/core`, `@minnowdb/core/client`, and
     `@minnowdb/core/snapshots`).
   - Newer or incompatible OPFS/IndexedDB formats (including future `MNLH` log headers, future
-    fences, and future stores with additional files) now consistently refuse with
-    `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) rather than `StoreCorruptionError`, and
-    `UnsupportedCatalogError` now extends `DurableFormatError`.
+    fences, future stores with additional files, unsupported required catalog features, and
+    unsupported encodings) now consistently refuse as `instanceof DurableFormatError` (including
+    across the worker boundary) rather than `StoreCorruptionError`.
   - Added `kind: "unsupported-format"` to `classifyError()`'s `ErrorKind` union for
-    `DurableFormatError`, `UnsupportedCatalogError`, and `SnapshotVersionError` (distinct from
-    `"corruption"`, so reset-on-corruption flows never wipe a healthy database written by a newer
-    build).
+    `DurableFormatError` (and its catalog/encoding refusals) and `SnapshotVersionError` (distinct
+    from `"corruption"`, so reset-on-corruption flows never wipe a healthy database written by a
+    newer build).
   - Added the barrier-first automatic format upgrade runner and frozen 1.0 OPFS, IndexedDB, and
     portable snapshot compatibility fixtures.
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open

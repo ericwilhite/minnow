@@ -341,10 +341,19 @@ describe("1.0 classifyError()", () => {
       });
     }
     // Newer/unsupported stored formats are never classified as corruption, so apps that wipe
-    // corrupt databases do not destroy a healthy store written by a newer build.
+    // corrupt databases do not destroy a healthy store written by a newer build (in-process and
+    // across the worker port alike).
+    const wiredCatalog = wireRoundTrip(new UnsupportedCatalogError("v2-feature"));
+    expect(wiredCatalog).toBeInstanceOf(DurableFormatError);
+    expect(wiredCatalog).toMatchObject({
+      name: "UnsupportedCatalogError",
+      code: "MINNOW_CATALOG_UNSUPPORTED",
+      feature: "v2-feature",
+    });
     for (const err of [
       new DurableFormatError("unsupported version"),
       new UnsupportedCatalogError("v2-feature"),
+      wiredCatalog,
     ]) {
       expect(err).toBeInstanceOf(DurableFormatError);
       expect(classifyError(err), err.name).toEqual({
