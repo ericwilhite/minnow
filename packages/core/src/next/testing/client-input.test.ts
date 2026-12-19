@@ -1182,6 +1182,192 @@ describe("writeColumns client-side columnar packing", () => {
     },
   );
 
+  // A columnar write's validity mask is repacked by the client and never reaches the capture
+  // clone, so the client refuses shared memory there itself. It must check the very views it
+  // encodes: a getter or an inherited property is read once, and what that read returned is
+  // both checked and encoded, so a getter cannot hand the check one buffer and the encoder another.
+  it("refuses SharedArrayBuffer views a getter or a prototype supplies, reading each once", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const refusal = /does not accept SharedArrayBuffer/u;
+    const ids = Int32Array.of(1, 2, 3);
+    const privateMask = () => Uint8Array.of(0b101);
+    const sharedMask = () => new Uint8Array(new SharedArrayBuffer(4), 1, 1).fill(0xff);
+    const sharedInts = () => {
+      const view = new Int32Array(new SharedArrayBuffer(16), 4, 3);
+      view.set([1, 2, 3]);
+      return view;
+    };
+    const sharedBytes = () => new Uint8Array(new SharedArrayBuffer(8), 2, 4).fill(7);
+    /** Each getter counts its reads: the client may read a property once and no more. */
+    const reads = new Map<string, number>();
+    const getter = (label: string, ...results: Array<() => unknown>) => ({
+      enumerable: true,
+      configurable: true,
+      get() {
+        const count = reads.get(label) ?? 0;
+        reads.set(label, count + 1);
+        return (results[Math.min(count, results.length - 1)] ?? (() => undefined))();
+      },
+    });
+    const withGetter = (
+      base: object,
+      key: string,
+      label: string,
+      ...results: Array<() => unknown>
+    ) => Object.defineProperty(base, key, getter(label, ...results));
+    const n = COLUMNAR_PACK_THRESHOLD + 8;
+    try {
+      await db.execute("CREATE TABLE sab_g (id INT PRIMARY KEY, n INT, b TEXT)");
+      const refused: ReadonlyArray<readonly [string, () => unknown]> = [
+        // The validity mask, the path the capture clone never sees.
+        [
+          "a validity getter",
+          () => ({
+            columns: { id: ids, n: withGetter({ values: ids }, "validity", "v1", sharedMask) },
+          }),
+        ],
+        [
+          "a validity getter shared on its first read, private after",
+          () => ({
+            columns: {
+              id: ids,
+              n: withGetter({ values: ids }, "validity", "v2", sharedMask, privateMask),
+            },
+          }),
+        ],
+        [
+          "an inherited validity",
+          () => ({
+            columns: {
+              id: ids,
+              n: Object.assign(Object.create({ validity: sharedMask() }) as object, {
+                values: ids,
+              }),
+            },
+          }),
+        ],
+        // The values beside it, and a column that is a buffer itself.
+        [
+          "a values getter",
+          () => ({
+            columns: {
+              id: ids,
+              n: withGetter({ validity: privateMask() }, "values", "v3", sharedInts),
+            },
+          }),
+        ],
+        [
+          "a values getter shared on its first read, private after",
+          () => ({
+            columns: {
+              id: ids,
+              n: withGetter({ validity: privateMask() }, "values", "v4", sharedInts, () => ids),
+            },
+          }),
+        ],
+        [
+          "inherited values",
+          () => ({
+            columns: {
+              id: ids,
+              n: Object.assign(Object.create({ values: sharedInts() }) as object, {
+                validity: privateMask(),
+              }),
+            },
+          }),
+        ],
+        [
+          "inherited byte values",
+          () => ({
+            columns: {
+              id: ids,
+              n: Object.assign(Object.create({ values: sharedBytes() }) as object, {
+                validity: privateMask(),
+              }),
+            },
+          }),
+        ],
+        ["a column getter", () => ({ columns: withGetter({ id: ids }, "n", "v5", sharedInts) })],
+        [
+          "a byte column getter",
+          () => ({ columns: withGetter({ id: ids }, "n", "v6", sharedBytes) }),
+        ],
+        [
+          "a columns getter",
+          () => withGetter({}, "columns", "v7", () => ({ id: ids, n: sharedInts() })),
+        ],
+        [
+          "inherited columns",
+          (): object =>
+            Object.create({
+              columns: { id: ids, n: { values: ids, validity: sharedMask() } },
+            }) as object,
+        ],
+        // Row objects: cells are captured as read, and the capture clone refuses them.
+        ["a row cell getter", () => [withGetter({ id: 1 }, "b", "v8", sharedBytes)]],
+        [
+          "a row cell getter shared on its first read, private after",
+          () => [withGetter({ id: 1 }, "b", "v9", sharedBytes, () => "private")],
+        ],
+        [
+          "a packed batch's row cell getter",
+          () =>
+            Array.from({ length: n }, (_, i) =>
+              withGetter({ id: 1 + i }, "b", `p${String(i)}`, sharedBytes),
+            ),
+        ],
+      ];
+      for (const [label, input] of refused) {
+        let failure: unknown = null;
+        try {
+          await db.insert("sab_g", input() as never);
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, label).toBeInstanceOf(TypeError);
+        expect((failure as Error).message, label).toMatch(refusal);
+      }
+      for (const [label, count] of reads) {
+        if (!label.startsWith("p")) expect(count, `reads of ${label}`).toBe(1);
+      }
+      expect((await db.query("SELECT COUNT(*) AS c FROM sab_g")).rows()).toEqual([{ c: 0 }]);
+
+      // Private on its one read, shared on any later one: the client reads it once and writes
+      // what that read returned. A second read (a check, then an encode) would see shared memory.
+      reads.clear();
+      await db.insert("sab_g", {
+        columns: {
+          id: ids,
+          n: withGetter(
+            withGetter({}, "values", "values", () => ids, sharedInts),
+            "validity",
+            "validity",
+            privateMask,
+            sharedMask,
+          ) as { values: Int32Array; validity: Uint8Array },
+        },
+      });
+      await db.insert("sab_g", [
+        withGetter({ id: 4 }, "b", "cell", () => "private", sharedBytes),
+      ] as never);
+      expect([...reads]).toEqual([
+        ["values", 1],
+        ["validity", 1],
+        ["cell", 1],
+      ]);
+      expect((await db.query("SELECT id, n, b FROM sab_g ORDER BY id")).rows()).toEqual([
+        { id: 1, n: 1, b: null },
+        { id: 2, n: null, b: null },
+        { id: 3, n: 3, b: null },
+        { id: 4, n: null, b: "private" },
+      ]);
+    } finally {
+      await db.close();
+      await owner.close();
+    }
+  });
+
   it("never queues SharedArrayBuffer input for a resend after a reconnect", async () => {
     const owner = await publicOwner();
     const local = createLocalChannel();

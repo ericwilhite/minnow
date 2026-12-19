@@ -65,7 +65,7 @@ import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
 import type { WireInputColumn } from "./frame.js";
-import { localClone, refuseSharedView } from "./local-clone.js";
+import { localClone } from "./local-clone.js";
 import {
   DEFAULT_RESULT_WINDOW_BYTES,
   type WireUpsertConflictWhere,
@@ -300,30 +300,6 @@ function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer
   return [...buffers];
 }
 
-/** A data property's value, without running a getter (`writeColumns` reads each getter once). */
-function dataValue(target: unknown, key: string): unknown {
-  if (typeof target !== "object" || target === null) return undefined;
-  const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
-}
-
-/**
- * Shared memory is refused at capture on every path (local-clone.ts). A columnar write's typed
- * columns reach `localClone` as they are, but its validity masks are read and repacked by
- * `writeColumns` first, so its buffers are checked here: refused alike, never silently copied.
- */
-function refuseSharedColumns(rows: WriteInput): void {
-  if (Array.isArray(rows)) return;
-  const columns = dataValue(rows, "columns");
-  if (typeof columns !== "object" || columns === null) return;
-  for (const name of Object.keys(columns)) {
-    const column = dataValue(columns, name);
-    refuseSharedView(column);
-    refuseSharedView(dataValue(column, "values"));
-    refuseSharedView(dataValue(column, "validity"));
-  }
-}
-
 class ClientSql implements SqlExecutor {
   constructor(
     protected readonly shared: Shared,
@@ -509,7 +485,7 @@ class ClientSql implements SqlExecutor {
       op === "upsert" && options.conflictWhere !== undefined
         ? normalizeConflictWhere(options.conflictWhere)
         : undefined;
-    refuseSharedColumns(rows);
+    // Refuses shared memory in what it reads, each property once (client-input.ts).
     const prepared = writeColumns(rows);
     const rawBody = {
       t: "write" as const,

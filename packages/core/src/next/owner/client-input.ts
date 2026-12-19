@@ -1,7 +1,8 @@
 /** Input shape conversion only. SQL types are bound and validated by the owner. */
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
-import type { WriteInput, ColumnarInput, Param } from "./api.js";
+import type { WriteInput, ColumnarInput, Param, ValidityBytes } from "./api.js";
 import type { WireInputColumn } from "./frame.js";
+import { refuseSharedView } from "./local-clone.js";
 
 /** Row count at or above which plain row-object and plain columnar batches pack homogeneous columns into typed buffers. */
 export const COLUMNAR_PACK_THRESHOLD = 64;
@@ -1558,19 +1559,39 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
     return { names, rowCount, columns, transfer: [] };
   }
 
+  // Every property of the caller's columnar input is read exactly once, here, and only the values
+  // read are checked and encoded: a getter or an inherited property cannot pass one buffer to the
+  // checks and another to the encoder. Shared memory is refused in what was read, as every capture
+  // path refuses it (local-clone.ts): the validity mask is repacked below and never reaches
+  // `localClone`, so its check must be here, on the very view the repack reads.
   const columns = (input as ColumnarInput).columns;
   const names = Object.keys(columns);
+  type ReadColumn =
+    | { readonly array: readonly Param[] }
+    | {
+        readonly array: null;
+        readonly values: Float64Array | Int32Array | BigInt64Array;
+        readonly mask: ValidityBytes | null;
+      };
+  const read: ReadColumn[] = [];
   let rowCount: number | null = null;
   for (const name of names) {
-    const column = columns[name];
+    const column: unknown = columns[name];
     if (column === undefined) throw new TypeError("Missing input column");
+    refuseSharedView(column);
     if (Array.isArray(column)) {
       rowCount ??= column.length;
       if (rowCount !== column.length) throw new TypeError("Input columns have different lengths");
+      read.push({ array: column as readonly Param[] });
       continue;
     }
-    const typed = column as Exclude<typeof column, readonly Param[]>;
-    const values = "validity" in typed ? typed.values : typed;
+    if (typeof column !== "object" || column === null)
+      throw new TypeError("Unsupported column input");
+    const nullable = !ArrayBuffer.isView(column) && "validity" in column;
+    const values: unknown = nullable ? (column as { values?: unknown }).values : column;
+    const mask: unknown = nullable ? (column as { validity?: unknown }).validity : null;
+    refuseSharedView(values);
+    refuseSharedView(mask);
     if (!(
       values instanceof Float64Array ||
       values instanceof Int32Array ||
@@ -1580,28 +1601,25 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
     }
     rowCount ??= values.length;
     if (rowCount !== values.length) throw new TypeError("Input columns have different lengths");
-    const mask = "validity" in typed ? typed.validity : null;
-    if (mask !== null && mask.length < Math.ceil(values.length / 8)) {
+    const validity = mask as ValidityBytes | null;
+    if (validity !== null && validity.length < Math.ceil(values.length / 8)) {
       throw new TypeError("Input validity is too short");
     }
+    read.push({ array: null, values, mask: validity });
   }
 
   const resolvedRowCount = rowCount ?? 0;
   const encoded: WireInputColumn[] = [];
-  for (const name of names) {
-    const column = columns[name];
-    if (column === undefined) throw new TypeError("Missing input column");
-    if (Array.isArray(column)) {
+  for (const column of read) {
+    if (column.array !== null) {
       encoded.push(
         resolvedRowCount >= COLUMNAR_PACK_THRESHOLD
-          ? packArrayColumn(column, transferSet)
-          : { kind: "values", values: column },
+          ? packArrayColumn(column.array, transferSet)
+          : { kind: "values", values: column.array },
       );
       continue;
     }
-    const typed = column as Exclude<typeof column, readonly Param[]>;
-    const values = "validity" in typed ? typed.values : typed;
-    const mask = "validity" in typed ? typed.validity : null;
+    const { values, mask } = column;
     let validity: Uint32Array | null = null;
     if (mask !== null) {
       validity = new Uint32Array(Math.ceil(values.length / 32));
