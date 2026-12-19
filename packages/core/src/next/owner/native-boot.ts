@@ -12,7 +12,12 @@ import {
 } from "../storage/contract.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import {
+  returnIdleOnReclaim,
+  type Grant,
+  type MemoryGovernor,
+  type WaitingHoldings,
+} from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
 import { openBackendSession } from "../storage/session-accounting.js";
@@ -486,6 +491,7 @@ async function openResources(
       ...(kept.length === 0 ? {} : { holdings: () => ({ grants: kept }) }),
       ...waitOnly(signal),
     });
+    returnIdleOnReclaim(startup);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
       walk: reachableExtents(),
@@ -519,6 +525,7 @@ async function openResources(
       spillable: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
+    returnIdleOnReclaim(startup);
     // Exact startup allocations grow this grant synchronously; lifetime roots/cache transfer
     // their charges to native handles before ready. There is no hardcoded 8 MiB test reserve.
     space = await openExtentSpace(session, {
@@ -582,7 +589,11 @@ async function openResources(
       const control = scratchControl;
       openedPath.retainOwnerHoldings(() => control.held);
       // Held for the owner's lifetime, never released on a reclaim request: permanent.
-      unregisterScratch = governor.registerPermanent(() => control.held, "native scratch control");
+      unregisterScratch = governor.registerPermanent(
+        () => control.held,
+        "native scratch control",
+        control,
+      );
     }
     // Native recovery must finish before old temporary ownership is swept.
     await spill.sweep();

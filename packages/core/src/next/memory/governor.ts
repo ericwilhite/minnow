@@ -105,6 +105,23 @@ export interface HolderChain {
   close(): void;
 }
 
+/**
+ * Makes a spillable budget grant return all its idle credit when the governor asks it to reclaim.
+ * For a storage space's structural budget (`OpenSpaceOptions.budget`: its startup reads, audits
+ * and the transfers they make), which keeps the credit its work grew it by after that work frees
+ * it, until its next charge grows it again. The governor counts a spillable grant's credit as
+ * finite (it asks it back when a request does not fit), but this one had no reclaim callback, so
+ * the ask returned nothing: after `checkIntegrity` its 76,731 B of idle credit were counted as
+ * coming back, a bulk UPDATE's write path row read clamped its ask to them and waited forever
+ * beside its own writer (60 rows of 5 MiB at the default cap). Its next charge grows it again.
+ */
+export function returnIdleOnReclaim(grant: Grant): void {
+  grant.onReclaimRequest(() => {
+    const idle = grant.held - grant.allocated - grant.loaned;
+    if (idle > 0) grant.release(idle);
+  });
+}
+
 /** Opens an owner holder chain on `governor`, which must check holder chains (a `Governor`). */
 export function holderChain(governor: MemoryGovernor, label: string): HolderChain {
   if (governor.openHolderChain === undefined)
@@ -306,7 +323,24 @@ export interface MemoryGovernor {
    * registrations change. `label` names the holding in a stall report. Returns the
    * unregistration. Optional for wrapping governors.
    */
-  registerPermanent?(bytes: () => number, label?: string): () => void;
+  registerPermanent?(bytes: () => number, label?: string, grant?: Grant): () => void;
+  /**
+   * Whether nothing this governor knows of could still free memory for the request queued with
+   * `holdings` (that very callback) beside what it keeps: no other queued work, no reclaim of its
+   * own still pending, no open grant outside what it keeps (its own and its lent owner's) and the
+   * registered lifetime grants holds credit, and no cache has evictable bytes. Read only. What
+   * stays outside then is held by nothing running here (a cache an external client keeps, a
+   * snapshot an idle transaction keeps): only an event from outside the governor frees it. The
+   * caller decides what to do about it (a statement holding the writer turn: `WritePathImpl`'s
+   * no-progress backstop). Optional for wrapping governors.
+   */
+  quiescentBeside?(holdings: () => WaitingHoldings): boolean;
+  /**
+   * A number that changes whenever the governor makes progress: credit taken or returned, a
+   * request queued, served or withdrawn, or any grant allocated, freed or moved (what the test
+   * builds' stall detector watches, `Governor.stallAfterMs`). Optional for wrapping governors.
+   */
+  readonly progressStamp?: number;
   /**
    * Registers a holder chain (`HolderChain`): at most one `"writer"` chain is open per governor.
    * Optional for wrapping governors, which forward holder growth to the governor that checks it.
@@ -2196,15 +2230,69 @@ export class Governor implements MemoryGovernor {
     if (queue !== null) this.#reject(queue, request, callbackFault(request.label, callback, error));
   }
 
-  registerPermanent(bytes: () => number, label = "owner lifetime holdings"): () => void {
+  registerPermanent(
+    bytes: () => number,
+    label = "owner lifetime holdings",
+    /** The grant that holds it, when one does (`quiescentBeside` leaves it out). */
+    grant?: Grant,
+  ): () => void {
     this.assertMutable();
     this.#permanent.set(bytes, label);
+    const held = grant instanceof GrantImpl && grant.governor === this ? grant : null;
+    if (held !== null) this.#permanentGrants.add(held);
     this.#drain();
     return () => {
       this.assertMutable();
       this.#permanent.delete(bytes);
+      if (held !== null) this.#permanentGrants.delete(held);
       this.#drain();
     };
+  }
+
+  /** Grants that hold a registered lifetime holding (`registerPermanent`'s `grant`). */
+  readonly #permanentGrants = new Set<GrantImpl>();
+
+  /** `MemoryGovernor.progressStamp`: what the stall detector watches (`#watchStall`). */
+  get progressStamp(): number {
+    return this.#progress + this.activity;
+  }
+
+  /**
+   * `MemoryGovernor.quiescentBeside`. Structural only: it never says how long things stay so.
+   * Running work (another statement, a flush, a merge, an export) holds a grant while it runs, or
+   * waits in a queue: either makes this false. A grant of another owner that keeps only idle credit
+   * counts as running too (a query between batches keeps its minimum): never refused beside it.
+   */
+  quiescentBeside(holdings: () => WaitingHoldings): boolean {
+    if (this.#loans.length > 0 || this.#reads.length > 0 || this.#holders.length > 0) return false;
+    let own: Request | null = null;
+    for (const queue of [this.#session, this.#admissions])
+      for (const request of queue) {
+        if (request.holdings === null) continue;
+        // Another waiting statement: a knot of several is `#breakKnots`'s.
+        if (request.holdings !== holdings || own !== null) return false;
+        own = request;
+      }
+    if (own === null || !own.reclaimTried || own.pending.size > 0) return false;
+    let kept: WaitingHoldings;
+    let lent: readonly Grant[];
+    try {
+      kept = holdings();
+      lent = kept.lent?.grants ?? [];
+    } catch {
+      return false;
+    }
+    const keeps = new Set<Grant>([...kept.grants, ...lent]);
+    for (const grant of this.#grants)
+      if (!grant.closed && grant.held > 0 && !keeps.has(grant) && !this.#permanentGrants.has(grant))
+        return false;
+    for (const cache of this.#caches)
+      try {
+        if (cache.evictableBytes > 0) return false;
+      } catch {
+        return false;
+      }
+    return true;
   }
 
   /** Lifetime holdings registered by owners (`registerPermanent`). */

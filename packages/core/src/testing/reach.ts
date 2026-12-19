@@ -14634,6 +14634,11 @@ export const SERVABLE_BESIDE_WRITER_REACH = [
   "one more byte refused",
   "refused once the writer settled",
   "uncovered keyed-mutation records",
+  "an earlier write's metadata in the transaction",
+  "checkIntegrity before the statement",
+  "a wait nothing running frees refused",
+  "served once an outside holder released",
+  "served once running work finished",
 ] as const;
 
 /** Insert steps' charge against their allocation (next/testing/memtable-charge-census.test.ts). */

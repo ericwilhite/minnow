@@ -517,12 +517,14 @@ export class WriteCredits {
    *   charged there (`rowsLifetime`), or the memtable rows (`stayingRows`) if more: while the
    *   turn is held no idle spill runs, and with no work of the owner's own no flush runs.
    * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations,
-   *   and the allocations only a flush frees (`stayingMetadata`: the FTS mutation records a
-   *   checkpoint has not covered yet), as `stayingRows` for the memtable rows. Other allocations
-   *   are left out: the current state's are the lifetime holding, an older snapshot's go when it
-   *   closes, a flush's when it ends. Left out, the FTS records were counted as finite: a write
-   *   path row read asked for the last bytes the order said would come back, and waited forever
-   *   beside its own writer (60 rows of 5 MiB at the default cap).
+   *   and the allocations that stay (`stayingMetadata`, `WritePathImpl.#stayingMetadataBytes`),
+   *   as `stayingRows` for the memtable rows. That figure is conservative: every allocation
+   *   except the lifetime holding (the current state's) and what returns (an older snapshot's go
+   *   when it closes, covered FTS records when the metadata is reclaimed, listener cells with
+   *   their subscribers), named or not; a flush's go when it ends, and none counts while one runs.
+   *   Left out, the FTS records a checkpoint had not covered, then a transaction's rollback pin,
+   *   were counted as finite: a write path row read asked for the last bytes the order said would
+   *   come back, and waited forever beside its own writer (60 rows of 5 MiB at the default cap).
    * - Commits and merge: all they hold, less allocations (the resident commit writers are
    *   lifetime; merge buffers end with their merge). Their forecasts, minimum or grown, return
    *   only through `reclaimIdleForecasts`, which needs the turn free. Returning the idle merge

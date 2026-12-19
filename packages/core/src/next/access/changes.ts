@@ -293,6 +293,10 @@ export class ChangeFeed {
   get historyBytes(): number {
     return this.#historyBytes;
   }
+  /** What the listener cells hold (`observe`): each its subscriber's. */
+  get listenerBytes(): number {
+    return CHANGE_LISTENER_BYTES * this.#listeners.size;
+  }
   /** Caller funds the bounded returned descriptor array before calling. */
   rekeysSince(after: number, through: number): { reset: boolean; rekeys: readonly RekeyEffect[] } {
     if (after < this.#floor) return { reset: true, rekeys: [] };
