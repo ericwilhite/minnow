@@ -219,10 +219,10 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
     reach.assertReached();
   }, 600_000);
 
-// KNOT_OWN_GRANT_STALL (formerly KNOT_CACHE_HOLDINGS): the knot check discounts the statement's
-// own spillable result grant after its reclaim has already answered. Once the knot fix lands,
-// expect this history to write or refuse typed instead of checking the stall watchdog.
-it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
+// Formerly KNOT_OWN_GRANT_STALL: after `#serve` completes a reclaim pass (`reclaimTried`),
+// `#members` sets `unasked: false` so the knot check counts the statement's own spillable grant
+// and refuses deterministically with 53200 (`MemoryAdmissionError`) instead of stalling.
+it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionError instead of stalling", async () => {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
   Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
@@ -233,9 +233,9 @@ it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
     await expect(
       core.execute("UPDATE t SET v = $1", ["x".repeat(3_000_000)]),
     ).rejects.toMatchObject({
-      name: "GovernorStallError",
-      code: "MINNOW_GOVERNOR_STALL",
-      waiter: { label: "complete grow write path metadata" },
+      name: "MemoryAdmissionError",
+      code: "MINNOW_MEMORY_ADMISSION",
+      sqlState: "53200",
     });
     const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
     if (!("batches" in rows)) throw new Error("Expected SELECT rows");
