@@ -5316,14 +5316,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * (60 rows of 5 MiB at the default cap, then `UPDATE t SET n = n + 1`): an earlier UPDATE's
    * rollback pin in the same transaction (now in `#stayingMetadataBytes`), the idle credit the
    * storage space's startup budget kept after `checkIntegrity` (now returned on a reclaim request,
-   * native-boot.ts), and an open live query's per-subscription records, which nothing evicts. So
-   * the wait is also refused, 53200 and deterministic (`overCap`), once nothing could still free
-   * memory for it: the governor finds nothing running or queued beside it (`quiescentBeside`: no
-   * other grant holding credit outside what it and its writer keep and the lifetime grants, no
-   * other waiting statement, no evictable cache), the writer runs no work of its own
-   * (`#ownWorkIdle`), and the governor makes no progress for `QUIET_TICKS` ticks in a row. What
-   * still holds memory then is held by nothing running here (an open subscription, an idle
-   * transaction's snapshot): only an outside event could free it.
+   * native-boot.ts), and an open live query's per-subscription records, which nothing evicts (now
+   * counted as staying: `EvictableCache.pinnedBytes`). So the wait is also refused, 53200, once
+   * nothing could still free memory for it: the governor finds nothing running beside it
+   * (`quiescentBeside`: no other grant holding credit outside what it and its writer keep and the
+   * lifetime grants, no queued maintenance, no evictable cache; a request waiting beside it frees
+   * nothing and does not count), the writer runs no work of its own (`#ownWorkIdle`), and the
+   * governor makes no progress for `QUIET_TICKS` ticks in a row. What still holds memory then is
+   * held by nothing running here (an open subscription, an idle transaction's snapshot): only an
+   * outside event could free it. Deterministic (`overCap`): what is missing is held by something
+   * no figure names, so whether the statement could ever fit is unknown.
    *
    * Never beside running work: a statement, flush, merge or export holds a grant while it runs
    * (a query between batches keeps its minimum), and its end wakes the queue, so the wait is
@@ -5369,6 +5371,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       if (++quiet < QUIET_TICKS) return;
       clearInterval(timer);
+      // Deterministic: the governor's order already counted the open live queries' records as
+      // staying (`EvictableCache.pinnedBytes`) when it sized this ask, so they never explain what
+      // is missing here; something no figure names holds it, and whether the statement could
+      // ever fit is unknown. (A wait only those records block is refused by the order itself,
+      // transient: `Governor.#breakKnots`.)
       stop.abort(
         deterministicAdmissionError(
           label,

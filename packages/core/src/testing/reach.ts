@@ -14637,6 +14637,9 @@ export const SERVABLE_BESIDE_WRITER_REACH = [
   "an earlier write's metadata in the transaction",
   "checkIntegrity before the statement",
   "a wait nothing running frees refused",
+  "a wait refused beside queued readers",
+  "a wait only pinned records block refused transient",
+  "served beside pinned records",
   "served once an outside holder released",
   "served once running work finished",
 ] as const;
