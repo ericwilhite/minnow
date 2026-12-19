@@ -296,7 +296,8 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     // before the opening audit, the tail release or the orphan reclaim below can shrink or
     // delete a single data byte: with no root nothing is reachable, so they would free it all,
     // and putting the roots back could no longer recover the data the log refers to.
-    if (currentSlot === null) await refuseLogWithoutRoot(session);
+    if (currentSlot === null && options.allowLogWithoutRoot !== true)
+      await refuseLogWithoutRoot(session);
     cache.activateReadSlab();
     const dataLength = await session.dataLength();
     workspace = MetadataWorkspace.create(options.budget);

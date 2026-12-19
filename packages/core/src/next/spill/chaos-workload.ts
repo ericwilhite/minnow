@@ -300,6 +300,7 @@ export async function runChaos(
     reachable: jsonReachable,
     budget: countingBudget(Infinity),
     registerCache: () => countingMemory(Infinity),
+    allowLogWithoutRoot: true,
   });
   const openMs = performance.now() - started;
   const fail = (message: string): never => {

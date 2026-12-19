@@ -339,6 +339,13 @@ export interface OpenSpaceOptions extends TaskWork {
   readonly budget: ByteBudget;
   /** Registers the page cache or non-evictable metadata owner with the governor; each fixed/state owner gets its own registration. */
   readonly registerCache: (cache: EvictableCacheLike) => CacheMemory;
+  /**
+   * Internal testing escape hatch for raw storage-layer chaos harnesses (`spill/chaos-workload.ts`)
+   * that exercise independent log and root lanes before root #1 is ever published. Production
+   * database opens always leave this `false` so missing roots over a durable WAL refuse without
+   * mutating data.
+   */
+  readonly allowLogWithoutRoot?: boolean;
   readonly signal?: AbortSignal;
 }
 
