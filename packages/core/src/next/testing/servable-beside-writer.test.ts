@@ -276,7 +276,7 @@ async function scenario(
       undo.push(() => {
         if (recordsHeld > 0) cache.release(recordsHeld);
         recordsHeld = 0;
-        cache.unregister?.();
+        cache.unregister();
       });
     }
     const releaseRecords = () => {

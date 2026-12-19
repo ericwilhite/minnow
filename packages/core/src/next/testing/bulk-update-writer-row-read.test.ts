@@ -252,7 +252,8 @@ describe.each([
   it.each(triggers)(
     "is refused 53200 at once after $name, and the database stays usable",
     async ({ before, bulk }) => {
-      const { owner, db, close } = await productionOwner();
+      const opened = await productionOwner();
+      const { owner, db } = opened;
       try {
         expect(owner.governor.capBytes).toBe(256 * MiB);
         await db.migrate(schema([t, u]));
@@ -289,7 +290,7 @@ describe.each([
           after();
         }
       } finally {
-        await close();
+        await opened.close();
       }
     },
   );
