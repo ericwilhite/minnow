@@ -14,6 +14,11 @@
  *   requests that fit, an over-refusal).
  * The review repro (Astra, #51): 700 rows, a snapshot pinning the table's index, the table
  * dropped. The snapshot's state must count as releasable.
+ *
+ * A keyed delete committed before the statement leaves FTS mutation records on the writer's
+ * metadata account until a publication covers them, and none runs while the statement holds the
+ * turn: they stay. Counted as finite, `s` waited forever (Fable High, final triad review: a bulk
+ * UPDATE's row read hung beside its own writer; testing/bulk-update-writer-row-read.test.ts).
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -33,6 +38,9 @@ import {
   texts,
 } from "../write/test-support.js";
 import type { WritePathImpl } from "../write/engine.js";
+import type { Statement } from "../access/modify.js";
+import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import { locators } from "../write/test-support.js";
 
 const CAP = 32 << 20;
 const PENDING = Symbol("pending");
@@ -62,12 +70,37 @@ interface Wide {
   readonly store?: "sim" | "memory";
 }
 
+const FREE = { allocate: () => true, free: () => undefined };
+
+/** The locator of the row keyed `id` in `table` (its primary key). */
+async function locate(statement: Statement, table: number, id: number): Promise<number> {
+  const keys = new KeyBatch(FREE);
+  try {
+    encodeKeyBatch(
+      "equality",
+      [{ vector: ints([id]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    );
+    const out = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
+    await statement.view
+      .index(table, statement.view.catalog.table(table)?.primaryKey ?? 0)
+      .probe(keys, out);
+    expect(out.count).toBe(1);
+    return out.locators[0] ?? 0;
+  } finally {
+    keys.close();
+  }
+}
+
 async function scenario(
   tables: readonly Spec[],
   memtableRows: number,
   holdSnapshot: boolean,
   reach: ReturnType<typeof createReach>,
   wide: Wide = { bytes: 0, rows: 0, holdFlush: false },
+  /** A keyed delete in a table of its own, committed before the wide rows. */
+  mutated = false,
 ): Promise<void> {
   let hold = false;
   let heldFlushes = 0;
@@ -116,6 +149,22 @@ async function scenario(
         await path.quiesce();
         reach.reach(snapshot !== null ? "table dropped under a snapshot" : "table dropped");
       }
+    }
+    if (mutated) {
+      let m = 0;
+      await autocommit(path, async (s) => {
+        m =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("mutated", [column("id", INT, false), column("v", INT)]),
+            })
+          ).id ?? 0;
+      });
+      await autocommit(path, (s) => s.table(m).insert(batch(ints([0, 1]), ints([0, 1])), null));
+      await autocommit(path, async (s) =>
+        s.table(m).delete(batch(locators([await locate(s, m, 0)], m)), null),
+      );
     }
     if (wide.rows > 0) {
       let w = 0;
@@ -202,6 +251,8 @@ async function scenario(
       // The writer's own work ends (the turn stays held): its holdings are now exactly known,
       // and the writer wakes the queue. Nothing else touches the governor before the check.
       await path.quiesce();
+      // FTS mutation records no publication covered: they stay while the turn is held.
+      if (path.stayingMetadataBytes > 0) reach.reach("uncovered keyed-mutation records");
       const decided = await within(queued, 4_000);
       expect(decided, `${String(early)} bytes queued beside the writer's turn`).not.toBe(PENDING);
       const s = governor.servableNow(holdings, true);
@@ -268,7 +319,8 @@ for (const seed of seedsFor("next-servable-beside-writer", [0x5c01, 0x5c02]))
             holdFlush: fc.boolean(),
             store: fc.constantFrom("sim" as const, "memory" as const),
           }),
-          async (tables, memtableRows, holdSnapshot, wide) => {
+          fc.boolean(),
+          async (tables, memtableRows, holdSnapshot, wide, mutated) => {
             // Excluded, and said so: on the memory store, 700 rows in 2-row memtables leave
             // hundreds of frozen memtables whose flush needs more than this cap (the write path
             // refuses its own step with 53200, "complete grow write path metadata"). That is the
@@ -280,7 +332,7 @@ for (const seed of seedsFor("next-servable-beside-writer", [0x5c01, 0x5c02]))
                 tables.every((table) => table.rows <= 40),
             );
             reach.beginHistory();
-            await scenario(tables, memtableRows, holdSnapshot, reach, wide);
+            await scenario(tables, memtableRows, holdSnapshot, reach, wide, mutated);
           },
         ),
         {
@@ -292,18 +344,21 @@ for (const seed of seedsFor("next-servable-beside-writer", [0x5c01, 0x5c02]))
               16,
               true,
               { bytes: 0, rows: 0, holdFlush: false },
+              false,
             ],
             [
               [{ rows: 1, indexed: true, drop: false }],
               16,
               false,
               { bytes: 2 << 20, rows: 3, holdFlush: false },
+              false,
             ],
             [
               [{ rows: 1, indexed: true, drop: false }],
               2,
               false,
               { bytes: 1 << 20, rows: 4, holdFlush: true, store: "memory" },
+              false,
             ],
             // Merge credit grown above its minimum: it stays in full while the turn is held.
             [
@@ -314,6 +369,15 @@ for (const seed of seedsFor("next-servable-beside-writer", [0x5c01, 0x5c02]))
               2,
               false,
               { bytes: 2 << 20, rows: 3, holdFlush: false, store: "sim" },
+              false,
+            ],
+            // A keyed delete's FTS mutation records, uncovered beside the turn.
+            [
+              [{ rows: 40, indexed: true, drop: false }],
+              1 << 16,
+              false,
+              { bytes: 0, rows: 0, holdFlush: false },
+              true,
             ],
           ],
         },

@@ -40,8 +40,10 @@ for the semver and stored-format compatibility policy.
 - **`classifyError` & error fields (`@minnowdb/core`):** the result's `sqlstate` field is renamed
   `sqlState`, to match the errors. `ConnectionRefusedError.reason` is typed by the new
   `ConnectionRefusedReason`. `IndexKeyLimitError` now carries `sqlState: "54000"`, and
-  `MemoryAdmissionError` exposes `overCap` (`true` when the minimum required exceeds
-  `memoryLimitBytes`, classifying as `kind: "sql"`, `retryable: false`). Deterministic worker
+  `MemoryAdmissionError` exposes `overCap` (`true` when the refusal is deterministic: the
+  minimum required exceeds `memoryLimitBytes`, or cannot fit beside the memory its own statement
+  keeps or the memory held for good; it classifies as `kind: "sql"`, `retryable: false`, and only
+  memory other waiting statements keep stays `kind: "transient"`). Deterministic worker
   startup refusals (including `StoreQuotaError`, `DatabaseIdentityExhaustedError`,
   `OriginPersistenceRequiredError`, `InvalidStoreNameError`, and over-cap `MemoryAdmissionError`)
   now fail fast on the first attempt instead of retrying into `OwnerUnreachableError`.
@@ -117,6 +119,11 @@ for the semver and stored-format compatibility policy.
     deleting `minnow-core:*` names (preventing accidental deletion of 0.x or unrelated databases),
     IndexedDB refuses unrelated non-empty layouts without schema mutation, and OPFS refuses a
     missing or truncated WAL log over an existing published root without creating files.
+- **Bulk `UPDATE` no longer hangs beside its own writer (`@minnowdb/core`):** an `UPDATE` whose
+  row read could not fit beside what its writer keeps (60 rows of 5 MiB at the default cap, after
+  an earlier `UPDATE`) waited forever and blocked every later statement. It is now refused with
+  `MemoryAdmissionError` (`53200`) at once, and the database stays usable. See
+  [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 - **64 MiB single-value limit (`@minnowdb/core`):** writing one value larger than 64 MiB
   (67,108,864 bytes) now fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE
   `54000`) before anything is stored. See [data types](/docs/sql/ddl#data-types--javascript-mapping).

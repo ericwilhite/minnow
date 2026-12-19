@@ -38,6 +38,26 @@ When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function need
 
 Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (e.g. 68–101+ simultaneous hash joins under the default 256 MiB cap, or 36–49+ under a 128 MiB cap, depending on projected column widths) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
+## Large values and the cap
+
+One stored value can be up to 64 MiB ([single-value limit](/docs/sql/ddl#data-types--javascript-mapping)), but writing or reading it needs working memory under `memoryLimitBytes` too. Each statement keeps copies of the value it is working on, so the largest value it can handle depends on how it writes. At the default 256 MiB cap:
+
+| How you write                                            | Largest single value |
+| -------------------------------------------------------- | -------------------- |
+| `db.insert`                                              | 64 MiB               |
+| `db.upsert`, `db.update`, SQL `INSERT`, SQL `UPDATE`     | about 48 MiB         |
+| SQL `ON CONFLICT ... DO UPDATE`, `typedTable().upsert()` | about 24 MiB         |
+
+Some statements need more room than that:
+
+- A scan returning several large values at once (`SELECT *` over rows with two 64 MiB values).
+- `ORDER BY` over large values, or `max(length(body))`.
+- An `UPDATE` that rewrites large values (`SET body = upper(body)`), or one that rewrites more than about 190 MiB of rows in one statement.
+
+When a statement cannot fit, Minnow refuses it with `MemoryAdmissionError` (SQLSTATE `53200`) before it changes anything, and the database stays usable. When it cannot fit even on an otherwise idle database, `err.overCap` is `true` and retrying the same statement fails the same way. Write in smaller batches (for example, `UPDATE` a range of keys at a time) or raise `memoryLimitBytes`.
+
+If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
+
 ## Deletion-mark accounting
 
 In-memory deletion marks are held in a table of 16-byte slots that is at most three quarters full and doubles as it grows. A table's first mark costs 512 bytes: the table's 128, its slot array's 256 and eight slots. At steady state, a mark costs from about 21 to 43 bytes depending on how recently the table doubled. A table whose marks were partly pruned keeps its capacity until compaction retires the table's deleted runs.

@@ -14633,6 +14633,7 @@ export const SERVABLE_BESIDE_WRITER_REACH = [
   "served exactly",
   "one more byte refused",
   "refused once the writer settled",
+  "uncovered keyed-mutation records",
 ] as const;
 
 /** Insert steps' charge against their allocation (next/testing/memtable-charge-census.test.ts). */

@@ -516,9 +516,13 @@ export class WriteCredits {
    * - Rows: the row floor (the row minimum or a prepared row step) beyond the lifetime controls
    *   charged there (`rowsLifetime`), or the memtable rows (`stayingRows`) if more: while the
    *   turn is held no idle spill runs, and with no work of the owner's own no flush runs.
-   * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations.
-   *   Allocations are left out: the current state's are the lifetime holding, an older
-   *   snapshot's go when it closes, a flush's when it ends.
+   * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations,
+   *   and the allocations only a flush frees (`stayingMetadata`: the FTS mutation records a
+   *   checkpoint has not covered yet), as `stayingRows` for the memtable rows. Other allocations
+   *   are left out: the current state's are the lifetime holding, an older snapshot's go when it
+   *   closes, a flush's when it ends. Left out, the FTS records were counted as finite: a write
+   *   path row read asked for the last bytes the order said would come back, and waited forever
+   *   beside its own writer (60 rows of 5 MiB at the default cap).
    * - Commits and merge: all they hold, less allocations (the resident commit writers are
    *   lifetime; merge buffers end with their merge). Their forecasts, minimum or grown, return
    *   only through `reclaimIdleForecasts`, which needs the turn free. Returning the idle merge
@@ -536,7 +540,12 @@ export class WriteCredits {
    * nothing that could fit is refused on the owner's account; the owner wakes the queue when its
    * work ends, and a waiting request is decided then.
    */
-  retainedWhileOpen(rowsLifetime = 0, stayingRows = 0, ownWorkIdle = true): number {
+  retainedWhileOpen(
+    rowsLifetime = 0,
+    stayingRows = 0,
+    ownWorkIdle = true,
+    stayingMetadata = 0,
+  ): number {
     if (!ownWorkIdle) return 0;
     const rows = Math.max(0, Math.min(stayingRows, this.rows.held - rowsLifetime));
     const idle = (grant: Grant, floor: number) =>
@@ -544,6 +553,8 @@ export class WriteCredits {
     const rowFloor = Math.min(this.rows.held, Math.max(this.#rowMinimum, this.#rowsKept));
     return (
       Math.max(rowFloor - rowsLifetime, rows) +
+      // Allocated, so never beside the idle term's bytes: the account holds both.
+      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
       idle(
         this.metadata,
         Math.max(

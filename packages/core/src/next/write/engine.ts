@@ -5891,6 +5891,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#rowsLifetimeBytes() + this.#marksLifetimeBytes(),
             this.#stayingRowBytes(),
             this.#ownWorkIdle(),
+            this.#stayingMetadataBytes(),
           );
         // The owner's work waits in the governor for growth, served before the statement's
         // requests: until it is served it frees nothing, and neither does the work that holds
@@ -5943,6 +5944,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const memtable of state.view.memtables)
         total += memtable.bytes + memtable.deletions.bytes;
     return total;
+  }
+
+  /**
+   * Metadata allocations that stay while a statement holds the writer turn and the writer runs no
+   * work of its own, beyond the lifetime holding (`#lifetimeBytes` counts the FTS mutation base):
+   * the FTS mutation records of commits no publication has covered (`FtsMutations.keptBytes`).
+   * Only a publication's root adoption covers them (`FtsMutations.covered`), and none runs then
+   * (as for `#stayingRowBytes`): the metadata reclaim frees only covered records.
+   */
+  #stayingMetadataBytes(): number {
+    return this.#ftsMutations?.keptBytes ?? 0;
+  }
+
+  /** Test observation only: the metadata a waiting statement's writer keeps beyond its lifetime
+   * holding and its steps (`#stayingMetadataBytes`). */
+  get stayingMetadataBytes(): number {
+    return this.#stayingMetadataBytes();
   }
 
   /**
