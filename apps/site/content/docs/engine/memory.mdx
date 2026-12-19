@@ -53,9 +53,11 @@ Some statements need more room than that:
 - A scan returning several large values at once (`SELECT *` over rows with two 64 MiB values).
 - `ORDER BY` over large values, or `max(length(body))`.
 - An `UPDATE` that changes one value near the 64 MiB limit (`SET body = upper(body)` on a 64 MiB value): it needs the old and the new value at once.
-- An `UPDATE` that changes a small column of many rows that hold large values, more than about 190 MiB of rows in one statement. At the default cap, `UPDATE t SET n = n + 1` over 40 rows that each hold a 5 MiB value is refused, while `UPDATE t SET body = upper(body)` over 60 such rows fits.
+- An `UPDATE` that changes a small column of many rows that hold large values, more than about 105 MiB of rows in one statement. At the default cap, `UPDATE t SET n = n + 1` over 21 rows that each hold a 5 MiB value fits and over 22 such rows is refused, while `UPDATE t SET body = upper(body)` over 60 such rows fits.
 
 When a statement cannot fit, Minnow refuses it with `MemoryAdmissionError` (SQLSTATE `53200`) before it changes anything, and the database stays usable. When it cannot fit even on an otherwise idle database, `err.overCap` is `true` and retrying the same statement fails the same way. Write in smaller batches (for example, `UPDATE` a range of keys at a time) or raise `memoryLimitBytes`.
+
+Open live queries keep memory too: each one's SQL, parameters and bookkeeping stay until it is closed. When a statement fails only because of that memory, `err.overCap` is `false` and `classifyError()` reports it as `retryable`: close the live queries you no longer use, and the same statement can run.
 
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
 

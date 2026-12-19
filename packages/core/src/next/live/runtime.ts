@@ -372,6 +372,19 @@ export class LiveRuntime {
           if (entry.waiting === null || !entry.waitingResult) bytes += entry.bytes;
         return bytes;
       },
+      // What each open subscription keeps until its client closes it, whatever runs here: its
+      // record (SQL, parameters, scratch), its dependency index and a failure waiting to be
+      // delivered. No eviction returns them (Astra High P1/P2: counted as finite, a bulk UPDATE
+      // beside a live query waited for them forever, or was refused as permanent). Not the
+      // runtime's 512 B base: its lifetime holding counts that. Not a result (evictable, or
+      // released by its acknowledgement or the unacknowledged-delivery drop) nor a run's staged
+      // result or copy (released when the run or delivery ends).
+      get pinnedBytes() {
+        let bytes = 0;
+        for (const entry of entries)
+          bytes += entry.metadata + entry.dependencyBytes + entry.failureBytes;
+        return bytes;
+      },
       evict: (wanted) => {
         let freed = 0;
         for (const entry of this.#entries) {

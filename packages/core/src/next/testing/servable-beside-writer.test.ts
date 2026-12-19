@@ -28,11 +28,17 @@
  *   grant, and leaves idle credit there; a reclaim request returns it (`returnIdleOnReclaim`);
  * - an open live query: its feed listener cell lies on the writer's metadata account and is
  *   registered as the live runtime's lifetime holding (counted once: the writer leaves it out),
- *   and its per-subscription records lie in a cache nothing evicts. The order counts those
- *   records as finite (only the subscription's end frees them): released, `s` is served; kept,
- *   the write path's wait for `s` beside them (`WritePathImpl.#admitBeside`) is refused 53200,
- *   deterministic, at once (its no-progress backstop), and served once they go (no refusal
- *   beside a holder that does release).
+ *   and its per-subscription records lie in a cache nothing evicts. Two ways:
+ *   - records no figure names (any outside holder the governor cannot see): the order counts them
+ *     as finite: released, `s` is served; kept, the write path's wait for `s` beside them
+ *     (`WritePathImpl.#admitBeside`) is refused 53200, deterministic, at once (its no-progress
+ *     backstop), also beside a reader queued behind it that holds nothing (Astra High P1: a second
+ *     client's read turned the backstop off), and served once they go (no refusal beside a holder
+ *     that does release);
+ *   - records the cache reports as pinned (`EvictableCache.pinnedBytes`, as the live runtime
+ *     does): the order counts them as staying, so what it says is servable beside them is served,
+ *     and one byte more is refused by the order itself, transient (`overCap` false: Astra High P2,
+ *     the records go when the subscription closes).
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -56,6 +62,7 @@ import type { Statement } from "../access/modify.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { locators } from "../write/test-support.js";
 import { CHANGE_LISTENER_BYTES } from "../access/changes.js";
+import { classifyError } from "../owner/classify-error.js";
 
 const CAP = 32 << 20;
 const PENDING = Symbol("pending");
@@ -262,6 +269,9 @@ async function scenario(
     // per-subscription records in a cache of its own that nothing evicts.
     let records: ReturnType<Governor["registerCache"]> | null = null;
     let recordsHeld = 0;
+    // Whether the cache reports its records as pinned (`EvictableCache.pinnedBytes`, as the live
+    // runtime does), or names nothing (an outside holder no figure covers: the backstop's case).
+    let reportPinned = false;
     if (before.live) {
       undo.push(path.changes.observe(() => undefined));
       undo.push(governor.registerPermanent(() => CHANGE_LISTENER_BYTES, "live runtime"));
@@ -269,6 +279,9 @@ async function scenario(
         label: "live query results",
         evictableBytes: 0,
         evict: () => 0,
+        get pinnedBytes() {
+          return reportPinned ? recordsHeld : 0;
+        },
       });
       records = cache;
       expect(cache.charge(LIVE_RECORDS)).toBe(true);
@@ -382,7 +395,103 @@ async function scenario(
           });
           expect(performance.now() - started).toBeLessThan(2_000);
           reach.reach("a wait nothing running frees refused");
+          // The same wait beside readers queued behind it that hold nothing (a second client's
+          // read step and its sizing admission): they free nothing while they wait, so the
+          // backstop still refuses it, at once (Astra High P1: they turned it off, and the wait
+          // and the readers waited for each other forever).
+          const cancel = new AbortController();
+          const freeBeside = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          const reader = await governor.admit({
+            label: "queued reader",
+            minimumBytes: 0,
+            spillable: false,
+          });
+          const readStep = governor
+            .makeRoom(
+              reader as Parameters<Governor["makeRoom"]>[0],
+              freeBeside + governor.reserveBytes + 1,
+              cancel.signal,
+            )
+            .then(
+              () => "served" as const,
+              (error: unknown) => error,
+            );
+          const sizing = governor
+            .admit({
+              label: "queued sizing",
+              minimumBytes: freeBeside + 1,
+              spillable: false,
+              signal: cancel.signal,
+            })
+            .then(
+              (grant) => {
+                grant.close();
+                return "served" as const;
+              },
+              (error: unknown) => error,
+            );
+          for (let i = 0; i < 200; i++) {
+            const queued = governor.queueLengths;
+            if (queued.reads > 0 && queued.admissions > 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 1));
+          }
+          expect(
+            { queued: governor.queueLengths, read: await within(readStep, 0) },
+            "the readers wait",
+          ).toMatchObject({ queued: { reads: 1, admissions: 1 }, read: PENDING });
+          const besideStarted = performance.now();
+          const besideReaders = await within(waits(), 4_000);
+          expect(besideReaders, `${String(sb)} bytes beside queued readers`).toMatchObject({
+            name: "MemoryAdmissionError",
+            sqlState: "53200",
+            overCap: true,
+          });
+          expect(performance.now() - besideStarted).toBeLessThan(2_000);
+          cancel.abort(new Error("done"));
+          expect(await readStep).not.toBe("served");
+          expect(await sizing).not.toBe("served");
+          reader.close();
+          reach.reach("a wait refused beside queued readers");
         } else expect(kept).toBe("served");
+        // The records reported as pinned (the live runtime's `pinnedBytes`): the order counts
+        // them as staying. What it then says is servable is served; one byte more is refused by
+        // the order itself (not the backstop's ticks), transient: they go when the subscription
+        // closes, and the same request fits then.
+        reportPinned = true;
+        const sp = governor.servableNow(holdings);
+        expect(sp).toBeLessThanOrEqual(sb - LIVE_RECORDS);
+        const pinnedStarted = performance.now();
+        const over = await within(
+          path
+            .waitBeside(sp + 1, () => holdings)
+            .then(
+              () => "served" as const,
+              (error: unknown) => error,
+            ),
+          4_000,
+        );
+        expect(over, `${String(sp + 1)} bytes beside pinned records`).toMatchObject({
+          name: "MemoryAdmissionError",
+          sqlState: "53200",
+          overCap: false,
+        });
+        expect(classifyError(over)).toMatchObject({ kind: "transient", retryable: true });
+        expect(performance.now() - pinnedStarted).toBeLessThan(250);
+        reach.reach("a wait only pinned records block refused transient");
+        expect(
+          await within(
+            path
+              .waitBeside(sp, () => holdings)
+              .then(
+                () => "served" as const,
+                (error: unknown) => error,
+              ),
+            4_000,
+          ),
+          `the servable ${String(sp)} bytes beside pinned records`,
+        ).toBe("served");
+        reach.reach("served beside pinned records");
+        reportPinned = false;
         // A holder that does release: the same wait, its records going while it waits, is served.
         const queuedBeside = waits();
         await new Promise((resolve) => setTimeout(resolve, 50));

@@ -40,6 +40,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
 import { Governor } from "../memory/governor.js";
+import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
@@ -178,19 +179,49 @@ it.each(sequences)(
 /** The production owner (`openOwner` over a memory backend) and a client over a real port. */
 async function productionOwner() {
   const owner = await openOwner({ backend: new MemoryBackend() });
-  const channel = new MessageChannel();
-  owner.accept(channel.port2);
-  const protocol = new ProtocolClient();
-  await protocol.connect(channel.port1);
-  const db = new MinnowDatabaseClient(protocol, { ready: Promise.resolve() });
-  return {
-    owner,
-    db,
-    async close() {
+  const closers: Array<() => void> = [];
+  /** Another client of the same owner, over its own port (another tab). */
+  const connect = async () => {
+    const channel = new MessageChannel();
+    owner.accept(channel.port2);
+    const protocol = new ProtocolClient();
+    await protocol.connect(channel.port1);
+    closers.push(() => {
       protocol.close();
       channel.port1.close();
       channel.port2.close();
+    });
+    return new MinnowDatabaseClient(protocol, { ready: Promise.resolve() });
+  };
+  const db = await connect();
+  return {
+    owner,
+    db,
+    connect,
+    async close() {
+      for (const close of closers) close();
       await owner.close();
+    },
+  };
+}
+
+/** Subscribes to a live query and waits for its first result; returns its closing. */
+async function openLive(db: Db, sql: string, params: readonly unknown[] = []) {
+  const store = db.liveQuery(sql, params as never);
+  let ready: () => void = () => undefined;
+  const first = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const stop = store.subscribe(() => {
+    if (store.getSnapshot().status === "ready") ready();
+  });
+  if (store.getSnapshot().status === "ready") ready();
+  await first;
+  return {
+    rows: () => store.getSnapshot().rows,
+    async close() {
+      stop();
+      await store.close();
     },
   };
 }
@@ -294,4 +325,134 @@ describe.each([
       }
     },
   );
+});
+
+/**
+ * Astra High, P1: the same bulk UPDATE beside an open live query, and a read from a second client
+ * issued during its wait. The live query's per-subscription records stay while it is open, and
+ * no eviction returns them, yet the safety order counted them as finite: it found the wait
+ * servable and never refused it. Only the write path's no-progress backstop did, and only while
+ * nothing else was queued: the second client's `SELECT count(*)`, queued behind the wait, turned
+ * the backstop off, and both stayed pending for 31 s and more (forever in production).
+ *
+ * Law (GOVERNOR-WAIT-POLICY point 5): a wait no finite holder's release can serve is refused
+ * with 53200. An open subscription is not a finite holder: only its client closing it frees its
+ * records (`EvictableCache.pinnedBytes`). The UPDATE cannot fit even with no live query open
+ * (60 × 5 MiB at 256 MiB), so its refusal is deterministic (`overCap`).
+ */
+describe.each([
+  { mode: "with the stall detector on", stallAfterMs: 5_000 },
+  { mode: "in production (no stall detector)", stallAfterMs: null },
+])("a bulk UPDATE beside a live query and a second client's read, $mode", ({ stallAfterMs }) => {
+  beforeEach(() => {
+    Governor.stallAfterMs = stallAfterMs;
+  });
+
+  it("refuses the UPDATE at once and serves the read", async () => {
+    const opened = await productionOwner();
+    const { owner, db } = opened;
+    try {
+      expect(owner.governor.capBytes).toBe(256 * MiB);
+      await db.migrate(schema([t, u]));
+      for (let id = 1; id <= ROWS; id++)
+        await db.insert("t", [{ id, n: 0, body: String(id % 10).repeat(5 * MiB) }]);
+      await db.insert(
+        "u",
+        Array.from({ length: 20 }, (_, i) => ({ id: i + 1, v: i })),
+      );
+      const live = await openLive(db, "SELECT id, v FROM u WHERE id <= 5 ORDER BY id");
+      const other = await opened.connect();
+      try {
+        expect(live.rows()).toHaveLength(5);
+        const governor = owner.governor;
+        if (!(governor instanceof Governor)) throw new Error("expected the owner's Governor");
+        const started = performance.now();
+        // Read through an object: a callback sets it (a plain `let` reads as never changing).
+        const progress = { done: false };
+        let waited = false;
+        const update = settled("bulk UPDATE", db.execute(STEPS.upAll ?? "")).finally(() => {
+          progress.done = true;
+        });
+        // The read is issued while the UPDATE waits for memory (or once it settled, if it was
+        // refused before it could be seen waiting).
+        while (!progress.done) {
+          const queued = governor.queueLengths;
+          if (queued.session + queued.admissions > 0) {
+            waited = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        const count = settled(
+          "second client's count",
+          other.query("SELECT count(*) AS c FROM t").then((result) => {
+            expect(result.rows()).toEqual([{ c: ROWS }]);
+          }),
+        );
+        const [error, read] = await Promise.all([update, count]);
+        const ms = performance.now() - started;
+        expect(read).toBeNull();
+        expect(error).toMatchObject({
+          name: "MemoryAdmissionError",
+          code: "MINNOW_MEMORY_ADMISSION",
+          sqlState: "53200",
+          overCap: true,
+        });
+        expect(ms, "the UPDATE and the read took too long").toBeLessThan(2_000);
+        if (process.env.MINNOW_TRACE_WAIT === "1")
+          console.log(`bulk UPDATE seen waiting: ${String(waited)}, ${ms.toFixed(0)} ms`);
+        // Nothing of the refused UPDATE applied, and the database writes at once.
+        expect(await settled("up1 after", db.execute(STEPS.up1 ?? ""))).toBeNull();
+        expect((await other.query(STEPS.count ?? "")).rows()).toEqual([{ c: ROWS, s: 1 }]);
+      } finally {
+        await live.close();
+      }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  /**
+   * Astra High, P2: 21 rows of 5 MiB fit at the default cap, but not beside a live query whose
+   * 5 MiB parameter its subscription keeps. That refusal was deterministic (`overCap: true`,
+   * `retryable: false`: "cannot fit even on an otherwise idle database"), yet closing the live
+   * query made the identical UPDATE succeed. Law: `MemoryAdmissionError.overCap` (memory-values.ts)
+   * is deterministic only when the request fails the same way on every retry; memory a live query
+   * keeps returns when it closes, so the refusal is transient (`classifyError`: retryable).
+   */
+  it("refuses an UPDATE only a live query's held memory blocks as transient, and runs it once the live query closes", async () => {
+    const opened = await productionOwner();
+    const { owner, db } = opened;
+    const rows = 21;
+    try {
+      expect(owner.governor.capBytes).toBe(256 * MiB);
+      await db.migrate(schema([t]));
+      for (let id = 1; id <= rows; id++)
+        await db.insert("t", [{ id, n: 0, body: String(id % 10).repeat(5 * MiB) }]);
+      const live = await openLive(db, "SELECT length($1) AS l", ["x".repeat(5 * MiB)]);
+      let closed = false;
+      try {
+        expect(live.rows()).toEqual([{ l: 5 * MiB }]);
+        const started = performance.now();
+        const error = await settled("UPDATE beside the live query", db.execute(STEPS.upAll ?? ""));
+        expect(performance.now() - started, "the refusal took too long").toBeLessThan(2_000);
+        expect(error).toMatchObject({
+          name: "MemoryAdmissionError",
+          sqlState: "53200",
+          overCap: false,
+        });
+        expect(classifyError(error)).toMatchObject({ kind: "transient", retryable: true });
+        expect((await db.query(STEPS.count ?? "")).rows()).toEqual([{ c: rows, s: 0 }]);
+        await live.close();
+        closed = true;
+        // The identical UPDATE, once the live query is closed: it fits, and applies to every row.
+        expect(await settled("UPDATE after close", db.execute(STEPS.upAll ?? ""))).toBeNull();
+        expect((await db.query(STEPS.count ?? "")).rows()).toEqual([{ c: rows, s: rows }]);
+      } finally {
+        if (!closed) await live.close();
+      }
+    } finally {
+      await opened.close();
+    }
+  });
 });

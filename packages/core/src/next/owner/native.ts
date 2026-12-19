@@ -6,6 +6,7 @@ import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import {
   waitOnly,
   holderChain,
+  returnIdleOnReclaim,
   type MemoryGovernor,
   type Grant,
   type WaitingHoldings,
@@ -59,8 +60,10 @@ export async function openNativeOwnerEngine(
   });
   // Held for the owner's lifetime and never released on a reclaim request: a permanent holding,
   // so an admission that only its release could serve is refused at once (53200).
+  // Its grant is named, as native-boot.ts names its scratch control: `quiescentBeside` leaves a
+  // lifetime grant out of what could still free memory.
   const unregisterPermanent =
-    governor.registerPermanent?.(() => spillCredit.held, "native spill credit") ??
+    governor.registerPermanent?.(() => spillCredit.held, "native spill credit", spillCredit) ??
     (() => undefined);
   const scratchMemory = governor.registerCache({
     label: "native scratch",
@@ -107,6 +110,9 @@ export async function openNativeOwnerEngine(
     } finally {
       reopening.close();
     }
+    // As native-boot.ts: the idle credit the space's startup work leaves here (`checkIntegrity`'s
+    // audit) returns on a reclaim request, never held beside a waiting statement.
+    returnIdleOnReclaim(startup);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
       walk: reachableExtents(),
