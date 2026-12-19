@@ -16,6 +16,7 @@ import {
   planMigration,
   schema,
   table,
+  validateArrayColumnValue,
   view,
   type AnyTable,
   type InferInsertRow,
@@ -238,6 +239,46 @@ describe("SQL-domain and composite-key schema declarations", () => {
     expect(integers["~standard"].validate({ id: 1.5 })).toEqual({
       issues: [{ message: "Expected safe integer", path: ["id"] }],
     });
+  });
+
+  it("validates column.array() values as one-dimensional, as their type says", () => {
+    const tagged = table("tagged", {
+      tags: column.array("text").nullable(),
+      scores: column.array("integer"),
+      grid: column.array("integer[]").nullable(),
+    });
+    expectTypeOf<InferRow<typeof tagged>["scores"]>().toEqualTypeOf<Array<number | null>>();
+    const validate = (row: unknown) => tagged["~standard"].validate(row);
+    expect(validate({ tags: ["a", null], scores: [] })).toEqual({
+      value: { tags: ["a", null], scores: [] },
+    });
+    expect(validate({ tags: null, scores: [1, null, 3] })).toMatchObject({ value: {} });
+    expect(
+      validate({
+        scores: [
+          [1, 2],
+          [3, 4],
+        ],
+      }),
+    ).toEqual({
+      issues: [
+        {
+          message:
+            'tagged.scores is a multidimensional array, but column.array("integer") values are one-dimensional',
+          path: ["scores"],
+        },
+      ],
+    });
+    expect(validate({ tags: [["a"]], scores: [1] })).toMatchObject({
+      issues: [{ path: ["tags"] }],
+    });
+    // An element type that is itself an array leaves dimensions to SQL.
+    expect(validate({ scores: [], grid: [[1], [2]] })).toMatchObject({ value: {} });
+
+    expect(() => validateArrayColumnValue(tagged.columns.scores, [[1]], "ctx")).toThrow(TypeError);
+    expect(() => validateArrayColumnValue(tagged.columns.scores, [1, null], "ctx")).not.toThrow();
+    expect(() => validateArrayColumnValue(tagged.columns.scores, null, "ctx")).not.toThrow();
+    expect(() => validateArrayColumnValue(tagged.columns.tags, [], "ctx")).not.toThrow();
   });
 
   it("round-trips domains, primary keys, and composite relations through the wire", () => {

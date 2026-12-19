@@ -6,14 +6,29 @@
  */
 import { dateMilliseconds } from "../../date-value.js";
 import { quoteSqlIdentifier as quote } from "../../engine/sql-quote.js";
-import type {
-  AnyTable,
-  InferInsertRow,
-  InferRow,
-  InferUpdateChanges,
-  PrimaryKeyValue,
+import {
+  validateArrayColumnValue,
+  type AnyColumn,
+  type AnyTable,
+  type InferInsertRow,
+  type InferRow,
+  type InferUpdateChanges,
+  type PrimaryKeyValue,
 } from "../../engine/schema.js";
-import { parseTimestamp, unixMillisFromTimestamp } from "../temporal.js";
+import { integerInput } from "../../numeric-input.js";
+import {
+  MICROS_PER_DAY_BIG,
+  parseDate,
+  parseIntervalFields,
+  parseTimestamp,
+  TIMESTAMP_END,
+  TIMESTAMP_MIN,
+  TIMESTAMP_NEG_INFINITY,
+  TIMESTAMP_POS_INFINITY,
+  timestampFromDate,
+  unixMillisFromTimestamp,
+} from "../temporal.js";
+import { numericInput } from "../types.js";
 import type { CallOptions, Param, Result, SqlExecutor } from "./api.js";
 
 /** What `typedTable()` runs on: a `MinnowDatabase`, a `MinnowDatabaseClient`, or a transaction. */
@@ -21,9 +36,55 @@ export type TypedTableExecutor = Pick<SqlExecutor, "query" | "execute">;
 
 type ColumnName<TTable extends AnyTable> = keyof TTable["columns"] & string;
 
-/** Equality filters by column; `null` matches SQL NULL (`IS NULL`), `undefined` is ignored. */
+/**
+ * A `Date` value also accepts ISO or PostgreSQL timestamp text, which is exact to the microsecond
+ * where a `Date` built in JavaScript holds milliseconds.
+ */
+type TimestampInput<T> = T extends Date ? T | string : T;
+
+/** The SQL domain a declared column carries (`column.json()` is `"json"`), or `undefined`. */
+type ColumnDomain<TColumn> = TColumn extends { readonly "~types"?: infer TMetadata }
+  ? TMetadata extends { readonly domain: infer TDomain }
+    ? TDomain
+    : undefined
+  : undefined;
+
+/** Domains SQL has no `=` for in Minnow: a filter on them can only ask for NULL. */
+type UnfilterableDomain = "json" | "jsonb" | "array";
+
+type FilterValue<TTable extends AnyTable, K extends ColumnName<TTable>> = [
+  Extract<ColumnDomain<TTable["columns"][K]>, UnfilterableDomain>,
+] extends [never]
+  ? TimestampInput<InferRow<TTable>[K]>
+  : Extract<InferRow<TTable>[K], null>;
+
+/**
+ * Equality filters by column; `null` matches SQL NULL (`IS NULL`), `undefined` is ignored. JSON,
+ * JSONB and array columns take only `null`: SQL has no equality for those values here, so a
+ * value filter on them is a `TypeError` rather than a query the engine refuses.
+ */
 export type TypedTableFilter<TTable extends AnyTable> = {
-  readonly [K in ColumnName<TTable>]?: InferRow<TTable>[K] | undefined;
+  readonly [K in ColumnName<TTable>]?: FilterValue<TTable, K> | undefined;
+};
+
+/**
+ * A key `get()`, `update()` and `delete()` address rows by: the table's key value, where a
+ * timestamp part may also be ISO text. A `Date` that a read through `typedTable()` returned
+ * addresses its row exactly, microseconds included; a `Date` made in JavaScript holds
+ * milliseconds, so it addresses the row whose timestamp ends in `000` microseconds.
+ */
+export type TypedTableKey<TTable extends AnyTable> = KeyInput<PrimaryKeyValue<TTable>>;
+type KeyInput<T> = T extends Date
+  ? T | string
+  : T extends Uint8Array
+    ? T
+    : T extends object
+      ? { [P in keyof T]: TimestampInput<T[P]> }
+      : T;
+
+/** An insert or upsert row: `InferInsertRow`, where a timestamp may also be ISO text. */
+export type TypedTableInsertRow<TTable extends AnyTable> = {
+  [K in keyof InferInsertRow<TTable>]: TimestampInput<InferInsertRow<TTable>[K]>;
 };
 
 /** One sort term: a column (ascending), or a column and a direction. */
@@ -46,14 +107,16 @@ export interface TypedTableInsertOptions extends CallOptions {
 
 /** Column arrays aligned with `keys`: `changes[column][i]` is the new value for `keys[i]`. */
 export type TypedTableChanges<TTable extends AnyTable> = {
-  readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<InferUpdateChanges<TTable>[K]>;
+  readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<
+    TimestampInput<InferUpdateChanges<TTable>[K]>
+  >;
 };
 
 export interface TypedTable<TTable extends AnyTable> {
   readonly definition: TTable;
   /** Inserts rows; a key that already exists fails with `UniqueViolationError` (23505). */
   insert(
-    rows: ReadonlyArray<InferInsertRow<TTable>>,
+    rows: ReadonlyArray<TypedTableInsertRow<TTable>>,
     options?: TypedTableInsertOptions,
   ): Promise<Result>;
   /**
@@ -61,28 +124,334 @@ export interface TypedTable<TTable extends AnyTable> {
    * column that is not part of the key or generated. Omitted columns take their default (or
    * NULL), as on insert. Needs a primary or unique key.
    */
-  upsert(rows: ReadonlyArray<InferInsertRow<TTable>>, options?: CallOptions): Promise<Result>;
-  /** Updates the rows with these keys. An `undefined` change leaves that row's column as is. */
+  upsert(rows: ReadonlyArray<TypedTableInsertRow<TTable>>, options?: CallOptions): Promise<Result>;
+  /**
+   * Updates the rows with these keys. An `undefined` change leaves that row's column as is. Two
+   * keys SQL holds equal (`1` and `1n`, `"1.0"` and `"1.00"` for NUMERIC, a UUID in either case)
+   * are a `TypeError`: each key takes one change per column.
+   */
   update(
     input: {
-      readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>>;
+      readonly keys: ReadonlyArray<TypedTableKey<TTable>>;
       readonly changes: TypedTableChanges<TTable>;
     },
     options?: CallOptions,
   ): Promise<Result>;
-  /** Deletes the rows with these keys. */
+  /** Deletes the rows with these keys; two keys SQL holds equal are a `TypeError`. */
   delete(
-    input: { readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>> },
+    input: { readonly keys: ReadonlyArray<TypedTableKey<TTable>> },
     options?: CallOptions,
   ): Promise<Result>;
   /** The row with this key, or `undefined`. */
-  get(key: PrimaryKeyValue<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;
+  get(key: TypedTableKey<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;
   /** Every row, or those matching `where`, in key order unless `orderBy` says otherwise. */
   all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;
 }
 
 const callOptions = (options: CallOptions | undefined): CallOptions | undefined =>
   options?.signal === undefined ? undefined : { signal: options.signal };
+
+// --- Exact timestamps ----------------------------------------------------------------------------
+
+/** The SQL text a read returned for a timestamp, its stored microseconds, and its `Date`'s ms. */
+interface ExactTimestamp {
+  readonly raw: string;
+  readonly micros: bigint;
+  readonly ms: number;
+}
+
+/**
+ * The exact SQL value behind every `Date` a typed read returned. A `Date` holds milliseconds and
+ * SQL timestamps hold microseconds, so `.890123` and `.890000` read as equal `Date`s: binding the
+ * `Date` itself would address the `.890000` row. Shared by every handle, so a `Date` read through
+ * one handle (or a transaction's) addresses its row through another.
+ */
+const exactTimestamps = new WeakMap<Date, ExactTimestamp>();
+
+/** The exact value behind `date`, unless the caller has since changed it (`setTime`, …). */
+function exactTimestamp(date: Date): ExactTimestamp | undefined {
+  const exact = exactTimestamps.get(date);
+  return exact !== undefined && Object.is(dateMilliseconds(date), exact.ms) ? exact : undefined;
+}
+
+/** A timestamp read: a `Date` that remembers the exact SQL value it came from. */
+function decodeTimestamp(raw: string): Date | undefined {
+  const micros = parseTimestamp(raw);
+  if (micros === null) return undefined;
+  const date = new Date(unixMillisFromTimestamp(micros));
+  exactTimestamps.set(date, { raw, micros, ms: dateMilliseconds(date) });
+  return date;
+}
+
+/** A timestamp parameter: a `Date` that came from a read binds as its exact SQL text. */
+const bindTimestamp = (value: unknown): unknown =>
+  value instanceof Date ? (exactTimestamp(value)?.raw ?? value) : value;
+
+/**
+ * The microseconds timestamp text binds to, as the engine's parameter input reads it
+ * (exec/parameters.ts `timestamp`): ISO or PostgreSQL text, a date alone at midnight, any offset
+ * applied for TIMESTAMPTZ and discarded for TIMESTAMP, as PostgreSQL does. Throws on other text.
+ */
+function timestampTextMicros(value: string, zoned: boolean): bigint {
+  const source = value.trim();
+  if (/^\+?infinity$/iu.test(source)) return TIMESTAMP_POS_INFINITY;
+  if (/^-infinity$/iu.test(source)) return TIMESTAMP_NEG_INFINITY;
+  let micros = parseTimestamp(source);
+  if (micros === null) {
+    const match =
+      /^([+-]?\d{1,6})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?))?(Z|[+-]\d{2}(?::?\d{2})?)?(?:\s+(BC))?$/iu.exec(
+        source,
+      );
+    if (match === null) throw new RangeError("not timestamp text");
+    const year = match[6] === undefined ? Number(match[1]) : 1 - Number(match[1]);
+    const isoYear =
+      year >= 0 && year <= 9999
+        ? String(year).padStart(4, "0")
+        : `${year < 0 ? "-" : "+"}${String(Math.abs(year)).padStart(6, "0")}`;
+    micros = parseTimestamp(
+      `${isoYear}-${String(match[2])}-${String(match[3])}T${match[4] ?? "00:00:00"}Z`,
+    );
+    if (micros === null) throw new RangeError("timestamp is out of range");
+    const zone = match[5] ?? "Z";
+    if (zone.toUpperCase() !== "Z") {
+      const digits = zone.slice(1).replace(":", "");
+      const hours = Number(digits.slice(0, 2));
+      const minutes = Number(digits.slice(2) || 0);
+      if (hours > 15 || minutes > 59) throw new RangeError("timestamp offset is out of range");
+      if (zoned) {
+        micros -= BigInt((zone.startsWith("-") ? -1 : 1) * (hours * 60 + minutes)) * 60_000_000n;
+      }
+    }
+  }
+  if (
+    micros !== TIMESTAMP_NEG_INFINITY &&
+    micros !== TIMESTAMP_POS_INFINITY &&
+    (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
+  ) {
+    throw new RangeError("timestamp is out of range");
+  }
+  return micros;
+}
+
+// --- Key identity ------------------------------------------------------------------------------
+
+/**
+ * One key part's identity under SQL `=` for its column, or `undefined` when the value is not one
+ * the column's input reads (SQL then refuses it). Two parts SQL holds equal have one identity:
+ * `1` and `1n`; NUMERIC `"1.0"`, `"1.00"` and `1`; a UUID in either case; REAL `1` and
+ * `1.000000001`; `-0` and `0`; one timestamp as a `Date` and as text, in any offset.
+ */
+type KeyIdentity = (value: unknown) => string | undefined;
+
+const C_SPACE = /^[ \t\n\v\f\r]*|[ \t\n\v\f\r]*$/gu;
+const FLOAT_DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu;
+const UUID_TEXT = /^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/iu;
+const TIME_TEXT = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(AM|PM))?$/iu;
+const f32 = new Float32Array(1);
+const f32Bits = new Uint32Array(f32.buffer);
+
+/** Float identity: `-0` is `0` and NaN equals NaN under SQL `=`, as PostgreSQL orders floats. */
+const floatIdentity = (value: number): string =>
+  Number.isNaN(value) ? "NaN" : value === 0 ? "0" : String(value);
+
+/**
+ * The double a float slot reads (exec/parameters.ts `floatParameter`), rounded to binary32 for
+ * REAL. A string whose double lies exactly between two binary32 values has no identity here:
+ * strtof rounds its decimal text once, so only that text can decide, and SQL still does.
+ */
+function floatKey(value: unknown, real: boolean): number | undefined {
+  let parsed: number;
+  let text = false;
+  if (typeof value === "number") parsed = value;
+  else if (typeof value === "bigint") parsed = Number(value);
+  else if (typeof value === "string") {
+    const token = value.replace(C_SPACE, "");
+    if (FLOAT_DECIMAL.test(token)) parsed = Number(token);
+    else if (/^[+-]?inf(?:inity)?$/iu.test(token))
+      parsed = token.startsWith("-") ? -Infinity : Infinity;
+    else if (/^nan$/iu.test(token)) parsed = NaN;
+    else return undefined;
+    text = true;
+  } else return undefined;
+  if (!real) return parsed;
+  const rounded = Math.fround(parsed);
+  if (!text || rounded === parsed || !Number.isFinite(parsed)) return rounded;
+  f32[0] = rounded;
+  f32Bits[0] = (f32Bits[0] ?? 0) + (parsed > rounded === rounded > 0 ? 1 : -1);
+  return (rounded + f32[0]) / 2 === parsed ? undefined : rounded;
+}
+
+const integerIdentity =
+  (bits: 16 | 32 | 64): KeyIdentity =>
+  (value) => {
+    if (typeof value === "bigint") return String(value);
+    if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+    if (typeof value !== "string") return undefined;
+    const parsed = integerInput(value, bits);
+    return typeof parsed === "bigint" ? String(parsed) : undefined;
+  };
+
+/** NUMERIC equality ignores display scale: `1`, `1.0` and `+01.000` are one value. */
+const numericIdentity: KeyIdentity = (value) => {
+  if (typeof value === "bigint") return value === 0n ? "0" : `${String(value)}e0`;
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const parsed = numericInput(String(value));
+  if (typeof parsed === "string") {
+    return parsed === "22P02" || parsed === "22003" ? undefined : parsed;
+  }
+  let { coefficient } = parsed;
+  if (coefficient === 0n) return "0";
+  let exponent = -parsed.scale;
+  while (coefficient % 10n === 0n) {
+    coefficient /= 10n;
+    exponent += 1;
+  }
+  return `${String(coefficient)}e${String(exponent)}`;
+};
+
+/** A TIME value's microseconds, as the engine's time input reads it (`parseTimeText`). */
+const timeIdentity: KeyIdentity = (value) => {
+  if (typeof value !== "string") return undefined;
+  const match = TIME_TEXT.exec(value.trim());
+  if (match === null) return undefined;
+  let hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = match[3] === undefined ? 0 : Number(match[3]);
+  const fraction = match[4] ?? "";
+  let micros = fraction === "" ? 0 : Number(fraction.slice(0, 6).padEnd(6, "0"));
+  if (fraction.length > 6) {
+    const next = Number(fraction[6]);
+    if (next > 5 || (next === 5 && (/[1-9]/u.test(fraction.slice(7)) || (micros & 1) === 1))) {
+      micros++;
+    }
+  }
+  const meridiem = match[5]?.toUpperCase();
+  if (meridiem !== undefined) {
+    if (hours < 1 || hours > 12) return undefined;
+    hours = meridiem === "PM" ? (hours % 12) + 12 : hours % 12;
+  }
+  if (hours > 24 || minutes > 59 || seconds > 59) return undefined;
+  const total = BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n + BigInt(micros);
+  return total > MICROS_PER_DAY_BIG ? undefined : String(total);
+};
+
+/** INTERVAL equality compares spans with a month of 30 days and a day of 24 hours. */
+const intervalIdentity: KeyIdentity = (value) => {
+  if (typeof value !== "string") return undefined;
+  try {
+    const parsed = parseIntervalFields(value);
+    if (parsed === "overflow") return undefined;
+    const days = BigInt(parsed.months) * 30n + BigInt(parsed.days);
+    return String(days * MICROS_PER_DAY_BIG + parsed.micros);
+  } catch {
+    return undefined;
+  }
+};
+
+const timestampIdentity =
+  (zoned: boolean): KeyIdentity =>
+  (value) => {
+    if (value instanceof Date) {
+      const exact = exactTimestamp(value);
+      if (exact !== undefined) return String(exact.micros);
+      return Number.isFinite(dateMilliseconds(value))
+        ? String(timestampFromDate(value))
+        : undefined;
+    }
+    if (typeof value !== "string") return undefined;
+    try {
+      return String(timestampTextMicros(value, zoned));
+    } catch {
+      return undefined;
+    }
+  };
+
+const hex = (bytes: Uint8Array): string => {
+  let text = "";
+  for (const byte of bytes) text += byte.toString(16).padStart(2, "0");
+  return text;
+};
+
+/** The identity a key column's values compare by under SQL `=`. */
+function keyIdentity(column: AnyColumn | undefined): KeyIdentity {
+  if (column === undefined) return () => undefined;
+  if (column.type === "datetime") return timestampIdentity(column.withoutTimeZone !== true);
+  switch (column.declaredTypeName) {
+    case "bytea":
+      return (value) => (value instanceof Uint8Array ? hex(value) : undefined);
+    case "bigint":
+      return integerIdentity(64);
+    case "smallint":
+      return integerIdentity(16);
+    case "real":
+      return (value) => {
+        const key = floatKey(value, true);
+        return key === undefined ? undefined : floatIdentity(key);
+      };
+    case undefined:
+      break;
+  }
+  switch (column.sqlDomain?.kind) {
+    case "numeric":
+      return numericIdentity;
+    case "uuid":
+      return (value) => {
+        if (typeof value !== "string") return undefined;
+        const text = value.trim();
+        return UUID_TEXT.test(text) ? text.replace(/[{}-]/gu, "").toLowerCase() : undefined;
+      };
+    case "date":
+      return (value) => {
+        if (typeof value !== "string") return undefined;
+        try {
+          return String(parseDate(value));
+        } catch {
+          return undefined;
+        }
+      };
+    case "time":
+      return timeIdentity;
+    case "interval":
+      return intervalIdentity;
+    case "json":
+    case "jsonb":
+    case "array":
+      // No SQL `=` for these: the statement fails before any row changes.
+      return () => undefined;
+    case "enum":
+      return (value) => (typeof value === "string" ? value : undefined);
+    case undefined:
+      break;
+  }
+  switch (column.type) {
+    case "boolean":
+      return (value) => (typeof value === "boolean" ? String(value) : undefined);
+    case "number":
+      return column.integer
+        ? integerIdentity(32)
+        : (value) => {
+            const key = floatKey(value, false);
+            return key === undefined ? undefined : floatIdentity(key);
+          };
+    case "string":
+      // Text input takes a number, bigint or boolean as its text, as a client sends it.
+      return (value) =>
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "bigint" ||
+        typeof value === "boolean"
+          ? String(value)
+          : undefined;
+  }
+}
+
+/** A value no identity reads: distinct by type and text, so it can only match itself. */
+const rawIdentity = (value: unknown): string =>
+  value instanceof Uint8Array
+    ? `bytes:${hex(value)}`
+    : value instanceof Date
+      ? `date:${String(dateMilliseconds(value))}`
+      : `${typeof value}:${String(value)}`;
 
 /**
  * A fully typed handle over one declared table: inserts require every non-nullable column without
@@ -107,6 +476,10 @@ export function typedTable<TTable extends AnyTable>(
   const generatedColumns = new Set(
     columns.flatMap(([name, column]) => (column.isGenerated ? [name] : [])),
   );
+  const arrayColumns = columns.flatMap(([name, column]) =>
+    column.sqlDomain?.kind === "array" ? [name] : [],
+  );
+  const declared = new Map<string, AnyColumn>(columns);
   const uniqueColumn = columns.find(([, column]) => column.isUnique)?.[0];
   const keyColumns: readonly string[] =
     definition.primaryKey.length > 0
@@ -114,6 +487,7 @@ export function typedTable<TTable extends AnyTable>(
       : uniqueColumn === undefined
         ? []
         : [uniqueColumn];
+  const keyIdentities = keyColumns.map((name) => keyIdentity(declared.get(name)));
   const table = quote(definition.name);
   const selectList = columnNames.map(quote).join(", ");
 
@@ -130,6 +504,16 @@ export function typedTable<TTable extends AnyTable>(
     }
     return keyColumns.map((name) => (key as Record<string, unknown>)[name]);
   };
+  /**
+   * A value as a parameter for `name`: a `Date` a read returned binds as its exact timestamp
+   * text, and an array must have the dimensions its declaration types.
+   */
+  const bindValue = (name: string, value: unknown, context: string): Param => {
+    const column = declared.get(name);
+    if (column?.type === "datetime") return bindTimestamp(value) as Param;
+    if (column?.sqlDomain?.kind === "array") validateArrayColumnValue(column, value, context);
+    return value as Param;
+  };
   /** `"k1" = $n AND "k2" = $m`, pushing the key's parts onto `params`. */
   const keyPredicate = (key: unknown, params: Param[]): string => {
     const parts = keyParts(key);
@@ -138,39 +522,50 @@ export function typedTable<TTable extends AnyTable>(
     }
     return parts
       .map((part, index) => {
-        params.push(part as Param);
-        return `${quote(keyColumns[index] ?? "")} = $${String(params.length)}`;
+        const name = keyColumns[index] ?? "";
+        params.push(bindValue(name, part, `${definition.name}.${name} key`));
+        return `${quote(name)} = $${String(params.length)}`;
       })
       .join(" AND ");
   };
+  /** The key's identity under SQL `=`: two keys that address one row have the same token. */
   const keyToken = (key: unknown): string =>
     JSON.stringify(
-      keyParts(key).map((part) =>
-        part instanceof Date
-          ? ["date", dateMilliseconds(part)]
-          : typeof part === "number" || typeof part === "bigint"
-            ? ["num", String(part)]
-            : [typeof part, String(part)],
-      ),
+      keyParts(key).map((part, index) => {
+        const identity = keyIdentities[index]?.(part);
+        return identity === undefined ? ["raw", rawIdentity(part)] : ["sql", identity];
+      }),
     );
   const assertKeys = (keys: readonly unknown[], operation: "update" | "delete"): void => {
     if (keys.length === 0) throw new TypeError(`An ${operation} needs at least one key`);
-    const seen = new Set<string>();
-    for (const key of keys) {
+    const seen = new Map<string, number>();
+    keys.forEach((key, index) => {
       const token = keyToken(key);
-      if (seen.has(token)) throw new TypeError(`Duplicate key in ${operation}: ${token}`);
-      seen.add(token);
-    }
+      const first = seen.get(token);
+      if (first !== undefined) {
+        throw new TypeError(
+          `Duplicate key in ${operation}: keys[${String(first)}] and keys[${String(index)}] ` +
+            `address the same row of ${definition.name}`,
+        );
+      }
+      seen.set(token, index);
+    });
   };
   const decodeRows = (result: Result): Array<InferRow<TTable>> => {
     const rows = result.rows() as Array<Record<string, unknown>>;
-    if (datetimeColumns.size > 0) {
+    if (datetimeColumns.size > 0 || arrayColumns.length > 0) {
       for (const row of rows) {
         for (const name of datetimeColumns) {
           const value = row[name];
           if (typeof value !== "string") continue;
-          const micros = parseTimestamp(value);
-          if (micros !== null) row[name] = new Date(unixMillisFromTimestamp(micros));
+          const date = decodeTimestamp(value);
+          if (date !== undefined) row[name] = date;
+        }
+        for (const name of arrayColumns) {
+          const column = declared.get(name);
+          if (column !== undefined) {
+            validateArrayColumnValue(column, row[name], `${definition.name}.${name} read`);
+          }
         }
       }
     }
@@ -190,11 +585,13 @@ export function typedTable<TTable extends AnyTable>(
     const insertColumns = [...names];
     const params: Param[] = [];
     const values = rows
-      .map((row) => {
+      .map((row, index) => {
         const slots = insertColumns.map((name) => {
           const value = row[name];
           if (!Object.hasOwn(row, name) || value === undefined) return "DEFAULT";
-          params.push(value as Param);
+          params.push(
+            bindValue(name, value, `${definition.name}.${name} in rows[${String(index)}]`),
+          );
           return `$${String(params.length)}`;
         });
         return `(${slots.join(", ")})`;
@@ -241,7 +638,7 @@ export function typedTable<TTable extends AnyTable>(
         values.forEach((value, index) => {
           if (value === undefined) return;
           const predicate = keyPredicate(input.keys[index], params);
-          params.push(value as Param);
+          params.push(bindValue(name, value, `${definition.name}.${name} change ${String(index)}`));
           branches.push(`WHEN ${predicate} THEN $${String(params.length)}`);
         });
         if (branches.length > 0) {
@@ -279,7 +676,14 @@ export function typedTable<TTable extends AnyTable>(
       const conditions = Object.entries(options.where ?? {}).flatMap(([name, value]) => {
         if (value === undefined) return [];
         if (value === null) return [`${quote(name)} IS NULL`];
-        params.push(value);
+        const domain = declared.get(name)?.sqlDomain?.kind;
+        if (domain === "json" || domain === "jsonb" || domain === "array") {
+          throw new TypeError(
+            `A where filter on ${domain} column ${definition.name}.${name} takes only null ` +
+              `(IS NULL): SQL has no equality for ${domain} values here`,
+          );
+        }
+        params.push(bindValue(name, value, `${definition.name}.${name} filter`));
         return [`${quote(name)} = $${String(params.length)}`];
       });
       const order = (options.orderBy ?? keyColumns).map((term) =>

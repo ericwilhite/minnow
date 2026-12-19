@@ -1133,14 +1133,14 @@
               "name": "TypedTable",
               "kind": "type",
               "declarations": [
-                "export interface TypedTable<TTable extends AnyTable> {\n    readonly definition: TTable;\n    insert(rows: ReadonlyArray<InferInsertRow<TTable>>, options?: TypedTableInsertOptions): Promise<Result>;\n    upsert(rows: ReadonlyArray<InferInsertRow<TTable>>, options?: CallOptions): Promise<Result>;\n    update(input: {\n        readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>>;\n        readonly changes: TypedTableChanges<TTable>;\n    }, options?: CallOptions): Promise<Result>;\n    delete(input: {\n        readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>>;\n    }, options?: CallOptions): Promise<Result>;\n    get(key: PrimaryKeyValue<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;\n    all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;\n}"
+                "export interface TypedTable<TTable extends AnyTable> {\n    readonly definition: TTable;\n    insert(rows: ReadonlyArray<TypedTableInsertRow<TTable>>, options?: TypedTableInsertOptions): Promise<Result>;\n    upsert(rows: ReadonlyArray<TypedTableInsertRow<TTable>>, options?: CallOptions): Promise<Result>;\n    update(input: {\n        readonly keys: ReadonlyArray<TypedTableKey<TTable>>;\n        readonly changes: TypedTableChanges<TTable>;\n    }, options?: CallOptions): Promise<Result>;\n    delete(input: {\n        readonly keys: ReadonlyArray<TypedTableKey<TTable>>;\n    }, options?: CallOptions): Promise<Result>;\n    get(key: TypedTableKey<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;\n    all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;\n}"
               ]
             },
             {
               "name": "TypedTableChanges",
               "kind": "type",
               "declarations": [
-                "export type TypedTableChanges<TTable extends AnyTable> = {\n    readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<InferUpdateChanges<TTable>[K]>;\n};"
+                "export type TypedTableChanges<TTable extends AnyTable> = {\n    readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<TimestampInput<InferUpdateChanges<TTable>[K]>>;\n};"
               ]
             },
             {
@@ -1154,7 +1154,7 @@
               "name": "TypedTableFilter",
               "kind": "type",
               "declarations": [
-                "export type TypedTableFilter<TTable extends AnyTable> = {\n    readonly [K in ColumnName<TTable>]?: InferRow<TTable>[K] | undefined;\n};"
+                "export type TypedTableFilter<TTable extends AnyTable> = {\n    readonly [K in ColumnName<TTable>]?: FilterValue<TTable, K> | undefined;\n};"
               ]
             },
             {
@@ -1162,6 +1162,20 @@
               "kind": "type",
               "declarations": [
                 "export interface TypedTableInsertOptions extends CallOptions {\n    readonly ignoreConflicts?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "TypedTableInsertRow",
+              "kind": "type",
+              "declarations": [
+                "export type TypedTableInsertRow<TTable extends AnyTable> = {\n    [K in keyof InferInsertRow<TTable>]: TimestampInput<InferInsertRow<TTable>[K]>;\n};"
+              ]
+            },
+            {
+              "name": "TypedTableKey",
+              "kind": "type",
+              "declarations": [
+                "export type TypedTableKey<TTable extends AnyTable> = KeyInput<PrimaryKeyValue<TTable>>;"
               ]
             },
             {
@@ -2738,14 +2752,14 @@
               "name": "TypedTable",
               "kind": "type",
               "declarations": [
-                "export interface TypedTable<TTable extends AnyTable> {\n    readonly definition: TTable;\n    insert(rows: ReadonlyArray<InferInsertRow<TTable>>, options?: TypedTableInsertOptions): Promise<Result>;\n    upsert(rows: ReadonlyArray<InferInsertRow<TTable>>, options?: CallOptions): Promise<Result>;\n    update(input: {\n        readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>>;\n        readonly changes: TypedTableChanges<TTable>;\n    }, options?: CallOptions): Promise<Result>;\n    delete(input: {\n        readonly keys: ReadonlyArray<PrimaryKeyValue<TTable>>;\n    }, options?: CallOptions): Promise<Result>;\n    get(key: PrimaryKeyValue<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;\n    all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;\n}"
+                "export interface TypedTable<TTable extends AnyTable> {\n    readonly definition: TTable;\n    insert(rows: ReadonlyArray<TypedTableInsertRow<TTable>>, options?: TypedTableInsertOptions): Promise<Result>;\n    upsert(rows: ReadonlyArray<TypedTableInsertRow<TTable>>, options?: CallOptions): Promise<Result>;\n    update(input: {\n        readonly keys: ReadonlyArray<TypedTableKey<TTable>>;\n        readonly changes: TypedTableChanges<TTable>;\n    }, options?: CallOptions): Promise<Result>;\n    delete(input: {\n        readonly keys: ReadonlyArray<TypedTableKey<TTable>>;\n    }, options?: CallOptions): Promise<Result>;\n    get(key: TypedTableKey<TTable>, options?: CallOptions): Promise<InferRow<TTable> | undefined>;\n    all(options?: TypedTableQueryOptions<TTable>): Promise<Array<InferRow<TTable>>>;\n}"
               ]
             },
             {
               "name": "TypedTableChanges",
               "kind": "type",
               "declarations": [
-                "export type TypedTableChanges<TTable extends AnyTable> = {\n    readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<InferUpdateChanges<TTable>[K]>;\n};"
+                "export type TypedTableChanges<TTable extends AnyTable> = {\n    readonly [K in keyof InferUpdateChanges<TTable>]?: ReadonlyArray<TimestampInput<InferUpdateChanges<TTable>[K]>>;\n};"
               ]
             },
             {
@@ -2759,7 +2773,7 @@
               "name": "TypedTableFilter",
               "kind": "type",
               "declarations": [
-                "export type TypedTableFilter<TTable extends AnyTable> = {\n    readonly [K in ColumnName<TTable>]?: InferRow<TTable>[K] | undefined;\n};"
+                "export type TypedTableFilter<TTable extends AnyTable> = {\n    readonly [K in ColumnName<TTable>]?: FilterValue<TTable, K> | undefined;\n};"
               ]
             },
             {
@@ -2767,6 +2781,20 @@
               "kind": "type",
               "declarations": [
                 "export interface TypedTableInsertOptions extends CallOptions {\n    readonly ignoreConflicts?: boolean;\n}"
+              ]
+            },
+            {
+              "name": "TypedTableInsertRow",
+              "kind": "type",
+              "declarations": [
+                "export type TypedTableInsertRow<TTable extends AnyTable> = {\n    [K in keyof InferInsertRow<TTable>]: TimestampInput<InferInsertRow<TTable>[K]>;\n};"
+              ]
+            },
+            {
+              "name": "TypedTableKey",
+              "kind": "type",
+              "declarations": [
+                "export type TypedTableKey<TTable extends AnyTable> = KeyInput<PrimaryKeyValue<TTable>>;"
               ]
             },
             {
