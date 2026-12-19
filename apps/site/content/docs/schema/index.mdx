@@ -163,10 +163,11 @@ await customerTable.delete({ keys: [1] });
 
 - `insert(rows, { ignoreConflicts? })` fails with `UniqueViolationError` on a key that exists, unless `ignoreConflicts` skips those rows (`ON CONFLICT DO NOTHING`).
 - `upsert(rows)` replaces the row with the same key (`ON CONFLICT (key) DO UPDATE SET` every non-key column). Columns a row leaves out take their default, as on insert.
-- `update({ keys, changes })` takes one array per column, aligned with `keys`. An `undefined` entry leaves that row's column unchanged.
-- `get(key)` and `delete({ keys })` take the key value; a composite key is an object such as `{ order_id: 1, line_no: 2 }`.
-- `all({ where?, orderBy?, limit? })` filters by column equality (`null` matches `IS NULL`) and sorts by the table's key unless you pass `orderBy`.
-- `column.datetime()` and `column.timestamp()` values read back as `Date`, as `InferRow` declares.
+- `update({ keys, changes })` takes one array per column, aligned with `keys`. An `undefined` entry leaves that row's column unchanged. Duplicate keys that SQL compares as equal (for example, UUID case differences, `NUMERIC` `"1.0"` vs `"1.00"`, `REAL` rounding, or equivalent timestamps) throw a `TypeError`.
+- `get(key)` and `delete({ keys })` take the key value; a composite key is an object such as `{ order_id: 1, line_no: 2 }`. Duplicate SQL-equal keys in `delete()` throw a `TypeError`.
+- `all({ where?, orderBy?, limit? })` filters by column equality (`null` matches `IS NULL`) and sorts by the table's key unless you pass `orderBy`. For `json`, `jsonb`, and `array` columns, `where` accepts only `null` (`IS NULL`); passing a non-null value throws a `TypeError`.
+- `column.datetime()` and `column.timestamp()` values read back as `Date`, as `InferRow` declares, and keys, filters, and writes accept ISO timestamp strings as well as `Date`. A `Date` returned by `typedTable()` preserves exact microsecond precision when passed back to `get()`, `update()`, `delete()`, or `where`; a `Date` constructed in JavaScript addresses its exact millisecond.
+- `column.array()` values are one-dimensional; nested arrays are rejected with a `TypeError` on writes, reads, and schema validation.
 
 ## Inspecting the live catalog
 

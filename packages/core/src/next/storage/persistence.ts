@@ -5,7 +5,9 @@
  * or reordered writes on crash, while `navigator.storage.persist()` asks the browser to protect
  * the entire origin from automatic quota eviction.
  */
-import { MinnowError } from "../../minnow-error.js";
+import { OriginPersistenceRequiredError } from "../errors.js";
+
+export { OriginPersistenceRequiredError };
 
 /** How an application wants the browser to treat origin-level eviction protection. */
 export type OriginPersistencePolicy = "best-effort" | "request" | "required";
@@ -22,17 +24,6 @@ export interface OriginPersistenceStatus {
   readonly requested: boolean;
   /** Why `persisted` has its current value. */
   readonly reason: OriginPersistenceReason;
-}
-
-/**
- * The browser declined or could not provide eviction protection required by the application.
- *
- * This is separate from adapter durability. Strict IndexedDB/OPFS commits protect against torn
- * or reordered writes; only the browser can protect an entire origin from quota eviction.
- */
-export class OriginPersistenceRequiredError extends MinnowError {
-  readonly code = "MINNOW_ORIGIN_PERSISTENCE_REQUIRED";
-  override readonly name = "OriginPersistenceRequiredError";
 }
 
 /** Minimal `navigator.storage` surface used for origin persistence checks and requests. */

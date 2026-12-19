@@ -65,6 +65,7 @@ import {
   DatabaseIdentityExhaustedError,
   DurableFormatError,
   IndexKeyLimitError,
+  OriginPersistenceRequiredError,
   OwnerUnresponsiveError,
   RequestExpiredError,
   SessionLostError,
@@ -610,6 +611,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["UnsupportedEncodingError", UnsupportedEncodingError],
   ["LegacyDataError", LegacyDataError],
   ["DatabaseIdentityExhaustedError", DatabaseIdentityExhaustedError],
+  ["OriginPersistenceRequiredError", OriginPersistenceRequiredError],
   ["MemoryAdmissionError", MemoryAdmissionError],
   ["InvalidStoreNameError", InvalidStoreNameError],
 ]);

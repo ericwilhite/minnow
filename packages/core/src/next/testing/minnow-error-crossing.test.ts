@@ -167,9 +167,6 @@ const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
   "MemtableMemoryError",
   "MetadataAllocationTooLargeError",
   "NativeWriteStepChangedError",
-  // Thrown only on the page by `ensureOriginPersistence` (storage/persistence.ts), never by an
-  // owner; registering it would pull next/storage/ into the thin client (client-isolation.test.ts).
-  "OriginPersistenceRequiredError",
   "OwnerFigureContractError",
   "OwnerPlacementRequiredError",
   "OwnershipLostError",

@@ -7,7 +7,7 @@ import {
 
 installOwnerWorker(
   self as unknown as OwnerWorkerScope,
-  async (database) => (await chooseBackend(database, globalThis)).backend,
+  async (database, options) => (await chooseBackend(database, globalThis, options)).backend,
   {},
   { locks: navigator.locks },
 );

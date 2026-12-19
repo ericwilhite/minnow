@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
-import { DatabaseIdentityExhaustedError } from "../errors.js";
+import { DatabaseIdentityExhaustedError, OriginPersistenceRequiredError } from "../errors.js";
 import { UnsupportedEncodingError } from "../format/encoding.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { InvalidStoreNameError } from "../store-name.js";
@@ -154,6 +154,12 @@ describe("terminal owner startup error propagation", () => {
       make: () => new DatabaseIdentityExhaustedError(),
       ctor: DatabaseIdentityExhaustedError,
       code: "MINNOW_DATABASE_ID_EXHAUSTED",
+    },
+    {
+      label: "OriginPersistenceRequiredError",
+      make: () => new OriginPersistenceRequiredError("Persistent origin storage denied"),
+      ctor: OriginPersistenceRequiredError,
+      code: "MINNOW_ORIGIN_PERSISTENCE_REQUIRED",
     },
     {
       label: "MemoryAdmissionError (over the cap)",

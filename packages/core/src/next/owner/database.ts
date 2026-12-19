@@ -16,6 +16,7 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     let closed = false;
     let replaced: DatabaseReplacedError | null = null;
     let reconnecting: Promise<void> | null = null;
+    let stopMessage = "The local native owner stopped";
     const setStatus = (next: ClientStatus) => {
       if (currentStatus === next) return;
       currentStatus = next;
@@ -48,9 +49,8 @@ export class MinnowDatabase extends MinnowDatabaseClient {
             },
             (error: unknown) => {
               if (closed || replaced !== null) return;
-              client.giveUp(
-                `The local native owner could not reconnect (${error instanceof Error ? error.message : String(error)})`,
-              );
+              stopMessage = `The local native owner could not reconnect (${error instanceof Error ? error.message : String(error)})`;
+              client.giveUp(stopMessage);
               setStatus("unresponsive");
             },
           )
@@ -65,7 +65,8 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       };
       client.onStepDown = (reason) => {
         if (closed || replaced !== null) return;
-        client.giveUp(`The local native owner stopped (${reason})`);
+        stopMessage = `The local native owner stopped (${reason})`;
+        client.giveUp(stopMessage);
         setStatus("unresponsive");
       };
       const db = new MinnowDatabase(client, {
@@ -76,11 +77,11 @@ export class MinnowDatabase extends MinnowDatabaseClient {
             return reconnecting.then(() => {
               if (closed) throw new ClientClosedError();
               if (replaced !== null) throw replaced;
-              if (client.gaveUp) throw new OwnerUnreachableError("The local native owner stopped");
+              if (client.gaveUp) throw new OwnerUnreachableError(stopMessage);
             });
           }
           return client.gaveUp
-            ? Promise.reject(new OwnerUnreachableError("The local native owner stopped"))
+            ? Promise.reject(new OwnerUnreachableError(stopMessage))
             : Promise.resolve();
         },
         status: () =>

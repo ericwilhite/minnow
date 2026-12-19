@@ -37,13 +37,25 @@ for the semver and stored-format compatibility policy.
   `parseTimestamp`) now has `code` `MINNOW_DATETIME_SYNTAX`, `sqlState` `22007`, and its own
   `name` (invalid SQL casts such as `'x'::timestamp` raise `ExecutionError` with the same `code`
   and `sqlState`); `SqlCompileError` has `code` `MINNOW_SQL_COMPILE`.
-- **`classifyError` (`@minnowdb/core`):** the result's `sqlstate` field is renamed `sqlState`, to
-  match the errors. `ConnectionRefusedError.reason` is typed by the new `ConnectionRefusedReason`.
+- **`classifyError` & error fields (`@minnowdb/core`):** the result's `sqlstate` field is renamed
+  `sqlState`, to match the errors. `ConnectionRefusedError.reason` is typed by the new
+  `ConnectionRefusedReason`. `IndexKeyLimitError` now carries `sqlState: "54000"`, and
+  `MemoryAdmissionError` exposes `overCap` (`true` when the minimum required exceeds
+  `memoryLimitBytes`, classifying as `kind: "sql"`, `retryable: false`). Deterministic worker
+  startup refusals (including `StoreQuotaError`, `DatabaseIdentityExhaustedError`,
+  `OriginPersistenceRequiredError`, `InvalidStoreNameError`, and over-cap `MemoryAdmissionError`)
+  now fail fast on the first attempt instead of retrying into `OwnerUnreachableError`.
+  `SharedArrayBuffer`-backed views are rejected with `TypeError` on write, query, and parameter
+  inputs for strict input isolation.
 - **`typedTable()` and `column.array()` on 1.0 (`@minnowdb/core`):** `typedTable()` takes a
   `MinnowDatabase`, `MinnowDatabaseClient` or transaction and adds `get(key)` and
-  `all({ where, orderBy, limit })` (replacing `rows()`) and `insert(rows, { ignoreConflicts })`.
-  `upsert()` now renders standard `ON CONFLICT (key) DO UPDATE SET`, and `column.array(element)`
-  infers native JavaScript arrays (`Array<T | null>`) matching 1.0 runtime behavior. See
+  `all({ where, orderBy, limit })` (replacing `rows()`) and `insert(rows, { ignoreConflicts })`,
+  with new exported types `TypedTableKey` and `TypedTableInsertRow`. Timestamp keys, filters, and
+  writes accept ISO timestamp strings as well as `Date`, and `Date` values returned by reads
+  preserve exact microsecond precision when passed back. `update()` and `delete()` reject
+  SQL-equivalent duplicate keys, `where` on JSON/JSONB/array columns allows only `null`,
+  `upsert()` renders standard `ON CONFLICT (key) DO UPDATE SET`, and `column.array(element)`
+  infers and enforces one-dimensional native JavaScript arrays (`Array<T | null>`). See
   [typed table handles](/docs/schema#typed-table-handles).
 - **Smaller public entry points (`@minnowdb/core`):** `@minnowdb/core/schema` now exports the
   schema DSL, its row types, and `typedTable` only. The migration planner internals
@@ -100,6 +112,11 @@ for the semver and stored-format compatibility policy.
   - Added the barrier-first automatic format upgrade runner (`runFormatUpgrade`), which opening a
     database runs before it serves anything, and frozen 1.0 OPFS, IndexedDB, and portable snapshot
     compatibility fixtures.
+  - Hardened storage layout & deletion guards: `listDatabases()` and `deleteDatabase()` /
+    `deleteIndexedDbDatabase()` inspect IndexedDB object-store layout before classifying or
+    deleting `minnow-core:*` names (preventing accidental deletion of 0.x or unrelated databases),
+    IndexedDB refuses unrelated non-empty layouts without schema mutation, and OPFS refuses a
+    missing or truncated WAL log over an existing published root without creating files.
 - **64 MiB single-value limit (`@minnowdb/core`):** writing one value larger than 64 MiB
   (67,108,864 bytes) now fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE
   `54000`) before anything is stored. See [data types](/docs/sql/ddl#data-types--javascript-mapping).

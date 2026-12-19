@@ -86,7 +86,7 @@ import {
   type LifecycleEvent,
   type SkewSignal,
 } from "./election.js";
-import { DatabaseIdentityExhaustedError } from "../errors.js";
+import { DatabaseIdentityExhaustedError, OriginPersistenceRequiredError } from "../errors.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { InvalidStoreNameError } from "../store-name.js";
 import {
@@ -124,9 +124,9 @@ import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
  * covers `UnsupportedCatalogError` and `UnsupportedEncodingError`); a store another adapter or
  * process holds; a full origin (`StoreQuotaError`); an exhausted database identity; an invalid
  * store name; a memory minimum above the cap (`overCap`; plain memory pressure is transient and
- * retried). (`OriginPersistenceRequiredError` is thrown only on the page, by
- * `ensureOriginPersistence`, never by an owner.) Automatic retries stop; an explicit `start()` after
- * the condition changed (space freed, a larger cap) tries again.
+ * retried); or required origin persistence declined inside a worker backend opener. Automatic
+ * retries stop; an explicit `start()` after the condition changed (space freed, a larger cap,
+ * persistence granted) tries again.
  */
 function isTerminalStartupError(error: unknown): error is Error {
   return (
@@ -139,6 +139,7 @@ function isTerminalStartupError(error: unknown): error is Error {
     error instanceof DurableFormatError ||
     error instanceof StoreQuotaError ||
     error instanceof DatabaseIdentityExhaustedError ||
+    error instanceof OriginPersistenceRequiredError ||
     error instanceof InvalidStoreNameError ||
     (error instanceof MemoryAdmissionError && error.overCap)
   );

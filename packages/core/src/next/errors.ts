@@ -179,3 +179,14 @@ export class IndexKeyLimitError extends RangeError {
     this.name = "IndexKeyLimitError";
   }
 }
+
+/**
+ * The browser declined or could not provide eviction protection required by the application.
+ *
+ * This is separate from adapter durability. Strict IndexedDB/OPFS commits protect against torn
+ * or reordered writes; only the browser can protect an entire origin from quota eviction.
+ */
+export class OriginPersistenceRequiredError extends MinnowError {
+  readonly code = "MINNOW_ORIGIN_PERSISTENCE_REQUIRED";
+  override readonly name = "OriginPersistenceRequiredError";
+}
