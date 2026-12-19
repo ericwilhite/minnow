@@ -2021,4 +2021,252 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
   });
+
+  it("Round 13 (Astra P1): FilterOperator evaluates compound nextval() predicates row-by-row so memory growth never advances a sequence twice", async () => {
+    const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const backend = new MemoryBackend();
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const ch = new MessageChannel();
+    owner.accept(ch.port2);
+    const proto = new ProtocolClient();
+    await proto.connect(ch.port1);
+    const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    try {
+      await db.migrate(schema([t]));
+      const body = "a".repeat(64 * 1024);
+      await db.insert(
+        "t",
+        Array.from({ length: 8 }, (_, i) => ({ id: i + 1, body })),
+      );
+      await db.execute("CREATE SEQUENCE s");
+      const res = await db.execute(
+        "SELECT id FROM (SELECT id, body FROM t LIMIT 8) q WHERE nextval('s') + length(repeat(body, 32)) <= 2097160",
+      );
+      const rows = [...res];
+      expect(rows.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      const currRes = await db.query("SELECT currval('s') AS cur");
+      expect([...currRes]).toEqual([{ cur: 8n }]);
+    } finally {
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
+    }
+  });
+
+  it("Round 13 (Astra P2 #1 + Neon P1): fresh memtable pushed filters capture retired varlen bytes and avoid spin loops", async () => {
+    const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const backend = new MemoryBackend();
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const ch = new MessageChannel();
+    owner.accept(ch.port2);
+    const proto = new ProtocolClient();
+    await proto.connect(ch.port1);
+    const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    try {
+      await db.migrate(schema([t]));
+      await db.insert("t", [{ id: 1, body: "a".repeat(1 * MiB) }]);
+      const runFresh = async (sql: string) => {
+        const t0 = performance.now();
+        const res = await db.query(sql);
+        return { rows: [...res], ms: performance.now() - t0 };
+      };
+      const asymmetric = await runFresh(
+        "SELECT id FROM t WHERE length(repeat(body, 1)) + length(repeat(body, 30)) > 0",
+      );
+      expect(asymmetric.rows).toEqual([{ id: 1 }]);
+      expect(asymmetric.ms).toBeLessThan(QUICK_MS);
+
+      const reverse = await runFresh(
+        "SELECT id FROM t WHERE length(repeat(body, 30)) + length(repeat(body, 1)) > 0",
+      );
+      expect(reverse.rows).toEqual([{ id: 1 }]);
+      expect(reverse.ms).toBeLessThan(QUICK_MS);
+
+      const multiTerm = await runFresh(
+        "SELECT id FROM t WHERE length(repeat(body, 23)) + length(repeat('b', 675840)) + length(repeat('c', 4096)) > 0",
+      );
+      expect(multiTerm.rows).toEqual([{ id: 1 }]);
+      expect(multiTerm.ms).toBeLessThan(QUICK_MS);
+    } finally {
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
+    }
+  });
+
+  it("Round 13 (Astra P2 #2 + Neon P2): parked-cursor inserts use exact cell byte floors across UTF-8, json, jsonb, and text[]", async () => {
+    const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const u = table(
+      "u",
+      {
+        id: column.integer(),
+        txt: column.text().nullable(),
+        j: column.json().nullable(),
+        jb: column.jsonb().nullable(),
+        arr: column.array("text").nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+    const backend = new MemoryBackend();
+    {
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      writer.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      await db.migrate(schema([t, u]));
+      for (let i = 0; i < 20; i += 4) {
+        await db.insert(
+          "t",
+          Array.from({ length: 4 }, (_, j) => ({ id: i + j + 1, body: "x".repeat(1 * MiB) })),
+        );
+      }
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await writer.close();
+    }
+
+    const cases = [
+      {
+        name: "16 MiB multibyte UTF-8 text",
+        row: { id: 1, txt: "界".repeat(Math.floor((16 * MiB) / 3)), j: null, jb: null, arr: null },
+        deterministic: false,
+      },
+      {
+        name: "4 MiB jsonb",
+        row: {
+          id: 2,
+          txt: null,
+          j: null,
+          jb: JSON.stringify({ p: "a".repeat(4 * MiB) }),
+          arr: null,
+        },
+        deterministic: false,
+      },
+      {
+        name: "5 MiB json",
+        row: {
+          id: 3,
+          txt: null,
+          j: JSON.stringify({ p: "a".repeat(5 * MiB) }),
+          jb: null,
+          arr: null,
+        },
+        deterministic: false,
+      },
+      {
+        name: "12 MiB text[]",
+        row: {
+          id: 4,
+          txt: null,
+          j: null,
+          jb: null,
+          arr: Array.from({ length: 12 }, () => "a".repeat(1 * MiB)),
+        },
+        deterministic: false,
+      },
+      {
+        // 20 MiB × 3 = 60 MiB > 55.6 MiB usable cap (pins the 3× write floor: a 2× floor would be 40 MiB).
+        name: "20 MiB text exceeds 3x floor",
+        row: { id: 5, txt: "a".repeat(20 * MiB), j: null, jb: null, arr: null },
+        deterministic: true,
+      },
+    ];
+
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const ch = new MessageChannel();
+    owner.accept(ch.port2);
+    const proto = new ProtocolClient();
+    await proto.connect(ch.port1);
+    const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    try {
+      // 1 parked cursor leaves room for metadata admission so every case reaches BatchInputSource
+      // and tests exactCellPayloadBytes + the 3x single-row floor directly.
+      const it = db.cursor("SELECT id, body FROM t", [], { frameRows: 10 })[Symbol.asyncIterator]();
+      try {
+        await it.next();
+        await new Promise((r) => setTimeout(r, 100));
+        for (const c of cases) {
+          const res = await timed(c.name, db.insert("u", [c.row]));
+          expect(res.error, c.name).toMatchObject(c.deterministic ? DETERMINISTIC : TRANSIENT);
+          expect(classifyError(res.error).retryable, c.name).toBe(!c.deterministic);
+        }
+      } finally {
+        await it.return?.();
+      }
+      for (const c of cases.filter((x) => !x.deterministic)) {
+        await db.insert("u", [c.row]);
+      }
+    } finally {
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
+    }
+  });
+
+  it("Round 13 (Fable P1 + P2): UPDATE ... RETURNING under tight cap never hangs in commit growth and never reports persistent overCap:false on an idle DB", async () => {
+    const previousStall = Governor.stallAfterMs;
+    Governor.stallAfterMs = null;
+    try {
+      const t = table(
+        "t",
+        { id: column.integer(), n: column.integer(), body: column.text() },
+        { primaryKey: ["id"] },
+      );
+      const u = table(
+        "u",
+        { id: column.integer(), v: column.integer(), body: column.text() },
+        { primaryKey: ["id"] },
+      );
+      const s = schema([t, u]);
+      for (const kb of [1536, 2048]) {
+        const backend = new MemoryBackend();
+        const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+        const ch = new MessageChannel();
+        owner.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        try {
+          const pad = "x".repeat(kb * 1024);
+          await db.migrate(s);
+          await db.insert("t", [
+            { id: 1, n: 0, body: pad },
+            { id: 2, n: 0, body: pad },
+            { id: 3, n: 0, body: pad },
+          ]);
+          await db.execute("INSERT INTO u SELECT id, 1, body FROM t");
+          await db.execute(
+            "INSERT INTO u SELECT id, 1, body FROM t ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1",
+          );
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            const label = `64M ${String(kb)}K attempt #${String(attempt)}`;
+            const res = await timed(
+              label,
+              db.execute(
+                "UPDATE t SET n = n + 1 WHERE length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)",
+              ),
+            );
+            expect(res.ms, label).toBeLessThan(QUICK_MS);
+            expect(res.error, label).toMatchObject(DETERMINISTIC);
+            expect(classifyError(res.error).retryable, label).toBe(false);
+          }
+        } finally {
+          proto.close();
+          ch.port1.close();
+          ch.port2.close();
+          const closeStart = Date.now();
+          await owner.close();
+          expect(Date.now() - closeStart).toBeLessThan(QUICK_MS);
+        }
+      }
+    } finally {
+      Governor.stallAfterMs = previousStall;
+    }
+  });
 });

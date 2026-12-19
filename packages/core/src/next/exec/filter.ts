@@ -136,7 +136,9 @@ export class FilterOperator implements Operator {
     const seqCalls = countSequenceCalls(predicate);
     this.#sequenceAttempt = seqCalls > 0 ? (context.sequenceAttempt ?? { value: 0 }) : null;
     this.#rowByRowSequences =
-      seqCalls > 1 || (hasNextvalCall(predicate) && conjuncts(predicate).length > 1);
+      seqCalls > 1 ||
+      (hasNextvalCall(predicate) &&
+        (conjuncts(predicate).length > 1 || !isTrivialWithSequence(predicate)));
     const compileContext =
       this.#sequenceAttempt !== null && context.sequenceAttempt === undefined
         ? { ...context, sequenceAttempt: this.#sequenceAttempt }
@@ -294,12 +296,13 @@ export class FilterOperator implements Operator {
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {
-                const denied = Math.max(error.bytes, this.rowHost?.consumeDenied() ?? 0);
+                const hostDenied = this.rowHost?.consumeDenied() ?? 0;
+                const denied = Math.max(error.bytes, hostDenied);
                 const liveVarlen = arena.retireVarlenBytes();
                 loan?.repay();
                 loan = null;
                 if (progress?.grow && guard) {
-                  const required = liveVarlen + denied;
+                  const required = Math.max(liveVarlen + error.bytes, denied);
                   need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
                   const borrowed = await progress.grow(need);
@@ -606,12 +609,13 @@ export class ProjectOperator implements Operator {
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {
-                const denied = Math.max(error.bytes, progress?.host?.consumeDenied() ?? 0);
+                const hostDenied = progress?.host?.consumeDenied() ?? 0;
+                const denied = Math.max(error.bytes, hostDenied);
                 const liveVarlen = arena.retireVarlenBytes();
                 loan?.repay();
                 loan = null;
                 if (progress?.grow && guard) {
-                  const required = liveVarlen + denied;
+                  const required = Math.max(liveVarlen + error.bytes, denied);
                   need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
                   const borrowed = await progress.grow(need);
@@ -692,7 +696,8 @@ export class ProjectOperator implements Operator {
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {
-                const denied = Math.max(error.bytes, progress.host?.consumeDenied() ?? 0);
+                const hostDenied = progress.host?.consumeDenied() ?? 0;
+                const denied = Math.max(error.bytes, hostDenied);
                 const liveVarlen = arena.retireVarlenBytes();
                 loan?.repay();
                 loan = null;
@@ -701,7 +706,7 @@ export class ProjectOperator implements Operator {
                   continue;
                 }
                 if (progress.grow && guard) {
-                  const required = liveVarlen + denied;
+                  const required = Math.max(liveVarlen + error.bytes, denied);
                   need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
                   const borrowed = await progress.grow(need);

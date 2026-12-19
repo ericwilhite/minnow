@@ -1,4 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
+import type { StatementHoldings } from "../memory/governor.js";
 import type { ChangeFeed } from "./changes.js";
 /**
  * The write path as the owner composes it: transactions, group commit, durability and delivery,
@@ -320,7 +321,7 @@ export interface WriteTransaction {
    * The irreversible boundary ("Commit"). `TransactionStateError` (nothing committed) if a
    * statement is open or the transaction is not open.
    */
-  commit(request: CommitRequest | null): Promise<CommitReceipt>;
+  commit(request: CommitRequest | null, holdings?: () => StatementHoldings): Promise<CommitReceipt>;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
 }

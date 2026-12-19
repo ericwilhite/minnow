@@ -2831,6 +2831,10 @@ export class QueryExecution implements Execution {
     this.#drainReturning();
   }
 
+  waitingHoldings(): StatementHoldings {
+    return this.#runtime?.waitingHoldings() ?? { grants: [] };
+  }
+
   cancel(reason?: unknown): void {
     if (this.#delivered) return;
     const error = new QueryCancelledError(reason);

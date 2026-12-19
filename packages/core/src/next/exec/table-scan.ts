@@ -547,6 +547,7 @@ export class TableScan implements BatchSource {
   #segment = 0;
   #group: OpenGroup | null = null;
   #memoryScan: MemorySegmentScan | null = null;
+  #memoryFilterRetired = 0;
   /** Memory segments' staging (re-pointed chunks decode into it) and selection, charged. */
   #memoryOut: { out: ChunkOutput[]; selection: Selection; bytes: number } | null = null;
   #memColumns: Vector[] | null = null;
@@ -1071,8 +1072,12 @@ export class TableScan implements BatchSource {
         this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
           : (batch) => {
+              this.#memoryFilterRetired = 0;
               try {
                 return this.#memoryPredicate().select(batch);
+              } catch (error) {
+                this.#memoryFilterRetired = this.#options.context.arena.retireVarlenBytes();
+                throw error;
               } finally {
                 this.#options.context.arena.retireVarlen();
               }
@@ -1109,10 +1114,12 @@ export class TableScan implements BatchSource {
       try {
         for (;;) {
           try {
+            this.#memoryFilterRetired = 0;
             item = yield* this.#wait(scan.next(filterNeed > 0 ? 1 : stepRows));
             break;
           } catch (error) {
-            const liveVarlen = arena.retireVarlenBytes();
+            const liveVarlen = Math.max(arena.retireVarlenBytes(), this.#memoryFilterRetired);
+            this.#memoryFilterRetired = 0;
             const resolve = this.#options.context.resolveInitPlan;
             if (error instanceof DeferredInitPlanError && resolve !== undefined) {
               yield resolve(error.slot);

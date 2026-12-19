@@ -509,7 +509,7 @@ export class UpsertWriter implements Operator {
         if (!(error instanceof PageBudgetError)) throw error;
         need = Math.max(need + Math.max(65536, error.bytes), this.pool.room + error.bytes);
         guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
       }
     }
   }
@@ -582,7 +582,7 @@ export class UpsertWriter implements Operator {
         const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
         need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
         guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
       }
     }
     if (!matched) {
@@ -608,6 +608,7 @@ export class UpsertWriter implements Operator {
         this.grant,
         2 * this.#assigned.appendNeed(assigned, 0) + 65536,
         this.signal,
+        this.#rowHost?.onRefuse,
       );
       if (this.#assigned.append(assigned, null, 0, 1) !== 1)
         throw new ExpressionMemoryError(this.#assigned.appendNeed(assigned, 0));

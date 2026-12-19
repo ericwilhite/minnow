@@ -56,6 +56,8 @@ export interface ByteCharge {
   preflightAllocation?(bytes: number, optionalBytes?: number): void;
   allocate(bytes: number): boolean;
   free(bytes: number): void;
+  /** Live bytes currently charged against the underlying grant, when backed by one. */
+  readonly allocated?: number;
 }
 
 /**

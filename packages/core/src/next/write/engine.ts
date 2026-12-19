@@ -206,6 +206,7 @@ import {
   type LentHoldings,
   type Loan,
   type MemoryGovernor,
+  type StatementHoldings,
   type WaitingHoldings,
 } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
@@ -839,6 +840,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #sequenceBody: ByteWriter;
   readonly #commitBuffers: CommitBuffers;
   readonly #commitRuns = new Set<Promise<unknown>>();
+  /**
+   * Commit runs waiting with a statement's holdings (`#trackCommit`), never independent owner work
+   * that could free credit for that same waiting commit (`#ownWorkIdle`). Each is in
+   * `#commitRuns` too.
+   */
+  readonly #statementCommits = new Set<Promise<unknown>>();
   #commitEncoding = 0;
   #metadataWriters = 0;
   #runReadersPending = 0;
@@ -5329,6 +5336,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let capped = false;
     let clampedForFloor = false;
     let extraCreditHeld = false;
+    let countedWait = false;
 
     try {
       for (;;) {
@@ -5357,6 +5365,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
             setHold(freeNow());
             let credit: Grant | undefined;
             try {
+              if (!countedWait) {
+                countedWait = true;
+                this.maintenance.rowWaits += 1;
+              }
               credit = await this.#admitBeside("write path row read", deficit, holdings, signal);
             } catch (error) {
               if (error instanceof MemoryAdmissionError) {
@@ -6330,7 +6342,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#credits.hasMergeStep &&
       this.#commitEncoding === 0 &&
       !this.#appender.hasPendingWork &&
-      this.#commitRuns.size === 0 &&
+      this.#commitRuns.size === this.#statementCommits.size &&
       this.#minimumRuns.size === this.#statementMinimums.size &&
       this.#flushing.size === 0 &&
       !this.#flushScheduled &&
@@ -6397,14 +6409,42 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#changes ??= ChangeFeed.create(this.#metadataBudget, this.appliedLsn));
   }
 
-  commit(tx: TransactionImpl, request: CommitRequest | null): Promise<CommitReceipt> {
+  commit(
+    tx: TransactionImpl,
+    request: CommitRequest | null,
+    holdings?: () => StatementHoldings,
+  ): Promise<CommitReceipt> {
+    const commitHoldings =
+      holdings === undefined
+        ? undefined
+        : (): StatementHoldings => {
+            const extra = holdings();
+            return {
+              grants: extra.grants,
+              lent: extra.lent ?? this.writerHoldings(),
+              ...(extra.pins === undefined ? {} : { pins: extra.pins }),
+            };
+          };
     this.#changes?.prepare(tx, tx.undo);
-    if (hasFtsWrites(tx)) return this.#trackCommit(this.#commitFts(tx, request), tx);
+    if (hasFtsWrites(tx))
+      return this.#trackCommit(
+        this.#commitFts(tx, request, commitHoldings),
+        tx,
+        commitHoldings !== undefined,
+      );
     const staging = this.#txStaging.get(tx);
-    if (staging === undefined) return this.#commitNow(tx, request, () => null);
+    if (staging === undefined)
+      return this.#commitNow(tx, request, () => null, false, commitHoldings);
     // A large transaction: its staging is made exact first, then its frame names that root.
     return this.#restage(tx, staging).then(
-      (names) => this.#commitNow(tx, request, (tableId) => names.get(tableId) ?? null),
+      (names) =>
+        this.#commitNow(
+          tx,
+          request,
+          (tableId) => names.get(tableId) ?? null,
+          false,
+          commitHoldings,
+        ),
       (error: unknown) => {
         tx.undoTo(0);
         this.release(tx);
@@ -6421,8 +6461,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#ftsMutations;
   }
 
-  async #commitFts(tx: TransactionImpl, request: CommitRequest | null): Promise<CommitReceipt> {
-    await this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
+  async #commitFts(
+    tx: TransactionImpl,
+    request: CommitRequest | null,
+    holdings?: () => StatementHoldings,
+  ): Promise<CommitReceipt> {
+    await this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
     let reservation: FtsMutationCommit | null = null;
     const keyed = await hasFtsKeyedWrites(tx, { signal: this.#commitAbort.signal });
     const mutations = keyed
@@ -6456,8 +6500,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Reference-free keyed effects require no manifest publication, even if a flush is
       // currently publishing. Stream them without a transaction-sized descriptor array.
       return await (keyed
-        ? this.#streamCommit(tx, request, (tableId) => names?.get(tableId) ?? null)
-        : this.#commitNow(tx, request, (tableId) => names?.get(tableId) ?? null));
+        ? this.#streamCommit(tx, request, (tableId) => names?.get(tableId) ?? null, holdings)
+        : this.#commitNow(tx, request, (tableId) => names?.get(tableId) ?? null, false, holdings));
     } finally {
       tx.ftsSeal = null;
       if (this.#ftsMutationCommit?.tx === tx) this.#ftsMutationCommit = null;
@@ -6641,24 +6685,33 @@ export class WritePathImpl implements WritePath, EngineHooks {
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
     preflighted = false,
+    holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     try {
       this.#check();
-      const minimum = this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
+      const minimum = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
       if (minimum instanceof Promise)
-        return this.#commitAfterMinimum(minimum, tx, request, staged, preflighted);
-      const commit = this.#credits.prepareCommit(this.#commitAbort.signal);
+        return this.#commitAfterMinimum(minimum, tx, request, staged, preflighted, holdings);
+      const commit = this.#credits.prepareCommit(this.#commitAbort.signal, holdings);
       if (commit instanceof Promise)
-        return this.#commitAfterMinimum(commit, tx, request, staged, preflighted);
+        return this.#commitAfterMinimum(commit, tx, request, staged, preflighted, holdings);
       const workspace = tx.commitWorkspaceBytes();
       if (workspace > SMALL_COMMIT_BYTES)
-        return this.#trackCommit(this.#streamCommit(tx, request, staged), tx);
+        return this.#trackCommit(
+          this.#streamCommit(tx, request, staged, holdings),
+          tx,
+          holdings !== undefined,
+        );
       if (
         !preflighted &&
         (tx.needsCommitPreflight() ||
           (request !== null && jsonBound(request.counts, SMALL_COMMIT_BYTES) > SMALL_COMMIT_BYTES))
       )
-        return this.#trackCommit(this.#preflightCommit(tx, request, staged), tx);
+        return this.#trackCommit(
+          this.#preflightCommit(tx, request, staged, holdings),
+          tx,
+          holdings !== undefined,
+        );
       let body: Uint8Array;
       if (!this.#commitBuffers.grant.allocate(workspace))
         throw new Error("Bounded commit workspace was exhausted");
@@ -6673,7 +6726,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         body = encodeBody({ request, effects }, this.#body);
       } catch (error) {
         if (!(error instanceof StreamCommit)) throw error;
-        return this.#trackCommit(this.#streamCommit(tx, request, staged), tx);
+        return this.#trackCommit(
+          this.#streamCommit(tx, request, staged, holdings),
+          tx,
+          holdings !== undefined,
+        );
       } finally {
         for (const buffer of temporaries) this.#commitBuffers.release(buffer);
         temporaries.length = 0;
@@ -6705,10 +6762,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
     preflighted: boolean,
+    holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     return this.#trackCommit(
-      minimum.then(() => this.#commitNow(tx, request, staged, preflighted)),
+      minimum.then(() => this.#commitNow(tx, request, staged, preflighted, holdings)),
       tx,
+      holdings !== undefined,
     );
   }
 
@@ -6716,49 +6775,56 @@ export class WritePathImpl implements WritePath, EngineHooks {
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
+    holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
+    let length: number;
     this.#commitEncoding++;
     try {
-      return await this.#encodepreflightCommit(tx, request, staged);
+      length = await this.#encodepreflightCommit(tx, request, staged);
     } finally {
       this.#commitEncoding--;
       this.#reclaimable();
       this.#credits.retireMetadataHeadroom(0);
     }
+    this.#check();
+    if (length > SMALL_COMMIT_BYTES || tx.commitWorkspaceBytes() > SMALL_COMMIT_BYTES)
+      return this.#streamCommit(tx, request, staged, holdings);
+    return this.#commitNow(tx, request, staged, true, holdings);
   }
 
   async #encodepreflightCommit(
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
-  ): Promise<CommitReceipt> {
+  ): Promise<number> {
     const releaseWorkspace = this.#commitBuffers.reserve(16 * 1024);
     const scratch = this.#commitBuffers.create(4096);
-    let length: number;
     try {
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
       await streamBody(tx, request, staged, counter, () => this.#check());
-      length = counter.length;
+      return counter.length;
     } finally {
       this.#commitBuffers.release(scratch);
       releaseWorkspace();
     }
-    this.#check();
-    if (length > SMALL_COMMIT_BYTES || tx.commitWorkspaceBytes() > SMALL_COMMIT_BYTES)
-      return this.#streamCommit(tx, request, staged);
-    return this.#commitNow(tx, request, staged, true);
   }
 
-  #trackCommit(run: Promise<CommitReceipt>, tx: TransactionImpl): Promise<CommitReceipt> {
+  #trackCommit(
+    run: Promise<CommitReceipt>,
+    tx: TransactionImpl,
+    statement = false,
+  ): Promise<CommitReceipt> {
     const settled = run.catch((error: unknown) => {
       tx.undoTo(0);
       this.release(tx);
       throw error;
     });
     this.#commitRuns.add(settled);
+    if (statement) this.#statementCommits.add(settled);
     void settled
       .finally(() => {
         this.#commitRuns.delete(settled);
+        this.#statementCommits.delete(settled);
         this.#nativeProgress();
         this.#reclaimable();
         this.#credits.notifyReclaimable();
@@ -6771,6 +6837,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
+    holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     // Keyed FTS mutations enter here directly. A preceding read may have
     // reclaimed the dormant WAL forecast; fund it again before any codec buffer.
@@ -6778,12 +6845,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const guard = retryGuard("commit preparation");
     for (;;) {
       guard.retry();
-      const metadata = this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
+      const metadata = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
       if (metadata instanceof Promise) {
         await metadata;
         continue;
       }
-      const ready = this.#credits.prepareCommit(this.#commitAbort.signal);
+      const ready = this.#credits.prepareCommit(this.#commitAbort.signal, holdings);
       if (!(ready instanceof Promise)) break;
       await ready;
     }

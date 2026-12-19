@@ -236,7 +236,7 @@ for (const site of ["native step", "prepaid admission", "prepaid group", "FK cap
           },
           prepare: blocked,
           prepareMetadata: blocked,
-        } as unknown as ConstructorParameters<typeof PrepaidQueryGovernor>[0]);
+        });
         close = () => query.close();
         const options = {
           label: "w",

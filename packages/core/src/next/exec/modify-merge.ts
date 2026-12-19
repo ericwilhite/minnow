@@ -220,7 +220,7 @@ export class MergeWriter implements Operator {
         const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
         need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
         guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
       }
     }
   }
@@ -259,7 +259,7 @@ export class MergeWriter implements Operator {
         const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
         need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
         guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
       }
     }
     let computed = values.slice(baseWidth, baseWidth + action.values.length);
@@ -277,6 +277,7 @@ export class MergeWriter implements Operator {
         this.grant,
         2 * store.appendNeed(computed, 0) + 65536,
         this.signal,
+        this.#rowHost?.onRefuse,
       );
       if (store.append(computed, null, 0, 1) !== 1)
         throw new ExpressionMemoryError(store.appendNeed(computed, 0));

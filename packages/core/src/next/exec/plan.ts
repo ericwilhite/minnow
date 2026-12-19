@@ -256,6 +256,7 @@ function throwExpressionAdmissionError(
   ownNeed: number,
   borrowBytes: number,
   allowBoundedExtra: boolean,
+  statementFloor = 0,
 ): never {
   const permanent = runtime.governor.permanentBytes ?? 0;
   const ordinaryUsable = Math.max(
@@ -278,7 +279,7 @@ function throwExpressionAdmissionError(
     runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
     Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
   const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
-  const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
+  const ownStatementNeed = Math.max(ownQueryHeld - grant.held + ownNeed, statementFloor);
   const physicalFree = Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes);
   const ordinaryFree = Math.max(
     0,
@@ -290,6 +291,7 @@ function throwExpressionAdmissionError(
   if (
     (!allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded) ||
     ownNeed > grantCap ||
+    statementFloor > grantCap ||
     (otherWork === 0 && evictableCache === 0) ||
     (!runtime.hasMemorySegmentScan &&
       (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
@@ -369,6 +371,9 @@ class Resources {
     this.#releaseClose = grant instanceof ReservedGrant ? grant.holdClose() : undefined;
     this.arena = new OutputArena(
       {
+        get allocated() {
+          return grant.allocated;
+        },
         allocate: (bytes) => grant.allocate(bytes),
         free: (bytes) => {
           if (grant.held !== 0) grant.free(bytes);
@@ -1929,6 +1934,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const rowHost = new RowExpressionHost(arena, {
                   signal: runtime.signal,
                   grow: grantGrow(grant),
+                  onRefuse: (missing) =>
+                    throwExpressionAdmissionError(
+                      runtime,
+                      grant,
+                      grant.label,
+                      missing,
+                      grant.allocated + missing,
+                      Number.POSITIVE_INFINITY,
+                      false,
+                    ),
                 });
                 const statement = runtime.request.statement;
                 const table = statement?.catalog.table(rel.tableId);
@@ -2421,9 +2436,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     grant,
                     "batch input",
                     bytes,
-                    Math.max(ownNeed, writeRowFloor),
+                    ownNeed,
                     borrowBytes,
                     false,
+                    writeRowFloor,
                   );
                 },
                 signal: runtime.signal,

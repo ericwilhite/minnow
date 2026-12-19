@@ -129,7 +129,7 @@ import type { Statement } from "../access/modify.js";
 import type { SequenceAccess } from "../access/write-path.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, PhysicalPlan } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -305,6 +305,9 @@ export interface Execution {
   /** Lazy native resource fence: drains deferred launch and program work (including sizing)
    * in addition to the existing completions. Optional on injected test executors. */
   settled?(): Promise<void>;
+  /** Grants and pins this execution holds until delivered/cancelled (used by autocommit
+   * `tx.commit()` so commit-buffer growth never deadlocks behind an `atCommit` RETURNING statement). */
+  waitingHoldings?(): StatementHoldings;
   /** Cancels (see "Cancellation"). Idempotent; a no-op once `delivered` settled. */
   cancel(reason?: unknown): void;
 }

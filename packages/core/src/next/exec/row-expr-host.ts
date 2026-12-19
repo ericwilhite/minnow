@@ -10,8 +10,8 @@
  *   synchronous callers) and cooperative R23 async evaluation (`evalAsync`) that yields to
  *   the event loop on slice expiry and honours cancellation.
  */
+import { deterministicAdmissionError } from "../memory-values.js";
 import type { Grant } from "../memory/governor.js";
-import { MemoryAdmissionError } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
@@ -26,6 +26,8 @@ export interface RowExpressionHostOptions {
   readonly check?: (() => void) | undefined;
   /** Optional synchronous growth callback (e.g. Grant.tryGrow) tried before refusing. */
   readonly grow?: ((bytes: number) => boolean) | undefined;
+  /** Optional refusal classifier when a pool step cannot grow while a loan is already active. */
+  readonly onRefuse?: ((missing: number, available: number) => never) | undefined;
 }
 
 /** Internal suspension caught only by `RowExpressionHost.evalAsync`. Reused per node. */
@@ -80,8 +82,10 @@ export async function ensurePoolRoom(
   grant: Grant,
   bytes: number,
   signal: AbortSignal,
+  onRefuse?: (missing: number, available: number) => never,
 ): Promise<void> {
   signal.throwIfAborted();
+  pool.settle();
   if (bytes > pool.room) {
     const missing = bytes - pool.room;
     const free = allocatableFree(grant);
@@ -90,8 +94,10 @@ export async function ensurePoolRoom(
       signal.throwIfAborted();
     }
     const available = allocatableFree(grant);
-    if (pool.loaned && available < missing)
-      throw new MemoryAdmissionError(grant.label, grant.allocated + missing, grant.held);
+    if (pool.loaned && available < missing) {
+      if (onRefuse !== undefined) onRefuse(missing, available);
+      throw deterministicAdmissionError(grant.label, missing, available);
+    }
   }
   await pool.need(bytes, grant, signal);
 }
@@ -167,6 +173,10 @@ export class RowExpressionHost implements JsonHost {
     if (this.#rowBytes !== 0)
       throw new Error("Cannot switch progress fallback while buffers are live");
     this.#progressBudget = grant instanceof ReservedGrant ? (grant.progress?.budget ?? null) : null;
+  }
+
+  get onRefuse(): ((missing: number, available: number) => never) | undefined {
+    return this.#options.onRefuse;
   }
 
   get nodeCount(): number {

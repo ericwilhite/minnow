@@ -154,7 +154,7 @@ export class ReturningProjector {
           const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
           need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
           guard.round(need);
-          await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+          await ensurePoolRoom(this.pool, this.grant, need, this.signal, host?.onRefuse);
         }
       }
       try {

@@ -774,15 +774,15 @@ function estimateCellBytes(
       if (col.kind === "utf8") rawLen = (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
       else if (col.kind === "values") {
         const v = col.values[row];
-        if (typeof v === "string") rawLen = 3 * v.length;
+        if (typeof v === "string") rawLen = exact ? utf8Length(v) : 3 * v.length;
       }
       return 64 + (type.binary ? 3 * rawLen : 2 * rawLen);
     }
     case "array": {
       if (col.kind === "values") {
         const v = col.values[row];
-        if (typeof v === "string") return 64 + 4 * v.length;
-        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v);
+        if (typeof v === "string") return 64 + (exact ? utf8Length(v) : 4 * v.length);
+        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v, exact);
       }
       return 128;
     }
@@ -791,11 +791,63 @@ function estimateCellBytes(
   }
 }
 
-function estimateJsArrayBytes(arr: readonly ParameterValue[]): number {
+function exactCellPayloadBytes(type: PhysicalType, col: BatchInputColumn, row: number): number {
+  if (
+    col.kind !== "values" &&
+    col.validity !== null &&
+    ((col.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0
+  )
+    return 0;
+  switch (type.kind) {
+    case "text":
+    case "enum":
+      if (col.kind === "utf8") return (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
+      if (col.kind === "values") {
+        const v = col.values[row];
+        if (typeof v === "string") return utf8Length(v);
+      }
+      return 0;
+    case "bytes":
+      if (col.kind === "values") {
+        const v = col.values[row];
+        if (v instanceof Uint8Array) return v.byteLength;
+      }
+      return 0;
+    case "json":
+      if (col.kind === "utf8") return (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
+      if (col.kind === "values") {
+        const v = col.values[row];
+        if (typeof v === "string") return utf8Length(v);
+      }
+      return 0;
+    case "array":
+      if (col.kind === "values") {
+        const v = col.values[row];
+        if (typeof v === "string") return utf8Length(v);
+        if (Array.isArray(v)) return exactJsArrayPayloadBytes(v);
+      }
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+function exactJsArrayPayloadBytes(arr: readonly ParameterValue[]): number {
+  let bytes = 0;
+  for (const item of arr) {
+    if (Array.isArray(item)) bytes += exactJsArrayPayloadBytes(item);
+    else if (typeof item === "string") bytes += utf8Length(item);
+    else if (item instanceof Uint8Array) bytes += item.byteLength;
+    else if (typeof item === "bigint") bytes += bigintBytes(item);
+  }
+  return bytes;
+}
+
+function estimateJsArrayBytes(arr: readonly ParameterValue[], exact = false): number {
   let bytes = 32 + arr.length * 16;
   for (const item of arr) {
-    if (Array.isArray(item)) bytes += estimateJsArrayBytes(item);
-    else if (typeof item === "string") bytes += 3 * item.length;
+    if (Array.isArray(item)) bytes += estimateJsArrayBytes(item, exact);
+    else if (typeof item === "string") bytes += exact ? utf8Length(item) : 3 * item.length;
     else if (item instanceof Uint8Array) bytes += item.byteLength;
     else if (typeof item === "bigint") bytes += bigintBytes(item) + 16;
   }
@@ -1073,7 +1125,7 @@ export class BatchInputSource implements BatchSource {
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
         estimated += estimateCellBytes(type, col, start, true);
-        singleRowPayload += estimateCellBytes(type, col, start, false);
+        singleRowPayload += exactCellPayloadBytes(type, col, start);
       }
       reserved = await this.#tryCharge(estimated);
     } else if (count === 1) {
@@ -1082,7 +1134,7 @@ export class BatchInputSource implements BatchSource {
         const col = this.#input.columns[c];
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
-        singleRowPayload += estimateCellBytes(type, col, start, false);
+        singleRowPayload += exactCellPayloadBytes(type, col, start);
       }
     }
     this.#currentSingleRowPayload = singleRowPayload;

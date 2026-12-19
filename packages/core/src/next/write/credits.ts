@@ -376,7 +376,7 @@ export class WriteCredits {
   }
 
   /** Commit encoding and visibility installation use one atomic prepayment. */
-  prepareCommit(signal?: AbortSignal): MaybePromise<void> {
+  prepareCommit(signal?: AbortSignal, holdings?: () => WaitingHoldings): MaybePromise<void> {
     if (this.commits.held >= this.minimum.commits) {
       // The consumer has resumed. Encoding/append starts synchronously after
       // this return; its live allocations and the owner's working floor take over.
@@ -395,6 +395,8 @@ export class WriteCredits {
       () => this.metadata.allocated + headroom,
       false,
       "commit",
+      false,
+      holdings,
     );
   }
 

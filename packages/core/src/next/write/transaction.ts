@@ -241,7 +241,11 @@ export interface EngineHooks {
     growth: () => number,
     signal: AbortSignal,
   ): Promise<PreparedWriteCredit>;
-  commit(tx: TransactionImpl, request: CommitRequest | null): Promise<CommitReceipt>;
+  commit(
+    tx: TransactionImpl,
+    request: CommitRequest | null,
+    holdings?: () => StatementHoldings,
+  ): Promise<CommitReceipt>;
   release(tx: TransactionImpl): void;
   label(): string;
   advanceIdentity(sequenceId: number, atLeast: bigint): MaybePromise<void>;
@@ -543,12 +547,15 @@ export class TransactionImpl implements WriteTransaction {
     }
   }
 
-  async commit(request: CommitRequest | null): Promise<CommitReceipt> {
+  async commit(
+    request: CommitRequest | null,
+    holdings?: () => StatementHoldings,
+  ): Promise<CommitReceipt> {
     this.#requireOpen();
     if (this.#open !== null) throw new TransactionStateError("A statement is still open");
     this.state = "committing";
     try {
-      const receipt = await this.hooks.commit(this, request);
+      const receipt = await this.hooks.commit(this, request, holdings);
       // The engine consumed codecs, restamping and DDL iteration before releasing the slot.
       // Drop undo objects before refunding their embedded notification slots.
       this.undo.length = 0;
