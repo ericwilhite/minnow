@@ -81,6 +81,7 @@ import {
   type WireVector,
 } from "./frame.js";
 import {
+  CURSOR_HOLDS_SESSION_MESSAGE,
   DEFAULT_RESULT_WINDOW_BYTES,
   RELEASE_DELAY_MS,
   LEASE_RELEASE_FAILURE_CONTEXT,
@@ -304,6 +305,11 @@ interface Pending {
   dictionaries: StreamDictionaries;
   /** Frames already handed to a cursor consumer: the request cannot be resent. */
   handedOut: boolean;
+  /**
+   * Counted resolved in the sequencer's watermark before its terminal reply: a read-only cursor
+   * whose frames reached its caller (#releaseWatermark).
+   */
+  watermarkReleased: boolean;
   /** Posted on a connection at least once (else it provably never reached an owner). */
   sent: boolean;
   /** The generation of the connection it was last posted on (0: never posted). */
@@ -336,6 +342,10 @@ class CursorQueue {
   error: Error | null = null;
   wake: (() => void) | null = null;
   stopped = false;
+  /** The session it holds (`ProtocolClient.#heldBy`) while its caller keeps it open, or null. */
+  holds: number | null = null;
+  /** Its caller closed it, read it to its end, or it failed: it holds nothing from now on. */
+  released = false;
   dictionaries = new StreamDictionaries();
   readonly columns: Promise<readonly WireColumnMeta[]>;
   resolveColumns: (columns: readonly WireColumnMeta[]) => void = () => undefined;
@@ -485,6 +495,17 @@ export class ProtocolClient {
   /** The front outbox request awaiting `ensureLiveness()` before posting (`BEGIN` / cursor). */
   #livenessWaiter: Pending | null = null;
   #cursors = 0;
+  /**
+   * Sessions held by a cursor inside a transaction, with those cursors: from when it is known to
+   * hold (a callback session's cursor as it is issued, a session-0 cursor once its first reply
+   * says `holdsSession`) until its caller closes it, reads it to its end, or it fails. A request
+   * on a held session other than a rollback is refused with a TypeError, nothing of it sent: in a
+   * transaction one statement runs at a time, and the cursor's statement lasts until its caller
+   * is done with it. Decided here, from what the caller did, so the refusal does not depend on
+   * whether the owner has already sent the cursor's last row (a small result) or waits for its
+   * caller to take more (owner/server.ts `#refuseBehindCursor`).
+   */
+  readonly #heldBy = new Map<number, Set<CursorQueue>>();
   readonly #pending = new Map<number, Pending>();
   readonly #windowWaiters: WindowWaiter[] = [];
   readonly #live = new Set<ClientLiveState>();
@@ -1039,6 +1060,7 @@ export class ProtocolClient {
       );
     }
     this.#rejectWindowWaiters(formatted(new ClientClosedError()));
+    for (const held of [...this.#heldBy.values()]) for (const queue of held) this.#unhold(queue);
     this.#sessions.clear();
     this.#retiredSessions.clear();
     this.#lostCauses.clear();
@@ -1370,6 +1392,7 @@ export class ProtocolClient {
     }
     this.#sessions.delete(session);
     this.#lostCauses.delete(session);
+    for (const queue of [...(this.#heldBy.get(session) ?? [])]) this.#unhold(queue);
     if (hasRemaining) this.#retiredSessions.add(session);
     else this.#retiredSessions.delete(session);
     queueMicrotask(() => this.onActivity?.());
@@ -1447,10 +1470,11 @@ export class ProtocolClient {
     } = {},
   ): OrdinaryCursor {
     const queue = new CursorQueue();
+    const session = options.session ?? 0;
     const { seq, promise } = this.#request(
       {
         t: "statement",
-        session: options.session ?? 0,
+        session,
         text: sql,
         prepared: options.prepared ?? null,
         ...(options.queryOnly === undefined ? {} : { queryOnly: options.queryOnly }),
@@ -1464,9 +1488,14 @@ export class ProtocolClient {
       },
       queue,
     );
+    // A callback session is a transaction: its cursor holds it from the start (#heldBy).
+    if (seq >= 0 && session > 0) this.#hold(queue, session);
     const done = promise.then((result) => result.summary);
-    done.catch(() => undefined);
+    done.catch(() => {
+      this.#unhold(queue);
+    });
     const stop = () => {
+      this.#unhold(queue);
       if (queue.stopped) return;
       queue.stopped = true;
       queue.frames.length = 0;
@@ -1490,11 +1519,17 @@ export class ProtocolClient {
             release(frame);
             return { value: frame, done: false };
           }
-          if (queue.error !== null)
+          if (queue.error !== null) {
+            this.#unhold(queue);
             throw queue.error instanceof SessionLostError && this.#replaced !== null
               ? this.#replaced
               : queue.error;
-          if (queue.done !== null) return { value: undefined, done: true };
+          }
+          if (queue.done !== null) {
+            // Read to its end: its caller is done with it.
+            this.#unhold(queue);
+            return { value: undefined, done: true };
+          }
           await new Promise<void>((resolve) => {
             queue.wake = resolve;
           });
@@ -1514,6 +1549,43 @@ export class ProtocolClient {
       snapshotDictionaries: () => queue.dictionaries.snapshot(),
       close: stop,
     };
+  }
+
+  /** `queue` holds `session` until its caller is done with it (#heldBy). */
+  #hold(queue: CursorQueue, session: number): void {
+    if (queue.released || queue.holds !== null || this.#closed) return;
+    queue.holds = session;
+    let held = this.#heldBy.get(session);
+    if (held === undefined) this.#heldBy.set(session, (held = new Set()));
+    held.add(queue);
+  }
+
+  /** `queue`'s caller is done with it: it holds nothing from now on (#heldBy). */
+  #unhold(queue: CursorQueue): void {
+    queue.released = true;
+    const session = queue.holds;
+    if (session === null) return;
+    queue.holds = null;
+    const held = this.#heldBy.get(session);
+    if (held === undefined) return;
+    held.delete(queue);
+    if (held.size === 0) this.#heldBy.delete(session);
+  }
+
+  /**
+   * Counts a read-only cursor resolved in the sequencer's watermark (`resolvedThrough`) once its
+   * frames reach its caller, before its terminal reply. The watermark bounds what the owner's
+   * ledger must keep for retries (format/ledger.ts), and such a cursor needs nothing kept: it is
+   * never resent (a reconnect fails it with SessionLostError, #resendPending), and a read records
+   * no outcome a retry could ask for. Held unresolved, the one open cursor of a loop that runs a
+   * statement per frame pinned the watermark, and the 256th statement found the window full.
+   * Concurrent requests stay bounded: `#pending` still counts the cursor (`MAX_OUTSTANDING_REQUESTS`).
+   */
+  #releaseWatermark(pending: Pending): void {
+    if (pending.watermarkReleased || !pending.handedOut || !readOnly(pending.body)) return;
+    pending.watermarkReleased = true;
+    this.#sequencer.resolve(pending.seq);
+    if (!this.#closed) this.#drainWindowWaiters();
   }
 
   cancel(seq: number, close = false): void {
@@ -1755,6 +1827,9 @@ export class ProtocolClient {
     // session stays lost until the owner's reply confirms it.
     if (session !== null && this.#isLost(session) && kind !== "rollback")
       return this.#refuse(new SessionLostError("transaction", undefined, "none"), cursor);
+    // A cursor its caller has not closed holds the session's transaction (#heldBy).
+    if (session !== null && kind !== "rollback" && this.#heldBy.has(session))
+      return this.#refuse(new TypeError(CURSOR_HOLDS_SESSION_MESSAGE), cursor);
     const maxOutstanding = this.#sequencer.maxOutstanding;
     const totalInFlight = this.#pending.size + this.#windowWaiters.length;
     if (totalInFlight >= maxOutstanding)
@@ -1807,6 +1882,7 @@ export class ProtocolClient {
       frames: [],
       dictionaries: new StreamDictionaries(),
       handedOut: false,
+      watermarkReleased: false,
       sent: false,
       sentOn: 0,
       cursor,
@@ -2472,6 +2548,14 @@ export class ProtocolClient {
           pending.columns = message.columns;
           pending.columnsFromServer = true;
         }
+        // Before any frame reaches the caller, and before a settle issues waiting requests.
+        if (
+          message.holdsSession === true &&
+          pending.cursor !== null &&
+          !(pending.cursor instanceof ExportQueue) &&
+          pending.session !== null
+        )
+          this.#hold(pending.cursor, pending.session);
         try {
           if (pending.cursor instanceof ExportQueue) {
             const queue = pending.cursor;
@@ -2518,6 +2602,7 @@ export class ProtocolClient {
           if (!(pending.cursor instanceof ExportQueue) && !pending.cursor.stopped)
             for (const frame of message.frames) pending.cursor.frames.push(frame);
           if (message.frames.length > 0) pending.handedOut = true;
+          if (message.t === "rows") this.#releaseWatermark(pending);
         } else {
           for (const frame of message.frames) pending.frames.push(frame);
           // Buffered: released on receipt, riding on the next request when one follows soon.

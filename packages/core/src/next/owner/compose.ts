@@ -1042,6 +1042,20 @@ function failedRun(error: unknown): Run {
   return { results: emptyStream(), done, reachedCommit: false, commits: false };
 }
 
+/** A query its caller closed early (`RunContext.closedEarly`): no rows counted, no commit. */
+function closedEarlyOutcome(command: string): RunOutcome {
+  return { command, rowCount: null, counts: null, lsn: null };
+}
+
+/**
+ * A query's failure, unless its caller closed it early: then the cancellation the close caused
+ * ends the query normally (PostgreSQL `CLOSE`), so it fails no transaction it runs in.
+ */
+function closedEarlyOr(error: unknown, context: RunContext, command: string): RunOutcome {
+  if (context.closedEarly?.() === true) return closedEarlyOutcome(command);
+  throw error;
+}
+
 class ComposedSession implements EngineSession {
   readonly ledgerSession;
   readonly sequences = new Sequences();
@@ -1411,12 +1425,15 @@ class ComposedSession implements EngineSession {
       };
     }
     const done = execution.executed
-      .then((result) => ({
-        command: lowered.command,
-        rowCount: result.rowCount,
-        counts: null,
-        lsn: null,
-      }))
+      .then(
+        (result) => ({
+          command: lowered.command,
+          rowCount: result.rowCount,
+          counts: null,
+          lsn: null,
+        }),
+        (error: unknown) => closedEarlyOr(error, context, lowered.command),
+      )
       .finally(releasePin);
     const guarded = inReadOnly ? this.#abortOnFailure(done) : done;
     guarded.catch(() => undefined);
@@ -1533,7 +1550,18 @@ class ComposedSession implements EngineSession {
           await statement.end();
           return { command: lowered.command, rowCount: summary.rowCount, counts: null, lsn: null };
         },
-        (error: unknown) => {
+        async (error: unknown) => {
+          if (context.closedEarly?.() === true) {
+            // Closed by its caller (PostgreSQL `CLOSE`): the statement ends as it would have,
+            // keeping what it did (the row locks it took), and the transaction goes on.
+            try {
+              await statement.end();
+            } catch {
+              statement.rollback();
+              throw error;
+            }
+            return closedEarlyOutcome(lowered.command);
+          }
           statement.rollback();
           throw error;
         },
@@ -1568,12 +1596,15 @@ class ComposedSession implements EngineSession {
       return failedRun(error);
     }
     const done = execution.executed
-      .then((summary) => ({
-        command: lowered.command,
-        rowCount: summary.rowCount,
-        counts: null,
-        lsn: null,
-      }))
+      .then(
+        (summary) => ({
+          command: lowered.command,
+          rowCount: summary.rowCount,
+          counts: null,
+          lsn: null,
+        }),
+        (error: unknown) => closedEarlyOr(error, context, lowered.command),
+      )
       .finally(releasePin);
     return {
       results: execution.results,

@@ -11,7 +11,9 @@
  *   and its `scope` (below); a retry resends them unchanged. Sequences are per client, increase as
  *   the client issues them, may arrive out of order (up to `MAX_OUTSTANDING_REQUESTS` in flight,
  *   the worker protocol's limit), and may have gaps. `resolvedThrough` is the highest S such that
- *   the client holds the outcome of every request ≤ S.
+ *   the client holds the outcome of every request ≤ S, or will never resend it and needs nothing
+ *   kept for it: a read-only cursor whose rows have reached its caller, which may still be
+ *   streaming (owner/sequence.ts "Rules").
  * - `scope` is `transaction` for a statement the client sent inside an explicit transaction it
  *   opened (after BEGIN, before COMMIT or ROLLBACK), and `standalone` for everything else: an
  *   autocommit statement, BEGIN, COMMIT, ROLLBACK, a read. The client knows it; the owner cannot

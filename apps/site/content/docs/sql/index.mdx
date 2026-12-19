@@ -84,11 +84,11 @@ for await (const frame of cursor) {
 }
 ```
 
-Breaking out of `for await` closes the cursor automatically on the owner and releases its memory.
+Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, it aborts the transaction.
 
 ### Writing while a cursor is open
 
-A cursor reads one snapshot, taken when it opens. Outside a transaction, you can write, change the schema, or run a transaction on the same `db` between frames. Those statements run and commit at once, and the cursor keeps returning the rows of its original snapshot:
+A cursor reads one snapshot, taken when it opens. Outside a transaction, you can write, change the schema, or run a transaction on the same `db` between frames, in as many frames as the cursor has. Those statements run and commit at once, and the cursor keeps returning the rows of its original snapshot:
 
 ```ts
 for await (const frame of db.cursor<{ order_id: number }>(
@@ -101,7 +101,12 @@ for await (const frame of db.cursor<{ order_id: number }>(
 }
 ```
 
-Inside a transaction (`db.transaction()` or `BEGIN`), statements run one at a time, so a cursor keeps its transaction busy until the cursor ends. A `FOR UPDATE` or `FOR SHARE` cursor does the same outside a transaction. While such a cursor waits for you to read more rows, any other statement on the same transaction or `db` is refused at once with a `TypeError`, and nothing of it runs. Read the cursor to its end first, or run the statement outside that transaction.
+Some cursors keep their session busy until they end:
+
+- **A cursor inside a transaction** (`db.transaction()`, or after `BEGIN`). A transaction runs one statement at a time. Until you read the cursor to its end or close it (`break`, `cursor.close()`), any other statement on the same transaction is refused at once with a `TypeError`, and nothing of it runs. This happens whether the cursor has 4 rows or 100,000, so a loop that works on a small test table works the same on real data. `ROLLBACK` is the only statement that still runs. `db.transaction()` closes any cursor you left open before it commits.
+- **A row-locking cursor** (`FOR UPDATE`, `FOR SHARE`) **or a cursor that calls a volatile function** (`random()`, `gen_random_uuid()`), outside a transaction. While such a cursor waits for you to read more rows, any other statement on the same `db` is refused at once with a `TypeError`, and nothing of it runs. If its rows fit in its prefetch window, the statement waits for the cursor to end, then runs.
+
+A cursor cannot call `nextval()`: a cursor is a read, and it fails with SQLSTATE `25006`. To write between frames in these cases, read the cursor to its end first, or run the statement outside that transaction.
 
 ## Prepared statements
 

@@ -74,13 +74,17 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   Cancelling before it aborts the transaction; from that call on the request completes and its
  *   reply reports the commit. Explicit `COMMIT` and autocommit writes are the same here.
  * - `cancel { target, close: true }` ends a cursor or subscription early. Its terminal reply is
- *   `done` with `summary.closedEarly`, never an error.
+ *   `done` with `summary.closedEarly`, never an error. Like PostgreSQL's `CLOSE`, it ends the
+ *   cursor's statement normally: inside a transaction it does not abort the transaction (a cancel
+ *   without `close` does, 57014 then 25P02).
  * - A cancel for a seq the owner has already answered, or never saw, is ignored.
  *
  * ## Exactly-once (format/ledger.ts)
  * - The owner admits every request through `RequestLedger.admit` before running it; `sentAtMs`
  *   and `resolvedThrough` feed it, and the receiver enforces the retry window. The client keeps
- *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts).
+ *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts), and at most that many
+ *   requests unanswered; a read-only cursor that has started streaming counts toward the second
+ *   bound, not the first (sequence.ts "Rules").
  * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
  *   R12, R16.1, R16.2):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
@@ -705,12 +709,26 @@ export interface StatementSummary {
   readonly catalogVersion: number;
 }
 
+/**
+ * Why a request on a session is refused while a cursor holds that session: the owner's answer
+ * when the cursor waits for its caller (server.ts `#refuseBehindCursor`), and the client's while
+ * its caller still holds an unclosed cursor inside a transaction (client.ts `#heldBy`).
+ */
+export const CURSOR_HOLDS_SESSION_MESSAGE =
+  "This session's cursor is still open. Inside a transaction, and behind a row-locking cursor (FOR UPDATE, FOR SHARE) or a cursor that calls a volatile function (random(), gen_random_uuid()), no other statement can run on the session until the cursor ends: read the cursor to its end or close it (break out of the loop) first, or run the statement on another session";
+
 /** Frames of request `seq`'s rows, in sequence order (all those the stream had queued). */
 export interface Rows {
   readonly t: "rows";
   readonly seq: number;
   /** Present on the first message of a result unless the client already has them. */
   readonly columns: readonly WireColumnMeta[] | null;
+  /**
+   * A cursor that holds its session inside a transaction (server.ts `#holding`): the client
+   * refuses that session's later requests, except a rollback, until its caller closes the cursor
+   * or reads it to its end, however many rows it has (client.ts `#heldBy`).
+   */
+  readonly holdsSession?: true;
   readonly frames: readonly FramePayload[];
   /** One capability list per frame, only for explicit recycling exports. */
   readonly bufferIds?: ReadonlyArray<readonly number[]>;
@@ -734,6 +752,8 @@ export interface Done {
   readonly frames: readonly FramePayload[];
   readonly bufferIds?: ReadonlyArray<readonly number[]>;
   readonly summary: StatementSummary;
+  /** As on `Rows`: a cursor that holds its session inside a transaction. */
+  readonly holdsSession?: true;
 }
 
 export interface Prepared {

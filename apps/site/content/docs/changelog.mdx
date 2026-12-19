@@ -150,6 +150,19 @@ for the semver and stored-format compatibility policy.
   read every key part once and build the statement from exactly what they checked, so a getter
   on a composite key can no longer pass the duplicate-key check with one value and write another.
   `all()` reads its `limit`, `where` and `orderBy` options once.
+- **Cursors and statements between frames (`@minnowdb/core`):** a `for await` loop over
+  `db.cursor()` that runs a statement in every frame no longer fails at the 256th statement with
+  `RangeError: Outstanding request window is full`; a loop may run as many as the cursor has
+  frames. Closing a cursor early inside a transaction (`break`, `cursor.close()`) now leaves the
+  transaction open, as PostgreSQL's `CLOSE` does. Before, it aborted the transaction: the next
+  statement failed with `25P02`, and `COMMIT` rolled back, dropping earlier writes. Cancelling
+  through an `AbortSignal` still aborts it. Inside a transaction, a statement issued while a
+  cursor is still open is now always refused with a `TypeError`, until the cursor is read to its
+  end or closed (`ROLLBACK` still runs). Before, it ran when the cursor's rows fit in its
+  prefetch window and was refused when they did not, so a loop could pass on a small table and
+  fail on real data. The refusal's message now names all three cases: transactions, row-locking
+  cursors, and cursors that call a volatile function (`random()`, `gen_random_uuid()`). See
+  [writing while a cursor is open](/docs/sql#writing-while-a-cursor-is-open).
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before. Callers matching `StoreCorruptionError` or `kind === "corruption"` on future-format
   stores will now observe `DurableFormatError` and `kind === "unsupported-format"`.

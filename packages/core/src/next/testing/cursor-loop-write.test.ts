@@ -9,11 +9,18 @@
  * waits for that request: a deadlock the abandoned-stream sweep ended 30 s later by failing the
  * cursor with SessionLostError (Fable High, P2).
  *
- * A cursor outside a transaction therefore releases its session once it has started. A cursor
- * that holds its session (inside a transaction, where statements cannot overlap, or a row-locking
- * one, which holds the writer turn) keeps strict order: a request behind it waits while the
- * cursor can still end on its own, and is refused at once, with nothing run, when the cursor waits
- * for its caller (a full window of frames not taken).
+ * A cursor outside a transaction therefore releases its session once it has started, and it
+ * does not hold the client's outstanding-request window either (owner/sequence.ts "Rules"): a loop
+ * may run any number of statements, not 255. A cursor that holds its session (inside a
+ * transaction, where statements cannot overlap, or a row-locking or volatile one, which the owner
+ * does not detach) keeps strict order. Inside a transaction a request on the session is refused
+ * with a TypeError, nothing of it run, until the caller closes the cursor or reads it to its end,
+ * whether the cursor has 4 rows or 50,000 (client.ts `#heldBy`); outside one, the owner refuses
+ * it when the cursor waits for its caller (a full window of frames not taken).
+ *
+ * Closing a cursor early (`break`, `close()`) is PostgreSQL's `CLOSE`: it ends the cursor's
+ * statement normally and does not abort the transaction. An `AbortSignal` cancel still does
+ * (57014, then 25P02).
  */
 import { afterEach, expect, it, vi } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
@@ -73,7 +80,10 @@ async function within<T>(promise: Promise<T>, ms: number, what: string): Promise
   }
 }
 
-const REFUSED = /cursor is still open and waits for its caller/u;
+const REFUSED_TEXT = "cursor is still open. Inside a transaction";
+const REFUSED = /cursor is still open\. Inside a transaction/u;
+const refusedBy = (error: unknown): boolean =>
+  error instanceof TypeError && error.message.includes(REFUSED_TEXT);
 
 const v7 = async (db: MinnowDatabaseClient) =>
   Number(((await db.query("SELECT v FROM u WHERE id = 7")).rows()[0] as { v: unknown }).v);
@@ -304,27 +314,20 @@ it("inside a transaction, the refusal runs nothing: read the cursor to its end, 
   expect(await v7(db)).toBe(51);
 });
 
-it("inside a transaction, a statement behind a cursor that fits its window waits and runs in order", async () => {
-  const { db } = await setup(200);
-  const seen: number[] = [];
-  let frames = 0;
-  await within(
-    db.transaction(async (tx) => {
-      for await (const result of tx.cursor<{ id: unknown; v: unknown }>(SELECT, [], {
-        frameRows: 50,
-      })) {
-        frames++;
-        for (const row of result.rows()) if (Number(row.id) === 7) seen.push(Number(row.v));
-        await tx.execute("UPDATE u SET v = v + 1 WHERE id = 7");
-      }
-    }),
-    QUICK_MS,
-    "the transaction",
-  );
-  // The first UPDATE waited for the cursor to end: the cursor saw none of them.
-  expect(seen).toEqual([0]);
-  expect(frames).toBeGreaterThanOrEqual(4);
-  expect(await v7(db)).toBe(frames);
+it("inside a transaction, a statement behind a cursor that fits its window is refused the same way", async () => {
+  // 4 rows: the owner sends the whole result before the caller takes its first frame. Refused all
+  // the same, as with 50,000 rows: code tested on a small table behaves as it will on a large one.
+  const { db } = await setup(4);
+  const outcome = db.transaction(async (tx) => {
+    for await (const result of tx.cursor(SELECT, [], { frameRows: 1 })) {
+      void result;
+      await tx.execute("UPDATE u SET v = v + 1 WHERE id = 3");
+    }
+  });
+  await expect(within(outcome, QUICK_MS, "the transaction")).rejects.toThrow(REFUSED);
+  expect(
+    Number(((await db.query("SELECT v FROM u WHERE id = 3")).rows()[0] as { v: unknown }).v),
+  ).toBe(0);
 });
 
 it("a row-locking cursor holds its session: a write behind it is refused at once", async () => {
@@ -382,7 +385,302 @@ it("breaking out of a transaction's cursor ends its statement before the next on
     });
   expect(delayed).toBe(true);
   // The next statement never overlaps the closed cursor's statement (write/transaction.ts: one
-  // statement at a time). Whether an early close aborts the transaction is compose.ts's call
-  // (it does today); either way it is not this race.
-  expect(String(error)).not.toMatch(/previous statement has not ended/u);
+  // statement at a time), and the close did not abort the transaction (PostgreSQL `CLOSE`).
+  expect(error).toBeNull();
+  expect(await v7(db)).toBe(1);
+});
+
+// ---- The outstanding-request window (Fable High, P2) ----
+
+/** Frames of 150 rows: 50,000 rows (about 11 MB, past the 2 MiB window) make 334 of them. */
+const SMALL_FRAMES = 150;
+
+it("a loop runs a write in each of 334 frames: an open cursor does not fill the request window", async () => {
+  const { db, protocol } = await setup();
+  let frames = 0,
+    rows = 0;
+  const loop = (async () => {
+    for await (const frame of db.cursor<{ id: unknown }>(SELECT, [], {
+      frameRows: SMALL_FRAMES,
+    })) {
+      frames++;
+      const ids = frame.rows().map((row) => Number(row.id));
+      rows += ids.length;
+      await db.execute("UPDATE u SET v = v + 1 WHERE id = ANY($1)", [ids]);
+    }
+  })();
+  await within(loop, 4 * LOOP_MS, "the cursor loop");
+  // Past MAX_OUTSTANDING_REQUESTS (256): it failed at the 256th statement with RangeError
+  // "Outstanding request window is full".
+  expect(frames).toBeGreaterThan(300);
+  expect(rows).toBe(ROWS);
+  const updated = await db.query("SELECT count(*) AS n FROM u WHERE v = 1");
+  expect(Number((updated.rows()[0] as { n: unknown }).n)).toBe(ROWS);
+  expect(protocol.resolvedThrough).toBeGreaterThan(frames);
+});
+
+it("a loop runs a query in each of 334 frames, and the window still bounds concurrent requests", async () => {
+  const { db } = await setup();
+  let frames = 0,
+    concurrent: Array<PromiseSettledResult<unknown>> = [];
+  const loop = (async () => {
+    for await (const frame of db.cursor(SELECT, [], { frameRows: SMALL_FRAMES })) {
+      void frame;
+      frames++;
+      expect((await db.query("SELECT 1 AS one")).rows()).toEqual([{ one: 1 }]);
+      if (frames === 300)
+        // 300 requests in flight at once, beside the cursor: more than the window holds.
+        concurrent = await Promise.allSettled(
+          Array.from({ length: 300 }, () => db.query("SELECT 1 AS one")),
+        );
+    }
+  })();
+  await within(loop, 4 * LOOP_MS, "the cursor loop");
+  expect(frames).toBeGreaterThan(300);
+  const refused = concurrent.filter((result) => result.status === "rejected");
+  expect(concurrent).toHaveLength(300);
+  expect(refused.length).toBeGreaterThan(0);
+  for (const result of refused)
+    expect(result.reason).toMatchObject({
+      name: "RangeError",
+      message: "Outstanding request window is full",
+    });
+});
+
+// ---- Closing a cursor early inside a transaction (Fable High, P2) ----
+
+it("break out of a transaction's cursor, then write and commit: the transaction stays open", async () => {
+  const { db } = await setup();
+  await within(
+    db.transaction(async (tx) => {
+      for await (const frame of tx.cursor(SELECT, [], { frameRows: 1000 })) {
+        void frame;
+        break;
+      }
+      await tx.execute("UPDATE u SET v = v + 1 WHERE id = 7");
+    }),
+    QUICK_MS,
+    "the transaction",
+  );
+  expect(await v7(db)).toBe(1);
+});
+
+it("write, then break out of a large cursor as the transaction's last step: it commits", async () => {
+  const { db } = await setup();
+  await within(
+    db.transaction(async (tx) => {
+      await tx.execute("UPDATE u SET v = 5 WHERE id = 7");
+      const cursor = tx.cursor(SELECT, [], { frameRows: 1000 });
+      for await (const frame of cursor) {
+        void frame;
+        break;
+      }
+    }),
+    QUICK_MS,
+    "the transaction",
+  );
+  expect(await v7(db)).toBe(5);
+});
+
+it("cursor.close() inside db.transaction leaves it open; an unclosed cursor is closed before COMMIT", async () => {
+  const { db } = await setup();
+  await within(
+    db.transaction(async (tx) => {
+      const first = tx.cursor(SELECT, [], { frameRows: 1000 });
+      await first.next();
+      await first.close();
+      await tx.execute("UPDATE u SET v = 6 WHERE id = 7");
+      // Taken one frame from and left open: the transaction closes it, then commits.
+      const second = tx.cursor(SELECT, [], { frameRows: 1000 });
+      await second.next();
+    }),
+    QUICK_MS,
+    "the transaction",
+  );
+  expect(await v7(db)).toBe(6);
+});
+
+it("BEGIN; UPDATE; break out of a cursor; COMMIT commits the write", async () => {
+  const { db } = await setup();
+  await db.execute("BEGIN");
+  await db.execute("UPDATE u SET v = 8 WHERE id = 7");
+  for await (const frame of db.cursor(SELECT, [], { frameRows: 1000 })) {
+    void frame;
+    break;
+  }
+  // Statements run again on the session once the cursor is closed.
+  expect(await v7(db)).toBe(8);
+  const commit = await within(db.execute("COMMIT"), QUICK_MS, "COMMIT");
+  expect(commit.command).toBe("COMMIT");
+  expect(await v7(db)).toBe(8);
+});
+
+it("in read-only transactions too: break out of a cursor, query on, commit", async () => {
+  const { db } = await setup();
+  await db.execute("BEGIN READ ONLY");
+  for await (const frame of db.cursor(SELECT, [], { frameRows: 1000 })) {
+    void frame;
+    break;
+  }
+  expect(await v7(db)).toBe(0);
+  expect((await within(db.execute("COMMIT"), QUICK_MS, "COMMIT")).command).toBe("COMMIT");
+  const counted = await within(
+    db.transaction(
+      async (tx) => {
+        for await (const frame of tx.cursor(SELECT, [], { frameRows: 1000 })) {
+          void frame;
+          break;
+        }
+        return Number(
+          ((await tx.query("SELECT count(*) AS n FROM u")).rows()[0] as { n: unknown }).n,
+        );
+      },
+      { readOnly: true },
+    ),
+    QUICK_MS,
+    "the read-only transaction",
+  );
+  expect(counted).toBe(ROWS);
+});
+
+it("a FOR UPDATE cursor closed early inside a transaction leaves it open", async () => {
+  const { db } = await setup();
+  await within(
+    db.transaction(async (tx) => {
+      for await (const frame of tx.cursor(`${SELECT} FOR UPDATE`, [], { frameRows: 1000 })) {
+        void frame;
+        break;
+      }
+      await tx.execute("UPDATE u SET v = 9 WHERE id = 7");
+    }),
+    QUICK_MS,
+    "the transaction",
+  );
+  expect(await v7(db)).toBe(9);
+});
+
+it("an AbortSignal cancel of a transaction's cursor still aborts the transaction (25P02)", async () => {
+  const { db } = await setup();
+  const controller = new AbortController();
+  let inner: unknown = null;
+  const outcome = db.transaction(async (tx) => {
+    await tx.execute("UPDATE u SET v = 4 WHERE id = 7");
+    await expect(
+      (async () => {
+        for await (const frame of tx.cursor(SELECT, [], {
+          frameRows: 1000,
+          signal: controller.signal,
+        })) {
+          void frame;
+          controller.abort();
+        }
+      })(),
+    ).rejects.toBeDefined();
+    await tx.execute("UPDATE u SET v = 10 WHERE id = 7").catch((error: unknown) => {
+      inner = error;
+    });
+  });
+  await expect(within(outcome, QUICK_MS, "the transaction")).rejects.toBeDefined();
+  expect(inner).toMatchObject({ sqlState: "25P02" });
+  expect(await v7(db)).toBe(0);
+});
+
+// ---- Refusal while a transaction's cursor is open (Fable High, P3) ----
+
+it("a 4-row and a 50,000-row transaction cursor refuse a statement in the loop alike, then commit", async () => {
+  for (const rows of [4, ROWS]) {
+    const { db } = await setup(rows);
+    const outcomes: string[] = [];
+    await within(
+      db.transaction(async (tx) => {
+        for await (const frame of tx.cursor(SELECT, [], { frameRows: 1 })) {
+          void frame;
+          for (const statement of [
+            () => tx.execute("UPDATE u SET v = v + 1 WHERE id = 3"),
+            () => tx.query("SELECT 1"),
+            () => tx.cursor("SELECT 1").next(),
+          ])
+            await statement().then(
+              () => outcomes.push("ran"),
+              (error: unknown) => outcomes.push(refusedBy(error) ? "refused" : "other"),
+            );
+          break;
+        }
+        // Closed by the break: the transaction goes on, and commits.
+        await tx.execute("UPDATE u SET v = v + 1 WHERE id = 3");
+      }),
+      QUICK_MS,
+      "the transaction",
+    );
+    expect(outcomes, `${String(rows)} rows`).toEqual(["refused", "refused", "refused"]);
+    expect(
+      Number(((await db.query("SELECT v FROM u WHERE id = 3")).rows()[0] as { v: unknown }).v),
+    ).toBe(1);
+  }
+});
+
+it("after BEGIN, a 4-row cursor refuses statements until read to its end; then COMMIT", async () => {
+  const { db } = await setup(4);
+  await db.execute("BEGIN");
+  let refused = 0,
+    frames = 0;
+  for await (const frame of db.cursor(SELECT, [], { frameRows: 1 })) {
+    void frame;
+    frames++;
+    await db.execute("UPDATE u SET v = v + 1 WHERE id = 3").catch((error: unknown) => {
+      if (refusedBy(error)) refused++;
+    });
+  }
+  expect(frames).toBe(4);
+  expect(refused).toBe(4);
+  await db.execute("UPDATE u SET v = v + 1 WHERE id = 3");
+  expect((await db.execute("COMMIT")).command).toBe("COMMIT");
+  expect(
+    Number(((await db.query("SELECT v FROM u WHERE id = 3")).rows()[0] as { v: unknown }).v),
+  ).toBe(1);
+});
+
+it("ROLLBACK is never refused behind an open transaction cursor", async () => {
+  const { db } = await setup(4);
+  await db.execute("BEGIN");
+  await db.execute("UPDATE u SET v = 2 WHERE id = 3");
+  const cursor = db.cursor(SELECT, [], { frameRows: 1 });
+  await cursor.next();
+  expect((await within(db.execute("ROLLBACK"), QUICK_MS, "ROLLBACK")).command).toBe("ROLLBACK");
+  await cursor.close();
+  expect(
+    Number(((await db.query("SELECT v FROM u WHERE id = 3")).rows()[0] as { v: unknown }).v),
+  ).toBe(0);
+});
+
+// ---- Volatile cursors (Astra High, P3; Fable High, P3) ----
+
+it("a cursor calling random() holds its session: the refusal says why", async () => {
+  const { db } = await setup();
+  const loop = (async () => {
+    for await (const frame of db.cursor("SELECT id, note, random() AS r FROM u ORDER BY id", [], {
+      frameRows: 1000,
+    })) {
+      void frame;
+      await db.execute("UPDATE u SET v = v + 1 WHERE id = 7");
+    }
+  })();
+  const refusal = await within(loop, QUICK_MS, "the cursor loop").then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(refusal).toBeInstanceOf(TypeError);
+  expect((refusal as Error).message).toMatch(/volatile function \(random\(\)/u);
+  expect((refusal as Error).message).toMatch(/FOR UPDATE/u);
+  expect(await v7(db)).toBe(0);
+});
+
+it("a cursor cannot call nextval(): a cursor is a read (25006)", async () => {
+  const { db } = await setup(4);
+  await db.execute("CREATE SEQUENCE s");
+  const cursor = db.cursor("SELECT id, nextval('s') AS n FROM u ORDER BY id");
+  await expect(cursor.next()).rejects.toMatchObject({ sqlState: "25006" });
+  await cursor.close();
+  // Nothing holds the session afterwards.
+  expect((await db.execute("SELECT nextval('s') AS n")).rows()).toEqual([{ n: 1n }]);
 });

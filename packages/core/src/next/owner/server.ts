@@ -81,6 +81,7 @@ import {
 } from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
+  CURSOR_HOLDS_SESSION_MESSAGE,
   countsAffectedRows,
   ALIVE_INTERVAL_MS,
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
@@ -543,6 +544,13 @@ class Connection {
   readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
   readonly #queued = new Map<number, QueuedRequest>();
+  /**
+   * Cursors holding their session inside a transaction while they run (#request `holds`): their
+   * `rows` and `done` say so (`holdsSession`), and the client refuses that session's next requests
+   * until its caller closes the cursor or reads it to its end (client.ts `#heldBy`), whether or
+   * not the owner has finished it by then.
+   */
+  readonly #holding = new Set<number>();
   /**
    * Seq numbers whose non-close `cancel` arrived before the request itself (e.g., abort during
    * structured clone of `postMessage` parameters). Pruned by `resolvedThrough` and capped.
@@ -1235,9 +1243,13 @@ class Connection {
       }
       // A streaming cursor that runs here holds the session until it ends (#holderWaitsForCaller).
       const holds = this.#detaches(request) && "result" in request;
-      if (holds) slot.holder = { seq: request.seq, windowBytes: request.result.windowBytes };
+      if (holds) {
+        slot.holder = { seq: request.seq, windowBytes: request.result.windowBytes };
+        if ((slot.engine?.transaction ?? "idle") !== "idle") this.#holding.add(request.seq);
+      }
       const release = (): void => {
         if (holds && slot.holder?.seq === request.seq) slot.holder = null;
+        if (holds) this.#holding.delete(request.seq);
         unblock();
       };
       let result: void | Promise<void>;
@@ -1355,12 +1367,13 @@ class Connection {
     this.post({
       t: "error",
       seq,
-      error: toWireError(
-        new TypeError(
-          "This session's cursor is still open and waits for its caller to read more rows. Inside a transaction, or behind a row-locking cursor, no other statement can run on the session until the cursor ends: read the cursor to its end first, or run the statement on another session",
-        ),
-      ),
+      error: toWireError(new TypeError(CURSOR_HOLDS_SESSION_MESSAGE)),
     });
+  }
+
+  /** `holdsSession` on a reply of `seq` (#holding). */
+  #holdsSession(seq: number): { readonly holdsSession?: true } {
+    return this.#holding.has(seq) ? { holdsSession: true } : {};
   }
 
   /** The holder of `session`'s queue now waits for its caller: refuse what queued behind it. */
@@ -1695,6 +1708,8 @@ class Connection {
       frameRows: result?.frameRows ?? null,
       ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
       ...(request.t === "statement" && request.queryOnly === true ? { queryOnly: true } : {}),
+      // Read when the run's statement ends: `cancel { close: true }` (#cancel) sets it first.
+      closedEarly: () => this.#running.get(request.seq)?.closeEarly === true,
     };
   }
 
@@ -2160,6 +2175,7 @@ class Connection {
       frames: payloads,
       ...this.#frameReturns(request, frames),
       summary,
+      ...this.#holdsSession(request.seq),
     };
     this.post(message, transfer, recycle, !recycle && columns === null && summary.counts === null);
     this.#sweepIfNeeded();
@@ -2219,6 +2235,7 @@ class Connection {
           columns,
           frames: pending.map((frame) => frame.payload),
           ...this.#frameReturns(request, pending),
+          ...this.#holdsSession(request.seq),
         },
         transfer,
         recycle,
@@ -2449,6 +2466,7 @@ class Connection {
         frames: frames.map((frame) => frame.payload),
         ...this.#frameReturns(request, frames),
         summary,
+        ...this.#holdsSession(request.seq),
       },
       transfer,
       recycle,

@@ -123,6 +123,13 @@ export interface RunContext {
    * any transaction (client.ts `changesNothing`).
    */
   readonly queryOnly?: boolean;
+  /**
+   * Whether the client closed this run's cursor early (`cancel { close: true }`: a `break` out of
+   * `for await`, or `cursor.close()`), read when the run's statement ends. As PostgreSQL's
+   * `CLOSE`, that ends a query normally: the cancellation it causes does not abort the
+   * transaction the query runs in. A cancel without `close` (an `AbortSignal`) still does.
+   */
+  readonly closedEarly?: () => boolean;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */
