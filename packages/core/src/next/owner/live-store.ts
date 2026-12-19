@@ -150,11 +150,11 @@ export class LiveStore<R extends object = Row> {
       if (!this.#allocate(this.#source)) {
         const refusedBytes = this.#source;
         this.#source = 0;
-        throw new MemoryAdmissionError("live source", refusedBytes, 0);
+        throw this.#refusal("live source", refusedBytes);
       }
       this.#params = captureLiveParams(params, (bytes) => {
         const overlap = 6 * bytes;
-        if (!this.#allocate(overlap)) throw new MemoryAdmissionError("live source", overlap, 0);
+        if (!this.#allocate(overlap)) throw this.#refusal("live source", overlap);
         this.#source += overlap;
       });
       this.#keyed =
@@ -179,6 +179,18 @@ export class LiveStore<R extends object = Row> {
   /** Call at user-code boundaries: callbacks and cloning may reenter close/refresh. */
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
+  }
+  #refusal(label: string, bytes: number, delta = bytes): MemoryAdmissionError {
+    if (this.#used + delta > this.#cap) {
+      return new MemoryAdmissionError(label, Math.max(bytes, this.#used + delta), this.#cap);
+    }
+    const available = Math.max(0, CLIENT_LIVE_CAP - this.#account.used);
+    return new MemoryAdmissionError(
+      label,
+      bytes,
+      available,
+      "needs memory other live queries keep: close unused live queries or retry",
+    );
   }
   #allocate(bytes: number): boolean {
     if (this.#closed || !Number.isSafeInteger(bytes) || bytes < 0) return false;
@@ -400,7 +412,7 @@ export class LiveStore<R extends object = Row> {
           sum + 32 * payloadBytes(frame) + frame.rowCount * (input.columns.length + 1) * 128,
         0,
       );
-    if (!this.#allocate(bytes)) throw new MemoryAdmissionError("live client decode", bytes, 0);
+    if (!this.#allocate(bytes)) throw this.#refusal("live client decode", bytes);
     let retained = false;
     try {
       const result = decodeResult<R>(input);
@@ -436,7 +448,7 @@ export class LiveStore<R extends object = Row> {
         4096 + 6 * measured.total + (this.#keyed === null ? 6 * this.#unkeyedRowsBytes : 0);
       if (required > bytes) {
         if (!this.#allocate(required - bytes))
-          throw new MemoryAdmissionError("live transformed rows", required, 0);
+          throw this.#refusal("live transformed rows", required, required - bytes);
         bytes = required;
       } else if (required < bytes) {
         this.#free(bytes - required);
@@ -584,7 +596,7 @@ export class LiveStore<R extends object = Row> {
   };
   [Symbol.asyncIterator](): AsyncIterator<LiveStoreSnapshot<R>, undefined> {
     if (this.#closed) throw liveStoreClosedError();
-    if (!this.#allocate(1024)) throw new MemoryAdmissionError("live iterator", 1024, 0);
+    if (!this.#allocate(1024)) throw this.#refusal("live iterator", 1024);
     let stopped = false,
       dirty = true,
       gap = false,
