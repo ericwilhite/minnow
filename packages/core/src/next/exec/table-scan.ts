@@ -308,8 +308,9 @@ export interface TableScanOptions {
   readonly context: CompileContext;
   /** The pipeline grant's progress loans (R18.3); without them a refused single row fails. */
   readonly loans?: { borrow(bytes: number): Promise<Loan> };
-  /** Reclaims room for a required single-row filter expression step on the scan's grant. */
-  readonly reclaimFilterRoom?: (bytes: number) => Promise<boolean>;
+  /** Acquires temporary memory for a required single-row filter expression step, or throws a
+   * properly classified `MemoryAdmissionError` (deterministic vs transient). */
+  readonly growFilter?: (bytes: number) => Promise<Loan | null>;
   /**
    * False: pushed conjuncts run on decoded values (the fallback) even where the page format
    * pushes them down (tests compare the two). Default true.
@@ -1121,7 +1122,7 @@ export class TableScan implements BatchSource {
                 filterLoan.repay();
                 filterLoan = null;
               }
-              const grown = yield* this.#growFilter(need, filterNeed > 0);
+              const grown = yield* this.#growFilter(need);
               if (grown === "denied")
                 throw new MemoryAdmissionError("filter expression", error.bytes, 0);
               filterLoan = grown;
@@ -1165,7 +1166,7 @@ export class TableScan implements BatchSource {
                   seqLoan.repay();
                   seqLoan = null;
                 }
-                const grown = yield* this.#growFilter(need, seqNeed > 0);
+                const grown = yield* this.#growFilter(need);
                 if (grown === "denied")
                   throw new MemoryAdmissionError("filter expression", error.bytes, 0);
                 seqLoan = grown;
@@ -2231,14 +2232,14 @@ export class TableScan implements BatchSource {
 
   /**
    * Acquires temporary room for a single-row filter expression step that exhausted the scan's
-   * arena: first via `reclaimFilterRoom` (unless already tried), then via a temporary progress
-   * loan. Returns the loan (or null when reclaim succeeded) or `"denied"` when no more room can
-   * be obtained without a borrow failure.
+   * arena: delegates to `growFilter` when provided (which handles extra reclaim, optional progress
+   * loan, and deterministic-vs-transient 53200 classification), else falls back to `loans.borrow`.
    */
-  *#growFilter(bytes: number, skipReclaim: boolean): Step<Loan | null | "denied"> {
-    if (!skipReclaim && this.#options.reclaimFilterRoom !== undefined) {
-      const ok = yield* this.#wait(this.#options.reclaimFilterRoom(bytes));
-      if (ok) return null;
+  *#growFilter(bytes: number): Step<Loan | null | "denied"> {
+    if (this.#options.growFilter !== undefined) {
+      return yield* this.#wait(this.#options.growFilter(bytes), (late) => {
+        late?.repay();
+      });
     }
     if (this.#options.loans !== undefined) {
       return yield* this.#wait(this.#options.loans.borrow(bytes), (late) => {
@@ -2321,7 +2322,7 @@ export class TableScan implements BatchSource {
                 loan.repay();
                 loan = null;
               }
-              const grown = yield* this.#growFilter(nextNeed, need > 0);
+              const grown = yield* this.#growFilter(nextNeed);
               if (grown === "denied")
                 throw new MemoryAdmissionError("filter expression", error.bytes, 0);
               loan = grown;

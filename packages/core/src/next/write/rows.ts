@@ -106,13 +106,14 @@ export class KnownReadBytes {
 
   /**
    * The strict lower-bound peak bytes for an UPDATE whose `doubledColumnIds` keep their old values
-   * in the staged new rows: during `#update` it holds both the read output vector and the staged
-   * new memtable copy simultaneously.
+   * in the staged new rows: during the read it holds `#total + #maxStreamingPart`, and once the
+   * streaming part is released and `#update` stages the new memtable copy it holds
+   * `#total + sum(doubledColumnIds)`. The peak across both phases is their maximum.
    */
   totalFor(doubledColumnIds: ReadonlySet<number>): number {
-    let doubled = this.#total + this.#maxStreamingPart;
+    let doubled = this.#total;
     for (const columnId of doubledColumnIds) doubled += this.#byColumn.get(columnId) ?? 0;
-    return doubled;
+    return Math.max(this.#total + this.#maxStreamingPart, doubled);
   }
 
   record(group: number, columnId: number, bytes: number, streamingPart = 0): void {
@@ -158,9 +159,18 @@ function recordMemtableBytes(
   }
 }
 
-/** The large values of the pages of `pages` all of whose rows `positions` (ascending) names. */
-function wholePagesLargeBytes(pages: readonly PageEntry[], positions: Int32Array): number {
+/**
+ * The large values of the pages of `pages` all of whose rows `positions` (ascending) names, plus a
+ * proven single-value streaming-part lower bound: only single-row pages (`page.rowCount === 1`)
+ * reveal an individual value's exact length from the directory alone, so multi-row pages contribute
+ * 0 here and Pass 2a establishes their exact per-row `maxStreamingPart` after loading headers.
+ */
+function wholePagesLargeInfo(
+  pages: readonly PageEntry[],
+  positions: Int32Array,
+): { readonly total: number; readonly streamingPart: number } {
   let total = 0,
+    streamingPart = 0,
     k = 0;
   for (const page of pages) {
     const end = page.firstRow + page.rowCount;
@@ -173,10 +183,17 @@ function wholePagesLargeBytes(pages: readonly PageEntry[], positions: Int32Array
       last = position;
       k++;
     }
-    if (requested === page.rowCount && page.rowCount > 0) total += page.largeRegion?.length ?? 0;
+    if (requested === page.rowCount && page.rowCount > 0) {
+      const largeLen = page.largeRegion?.length ?? 0;
+      total += largeLen;
+      if (page.rowCount === 1 && largeLen > 0) {
+        const part = Math.min(VALUE_PART_BYTES, largeLen);
+        if (part > streamingPart) streamingPart = part;
+      }
+    }
     if (k >= positions.length) break;
   }
-  return total;
+  return { total, streamingPart };
 }
 
 /**
@@ -591,6 +608,9 @@ function readColumns(
       }
 
       // 1b. Open ChunkReader directories for all durable segments & wanted columns concurrently.
+      // Wrap each open inside an async IIFE so synchronous throws (e.g. a cached directory
+      // hitting PageBudgetError) become rejected promises inside `openTasks` rather than aborting
+      // the loop before `Promise.allSettled` settles earlier in-flight async directory reads.
       const shared = table.snapshot.shared;
       const directories = shareDirectories ? directoryCacheFor(shared.space) : undefined;
       const openTasks: Array<Promise<void>> = [];
@@ -603,21 +623,15 @@ function readColumns(
           const stored = root.columns.find((chunk) => chunk.columnId === column.id);
           if (stored === undefined) continue;
           openTasks.push(
-            Promise.resolve(
-              ChunkReader.open(shared.space, stored, {
+            (async () => {
+              const reader = await ChunkReader.open(shared.space, stored, {
                 budget,
                 ...(directories === undefined ? {} : { directories }),
-              }),
-            ).then((reader) => {
+              });
               job.readers[c] = reader;
-              const largeBytes = wholePagesLargeBytes(reader.directory.pages, job.positions);
-              known?.record(
-                job.segmentIndex,
-                column.id,
-                largeBytes,
-                largeBytes > 0 ? Math.min(VALUE_PART_BYTES, largeBytes) : 0,
-              );
-            }),
+              const info = wholePagesLargeInfo(reader.directory.pages, job.positions);
+              known?.record(job.segmentIndex, column.id, info.total, info.streamingPart);
+            })(),
           );
         }
       }
@@ -645,9 +659,9 @@ function readColumns(
           const reader = job.readers[c];
           if (reader !== null && reader !== undefined) {
             headerTasks.push(
-              Promise.resolve(reader.load(reader.pagesForRows(job.positions))).then(
-                () => undefined,
-              ),
+              (async () => {
+                await reader.load(reader.pagesForRows(job.positions));
+              })(),
             );
           }
         }

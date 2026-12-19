@@ -45,6 +45,7 @@ import {
   type ArrayValue,
 } from "../vector/array-value.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import { deterministicAdmissionError } from "../memory-values.js";
 import {
   MemoryAdmissionError,
   batchTargetFor,
@@ -849,6 +850,7 @@ export interface BatchInputSourceOptions {
   readonly sizingBytes: number;
   readonly capBytes: number;
   readonly usedBytes: () => number;
+  readonly onRefuse?: (bytes: number, ownNeed: number, borrowBytes: number) => never;
   readonly signal: AbortSignal;
   readonly stopped: () => boolean;
 }
@@ -861,6 +863,7 @@ export class BatchInputSource implements BatchSource {
   readonly #sizingBytes: number;
   readonly #capBytes: number;
   readonly #usedBytes: () => number;
+  readonly #onRefuse: ((bytes: number, ownNeed: number, borrowBytes: number) => never) | undefined;
   readonly #signal: AbortSignal;
   readonly #stopped: () => boolean;
   #offset = 0;
@@ -875,6 +878,7 @@ export class BatchInputSource implements BatchSource {
     this.#sizingBytes = options.sizingBytes;
     this.#capBytes = options.capBytes;
     this.#usedBytes = options.usedBytes;
+    this.#onRefuse = options.onRefuse;
     this.#signal = options.signal;
     this.#stopped = options.stopped;
   }
@@ -931,10 +935,20 @@ export class BatchInputSource implements BatchSource {
     return false;
   }
 
+  #throwAdmissionError(bytes: number): never {
+    const ownNeed = this.#grant.allocated + bytes;
+    const borrowBytes = Math.max(0, bytes - allocatableFree(this.#grant));
+    if (this.#onRefuse !== undefined) this.#onRefuse(bytes, ownNeed, borrowBytes);
+    if (ownNeed > this.#sizingBytes) {
+      throw deterministicAdmissionError("batch input", ownNeed, this.#sizingBytes);
+    }
+    const totalNeed = Math.max(ownNeed, this.#usedBytes() + bytes);
+    throw new MemoryAdmissionError("batch input", totalNeed, this.#capBytes);
+  }
+
   async #requireCharge(bytes: number): Promise<void> {
     if (await this.#tryCharge(bytes)) return;
-    const totalNeed = Math.max(this.#grant.allocated + bytes, this.#usedBytes() + bytes);
-    throw new MemoryAdmissionError("batch input", totalNeed, this.#capBytes);
+    this.#throwAdmissionError(bytes);
   }
 
   #freeScratch(bytes: number): void {
@@ -1045,8 +1059,7 @@ export class BatchInputSource implements BatchSource {
       reserved = await this.#tryCharge(estimated);
     }
     if (!reserved) {
-      const totalNeed = Math.max(this.#grant.allocated + estimated, this.#usedBytes() + estimated);
-      throw new MemoryAdmissionError("batch input", totalNeed, this.#capBytes);
+      this.#throwAdmissionError(estimated);
     }
 
     // Release the conservative estimate as we replace it with exact per-column buffer charges.

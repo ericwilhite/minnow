@@ -241,6 +241,74 @@ import {
 
 import { windowSuppliesOrder } from "./window-order.js";
 
+/**
+ * Classifies a required single-row expression memory refusal (projection or pushed scan filter)
+ * as deterministic (`overCap: true`) when retry on an unchanged idle database is guaranteed to
+ * fail the same way, or transient (`overCap: false`) when active queries, live queries, parked
+ * cursors, evictable cache, or an unpublished memory segment hold memory whose release/flush
+ * can serve the step.
+ */
+function throwExpressionAdmissionError(
+  runtime: QueryRuntime,
+  grant: Grant,
+  label: string,
+  bytes: number,
+  ownNeed: number,
+  borrowBytes: number,
+  allowBoundedExtra: boolean,
+): never {
+  const permanent = runtime.governor.permanentBytes ?? 0;
+  const ordinaryUsable = Math.max(
+    0,
+    runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
+  );
+  const maxProgress =
+    grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
+      ? (grant.progress?.capacity ?? 0)
+      : 0;
+  // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
+  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress.
+  const effectiveProgress = borrowBytes <= maxProgress ? maxProgress : 0;
+  const grantCap = Math.min(
+    Math.max(0, runtime.governor.capBytes - permanent),
+    ordinaryUsable + effectiveProgress,
+  );
+  const ownQueryHeld = runtime.ownHeldBytes;
+  const otherWork =
+    runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
+    Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
+  const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
+  const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
+  const physicalFree = Math.max(0, runtime.governor.capBytes - runtime.governor.usedBytes);
+  const ordinaryFree = Math.max(
+    0,
+    runtime.governor.capBytes -
+      runtime.governor.reserveBytes -
+      (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
+  );
+  const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
+  if (
+    (!allowBoundedExtra && grant instanceof ReservedGrant && grant.bounded) ||
+    ownNeed > grantCap ||
+    (otherWork === 0 && evictableCache === 0) ||
+    (!runtime.hasMemorySegmentScan &&
+      (ownStatementNeed > grantCap || available + evictableCache + otherWork < borrowBytes))
+  ) {
+    throw deterministicAdmissionError(
+      label,
+      Math.max(ownNeed, ownStatementNeed),
+      grantCap,
+      "needs more memory than the cap admits beside its own statement: plan smaller batches",
+    );
+  }
+  throw new MemoryAdmissionError(
+    label,
+    bytes,
+    available,
+    "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+  );
+}
+
 /** Retained rows choose a real byte target, not an asserted value-width bound. */
 function sourceTarget(
   runtime: QueryRuntime,
@@ -2336,6 +2404,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
+                onRefuse: (bytes, ownNeed, borrowBytes) =>
+                  throwExpressionAdmissionError(
+                    runtime,
+                    grant,
+                    "batch input",
+                    bytes,
+                    ownNeed,
+                    borrowBytes,
+                    false,
+                  ),
                 signal: runtime.signal,
                 stopped: () => stops.some((stop) => stop()),
               });
@@ -2615,8 +2693,42 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
-                  reclaimFilterRoom: (bytes) =>
-                    runtime.reclaimForRequiredStep(grant, bytes, runtime.signal),
+                  growFilter: async (bytes) => {
+                    const ownNeed = grant.allocated + bytes;
+                    if (grant instanceof ReservedGrant && grant.bounded) {
+                      const extraLoan = await runtime.growRequiredExtra(
+                        grant,
+                        bytes,
+                        runtime.signal,
+                      );
+                      if (extraLoan !== null) return extraLoan;
+                    } else {
+                      const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
+                      if (ok && allocatableFree(grant) >= bytes) return null;
+                    }
+                    const afterFree = allocatableFree(grant);
+                    const borrowBytes = Math.max(0, bytes - afterFree);
+                    if (
+                      !(
+                        grant instanceof ReservedGrant &&
+                        (grant.progress?.capacity ?? 0) < borrowBytes
+                      ) &&
+                      borrowBytes > 0 &&
+                      grant.loaned === 0 &&
+                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
+                    ) {
+                      return await grant.borrow(borrowBytes, runtime.signal);
+                    }
+                    throwExpressionAdmissionError(
+                      runtime,
+                      grant,
+                      "filter expression",
+                      bytes,
+                      ownNeed,
+                      borrowBytes,
+                      true,
+                    );
+                  },
                   // An aborted scan's read in flight settles before the execution does.
                   retire: (work) => {
                     trackSizing(runtime.signal, work);
@@ -2970,66 +3082,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
-                    const permanent = runtime.governor.permanentBytes ?? 0;
-                    const ordinaryUsable = Math.max(
-                      0,
-                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
-                    );
-                    const maxProgress =
-                      grant instanceof ReservedGrant && !grant.bounded
-                        ? (grant.progress?.capacity ?? 0)
-                        : 0;
-                    // A single growth step can reach ordinaryUsable via reclaimRoom/grow(), plus
-                    // maxProgress via grant.borrow() only when the shortfall fits in maxProgress.
-                    const effectiveProgress = borrowBytes <= maxProgress ? maxProgress : 0;
-                    const grantCap = Math.min(
-                      Math.max(0, runtime.governor.capBytes - permanent),
-                      ordinaryUsable + effectiveProgress,
-                    );
-                    const ownQueryHeld = runtime.ownHeldBytes;
-                    const otherWork =
-                      runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
-                      Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
-                    const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
-                    const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
-                    const physicalFree = Math.max(
-                      0,
-                      runtime.governor.capBytes - runtime.governor.usedBytes,
-                    );
-                    const ordinaryFree = Math.max(
-                      0,
-                      runtime.governor.capBytes -
-                        runtime.governor.reserveBytes -
-                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
-                    );
-                    const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
-                    // Classify as deterministic (`overCap: true`) when retry on an unchanged
-                    // idle database is guaranteed to fail the same way: a bounded reservation, a
-                    // single expression buffer above `grantCap`, an already-idle/evicted owner
-                    // (`otherWork === 0 && evictableCache === 0`), or — when no source scans an
-                    // unpublished memory segment whose idle flush could shrink the scan
-                    // reservation — when the statement's own need exceeds `grantCap` or freeing
-                    // all evictable cache and other active work still cannot fit `borrowBytes`.
-                    if (
-                      (grant instanceof ReservedGrant && grant.bounded) ||
-                      ownNeed > grantCap ||
-                      (otherWork === 0 && evictableCache === 0) ||
-                      (!runtime.hasMemorySegmentScan &&
-                        (ownStatementNeed > grantCap ||
-                          available + evictableCache + otherWork < borrowBytes))
-                    ) {
-                      throw deterministicAdmissionError(
-                        "projection expression",
-                        Math.max(ownNeed, ownStatementNeed),
-                        grantCap,
-                        "needs more memory than the cap admits beside its own statement: plan smaller batches",
-                      );
-                    }
-                    throw new MemoryAdmissionError(
+                    throwExpressionAdmissionError(
+                      runtime,
+                      grant,
                       "projection expression",
                       bytes,
-                      available,
-                      "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+                      ownNeed,
+                      borrowBytes,
+                      false,
                     );
                   },
                 }
@@ -6391,8 +6451,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           0,
           runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
         );
-        const overCap = minimum > Math.min(runtime.sizingBytes, producerRoom);
-        if (windows && overCap && [...bounds.values()].some((bound) => bound.windowBytes > 0)) {
+        const servable =
+          runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+        const budgetRoom = Math.min(runtime.sizingBytes, producerRoom, servable);
+        const overCap = minimum > budgetRoom;
+        // Leave at least one row-width (`progress`) of headroom when a multi-row scan batch would
+        // consume nearly the entire servable budget, so downstream single-row expressions such as
+        // `upper(body)` do not run out of scratch beside an unflushed memtable.
+        const tightHeadroom = !overCap && progress > 0 && minimum + progress > budgetRoom;
+        if (
+          windows &&
+          (overCap || tightHeadroom) &&
+          [...bounds.values()].some((bound) => bound.windowBytes > 0)
+        ) {
           // Coalesced export windows are optional. All sizing holds have ended: retry the
           // ordinary bounded batch before treating the execution minimum as over-cap.
           windows = false;
@@ -6416,7 +6487,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           plainSized.on = true;
           continue;
         }
-        if (overCap && !singleRows && sources.some((source) => boundedScans.has(source.id))) {
+        if (
+          (overCap || tightHeadroom) &&
+          !singleRows &&
+          sources.some((source) => boundedScans.has(source.id))
+        ) {
           // No producer is open. Shrink the real read step before declaring its complete
           // minimum irreducible: interval-wide multi-blob payloads need not coexist.
           // Enforce the same bound in TableScan, not just in the sizing arithmetic.
@@ -6436,7 +6511,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           singleRows = false;
           continue;
         }
-        if (!compactValues && minimum > runtime.sizingBytes) {
+        if (!compactValues && minimum > Math.min(runtime.sizingBytes, servable)) {
           // Over the cap itself, not under passing pressure: the statement would be refused. Size
           // its out-of-line values at the two copies a scan holds, without the envelope's
           // headroom for later phases (a 64 MiB value at the default 256 MiB cap).

@@ -5226,9 +5226,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * Maximum row-read working set an ordinary request can fit beside registered lifetime holdings,
    * the calling statement's own active grants (counted once on underlying `GrantImpl`s), and the
-   * writer's non-reclaimable non-row retained floors (`readRetainedBytes`: open-transaction
-   * metadata floor, staying metadata, non-lifetime allocated row bytes, and idle commit/merge
-   * minimums). All of these remain charged on an idle database too.
+   * writer's non-reclaimable metadata floors (`readRetainedBytes`: staying metadata allocations
+   * and `openMetadataFloorBytes`; resident memtable rows can flush and idle commit/merge credit is
+   * transferable via `fundFromIdle`). All of these remain charged on an idle database too.
    */
   #readAdmits(holdings: (() => WaitingHoldings) | undefined): number {
     const governor = this.#credits.governor;

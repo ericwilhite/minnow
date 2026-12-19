@@ -30,6 +30,7 @@ import type {
   CallerHoldings,
   Grant,
   LentHoldings,
+  Loan,
   MemoryGovernor,
   StatementHoldings,
 } from "../memory/governor.js";
@@ -528,6 +529,20 @@ export class QueryRuntime {
     this.#requiredStepDepth += 1;
     try {
       return await grant.reclaimRoom(bytes, signal);
+    } finally {
+      this.#requiredStepDepth -= 1;
+    }
+  }
+  /**
+   * Temporarily grows `ReservedGrant.extra` for a required single-row expression step (such as a
+   * pushed scan filter) while suspending speculative `#growthSlack`, even when `grant.bounded`
+   * caps ordinary scan decode buffers.
+   */
+  async growRequiredExtra(grant: Grant, bytes: number, signal?: AbortSignal): Promise<Loan | null> {
+    if (!(grant instanceof ReservedGrant)) return null;
+    this.#requiredStepDepth += 1;
+    try {
+      return await grant.growRequiredExtra(bytes, signal);
     } finally {
       this.#requiredStepDepth -= 1;
     }
