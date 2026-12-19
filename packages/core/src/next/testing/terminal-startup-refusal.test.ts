@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
 import { DatabaseIdentityExhaustedError, OriginPersistenceRequiredError } from "../errors.js";
 import { UnsupportedEncodingError } from "../format/encoding.js";
-import { MemoryAdmissionError } from "../memory-values.js";
+import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { InvalidStoreNameError } from "../store-name.js";
 import { cleanups, harness } from "./owner-harness.js";
 import { FakeLockRegistry } from "./fake-locks.js";
@@ -164,6 +164,19 @@ describe("terminal owner startup error propagation", () => {
     {
       label: "MemoryAdmissionError (over the cap)",
       make: () => new MemoryAdmissionError("write owner minimum", 4096, 1024),
+      ctor: MemoryAdmissionError,
+      code: "MINNOW_MEMORY_ADMISSION",
+    },
+    {
+      // Within the cap, but beside memory held for good: as deterministic (`overCap`).
+      label: "MemoryAdmissionError (beside memory held for good)",
+      make: () =>
+        deterministicAdmissionError(
+          "write owner minimum",
+          1024,
+          512,
+          "needs memory held for good beside it",
+        ),
       ctor: MemoryAdmissionError,
       code: "MINNOW_MEMORY_ADMISSION",
     },
@@ -516,6 +529,17 @@ describe("every deterministic startup refusal through OwnerConnector", () => {
     [
       "MemoryAdmissionError over the cap",
       () => new MemoryAdmissionError("write owner minimum", 4096, 1024),
+      MemoryAdmissionError,
+    ],
+    [
+      "MemoryAdmissionError beside what its statement keeps",
+      () =>
+        deterministicAdmissionError(
+          "write owner minimum",
+          1024,
+          512,
+          "needs memory its own statement keeps beside it: plan smaller batches",
+        ),
       MemoryAdmissionError,
     ],
   ] as const)(

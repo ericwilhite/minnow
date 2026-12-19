@@ -44,6 +44,29 @@ export class FtsMutations {
   get bytes(): number {
     return this.#bytes;
   }
+  /**
+   * The bytes beyond the base that `reclaim` cannot free now: the records of commits no
+   * publication has covered yet (`covered`) or still preparing, and the commit cells they keep.
+   * Only a publication covering them lets a reclaim free them. All of it while a preparation or a
+   * checkpoint's walk runs, or once closed (`reclaim` frees nothing then).
+   */
+  get keptBytes(): number {
+    // Closed, the base is freed too (`close`): nothing stays.
+    const extra = Math.max(0, this.#bytes - FTS_MUTATION_BASE_BYTES);
+    if (this.#active || this.#closed || this.#readers > 0) return extra;
+    let reclaimable = 0;
+    const freedRefs = new Map<FtsMutationCommit, number>();
+    for (const e of this.#entries.values()) {
+      const c = e.commit;
+      if (c && (c.state === "preparing" || (c.state === "committed" && c.lsn > this.#covered)))
+        continue;
+      reclaimable += FTS_MUTATION_ENTRY_BYTES;
+      if (c) freedRefs.set(c, (freedRefs.get(c) ?? 0) + 1);
+    }
+    for (const [c, refs] of freedRefs)
+      if (c.owned && !c.inUse && refs === c.refs) reclaimable += FTS_MUTATION_COMMIT_BYTES;
+    return Math.max(0, extra - reclaimable);
+  }
   get appliedLsn(): number {
     return this.#applied;
   }

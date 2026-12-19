@@ -34,7 +34,7 @@ import { MinnowError } from "../../minnow-error.js";
 import { ownedOrNone } from "../signals.js";
 import { BATCH_TARGET_BYTES } from "../vector/vector.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "./retry-guard.js";
-import { MemoryAdmissionError } from "../memory-values.js";
+import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 
 export {
   MemoryAdmissionError,
@@ -2766,16 +2766,26 @@ export class Governor implements MemoryGovernor {
     cause: "knot" | "lifetime" | "own" = "lifetime",
   ): MemoryAdmissionError {
     const bound = includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
-    if (bytes > bound) return new MemoryAdmissionError(label, bytes, capacity);
-    return new MemoryAdmissionError(
+    // Deterministic (`overCap`): above the cap, or beside what it keeps itself or what is held for
+    // good, it fails the same way on every retry, on an idle database too. Only a knot of several
+    // waiting statements is transient: it unties once one of them finishes. (A refusal beside its
+    // own holdings or the lifetime holdings was reported retryable, and a client retried a SQL
+    // INSERT of a 64 MiB value or a bulk UPDATE that could never fit.)
+    if (bytes > bound) return deterministicAdmissionError(label, bytes, capacity);
+    if (cause === "knot")
+      return new MemoryAdmissionError(
+        label,
+        bytes,
+        capacity,
+        "needs memory other waiting statements keep: retry once they finish",
+      );
+    return deterministicAdmissionError(
       label,
       bytes,
       capacity,
       cause === "lifetime"
         ? "needs memory held for good beside it"
-        : cause === "own"
-          ? "needs memory its own statement keeps beside it: plan smaller batches"
-          : "needs memory other waiting statements keep: retry once they finish",
+        : "needs memory its own statement keeps beside it: plan smaller batches",
     );
   }
   readonly #caches: EvictableCache[] = [];

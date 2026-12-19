@@ -13,7 +13,7 @@ import { SequenceExhaustedError } from "../access/write-path.js";
 import { IndexKeyLimitError } from "../errors.js";
 import { PlanStaleError } from "../exec/errors.js";
 import { UnsupportedEncodingError } from "../format/encoding.js";
-import { ValueTooLargeError } from "../memory/governor.js";
+import { Governor, ValueTooLargeError } from "../memory/governor.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { UnsupportedPageLayoutError } from "../page/format.js";
 import { DatetimeSyntaxError } from "../temporal.js";
@@ -557,6 +557,111 @@ describe("1.0 classifyError()", () => {
       connectionUsable: true,
       sqlState: null,
     });
+  });
+
+  it("classifies the governor's four memory refusals: three deterministic, a knot transient, also over the wire", async () => {
+    // Law (GOVERNOR-WAIT-POLICY point 5; memory-values.ts `overCap`): a refusal that fails the same
+    // way on every retry, on an idle database too, is not retryable: a minimum above the cap, or
+    // one that cannot fit beside what its own statement keeps or beside memory held for good. Only
+    // a knot of several waiting statements unties once one of them finishes: retryable. The own
+    // and lifetime refusals were reported retryable (Fable High, final triad review): a client
+    // retried a SQL INSERT of a 64 MiB value forever.
+    const MiB = 1 << 20;
+    const refusalOf = async (work: Promise<unknown>): Promise<MemoryAdmissionError> => {
+      const outcome = await work.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(outcome).toBeInstanceOf(MemoryAdmissionError);
+      return outcome as MemoryAdmissionError;
+    };
+    const ask = (g: Governor, label: string, bytes: number, keep: readonly unknown[] = []) =>
+      g.admitGroup({
+        label,
+        grants: [{ label, minimumBytes: bytes, spillable: false }],
+        holdings: () => ({ grants: keep as never }),
+        includesProgress: true,
+      });
+
+    // Above the cap.
+    const over = await refusalOf(ask(new Governor(20 * MiB), "over", 21 * MiB));
+    // Beside memory held for good.
+    const held = new Governor(20 * MiB);
+    const unregister = held.registerPermanent(() => 10 * MiB, "write path lifetime");
+    const lifetime = await refusalOf(ask(held, "lifetime", 12 * MiB));
+    unregister();
+    // Beside what its own statement keeps (a knot of one).
+    const owning = new Governor(32 * MiB);
+    const keep = await owning.admit({ label: "keeps", minimumBytes: 20 * MiB, spillable: false });
+    keep.allocate(20 * MiB);
+    const own = await refusalOf(ask(owning, "own", 14 * MiB, [keep]));
+    keep.close();
+    // A knot of two waiting statements: the younger is refused for what the older keeps.
+    const knotted = new Governor(20 * MiB);
+    const k1 = await knotted.admit({ label: "S1 keeps", minimumBytes: 6 * MiB, spillable: false });
+    const k2 = await knotted.admit({ label: "S2 keeps", minimumBytes: 4 * MiB, spillable: false });
+    const finite = await knotted.admit({ label: "F", minimumBytes: 3 * MiB, spillable: false });
+    let pinned = 0;
+    const s1 = ask(knotted, "S1 asks", 8 * MiB, [k1]).then((grants) => {
+      for (const grant of grants) grant.close();
+    });
+    const s2 = knotted.admitGroup({
+      label: "S2 asks",
+      grants: [{ label: "S2 asks", minimumBytes: 8 * MiB, spillable: false }],
+      holdings: () => ({ grants: [k2], pinned: () => pinned }),
+      includesProgress: true,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    pinned = 3 * MiB;
+    finite.release(0);
+    const knot = await refusalOf(s2);
+    finite.close();
+    k1.close();
+    k2.close();
+    await s1;
+
+    expect([over, lifetime, own, knot].map((error) => [error.message, error.overCap])).toEqual([
+      [
+        `over needs a minimum above the cap: plan smaller batches (${String(21 * MiB)} bytes, ${String(20 * MiB)} available)`,
+        true,
+      ],
+      [
+        `lifetime needs memory held for good beside it (${String(12 * MiB)} bytes, ${String(10 * MiB)} available)`,
+        true,
+      ],
+      [
+        `own needs memory its own statement keeps beside it: plan smaller batches (${String(14 * MiB)} bytes, ${String(12 * MiB)} available)`,
+        true,
+      ],
+      [
+        expect.stringMatching(
+          /^S2 asks needs memory other waiting statements keep: retry once they finish \(8388608 bytes, \d+ available\)$/,
+        ),
+        false,
+      ],
+    ]);
+    const deterministic: ErrorClassification = {
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: "53200",
+    };
+    for (const error of [over, lifetime, own])
+      for (const each of [error, wireRoundTrip(error)]) {
+        expect(each).toBeInstanceOf(MemoryAdmissionError);
+        expect(each).toMatchObject({ overCap: true, bytes: error.bytes, capacity: error.capacity });
+        expect(classifyError(each), each.message).toEqual(deterministic);
+      }
+    for (const each of [knot, wireRoundTrip(knot)]) {
+      expect(each).toBeInstanceOf(MemoryAdmissionError);
+      expect(each).toMatchObject({ overCap: false });
+      expect(classifyError(each), each.message).toEqual({
+        ...deterministic,
+        kind: "transient",
+        retryable: true,
+      });
+    }
   });
 
   it("classifies program limits, plan staleness, sequences and datetime syntax live and as recorded codes", () => {
