@@ -850,7 +850,12 @@ export interface BatchInputSourceOptions {
   readonly sizingBytes: number;
   readonly capBytes: number;
   readonly usedBytes: () => number;
-  readonly onRefuse?: (bytes: number, ownNeed: number, borrowBytes: number) => never;
+  readonly onRefuse?: (
+    bytes: number,
+    ownNeed: number,
+    borrowBytes: number,
+    singleRowPayloadBytes: number,
+  ) => never;
   readonly signal: AbortSignal;
   readonly stopped: () => boolean;
 }
@@ -863,12 +868,20 @@ export class BatchInputSource implements BatchSource {
   readonly #sizingBytes: number;
   readonly #capBytes: number;
   readonly #usedBytes: () => number;
-  readonly #onRefuse: ((bytes: number, ownNeed: number, borrowBytes: number) => never) | undefined;
+  readonly #onRefuse:
+    | ((
+        bytes: number,
+        ownNeed: number,
+        borrowBytes: number,
+        singleRowPayloadBytes: number,
+      ) => never)
+    | undefined;
   readonly #signal: AbortSignal;
   readonly #stopped: () => boolean;
   #offset = 0;
   #heldBytes = 0;
   #aborted = false;
+  #currentSingleRowPayload = 0;
 
   constructor(options: BatchInputSourceOptions) {
     this.#types = options.types;
@@ -935,10 +948,14 @@ export class BatchInputSource implements BatchSource {
     return false;
   }
 
-  #throwAdmissionError(bytes: number): never {
+  #throwAdmissionError(
+    bytes: number,
+    singleRowPayloadBytes = this.#currentSingleRowPayload,
+  ): never {
     const ownNeed = this.#grant.allocated + bytes;
     const borrowBytes = Math.max(0, bytes - allocatableFree(this.#grant));
-    if (this.#onRefuse !== undefined) this.#onRefuse(bytes, ownNeed, borrowBytes);
+    if (this.#onRefuse !== undefined)
+      this.#onRefuse(bytes, ownNeed, borrowBytes, singleRowPayloadBytes);
     if (ownNeed > this.#sizingBytes) {
       throw deterministicAdmissionError("batch input", ownNeed, this.#sizingBytes);
     }
@@ -1046,6 +1063,7 @@ export class BatchInputSource implements BatchSource {
 
     // Reserve memory for the chosen batch; under tight caps shrink to 1 row with exact sizing before refusing 53200.
     let reserved = await this.#tryCharge(estimated);
+    let singleRowPayload = 0;
     if (!reserved) {
       count = 1;
       estimated = 16;
@@ -1055,11 +1073,21 @@ export class BatchInputSource implements BatchSource {
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
         estimated += estimateCellBytes(type, col, start, true);
+        singleRowPayload += estimateCellBytes(type, col, start, false);
       }
       reserved = await this.#tryCharge(estimated);
+    } else if (count === 1) {
+      for (let c = 0; c < width; c++) {
+        const type = this.#types[c];
+        const col = this.#input.columns[c];
+        if (type === undefined || col === undefined)
+          throw new TypeError("Missing batch input column");
+        singleRowPayload += estimateCellBytes(type, col, start, false);
+      }
     }
+    this.#currentSingleRowPayload = singleRowPayload;
     if (!reserved) {
-      this.#throwAdmissionError(estimated);
+      this.#throwAdmissionError(estimated, singleRowPayload);
     }
 
     // Release the conservative estimate as we replace it with exact per-column buffer charges.

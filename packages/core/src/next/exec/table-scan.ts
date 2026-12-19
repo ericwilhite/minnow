@@ -96,6 +96,7 @@ import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/sp
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { EncodedPageCheck } from "../page/consume.js";
 import { DecodeFact } from "../page/reader.js";
@@ -1099,29 +1100,36 @@ export class TableScan implements BatchSource {
         return null;
       }
       const stepRows = this.#sequenceAttempt !== null ? 1 : needed;
+      const arena = this.#options.context.arena;
       let item: SourceItem | null;
       let filterLoan: Loan | null = null;
       let filterNeed = 0;
+      const filterGuard = retryGuard("filter expression");
+      const prevExact = arena.exactVarlenGrowth;
       try {
         for (;;) {
           try {
             item = yield* this.#wait(scan.next(filterNeed > 0 ? 1 : stepRows));
             break;
           } catch (error) {
-            this.#options.context.arena.retireVarlen();
+            const liveVarlen = arena.retireVarlenBytes();
             const resolve = this.#options.context.resolveInitPlan;
             if (error instanceof DeferredInitPlanError && resolve !== undefined) {
               yield resolve(error.slot);
               continue;
             }
             if (error instanceof ExpressionMemoryError) {
-              const need = Math.max(error.bytes, filterNeed * 2);
-              if (filterLoan !== null && need <= filterNeed)
-                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              arena.exactVarlenGrowth = true;
+              const required = liveVarlen + error.bytes;
+              const need =
+                filterNeed === 0
+                  ? required
+                  : Math.max(required, filterNeed + Math.max(4096, error.bytes));
               if (filterLoan !== null) {
                 filterLoan.repay();
                 filterLoan = null;
               }
+              filterGuard.round(need);
               const grown = yield* this.#growFilter(need);
               if (grown === "denied")
                 throw new MemoryAdmissionError("filter expression", error.bytes, 0);
@@ -1133,6 +1141,7 @@ export class TableScan implements BatchSource {
           }
         }
       } finally {
+        arena.exactVarlenGrowth = prevExact;
         filterLoan?.repay();
       }
       if (item === null) return null;
@@ -1142,13 +1151,15 @@ export class TableScan implements BatchSource {
         let sel: Selection;
         let seqLoan: Loan | null = null;
         let seqNeed = 0;
+        const seqGuard = retryGuard("filter expression");
+        const prevSeqExact = arena.exactVarlenGrowth;
         try {
           for (;;) {
             try {
               sel = this.#memoryPredicate().select(batch);
               break;
             } catch (error) {
-              this.#options.context.arena.retireVarlen();
+              const liveVarlen = arena.retireVarlenBytes();
               const resolve = this.#options.context.resolveInitPlan;
               if (error instanceof DeferredInitPlanError && resolve !== undefined) {
                 yield resolve(error.slot);
@@ -1159,13 +1170,17 @@ export class TableScan implements BatchSource {
                 continue;
               }
               if (error instanceof ExpressionMemoryError) {
-                const need = Math.max(error.bytes, seqNeed * 2);
-                if (seqLoan !== null && need <= seqNeed)
-                  throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+                arena.exactVarlenGrowth = true;
+                const required = liveVarlen + error.bytes;
+                const need =
+                  seqNeed === 0
+                    ? required
+                    : Math.max(required, seqNeed + Math.max(4096, error.bytes));
                 if (seqLoan !== null) {
                   seqLoan.repay();
                   seqLoan = null;
                 }
+                seqGuard.round(need);
                 const grown = yield* this.#growFilter(need);
                 if (grown === "denied")
                   throw new MemoryAdmissionError("filter expression", error.bytes, 0);
@@ -1175,10 +1190,11 @@ export class TableScan implements BatchSource {
               }
               throw error;
             } finally {
-              this.#options.context.arena.retireVarlen();
+              arena.retireVarlen();
             }
           }
         } finally {
+          arena.exactVarlenGrowth = prevSeqExact;
           seqLoan?.repay();
         }
         if (sel.count === 0) {
@@ -2298,13 +2314,15 @@ export class TableScan implements BatchSource {
       let loan: Loan | null = null;
       let need = 0;
       let matched: Selection;
+      const guard = retryGuard("filter expression");
+      const prevExact = arena.exactVarlenGrowth;
       try {
         for (;;) {
           try {
             matched = residual.select(oneBatch);
             break;
           } catch (error) {
-            arena.retireVarlen();
+            const liveVarlen = arena.retireVarlenBytes();
             const resolve = this.#options.context.resolveInitPlan;
             if (error instanceof DeferredInitPlanError && resolve !== undefined) {
               yield resolve(error.slot);
@@ -2315,13 +2333,15 @@ export class TableScan implements BatchSource {
               continue;
             }
             if (error instanceof ExpressionMemoryError) {
-              const nextNeed = Math.max(error.bytes, need * 2);
-              if (loan !== null && nextNeed <= need)
-                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              arena.exactVarlenGrowth = true;
+              const required = liveVarlen + error.bytes;
+              const nextNeed =
+                need === 0 ? required : Math.max(required, need + Math.max(4096, error.bytes));
               if (loan !== null) {
                 loan.repay();
                 loan = null;
               }
+              guard.round(nextNeed);
               const grown = yield* this.#growFilter(nextNeed);
               if (grown === "denied")
                 throw new MemoryAdmissionError("filter expression", error.bytes, 0);
@@ -2335,6 +2355,7 @@ export class TableScan implements BatchSource {
           }
         }
       } finally {
+        arena.exactVarlenGrowth = prevExact;
         loan?.repay();
       }
       if (matched.count > 0) out[count++] = row;

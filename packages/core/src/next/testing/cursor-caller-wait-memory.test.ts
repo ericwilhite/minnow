@@ -995,17 +995,13 @@ describe("projection expression memory classification and warm-cache eviction", 
       const deadline = performance.now() + 2_000;
       while (opened.governor.otherWorkHeldBytes({ grants: [] }) > 0 && performance.now() < deadline)
         await new Promise((resolve) => setTimeout(resolve, 25));
-      // With servable-aware single-row sizing, 25/30 MiB fit inside a 64 MiB cap; if a border
-      // factor ever refuses, it must be deterministic (`overCap: true`), never transient.
+      // With servable-aware single-row sizing, 25/30 MiB fit inside a 64 MiB cap and must succeed,
+      // while 50/60 MiB cannot fit and must refuse deterministically (`overCap: true`).
       for (const k of [25, 30]) {
-        const res = await timed(
-          `repeat(body, ${String(k)})`,
-          opened.db.query(`SELECT length(repeat(body, ${String(k)})) FROM t`),
+        const res = await opened.db.query(
+          `SELECT length(repeat(body, ${String(k)})) AS len FROM t`,
         );
-        if (res.error !== null) {
-          expect(res.error, `k=${String(k)}`).toMatchObject(DETERMINISTIC);
-          expect(classifyError(res.error), `k=${String(k)}`).toMatchObject({ retryable: false });
-        }
+        expect(res.rows().length, `k=${String(k)}`).toBe(20);
       }
       for (const k of [50, 60]) {
         const res = await timed(
@@ -1516,23 +1512,44 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Astra P2 #2: 99 x 512 KiB @ 64 MiB UPDATE SET body = NULL succeeds (multi-row pages do not
-    // over-report 1 MiB streamingPart in Pass 1).
+    // Astra P2 #2 + Fable P3: reopened durable 99 x 512 KiB @ 64 MiB UPDATE SET body = NULL
+    // succeeds (multi-row durable pages do not over-report 1 MiB streamingPart in Pass 1).
     {
-      const opened = await productionOwner(64 * MiB);
-      try {
-        await opened.db.migrate(schema([t]));
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
         const half = "a".repeat(512 * 1024);
         for (let i = 0; i < 99; i += 10) {
           const batchRows = [];
           for (let j = i; j < Math.min(99, i + 10); j++)
             batchRows.push({ id: j + 1, n: 1, body: half });
-          await opened.db.insert("t", batchRows);
+          await db.insert("t", batchRows);
         }
-        const upd = await opened.db.execute("UPDATE t SET body = NULL");
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const reopened = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      reopened.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        const upd = await db.execute("UPDATE t SET body = NULL");
         expect(upd.affectedRows).toBe(99);
       } finally {
-        await opened.close();
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await reopened.close();
       }
     }
 
@@ -1719,6 +1736,288 @@ describe("projection expression memory classification and warm-cache eviction", 
         ).toBeNull();
       } finally {
         await opened.close();
+      }
+    }
+  });
+
+  it("Round 12: handles multi-term/nested pushed filters, FilterOperator HAVING/subquery filters, DML owned delivery with ModifySpool, and parked-cursor single-row insert classification", async () => {
+    Governor.stallAfterMs = null;
+
+    // 1. Astra P2 #1 + Fable P2-1 Repro A/B: memtable & durable 1 MiB nested/multi-term filters @ 64 MiB
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        await db.insert("t", [{ id: 1, n: 1, body: "a".repeat(1 * MiB) }]);
+        expect(
+          (
+            await db.query(
+              "SELECT id FROM t WHERE length(repeat(body, 15)) + length(repeat(body, 16)) > 0",
+            )
+          ).rows(),
+        ).toEqual([{ id: 1 }]);
+        expect(
+          (
+            await db.query(
+              "SELECT id FROM t WHERE length(repeat(body, 15)) > 0 AND length(repeat(body, 16)) > 0",
+            )
+          ).rows(),
+        ).toEqual([{ id: 1 }]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const reopened = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      reopened.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        await timed("flush", db.query("SELECT length(repeat(body, 60)) FROM t"));
+        expect(
+          (await db.query("SELECT id FROM t WHERE length(lower(repeat(body, 3))) > 0")).rows(),
+        ).toEqual([{ id: 1 }]);
+        expect(
+          (
+            await db.query(
+              "SELECT id FROM t WHERE length(repeat(body, 2)) + length(repeat(body, 3)) > 0",
+            )
+          ).rows(),
+        ).toEqual([{ id: 1 }]);
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await reopened.close();
+      }
+    }
+
+    // 2. Neon P1 + Fable P3 doubling: durable 20 x 1 MiB multi-term & additive filters @ 64 MiB
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        for (let id = 1; id <= 20; id++)
+          await db.insert("t", [{ id, n: 1, body: "a".repeat(1 * MiB) }]);
+        await db.execute("CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT)");
+        for (let id = 1; id <= 4; id++)
+          await db.execute(
+            `INSERT INTO pad VALUES (${String(id)}, repeat('z', ${String(4 * MiB)}))`,
+          );
+        await db.execute("DROP TABLE pad");
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const reopened = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      reopened.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        for (const where of [
+          "length(repeat(body, 11)) + length(repeat(body, 12)) > 0",
+          "length(repeat(body, 20)) + length(repeat(body, 5)) > 0",
+          "length(repeat(body, 15)) + length(repeat(body, 16)) + length(repeat(body, 4)) > 0",
+          "length(repeat(body, 16)) + length(repeat(body, 16)) + length(repeat(body, 4)) > 0",
+          "length(repeat(body, 20)) > 0 AND length(repeat(body, 25)) > 0",
+        ]) {
+          expect(
+            (await db.query(`SELECT count(*) AS c FROM t WHERE ${where}`)).rows(),
+            where,
+          ).toEqual([{ c: 20 }]);
+        }
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await reopened.close();
+      }
+    }
+
+    // 3. Neon P2: non-pushed FilterOperator (LIMIT subquery WHERE & HAVING) reclaims and classifies
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        for (let id = 1; id <= 4; id++)
+          await db.insert("t", [{ id, n: 1, body: "a".repeat(1 * MiB) }]);
+        await db.execute("CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT)");
+        for (let id = 1; id <= 4; id++)
+          await db.execute(
+            `INSERT INTO pad VALUES (${String(id)}, repeat('z', ${String(4 * MiB)}))`,
+          );
+        await db.execute("DROP TABLE pad");
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const reopened = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      reopened.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        expect(
+          (
+            await db.query(
+              "SELECT count(*) AS c FROM (SELECT id, body FROM t LIMIT 4) s WHERE length(repeat(body, 25)) > 0",
+            )
+          ).rows(),
+        ).toEqual([{ c: 4 }]);
+        expect(
+          (
+            await db.query("SELECT id FROM t GROUP BY id HAVING length(repeat(max(body), 25)) > 0")
+          ).rows().length,
+        ).toBe(4);
+        for (const [label, sql] of [
+          [
+            "LIMIT sub 60",
+            "SELECT count(*) AS c FROM (SELECT id, body FROM t LIMIT 4) s WHERE length(repeat(body, 60)) > 0",
+          ],
+          ["HAVING 60", "SELECT id FROM t GROUP BY id HAVING length(repeat(max(body), 60)) > 0"],
+        ] as const) {
+          const res = await timed(label, db.query(sql));
+          expect(res.error, label).toMatchObject(DETERMINISTIC);
+          expect(classifyError(res.error).retryable, label).toBe(false);
+        }
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await reopened.close();
+      }
+    }
+
+    // 4. Fable P2-2: DML with ModifySpool + owned JsonPhaseOperator delivery succeeds at default cap
+    {
+      const opened = await productionOwner();
+      try {
+        await opened.db.migrate(schema([t, u]));
+        const body = "a".repeat(400 * 1024);
+        await opened.db.insert("t", [
+          { id: 1, n: 1, body },
+          { id: 2, n: 2, body },
+          { id: 3, n: 3, body },
+        ]);
+        expect(
+          (
+            await opened.db.execute(
+              "UPDATE t SET n = 5 WHERE length(body || body) + length(body || body || body) > 0",
+            )
+          ).affectedRows,
+        ).toBe(3);
+        expect(
+          (
+            await opened.db.execute(
+              "UPDATE t SET n = length(body || body) + length(body || body || body)",
+            )
+          ).affectedRows,
+        ).toBe(3);
+        expect(
+          (
+            await opened.db.execute(
+              "INSERT INTO u SELECT id, length(body || body) + length(body || body || body), body FROM t",
+            )
+          ).affectedRows,
+        ).toBe(3);
+        expect(
+          (
+            await opened.db.execute(
+              "DELETE FROM t WHERE length(body || body) + length(body || body || body) > 0",
+            )
+          ).affectedRows,
+        ).toBe(3);
+      } finally {
+        await opened.close();
+      }
+    }
+
+    // 5. Astra P2 #2: impossible 32 MiB single-row db.insert @ 64 MiB stays overCap: true beside a
+    //    parked cursor, while feasible 16 MiB stays overCap: false and succeeds after cursor close.
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t, u]));
+        for (let i = 0; i < 40; i += 4) {
+          await db.insert(
+            "t",
+            Array.from({ length: 4 }, (_, j) => ({
+              id: i + j + 1,
+              n: 1,
+              body: "x".repeat(1 * MiB),
+            })),
+          );
+        }
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const reopened = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      reopened.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        const cur = db.cursor("SELECT id, body FROM t", [], { frameRows: 10 });
+        const it = cur[Symbol.asyncIterator]();
+        try {
+          await it.next();
+          await new Promise((r) => setTimeout(r, 100));
+          const impossible = await timed(
+            "32 MiB insert beside parked cursor",
+            db.insert("u", [{ id: 1, v: 1, note: "a".repeat(32 * MiB) }]),
+          );
+          expect(impossible.error).toMatchObject(DETERMINISTIC);
+          expect(classifyError(impossible.error).retryable).toBe(false);
+
+          const feasible = await timed(
+            "16 MiB insert beside parked cursor",
+            db.insert("u", [{ id: 2, v: 1, note: "a".repeat(16 * MiB) }]),
+          );
+          expect(feasible.error).toMatchObject(TRANSIENT);
+          expect(classifyError(feasible.error).retryable).toBe(true);
+        } finally {
+          await it.return?.();
+        }
+        await db.insert("u", [{ id: 2, v: 1, note: "a".repeat(16 * MiB) }]);
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await reopened.close();
       }
     }
   });

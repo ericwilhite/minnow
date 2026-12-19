@@ -44,3 +44,81 @@ it("keeps progress loans independent and frees both accounts exactly", async () 
   fixed.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+it("growRequiredExtra bounds extra allocation to loan.bytes, closes the gate and releases idle extra on repay, handles needed === 0, and unwinds on close during await", async () => {
+  const governor = new Governor(8 * 1024 * 1024);
+  const fixed = await governor.admit({ label: "fixed", minimumBytes: 1024, spillable: true });
+  const extra = await governor.admit({ label: "scan/extra", minimumBytes: 0, spillable: true });
+  const grant = new ReservedGrant(fixed, extra, 1024, null, true);
+
+  // 1. needed === 0: free fixed credit already covers bytes -> 0-byte no-op loan (not null).
+  const noop = await grant.growRequiredExtra(512);
+  expect(noop).not.toBeNull();
+  expect(noop?.bytes).toBe(0);
+  noop?.repay();
+
+  // 2. Bounded extra allocation enforces exact `loan.bytes` ceiling, not an unbounded gate.
+  const loan = await grant.growRequiredExtra(4096);
+  expect(loan).not.toBeNull();
+  expect(loan?.bytes).toBe(3072);
+  expect(grant.allocate(1024 + 3072)).toBe(true);
+  expect(grant.allocate(1), "must not exceed loan.bytes on a bounded grant").toBe(false);
+  grant.free(1024 + 3072);
+  loan?.repay();
+
+  // 3. After repay(), gate is closed and idle extra credit is released back to the governor.
+  expect(extra.held, "repay() must release idle extra credit").toBe(0);
+  expect(governor.usedBytes).toBe(1024);
+  expect(grant.allocate(1025), "gate must close after repay()").toBe(false);
+  expect(grant.allocate(1024)).toBe(true);
+  grant.free(1024);
+
+  // 4. Closing the grant while extra.reclaimRoom is pending returns null and releases idle extra.
+  let finishReclaim!: (ok: boolean) => void;
+  const origReclaim = extra.reclaimRoom?.bind(extra);
+  const customExtra = {
+    ...extra,
+    get label() {
+      return extra.label;
+    },
+    get held() {
+      return extra.held;
+    },
+    get allocated() {
+      return extra.allocated;
+    },
+    get loaned() {
+      return extra.loaned;
+    },
+    get spillable() {
+      return extra.spillable;
+    },
+    allocate: (b: number) => extra.allocate(b),
+    free: (b: number) => extra.free(b),
+    tryGrow: (b: number) => extra.tryGrow(b),
+    release: (b: number) => extra.release(b),
+    borrow: (b: number, s?: AbortSignal) => extra.borrow(b, s),
+    close: () => extra.close(),
+    reclaimRoom: async (b: number, s?: AbortSignal) => {
+      const ok = (await origReclaim?.(b, s)) ?? false;
+      return await new Promise<boolean>((resolve) => {
+        finishReclaim = () => resolve(ok);
+      });
+    },
+  };
+  const fixed2 = await governor.admit({ label: "fixed2", minimumBytes: 1024, spillable: true });
+  const closingGrant = new ReservedGrant(fixed2, customExtra, 1024, null, true);
+  const pending = closingGrant.growRequiredExtra(4096);
+  // Wait a microtask so reclaimRoom acquires credit and suspends on finishReclaim.
+  await Promise.resolve();
+  await Promise.resolve();
+  closingGrant.close();
+  finishReclaim(true);
+  expect(await pending, "closing during reclaimRoom must return null").toBeNull();
+  expect(extra.held, "idle extra credit acquired before close must be released").toBe(0);
+
+  grant.close();
+  fixed.close();
+  fixed2.close();
+  expect(governor.usedBytes).toBe(0);
+});

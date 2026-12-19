@@ -121,6 +121,19 @@ export class OutputArena {
     for (const retire of this.#retire) retire();
   }
 
+  /**
+   * Retires all live varlen expression buffers and returns how many bytes were freed from the
+   * underlying charge (`Grant.allocated`, falling back to `arena.bytes`), so a retry loop can
+   * size the row's full simultaneous working set (`liveVarlen + error.bytes`).
+   */
+  retireVarlenBytes(): number {
+    const charge = this.charge as { readonly allocated?: number };
+    const before = typeof charge.allocated === "number" ? charge.allocated : this.#charged;
+    this.retireVarlen();
+    const after = typeof charge.allocated === "number" ? charge.allocated : this.#charged;
+    return Math.max(0, before - after);
+  }
+
   close(): void {
     this.retireVarlen();
     this.#retire.length = 0;

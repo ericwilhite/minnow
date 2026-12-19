@@ -109,6 +109,14 @@ function isTrivialWithSequence(expr: ScalarExpr): boolean {
   );
 }
 
+export interface ExpressionProgress {
+  available(): number;
+  readonly signal: AbortSignal;
+  readonly host?: RowExpressionHost | null;
+  readonly grow?: (bytes: number) => Promise<Loan | null>;
+  readonly releaseIdle?: () => void;
+}
+
 export class FilterOperator implements Operator {
   readonly #predicate: Predicate;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
@@ -123,6 +131,7 @@ export class FilterOperator implements Operator {
     readonly context: CompileContext,
     readonly downstream: Operator,
     readonly rowHost?: RowExpressionHost | null,
+    readonly progress?: ExpressionProgress,
   ) {
     const seqCalls = countSequenceCalls(predicate);
     this.#sequenceAttempt = seqCalls > 0 ? (context.sequenceAttempt ?? { value: 0 }) : null;
@@ -191,8 +200,11 @@ export class FilterOperator implements Operator {
                 continue;
               }
               if (retryError instanceof ExpressionMemoryError) {
-                if (this.rowHost && (batch.selection?.count ?? batch.length) > 1) {
-                  this.rowHost.consumeDenied();
+                const denied = Math.max(retryError.bytes, this.rowHost?.consumeDenied() ?? 0);
+                if (
+                  this.progress?.grow !== undefined ||
+                  (this.rowHost && (batch.selection?.count ?? batch.length) > 1)
+                ) {
                   this.context.arena.retireVarlen();
                   try {
                     await this.#precise(batch);
@@ -201,7 +213,7 @@ export class FilterOperator implements Operator {
                   }
                   return;
                 }
-                throw new MemoryAdmissionError("filter expression", retryError.bytes, 0);
+                throw new MemoryAdmissionError("filter expression", denied, 0);
               }
               if (dataError(retryError)) {
                 this.context.arena.retireVarlen();
@@ -219,13 +231,16 @@ export class FilterOperator implements Operator {
         return "blocked";
       }
       if (error instanceof ExpressionMemoryError) {
-        if (this.rowHost && (batch.selection?.count ?? batch.length) > 1) {
-          this.rowHost.consumeDenied();
+        const denied = Math.max(error.bytes, this.rowHost?.consumeDenied() ?? 0);
+        if (
+          this.progress?.grow !== undefined ||
+          (this.rowHost && (batch.selection?.count ?? batch.length) > 1)
+        ) {
           this.context.arena.retireVarlen();
           this.#pending = this.#precise(batch).finally(() => transfer?.release());
           return "blocked";
         }
-        throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+        throw new MemoryAdmissionError("filter expression", denied, 0);
       }
       if (!dataError(error)) throw error;
       this.context.arena.retireVarlen();
@@ -241,42 +256,67 @@ export class FilterOperator implements Operator {
     const arena = this.context.arena;
     arena.retireVarlen();
     const borrow = arena.borrowVarlen;
+    const exact = arena.exactVarlenGrowth;
     arena.borrowVarlen = true;
+    arena.exactVarlenGrowth = true;
+    const progress = this.progress;
     try {
       const rows = batch.selection?.rows ?? IDENTITY;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
         this.#check();
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+        const guard = progress?.grow ? retryGuard("filter expression") : null;
+        let need = 0;
+        let loan: Loan | null = null;
         let selection: Selection;
-        for (;;) {
-          this.#check();
-          try {
-            selection =
-              this.rowHost && this.rowHost.nodeCount > 0
-                ? await this.rowHost.evalAsync(() => this.#predicate.select(one))
-                : this.#predicate.select(one);
-            break;
-          } catch (error) {
-            if (
-              error instanceof DeferredInitPlanError &&
-              this.context.resolveInitPlan !== undefined
-            ) {
-              arena.retireVarlen();
-              await this.context.resolveInitPlan(error.slot);
-              continue;
+        try {
+          for (;;) {
+            this.#check();
+            try {
+              selection =
+                this.rowHost && this.rowHost.nodeCount > 0
+                  ? await this.rowHost.evalAsync(() => this.#predicate.select(one))
+                  : this.#predicate.select(one);
+              break;
+            } catch (error) {
+              if (
+                error instanceof DeferredInitPlanError &&
+                this.context.resolveInitPlan !== undefined
+              ) {
+                arena.retireVarlen();
+                await this.context.resolveInitPlan(error.slot);
+                continue;
+              }
+              if (error instanceof PendingSequenceError) {
+                arena.retireVarlen();
+                await error.wait;
+                continue;
+              }
+              if (error instanceof ExpressionMemoryError) {
+                const denied = Math.max(error.bytes, this.rowHost?.consumeDenied() ?? 0);
+                const liveVarlen = arena.retireVarlenBytes();
+                loan?.repay();
+                loan = null;
+                if (progress?.grow && guard) {
+                  const required = liveVarlen + denied;
+                  need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
+                  guard.round(need);
+                  const borrowed = await progress.grow(need);
+                  loan = borrowed ?? null;
+                  continue;
+                }
+                throw new MemoryAdmissionError("filter expression", denied, 0);
+              }
+              throw error;
             }
-            if (error instanceof PendingSequenceError) {
-              arena.retireVarlen();
-              await error.wait;
-              continue;
-            }
-            if (error instanceof ExpressionMemoryError)
-              throw new MemoryAdmissionError("filter expression", error.bytes, 0);
-            throw error;
           }
+          arena.retireVarlen();
+        } finally {
+          arena.retireVarlen();
+          loan?.repay();
+          progress?.releaseIdle?.();
         }
-        arena.retireVarlen();
         if (selection.count && this.downstream.push({ ...one, selection }) === "blocked")
           await this.downstream.ready();
         if (this.#slice.due()) {
@@ -286,6 +326,7 @@ export class FilterOperator implements Operator {
       }
     } finally {
       arena.borrowVarlen = borrow;
+      arena.exactVarlenGrowth = exact;
     }
   }
   get closed(): MaybePromise<void> {
@@ -324,13 +365,7 @@ export class ProjectOperator implements Operator {
     exprs: readonly ScalarExpr[],
     context: CompileContext,
     readonly downstream: Operator,
-    readonly progress?: {
-      available(): number;
-      readonly signal: AbortSignal;
-      readonly host?: RowExpressionHost | null;
-      readonly grow?: (bytes: number) => Promise<Loan | null>;
-      readonly releaseIdle?: () => void;
-    },
+    readonly progress?: ExpressionProgress,
   ) {
     this.#step = progress ? projectionStep(exprs, context.params) : null;
     const seqCalls = countSequenceCalls(exprs);
@@ -572,11 +607,12 @@ export class ProjectOperator implements Operator {
               }
               if (error instanceof ExpressionMemoryError) {
                 const denied = Math.max(error.bytes, progress?.host?.consumeDenied() ?? 0);
-                arena.retireVarlen();
+                const liveVarlen = arena.retireVarlenBytes();
                 loan?.repay();
                 loan = null;
                 if (progress?.grow && guard) {
-                  need = need === 0 ? denied : Math.max(need + Math.max(4096, denied), denied);
+                  const required = liveVarlen + denied;
+                  need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
                   const borrowed = await progress.grow(need);
                   loan = borrowed ?? null;
@@ -657,7 +693,7 @@ export class ProjectOperator implements Operator {
               }
               if (error instanceof ExpressionMemoryError) {
                 const denied = Math.max(error.bytes, progress.host?.consumeDenied() ?? 0);
-                arena.retireVarlen();
+                const liveVarlen = arena.retireVarlenBytes();
                 loan?.repay();
                 loan = null;
                 if (count > 1) {
@@ -665,7 +701,8 @@ export class ProjectOperator implements Operator {
                   continue;
                 }
                 if (progress.grow && guard) {
-                  need = need === 0 ? denied : Math.max(need + Math.max(4096, denied), denied);
+                  const required = liveVarlen + denied;
+                  need = need === 0 ? required : Math.max(required, need + Math.max(4096, denied));
                   guard.round(need);
                   const borrowed = await progress.grow(need);
                   loan = borrowed ?? null;

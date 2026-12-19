@@ -2404,16 +2404,28 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (bytes, ownNeed, borrowBytes) =>
-                  throwExpressionAdmissionError(
+                onRefuse: (bytes, ownNeed, borrowBytes, singleRowPayloadBytes) => {
+                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path unavoidably holds
+                  // both the batch vector (1x) and the memtable + step growth (2x) simultaneously
+                  // (`write/step-charge.ts`). Including that 3x single-row floor prevents an
+                  // impossible insert (e.g. 32 MiB @ 64 MiB) from reporting `overCap: false` while
+                  // a cursor is parked.
+                  const writeRowFloor =
+                    singleRowPayloadBytes > 0 &&
+                    runtime.plan.root.op === "modify" &&
+                    runtime.plan.root.kind !== "delete"
+                      ? singleRowPayloadBytes * 3
+                      : 0;
+                  return throwExpressionAdmissionError(
                     runtime,
                     grant,
                     "batch input",
                     bytes,
-                    ownNeed,
+                    Math.max(ownNeed, writeRowFloor),
                     borrowBytes,
                     false,
-                  ),
+                  );
+                },
                 signal: runtime.signal,
                 stopped: () => stops.some((stop) => stop()),
               });
@@ -2707,6 +2719,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       if (ok && allocatableFree(grant) >= bytes) return null;
                     }
                     const afterFree = allocatableFree(grant);
+                    if (afterFree >= bytes) return null;
                     const borrowBytes = Math.max(0, bytes - afterFree);
                     if (
                       !(
@@ -3069,6 +3082,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
                     if (ok && allocatableFree(grant) >= bytes) return null;
                     const afterFree = allocatableFree(grant);
+                    if (afterFree >= bytes) return null;
                     const borrowBytes = Math.max(0, bytes - afterFree);
                     if (
                       !(grant instanceof ReservedGrant && grant.bounded) &&
@@ -3085,7 +3099,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
-                      "projection expression",
+                      rel.op === "filter" ? "filter expression" : "projection expression",
                       bytes,
                       ownNeed,
                       borrowBytes,
@@ -3109,7 +3123,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           return (
             fts.expressions(actualExprs, context, sink, runtime, progress, stops) ??
             (rel.op === "filter"
-              ? new FilterOperator(actualExprs as ScalarExpr, context, sink, rowHost)
+              ? new FilterOperator(actualExprs as ScalarExpr, context, sink, rowHost, progress)
               : rel.op === "project"
                 ? new Project(actualExprs as readonly ScalarExpr[], context, sink, progress)
                 : new LimitOperator(null, 0, context.arena, sink))
@@ -6511,10 +6525,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           singleRows = false;
           continue;
         }
-        if (!compactValues && minimum > Math.min(runtime.sizingBytes, servable)) {
-          // Over the cap itself, not under passing pressure: the statement would be refused. Size
-          // its out-of-line values at the two copies a scan holds, without the envelope's
-          // headroom for later phases (a 64 MiB value at the default 256 MiB cap).
+        if (
+          !compactValues &&
+          (minimum > Math.min(runtime.sizingBytes, servable) ||
+            (progress > 0 && minimum + progress > Math.min(runtime.sizingBytes, servable)))
+        ) {
+          // Over the cap (or leaving less than one row-width of headroom beside servable memory):
+          // size out-of-line values at the two copies a scan holds rather than the four-copy
+          // envelope (e.g. a 64 MiB value at 256 MiB, or 4 x 5 MiB SELECT upper(body) at 64 MiB).
           compactValues = true;
           windows = false;
           continue;

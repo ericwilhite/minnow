@@ -614,15 +614,18 @@ export class QueryRuntime {
     );
   }
 
+  #spoolBytes(): number {
+    return this.spoolsModifyInput() && this.plan.root.op === "modify"
+      ? modifySpoolBytes(this.plan.root.input.output.length)
+      : 0;
+  }
+
   #resultWindow(): number {
     // A buffered producer cannot offer a frame before its delivery handoff. Keep only
     // bounded empty-sink metadata, rather than an unused full consumer byte window.
-    const spool =
-      this.spoolsModifyInput() && this.plan.root.op === "modify"
-        ? modifySpoolBytes(this.plan.root.input.output.length)
-        : 0;
     return (
-      spool + (this.#resultProgressOverride === 0 ? Math.min(this.#window, 4096) : this.#window)
+      this.#spoolBytes() +
+      (this.#resultProgressOverride === 0 ? Math.min(this.#window, 4096) : this.#window)
     );
   }
   #tighterResultRow(inputs: number, largest: number, slots: readonly number[]): number | null {
@@ -655,14 +658,21 @@ export class QueryRuntime {
   ): { window: number; progress: number } {
     const step = this.#resultStep(inputs, largestInput, slots);
     const emittedRow = this.#tighterResultRow(inputs, largestInput, slots);
-    const window = Math.max(
-      this.#resultWindow(),
-      this.#resultOwnedMinimum
-        ? step + resultFrameMetadataBytes(this.plan.columns.length)
-        : emittedRow === null
-          ? 0
-          : Math.max(MAX_BLOB_BYTES, emittedRow),
-    );
+    const spool = this.#spoolBytes();
+    const frameWindow =
+      this.#resultProgressOverride === 0 ? Math.min(this.#window, 4096) : this.#window;
+    // ModifySpool reserves `spool` from `ResultSink.grant` throughout delivery; owned JSON/concat
+    // delivery (`allocateOwnedResult`) allocates beside it from the same grant.
+    const window =
+      spool +
+      Math.max(
+        frameWindow,
+        this.#resultOwnedMinimum
+          ? step + resultFrameMetadataBytes(this.plan.columns.length)
+          : emittedRow === null
+            ? 0
+            : Math.max(MAX_BLOB_BYTES, emittedRow),
+      );
     const root = this.plan.root;
     let rowStep = 0;
     if (root.op === "modify" && this.spoolsModifyInput()) {

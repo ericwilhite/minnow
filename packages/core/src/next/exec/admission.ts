@@ -24,7 +24,7 @@ export class ReservedGrant implements Grant {
   #closeRequested = false;
   #loan: Loan | null = null;
   #loanExtra = 0;
-  #extraAllowed = 0;
+  #extraAllowedBytes = 0;
   #reclaim: ((bytes: number) => unknown) | null = null;
   constructor(
     readonly fixed: Grant,
@@ -74,9 +74,11 @@ export class ReservedGrant implements Grant {
       bytes - base,
       this.#loan === null ? 0 : this.#loanExtra - (this.progress?.budget.allocated ?? 0),
     );
+    const overflow = bytes - base - loan;
     if (
-      bytes > base + loan &&
-      ((this.bounded && this.#extraAllowed === 0) || !this.extra.allocate(bytes - base - loan))
+      overflow > 0 &&
+      ((this.bounded && this.extra.allocated + overflow > this.#extraAllowedBytes) ||
+        !this.extra.allocate(overflow))
     )
       return false;
     if (base > 0 && !this.fixed.allocate(base))
@@ -122,27 +124,29 @@ export class ReservedGrant implements Grant {
   /**
    * Temporarily acquires reclaimable credit on `this.extra` for a required single-row expression
    * step (such as a pushed scan filter) even when `this.bounded` keeps ordinary scan buffers
-   * capped. Calling `repay()` revokes extra allocation permission and returns idle `this.extra`
-   * credit to the governor.
+   * capped. Enforces `needed` as an upper bound on extra allocation while the loan is active, and
+   * calling `repay()` revokes that bound and returns idle `this.extra` credit to the governor.
    */
   async growRequiredExtra(bytes: number, signal?: AbortSignal): Promise<Loan | null> {
     if (this.#isInactive()) return null;
     const needed = Math.max(0, bytes - (this.#credit - this.#used));
-    if (needed === 0) return null;
+    if (needed === 0) {
+      return { bytes: 0, repay: () => undefined };
+    }
     const ok = (await this.extra.reclaimRoom?.(needed, signal)) ?? false;
     if (!ok || this.#isInactive() || this.extra.held - this.extra.allocated < needed) {
       const idle = this.extra.held - this.extra.allocated - this.extra.loaned;
       if (idle > 0) this.extra.release(idle);
       return null;
     }
-    this.#extraAllowed += 1;
+    this.#extraAllowedBytes += needed;
     let repaid = false;
     return {
       bytes: needed,
       repay: () => {
         if (repaid) return;
         repaid = true;
-        this.#extraAllowed -= 1;
+        this.#extraAllowedBytes -= needed;
         const idle = this.extra.held - this.extra.allocated - this.extra.loaned;
         if (idle > 0) this.extra.release(idle);
       },
