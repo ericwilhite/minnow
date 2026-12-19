@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { ProtocolClient } from "./client.js";
+import { OutcomeUnknownError, OwnerUnreachableError, OwnerUnresponsiveError } from "./errors.js";
 import { LOCAL_BURST_MS, createLocalChannel, postOwnedMessage } from "./local-port.js";
+import { PROTOCOL_VERSION } from "./protocol.js";
 
 /** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */
 function detached(buffer: ArrayBufferLike): boolean {
@@ -248,5 +251,75 @@ it("answers under fake timers and leaves no fake timer behind", async () => {
     expect(Date.now()).toBe(started);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("an in-process owner that stopped is reported with its stop reason, never as a 10 s timeout", async () => {
+  // A hand-driven owner on a local channel: it welcomes the client, then stops without answering
+  // the requests it was sent. The local facade (database.ts) gives up with the stop reason.
+  const { port1, port2 } = createLocalChannel();
+  const sent: Array<{ t?: string }> = [];
+  port2.onmessage = (event) => {
+    const message = event.data as { t?: string };
+    sent.push(message);
+    if (message.t !== "hello") return;
+    port2.postMessage({
+      t: "welcome",
+      databaseId: 1n,
+      protocol: PROTOCOL_VERSION,
+      build: "x",
+      ownerId: "o",
+      epoch: 1,
+      durability: "strict",
+      limits: {
+        maxOutstanding: 64,
+        retryWindowMs: 60_000,
+        frameBytes: 65_536,
+        aliveIntervalMs: 1_000,
+      },
+      lockHolder: null,
+    });
+  };
+  const client = new ProtocolClient();
+  try {
+    await client.connect(port1);
+    const write = client.query("INSERT INTO t VALUES (1)", [], { mutation: true });
+    const read = client.query("SELECT 1");
+    write.catch(() => undefined);
+    read.catch(() => undefined);
+    await settle();
+    expect(sent.filter((message) => message.t === "statement")).toHaveLength(2);
+    const detail = "The local native owner stopped (closing)";
+    client.giveUp(detail);
+    // The sent write may have committed: OutcomeUnknownError, whose cause says the owner stopped.
+    const writeError = await write.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(writeError).toBeInstanceOf(OutcomeUnknownError);
+    const cause = (writeError as Error).cause;
+    expect(cause).toBeInstanceOf(OwnerUnreachableError);
+    expect(cause).not.toBeInstanceOf(OwnerUnresponsiveError);
+    expect((cause as OwnerUnreachableError).detail).toBe(detail);
+    expect((cause as Error).message).not.toMatch(/did not respond within/u);
+    // The read, and any request after the stop, fail with the same reason at once.
+    for (const error of [
+      await read.then(
+        () => null,
+        (failure: unknown) => failure,
+      ),
+      await client.query("SELECT 2").then(
+        () => null,
+        (failure: unknown) => failure,
+      ),
+    ]) {
+      expect(error).toBeInstanceOf(OwnerUnreachableError);
+      expect((error as OwnerUnreachableError).detail).toBe(detail);
+      expect((error as Error).message).not.toMatch(/did not respond within/u);
+    }
+  } finally {
+    client.close();
+    port1.close();
+    port2.close();
   }
 });

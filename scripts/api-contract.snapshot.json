@@ -383,7 +383,7 @@
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
+                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    readonly sqlState = \"54000\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
               ]
             },
             {
@@ -523,7 +523,7 @@
               "name": "MemoryAdmissionError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
+                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    readonly overCap: boolean;\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
               ]
             },
             {
@@ -1649,7 +1649,7 @@
               "name": "IndexKeyLimitError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
+                "export declare class IndexKeyLimitError extends RangeError {\n    readonly indexId: number;\n    readonly units: number;\n    readonly maximum: number;\n    readonly code = \"MINNOW_INDEX_KEY_TOO_LONG\";\n    readonly sqlState = \"54000\";\n    constructor(indexId: number, units: number, maximum: number);\n}"
               ]
             },
             {
@@ -1754,7 +1754,7 @@
               "name": "MemoryAdmissionError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
+                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    readonly overCap: boolean;\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
               ]
             },
             {
@@ -2445,7 +2445,7 @@
               "name": "MemoryAdmissionError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
+                "export declare class MemoryAdmissionError extends RangeError implements MinnowError {\n    readonly label: string;\n    readonly bytes: number;\n    readonly capacity: number;\n    readonly code = \"MINNOW_MEMORY_ADMISSION\";\n    readonly sqlState = \"53200\";\n    readonly overCap: boolean;\n    constructor(label: string, bytes: number, capacity: number, reason?: string);\n}"
               ]
             },
             {

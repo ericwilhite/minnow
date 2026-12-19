@@ -14,6 +14,35 @@ export class DurableFormatError extends MinnowError {
 }
 
 /**
+ * A durable record names an encoding version this build does not read (format/encoding.ts
+ * `requireEncoding`): data from a newer build, never corruption. A `DurableFormatError`, so it is
+ * classified `unsupported-format` and crosses the worker port as itself.
+ */
+export class UnsupportedEncodingError extends DurableFormatError {
+  override readonly code: string = "MINNOW_UNSUPPORTED_ENCODING";
+  constructor(
+    readonly format: string,
+    readonly version: number,
+    readonly supported: readonly number[],
+  ) {
+    super(`Unknown ${format} encoding ${String(version)}; expected ${supported.join(", ")}`);
+    this.name = "UnsupportedEncodingError";
+  }
+}
+
+/**
+ * The catalog requires a feature this build does not understand (access/catalog-capabilities.ts):
+ * a newer build wrote it. A `DurableFormatError`, classified `unsupported-format`.
+ */
+export class UnsupportedCatalogError extends DurableFormatError {
+  override readonly code: string = "MINNOW_CATALOG_UNSUPPORTED";
+  constructor(readonly feature: string) {
+    super(`Unsupported required catalog feature: ${feature}`);
+    this.name = "UnsupportedCatalogError";
+  }
+}
+
+/**
  * The database owner did not respond in time: a frozen or hung owner still holds the storage
  * fence (storage/fence.ts acquisition), or did not answer a client (owner/client protocol). The
  * caller reports it and may retry later.
@@ -132,9 +161,10 @@ export class DatabaseReplacedError extends MinnowError {
   }
 }
 
-/** An indexed key value exceeds the index key length limit. */
+/** An indexed key value exceeds the index key length limit (PostgreSQL 54000, program_limit_exceeded). */
 export class IndexKeyLimitError extends RangeError {
   readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
+  readonly sqlState = "54000";
   static {
     markMinnowError(this);
   }

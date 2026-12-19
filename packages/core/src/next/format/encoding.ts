@@ -1,18 +1,9 @@
 /** Unpublished rebuild formats have explicit refusal, never implicit upgrade. */
 import { DURABLE_CODECS } from "../durable-format.js";
-import { ManifestCorruptionError } from "./bytes.js";
+import { UnsupportedEncodingError } from "../errors.js";
 
-export class UnsupportedEncodingError extends ManifestCorruptionError {
-  override readonly code = "MINNOW_UNSUPPORTED_ENCODING";
-  constructor(
-    readonly format: string,
-    readonly version: number,
-    readonly supported: readonly number[],
-  ) {
-    super(`Unknown ${format} encoding ${String(version)}; expected ${supported.join(", ")}`);
-    this.name = "UnsupportedEncodingError";
-  }
-}
+/** Defined in next/errors.ts (a `DurableFormatError`); re-exported for the format readers. */
+export { UnsupportedEncodingError };
 
 export function requireEncoding(
   format: string,

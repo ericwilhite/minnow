@@ -10,6 +10,7 @@ import { DATA_ALIGN } from "../storage/contract.js";
 import type { BlobRef, ByteBudget, ExtentRef } from "../storage/extents.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
 import { ByteWriter, ManifestCorruptionError } from "./bytes.js";
+import { UnsupportedEncodingError } from "./encoding.js";
 import type { ClientLedgerEntry } from "./ledger.js";
 import {
   decodeGroupIndex,
@@ -571,7 +572,7 @@ describe.each(SEEDS)("manifest codecs round-trip (seed %i)", (seed) => {
     );
   });
 
-  it("refuses every damaged byte as ManifestCorruptionError or decodes a value, never crashes", () => {
+  it("refuses every damaged byte as ManifestCorruptionError (or, for a damaged encoding byte, UnsupportedEncodingError) or decodes a value, never crashes", () => {
     fc.assert(
       fc.property(
         fc.oneof(
@@ -599,7 +600,10 @@ describe.each(SEEDS)("manifest codecs round-trip (seed %i)", (seed) => {
                   const parsed = decode(candidate, budget);
                   budget.free(parsed.charge);
                 } catch (error) {
-                  expect(error).toBeInstanceOf(ManifestCorruptionError);
+                  // A damaged encoding version reads as one this build does not know: refused as
+                  // a newer format (a DurableFormatError), never downgraded to corruption.
+                  if (!(error instanceof ManifestCorruptionError))
+                    expect(error).toBeInstanceOf(UnsupportedEncodingError);
                 }
               }
               expect(budget.held).toBe(0); // a refused parse returns its charge

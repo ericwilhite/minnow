@@ -44,7 +44,7 @@ import {
   type Publication,
 } from "./snapshot-import-outcome.js";
 import { OwnerServer, type ServerPort } from "./server.js";
-import { PROTOCOL_VERSION } from "./protocol.js";
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
   startOwnerHost,
   type OwnerEngineFactory,
@@ -959,8 +959,18 @@ export async function startNativeOwnerHost(
     healthError: (fence) => fence.resources?.healthError() ?? null,
     onFatalFailure: (fence, listener) => fence.resources?.onFailure(listener) ?? (() => undefined),
   };
+  // The worker speaks its own build's whole range, whatever the page sent: `protocol` alone would
+  // make it a single-version owner (host.ts) that refuses an older tab it can still serve.
   return startOwnerHost(
-    { ...init, settings: { ...supplied, ...settings, protocol: PROTOCOL_VERSION } },
+    {
+      ...init,
+      settings: {
+        ...supplied,
+        ...settings,
+        protocol: PROTOCOL_VERSION,
+        minProtocol: MIN_PROTOCOL_VERSION,
+      },
+    },
     factory,
     deps,
   );

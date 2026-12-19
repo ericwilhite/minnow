@@ -9,7 +9,14 @@ import {
 import { DivisionByZeroError, QueryCancelledError } from "../exec/errors.js";
 import { PlanningError } from "../lower/errors.js";
 import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
+import { SequenceExhaustedError } from "../access/write-path.js";
+import { IndexKeyLimitError } from "../errors.js";
+import { PlanStaleError } from "../exec/errors.js";
+import { UnsupportedEncodingError } from "../format/encoding.js";
+import { ValueTooLargeError } from "../memory/governor.js";
 import { MemoryAdmissionError } from "../memory-values.js";
+import { UnsupportedPageLayoutError } from "../page/format.js";
+import { DatetimeSyntaxError } from "../temporal.js";
 import {
   LegacySnapshotError,
   SnapshotFormatError,
@@ -50,11 +57,13 @@ import {
   SupersededError,
   TransactionIdleTimeoutError,
   WritePathFailedError,
+  defaultErrorRegistry,
   fromWireError,
   ownerErrorRegistry,
   toWireError,
 } from "./errors.js";
 import { ProtocolError } from "./protocol.js";
+import { MinnowError } from "../../minnow-error.js";
 
 function wireRoundTrip(error: Error): Error {
   return fromWireError(toWireError(error), ownerErrorRegistry);
@@ -344,16 +353,38 @@ describe("1.0 classifyError()", () => {
     // corrupt databases do not destroy a healthy store written by a newer build (in-process and
     // across the worker port alike).
     const wiredCatalog = wireRoundTrip(new UnsupportedCatalogError("v2-feature"));
+    // Its own class across the port, under DurableFormatError, never ManifestCorruptionError.
+    expect(Object.getPrototypeOf(wiredCatalog)).toBe(UnsupportedCatalogError.prototype);
+    expect(wiredCatalog).toBeInstanceOf(UnsupportedCatalogError);
     expect(wiredCatalog).toBeInstanceOf(DurableFormatError);
+    expect(wiredCatalog).not.toBeInstanceOf(ManifestCorruptionError);
     expect(wiredCatalog).toMatchObject({
       name: "UnsupportedCatalogError",
       code: "MINNOW_CATALOG_UNSUPPORTED",
       feature: "v2-feature",
     });
+    const encoding = new UnsupportedEncodingError("run", 9, [1, 2]);
+    expect(encoding).toBeInstanceOf(DurableFormatError);
+    expect(encoding).not.toBeInstanceOf(ManifestCorruptionError);
+    const wiredEncoding = wireRoundTrip(encoding);
+    expect(Object.getPrototypeOf(wiredEncoding)).toBe(UnsupportedEncodingError.prototype);
+    expect(wiredEncoding).toBeInstanceOf(UnsupportedEncodingError);
+    expect(wiredEncoding).toBeInstanceOf(DurableFormatError);
+    expect(wiredEncoding).not.toBeInstanceOf(ManifestCorruptionError);
+    expect(wiredEncoding).toMatchObject({
+      name: "UnsupportedEncodingError",
+      code: "MINNOW_UNSUPPORTED_ENCODING",
+      format: "run",
+      version: 9,
+      supported: [1, 2],
+      message: "Unknown run encoding 9; expected 1, 2",
+    });
     for (const err of [
       new DurableFormatError("unsupported version"),
       new UnsupportedCatalogError("v2-feature"),
       wiredCatalog,
+      encoding,
+      wiredEncoding,
     ]) {
       expect(err).toBeInstanceOf(DurableFormatError);
       expect(classifyError(err), err.name).toEqual({
@@ -440,13 +471,41 @@ describe("1.0 classifyError()", () => {
       sqlState: null,
     });
 
-    expect(classifyError(new MemoryAdmissionError("op", 1024, 512))).toEqual({
-      kind: "transient",
-      retryable: true,
-      mayHavePublished: false,
-      connectionUsable: true,
-      sqlState: "53200",
-    });
+    // A minimum above the cap fails the same way on every retry; refused memory under pressure
+    // (a reason given, or nothing measured) is retryable. `overCap` crosses the port.
+    const overCap = new MemoryAdmissionError("op", 1024, 512);
+    const pressure = new MemoryAdmissionError(
+      "op",
+      1024,
+      512,
+      "was refused memory for its read: retry once memory is free",
+    );
+    const unmeasured = new MemoryAdmissionError("live source", 1024, 0);
+    expect([overCap.overCap, pressure.overCap, unmeasured.overCap]).toEqual([true, false, false]);
+    for (const err of [overCap, wireRoundTrip(overCap)]) {
+      expect(err).toBeInstanceOf(MemoryAdmissionError);
+      expect(err).toMatchObject({ overCap: true, bytes: 1024, capacity: 512 });
+      expect(classifyError(err)).toEqual({
+        kind: "sql",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: true,
+        sqlState: "53200",
+      });
+    }
+    for (const err of [pressure, wireRoundTrip(pressure), unmeasured, wireRoundTrip(unmeasured)])
+      expect(classifyError(err), err.message).toEqual({
+        kind: "transient",
+        retryable: true,
+        mayHavePublished: false,
+        connectionUsable: true,
+        sqlState: "53200",
+      });
+    // Its figures cross as fields; a plain-object cause never becomes Error("[object Object]").
+    const wiredOverCap = wireRoundTrip(overCap);
+    expect(overCap.cause).toEqual({ requestedBytes: 1024, admittedBytes: 512 });
+    expect(wiredOverCap.cause).toBeUndefined();
+    expect(JSON.stringify(toWireError(overCap))).not.toContain("[object Object]");
     expect(classifyError(new TransactionIdleTimeoutError(30_000))).toEqual({
       kind: "transient",
       retryable: true,
@@ -498,6 +557,123 @@ describe("1.0 classifyError()", () => {
       connectionUsable: true,
       sqlState: null,
     });
+  });
+
+  it("classifies program limits, plan staleness, sequences and datetime syntax live and as recorded codes", () => {
+    const sql = (sqlState: string): ErrorClassification => ({
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState,
+    });
+    const stale: ErrorClassification = {
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: "0A000",
+    };
+    const cases: ReadonlyArray<readonly [Error, string, ErrorClassification]> = [
+      [new IndexKeyLimitError(3, 5_000, 2_712), "MINNOW_INDEX_KEY_TOO_LONG", sql("54000")],
+      [new ValueTooLargeError(9_000, 4_096), "MINNOW_VALUE_TOO_LARGE", sql("54000")],
+      [new SequenceExhaustedError(4), "MINNOW_SEQUENCE_EXHAUSTED", sql("2200H")],
+      [new DatetimeSyntaxError("date", "2024-13-45x"), "MINNOW_DATETIME_SYNTAX", sql("22007")],
+      [new PlanStaleError(1, 2), "MINNOW_PLAN_STALE", stale],
+    ];
+    for (const [error, code, expected] of cases) {
+      expect((error as { code?: string }).code).toBe(code);
+      // The live error, in process and across the port, and the ledger's recorded failure.
+      const wired = fromWireError(structuredClone(toWireError(error)), defaultErrorRegistry);
+      expect(classifyError(error), code).toEqual(expected);
+      expect(classifyError(wired), `${code} wired`).toEqual(expected);
+      expect(classifyError(new RecordedFailureError(code)), `${code} recorded`).toEqual(expected);
+    }
+    // A writer-only layout refusal is a statement error, never a newer stored format.
+    const layout = new UnsupportedPageLayoutError("NUMERIC coefficients past 128 bits");
+    expect(layout).toBeInstanceOf(MinnowError);
+    expect(layout).not.toBeInstanceOf(DurableFormatError);
+    expect(classifyError(layout)).toEqual(sql("0A000"));
+    expect(classifyError(wireRoundTrip(layout))).toEqual(sql("0A000"));
+    expect(
+      classifyError({ name: "UnsupportedPageLayoutError", code: "MINNOW_PAGE_UNSUPPORTED_LAYOUT" })
+        .kind,
+    ).not.toBe("unsupported-format");
+  });
+
+  it("looks recorded codes up as own entries and returns a fresh classification each time", () => {
+    const unknown: ErrorClassification = {
+      kind: "unknown",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: null,
+    };
+    // Inherited Object.prototype keys are not codes (a plain-object table answered
+    // `[Function: Object]` for "constructor").
+    for (const code of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"])
+      expect(classifyError(new RecordedFailureError(code)), code).toEqual(unknown);
+    const first = classifyError(new RecordedFailureError("MINNOW_UNIQUE_VIOLATION"));
+    const second = classifyError(new RecordedFailureError("MINNOW_UNIQUE_VIOLATION"));
+    expect(first).not.toBe(second);
+    (first as { retryable: boolean }).retryable = true;
+    (first as { kind: string }).kind = "transient";
+    expect(classifyError(new RecordedFailureError("MINNOW_UNIQUE_VIOLATION"))).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: "23505",
+    });
+  });
+
+  it("bounds every recursive path: a cyclic or endless import cause chain never overflows", () => {
+    const transient: ErrorClassification = {
+      kind: "transient",
+      retryable: true,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: "58030",
+    };
+    // Two ImportNotPublishedErrors that are each other's cause: the import branch classifies its
+    // cause, which classifies its cause, and so on (a stack overflow before the shared walk).
+    const a = new ImportNotPublishedError();
+    const b = new ImportNotPublishedError({ cause: a });
+    Object.defineProperty(a, "cause", { value: b, configurable: true, writable: true });
+    expect(classifyError(a)).toEqual(transient);
+    expect(classifyError(b)).toEqual(transient);
+    // The same cycle under a SQLSTATE wrapper (the unknown-outcome search) and a plain wrapper.
+    expect(classifyError({ sqlState: "23505", cause: a })).toEqual({
+      kind: "constraint",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: "23505",
+    });
+    expect(classifyError(new Error("wrapper", { cause: a }))).toEqual(transient);
+    // A self-cycle.
+    const self = new ImportNotPublishedError();
+    Object.defineProperty(self, "cause", { value: self, configurable: true, writable: true });
+    expect(classifyError(self)).toEqual(transient);
+    // A cycle ends at the record already being classified, not at the budget: the self-cycle's
+    // cause is read once, never 64 times.
+    let causeReads = 0;
+    const counted = new Proxy(new ImportNotPublishedError(), {
+      get(target, key, receiver) {
+        if (key === "cause") {
+          causeReads++;
+          return counted;
+        }
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    expect(classifyError(counted)).toEqual(transient);
+    expect(causeReads).toBe(1);
+    // A very long acyclic chain is bounded by the budget, not by the stack.
+    let chain: Error = new StoreQuotaError();
+    for (let i = 0; i < 100_000; i++) chain = new ImportNotPublishedError({ cause: chain });
+    expect(() => classifyError(chain)).not.toThrow();
+    expect(classifyError(chain).mayHavePublished).toBe(false);
   });
 
   it("classifies PostgreSQL SQLSTATE errors and unwraps cause chains safely", () => {

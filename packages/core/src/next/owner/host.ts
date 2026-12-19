@@ -431,6 +431,25 @@ async function startHost<F>(
       }
     };
     // The instance announcement precedes registration; an unacknowledged send proves nothing.
+    // A broker announces its instance first on every port it accepts (broker.ts). One that never
+    // does (a wedged SharedWorker, a port to nothing) would leave this owner holding both locks
+    // while no other context can find it: that silence is bounded as a registration is, and ends
+    // the same way (`minnow:failed`, then a step-down that releases both locks).
+    const announceBound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
+    registrationDeadline = setTimeout(() => {
+      registrationDeadline = null;
+      if (instance !== null || stopped !== null) return;
+      if (!fenced()) {
+        void stop("lockLost", false);
+        return;
+      }
+      registrationError = new OwnerUnreachableError(
+        `the broker did not announce itself within ${String(announceBound)} ms; reload if it is an older broker`,
+      );
+      console.error("Owner broker registration failed", registrationError);
+      deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
+      void stop("closing", true);
+    }, announceBound);
   }
 
   const skew = openChannel(skewChannelName(database));
@@ -581,9 +600,12 @@ async function startHost<F>(
   // Announce this owner, now registered: a client connected to a previous owner (idle, its port
   // dead without a word) learns of the change at once and reconnects (connector.ts "Losing the
   // owner").
+  // With its whole range, as `whoOwns` is answered: a tab whose range overlaps it must not read
+  // the announcement as a newer, disjoint owner and supersede itself.
   skew?.postMessage({
     t: "owner",
     protocol,
+    minProtocol,
     build: init.build,
     ownerId,
     epoch,

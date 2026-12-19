@@ -3,6 +3,7 @@
  */
 import { CATALOG_NATIVE_GRAMMAR as grammar } from "../durable-format.js";
 import type { BlobRef, ByteBudget } from "../storage/extents.js";
+import { DurableFormatError } from "../errors.js";
 import { ByteReader, ByteWriter, ManifestCorruptionError, valid } from "./bytes.js";
 import { UnsupportedEncodingError } from "./encoding.js";
 import { parseCharge, ParseBudgetError, type Parsed } from "./manifest-codec.js";
@@ -113,7 +114,10 @@ function parsed<T>(
     return { value, charge };
   } catch (error) {
     budget.free(charge);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     throw new ManifestCorruptionError(`Catalog page is malformed: ${String(error)}`);
   }
 }
