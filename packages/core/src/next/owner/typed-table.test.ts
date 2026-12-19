@@ -1063,6 +1063,216 @@ describe("typedTable reads each caller value once", () => {
   });
 });
 
+describe("typedTable binds the key values it checked, whatever caller code changes later", () => {
+  // Astra final audit P2: two distinct Date keys passed the duplicate check, then a getter in
+  // `changes` ran `d1.setTime(d2.getTime())` before the predicates bound the caller's Date: both
+  // predicates addressed d2's row and d1's update was silently lost. A Uint8Array key changed in
+  // place did the same. Key parts are private copies now, taken before any caller code runs.
+  let db: MinnowDatabase;
+  const stamped = table("stamped", { at: column.datetime().unique(), label: column.string() });
+  const blobs = table("blobs", { id: column.bytea().unique(), label: column.string() });
+  const pairs = table(
+    "pairs",
+    { at: column.datetime(), id: column.bytea(), label: column.string() },
+    { primaryKey: ["at", "id"] },
+  );
+  const tagged = table("tagged", {
+    id: column.integer().unique(),
+    scores: column.array("integer"),
+  });
+
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.migrate(schema([stamped, blobs, pairs, tagged]));
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  const labels = async (name: string) =>
+    (await db.query(`SELECT label FROM ${name} ORDER BY label`)).rows().map(({ label }) => label);
+
+  it("updates both Date keys when a changes getter makes the first equal the second", async () => {
+    const d1 = new Date("2026-03-04T05:06:07.000Z");
+    const d2 = new Date("2026-03-04T05:06:08.000Z");
+    const handle = typedTable(db, stamped);
+    await handle.insert([
+      { at: d1, label: "a" },
+      { at: d2, label: "b" },
+    ]);
+    const updated = await handle.update({
+      keys: [d1, d2],
+      changes: {
+        get label() {
+          d1.setTime(d2.getTime());
+          return ["first", "second"];
+        },
+      },
+    });
+    expect(updated.affectedRows).toBe(2);
+    expect(
+      (await db.query("SELECT label FROM stamped ORDER BY at")).rows().map(({ label }) => label),
+    ).toEqual(["first", "second"]);
+    // The caller's Date is the caller's: it keeps the change the getter made.
+    expect(d1.getTime()).toBe(d2.getTime());
+  });
+
+  it("updates the exact microsecond row of a read Date a changes getter moves", async () => {
+    await db.execute(
+      "INSERT INTO stamped (at, label) VALUES ($1, 'micro'), ($2, 'milli'), ($3, 'next')",
+      ["2026-03-04T05:06:07.890123Z", "2026-03-04T05:06:07.890000Z", "2026-03-04T05:06:08.000000Z"],
+    );
+    const handle = typedTable(db, stamped);
+    const read = await handle.all({ orderBy: ["label"] });
+    const micro = nth(read, 0).at;
+    const next = nth(read, 2).at;
+    expect(nth(read, 0).label).toBe("micro");
+    const updated = await handle.update({
+      keys: [micro, next],
+      changes: {
+        get label() {
+          micro.setTime(next.getTime());
+          return ["MICRO", "NEXT"];
+        },
+      },
+    });
+    expect(updated.affectedRows).toBe(2);
+    // The .890123 row changed, not its .890000 millisecond twin, and not `next` twice.
+    expect(
+      (await db.query("SELECT label FROM stamped ORDER BY at")).rows().map(({ label }) => label),
+    ).toEqual(["milli", "MICRO", "NEXT"]);
+  });
+
+  it("updates both bytea keys when a changes getter rewrites the first one's bytes", async () => {
+    const k1 = Uint8Array.of(1, 2);
+    const k2 = Uint8Array.of(3, 4);
+    const handle = typedTable(db, blobs);
+    await handle.insert([
+      { id: Uint8Array.of(1, 2), label: "a" },
+      { id: Uint8Array.of(3, 4), label: "b" },
+    ]);
+    const updated = await handle.update({
+      keys: [k1, k2],
+      changes: {
+        get label() {
+          k1.set(k2);
+          return ["first", "second"];
+        },
+      },
+    });
+    expect(updated.affectedRows).toBe(2);
+    const rows = (await db.query("SELECT id, label FROM blobs ORDER BY label")).rows();
+    expect(rows).toEqual([
+      { id: Uint8Array.of(1, 2), label: "first" },
+      { id: Uint8Array.of(3, 4), label: "second" },
+    ]);
+    expect([...k1]).toEqual([3, 4]);
+  });
+
+  it("binds composite Date and bytea parts as checked when a change value's getter moves them", async () => {
+    const at = new Date("2026-03-04T05:06:07.000Z");
+    const id = Uint8Array.of(1);
+    const handle = typedTable(db, pairs);
+    await handle.insert([
+      { at, id: Uint8Array.of(1), label: "a" },
+      { at, id: Uint8Array.of(2), label: "b" },
+      { at: new Date(at.getTime() + 1000), id: Uint8Array.of(1), label: "c" },
+    ]);
+    const first = { at: new Date(at), id };
+    const second = { at: new Date(at), id: Uint8Array.of(2) };
+    // An index getter on a change array runs after the first column's predicates were bound.
+    const late = ["A", "B"];
+    Object.defineProperty(late, 0, {
+      enumerable: true,
+      get() {
+        first.at.setTime(at.getTime() + 1000);
+        id[0] = 2;
+        return "A";
+      },
+    });
+    const updated = await handle.update({
+      keys: [first, second],
+      changes: { label: late },
+    });
+    expect(updated.affectedRows).toBe(2);
+    expect(await labels("pairs")).toEqual(["A", "B", "c"]);
+  });
+
+  it("deletes and gets by the key parts it checked", async () => {
+    const handle = typedTable(db, blobs);
+    await handle.insert([
+      { id: Uint8Array.of(1), label: "a" },
+      { id: Uint8Array.of(2), label: "b" },
+    ]);
+    const k1 = Uint8Array.of(1);
+    const pending = handle.get(k1);
+    k1[0] = 2;
+    expect(await pending).toEqual({ id: Uint8Array.of(1), label: "a" });
+    const k2 = Uint8Array.of(1);
+    const deleting = handle.delete({ keys: [k2] });
+    k2[0] = 2;
+    expect((await deleting).affectedRows).toBe(1);
+    expect(await labels("blobs")).toEqual(["b"]);
+  });
+
+  it("refuses a SharedArrayBuffer-backed bytea key before anything runs", async () => {
+    const handle = typedTable(db, blobs);
+    const shared = new Uint8Array(new SharedArrayBuffer(2));
+    const execute = vi.spyOn(db, "execute");
+    const query = vi.spyOn(db, "query");
+    const refusal = /does not accept SharedArrayBuffer/u;
+    await expect(handle.update({ keys: [shared], changes: { label: ["x"] } })).rejects.toThrow(
+      refusal,
+    );
+    await expect(handle.delete({ keys: [shared] })).rejects.toThrow(refusal);
+    await expect(handle.get(shared)).rejects.toThrow(refusal);
+    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("inserts a Date value as read when a later row's getter moves it", async () => {
+    const handle = typedTable(db, stamped);
+    const d1 = new Date("2026-03-04T05:06:07.000Z");
+    const d2 = new Date("2026-03-04T05:06:08.000Z");
+    await handle.insert([
+      { at: d1, label: "a" },
+      {
+        get at() {
+          d1.setTime(d2.getTime());
+          return d2;
+        },
+        label: "b",
+      },
+    ]);
+    expect((await handle.all({ orderBy: ["label"] })).map(({ at }) => at.toISOString())).toEqual([
+      "2026-03-04T05:06:07.000Z",
+      "2026-03-04T05:06:08.000Z",
+    ]);
+  });
+
+  it("binds an array value as checked when a later row's getter nests it", async () => {
+    const handle = typedTable(db, tagged);
+    const scores = [1, 2];
+    await handle.insert([
+      { id: 1, scores },
+      {
+        id: 2,
+        get scores() {
+          // Checked one-dimensional already: nesting it now must not reach the column.
+          (scores as unknown[])[0] = [5];
+          (scores as unknown[])[1] = [6];
+          return [3];
+        },
+      },
+    ]);
+    expect(await handle.all()).toEqual([
+      { id: 1, scores: [1, 2] },
+      { id: 2, scores: [3] },
+    ]);
+  });
+});
+
 describe("typedTable key identity agrees with the engine's parameter input", () => {
   const SEEDS = seedsFor("next-typed-table-key-identity", [0x7a61, 0x51f3]);
   /** A handle on a `.unique()` key whose executor never runs: delete() refuses duplicates first. */

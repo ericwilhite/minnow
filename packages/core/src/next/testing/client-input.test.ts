@@ -1405,6 +1405,28 @@ describe("writeColumns client-side columnar packing", () => {
         "a SharedArrayBuffer with ArrayBuffer.prototype",
         () => Object.setPrototypeOf(new SharedArrayBuffer(8), ArrayBuffer.prototype) as unknown,
       ],
+      // Astra / Neon final audit P3: the clone asked a plain-prototype object's slots only when
+      // it had no own keys, so these were copied as `{ a: 1 }`, and the Date one threw V8's
+      // "this is not a Date object" instead of the refusal.
+      [
+        "a SharedArrayBuffer with no prototype and an own key",
+        () =>
+          Object.assign(Object.setPrototypeOf(new SharedArrayBuffer(8), null) as object, { a: 1 }),
+      ],
+      [
+        "a SharedArrayBuffer with Object.prototype and an own key",
+        () =>
+          Object.assign(
+            Object.setPrototypeOf(new SharedArrayBuffer(8), Object.prototype) as object,
+            {
+              a: 1,
+            },
+          ),
+      ],
+      [
+        "a SharedArrayBuffer with Date.prototype",
+        () => Object.setPrototypeOf(new SharedArrayBuffer(8), Date.prototype) as unknown,
+      ],
     ];
     try {
       await db.execute("CREATE TABLE sab_s (id INT PRIMARY KEY, n INT, b TEXT)");

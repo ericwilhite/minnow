@@ -4,7 +4,7 @@
  * through `query()` / `execute()`, so it has no write or read semantics of its own that could
  * drift from SQL.
  */
-import { dateMilliseconds } from "../../date-value.js";
+import { copyDate, dateMilliseconds } from "../../date-value.js";
 import { quoteSqlIdentifier as quote } from "../../engine/sql-quote.js";
 import {
   validateArrayColumnValue,
@@ -30,6 +30,7 @@ import {
 } from "../temporal.js";
 import { numericInput } from "../types.js";
 import type { CallOptions, Param, Result, SqlExecutor } from "./api.js";
+import { refuseSharedView } from "./local-clone.js";
 
 /** What `typedTable()` runs on: a `MinnowDatabase`, a `MinnowDatabaseClient`, or a transaction. */
 export type TypedTableExecutor = Pick<SqlExecutor, "query" | "execute">;
@@ -185,9 +186,35 @@ function decodeTimestamp(raw: string): Date | undefined {
   return date;
 }
 
-/** A timestamp parameter: a `Date` that came from a read binds as its exact SQL text. */
+/**
+ * A timestamp parameter: a `Date` that came from a read binds as its exact SQL text, any other
+ * `Date` as a private copy, so a caller's later `setTime` cannot change what was bound.
+ */
 const bindTimestamp = (value: unknown): unknown =>
-  value instanceof Date ? (exactTimestamp(value)?.raw ?? value) : value;
+  value instanceof Date ? (exactTimestamp(value)?.raw ?? copyDate(value)) : value;
+
+/**
+ * A key part the caller can no longer change. A `Date` and a `Uint8Array` are mutable in place,
+ * so caller code that runs after the duplicate check (a getter in an update's `changes`, or an
+ * index getter on one of its arrays) could turn two checked-distinct keys into one row's two
+ * predicates, and one key's update would be silently lost (Astra final audit P2). The check and every predicate read this
+ * copy instead: a `Date` keeps the exact SQL timestamp a read gave it, and bytes are copied (shared
+ * memory is refused, as the owner protocol refuses it, rather than copied out of sharing).
+ */
+function snapshotKeyPart(part: unknown): unknown {
+  if (part instanceof Date) {
+    const exact = exactTimestamp(part);
+    const copy = copyDate(part);
+    if (exact !== undefined) exactTimestamps.set(copy, exact);
+    return copy;
+  }
+  if (ArrayBuffer.isView(part)) {
+    refuseSharedView(part);
+    // The typed-array constructor copies by internal slots; own `length`/`buffer` say nothing.
+    if (part instanceof Uint8Array) return new Uint8Array(part);
+  }
+  return part;
+}
 
 /**
  * The microseconds timestamp text binds to, as the engine's parameter input reads it
@@ -463,6 +490,14 @@ const timestampIdentity =
     }
   };
 
+/** A shallow copy that keeps holes, reading each index once and running no species constructor. */
+function copyArray(source: readonly unknown[]): unknown[] {
+  const length = source.length;
+  const copy = new Array<unknown>(length);
+  for (let i = 0; i < length; i++) if (i in source) copy[i] = source[i];
+  return copy;
+}
+
 const hex = (bytes: Uint8Array): string => {
   let text = "";
   for (const byte of bytes) text += byte.toString(16).padStart(2, "0");
@@ -595,25 +630,31 @@ export function typedTable<TTable extends AnyTable>(
     return keyColumns;
   };
   /**
-   * A key's parts, read once. Every check and every predicate of one call uses these captured
-   * parts, never the key object again: a getter on a composite key is read exactly once, so it
-   * cannot pass the duplicate check with one value and bind another (Astra re-audit #3).
+   * A key's parts, read once and snapshotted. Every check and every predicate of one call uses
+   * these captured parts, never the key object again: a getter on a composite key is read exactly
+   * once, so it cannot pass the duplicate check with one value and bind another (Astra re-audit
+   * #3), and a `Date` or byte part is a private copy that later caller code cannot change.
    */
   const keyParts = (key: unknown): readonly unknown[] => {
-    if (keyColumns.length === 1) return [key];
+    if (keyColumns.length === 1) return [snapshotKeyPart(key)];
     if (typeof key !== "object" || key === null || key instanceof Date) {
       throw new TypeError(`A composite key for ${definition.name} must be an object`);
     }
-    return keyColumns.map((name) => (key as Record<string, unknown>)[name]);
+    return keyColumns.map((name) => snapshotKeyPart((key as Record<string, unknown>)[name]));
   };
   /**
    * A value as a parameter for `name`: a `Date` a read returned binds as its exact timestamp
-   * text, and an array must have the dimensions its declaration types.
+   * text, and an array must have the dimensions its declaration types. The array is checked and
+   * bound as a copy, so a getter that runs later in the call cannot nest it after the check.
    */
   const bindValue = (name: string, value: unknown, context: string): Param => {
     const column = declared.get(name);
     if (column?.type === "datetime") return bindTimestamp(value) as Param;
-    if (column?.sqlDomain?.kind === "array") validateArrayColumnValue(column, value, context);
+    if (column?.sqlDomain?.kind === "array" && Array.isArray(value)) {
+      const copy = copyArray(value as readonly unknown[]);
+      validateArrayColumnValue(column, copy, context);
+      return copy as Param;
+    }
     return value as Param;
   };
   /** `"k1" = $n AND "k2" = $m`, pushing the key's captured parts onto `params`. */

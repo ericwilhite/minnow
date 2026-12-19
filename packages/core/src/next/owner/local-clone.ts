@@ -34,7 +34,9 @@
  * parameters refuse it the same way (live-params.ts). The walk refuses before it detaches
  * anything; a value that falls back is checked on its clone (the clone has no getters to run).
  * Every such check reads internal slots through intrinsic accessors (buffer-brand.ts): a view's
- * own `buffer` getter, a buffer's replaced `Symbol.toStringTag` or prototype hides nothing.
+ * own `buffer` getter, a buffer's replaced `Symbol.toStringTag` or prototype hides nothing. A
+ * buffer given a plain-object or `Date` prototype, with own keys or without, is still a buffer
+ * (`isAnyBuffer`): never copied as an object or a date.
  */
 import {
   arrayBufferState,
@@ -135,6 +137,32 @@ function refuseSharedIn(root: unknown): void {
   }
 }
 
+/**
+ * Whether `value` is an `ArrayBuffer` or a `SharedArrayBuffer` of any realm, by its internal slots,
+ * whatever its prototype or own keys. Every object the walk copies as a plain object or a date is
+ * asked this, so a buffer given `Object.prototype`, `null` or `Date.prototype` (and own keys) is
+ * never copied as what its prototype claims.
+ *
+ * Every intrinsic brand check throws for an ordinary object, and a throw costs microseconds: more
+ * than the whole copy of a small message. The typed-array constructor tells the two apart without
+ * throwing for the ordinary one. Given anything with `[[ArrayBufferData]]` (either kind of buffer,
+ * detached or not) it views it, and a byte offset of 1 is not a multiple of a `Uint16Array`'s
+ * element size: `RangeError`, before anything else is read. Given anything else it reads an
+ * array-like and ignores the offset. When the object has no `length` and no `Symbol.iterator`
+ * anywhere on its chain (`in` runs no getter), that read runs no caller code and makes an empty
+ * array. An object that has either property pays for the throwing checks instead.
+ */
+function isAnyBuffer(value: object): boolean {
+  if ("length" in value || Symbol.iterator in value)
+    return isSharedArrayBufferBrand(value) || isArrayBufferBrand(value);
+  try {
+    new Uint16Array(value as ArrayBuffer, 1, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Thrown inside the walk to fall back to `structuredClone`; never escapes. One instance. */
 const BAIL = new Error("localClone: left to structuredClone");
 
@@ -198,10 +226,22 @@ class Walk {
     // prototype is not walked as what its prototype claims.
     if (proto === Array.prototype && Array.isArray(value)) return this.#array(value as unknown[]);
     if (ArrayBuffer.isView(value)) return this.#view(value as View, target, key);
-    if (proto === Object.prototype || proto === null)
-      return this.#object(value as Record<string, unknown>);
-    if (proto === Date.prototype) {
-      const copy = new Date(intrinsicGetTime.call(value));
+    if (proto === Object.prototype || proto === null || proto === Date.prototype) {
+      // A buffer given one of these prototypes is a buffer, never a plain object or a date: it
+      // is refused when shared and left to structuredClone otherwise, before any key is read.
+      if (isAnyBuffer(value)) {
+        if (isSharedArrayBufferBrand(value)) throw sharedMemoryRefusal();
+        throw BAIL;
+      }
+      if (proto !== Date.prototype) return this.#object(value as Record<string, unknown>);
+      let time: number;
+      try {
+        time = intrinsicGetTime.call(value);
+      } catch {
+        // Not a date (an object given Date.prototype): structuredClone copies it as it does.
+        throw BAIL;
+      }
+      const copy = new Date(time);
       this.#seen.set(value, copy);
       return copy;
     }
@@ -229,12 +269,6 @@ class Walk {
 
   #object(source: Record<string, unknown>): Record<string, unknown> {
     const keys = Object.keys(source);
-    // A buffer has no own keys: one given `Object.prototype` (or none) is told by its slots, not
-    // copied as an empty object. Only key-less objects pay for the check.
-    if (keys.length === 0) {
-      if (isSharedArrayBufferBrand(source)) throw sharedMemoryRefusal();
-      if (isArrayBufferBrand(source)) throw BAIL;
-    }
     const copy: Record<string, unknown> = {};
     this.#seen.set(source, copy);
     for (const key of keys) put(copy, key, this.value(source[key], copy, key));
