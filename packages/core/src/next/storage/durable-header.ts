@@ -56,21 +56,43 @@ export function hasCorruptLogHeaderPadding(
 }
 
 /**
- * Validates both log header slots together: intact unknown formats refuse immediately,
- * nonzero padding in one slot falls back to an intact sibling, and corrupt padding with
- * no valid sibling refuses with `ErrorType`.
+ * Runs every check, even after one fails, and returns their results in order. Any
+ * `DurableFormatError` outranks every other failure whatever its position, so a two-slot reader
+ * refuses a store holding a newer format in one slot and damage in the other the same way in
+ * both slot orders; otherwise the first other failure (in check order) is thrown.
+ */
+export function inspectEvery<T>(checks: ReadonlyArray<() => T>): T[] {
+  const results: T[] = [];
+  let failure: { readonly error: unknown } | null = null;
+  for (const check of checks) {
+    try {
+      results.push(check());
+    } catch (error) {
+      if (error instanceof DurableFormatError) throw error;
+      failure ??= { error };
+    }
+  }
+  if (failure !== null) throw failure.error;
+  return results;
+}
+
+/**
+ * Validates both log header slots together: an intact unknown format in EITHER slot refuses as
+ * `DurableFormatError` before any damage found in the other, nonzero padding in one slot falls
+ * back to an intact sibling, and corrupt padding with no valid sibling refuses with `ErrorType`.
  */
 export function checkLogHeaderSlots(
   slots: readonly [Uint8Array | null, Uint8Array | null],
   ErrorType: FormatErrorType = StoreCorruptionError,
 ): void {
-  let valid = 0;
-  let corruptPadding = 0;
-  for (const slot of slots) {
-    if (validLogHeaderEnvelope(slot, ErrorType)) valid++;
-    else if (hasCorruptLogHeaderPadding(slot, ErrorType)) corruptPadding++;
-  }
-  if (corruptPadding > 0 && valid === 0) throw new ErrorType("Nonzero reserved log header padding");
+  const states = inspectEvery(
+    slots.map((slot) => (): "valid" | "padding" | "other" => {
+      if (validLogHeaderEnvelope(slot, ErrorType)) return "valid";
+      return hasCorruptLogHeaderPadding(slot, ErrorType) ? "padding" : "other";
+    }),
+  );
+  if (states.includes("padding") && !states.includes("valid"))
+    throw new ErrorType("Nonzero reserved log header padding");
 }
 
 /** Extracts `rootSequence` (u53 at bytes 40..48) from a valid log header slot, or null if invalid/torn. */

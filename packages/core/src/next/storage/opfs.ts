@@ -51,7 +51,8 @@ import {
   DurableFormatError,
 } from "../durable-format.js";
 import { decodeRootSlot } from "./root-slot.js";
-import { checkLogHeaderSlots } from "./durable-header.js";
+import { checkLogHeaderSlots, inspectEvery } from "./durable-header.js";
+import { upgradeNativeStoreOnOpen } from "./upgrade.js";
 import {
   DATA_ALIGN,
   LOG_HEADER_SLOT_BYTES,
@@ -196,6 +197,22 @@ function orderRefusals<T>(
   return checked.value;
 }
 
+/**
+ * The existing files' format checks over every handle that opened, then the open failure: a
+ * newer format (`DurableFormatError`) in a file that opened outranks a handle that failed beside
+ * it; otherwise the first open failure (busy first, for the caller's retry) precedes damage.
+ */
+function checkAfterOpen(opened: {
+  readonly opened: ReadonlyArray<SyncFile | null>;
+  readonly failed: ReadonlySet<string>;
+  readonly failure: { readonly error: unknown } | null;
+}): PromiseSettledResult<ReturnType<typeof checkOpenedFormats>> {
+  const checked = settle(() => checkOpenedFormats(opened.opened, opened.failed));
+  if (checked.status === "rejected" && checked.reason instanceof DurableFormatError) return checked;
+  if (opened.failure !== null) return { status: "rejected", reason: opened.failure.error };
+  return checked;
+}
+
 function settle<T>(check: () => T): PromiseSettledResult<T> {
   try {
     return { status: "fulfilled", value: check() };
@@ -323,6 +340,8 @@ interface OpenFiles {
   readonly files: FileSet;
   readonly scratch: SyncFile;
   readonly identity: OwnerIdentity;
+  /** The current root's minimum-writer selector, read by the in-lock checks (null: no root). */
+  readonly rootWriter: number | null;
   readonly epochFile: SyncFile;
   readonly handles: readonly SyncFile[];
 }
@@ -331,6 +350,8 @@ class OpfsLease implements OwnerLease {
   readonly epoch: number;
   readonly files: FileSet;
   readonly scratchFile: SyncFile;
+  /** The durable versions the in-lock checks read: the open-time upgrade starts from them. */
+  readonly formatState: { readonly root: number; readonly barrier: number };
   readonly #handles: readonly SyncFile[];
   readonly #lock: NativeAuthority;
   readonly publication: PublicationGate;
@@ -346,6 +367,10 @@ class OpfsLease implements OwnerLease {
     this.#lock = lock;
     this.#handles = opened.handles;
     this.epoch = opened.identity.epoch;
+    this.formatState = {
+      root: opened.rootWriter ?? opened.identity.writer,
+      barrier: opened.identity.writer,
+    };
     this.publication = lock.publication(
       async (expected, next) => {
         this.guard();
@@ -648,6 +673,9 @@ async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIden
     if (seen.nonEmptyInvalidRoots > 0 && seen.logHasData)
       throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
+  // A missing log under a valid root is refused only by the in-lock checks (`checkOpenedFormats`),
+  // still before any file is created or the epoch advances: this snapshot may be stale, and the
+  // handles may then show a newer root, which must refuse as `DurableFormatError` instead.
   const epoch = snapshots.get("epoch") ?? null;
   if (epoch === null) return EMPTY_IDENTITY;
   const dataResult = settled[SNAPSHOT_FILES.indexOf("data")];
@@ -692,6 +720,27 @@ async function openHandles(
   create: boolean,
   handles: SyncFile[],
 ): Promise<Array<SyncFile | null>> {
+  const { opened, failure } = await openEachHandle(directory, names, create, handles);
+  if (failure !== null) throw failure.error;
+  return opened;
+}
+
+/**
+ * `openHandles` without throwing: every handle that opened (pushed onto `handles`), each name's
+ * handle or `null` (missing, or failed), which names failed, and the first failure in `names`
+ * order. The existing files' format checks run over the handles that did open, so a newer format
+ * beside a handle that failed still refuses as `DurableFormatError`.
+ */
+async function openEachHandle(
+  directory: OpfsDirectoryLike,
+  names: readonly string[],
+  create: boolean,
+  handles: SyncFile[],
+): Promise<{
+  readonly opened: Array<SyncFile | null>;
+  readonly failed: ReadonlySet<string>;
+  readonly failure: { readonly error: unknown } | null;
+}> {
   const settled = await Promise.allSettled(
     names.map(async (name): Promise<SyncFile | null> => {
       let file: OpfsFileHandleLike;
@@ -706,19 +755,58 @@ async function openHandles(
   );
   for (const result of settled)
     if (result.status === "fulfilled" && result.value !== null) handles.push(result.value);
-  for (const result of settled) if (result.status === "rejected") throw result.reason;
-  return settled.map((result) => (result.status === "fulfilled" ? result.value : null));
+  const failed = new Set<string>();
+  let failure: { readonly error: unknown } | null = null;
+  for (const [index, result] of settled.entries())
+    if (result.status === "rejected") {
+      failed.add(names[index] ?? "");
+      failure ??= { error: result.reason };
+    }
+  return {
+    opened: settled.map((result) => (result.status === "fulfilled" ? result.value : null)),
+    failed,
+    failure,
+  };
+}
+
+/** Bytes of the log's two header slots: what every published root requires to exist. */
+const LOG_HEADER_REGION = 2 * LOG_HEADER_SLOT_BYTES;
+
+/**
+ * A published root names a log: the engine initializes the log's header region before it
+ * publishes its first root and never shrinks the log below it. A missing or shorter log under a
+ * valid root is damage (the root's WAL tail is gone), refused before any file is created or the
+ * epoch advances; recreating it would reopen the database without its committed log.
+ */
+function requirePublishedLog(size: number | null): void {
+  if (size === null)
+    throw new StoreCorruptionError(
+      "The OPFS log file is missing while a published root exists; refusing to recreate it",
+    );
+  if (size < LOG_HEADER_REGION)
+    throw new StoreCorruptionError(
+      `The OPFS log file holds ${String(size)} bytes, less than its ${String(LOG_HEADER_REGION)}-byte header region, while a published root exists`,
+    );
 }
 
 /**
  * The in-lock format checks over the existing files' own handles (the same checks, in the same
  * precedence, as `inspectSnapshots`); returns the existing files by name.
  */
-function checkOpenedFormats(opened: ReadonlyArray<SyncFile | null>): Map<string, SyncFile> {
+function checkOpenedFormats(
+  opened: ReadonlyArray<SyncFile | null>,
+  failed: ReadonlySet<string> = new Set(),
+): { readonly existing: Map<string, SyncFile>; readonly rootWriter: number | null } {
   const existing = new Map<string, SyncFile>();
   const checks = new FormatChecks();
   // An object, not locals: the checks below update it from inside `checks.run` closures.
-  const seen = { oversizedRoot: false, validRoots: 0, nonEmptyInvalidRoots: 0, logHasData: false };
+  const seen = {
+    oversizedRoot: false,
+    validRoots: 0,
+    nonEmptyInvalidRoots: 0,
+    logHasData: false,
+    current: null as { readonly sequence: number; readonly writer: number } | null,
+  };
   for (const [index, name] of OPFS_FILE_NAMES.entries()) {
     const handle = opened[index];
     if (handle == null) continue;
@@ -732,8 +820,21 @@ function checkOpenedFormats(opened: ReadonlyArray<SyncFile | null>): Map<string,
           return;
         }
         if (length === 0) return;
-        if (decodeRootSlot(readAll(handle, 0, length), true) !== null) seen.validRoots++;
-        else seen.nonEmptyInvalidRoots++;
+        const bytes = readAll(handle, 0, length);
+        const slot = decodeRootSlot(bytes, true);
+        if (slot === null) {
+          seen.nonEmptyInvalidRoots++;
+          return;
+        }
+        seen.validRoots++;
+        if (seen.current === null || slot.sequence > seen.current.sequence)
+          seen.current = {
+            sequence: slot.sequence,
+            writer: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+              20,
+              true,
+            ),
+          };
       } else if (name === "epoch") {
         for (const slot of [0, 1]) {
           checks.run(() => {
@@ -749,15 +850,18 @@ function checkOpenedFormats(opened: ReadonlyArray<SyncFile | null>): Map<string,
         }
       } else if (name === "log") {
         const logSize = handle.getSize();
+        // Each slot is read on its own: a failed read of one never hides the other's format.
         const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
-        for (const slot of [0, 1] as const) {
-          const start = slot * LOG_HEADER_SLOT_BYTES;
-          logSlots[slot] = readAll(
-            handle,
-            start,
-            Math.min(LOG_HEADER_SLOT_BYTES, Math.max(0, logSize - start)),
-          );
-        }
+        inspectEvery(
+          ([0, 1] as const).map((slot) => () => {
+            const start = slot * LOG_HEADER_SLOT_BYTES;
+            logSlots[slot] = readAll(
+              handle,
+              start,
+              Math.min(LOG_HEADER_SLOT_BYTES, Math.max(0, logSize - start)),
+            );
+          }),
+        );
         checkLogHeaderSlots(logSlots);
         if (
           logSize > 2 * LOG_HEADER_SLOT_BYTES ||
@@ -774,8 +878,10 @@ function checkOpenedFormats(opened: ReadonlyArray<SyncFile | null>): Map<string,
       throw new StoreCorruptionError("Both root slots are corrupt");
     if (seen.nonEmptyInvalidRoots > 0 && seen.logHasData)
       throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
+  } else if (!failed.has("log")) {
+    requirePublishedLog(existing.get("log")?.getSize() ?? null);
   }
-  return existing;
+  return { existing, rootWriter: seen.current?.writer ?? null };
 }
 
 /**
@@ -797,11 +903,11 @@ async function openFiles(
     // handle that opened is closed below if either fails.
     const [entries, opened] = await Promise.allSettled([
       scanOpfsEntries(directory, location, OPFS_FILE_NAMES),
-      openHandles(directory, OPFS_FILE_NAMES, false, handles),
+      openEachHandle(directory, OPFS_FILE_NAMES, false, handles),
     ]);
-    const existing = orderRefusals(
+    const { existing, rootWriter } = orderRefusals(
       entries,
-      opened.status === "rejected" ? opened : settle(() => checkOpenedFormats(opened.value)),
+      opened.status === "rejected" ? opened : checkAfterOpen(opened.value),
     );
     const unused = ["log", "data", "root-0", "root-1"].every(
       (name) => (existing.get(name)?.getSize() ?? 0) === 0,
@@ -850,6 +956,7 @@ async function openFiles(
       files: { log, data, roots: [root0, root1], metadata, metadataIndex, spillMetadata },
       scratch,
       identity: next,
+      rootWriter,
       epochFile: new QuotaMappedFile(epochFile, () => false),
       handles,
     };
@@ -1003,14 +1110,18 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
     owned.guard();
     if (accounting !== undefined && owned.registerCache === null)
       owned.registerCache = accounting.registerCache;
-    return new FileStoreSession(
-      owned.files,
-      owned.epoch,
-      () => {
-        owned.guard();
-      },
-      owned.publication,
-    );
+    const guard = () => {
+      owned.guard();
+    };
+    const session = new FileStoreSession(owned.files, owned.epoch, guard, owned.publication);
+    // Every ordinary open runs the automatic upgrade (a no-op without I/O on a current store).
+    await upgradeNativeStoreOnOpen({
+      state: owned.formatState,
+      session,
+      guard,
+      signal: owned.signal,
+    });
+    return session;
   }
   const backend: StorageBackend = {
     fence: "handle",

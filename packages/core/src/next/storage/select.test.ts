@@ -14,6 +14,7 @@ import {
   type StoragePlatform,
 } from "./select.js";
 import { SimLocks } from "./sim-disk.js";
+import { IDB_STORES } from "./idb-like.js";
 
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
@@ -427,6 +428,15 @@ describe("backend choice", () => {
 
   it("deleteDatabase propagates failures from factory.deleteDatabase instead of silently succeeding", async () => {
     const failingDeleteIdb = {
+      // The deletion first inspects the layout (read-only): this one is a 1.0 database.
+      open() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.result = { objectStoreNames: [...IDB_STORES], close: () => undefined };
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
       deleteDatabase() {
         const req: Record<string, unknown> = {};
         queueMicrotask(() => {
@@ -561,8 +571,13 @@ describe("listDatabases and deleteLegacyDatabase", () => {
     await legacyNs.getDirectoryHandle(encodeLegacySegment("old-both"), { create: true });
 
     const idb = new IDBFactory();
-    await createFakeIdb(idb, "minnow-core:alpha", ["meta", "roots", "data", "log", "spill"]);
-    await createFakeIdb(idb, "minnow-core:beta", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "minnow-core:alpha", IDB_STORES);
+    await createFakeIdb(idb, "minnow-core:beta", IDB_STORES);
+    // The prefix does not prove 1.0 ownership: a partial or foreign layout is not listed, and
+    // a 0.x layout under a `minnow-core:` name is a 0.x database with that full name.
+    await createFakeIdb(idb, "minnow-core:partial", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "minnow-core:foreign", ["items"]);
+    await createFakeIdb(idb, "minnow-core:orders", ["catalog", "manifests", "blocks"]);
     await createFakeIdb(idb, "old-both", ["catalog", "manifests", "blocks"]);
     await createFakeIdb(idb, "old-idb-only", ["catalog", "manifests", "blocks", "segments"]);
     // Foreign application IndexedDB stores MUST NEVER appear.
@@ -580,6 +595,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       { name: "alpha", backends: { opfs: true, indexeddb: true }, legacy: false },
       { name: "alpha", backends: { opfs: true, indexeddb: false }, legacy: true },
       { name: "beta", backends: { opfs: false, indexeddb: true }, legacy: false },
+      { name: "minnow-core:orders", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "old-both", backends: { opfs: true, indexeddb: true }, legacy: true },
       { name: "old-idb-only", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "orders é/1", backends: { opfs: true, indexeddb: false }, legacy: false },
@@ -714,7 +730,9 @@ describe("listDatabases and deleteLegacyDatabase", () => {
         }
         queueMicrotask(() => {
           req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
+            objectStoreNames: name.startsWith("minnow-core:")
+              ? [...IDB_STORES]
+              : ["catalog", "manifests", "blocks"],
             close: () => undefined,
           };
           (req.onsuccess as () => void)();

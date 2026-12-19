@@ -23,17 +23,22 @@ import {
   createIndexedDbBackend,
   deleteIndexedDbDatabase,
 } from "../storage/indexeddb.js";
-import { openIndexedDb } from "../storage/idb-like.js";
+import { IDB_STORES, openIndexedDb } from "../storage/idb-like.js";
 import { clientLockName, hostLockName, ownerLockName } from "../owner/election.js";
 import { deleteHostLockName } from "../storage/owner-identity.js";
 import {
   LEGACY_OPFS_NAMESPACE,
   StoreConflictError,
   deleteDatabase,
+  deleteLegacyDatabase,
   encodeLegacySegment,
+  listDatabases,
   type StoragePlatform,
 } from "../storage/select.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
+import { IndexedDbBlockStore } from "../../storage/indexeddb.js";
+import { LegacyDataError, StoreCorruptionError } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { DEFAULT_MEMORY_LIMIT_BYTES } from "../owner/native-boot.js";
 import { AmbiguousResultColumnError } from "../owner/result.js";
@@ -115,6 +120,24 @@ function makeIdbFactory(initial: ReadonlyArray<readonly [string, string[]]> = []
     databases,
     deletedNames,
     factory: {
+      // Read-only layout probe (legacy-data.ts `indexedDbStores`): an existing database opens with
+      // its stores; a missing one runs (and the probe aborts) an upgrade, then errors.
+      open(name: string) {
+        const request: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const stores = databases.get(name);
+          if (stores === undefined) {
+            (request.onupgradeneeded as (() => void) | undefined)?.();
+            (request.onerror as ((event: { preventDefault(): void }) => void) | undefined)?.({
+              preventDefault: () => undefined,
+            });
+            return;
+          }
+          request.result = { objectStoreNames: [...stores], close: () => undefined };
+          (request.onsuccess as (() => void) | undefined)?.();
+        });
+        return request as unknown as IDBOpenDBRequest;
+      },
       deleteDatabase(name: string) {
         deletedNames.push(name);
         const request: Record<string, unknown> = {};
@@ -400,8 +423,8 @@ describe("1.0 storage deletion helpers", () => {
     it("deletes only minnow-core:<name> and never touches an unprefixed 0.x store", async () => {
       const idb = makeIdbFactory([
         ["orders", ["catalog", "manifests", "blocks"]],
-        [`${INDEXEDDB_PREFIX}orders`, ["meta", "roots", "data", "log"]],
-        [`${INDEXEDDB_PREFIX}other`, ["meta", "roots", "data", "log"]],
+        [`${INDEXEDDB_PREFIX}orders`, [...IDB_STORES]],
+        [`${INDEXEDDB_PREFIX}other`, [...IDB_STORES]],
       ]);
 
       await deleteIndexedDbDatabase("orders", { indexedDB: idb.factory });
@@ -416,7 +439,9 @@ describe("1.0 storage deletion helpers", () => {
       const idb = makeIdbFactory();
       await deleteIndexedDbDatabase("absent", { indexedDB: idb.factory });
       await deleteIndexedDbDatabase("absent", { indexedDB: idb.factory });
-      expect(idb.deletedNames).toEqual([`${INDEXEDDB_PREFIX}absent`, `${INDEXEDDB_PREFIX}absent`]);
+      // The read-only layout probe finds nothing, so nothing is deleted (and nothing created).
+      expect(idb.deletedNames).toEqual([]);
+      expect(idb.databases.size).toBe(0);
     });
 
     it("rejects invalid store names before touching options or factory", async () => {
@@ -436,7 +461,7 @@ describe("1.0 storage deletion helpers", () => {
     });
 
     it("propagates errors, bounds blocked deletes, and cancels cleanly via AbortSignal", async () => {
-      const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}db`, ["meta"]]]);
+      const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}db`, [...IDB_STORES]]]);
       idb.failNextDelete = namedError("UnknownError", "disk io error");
       await expect(deleteIndexedDbDatabase("db", { indexedDB: idb.factory })).rejects.toThrow(
         "disk io error",
@@ -448,7 +473,7 @@ describe("1.0 storage deletion helpers", () => {
       expect(idb.databases.has(`${INDEXEDDB_PREFIX}db`)).toBe(false);
 
       // Permanently blocked delete fails cleanly once blockedTimeoutMs elapses.
-      idb.databases.set(`${INDEXEDDB_PREFIX}db`, ["meta"]);
+      idb.databases.set(`${INDEXEDDB_PREFIX}db`, [...IDB_STORES]);
       idb.blockNextDelete = {};
       await expect(
         deleteIndexedDbDatabase("db", { indexedDB: idb.factory, blockedTimeoutMs: 10 }),
@@ -564,7 +589,7 @@ describe("1.0 storage deletion helpers", () => {
 
       const idb = makeIdbFactory([
         [name, ["catalog", "manifests", "blocks"]],
-        [`${INDEXEDDB_PREFIX}${name}`, ["meta", "roots"]],
+        [`${INDEXEDDB_PREFIX}${name}`, [...IDB_STORES]],
       ]);
 
       // Note: no FileSystemFileHandle.createSyncAccessHandle (simulating main thread).
@@ -582,7 +607,7 @@ describe("1.0 storage deletion helpers", () => {
 
     it("skips OPFS only on private-mode refusals, propagates unexpected OPFS errors, and handles memory-only", async () => {
       for (const refusal of ["SecurityError", "UnknownError", "NotSupportedError"]) {
-        const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}db`, ["meta"]]]);
+        const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}db`, [...IDB_STORES]]]);
         await deleteDatabase("db", {
           navigator: { storage: { getDirectory: () => Promise.reject(namedError(refusal)) } },
           indexedDB: idb.factory,
@@ -648,7 +673,7 @@ describe("1.0 storage deletion helpers", () => {
         };
       });
 
-      const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}${name}`, ["meta"]]]);
+      const idb = makeIdbFactory([[`${INDEXEDDB_PREFIX}${name}`, [...IDB_STORES]]]);
       const registry = new FakeLockRegistry();
       const deleterCtx = registry.context();
       const openerCtx = registry.context();
@@ -686,6 +711,202 @@ describe("1.0 storage deletion helpers", () => {
       );
     });
   });
+});
+
+/** Every database's version, stores, keys and values (bytes as hex), so any mutation shows. */
+async function idbImage(factory: IDBFactory, name: string): Promise<string> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = factory.open(name);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error(`Cannot open ${name}`));
+  });
+  try {
+    const stores = Array.from(db.objectStoreNames).sort();
+    const records = await Promise.all(
+      stores.map(
+        (store) =>
+          new Promise<unknown>((resolve, reject) => {
+            const tx = db.transaction(store, "readonly");
+            const keys = tx.objectStore(store).getAllKeys();
+            const values = tx.objectStore(store).getAll();
+            tx.oncomplete = () => resolve([store, keys.result, values.result]);
+            tx.onabort = () => reject(tx.error ?? new Error(`Cannot read ${store}`));
+          }),
+      ),
+    );
+    return JSON.stringify([db.version, records], (_key, value: unknown) =>
+      typeof value === "bigint"
+        ? `bigint:${value.toString()}`
+        : value instanceof ArrayBuffer
+          ? `hex:${Buffer.from(value).toString("hex")}`
+          : ArrayBuffer.isView(value)
+            ? `hex:${Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("hex")}`
+            : value,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+async function databaseNames(factory: IDBFactory): Promise<string[]> {
+  return (await factory.databases()).map((info) => info.name ?? "").sort();
+}
+
+/** A real Minnow 0.x database written by the shipped 0.x IndexedDB writer, kept open or closed. */
+async function legacyWriter(factory: IDBFactory, name: string) {
+  const store = await IndexedDbBlockStore.open({ name, indexedDB: factory });
+  const db = new LegacyMinnowDatabase(store);
+  await db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT NOT NULL)");
+  await db.execute("INSERT INTO orders (id, item) VALUES (1, 'kettle'), (2, 'grinder')");
+  return db;
+}
+
+async function legacyRows(factory: IDBFactory, name: string): Promise<unknown[]> {
+  const db = new LegacyMinnowDatabase(await IndexedDbBlockStore.open({ name, indexedDB: factory }));
+  try {
+    return (await db.query("SELECT id, item FROM orders ORDER BY id")).rows;
+  } finally {
+    await db.close();
+  }
+}
+
+/** A real 1.0 IndexedDB database with a published root, closed. */
+async function nativeStore(factory: IDBFactory, name: string): Promise<void> {
+  const backend = createIndexedDbBackend({
+    database: () => openIndexedDb(factory, `${INDEXEDDB_PREFIX}${name}`),
+    name,
+    locks: webLocks(new FakeLockRegistry().context()),
+  });
+  const lease = await backend.acquire({ timeoutMs: 2_000 });
+  const session = await backend.open(lease);
+  await session.resetLog();
+  await session.writeData(0, new Uint8Array([7, 7, 7]));
+  await session.publish(new Uint8Array([1, 2, 3]));
+  await session.close();
+  await lease.release();
+}
+
+/** Another application's database whose name happens to start with `minnow-core:`. */
+async function foreignDatabase(factory: IDBFactory, name: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const request = factory.open(name, 3);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("items").put({ title: "keep me" }, "first");
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      resolve();
+    };
+    request.onerror = () => reject(request.error ?? new Error(`Cannot create ${name}`));
+  });
+}
+
+describe("minnow-core:* IndexedDB databases are classified by layout, never by name", () => {
+  const globals = globalThis as { IDBKeyRange?: typeof IDBKeyRange };
+  globals.IDBKeyRange ??= FakeIdbKeyRange;
+
+  it("lists, refuses to delete, and refuses to open a real 0.x database named minnow-core:orders", async () => {
+    const factory: IDBFactory = new FakeIdbFactory();
+    // Minnow 0.x accepted any name: this is a 0.x database whose own name is "minnow-core:orders".
+    await (await legacyWriter(factory, "minnow-core:orders")).close();
+    await nativeStore(factory, "native");
+    await foreignDatabase(factory, "minnow-core:foreign");
+    const names = await databaseNames(factory);
+    expect(names).toEqual(["minnow-core:foreign", "minnow-core:native", "minnow-core:orders"]);
+    const legacyBefore = await idbImage(factory, "minnow-core:orders");
+    const foreignBefore = await idbImage(factory, "minnow-core:foreign");
+
+    // Listed as the 0.x database it is (under its full name), never as a 1.0 "orders".
+    expect(await listDatabases({ indexedDB: factory })).toEqual([
+      { name: "minnow-core:orders", backends: { opfs: false, indexeddb: true }, legacy: true },
+      { name: "native", backends: { opfs: false, indexeddb: true }, legacy: false },
+    ]);
+
+    // Both 1.0 deletion APIs refuse it before calling deleteDatabase.
+    const platform: StoragePlatform = { indexedDB: factory };
+    await expect(deleteDatabase("orders", platform)).rejects.toBeInstanceOf(LegacyDataError);
+    await expect(deleteIndexedDbDatabase("orders", { indexedDB: factory })).rejects.toMatchObject({
+      name: "LegacyDataError",
+      code: "MINNOW_LEGACY_DATA",
+      store: "indexeddb",
+      location: "minnow-core:orders",
+    });
+    // Another application's database under the prefix is refused, not deleted.
+    for (const attempt of [
+      () => deleteDatabase("foreign", platform),
+      () => deleteIndexedDbDatabase("foreign", { indexedDB: factory }),
+    ])
+      await expect(attempt()).rejects.toThrow(
+        expect.objectContaining({
+          name: "StoreCorruptionError",
+          message: expect.stringMatching(/does not hold the Minnow 1\.0 layout/u) as string,
+        }),
+      );
+    // Opening it as the 1.0 database "orders" refuses as 0.x data, without an upgrade.
+    await expect(openIndexedDb(factory, "minnow-core:orders")).rejects.toBeInstanceOf(
+      LegacyDataError,
+    );
+    await expect(openIndexedDb(factory, "minnow-core:foreign")).rejects.toBeInstanceOf(
+      StoreCorruptionError,
+    );
+
+    // Nothing changed: same databases, versions, stores and records; the 0.x writer still reads.
+    expect(await databaseNames(factory)).toEqual(names);
+    expect(await idbImage(factory, "minnow-core:orders")).toBe(legacyBefore);
+    expect(await idbImage(factory, "minnow-core:foreign")).toBe(foreignBefore);
+    expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
+      { id: 1, item: "kettle" },
+      { id: 2, item: "grinder" },
+    ]);
+
+    // The real 1.0 database is deleted; the explicit 0.x API is what removes the 0.x one.
+    await deleteDatabase("native", platform);
+    expect(await databaseNames(factory)).toEqual(["minnow-core:foreign", "minnow-core:orders"]);
+    expect(await deleteLegacyDatabase("minnow-core:orders", platform)).toBe(true);
+    expect(await databaseNames(factory)).toEqual(["minnow-core:foreign"]);
+  }, 30_000);
+
+  it("refuses concurrent deletes and lists correctly while the 0.x writer holds its database open", async () => {
+    const factory: IDBFactory = new FakeIdbFactory();
+    const writer = await legacyWriter(factory, "minnow-core:orders");
+    try {
+      const before = await idbImage(factory, "minnow-core:orders");
+      const platform: StoragePlatform = { indexedDB: factory };
+      const results = await Promise.allSettled([
+        deleteDatabase("orders", platform),
+        deleteDatabase("orders", platform),
+        deleteIndexedDbDatabase("orders", { indexedDB: factory }),
+        listDatabases(platform),
+        openIndexedDb(factory, "minnow-core:orders"),
+      ]);
+      for (const result of results.slice(0, 3))
+        expect(result).toMatchObject({
+          status: "rejected",
+          reason: expect.any(LegacyDataError) as unknown,
+        });
+      expect(results[3]).toEqual({
+        status: "fulfilled",
+        value: [
+          { name: "minnow-core:orders", backends: { opfs: false, indexeddb: true }, legacy: true },
+        ],
+      });
+      expect(results[4]).toMatchObject({
+        status: "rejected",
+        reason: expect.any(LegacyDataError) as unknown,
+      });
+      // The open 0.x writer keeps working, and saw no versionchange or deletion.
+      await writer.execute("INSERT INTO orders (id, item) VALUES (3, 'scale')");
+      expect(await idbImage(factory, "minnow-core:orders")).not.toBe(before);
+    } finally {
+      await writer.close();
+    }
+    expect(await legacyRows(factory, "minnow-core:orders")).toEqual([
+      { id: 1, item: "kettle" },
+      { id: 2, item: "grinder" },
+      { id: 3, item: "scale" },
+    ]);
+    expect(await databaseNames(factory)).toEqual(["minnow-core:orders"]);
+  }, 30_000);
 });
 
 describe("1.0 owner/entries barrel layer", () => {

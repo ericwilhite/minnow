@@ -9,7 +9,8 @@
  * one step. Native root publication first awaits its coordination gate, then checks ownership
  * again before flushing or writing.
  *
- * Publication order (guarantee 1): flush the data file; write the inactive root slot; flush it.
+ * Publication order (guarantee 1): make sure the log's header region exists (flushed); flush the
+ * data file; write the inactive root slot; flush it.
  * A torn slot fails its checksum and the other slot, the previous root, stays current.
  */
 import type { PublicationGate } from "./fence.js";
@@ -173,6 +174,13 @@ export class FileStoreSession implements StoreSession {
     const prepared = preparedRoot(this, root);
     const chosen = prepared === undefined ? this.#chooseRoot() : null;
     const nextSlot = prepared?.slot ?? chosen?.nextSlot ?? 0;
+    // A published root implies the log's header region exists (opfs.ts refuses a missing or
+    // shorter log under a valid root). The engine resets the log before its first root; a direct
+    // storage caller that never touched the log gets an empty, durable header region here.
+    if (files.log.getSize() < HEADER_REGION) {
+      files.log.truncate(HEADER_REGION);
+      files.log.flush();
+    }
     files.data.flush();
     const slot = prepared?.frame.slotBytes ?? encodeRootSlot(chosen?.nextSequence ?? 1, root);
     const file = files.roots[nextSlot];

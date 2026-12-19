@@ -20,7 +20,9 @@
  * chain starts at `OLDEST_SUPPORTED_WRITER_VERSION` and reaches `DURABLE_WRITER_VERSION`, so a
  * format bump without a step fails here.
  */
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
+import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { DURABLE_WRITER_VERSION, DurableFormatError } from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -29,18 +31,27 @@ import { OwnershipLostError } from "./contract.js";
 import type { HeldLock } from "./fence.js";
 import { OLDEST_SUPPORTED_WRITER_VERSION } from "./owner-identity.js";
 import { SimDisk, SimLocks, SimulatedCrash, type SimFile } from "./sim-disk.js";
+import { openIndexedDb } from "./idb-like.js";
+import { createIndexedDbBackend, INDEXEDDB_PREFIX } from "./indexeddb.js";
+import { createOpfsBackend, type OpfsDirectoryLike } from "./opfs.js";
+import type { StorageBackend } from "./contract.js";
+import { encodeRootSlot } from "./root-slot.js";
 import {
   CURRENT_FORMAT_VERSION,
   FIRST_SUPPORTED_FORMAT_VERSION,
   FormatUpgradeRegistry,
   NATIVE_FORMAT_UPGRADES,
+  nativeOpenUpgradeReport,
   planFormatUpgradePath,
   runFormatUpgrade,
+  upgradeNativeStoreOnOpen,
   type DurableFormatState,
   type FormatUpgradeEvent,
   type FormatUpgradeHost,
   type FormatUpgradeStep,
 } from "./upgrade.js";
+
+(globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 // ---------------------------------------------------------------------------------------------
 // The model store.
@@ -234,8 +245,15 @@ class ModelStore implements FormatUpgradeHost<Extent> {
   #slots(prefix: "root" | "barrier") {
     return chooseSlot(this.#read(`${prefix}-0`), this.#read(`${prefix}-1`), prefix);
   }
-  #writeSlot(prefix: "root" | "barrier", version: number, payload: Uint8Array): void {
+  #writeSlot(
+    prefix: "root" | "barrier",
+    version: number,
+    payload: Uint8Array,
+    fence?: () => void,
+  ): void {
     this.guard();
+    // The runner's publication fence runs inside the flip, immediately before its first write.
+    fence?.();
     const { current, next } = this.#slots(prefix);
     const file = this.#file(next === 0 ? `${prefix}-0` : `${prefix}-1`);
     const bytes = encodeSlot((current?.sequence ?? 0) + 1, version, payload);
@@ -255,13 +273,13 @@ class ModelStore implements FormatUpgradeHost<Extent> {
     return { root: root.version, barrier: barrier.version };
   }
 
-  async publishRoot(version: number, extent: Extent): Promise<void> {
+  async publishRoot(version: number, extent: Extent, fence?: () => void): Promise<void> {
     const payload = new Uint8Array(12);
     const view = new DataView(payload.buffer);
     view.setUint32(0, extent.offset, true);
     view.setUint32(4, extent.length, true);
     view.setUint32(8, extent.checksum, true);
-    this.#writeSlot("root", version, payload);
+    this.#writeSlot("root", version, payload, fence);
     this.rootWrites++;
   }
 
@@ -769,7 +787,8 @@ describe("runFormatUpgrade", () => {
       guard: () => {
         if (!owned) throw new OwnershipLostError(1);
       },
-      publishRoot: async (version) => {
+      publishRoot: async (version, _staged, fence) => {
+        fence();
         published.push(`root ${String(version)}`);
         state = { ...state, root: version };
       },
@@ -795,14 +814,16 @@ describe("runFormatUpgrade", () => {
     const host: FormatUpgradeHost<number> = {
       readState: async () => state,
       guard: () => undefined,
-      publishRoot: async () => undefined,
+      publishRoot: async (_version, _staged, fence) => {
+        fence();
+      },
     };
     const registry = new FormatUpgradeRegistry<FormatUpgradeHost<number>, number>(15, [
       { from: 15, to: 16, name: "15-16", convert: async () => 0 },
     ]);
     const error = await rejection(runFormatUpgrade({ registry, host }));
     expect(error).toBeInstanceOf(StoreCorruptionError);
-    expect(error.message).toMatch(/reads root 15 \/ barrier 16, expected root 16 \/ barrier >= 16/);
+    expect(error.message).toMatch(/reads root 15 \/ barrier 16, expected root 16 \/ barrier 16/);
   });
 
   it("an abort between steps leaves a valid store the next open finishes", async () => {
@@ -840,5 +861,403 @@ describe("the native chain", () => {
         CURRENT_FORMAT_VERSION,
       ),
     ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Fast-path, fencing and read-back laws (storage/upgrade.ts contract comment).
+// ---------------------------------------------------------------------------------------------
+describe("runFormatUpgrade guards", () => {
+  /** A host over in-memory state that records every call; `fence` must run in its flip. */
+  function recordingHost(
+    initial: DurableFormatState,
+    onPublish: (version: number, fence: () => void) => DurableFormatState | undefined = (
+      _,
+      fence,
+    ) => {
+      fence();
+      return undefined;
+    },
+  ) {
+    let state = initial;
+    let owned = true;
+    const calls: string[] = [];
+    const host: FormatUpgradeHost<number> = {
+      readState: async () => (calls.push("readState"), state),
+      guard: () => {
+        if (!owned) throw new OwnershipLostError(1);
+      },
+      publishRoot: async (version, _staged, fence) => {
+        calls.push(`publish ${String(version)}`);
+        const next = onPublish(version, fence);
+        state = next ?? { ...state, root: version };
+      },
+    };
+    return {
+      host,
+      calls,
+      state: () => state,
+      lose: () => {
+        owned = false;
+      },
+    };
+  }
+  const skipping = () =>
+    new FormatUpgradeRegistry<FormatUpgradeHost<number>, number>(15, [
+      { from: 15, to: 17, name: "15-17", convert: async () => 0 },
+    ]);
+
+  it("refuses a target off the chain before the no-op return, even when root and barrier equal it", async () => {
+    // Chain 15 → 17: 14 predates it, 16 is skipped, 18 is past its end. None is "current".
+    for (const version of [14, 16, 18]) {
+      const { host, calls } = recordingHost({ root: version, barrier: version });
+      const error = await rejection(
+        runFormatUpgrade({ registry: skipping(), host, target: version }),
+      );
+      expect(error, String(version)).toBeInstanceOf(DurableFormatError);
+      expect(error.message).toMatch(
+        version === 14
+          ? /predates the first supported 1.0 format 15/
+          : version === 16
+            ? /16 is not a version on the upgrade chain/
+            : /No upgrade is registered to stored format 18/,
+      );
+      // Refused before reading or writing anything.
+      expect(calls).toEqual([]);
+    }
+    // Chain members are still current and cost one read.
+    for (const version of [15, 17]) {
+      const { host, calls } = recordingHost({ root: version, barrier: version });
+      expect(await runFormatUpgrade({ registry: skipping(), host, target: version })).toEqual({
+        from: version,
+        to: version,
+        steps: [],
+      });
+      expect(calls).toEqual(["readState"]);
+    }
+    // A non-integer target is a caller error, not a format statement.
+    const { host } = recordingHost({ root: 15, barrier: 15 });
+    await expect(runFormatUpgrade({ registry: skipping(), host, target: 15.5 })).rejects.toThrow(
+      TypeError,
+    );
+  });
+
+  it("rechecks ownership and cancellation after every onPhase callback", async () => {
+    for (const phase of ["convert", "publish-root", "step-done"] as const)
+      for (const how of ["ownership", "abort"] as const) {
+        const recorder = recordingHost({ root: 15, barrier: 17 });
+        const controller = new AbortController();
+        const error = await rejection(
+          runFormatUpgrade({
+            registry: skipping(),
+            host: recorder.host,
+            signal: controller.signal,
+            onPhase: (event) => {
+              if (event.phase !== phase) return;
+              if (how === "ownership") recorder.lose();
+              else controller.abort(new Error("cancelled in callback"));
+            },
+          }),
+        );
+        if (how === "ownership") expect(error, phase).toBeInstanceOf(OwnershipLostError);
+        else expect(error.message, phase).toBe("cancelled in callback");
+        // Nothing is published after a callback that took ownership or cancelled.
+        expect(recorder.calls.includes("publish 17"), `${phase}/${how}`).toBe(
+          phase === "step-done",
+        );
+      }
+  });
+
+  it("requires the publication fence inside the flip and stops a flip that lost ownership", async () => {
+    // A host that flips without running the fence is refused, never reported done.
+    const unfenced = recordingHost({ root: 15, barrier: 17 }, () => undefined);
+    const error = await rejection(runFormatUpgrade({ registry: skipping(), host: unfenced.host }));
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error.message).toMatch(/published without running the publication fence/);
+    // Ownership lost after the runner's own check but inside the publication (a late steal
+    // while the host awaited its gate): the fence throws and the host writes nothing.
+    const late = recordingHost({ root: 15, barrier: 17 }, (_, fence) => {
+      late.lose();
+      fence();
+      throw new Error("unreachable: the fence must throw first");
+    });
+    await expect(runFormatUpgrade({ registry: skipping(), host: late.host })).rejects.toThrow(
+      OwnershipLostError,
+    );
+    expect(late.state()).toEqual({ root: 15, barrier: 17 });
+    // Cancellation inside the publication is fenced the same way.
+    const controller = new AbortController();
+    const cancelled = recordingHost({ root: 15, barrier: 17 }, (_, fence) => {
+      controller.abort(new Error("cancelled in flip"));
+      fence();
+      return undefined;
+    });
+    await expect(
+      runFormatUpgrade({ registry: skipping(), host: cancelled.host, signal: controller.signal }),
+    ).rejects.toThrow("cancelled in flip");
+    expect(cancelled.state()).toEqual({ root: 15, barrier: 17 });
+  });
+
+  it("refuses a read-back barrier above the target as well as below it", async () => {
+    for (const barrier of [16, 18]) {
+      const { host } = recordingHost({ root: 15, barrier: 17 }, (version, fence) => {
+        fence();
+        return { root: version, barrier };
+      });
+      const error = await rejection(runFormatUpgrade({ registry: skipping(), host }));
+      expect(error).toBeInstanceOf(StoreCorruptionError);
+      expect(error.message).toContain(
+        `reads root 17 / barrier ${String(barrier)}, expected root 17 / barrier 17`,
+      );
+    }
+  });
+
+  it("revalidates ownership before reporting a finished upgrade", async () => {
+    const recorder = recordingHost({ root: 15, barrier: 17 }, (_, fence) => {
+      fence();
+      return undefined;
+    });
+    const run = runFormatUpgrade({
+      registry: skipping(),
+      host: {
+        ...recorder.host,
+        readState: async () => {
+          const state = await recorder.host.readState();
+          // The read-back of the flip is where a stealing opener is noticed last.
+          if (state.root === 17) recorder.lose();
+          return state;
+        },
+      },
+    });
+    await expect(run).rejects.toBeInstanceOf(OwnershipLostError);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The native open path: every real backend open runs the runner over the native chain.
+// ---------------------------------------------------------------------------------------------
+describe("the native open path", () => {
+  const backends: ReadonlyArray<{
+    readonly kind: string;
+    readonly make: () => Promise<{
+      backend: () => StorageBackend;
+      image: () => Promise<string>;
+    }>;
+  }> = [
+    {
+      kind: "opfs",
+      make: async () => {
+        const shim = new MemoryOpfs();
+        const locks = new SimLocks();
+        const directory = (await (
+          await shim.root.getDirectoryHandle("minnow-core", { create: true })
+        ).getDirectoryHandle("db", { create: true })) as unknown as OpfsDirectoryLike;
+        return {
+          backend: () => createOpfsBackend({ directory, name: "db", locks }),
+          image: async () =>
+            ["log", "data", "root-0", "root-1"]
+              .map((file) => {
+                const bytes = shim.readFileBytes(`minnow-core/db/${file}`);
+                return `${file}:${bytes === undefined ? "-" : Buffer.from(bytes).toString("hex")}`;
+              })
+              .join(" "),
+        };
+      },
+    },
+    {
+      kind: "indexeddb",
+      make: async () => {
+        const factory = new IDBFactory();
+        const locks = new SimLocks();
+        const name = `${INDEXEDDB_PREFIX}db`;
+        return {
+          backend: () =>
+            createIndexedDbBackend({
+              database: () => openIndexedDb(factory, name),
+              name: "db",
+              locks,
+            }),
+          image: async () => {
+            const db = await openIndexedDb(factory, name);
+            const parts: string[] = [];
+            try {
+              await db.transaction(["roots", "data", "log"], "readonly", "relaxed", (tx) => {
+                for (const store of ["roots", "data", "log"])
+                  tx.store(store).getAll({}, (values) => {
+                    parts.push(
+                      `${store}:${JSON.stringify(values, (_key, value: unknown) =>
+                        value instanceof ArrayBuffer ? Buffer.from(value).toString("hex") : value,
+                      )}`,
+                    );
+                  });
+              });
+            } finally {
+              db.close();
+            }
+            return parts.join(" ");
+          },
+        };
+      },
+    },
+  ];
+
+  for (const { kind, make } of backends)
+    it(`runs on every ${kind} open: fresh, populated, and reopened stores are current and unchanged`, async () => {
+      const store = await make();
+      // Fresh store: no root yet, at the stamped barrier.
+      const backend = store.backend();
+      const lease = await backend.acquire({ timeoutMs: 2_000 });
+      const session = await backend.open(lease);
+      expect(nativeOpenUpgradeReport(session)).toEqual({
+        from: CURRENT_FORMAT_VERSION,
+        to: CURRENT_FORMAT_VERSION,
+        steps: [],
+      });
+      await session.resetLog();
+      await session.writeData(0, new Uint8Array([1, 2, 3]));
+      await session.publish(new Uint8Array([9, 9, 9]));
+      await session.close();
+      await lease.release();
+      // Populated store: the root's own writer selector is read under the fence.
+      const before = await store.image();
+      for (let round = 0; round < 2; round++) {
+        const again = store.backend();
+        const reopened = await again.acquire({ timeoutMs: 2_000 });
+        const reopenedSession = await again.open(reopened);
+        expect(nativeOpenUpgradeReport(reopenedSession)).toEqual({
+          from: CURRENT_FORMAT_VERSION,
+          to: CURRENT_FORMAT_VERSION,
+          steps: [],
+        });
+        expect(await reopenedSession.readRoot()).toEqual(new Uint8Array([9, 9, 9]));
+        await reopenedSession.close();
+        await reopened.release();
+      }
+      // The no-op upgrade wrote nothing to the root, log or data.
+      expect(await store.image()).toBe(before);
+    });
+
+  it("refuses a store the native chain cannot bring to this build's format, before any write", async () => {
+    const writes: string[] = [];
+    const session = {
+      readRootSlot: async () => null,
+      publish: async () => void writes.push("publish"),
+    };
+    for (const [state, message] of [
+      [{ root: CURRENT_FORMAT_VERSION - 1, barrier: CURRENT_FORMAT_VERSION }, /predates/],
+      [{ root: CURRENT_FORMAT_VERSION + 1, barrier: CURRENT_FORMAT_VERSION + 1 }, /newer/],
+      [{ root: CURRENT_FORMAT_VERSION, barrier: CURRENT_FORMAT_VERSION + 1 }, /newer/],
+    ] as const) {
+      const error = await rejection(
+        upgradeNativeStoreOnOpen({ state, session, guard: () => undefined }),
+      );
+      expect(error).toBeInstanceOf(DurableFormatError);
+      expect(error.message).toMatch(message);
+      expect(nativeOpenUpgradeReport(session)).toBeUndefined();
+    }
+    // An impossible pair is corruption.
+    await expect(
+      upgradeNativeStoreOnOpen({
+        state: { root: CURRENT_FORMAT_VERSION, barrier: CURRENT_FORMAT_VERSION - 1 },
+        session,
+        guard: () => undefined,
+      }),
+    ).rejects.toBeInstanceOf(StoreCorruptionError);
+    expect(writes).toEqual([]);
+  });
+
+  it("publishes a registered native step through its publication, fenced, and reads its root back", async () => {
+    // A hypothetical predecessor (CURRENT - 1) and its step: the native host's mechanics over a
+    // session double holding genuine root slots (root-slot.ts encodes the current selectors).
+    const slots: [Uint8Array | null, Uint8Array | null] = [
+      encodeRootSlot(1, new Uint8Array([1])),
+      null,
+    ];
+    let sequence = 1;
+    let owned = true;
+    const events: string[] = [];
+    const session = {
+      readRootSlot: async (slot: 0 | 1) => slots[slot],
+      publish: async (root: Uint8Array) => {
+        events.push("publish");
+        sequence++;
+        slots[sequence % 2 === 0 ? 1 : 0] = encodeRootSlot(sequence, root);
+      },
+    };
+    // A registered step brings its publication (upgrade.ts wires none for the native chain).
+    const publishRoot: FormatUpgradeHost<Uint8Array>["publishRoot"] = async (
+      _version,
+      staged,
+      fence,
+    ) => {
+      fence();
+      await session.publish(staged);
+    };
+    const previous = CURRENT_FORMAT_VERSION - 1;
+    const registry = new FormatUpgradeRegistry<FormatUpgradeHost<Uint8Array>, Uint8Array>(
+      previous,
+      [
+        {
+          from: previous,
+          to: CURRENT_FORMAT_VERSION,
+          name: "previous→current",
+          convert: async () => (events.push("convert"), new Uint8Array([2])),
+        },
+      ],
+    );
+    const report = await upgradeNativeStoreOnOpen(
+      {
+        state: { root: previous, barrier: CURRENT_FORMAT_VERSION },
+        session,
+        publishRoot,
+        guard: () => {
+          events.push("guard");
+          if (!owned) throw new OwnershipLostError(1);
+        },
+      },
+      registry,
+    );
+    expect(report).toEqual({
+      from: previous,
+      to: CURRENT_FORMAT_VERSION,
+      steps: ["previous→current"],
+    });
+    expect(nativeOpenUpgradeReport(session)).toBe(report);
+    // The flip ran after an ownership check inside the publication (the fence), then was read
+    // back from both slots; ownership was checked again before the report.
+    expect(events.indexOf("publish")).toBeGreaterThan(events.indexOf("convert"));
+    expect(events[events.indexOf("publish") - 1]).toBe("guard");
+    expect(events.at(-1)).toBe("guard");
+    expect(slots[1]).not.toBeNull();
+    // A stale opener publishes nothing: the same step under lost ownership.
+    owned = false;
+    const before = [...slots];
+    await expect(
+      upgradeNativeStoreOnOpen(
+        {
+          state: { root: previous, barrier: CURRENT_FORMAT_VERSION },
+          session,
+          publishRoot,
+          guard: () => {
+            if (!owned) throw new OwnershipLostError(1);
+          },
+        },
+        registry,
+      ),
+    ).rejects.toBeInstanceOf(OwnershipLostError);
+    expect(slots).toEqual(before);
+    // Without a wired publication, a step converts but refuses at the flip and writes nothing.
+    owned = true;
+    await expect(
+      upgradeNativeStoreOnOpen(
+        {
+          state: { root: previous, barrier: CURRENT_FORMAT_VERSION },
+          session,
+          guard: () => undefined,
+        },
+        registry,
+      ),
+    ).rejects.toThrow(/No publication is wired/);
+    expect(slots).toEqual(before);
   });
 });

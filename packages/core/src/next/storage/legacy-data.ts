@@ -103,36 +103,43 @@ export async function scanOpfsEntries(
   nativeFiles: readonly string[],
 ): Promise<StoreCorruptionError | null> {
   if (directory.keys === undefined) return null;
-  const names: string[] = [];
+  // Bounded: only the native names seen (at most `nativeFiles.length`) and the first unknown
+  // entry are kept, however many entries the directory holds. The walk still visits every entry,
+  // because a 0.x marker anywhere outranks the unknown entry.
+  const native = new Set<string>();
+  let unknown: string | undefined;
   for await (const name of directory.keys()) {
     if (LEGACY_OPFS_ENTRIES.includes(name) || name.startsWith("upgrade-"))
       throw new LegacyDataError("opfs", location);
-    names.push(name);
+    if (nativeFiles.includes(name)) native.add(name);
+    else unknown ??= name;
   }
   // A partial old tree can lose every marker. Only native files are admitted; unknown
   // contents are not evidence of a fresh database. Do not label arbitrary junk as 0.x.
-  const unknown = names.find((name) => !nativeFiles.includes(name));
   if (unknown !== undefined)
     return new StoreCorruptionError(
       `Unrecognized OPFS entry "${unknown}" at "${location}"; use a new database name or explicitly remove the old data`,
     );
-  for (const name of names) {
-    // The name alone is insufficient: a directory called "data" would otherwise fail only
-    // after earlier native files had already been created. This lookup never creates a file.
-    try {
-      await directory.getFileHandle(name, { create: false });
-    } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "name" in error &&
-        error.name === "TypeMismatchError"
-      )
-        return new StoreCorruptionError(
-          `OPFS entry "${name}" at "${location}" is a directory, not a native file`,
-        );
-      throw error;
-    }
+  // The name alone is insufficient: a directory called "data" would otherwise fail only after
+  // earlier native files had already been created. These lookups never create a file and run
+  // together (each is a platform round trip); the first failure in `nativeFiles` order wins.
+  const names = nativeFiles.filter((name) => native.has(name));
+  const kinds = await Promise.allSettled(
+    names.map((name) => directory.getFileHandle(name, { create: false })),
+  );
+  for (const [index, kind] of kinds.entries()) {
+    if (kind.status === "fulfilled") continue;
+    const error: unknown = kind.reason;
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "name" in error &&
+      error.name === "TypeMismatchError"
+    )
+      return new StoreCorruptionError(
+        `OPFS entry "${names[index] ?? ""}" at "${location}" is a directory, not a native file`,
+      );
+    throw error;
   }
   return null;
 }

@@ -22,9 +22,15 @@ import { gunzipSync } from "node:zlib";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
-import { DURABLE_READER_VERSION } from "../durable-format.js";
+import {
+  DURABLE_READER_VERSION,
+  DURABLE_WRITER_VERSION,
+  MANIFEST_FORMAT_VERSION,
+} from "../durable-format.js";
+import { xxHash32 } from "../hash/xxhash32.js";
 import { readSnapshotSummary } from "../format/snapshot.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { DurableFormatError } from "../errors.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { chooseBackend } from "../storage/select.js";
 import { SimLocks } from "../storage/sim-disk.js";
@@ -92,14 +98,19 @@ interface Copy {
   corrupt(file: string, at: number): Promise<void>;
   /** The payload bytes a refusal must leave alone (OPFS files / IndexedDB records). */
   payload(): Promise<string>;
+  /** Rewrites a root slot or the epoch fence in place (whole OPFS file / IndexedDB record). */
+  edit(file: "root-0" | "root-1" | "epoch", change: (bytes: Uint8Array) => void): Promise<void>;
+  /** Every stored byte, the epoch fence included: a refusal must not even advance the epoch. */
+  image(): Promise<string>;
 }
 
-function opfsCopy(): Copy {
+function opfsCopy(): Copy & { readonly shim: MemoryOpfs } {
   const shim = new MemoryOpfs();
   for (const [file, bytes] of Object.entries(opfsImage.files))
     shim.writeFileBytes(`${opfsImage.directory}/${file}`, Buffer.from(bytes, "base64"));
   const locks = new SimLocks();
   return {
+    shim,
     async open(signal) {
       const { kind, backend } = await chooseBackend(
         NAME,
@@ -117,6 +128,23 @@ function opfsCopy(): Copy {
     },
     async payload() {
       return ["log", "data", "root-0", "root-1"]
+        .map((file) => {
+          const bytes = shim.readFileBytes(`${opfsImage.directory}/${file}`);
+          return `${file}:${bytes === undefined ? "-" : sha256(bytes)}`;
+        })
+        .join(" ");
+    },
+    async edit(file, change) {
+      const path = `${opfsImage.directory}/${file}`;
+      const bytes = shim.readFileBytes(path);
+      if (bytes === undefined) throw new Error(`The fixture has no ${file}`);
+      // A real copy: the fixture's files are Node Buffers, whose slice() shares their memory.
+      const copy = Uint8Array.from(bytes);
+      change(copy);
+      shim.writeFileBytes(path, copy);
+    },
+    async image() {
+      return Object.keys(opfsImage.files)
         .map((file) => {
           const bytes = shim.readFileBytes(`${opfsImage.directory}/${file}`);
           return `${file}:${bytes === undefined ? "-" : sha256(bytes)}`;
@@ -219,6 +247,29 @@ async function idbCopy(): Promise<Copy> {
         await rewrite(store, (k, value) =>
           k === key ? flipByte(value as ArrayBuffer, at) : value,
         );
+      }
+    },
+    async edit(file, change) {
+      const [store, key] =
+        file === "epoch" ? ["meta", "epoch"] : ["roots", file.replace("root", "slot")];
+      await rewrite(store, (k, value) => {
+        if (k !== key) return value;
+        const copy = new Uint8Array((value as ArrayBuffer).slice(0));
+        change(copy);
+        return copy.buffer;
+      });
+    },
+    async image() {
+      const native = await nativeIdb(factory);
+      try {
+        const parts: string[] = [`version:${String(native.version)}`];
+        for (const store of Array.from(native.objectStoreNames).sort()) {
+          const values = await request(() => native.transaction(store).objectStore(store).getAll());
+          parts.push(`${store}:${sha256(Buffer.from(JSON.stringify(values, replacer)))}`);
+        }
+        return parts.join(" ");
+      } finally {
+        native.close();
       }
     },
     async payload() {
@@ -766,6 +817,124 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
       }
     }, 60_000);
 
+  /** Re-seals a root slot's trailing checksum after an edit (root-slot.ts layout). */
+  const resealRoot = (bytes: Uint8Array) => {
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(
+      bytes.length - 4,
+      xxHash32(bytes, 0, 0, bytes.length - 4),
+      true,
+    );
+  };
+  const rootField = (offset: number, value: number, width: 1 | 4) => (bytes: Uint8Array) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (width === 1) view.setUint8(offset, value);
+    else view.setUint32(offset, value, true);
+    resealRoot(bytes);
+  };
+  /** Raises the epoch identity's writer capability (the barrier) in every intact slot. */
+  const futureEpochBarrier = (bytes: Uint8Array) => {
+    for (let start = 0; start + 40 <= bytes.length; start += 512) {
+      const slot = bytes.subarray(start, start + 40);
+      const view = new DataView(slot.buffer, slot.byteOffset, 40);
+      if (view.getUint32(36, true) !== xxHash32(slot, 0, 0, 36)) continue;
+      view.setUint32(28, DURABLE_WRITER_VERSION + 1, true);
+      view.setUint32(36, xxHash32(slot, 0, 0, 36), true);
+    }
+  };
+  const newer: ReadonlyArray<{
+    readonly what: string;
+    readonly edits: ReadonlyArray<
+      readonly ["root-0" | "root-1" | "epoch", (bytes: Uint8Array) => void]
+    >;
+    readonly message: RegExp;
+  }> = [
+    {
+      what: "a future minimum reader in both root slots",
+      edits: [
+        ["root-0", rootField(16, DURABLE_READER_VERSION + 1, 4)],
+        ["root-1", rootField(16, DURABLE_READER_VERSION + 1, 4)],
+      ],
+      message: /minimum reader/,
+    },
+    {
+      what: "a future minimum writer barrier in both root slots",
+      edits: [
+        ["root-0", rootField(20, DURABLE_WRITER_VERSION + 1, 4)],
+        ["root-1", rootField(20, DURABLE_WRITER_VERSION + 1, 4)],
+      ],
+      message: /minimum writer/,
+    },
+    {
+      what: "a future manifest format in both root slots",
+      edits: [
+        ["root-0", rootField(11, MANIFEST_FORMAT_VERSION - 1, 1)],
+        ["root-1", rootField(11, MANIFEST_FORMAT_VERSION - 1, 1)],
+      ],
+      message: /manifest format/,
+    },
+    {
+      what: "a future epoch barrier",
+      edits: [["epoch", futureEpochBarrier]],
+      message: /fence|capabilit|writer|reader/i,
+    },
+    {
+      what: "a future root beside a damaged older root",
+      edits: [
+        ["root-0", rootField(16, DURABLE_READER_VERSION + 1, 4)],
+        [
+          "root-1",
+          (bytes) => {
+            bytes[40] = (bytes[40] ?? 0) ^ 0xff;
+          },
+        ],
+      ],
+      message: /minimum reader/,
+    },
+    {
+      what: "a damaged root beside a future older root",
+      edits: [
+        [
+          "root-0",
+          (bytes) => {
+            bytes[40] = (bytes[40] ?? 0) ^ 0xff;
+          },
+        ],
+        ["root-1", rootField(16, DURABLE_READER_VERSION + 1, 4)],
+      ],
+      message: /minimum reader/,
+    },
+  ];
+  for (const { what, edits, message } of newer)
+    it(`refuses ${what} as a newer format, writing nothing`, async () => {
+      const copy = await copyOf(backend);
+      const pristine = await copy.image();
+      const originals = new Map<"root-0" | "root-1" | "epoch", Uint8Array>();
+      for (const [file, change] of edits)
+        await copy.edit(file, (bytes) => {
+          originals.set(file, Uint8Array.from(bytes));
+          change(bytes);
+        });
+      const edited = await copy.image();
+      expect(edited).not.toBe(pristine);
+      const refusal = await rejection(copy.open());
+      expect(refusal).toBeInstanceOf(DurableFormatError);
+      expect(refusal).toMatchObject({ code: "MINNOW_FORMAT_UNSUPPORTED" });
+      expect(refusal.message).toMatch(message);
+      // Not one byte changed, the epoch fence included.
+      expect(await copy.image()).toBe(edited);
+      for (const [file, original] of originals)
+        await copy.edit(file, (bytes) => {
+          bytes.set(original);
+        });
+      expect(await copy.image()).toBe(pristine);
+      const db = await copy.open();
+      try {
+        await expectDataset(db);
+      } finally {
+        await db.close();
+      }
+    }, 60_000);
+
   it("recovers a torn newer root from the older root and the whole log", async () => {
     const copy = await copyOf(backend);
     await copy.corrupt("root-1", 40);
@@ -820,6 +989,90 @@ it("refuses a second concurrent owner of either image typed, then serves it afte
     }),
   );
 }, 60_000);
+
+describe("the frozen 1.0 OPFS image without its log", () => {
+  const LOG = `${opfsImage.directory}/log`;
+  const HEADER_REGION = 1024;
+  for (const damage of ["removed", "zero-length", "short header region"] as const)
+    it(`refuses a ${damage} log under its published root, without recreating it or advancing the epoch`, async () => {
+      const copy = opfsCopy();
+      const log = copy.shim.readFileBytes(LOG);
+      if (log === undefined) throw new Error("The fixture has no log");
+      // The fixture's log holds committed frames past its header region (the replayed tail).
+      expect(log.length).toBeGreaterThan(HEADER_REGION);
+      if (damage === "removed") {
+        const parent = await (
+          await copy.shim.root.getDirectoryHandle(opfsImage.directory.split("/")[0] ?? "")
+        ).getDirectoryHandle(opfsImage.directory.split("/")[1] ?? "");
+        await parent.removeEntry("log");
+      } else
+        copy.shim.writeFileBytes(
+          LOG,
+          Uint8Array.from(log.subarray(0, damage === "zero-length" ? 0 : 1023)),
+        );
+      const damaged = await copy.image();
+      const refusal = await rejection(copy.open());
+      expect(refusal).toMatchObject({ name: "StoreCorruptionError", code: "MINNOW_STORE_CORRUPT" });
+      expect(refusal.message).toMatch(
+        damage === "removed" ? /log file is missing/ : /less than its 1024-byte header region/,
+      );
+      // Never an empty store: no log was created, nothing grew, and the epoch did not advance.
+      expect(await copy.image()).toBe(damaged);
+      if (damage === "removed") expect(copy.shim.readFileBytes(LOG)).toBeUndefined();
+      copy.shim.writeFileBytes(LOG, log);
+      const db = await copy.open();
+      try {
+        await expectDataset(db);
+      } finally {
+        await db.close();
+      }
+    }, 60_000);
+
+  it("refuses a fresh store whose committed rows are only in its removed log", async () => {
+    const shim = new MemoryOpfs();
+    const locks = new SimLocks();
+    const platform = {
+      navigator: { storage: { getDirectory: async () => shim.root } },
+      FileSystemFileHandle: SyncHandle,
+    };
+    const open = async () =>
+      MinnowDatabase.open({ backend: (await chooseBackend("fresh", platform, locks)).backend });
+    const db = await open();
+    await db.execute("CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)");
+    await db.execute("INSERT INTO notes VALUES (1, 'kept'), (2, 'also kept')");
+    await db.close();
+    const directory = await (
+      await shim.root.getDirectoryHandle("minnow-core")
+    ).getDirectoryHandle("fresh");
+    const log = shim.readFileBytes("minnow-core/fresh/log");
+    if (log === undefined) throw new Error("No log");
+    const files = () =>
+      ["log", "data", "root-0", "root-1", "epoch"]
+        .map((file) => {
+          const bytes = shim.readFileBytes(`minnow-core/fresh/${file}`);
+          return `${file}:${bytes === undefined ? "-" : sha256(bytes)}`;
+        })
+        .join(" ");
+    await directory.removeEntry("log");
+    const before = files();
+    await expect(open()).rejects.toMatchObject({
+      name: "StoreCorruptionError",
+      message: expect.stringMatching(/log file is missing/) as string,
+    });
+    expect(files()).toBe(before);
+    shim.writeFileBytes("minnow-core/fresh/log", log);
+    const reopened = await open();
+    try {
+      expect(await rows(reopened, "SELECT * FROM notes ORDER BY id")).toEqual([
+        { id: 1, body: "kept" },
+        { id: 2, body: "also kept" },
+      ]);
+      expect((await reopened.checkIntegrity()).ok).toBe(true);
+    } finally {
+      await reopened.close();
+    }
+  }, 60_000);
+});
 
 describe("the frozen 1.0 portable snapshot", () => {
   it("is a 1.0 snapshot of the whole dataset", () => {

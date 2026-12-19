@@ -29,14 +29,26 @@
  * write. Between steps, `{root: mid, barrier: target}` resumes at the next step `mid → ... → target`.
  *
  * ## Cost on current-version opens
- * `runFormatUpgrade` reads the durable versions once; when `root === target && barrier === target`
- * it returns immediately without planning, converting, guarding, or writing.
+ * `runFormatUpgrade` reads the durable versions once; when the target is a version on the chain
+ * and `root === target && barrier === target` it returns immediately without converting,
+ * guarding, or writing. Every native open runs it (`upgradeNativeStoreOnOpen`, called by the OPFS
+ * and IndexedDB backends' `open`) over the versions their in-lock header checks already read, so
+ * a current store pays no extra I/O.
+ *
+ * ## Fencing
+ * The runner rechecks cancellation and ownership after every `onPhase` callback and before every
+ * publication, and hands `publishRoot` a `fence` it must run inside its atomic publication (after
+ * which nothing may await before the root write). A host that publishes without running it is
+ * refused. After each flip the runner reads the state back and requires exactly
+ * `{root: to, barrier: target}`, then rechecks ownership before reporting the step done.
  *
  * Note: this registry tracks the durable writer version chain. Reader-only, manifest, `MNLH`,
  * and IndexedDB-schema compatibility are gated end-to-end by `testing/format-v1-compat.test.ts`.
  */
 import { DURABLE_WRITER_VERSION, DurableFormatError } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage-errors.js";
+import type { StoreSession } from "./contract.js";
+import { currentRootWriterVersion } from "./root-slot.js";
 
 /**
  * The first supported stored format: the one the first released 1.0 build writes. Fixed for the
@@ -63,8 +75,13 @@ export interface FormatUpgradeHost<Staged> {
   readState(): Promise<DurableFormatState>;
   /** Throws (typically `OwnershipLostError`) once this opener no longer owns the store. */
   guard(): void;
-  /** Atomically publishes the converted root as `version` (the root flip). */
-  publishRoot(version: number, staged: Staged): Promise<void>;
+  /**
+   * Atomically publishes the converted root as `version` (the root flip). `fence` rechecks
+   * cancellation and ownership and throws when either is gone: the host must call it inside its
+   * atomic publication, immediately before the root write with nothing awaited between, so a
+   * stale or cancelled opener never flips a root. The runner refuses a host that did not call it.
+   */
+  publishRoot(version: number, staged: Staged, fence: () => void): Promise<void>;
 }
 
 /** One registered conversion. */
@@ -116,6 +133,8 @@ export class FormatUpgradeRegistry<Host, Staged> {
   readonly #steps: ReadonlyMap<number, FormatUpgradeStep<Host, Staged>>;
   /** The newest version the chain reaches. */
   readonly latest: number;
+  /** Every version a store can hold under this chain: the baseline and each step's target. */
+  readonly versions: ReadonlySet<number>;
 
   constructor(baseline: number, steps: ReadonlyArray<FormatUpgradeStep<Host, Staged>> = []) {
     this.baseline = requireVersion(baseline, "Upgrade baseline");
@@ -136,6 +155,7 @@ export class FormatUpgradeRegistry<Host, Staged> {
       byFrom.set(step.from, step);
     }
     let version = this.baseline;
+    const versions = new Set([version]);
     for (let seen = 0; seen < byFrom.size; seen++) {
       const step = byFrom.get(version);
       if (step === undefined)
@@ -143,9 +163,11 @@ export class FormatUpgradeRegistry<Host, Staged> {
           `The upgrade chain has a gap at version ${String(version)}: no step starts there`,
         );
       version = step.to;
+      versions.add(version);
     }
     this.#steps = byFrom;
     this.latest = version;
+    this.versions = versions;
   }
 
   /** The step starting at `version`, if any. */
@@ -215,6 +237,32 @@ function checkState<Host, Staged>(
     );
 }
 
+/**
+ * The target must be a version a store can hold under `registry`: not before the baseline, not
+ * past the chain's end, and not a version the chain skips. Checked before every other decision,
+ * including the no-op return, so a misconfigured caller is refused typed, never told "current".
+ */
+function requireTarget<Host, Staged>(
+  registry: FormatUpgradeRegistry<Host, Staged>,
+  target: number,
+): number {
+  requireVersion(target, "Upgrade target version");
+  if (target < registry.baseline)
+    throw new DurableFormatError(
+      `Upgrade target ${String(target)} predates the first supported 1.0 format ${String(registry.baseline)}`,
+    );
+  if (target > registry.latest)
+    throw new DurableFormatError(
+      `No upgrade is registered to stored format ${String(target)} (the chain ends at ${String(registry.latest)})`,
+    );
+  if (!registry.versions.has(target))
+    throw new DurableFormatError(
+      `Upgrade target ${String(target)} is not a version on the upgrade chain`,
+    );
+  return target;
+}
+
+/** After a root flip the store must read exactly the flipped root under the target barrier. */
 async function expectRoot(
   host: FormatUpgradeHost<unknown>,
   expectedRoot: number,
@@ -222,9 +270,9 @@ async function expectRoot(
   after: string,
 ): Promise<void> {
   const state = await host.readState();
-  if (state.root !== expectedRoot || state.barrier < expectedBarrier)
+  if (state.root !== expectedRoot || state.barrier !== expectedBarrier)
     throw new StoreCorruptionError(
-      `After ${after} the store reads root ${String(state.root)} / barrier ${String(state.barrier)}, expected root ${String(expectedRoot)} / barrier >= ${String(expectedBarrier)}`,
+      `After ${after} the store reads root ${String(state.root)} / barrier ${String(state.barrier)}, expected root ${String(expectedRoot)} / barrier ${String(expectedBarrier)}`,
     );
 }
 
@@ -248,7 +296,7 @@ export async function runFormatUpgrade<Host extends FormatUpgradeHost<Staged>, S
   options: RunFormatUpgradeOptions<Host, Staged>,
 ): Promise<FormatUpgradeReport> {
   const { registry, host, signal, onPhase } = options;
-  const target = options.target ?? registry.latest;
+  const target = requireTarget(registry, options.target ?? registry.latest);
   const initial = await host.readState();
   if (initial.root === target && initial.barrier === target)
     return { from: target, to: target, steps: [] };
@@ -258,6 +306,11 @@ export async function runFormatUpgrade<Host extends FormatUpgradeHost<Staged>, S
       `The epoch barrier (format ${String(initial.barrier)}) is below the upgrade target (${String(target)}); acquire must stamp the target barrier first`,
     );
   const path = planFormatUpgradePath(registry, initial.root, target);
+  /** Cancellation and ownership, rechecked after every callback and before every effect. */
+  const check = () => {
+    signal?.throwIfAborted();
+    host.guard();
+  };
   const steps: string[] = [];
   for (const step of path) {
     const event = (phase: FormatUpgradePhase): FormatUpgradeEvent => ({
@@ -266,18 +319,28 @@ export async function runFormatUpgrade<Host extends FormatUpgradeHost<Staged>, S
       to: step.to,
       step: step.name,
     });
-    signal?.throwIfAborted();
-    host.guard();
+    check();
     onPhase?.(event("convert"));
+    check();
     const staged = await step.convert(host, signal);
-    signal?.throwIfAborted();
-    host.guard();
+    check();
     onPhase?.(event("publish-root"));
-    await host.publishRoot(step.to, staged);
+    check();
+    const publication = { fenced: false };
+    await host.publishRoot(step.to, staged, () => {
+      check();
+      publication.fenced = true;
+    });
+    if (!publication.fenced)
+      throw new TypeError(
+        `Upgrade step ${step.name} published without running the publication fence`,
+      );
     await expectRoot(host, step.to, target, `step ${step.name}'s root`);
+    check();
     onPhase?.(event("step-done"));
     steps.push(step.name);
   }
+  check();
   return { from: initial.root, to: target, steps };
 }
 
@@ -290,3 +353,81 @@ export const NATIVE_FORMAT_UPGRADES = new FormatUpgradeRegistry<
   FormatUpgradeHost<Uint8Array>,
   Uint8Array
 >(FIRST_SUPPORTED_FORMAT_VERSION);
+
+/** What the backend's open hands the native runner. */
+export interface NativeOpenUpgrade {
+  /**
+   * The durable versions the backend's in-lock header checks already read at acquisition: the
+   * current root's minimum-writer selector (`root`, the barrier when the store has no root yet)
+   * and the writer capability of the epoch identity acquisition stamped (`barrier`). Reusing them
+   * keeps a current open free of extra I/O.
+   */
+  readonly state: DurableFormatState;
+  /** The opened session: re-reads both root slots after a flip. */
+  readonly session: Pick<StoreSession, "readRootSlot">;
+  /** The lease's ownership check. */
+  readonly guard: () => void;
+  readonly signal?: AbortSignal;
+  /**
+   * Publishes a converted root (the root flip). The native chain registers no step yet, so the
+   * backends supply none: a registered 1.1+ step lives above `storage/` and brings the
+   * publication its root needs (a durable emission site the inventory then records). Without
+   * one, reaching a flip refuses rather than inventing a publication path.
+   */
+  readonly publishRoot?: FormatUpgradeHost<Uint8Array>["publishRoot"];
+}
+
+const openReports = new WeakMap<object, FormatUpgradeReport>();
+
+/**
+ * The automatic upgrade step of every native open (OPFS and IndexedDB `open`): runs the native
+ * chain to this build's format under the lease just acquired. On a current store it plans
+ * nothing, reads nothing, and writes nothing; a store it cannot bring to the current format is
+ * refused typed before the engine reads anything.
+ */
+export async function upgradeNativeStoreOnOpen(
+  input: NativeOpenUpgrade,
+  registry: FormatUpgradeRegistry<
+    FormatUpgradeHost<Uint8Array>,
+    Uint8Array
+  > = NATIVE_FORMAT_UPGRADES,
+): Promise<FormatUpgradeReport> {
+  let observed: DurableFormatState | null = input.state;
+  const host: FormatUpgradeHost<Uint8Array> = {
+    async readState() {
+      if (observed !== null) {
+        const state = observed;
+        observed = null;
+        return state;
+      }
+      // After a flip: the current root as both slots now hold it.
+      const readSlot = input.session.readRootSlot?.bind(input.session);
+      if (readSlot === undefined)
+        throw new StoreCorruptionError("The store cannot read its root slots back");
+      const [first, second] = await Promise.all([readSlot(0), readSlot(1)]);
+      const barrier = input.state.barrier;
+      return { root: currentRootWriterVersion(first, second) ?? barrier, barrier };
+    },
+    guard: input.guard,
+    publishRoot:
+      input.publishRoot ??
+      (async (version) => {
+        throw new TypeError(
+          `No publication is wired for the native upgrade to format ${String(version)}`,
+        );
+      }),
+  };
+  const report = await runFormatUpgrade({
+    registry,
+    host,
+    target: CURRENT_FORMAT_VERSION,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  });
+  openReports.set(input.session, report);
+  return report;
+}
+
+/** The report of the automatic upgrade the backend ran when it opened `session` (diagnostics). */
+export function nativeOpenUpgradeReport(session: object): FormatUpgradeReport | undefined {
+  return openReports.get(session);
+}

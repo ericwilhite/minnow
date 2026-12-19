@@ -58,7 +58,8 @@
 import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 import { DurableFormatError, ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { checkLogHeaderSlots } from "./durable-header.js";
+import { checkLogHeaderSlots, inspectEvery } from "./durable-header.js";
+import { upgradeNativeStoreOnOpen } from "./upgrade.js";
 import { registerAccountingOpener, type StorageSessionAccounting } from "./session-accounting.js";
 import {
   LOG_HEADER_SLOT_BYTES,
@@ -93,11 +94,23 @@ import {
   type OwnerIdentity,
 } from "./owner-identity.js";
 import { ByteStore, inOrder } from "./idb-bytes.js";
+import { indexedDbStores } from "./legacy-data.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
 import { IdbScratchCache } from "./idb-scratch-cache.js";
-import { IDB_STORES, type IdbDatabaseLike, type IdbTransactionLike } from "./idb-like.js";
-import { chooseRoot, decodeRootSlot, encodeRootSlot } from "./root-slot.js";
+import {
+  IDB_STORES,
+  idbLayout,
+  indexedDbLayoutRefusal,
+  type IdbDatabaseLike,
+  type IdbTransactionLike,
+} from "./idb-like.js";
+import {
+  chooseRoot,
+  currentRootWriterVersion,
+  decodeRootSlot,
+  encodeRootSlot,
+} from "./root-slot.js";
 import { preparedRoot } from "./root-memory.js";
 
 export interface IndexedDbBackendOptions {
@@ -467,6 +480,8 @@ class IdbLease implements OwnerLease {
     database: TrackedConnection,
     epoch: number,
     closeConnection: () => Promise<ReleaseReport>,
+    /** The durable versions the in-lock header checks read: the open-time upgrade starts here. */
+    readonly formatState: { readonly root: number; readonly barrier: number },
   ) {
     this.#lock = lock;
     this.database = database;
@@ -836,16 +851,17 @@ class IdbSession implements StoreSession {
   }
 
   async #slots(): Promise<ReturnType<typeof chooseRoot>> {
-    let slots: [Uint8Array | null, Uint8Array | null] = [null, null];
+    const records: [unknown, unknown] = [undefined, undefined];
     await this.#read(["roots"], (tx) => {
       const roots = tx.store("roots");
       roots.get("slot-0", (first) => {
-        roots.get("slot-1", (second) => {
-          slots = [slotBytes(first), slotBytes(second)];
-        });
+        records[0] = first;
+      });
+      roots.get("slot-1", (second) => {
+        records[1] = second;
       });
     });
-    return chooseRoot(slots[0], slots[1]);
+    return chooseRootRecords(records[0], records[1]);
   }
 
   async readRoot(): Promise<Uint8Array | null> {
@@ -1247,6 +1263,46 @@ const slotBytes = (value: unknown): Uint8Array | null => {
     throw new StoreCorruptionError("Unknown root/header record representation");
   return new Uint8Array(value);
 };
+
+/**
+ * Both root records, each inspected beside the other before a failure is chosen: a malformed
+ * record representation in one slot never hides a newer format (`DurableFormatError`) in the
+ * other, in either slot order. A malformed record counts as an absent slot for the choice and
+ * is still refused afterwards.
+ */
+function slotRecords(
+  first: unknown,
+  second: unknown,
+): [Uint8Array | null, Uint8Array | null, () => void] {
+  const bytes: [Uint8Array | null, Uint8Array | null] = [null, null];
+  const failures: Array<() => void> = [];
+  for (const [index, value] of [first, second].entries())
+    try {
+      bytes[index] = slotBytes(value);
+    } catch (error) {
+      failures.push(() => {
+        throw error;
+      });
+    }
+  return [bytes[0], bytes[1], () => inspectEvery(failures)];
+}
+
+function chooseRootRecords(
+  first: unknown,
+  second: unknown,
+  borrow = false,
+): ReturnType<typeof chooseRoot> {
+  const [a, b, malformed] = slotRecords(first, second);
+  let chosen: ReturnType<typeof chooseRoot> | undefined;
+  inspectEvery([
+    () => {
+      chosen = chooseRoot(a, b, borrow);
+    },
+    malformed,
+  ]);
+  if (chosen === undefined) throw new StoreCorruptionError("Root slots were not inspected");
+  return chosen;
+}
 
 /** Negative numeric meta keys are owner-private fixed pages. No ByteStore or resident index.
  * Ordinary spill has a separate namespace; its sweep cannot erase these pages.
@@ -1714,29 +1770,43 @@ class HeaderChecks {
   }
 }
 
-/** All eagerly read outer gates are checked in the same native transaction as a fence CAS. */
+/**
+ * All eagerly read outer gates are checked in the same native transaction as a fence CAS. Each
+ * two-record family (root slots, log headers) is judged only once both records are read, so a
+ * newer format in either record outranks damage (or a malformed record) in the other. Records
+ * the current root's minimum-writer selector in `observed` (null when there is no root).
+ */
 function validateNativeHeaders(
   tx: IdbTransactionLike,
   checks: HeaderChecks,
   checked: () => void = () => undefined,
+  observed: { rootWriter: number | null } = { rootWriter: null },
 ): void {
-  const roots: [Uint8Array | null, Uint8Array | null] = [null, null];
-  const headers: [Uint8Array | null, Uint8Array | null] = [null, null];
+  const roots: [unknown, unknown] = [undefined, undefined];
+  const headers: [unknown, unknown] = [undefined, undefined];
   let rootsRead = 0;
   let headersRead = 0;
   for (const slot of [0, 1] as const) {
     tx.store("roots").get(`slot-${String(slot)}`, (value) => {
-      checks.run(() => {
-        roots[slot] = slotBytes(value);
-        if (++rootsRead === 2) chooseRoot(roots[0], roots[1], true);
-      });
+      roots[slot] = value;
+      if (++rootsRead === 2) {
+        const [a, b, malformed] = slotRecords(roots[0], roots[1]);
+        checks.run(() => {
+          observed.rootWriter = currentRootWriterVersion(a, b, true);
+        });
+        checks.run(malformed);
+      }
       checked();
     });
     tx.store("meta").get(`header-${String(slot)}`, (value) => {
-      checks.run(() => {
-        headers[slot] = slotBytes(value);
-        if (++headersRead === 2) checkLogHeaderSlots(headers);
-      });
+      headers[slot] = value;
+      if (++headersRead === 2) {
+        const [a, b, malformed] = slotRecords(headers[0], headers[1]);
+        checks.run(() => {
+          checkLogHeaderSlots([a, b]);
+        });
+        checks.run(malformed);
+      }
       checked();
     });
   }
@@ -1745,7 +1815,8 @@ async function replaceIdentity(
   db: TrackedConnection,
   expected: OwnerIdentity,
   next: OwnerIdentity,
-): Promise<void> {
+): Promise<{ readonly root: number; readonly barrier: number }> {
+  const observed: { rootWriter: number | null } = { rootWriter: null };
   await db.transaction(["meta", "roots"], "readwrite", "strict", (tx) => {
     const checks = new HeaderChecks();
     let checked = 0;
@@ -1755,7 +1826,7 @@ async function replaceIdentity(
         tx.store("meta").put("epoch", encodeOwnerIdentity(next).buffer);
       }
     };
-    validateNativeHeaders(tx, checks, ready);
+    validateNativeHeaders(tx, checks, ready, observed);
     tx.store("meta").get("epoch", (value) => {
       checks.run(() => {
         requireIdentity(storedIdentity(value), expected);
@@ -1763,6 +1834,8 @@ async function replaceIdentity(
       ready();
     });
   });
+  // The barrier is the identity this acquisition stamped; a store without a root is at it.
+  return { root: observed.rootWriter ?? next.writer, barrier: next.writer };
 }
 
 /** The IndexedDB `StorageBackend` (epoch fence, spill store). */
@@ -1796,7 +1869,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       data.close();
       throw error;
     });
-    return new IdbSession(
+    const session = new IdbSession(
       owned,
       data,
       log,
@@ -1806,6 +1879,21 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
       registerCache,
       owned.publication(),
     );
+    // Every ordinary open runs the automatic upgrade (a no-op without I/O on a current store).
+    try {
+      await upgradeNativeStoreOnOpen({
+        state: owned.formatState,
+        session,
+        guard: () => {
+          owned.guard();
+        },
+        signal: owned.signal,
+      });
+    } catch (error) {
+      await session.close().catch(() => undefined);
+      throw error;
+    }
+    return session;
   }
   const backend: StorageBackend = {
     fence: "epoch",
@@ -1850,6 +1938,7 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
         return identity;
       };
       try {
+        let formatState: { readonly root: number; readonly barrier: number } | undefined;
         const { authority, opened } = await acquireNative(
           options.locks,
           options.name,
@@ -1857,14 +1946,19 @@ export function createIndexedDbBackend(options: IndexedDbBackendOptions): Storag
           async (expected, next) => {
             const db = connection;
             if (db === undefined) throw new StoreClosedError();
-            await replaceIdentity(db, expected, next);
+            formatState = await replaceIdentity(db, expected, next);
             return db;
           },
           (db) => db.close(),
           acquire,
         );
-        const lease = new IdbLease(authority, opened, authority.identity.epoch, () =>
-          opened.drainAndClose(drainMs, settleMs),
+        if (formatState === undefined) throw new StoreClosedError();
+        const lease = new IdbLease(
+          authority,
+          opened,
+          authority.identity.epoch,
+          () => opened.drainAndClose(drainMs, settleMs),
+          formatState,
         );
         lease.registerCache = options.registerCache ?? null;
         leases.add(lease);
@@ -1961,21 +2055,45 @@ export async function deleteRawIndexedDbUnlocked(
   });
 }
 
-/** Internal unlocked IndexedDB deletion used by `deleteIndexedDbDatabase` and `select.ts:deleteDatabase`. */
+/** The least time a deletion's read-only layout probe gets, however small `blockedTimeoutMs` is. */
+const DELETE_PROBE_MIN_MS = 1_000;
+
+/**
+ * Internal unlocked IndexedDB deletion used by `deleteIndexedDbDatabase` and
+ * `select.ts:deleteDatabase`. The `minnow-core:` prefix alone does not prove 1.0 ownership: Minnow
+ * 0.x accepted any database name, including one that starts with `minnow-core:`, and another
+ * application may use such a name too. So the database's object stores are inspected first
+ * (read-only; a missing database is left missing) and only the native 1.0 layout, or an empty
+ * database, is deleted. A 0.x layout refuses with `LegacyDataError` and any other layout with
+ * `StoreCorruptionError`, both before `deleteDatabase` is called.
+ */
 export async function deleteIndexedDbUnlocked(
   name: string,
   factory: IDBFactory,
   blockedTimeoutMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
-  await deleteRawIndexedDbUnlocked(`${INDEXEDDB_PREFIX}${name}`, factory, blockedTimeoutMs, signal);
+  const databaseName = `${INDEXEDDB_PREFIX}${name}`;
+  signal?.throwIfAborted();
+  const stores = await indexedDbStores(
+    factory,
+    databaseName,
+    Math.max(blockedTimeoutMs, DELETE_PROBE_MIN_MS),
+  );
+  if (stores === null) return;
+  const refusal = indexedDbLayoutRefusal(databaseName, idbLayout(stores), "delete");
+  if (refusal !== null) throw refusal;
+  signal?.throwIfAborted();
+  await deleteRawIndexedDbUnlocked(databaseName, factory, blockedTimeoutMs, signal);
 }
 
 /**
  * Deletes a 1.0 IndexedDB database (`minnow-core:<name>`). Validates the name before touching the
  * platform, coordinates via Web Locks to refuse *before* calling `indexedDB.deleteDatabase` while
  * an owner or client liveness lock is held, succeeds idempotently when absent, and never touches
- * unprefixed 0.x databases.
+ * unprefixed 0.x databases. A `minnow-core:<name>` database that does not hold the 1.0 layout (a
+ * 0.x database whose own name starts with `minnow-core:`, or another application's) is refused,
+ * not deleted: `LegacyDataError` or `StoreCorruptionError`.
  *
  * Limit: owner-elected databases acquire `minnow:<name>:host` before opening IndexedDB, so
  * deletion always sees them; callers using low-level `createIndexedDbBackend().acquire()` directly

@@ -28,7 +28,7 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  */
 import type { StorageBackend } from "./contract.js";
 import type { LockManagerLike } from "./fence.js";
-import { openIndexedDb } from "./idb-like.js";
+import { idbLayout, openIndexedDb } from "./idb-like.js";
 import {
   createIndexedDbBackend,
   DEFAULT_IDB_DELETE_BLOCKED_MS,
@@ -407,15 +407,18 @@ export interface ListDatabasesOptions {
  * Enumerates 1.0 and legacy 0.x Minnow databases visible on `platform` across OPFS and IndexedDB.
  *
  * - 1.0 OPFS databases live under `minnow-core/<encoded>` and are decoded to their logical name.
- * - 1.0 IndexedDB databases are prefixed with `minnow-core:`.
+ * - 1.0 IndexedDB databases are prefixed with `minnow-core:` AND hold the 1.0 object stores. A
+ *   `minnow-core:`-prefixed database holding the 0.x layout is a 0.x database whose own name
+ *   starts with `minnow-core:` and is listed as legacy under that full name; any other layout is
+ *   not listed.
  * - Legacy 0.x OPFS databases live under `minnowdb/<legacy-encoded>`.
  * - Legacy 0.x IndexedDB databases are unprefixed databases whose object stores match the shipped
  *   0.x layout (`catalog`, `manifests`, `blocks`); unrelated application IndexedDB databases are
  *   never included.
  *
  * Gracefully skips OPFS when refused or unsupported, skips IndexedDB enumeration when
- * `indexedDB.databases()` is unavailable, and skips any unprefixed IndexedDB database whose layout
- * probe exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
+ * `indexedDB.databases()` is unavailable, and skips any IndexedDB database whose read-only layout
+ * probe fails or exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
  * OPFS + IndexedDB flags per `(name, legacy)` entry and are sorted deterministically by `name`
  * then `legacy` (`false` before `true`).
  */
@@ -470,23 +473,33 @@ export async function listDatabases(
       for (const info of databases) {
         const dbName = info.name;
         if (typeof dbName !== "string" || dbName.length === 0) continue;
-        if (dbName.startsWith(INDEXEDDB_PREFIX)) {
-          const logical = dbName.slice(INDEXEDDB_PREFIX.length);
+        // The prefix alone does not prove 1.0 ownership: 0.x accepted any name, including
+        // `minnow-core:orders`, and other applications may use one too. Every database's object
+        // stores are inspected (read-only) and classified by layout, never by name.
+        const prefixed = dbName.startsWith(INDEXEDDB_PREFIX);
+        const logical = prefixed ? dbName.slice(INDEXEDDB_PREFIX.length) : null;
+        let native = false;
+        if (logical !== null)
           try {
             validateStoreName(logical);
-            record(logical, false, "indexeddb");
+            native = true;
           } catch {
-            // Skip invalid/corrupt minnow-core: names that 1.0 cannot open or delete.
+            // Not a name 1.0 can open or delete: never a 1.0 database (maybe a 0.x one).
           }
+        if (!native && !isValidLegacyStoreName(dbName)) continue;
+        let stores: string[] | null;
+        try {
+          stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
+        } catch {
+          // Do not let an unreadable, blocked, or stalled IndexedDB database break listing.
           continue;
         }
-        if (!isValidLegacyStoreName(dbName)) continue;
-        try {
-          const stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
-          if (stores !== null && isLegacyIndexedDb(stores)) record(dbName, true, "indexeddb");
-        } catch {
-          // Do not let an unreadable, blocked, or stalled unrelated IndexedDB database break listing.
-        }
+        if (stores === null) continue;
+        const layout = idbLayout(stores);
+        if (layout === "legacy" && isValidLegacyStoreName(dbName))
+          record(dbName, true, "indexeddb");
+        else if (layout === "native" && native && logical !== null)
+          record(logical, false, "indexeddb");
       }
     }
   }
@@ -518,7 +531,9 @@ export interface DeleteDatabaseOptions {
  * `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`). Validates the name first,
  * coordinates via Web Locks to refuse while an owner is open, succeeds idempotently when absent
  * or in memory-only contexts, and never touches the 0.x `minnowdb/` namespace or unprefixed 0.x
- * IndexedDB databases.
+ * IndexedDB databases. `minnow-core:<name>` is inspected first and deleted only when it holds the
+ * 1.0 layout: a 0.x database that happens to be named `minnow-core:<name>` is refused with
+ * `LegacyDataError`, another layout with `StoreCorruptionError`, before anything is deleted.
  */
 export async function deleteDatabase(
   name: string,

@@ -831,3 +831,132 @@ describe("OPFS refusal precedence: 0.x data, then another version's format, then
     }
   });
 });
+
+describe("a published root requires its log", () => {
+  const DIRECTORY = "minnow-core/db";
+  const HEADER_REGION = 2 * LOG_HEADER_SLOT_BYTES;
+
+  /**
+   * A shim-backed store. `raw` hides `getFile` and `keys` (a trusted storage-kit adapter), so the
+   * pre-fence snapshots see nothing and only the in-lock checks over the handles can refuse.
+   */
+  async function store(raw: boolean) {
+    const shim = new MemoryOpfs();
+    const real = (await (
+      await shim.root.getDirectoryHandle("minnow-core", { create: true })
+    ).getDirectoryHandle("db", { create: true })) as unknown as OpfsDirectoryLike;
+    const directory: OpfsDirectoryLike = raw
+      ? {
+          getFileHandle: async (name, options) => {
+            const handle = await real.getFileHandle(name, options);
+            return { createSyncAccessHandle: () => handle.createSyncAccessHandle() };
+          },
+        }
+      : real;
+    const locks = new SimLocks();
+    const backend = () => createOpfsBackend({ directory, name: "db", locks });
+    const image = () =>
+      ["log", "data", "root-0", "root-1", "epoch"]
+        .map((file) => {
+          const bytes = shim.readFileBytes(`${DIRECTORY}/${file}`);
+          return `${file}:${bytes === undefined ? "-" : Buffer.from(bytes).toString("hex")}`;
+        })
+        .join(" ");
+    return { shim, backend, image };
+  }
+
+  /** The engine's order: reset the log, write data, publish; then commit frames to the log. */
+  async function populate(
+    backend: () => ReturnType<typeof createOpfsBackend>,
+    stage: "wal-before-checkpoint" | "after-recycle",
+  ): Promise<void> {
+    const opfs = backend();
+    const lease = await opfs.acquire({ timeoutMs: 2_000 });
+    const session = await opfs.open(lease);
+    await session.resetLog();
+    await session.writeData(0, new Uint8Array([1, 2, 3]));
+    await session.publish(new Uint8Array([4, 5, 6]));
+    // Committed rows live only in the log until a checkpoint covers them.
+    await session.appendLog(new Uint8Array(300).fill(7));
+    await session.writeLogHeader(0, new Uint8Array(52).fill(9));
+    await session.flushLog();
+    if (stage === "after-recycle") {
+      // A checkpoint root covers the log, then the log is recycled to its empty header region.
+      await session.publish(new Uint8Array([4, 5, 6, 7]));
+      await session.resetLog();
+    }
+    await session.close();
+    await lease.release();
+  }
+
+  for (const raw of [false, true])
+    for (const stage of ["wal-before-checkpoint", "after-recycle"] as const)
+      for (const damage of ["removed", "zero-length", "short header region"] as const)
+        it(`refuses a ${damage} log ${stage} (${raw ? "in-lock handles" : "pre-fence snapshots"}) without creating it or advancing the epoch`, async () => {
+          const { shim, backend, image } = await store(raw);
+          await populate(backend, stage);
+          const path = `${DIRECTORY}/log`;
+          const log = shim.readFileBytes(path);
+          expect(log?.length).toBeGreaterThanOrEqual(HEADER_REGION);
+          if (damage === "removed")
+            await (
+              await (await shim.root.getDirectoryHandle("minnow-core")).getDirectoryHandle("db")
+            ).removeEntry("log");
+          else
+            shim.writeFileBytes(
+              path,
+              (log ?? new Uint8Array()).slice(0, damage === "zero-length" ? 0 : HEADER_REGION - 1),
+            );
+          const before = image();
+          const opener = backend();
+          await expect(opener.acquire({ timeoutMs: 2_000 })).rejects.toThrow(
+            expect.objectContaining({
+              name: "StoreCorruptionError",
+              message: expect.stringMatching(
+                damage === "removed" ? /log file is missing/u : /less than its 1024-byte header/u,
+              ) as string,
+            }),
+          );
+          // Nothing was created, extended, or fenced: the epoch did not advance.
+          expect(image()).toBe(before);
+          if (damage === "removed") expect(shim.readFileBytes(path)).toBeUndefined();
+          // Restoring the log opens the store again, with its root.
+          shim.writeFileBytes(path, log ?? new Uint8Array());
+          const lease = await opener.acquire({ timeoutMs: 2_000 });
+          const session = await opener.open(lease);
+          expect(await session.readRoot()).toEqual(
+            new Uint8Array(stage === "after-recycle" ? [4, 5, 6, 7] : [4, 5, 6]),
+          );
+          await session.close();
+          await lease.release();
+        });
+
+  it("creates the log's header region before a storage caller's first root", async () => {
+    const { shim, backend } = await store(false);
+    const opfs = backend();
+    const lease = await opfs.acquire({ timeoutMs: 2_000 });
+    const session = await opfs.open(lease);
+    // No resetLog: publication itself makes the root's log durable first.
+    await session.publish(new Uint8Array([1]));
+    expect(shim.readFileBytes(`${DIRECTORY}/log`)).toEqual(new Uint8Array(HEADER_REGION));
+    await session.close();
+    await lease.release();
+    const reopened = backend();
+    const again = await reopened.acquire({ timeoutMs: 2_000 });
+    expect(await (await reopened.open(again)).readRoot()).toEqual(new Uint8Array([1]));
+    await again.release();
+  });
+
+  it("still opens a store without a root whose log is missing (a fresh or torn-first store)", async () => {
+    const { shim, backend } = await store(false);
+    const opfs = backend();
+    const lease = await opfs.acquire({ timeoutMs: 2_000 });
+    await lease.release();
+    await (
+      await (await shim.root.getDirectoryHandle("minnow-core")).getDirectoryHandle("db")
+    ).removeEntry("log");
+    const again = await backend().acquire({ timeoutMs: 2_000 });
+    await again.release();
+    expect(shim.readFileBytes(`${DIRECTORY}/log`)).toEqual(new Uint8Array());
+  });
+});

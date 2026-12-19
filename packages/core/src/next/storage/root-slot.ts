@@ -29,6 +29,7 @@ import {
   requireHeader,
 } from "../durable-format.js";
 import { StoreCorruptionError } from "./contract.js";
+import { inspectEvery } from "./durable-header.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 
 const MAGIC = DURABLE_FORMATS.rootSlot.magic; // "MNRT"
@@ -83,6 +84,24 @@ export function decodeRootSlot(bytes: Uint8Array | null, borrow = false): RootSl
 }
 
 /**
+ * The minimum-writer capability (the stored format version the upgrade chain tracks) of the
+ * current root among two slots, or null when neither slot holds a root. Same refusals as
+ * `chooseRoot`; reads nothing beyond the slots' already-validated header.
+ */
+export function currentRootWriterVersion(
+  first: Uint8Array | null,
+  second: Uint8Array | null,
+  rejectSingleCorrupt = false,
+): number | null {
+  const chosen = chooseRoot(first, second, true, rejectSingleCorrupt);
+  if (chosen.current === null) return null;
+  // `nextSlot` overwrites the previous root: the current root is the other slot.
+  const bytes = chosen.nextSlot === 1 ? first : second;
+  if (bytes === null) return null;
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(20, true);
+}
+
+/**
  * The current root of two slots, the previous one (the other slot, when valid and older), and which
  * slot the next publish must overwrite (the previous root's).
  *
@@ -101,8 +120,12 @@ export function chooseRoot(
   readonly nextSlot: 0 | 1;
   readonly nextSequence: number;
 } {
-  const a = decodeRootSlot(first, borrow);
-  const b = decodeRootSlot(second, borrow);
+  // Both slots are inspected before either failure is chosen: a newer format in one slot is
+  // `DurableFormatError` even when the other slot is damaged, in either slot order.
+  const [a = null, b = null] = inspectEvery([
+    () => decodeRootSlot(first, borrow),
+    () => decodeRootSlot(second, borrow),
+  ]);
   if (a !== null && (b === null || a.sequence > b.sequence))
     return { current: a, previous: b, nextSlot: 1, nextSequence: a.sequence + 1 };
   if (b !== null)
