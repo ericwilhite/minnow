@@ -2965,22 +2965,27 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
                     const permanent = runtime.governor.permanentBytes ?? 0;
+                    const slack = runtime.growthSlackFor(grant);
                     const ordinaryUsable = Math.max(
                       0,
-                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
+                      runtime.governor.capBytes - runtime.governor.reserveBytes - permanent - slack,
                     );
                     const maxProgress =
                       grant instanceof ReservedGrant && !grant.bounded
                         ? (grant.progress?.capacity ?? 0)
                         : 0;
+                    // A single growth step can reach ordinaryUsable via reclaimRoom/grow(), plus
+                    // maxProgress via grant.borrow() only when the shortfall fits in maxProgress.
+                    const effectiveProgress = borrowBytes <= maxProgress ? maxProgress : 0;
                     const grantCap = Math.min(
                       Math.max(0, runtime.governor.capBytes - permanent),
-                      ordinaryUsable + maxProgress,
+                      ordinaryUsable + effectiveProgress,
                     );
                     const ownQueryHeld = runtime.ownHeldBytes;
                     const otherWork =
                       runtime.governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
                       Math.max(0, runtime.governor.usedBytes - permanent - ownQueryHeld);
+                    const evictableCache = runtime.governor.evictableCacheBytes ?? 0;
                     const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
                     const physicalFree = Math.max(
                       0,
@@ -2990,15 +2995,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       0,
                       runtime.governor.capBytes -
                         runtime.governor.reserveBytes -
-                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
+                        (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)) -
+                        slack,
                     );
-                    const available = Math.min(physicalFree, ordinaryFree + maxProgress);
+                    const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
                     if (
+                      (grant instanceof ReservedGrant && grant.bounded) ||
                       ownNeed > grantCap ||
                       ownStatementNeed > grantCap ||
-                      otherWork === 0 ||
-                      available >= borrowBytes ||
-                      available + otherWork < borrowBytes
+                      (otherWork === 0 && evictableCache === 0) ||
+                      available + evictableCache + otherWork < borrowBytes
                     ) {
                       throw deterministicAdmissionError(
                         "projection expression",

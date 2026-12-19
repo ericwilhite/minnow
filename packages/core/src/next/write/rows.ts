@@ -78,40 +78,26 @@ export function readRows(
 export class KnownReadBytes {
   readonly #bytes = new Map<string, number>();
   readonly #byColumn = new Map<number, number>();
-  readonly #durable = new Map<string, number>();
   #total = 0;
 
-  /**
-   * The smallest positive durable segment read recorded so far. Because `sources` keeps every
-   * finished segment's gathered vector until all segments complete, whichever durable segment
-   * finishes last holds its `ChunkReader` loaded bytes alongside all segments' gathered vectors
-   * simultaneously (`total + minDurable`).
-   */
-  #minDurable(): number {
-    let min = Number.POSITIVE_INFINITY;
-    for (const bytes of this.#durable.values()) if (bytes > 0 && bytes < min) min = bytes;
-    return min === Number.POSITIVE_INFINITY ? 0 : min;
-  }
-
-  /** The lower-bound peak bytes held simultaneously by the row read. */
+  /** The strict lower-bound peak bytes held simultaneously by the row read. */
   get total(): number {
-    return this.#total + this.#minDurable();
+    return this.#total;
   }
 
   /**
-   * The lower-bound peak bytes for an UPDATE whose `doubledColumnIds` keep their old values in
-   * the staged new rows: during `readRows` it holds `total` (`#total + minDurable`), and during
-   * `#update` it holds both the read output vector and the staged new memtable copy simultaneously.
+   * The strict lower-bound peak bytes for an UPDATE whose `doubledColumnIds` keep their old values
+   * in the staged new rows: during `#update` it holds both the read output vector and the staged
+   * new memtable copy simultaneously.
    */
   totalFor(doubledColumnIds: ReadonlySet<number>): number {
     let doubled = this.#total;
     for (const columnId of doubledColumnIds) doubled += this.#byColumn.get(columnId) ?? 0;
-    return Math.max(this.total, doubled);
+    return doubled;
   }
 
-  record(group: number, columnId: number, bytes: number, durable = false): void {
+  record(group: number, columnId: number, bytes: number): void {
     const key = `${String(group)}:${String(columnId)}`;
-    if (durable && bytes > (this.#durable.get(key) ?? 0)) this.#durable.set(key, bytes);
     const before = this.#bytes.get(key) ?? 0;
     if (bytes <= before) return;
     const delta = bytes - before;
@@ -568,7 +554,6 @@ async function readGroupRows(
         segmentIndex,
         column.id,
         wholePagesLargeBytes(reader.directory.pages, positions),
-        true,
       );
       await reader.load(reader.pagesForRows(positions));
       // Out-of-line values decode only once loaded.

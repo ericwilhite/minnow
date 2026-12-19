@@ -410,6 +410,8 @@ export class LiveRuntime {
         governor.registerPermanent?.(
           () => (this.#closed ? 0 : LIVE_RUNTIME_BASE_BYTES + CHANGE_LISTENER_BYTES),
           "live runtime",
+          undefined,
+          { bytes: () => (this.#closed ? 0 : CHANGE_LISTENER_BYTES) },
         ) ?? null;
     } catch (error) {
       if (this.#used > 0) this.#free(this.#used);

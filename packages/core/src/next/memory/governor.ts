@@ -327,6 +327,7 @@ export interface MemoryGovernor {
    */
   readonly permanentBytes?: number;
   readonly loanedBytes?: number;
+  readonly evictableCacheBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
   otherWorkHeldBytes?(holdings: WaitingHoldings): number;
   admit(options: AdmitOptions): Promise<Grant>;
@@ -340,7 +341,15 @@ export interface MemoryGovernor {
    * registrations change. `label` names the holding in a stall report. Returns the
    * unregistration. Optional for wrapping governors.
    */
-  registerPermanent?(bytes: () => number, label?: string, grant?: Grant): () => void;
+  registerPermanent?(
+    bytes: () => number,
+    label?: string,
+    grant?: Grant,
+    grantHoldings?: {
+      readonly grants?: readonly Grant[];
+      readonly bytes: () => number;
+    },
+  ): () => void;
   /**
    * Whether nothing this governor knows of could still free memory for the request queued with
    * `holdings` (that very callback) beside what it keeps: no queued maintenance or loan, no
@@ -2364,22 +2373,39 @@ export class Governor implements MemoryGovernor {
     label = "owner lifetime holdings",
     /** The grant that holds it, when one does (`quiescentBeside` leaves it out). */
     grant?: Grant,
+    /**
+     * Optional breakdown for lifetime bytes held inside shared grants outside `#permanentGrants`
+     * (e.g. the write path's accounts) so `otherWorkHeldBytes` does not count them as releasable
+     * concurrent work.
+     */
+    grantHoldings?: {
+      readonly grants?: readonly Grant[];
+      readonly bytes: () => number;
+    },
   ): () => void {
     this.assertMutable();
     this.#permanent.set(bytes, label);
     const held = grant instanceof GrantImpl && grant.governor === this ? grant : null;
     if (held !== null) this.#permanentGrants.add(held);
+    if (grantHoldings !== undefined) this.#permanentGrantHoldings.set(bytes, grantHoldings);
     this.#drain();
     return () => {
       this.assertMutable();
       this.#permanent.delete(bytes);
       if (held !== null) this.#permanentGrants.delete(held);
+      this.#permanentGrantHoldings.delete(bytes);
       this.#drain();
     };
   }
 
   /** Grants that hold a registered lifetime holding (`registerPermanent`'s `grant`). */
   readonly #permanentGrants = new Set<GrantImpl>();
+
+  /** Shared-grant lifetime holdings subtracted by `otherWorkHeldBytes`. */
+  readonly #permanentGrantHoldings = new Map<
+    () => number,
+    { readonly grants?: readonly Grant[]; readonly bytes: () => number }
+  >();
 
   /** Work parked on an outside caller (`waitForCaller`): each registration's holdings. */
   readonly #callerWaits = new Set<() => CallerHoldings>();
@@ -2539,12 +2565,13 @@ export class Governor implements MemoryGovernor {
   /**
    * Bytes held by work outside `holdings` that closing or finishing other statements, live queries,
    * or open cursors could release: other non-permanent grants (including parked cursors), plus
-   * cache-pinned bytes (live queries). Excludes lifetime holdings (`#permanentGrants`) and
-   * `holdings`'s own grants (and lent writer grants).
+   * cache-pinned bytes (live queries). Excludes lifetime holdings (`#permanentGrants` and
+   * shared-grant lifetime portions registered via `registerPermanent`) and `holdings`'s own grants
+   * (and lent writer grants).
    */
   otherWorkHeldBytes(holdings: WaitingHoldings): number {
     const keeps = new Set<Grant>([...holdings.grants, ...(holdings.lent?.grants ?? [])]);
-    let total = this.pinnedCacheBytes;
+    let grantsTotal = 0;
     for (const grant of this.#grants) {
       if (
         !grant.closed &&
@@ -2552,8 +2579,49 @@ export class Governor implements MemoryGovernor {
         !keeps.has(grant) &&
         !this.#permanentGrants.has(grant)
       ) {
-        total += grant.held;
+        grantsTotal += grant.held;
       }
+    }
+    let permanentInOtherGrants = 0;
+    for (const entry of this.#permanentGrantHoldings.values()) {
+      const permanentBytes = Math.max(0, entry.bytes());
+      if (permanentBytes === 0) continue;
+      if (entry.grants === undefined) {
+        if (holdings.lent === undefined && grantsTotal > 0) {
+          permanentInOtherGrants += permanentBytes;
+        }
+        continue;
+      }
+      let included = 0;
+      for (const grant of entry.grants) {
+        if (
+          grant instanceof GrantImpl &&
+          grant.governor === this &&
+          !grant.closed &&
+          grant.held > 0 &&
+          !keeps.has(grant) &&
+          !this.#permanentGrants.has(grant)
+        ) {
+          included += grant.held;
+        }
+      }
+      if (included > 0) permanentInOtherGrants += Math.min(included, permanentBytes);
+    }
+    return this.pinnedCacheBytes + Math.max(0, grantsTotal - permanentInOtherGrants);
+  }
+
+  /** Evictable bytes currently held across all registered caches. */
+  get evictableCacheBytes(): number {
+    let total = 0;
+    for (const cache of this.#caches) {
+      const held = this.#cacheHeld.get(cache) ?? 0;
+      let evictable: number;
+      try {
+        evictable = cache.evictableBytes;
+      } catch {
+        evictable = 0;
+      }
+      total += Math.min(held, Math.max(0, Number.isFinite(evictable) ? evictable : 0));
     }
     return total;
   }

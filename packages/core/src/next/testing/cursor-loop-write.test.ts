@@ -1000,10 +1000,11 @@ it("un-awaited multi-statement text in autocommit does not falsely hold session 
   expect(await v3(db)).toBe(1);
 });
 
-it("terminal abort followed by ROLLBACK without cursor.close() releases owner frame records", async () => {
-  // Astra P2 @ 7d70d4d41: aborting a streaming transaction cursor, awaiting its terminal error,
-  // and issuing ROLLBACK without explicitly calling cursor.close() leaked stream.posted records
-  // (16 -> 32 -> 48 -> 64 -> 80) when liveness was held.
+it("terminal abort followed by ROLLBACK without draining or cursor.close() releases owner frame records", async () => {
+  // Astra P2 @ 7d70d4d41 & Fable P3-A @ ac8d5b7e3: aborting a streaming transaction cursor while
+  // unread frames sit in the owner's window, never calling iter.next() again to drain them, and
+  // issuing ROLLBACK without cursor.close() leaked stream.posted records (16 -> 32 -> 48 -> 64 -> 80)
+  // when liveness was held.
   const { db, owner, port } = await setup();
   const shared = (db as unknown as { shared: { cursors: Set<unknown> } }).shared;
   port.postMessage({ t: "liveness", held: true });
@@ -1014,17 +1015,22 @@ it("terminal abort followed by ROLLBACK without cursor.close() releases owner fr
     const cursor = db.cursor(SELECT, [], { frameRows: 1000, signal: controller.signal });
     const iter = cursor[Symbol.asyncIterator]();
     expect((await iter.next()).done).toBe(false);
+    // Wait until unread frames are buffered in the owner's posted window before aborting.
+    const fillDeadline = performance.now() + 2_000;
+    while (owner.server.stats.outstandingFrames === 0 && performance.now() < fillDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(owner.server.stats.outstandingFrames, `buffered iteration ${String(i)}`).toBeGreaterThan(
+      0,
+    );
     controller.abort();
-    let terminal: unknown = null;
-    try {
-      while (!(await iter.next()).done) {
-        /* drain until abort error */
-      }
-    } catch (error) {
-      terminal = error;
+    // Do NOT drain iter.next() here — wait for the aborted transaction to reach 25P02 directly.
+    let failed: unknown = undefined;
+    const abortDeadline = performance.now() + 5_000;
+    while (performance.now() < abortDeadline) {
+      failed = await db.execute("SELECT 1").catch((error: unknown) => error);
+      if ((failed as { sqlState?: string } | undefined)?.sqlState === "25P02") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    expect(terminal).toBeDefined();
-    const failed = await db.execute("SELECT 1").catch((error: unknown) => error);
     expect(failed).toMatchObject({ sqlState: "25P02" });
     await db.execute("ROLLBACK");
     const deadline = performance.now() + 2_000;
@@ -1032,6 +1038,16 @@ it("terminal abort followed by ROLLBACK without cursor.close() releases owner fr
       await new Promise((resolve) => setTimeout(resolve, 10));
     expect(owner.server.stats.outstandingFrames, `iteration ${String(i)}`).toBe(0);
     expect(shared.cursors.size, `wrappers iteration ${String(i)}`).toBe(0);
+    // Calling iter.next() after abort observes AbortError without leaving any frame records behind.
+    let terminal: unknown = undefined;
+    try {
+      await iter.next();
+    } catch (error) {
+      terminal = error;
+    }
+    expect(terminal).toBeDefined();
+    expect((terminal as { name?: string }).name).toBe("AbortError");
+    expect(owner.server.stats.outstandingFrames, `post-next iteration ${String(i)}`).toBe(0);
   }
   expect(await v7(db)).toBe(0);
   await sessionClean(db, "after terminal abort + ROLLBACK without close()");

@@ -9,6 +9,7 @@ import type {
   Loan,
   MemoryGovernor,
   NativeGrantGroupOptions,
+  WaitingHoldings,
 } from "../memory/governor.js";
 import { GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -27,7 +28,17 @@ function size(n: number): number {
   return n;
 }
 export interface PrepaidQueryScope {
-  readonly governor: Pick<MemoryGovernor, "capBytes" | "reserveBytes" | "usedBytes" | "peakBytes">;
+  readonly governor: Pick<
+    MemoryGovernor,
+    | "capBytes"
+    | "reserveBytes"
+    | "usedBytes"
+    | "peakBytes"
+    | "permanentBytes"
+    | "loanedBytes"
+    | "evictableCacheBytes"
+    | "otherWorkHeldBytes"
+  >;
   readonly source: Grant;
   readonly metadata: ByteCharge;
   readonly signal: AbortSignal;
@@ -75,6 +86,18 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
   }
   get peakBytes() {
     return this.scope.governor.peakBytes;
+  }
+  get permanentBytes() {
+    return this.scope.governor.permanentBytes ?? 0;
+  }
+  get loanedBytes() {
+    return this.scope.governor.loanedBytes ?? 0;
+  }
+  get evictableCacheBytes() {
+    return this.scope.governor.evictableCacheBytes ?? 0;
+  }
+  otherWorkHeldBytes(holdings: WaitingHoldings) {
+    return this.scope.governor.otherWorkHeldBytes?.(holdings) ?? 0;
   }
   #check(signal?: AbortSignal) {
     // The link's sources themselves first (next/signals.ts: its listener can be kept from running).

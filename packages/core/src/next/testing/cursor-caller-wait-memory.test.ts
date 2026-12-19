@@ -599,83 +599,326 @@ describe.each([
   },
 );
 
-describe("overwritten large-column UPDATE and DELETE boundary beside a live query", () => {
-  // Astra P2 @ 7d70d4d41: 44 x 5 MiB UPDATE SET body = NULL / DELETE fails deterministically on
-  // an idle database (output + last durable segment reader buffer exceeds admits), so it must also
-  // report overCap: true beside a live query, while 43 x 5 MiB stays transient and succeeds idle.
+describe("large-column UPDATE and DELETE size sweep beside live queries and cursors", () => {
+  // KnownReadBytes.total must stay a strict lower bound across all segment counts and row widths:
+  // every statement that succeeds once contention closes must report overCap: false (retryable)
+  // beside live queries or parked cursors, while statements whose known working set exceeds the
+  // usable cap report overCap: true both beside contention and idle.
   it.each([
-    { rows: 44, sql: "UPDATE t SET body = NULL", parameter: 1 * MiB, fits: false },
-    { rows: 44, sql: "UPDATE t SET body = NULL", parameter: 5 * MiB, fits: false },
-    { rows: 44, sql: "DELETE FROM t", parameter: 5 * MiB, fits: false },
-    { rows: 43, sql: "UPDATE t SET body = NULL", parameter: 5 * MiB, fits: true },
-  ])(
-    "$sql over $rows x 5 MiB beside $parameter-byte live query (fits: $fits)",
-    async ({ rows, sql, parameter, fits }) => {
-      Governor.stallAfterMs = null;
-      const opened = await productionOwner();
-      try {
-        await fillWide(opened.db, rows);
-        const store = opened.db.liveQuery("SELECT length($1) AS l", [
-          "x".repeat(parameter),
-        ] as never);
+    {
+      label: "10 x 21 MiB @ 256 MiB UPDATE SET body = NULL",
+      cap: undefined,
+      rowSizes: Array<number>(10).fill(21 * MiB),
+      sql: "UPDATE t SET body = NULL",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: true,
+    },
+    {
+      label: "10 x 21 MiB @ 256 MiB DELETE",
+      cap: undefined,
+      rowSizes: Array<number>(10).fill(21 * MiB),
+      sql: "DELETE FROM t",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: true,
+    },
+    {
+      label: "4 x 50 MiB @ 256 MiB UPDATE SET body = NULL beside 3 live queries",
+      cap: undefined,
+      rowSizes: Array<number>(4).fill(50 * MiB),
+      sql: "UPDATE t SET body = NULL",
+      liveCount: 3,
+      liveBytes: 5 * MiB,
+      fits: true,
+    },
+    {
+      label: "43 x 5 MiB + 1 x 3 MiB @ 256 MiB UPDATE SET body = NULL",
+      cap: undefined,
+      rowSizes: [...Array<number>(43).fill(5 * MiB), 3 * MiB],
+      sql: "UPDATE t SET body = NULL",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: true,
+    },
+    {
+      label: "45 x 5 MiB @ 256 MiB UPDATE SET body = NULL",
+      cap: undefined,
+      rowSizes: Array<number>(45).fill(5 * MiB),
+      sql: "UPDATE t SET body = NULL",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: false,
+    },
+    {
+      label: "45 x 5 MiB @ 256 MiB DELETE",
+      cap: undefined,
+      rowSizes: Array<number>(45).fill(5 * MiB),
+      sql: "DELETE FROM t",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: false,
+    },
+    {
+      label: "44 x 5 MiB @ 256 MiB UPDATE SET n = n + 1 (unchanged large column doubled)",
+      cap: undefined,
+      rowSizes: Array<number>(44).fill(5 * MiB),
+      sql: "UPDATE t SET n = n + 1",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: false,
+    },
+  ])("$label (fits: $fits)", async ({ cap, rowSizes, sql, liveCount, liveBytes, fits }) => {
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(cap);
+    try {
+      await opened.db.migrate(schema([t]));
+      for (let i = 0; i < rowSizes.length; i++) {
+        const size = rowSizes[i] ?? 0;
+        await opened.db.insert("t", [{ id: i + 1, n: 0, body: String(i % 10).repeat(size) }]);
+      }
+      const stores: Array<{ close(): Promise<void> }> = [];
+      for (let k = 0; k < liveCount; k++) {
+        const client = (await opened.connect()).db;
+        const store = client.liveQuery("SELECT length($1) AS l", ["x".repeat(liveBytes)] as never);
         await new Promise<void>((resolve) => {
           store.subscribe(() => {
             if (store.getSnapshot().status === "ready") resolve();
           });
           if (store.getSnapshot().status === "ready") resolve();
         });
-        let closed = false;
-        try {
-          const beside = await timed("stmt beside", opened.db.execute(sql));
-          expect(beside.ms).toBeLessThan(QUICK_MS);
-          expect(beside.error).toMatchObject(fits ? TRANSIENT : DETERMINISTIC);
-          expect(classifyError(beside.error)).toMatchObject({ retryable: fits });
-          await store.close();
-          closed = true;
-          const after = await timed("stmt after", opened.db.execute(sql));
-          if (fits) expect(after.error).toBeNull();
-          else expect(after.error).toMatchObject(DETERMINISTIC);
-        } finally {
-          if (!closed) await store.close();
-        }
-      } finally {
-        await opened.close();
+        stores.push(store);
       }
-    },
-  );
-});
-
-describe("projection expression memory classification", () => {
-  it("reports overCap: true on an idle 64 MiB owner when a projection exceeds usable capacity", async () => {
-    // Astra P2 @ 7d70d4d41: 62 MiB repeat on an idle 64 MiB owner must report overCap: true.
-    Governor.stallAfterMs = null;
-    const opened = await productionOwner(64 * MiB);
-    try {
-      const res = await timed(
-        "62 MiB repeat",
-        opened.db.query("SELECT length(repeat('x', g * 65011712)) FROM generate_series(1,1) AS g"),
-      );
-      expect(res.error).toMatchObject(DETERMINISTIC);
-      expect(classifyError(res.error)).toMatchObject({ retryable: false });
+      let closed = false;
+      try {
+        const beside = await timed("stmt beside", opened.db.execute(sql));
+        expect(beside.ms).toBeLessThan(QUICK_MS);
+        expect(beside.error).toMatchObject(fits ? TRANSIENT : DETERMINISTIC);
+        expect(classifyError(beside.error)).toMatchObject({ retryable: fits });
+        for (const store of stores) await store.close();
+        closed = true;
+        const after = await timed("stmt after", opened.db.execute(sql));
+        if (fits) expect(after.error).toBeNull();
+        else expect(after.error).toMatchObject(DETERMINISTIC);
+      } finally {
+        if (!closed) for (const store of stores) await store.close();
+      }
     } finally {
       await opened.close();
     }
   });
 
-  it("reports overCap: true on an idle 256 MiB owner when JOIN + projection exhausts the cap alone", async () => {
-    // Fable P3-B @ 7d70d4d41: self-held JOIN + repeat on an idle database must not blame other queries.
+  it("1 x 45 MiB reopened at 64 MiB stays transient beside a 5 MiB live query and succeeds after close", async () => {
+    Governor.stallAfterMs = null;
+    const backend = new MemoryBackend();
+    const writer = await openOwner({ backend, memoryLimitBytes: 256 * MiB });
+    {
+      const ch = new MessageChannel();
+      writer.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      await db.migrate(schema([t]));
+      await db.insert("t", [{ id: 1, n: 0, body: "a".repeat(45 * MiB) }]);
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await writer.close();
+    }
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const closers: Array<() => void> = [];
+    const connect = async () => {
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      closers.push(() => {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+      });
+      return new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    };
+    try {
+      const db = await connect();
+      const liveClient = await connect();
+      const store = liveClient.liveQuery("SELECT length($1) AS l", ["x".repeat(5 * MiB)] as never);
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      let closed = false;
+      try {
+        const beside = await timed("1x45 beside", db.execute("UPDATE t SET body = NULL"));
+        expect(beside.error).toMatchObject(TRANSIENT);
+        expect(classifyError(beside.error)).toMatchObject({ retryable: true });
+        await store.close();
+        closed = true;
+        expect(
+          (await timed("1x45 after", db.execute("UPDATE t SET body = NULL"))).error,
+        ).toBeNull();
+      } finally {
+        if (!closed) await store.close();
+      }
+    } finally {
+      for (const close of closers) close();
+      await owner.close();
+    }
+  });
+
+  it("10 x 21 MiB UPDATE SET body = NULL inside a same-client cursor loop is transient and succeeds after the loop", async () => {
+    // Fable T5: #admitBeside must classify no-progress refusals beside parked cursors as transient
+    // (overCap: false) when closing the cursor can free enough memory, matching agents.mdx.
     Governor.stallAfterMs = null;
     const opened = await productionOwner();
     try {
-      await fillWide(opened.db, 40);
-      const res = await timed(
-        "JOIN + repeat",
+      await opened.db.migrate(schema([t]));
+      for (let id = 1; id <= 10; id++)
+        await opened.db.insert("t", [{ id, n: 0, body: String(id % 10).repeat(21 * MiB) }]);
+      let inside: { readonly error: unknown; readonly ms: number } | null = null;
+      let frames = 0;
+      for await (const frame of opened.db.cursor("SELECT id, body FROM t", [], { frameRows: 1 })) {
+        void frame;
+        if (++frames === 1) {
+          inside = await timed("inside cursor", opened.db.execute("UPDATE t SET body = NULL"));
+        }
+      }
+      expect(frames).toBe(10);
+      expect(inside?.error).toMatchObject(TRANSIENT);
+      expect(classifyError(inside?.error)).toMatchObject({ retryable: true });
+      expect(
+        (await timed("after cursor", opened.db.execute("UPDATE t SET body = NULL"))).error,
+      ).toBeNull();
+    } finally {
+      await opened.close();
+    }
+  });
+});
+
+describe("projection expression memory classification and warm-cache eviction", () => {
+  it("reports zero idle otherWork and classifies the 52..62 MiB band cleanly on an idle 64 MiB owner", async () => {
+    // Astra P2 #1 / Neon P2 #1 / Fable P3-B: PreparationGovernor forwards permanentBytes,
+    // loanedBytes, evictableCacheBytes, and otherWorkHeldBytes, and Governor.otherWorkHeldBytes
+    // excludes shared-grant lifetime bytes so idle refusals across 52.5..62 MiB are overCap: true.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      const ok = await timed(
+        "52 MiB repeat",
         opened.db.query(
-          "SELECT max(length(repeat(a.body, 6))) FROM t a JOIN t b ON a.body = b.body",
+          `SELECT length(repeat('x', g * ${String(52 * MiB)})) FROM generate_series(1,1) AS g`,
         ),
       );
-      expect(res.error).toMatchObject(DETERMINISTIC);
-      expect(classifyError(res.error)).toMatchObject({ retryable: false });
+      expect(ok.error).toBeNull();
+
+      for (const mib of [52.5, 53, 54, 55, 62]) {
+        const res = await timed(
+          `${String(mib)} MiB repeat`,
+          opened.db.query(
+            `SELECT length(repeat('x', g * ${String(Math.round(mib * MiB))})) FROM generate_series(1,1) AS g`,
+          ),
+        );
+        expect(res.error, `${String(mib)} MiB`).toMatchObject(DETERMINISTIC);
+        expect(classifyError(res.error), `${String(mib)} MiB`).toMatchObject({ retryable: false });
+      }
+      // After over-cap projections have reclaimed all idle write-path forecasts, an idle owner
+      // holds zero bytes of "other work" (only registered lifetime holdings remain).
+      expect(opened.governor.otherWorkHeldBytes({ grants: [] })).toBe(0);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("reports overCap: true on an idle 64 MiB owner with a 20 x 1 MiB table for repeat(body, 25/30/40)", async () => {
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner(64 * MiB);
+    try {
+      await opened.db.migrate(schema([t]));
+      for (let id = 1; id <= 20; id++)
+        await opened.db.insert("t", [{ id, n: 0, body: "a".repeat(1 * MiB) }]);
+      for (const k of [25, 30, 40]) {
+        const res = await timed(
+          `repeat(body, ${String(k)})`,
+          opened.db.query(`SELECT length(repeat(body, ${String(k)})) FROM t`),
+        );
+        expect(res.error, `k=${String(k)}`).toMatchObject(DETERMINISTIC);
+        expect(classifyError(res.error), `k=${String(k)}`).toMatchObject({ retryable: false });
+      }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("reports overCap: false under real parked-cursor contention and evicts warm block cache on repeat scans", async () => {
+    // Fable P2-A & warm-cache #growthRoom fix: real cursor contention over 24 x 5 MiB must report
+    // overCap: false (retryable) and succeed once the cursors close; warm block cache must be
+    // evicted on repeat(body, 4) and repeat(body, 12) instead of blocking optional growth.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      await fillWide(opened.db, 24);
+      // Warm-cache eviction across repeat runs (k = 4 and k = 12 both fit on an idle 256 MiB owner).
+      for (const k of [4, 12]) {
+        for (let round = 0; round < 2; round++) {
+          const res = await timed(
+            `repeat(body, ${String(k)}) round ${String(round)}`,
+            opened.db.query(`SELECT max(length(repeat(body, ${String(k)}))) FROM t`),
+          );
+          expect(res.error, `k=${String(k)} r=${String(round)}`).toBeNull();
+        }
+      }
+      // Park three cursors (~150 MiB held) so a 60 MiB projection (repeat(body, 12)) cannot fit
+      // beside them, yet fits once they close: must be refused transient (overCap: false).
+      const sql = "SELECT max(length(repeat(body, 12))) FROM t";
+      const cursors: Array<ReturnType<Db["cursor"]>> = [];
+      for (let i = 0; i < 3; i++) {
+        const client = (await opened.connect()).db;
+        const cur = client.cursor("SELECT id, body FROM t", [], { frameRows: 1 });
+        await cur[Symbol.asyncIterator]().next();
+        cursors.push(cur);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      let closed = false;
+      try {
+        const beside = await timed("beside 3 cursors", opened.db.query(sql));
+        expect(beside.error).toMatchObject(TRANSIENT);
+        expect(classifyError(beside.error)).toMatchObject({ retryable: true });
+        for (const cur of cursors) await cur.close();
+        closed = true;
+        expect((await timed("idle after", opened.db.query(sql))).error).toBeNull();
+      } finally {
+        if (!closed) for (const cur of cursors) await cur.close();
+      }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("reports overCap: true on an idle 256 MiB owner for multi-column 4 x 55 MiB and JOIN + repeat", async () => {
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      const n = String(55 * MiB);
+      const multi = await timed(
+        "4 x 55 MiB",
+        opened.db.query(
+          `SELECT length(repeat('x', g * ${n})) AS a, length(repeat('y', g * ${n})) AS b, length(repeat('z', g * ${n})) AS c, length(repeat('w', g * ${n})) AS d FROM generate_series(1,1) AS g`,
+        ),
+      );
+      expect(multi.error).toMatchObject(DETERMINISTIC);
+      expect(classifyError(multi.error)).toMatchObject({ retryable: false });
+
+      await fillWide(opened.db, 20);
+      const join = await timed(
+        "JOIN + repeat",
+        opened.db.query(
+          "SELECT max(length(repeat(a.body, 11)) + length(repeat(b.body, 11)) + length(repeat(a.body, 11)) + length(repeat(b.body, 11))) FROM t a JOIN t b ON a.id = b.id",
+        ),
+      );
+      expect(join.error).toMatchObject(DETERMINISTIC);
+      expect(classifyError(join.error)).toMatchObject({ retryable: false });
     } finally {
       await opened.close();
     }

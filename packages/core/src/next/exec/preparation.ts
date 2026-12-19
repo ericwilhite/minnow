@@ -119,6 +119,18 @@ export class PreparationGovernor implements MemoryGovernor {
   get peakBytes(): number {
     return this.governor.peakBytes;
   }
+  get permanentBytes(): number {
+    return this.governor.permanentBytes;
+  }
+  get loanedBytes(): number {
+    return this.governor.loanedBytes;
+  }
+  get evictableCacheBytes(): number {
+    return this.governor.evictableCacheBytes;
+  }
+  otherWorkHeldBytes(holdings: WaitingHoldings): number {
+    return this.governor.otherWorkHeldBytes(holdings);
+  }
   /** Bytes currently held in this attempt's preparation credit (available to fund fixed buffers). */
   get preparationCreditBytes(): number {
     return this.#credit?.held ?? 0;

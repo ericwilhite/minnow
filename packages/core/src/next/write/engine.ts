@@ -1591,8 +1591,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // holdings (scratch control) are registered by the owner, never counted twice here.
       const ready = engine;
       engine.#unregisterLifetime =
-        input.governor.registerPermanent?.(() => ready.#lifetimeBytes(), "write path lifetime") ??
-        null;
+        input.governor.registerPermanent?.(
+          () => ready.#lifetimeBytes(),
+          "write path lifetime",
+          undefined,
+          { grants: credits.grants(), bytes: () => ready.#lifetimeInGrants() },
+        ) ?? null;
       if (input.deferInitialMaintenance !== true) engine.startInitialMaintenance();
       return engine;
     } catch (error) {
@@ -4373,9 +4377,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * publication settles them), pooled arenas (reclaim clears them), memtable content (the idle
    * spill flushes it), or anything a statement, commit, flush or merge holds while it runs. */
   #lifetimeBytes(): number {
+    return FIXED_CACHE_BYTES + this.#space.stats.permanentBytes + this.#lifetimeInGrants();
+  }
+
+  /** The part of `#lifetimeBytes` charged inside `this.#credits.grants()` (outside caches). */
+  #lifetimeInGrants(): number {
     return (
-      FIXED_CACHE_BYTES +
-      this.#space.stats.permanentBytes +
       this.#metadataLifetimeBytes() +
       this.#rowsLifetimeBytes() +
       this.#marksLifetimeBytes() +
@@ -5439,16 +5446,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       if (++quiet < QUIET_TICKS) return;
       clearInterval(timer);
-      // Deterministic: the governor's order already counted the open live queries' records as
-      // staying (`EvictableCache.pinnedBytes`) when it sized this ask, so they never explain what
-      // is missing here; something no figure names holds it, and whether the statement could
-      // ever fit is unknown. (A wait only those records block is refused by the order itself,
-      // transient: `Governor.#breakKnots`.)
+      const free = this.governorFree();
+      const otherWork = governor.otherWorkHeldBytes?.(holdings()) ?? 0;
+      if (otherWork > 0 && free + otherWork >= bytes) {
+        // Parked cursors or open live queries hold enough non-permanent memory to satisfy this
+        // wait once they finish or close: transient (`overCap: false`), matching agents.mdx.
+        stop.abort(
+          new MemoryAdmissionError(
+            label,
+            bytes,
+            free,
+            "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+          ),
+        );
+        return;
+      }
+      // Deterministic: nothing running or parked beside this statement can free enough memory to
+      // cover this ask (`otherWork === 0` or `free + otherWork < bytes`).
       stop.abort(
         deterministicAdmissionError(
           label,
           bytes,
-          this.governorFree(),
+          free,
           "needs memory that nothing running beside it will free: plan smaller batches",
         ),
       );

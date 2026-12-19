@@ -505,6 +505,12 @@ export class QueryRuntime {
   projectionAvailable(grant: Grant): number {
     return Math.max(0, grant.held - grant.allocated - grant.loaned) + this.#growthRoom();
   }
+  /** Optional-growth slack held back from `grant` by this statement's plan (0 for fixed grants). */
+  growthSlackFor(grant: Grant): number {
+    if (this.#growthSlack <= 0) return 0;
+    const target = grant instanceof ReservedGrant ? grant.extra : grant;
+    return target.label.endsWith("/growth") ? this.#growthSlack : 0;
+  }
   /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the
    * choice of spilling alternatives. The whole cap, except where the governor says less is
@@ -520,7 +526,8 @@ export class QueryRuntime {
       0,
       this.governor.capBytes -
         this.governor.reserveBytes -
-        this.governor.usedBytes -
+        this.governor.usedBytes +
+        (this.governor.evictableCacheBytes ?? 0) -
         this.#growthSlack,
     );
   }
