@@ -262,6 +262,7 @@ class DeferredStream implements ResultStream {
   #failure: unknown = null;
   #failed = false;
   #cancelled: { reason: unknown } | null = null;
+  #paced = false;
   #waiting: Array<() => void> = [];
 
   constructor(columns: readonly OutputColumn[]) {
@@ -272,6 +273,7 @@ class DeferredStream implements ResultStream {
   attach(target: ResultStream): void {
     if (this.#target !== null || this.#failed) return;
     this.#target = target;
+    if (this.#paced) target.pacedByCaller?.();
     if (this.#cancelled !== null) target.cancel(this.#cancelled.reason);
     this.#wake();
   }
@@ -303,6 +305,11 @@ class DeferredStream implements ResultStream {
   cancel(reason?: unknown): void {
     if (this.#target !== null) this.#target.cancel(reason);
     else this.#cancelled ??= { reason };
+  }
+
+  pacedByCaller(): void {
+    if (this.#target !== null) this.#target.pacedByCaller?.();
+    else this.#paced = true;
   }
 }
 
