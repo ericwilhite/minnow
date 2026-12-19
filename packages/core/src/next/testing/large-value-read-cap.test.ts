@@ -176,3 +176,34 @@ it("reads values that grow from row to row under the compact recipe", async () =
     await owner.close();
   }
 });
+
+/**
+ * At a 64 MiB mobile cap, an insert whose own `spillable: true` input-growth grant has no async
+ * reclaimer (e.g. a 20 MiB single-row insert needing ~28.5 MiB memtable headroom beside its own
+ * 20 MiB input grant) must fail fast with 53200 (`MemoryAdmissionError`) rather than waiting
+ * forever as `unasked`, and leave the database usable for subsequent writes.
+ */
+it("refuses an unservable 20 MiB insert at a 64 MiB cap with 53200 instead of hanging", async () => {
+  const owner = await publicOwner({ capBytes: 64 * MiB });
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.migrate(schema([values]));
+    let caught: unknown = null;
+    try {
+      await db.insert("v", [{ id: 1, n: 1, body: "x".repeat(20 * MiB) }]);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      name: "MemoryAdmissionError",
+      code: "MINNOW_MEMORY_ADMISSION",
+      sqlState: "53200",
+    });
+    await db.insert("v", [{ id: 2, n: 2, body: "healthy" }]);
+    expect((await db.query("SELECT id, body FROM v ORDER BY id")).rows()).toEqual([
+      { id: 2, body: "healthy" },
+    ]);
+  } finally {
+    await owner.close();
+  }
+});

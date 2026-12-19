@@ -1173,6 +1173,8 @@ interface Request {
   readonly reject: (reason: unknown) => void;
   readonly detach: () => void;
   readonly asked: Set<GrantImpl>;
+  /** Whether `#serve` has completed a reclaim pass for this request (`#members` `unasked`). */
+  reclaimTried: boolean;
   readonly readRoom: number | null;
   readonly pending: Set<Promise<void>>;
   readonly includesProgress: boolean;
@@ -1681,7 +1683,7 @@ export class Governor implements MemoryGovernor {
           holdings,
           demand: request.bytes,
           whole: request.includesProgress,
-          unasked: request.asked.size === 0,
+          unasked: !request.reclaimTried,
           // A keeper still in the admissions queue (promotion waits for an empty maintenance
           // tier) is judged as the session tier: the drain promotes it before it serves any
           // statement (#77 r3 review finding 1: judged after every session member, it was refused
@@ -2981,7 +2983,11 @@ export class Governor implements MemoryGovernor {
     // admission asks each of them once more. A read still asks one holder at a time.
     if (bytes === 0)
       for (const queue of [this.#holders, this.#session, this.#admissions])
-        for (const request of queue) if (request.readRoom === null) request.asked.clear();
+        for (const request of queue)
+          if (request.readRoom === null) {
+            request.asked.clear();
+            request.reclaimTried = false;
+          }
     this.#drain();
   }
 
@@ -3419,6 +3425,7 @@ export class Governor implements MemoryGovernor {
           }
           if (request.readRoom !== null && room(wholeMinimum)) break;
         }
+        request.reclaimTried = true;
         if (
           request.readRoom !== null &&
           request.pending.size === 0 &&
@@ -3534,6 +3541,7 @@ export class Governor implements MemoryGovernor {
       | "reject"
       | "detach"
       | "asked"
+      | "reclaimTried"
       | "readRoom"
       | "pending"
       | "includesProgress"
@@ -3577,6 +3585,7 @@ export class Governor implements MemoryGovernor {
         includesProgress: request.includesProgress ?? false,
         holdings: request.holdings ?? null,
         asked: new Set(),
+        reclaimTried: false,
         pending: new Set(),
         readRoom,
         parts,
