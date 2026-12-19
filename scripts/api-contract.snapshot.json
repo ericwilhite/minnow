@@ -313,7 +313,7 @@
               "name": "DurableFormatError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class DurableFormatError extends MinnowError {\n    readonly code = \"MINNOW_FORMAT_UNSUPPORTED\";\n    constructor(message: string);\n}"
+                "export declare class DurableFormatError extends MinnowError {\n    readonly code: string;\n    constructor(message: string);\n}"
               ]
             },
             {
@@ -327,7 +327,7 @@
               "name": "ErrorKind",
               "kind": "type",
               "declarations": [
-                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
+                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"unsupported-format\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
               ]
             },
             {
@@ -1565,7 +1565,7 @@
               "name": "DurableFormatError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class DurableFormatError extends MinnowError {\n    readonly code = \"MINNOW_FORMAT_UNSUPPORTED\";\n    constructor(message: string);\n}"
+                "export declare class DurableFormatError extends MinnowError {\n    readonly code: string;\n    constructor(message: string);\n}"
               ]
             },
             {
@@ -1579,7 +1579,7 @@
               "name": "ErrorKind",
               "kind": "type",
               "declarations": [
-                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
+                "export type ErrorKind = \"transient\" | \"unknown-outcome\" | \"connection-lost\" | \"superseded\" | \"locked\" | \"legacy-data\" | \"unsupported-format\" | \"store-conflict\" | \"quota\" | \"corruption\" | \"cancelled\" | \"constraint\" | \"sql\" | \"closed\" | \"unknown\";"
               ]
             },
             {

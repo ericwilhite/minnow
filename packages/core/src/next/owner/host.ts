@@ -346,7 +346,7 @@ async function startHost<F>(
   };
   if (broker !== null) {
     const fenced = () => stopped === null && !lock.lost.aborted && !heldHostLock.lost.aborted;
-    const beginRegistration = (target: string) => {
+    const beginRegistration = (target: string, mismatch: string | null = null) => {
       cancelRegistration();
       instance = target;
       confirmedInstance = null;
@@ -371,6 +371,10 @@ async function startHost<F>(
         void stop("closing", true);
       };
       failRegistration = fail;
+      if (mismatch !== null) {
+        fail(mismatch);
+        return;
+      }
       // Independent of retries and repeated announcements, including a lost acknowledgement.
       registrationDeadline = setTimeout(fail, bound);
       const attempt = () => {
@@ -413,9 +417,8 @@ async function startHost<F>(
           message.supportedMin ?? message.v ?? BROKER_PROTOCOL,
           message.v ?? BROKER_PROTOCOL,
         );
-        beginRegistration(message.instance);
-        // A broker this build cannot read would never acknowledge: fail at once.
-        if (mismatch !== null) failRegistration?.(mismatch);
+        // A broker this build cannot read would never acknowledge: fail at once without registering.
+        beginRegistration(message.instance, mismatch);
       } else if (
         message.t === "registrationAck" &&
         message.instance === instance &&

@@ -1,4 +1,5 @@
 /** Transient inspection provenance shared by catalog decoders and all planning boundaries. */
+import { DurableFormatError } from "../errors.js";
 import { StoreCorruptionError } from "../storage/contract.js";
 
 // Capability provenance only: retain no unknown payload bytes or extension descriptors.
@@ -58,8 +59,8 @@ export function requireWritableCatalogInput(value: unknown): void {
   }
 }
 
-export class UnsupportedCatalogError extends Error {
-  readonly code = "MINNOW_CATALOG_UNSUPPORTED";
+export class UnsupportedCatalogError extends DurableFormatError {
+  override readonly code = "MINNOW_CATALOG_UNSUPPORTED";
   constructor(readonly feature: string) {
     super(`Unsupported required catalog feature: ${feature}`);
     this.name = "UnsupportedCatalogError";

@@ -8,6 +8,7 @@ import {
 } from "../access/modify.js";
 import { DivisionByZeroError, QueryCancelledError } from "../exec/errors.js";
 import { PlanningError } from "../lower/errors.js";
+import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import {
   LegacySnapshotError,
@@ -330,10 +331,24 @@ describe("1.0 classifyError()", () => {
       new StoreCorruptionError(),
       new LogCorruptionError("bad crc"),
       new ManifestCorruptionError("bad root"),
-      new DurableFormatError("unsupported version"),
     ]) {
       expect(classifyError(err), err.name).toEqual({
         kind: "corruption",
+        retryable: false,
+        mayHavePublished: false,
+        connectionUsable: false,
+        sqlState: null,
+      });
+    }
+    // Newer/unsupported stored formats are never classified as corruption, so apps that wipe
+    // corrupt databases do not destroy a healthy store written by a newer build.
+    for (const err of [
+      new DurableFormatError("unsupported version"),
+      new UnsupportedCatalogError("v2-feature"),
+    ]) {
+      expect(err).toBeInstanceOf(DurableFormatError);
+      expect(classifyError(err), err.name).toEqual({
+        kind: "unsupported-format",
         retryable: false,
         mayHavePublished: false,
         connectionUsable: false,
@@ -347,14 +362,14 @@ describe("1.0 classifyError()", () => {
       connectionUsable: true,
       sqlState: null,
     });
-    // A newer snapshot is refused like a damaged one (nothing changes, the connection stays
-    // usable), under its own name and code, across the worker port too.
+    // A newer snapshot leaves the database and connection untouched and classifies as
+    // unsupported-format (never corruption), under its own name and code across the worker port.
     const newer = wireRoundTrip(new SnapshotVersionError(2, 1));
     expect(newer).toBeInstanceOf(SnapshotVersionError);
     expect(newer).toMatchObject({ code: "MINNOW_SNAPSHOT_VERSION", version: 2, codecSet: 1 });
     for (const err of [new SnapshotVersionError(2, 1), newer])
       expect(classifyError(err)).toEqual({
-        kind: "corruption",
+        kind: "unsupported-format",
         retryable: false,
         mayHavePublished: false,
         connectionUsable: true,

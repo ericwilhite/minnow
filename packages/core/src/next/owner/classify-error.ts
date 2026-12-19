@@ -54,6 +54,7 @@ export type ErrorKind =
   | "superseded"
   | "locked"
   | "legacy-data"
+  | "unsupported-format"
   | "store-conflict"
   | "quota"
   | "corruption"
@@ -170,15 +171,26 @@ function classifySqlState(sqlState: string): ErrorClassification {
   };
 }
 
+const UNSUPPORTED_FORMAT_NAMES = new Set<string>([
+  "DurableFormatError",
+  "UnsupportedCatalogError",
+  "UnsupportedPageLayoutError",
+  "UnsupportedEncodingError",
+]);
+
+const UNSUPPORTED_FORMAT_CODES = new Set<string>([
+  "MINNOW_FORMAT_UNSUPPORTED",
+  "MINNOW_CATALOG_UNSUPPORTED",
+  "MINNOW_PAGE_UNSUPPORTED_LAYOUT",
+  "MINNOW_UNSUPPORTED_ENCODING",
+]);
+
 const CORRUPTION_NAMES = new Set<string>([
   "StoreCorruptionError",
   "LogCorruptionError",
   "ManifestCorruptionError",
-  "DurableFormatError",
   "SpillCorruptionError",
   "PageCorruptionError",
-  "UnsupportedPageLayoutError",
-  "UnsupportedEncodingError",
   "StructuredValueCorruptionError",
 ]);
 
@@ -186,7 +198,6 @@ const CORRUPTION_CODES = new Set<string>([
   "MINNOW_STORE_CORRUPT",
   "MINNOW_LOG_CORRUPT",
   "MINNOW_MANIFEST_CORRUPT",
-  "MINNOW_FORMAT_UNSUPPORTED",
   "MINNOW_SPILL_CORRUPT",
 ]);
 
@@ -572,6 +583,37 @@ function classifyDirect(
   }
 
   // 5. Corruption and unsupported stored formats.
+  // 5. Unsupported format (newer/incompatible database or snapshot) vs. corruption.
+  if (
+    matchIdentity(
+      error,
+      record,
+      SnapshotVersionError,
+      "SnapshotVersionError",
+      "MINNOW_SNAPSHOT_VERSION",
+    )
+  ) {
+    return {
+      kind: "unsupported-format",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState,
+    };
+  }
+  if (
+    safeInstanceOf(error, DurableFormatError) ||
+    (typeof name === "string" && UNSUPPORTED_FORMAT_NAMES.has(name)) ||
+    (typeof code === "string" && UNSUPPORTED_FORMAT_CODES.has(code))
+  ) {
+    return {
+      kind: "unsupported-format",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlState,
+    };
+  }
   if (
     matchIdentity(
       error,
@@ -579,13 +621,6 @@ function classifyDirect(
       SnapshotFormatError,
       "SnapshotFormatError",
       "MINNOW_SNAPSHOT_FORMAT",
-    ) ||
-    matchIdentity(
-      error,
-      record,
-      SnapshotVersionError,
-      "SnapshotVersionError",
-      "MINNOW_SNAPSHOT_VERSION",
     )
   ) {
     return {
@@ -600,7 +635,6 @@ function classifyDirect(
     safeInstanceOf(error, StoreCorruptionError) ||
     safeInstanceOf(error, LogCorruptionError) ||
     safeInstanceOf(error, ManifestCorruptionError) ||
-    safeInstanceOf(error, DurableFormatError) ||
     (typeof name === "string" && CORRUPTION_NAMES.has(name)) ||
     (typeof code === "string" && CORRUPTION_CODES.has(code))
   ) {

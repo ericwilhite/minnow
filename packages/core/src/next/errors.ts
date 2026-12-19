@@ -6,7 +6,7 @@ import { markMinnowError, MinnowError } from "../minnow-error.js";
 
 /** Raised when a persisted durable format header or feature flag is unsupported. */
 export class DurableFormatError extends MinnowError {
-  readonly code = "MINNOW_FORMAT_UNSUPPORTED";
+  readonly code: string = "MINNOW_FORMAT_UNSUPPORTED";
   constructor(message: string) {
     super(message);
     this.name = "DurableFormatError";
