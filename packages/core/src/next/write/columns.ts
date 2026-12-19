@@ -78,9 +78,11 @@ type DecimalData = Extract<VectorData, { layout: "decimal" }>;
 /** One column's slots for one chunk of rows. */
 import {
   LARGE_VALUE_BYTES as SHARED_LARGE_VALUE_BYTES,
+  MAX_VALUE_BYTES as SHARED_MAX_VALUE_BYTES,
   partCount,
   pointerBytes,
 } from "../page/large-value.js";
+import { ExecutionError } from "../exec/errors.js";
 
 // Module-local copies of imported bindings read inside per-row loops. A local binding is a
 // plain constant load; an imported one is a live-binding read on every iteration, which V8 does
@@ -88,7 +90,50 @@ import {
 const UNCHARGED = SHARED_UNCHARGED;
 const need = sharedNeed;
 const LARGE_VALUE_BYTES = SHARED_LARGE_VALUE_BYTES;
+const MAX_VALUE_BYTES = SHARED_MAX_VALUE_BYTES;
 const MAX_SAFE = SHARED_MAX_SAFE;
+
+/**
+ * 54000 (program_limit_exceeded): a text, bytea, json or array value whose stored bytes pass
+ * `MAX_VALUE_BYTES` (page/large-value.ts, 64 MiB), the most one page slot's out-of-line value may
+ * hold. A flush could never write such a row (page/writer.ts refuses it), so the write path refuses
+ * it before the row exists: an acknowledged write never fails its flush.
+ */
+export function valueTooLarge(bytes: number, column?: string): ExecutionError {
+  const what = column === undefined ? "a value" : `a value of column "${column}"`;
+  return new ExecutionError(
+    `${what} is ${String(bytes)} bytes, past the ${String(MAX_VALUE_BYTES)}-byte limit of a stored value`,
+    "MINNOW_VALUE_TOO_LARGE",
+    "54000",
+  );
+}
+
+/**
+ * Refuses (`valueTooLarge`) a variable-length value of `vector` longer than `MAX_VALUE_BYTES` among
+ * rows `rows[0 … count)` (positions `0 … count` when null). Other layouts pass. A vector whose
+ * every value together fits is accepted without a per-row walk.
+ */
+export function checkValueBytes(
+  vector: Vector,
+  rows: ArrayLike<number> | null,
+  count: number,
+  column?: string,
+): void {
+  const flat =
+    vector.form === "flat" ? vector : vector.form === "constant" ? vector.value : vector.dictionary;
+  const data = flat.data;
+  if (data.layout !== "varlen") return;
+  const offsets = data.offsets;
+  if ((offsets[flat.length] ?? 0) - (offsets[0] ?? 0) <= MAX_VALUE_BYTES) return;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    if (isNullAt(vector, row)) continue;
+    const index =
+      vector.form === "flat" ? row : vector.form === "constant" ? 0 : (vector.codes[row] ?? 0);
+    const bytes = (offsets[index + 1] ?? 0) - (offsets[index] ?? 0);
+    if (bytes > MAX_VALUE_BYTES) throw valueTooLarge(bytes, column);
+  }
+}
 
 export class ColumnChunk {
   readonly type: PhysicalType;
@@ -487,6 +532,11 @@ export class ColumnChunk {
    * refusal appends nothing.
    */
   #appendDenseBytes(bytes: Uint8Array, source: Int32Array, from: number, to: number): void {
+    if ((source[to] ?? 0) - (source[from] ?? 0) > MAX_VALUE_BYTES)
+      for (let j = from; j < to; j++) {
+        const length = (source[j + 1] ?? 0) - (source[j] ?? 0);
+        if (length > MAX_VALUE_BYTES) throw valueTooLarge(length);
+      }
     const at = this.length;
     const offsets = need(this.offsets);
     const start = source[from] ?? 0;
@@ -510,7 +560,9 @@ export class ColumnChunk {
     let extra = 0;
     for (let k = 0; k < count; k++) {
       const r = rows[from + k] ?? 0;
-      extra += (source[r + 1] ?? 0) - (source[r] ?? 0);
+      const length = (source[r + 1] ?? 0) - (source[r] ?? 0);
+      if (length > MAX_VALUE_BYTES) throw valueTooLarge(length);
+      extra += length;
     }
     const total = used + extra;
     let arena = need(this.arena);
@@ -548,6 +600,7 @@ export class ColumnChunk {
   }
 
   #putBytes(at: number, source: Uint8Array, start: number, end: number): void {
+    if (end - start > MAX_VALUE_BYTES) throw valueTooLarge(end - start);
     const offsets = need(this.offsets);
     offsets[at + 1] = this.#copyBytes(offsets[at] ?? 0, source, start, end);
   }

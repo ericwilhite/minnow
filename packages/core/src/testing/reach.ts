@@ -15443,3 +15443,26 @@ export const PLANNER_REWRITES_REACH = [
   "not-in duplicates and nulls",
   "empty left or right",
 ] as const;
+
+/**
+ * The stored value limit (next/testing/large-value-limit.test.ts): each value kind and write form
+ * refused one past `MAX_VALUE_BYTES` with 54000, each kind accepted near it, a value of exactly the
+ * limit and one just out of line accepted, and the acknowledged rows read back after a reopen.
+ */
+export const LARGE_VALUE_LIMIT_REACH = [
+  "text refused past the limit",
+  "bytea refused past the limit",
+  "jsonb refused past the limit",
+  "array refused past the limit",
+  "db.insert refused",
+  "sql insert refused",
+  "sql update refused",
+  "text accepted near the limit",
+  "bytea accepted near the limit",
+  "jsonb accepted near the limit",
+  "array accepted near the limit",
+  "accepted at exactly the limit",
+  "accepted out of line",
+  "reopened and read back",
+  "jsonb parameter refused for memory",
+] as const;

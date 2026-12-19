@@ -46,6 +46,8 @@ export type DecodeSpec =
   | { readonly from: number; readonly to: number }
   | { readonly rows: Uint16Array; readonly count: number };
 
+/** Doubling slack a varlen byte buffer may take above a decode's need (`ColumnTarget.#grownSize`). */
+const VARLEN_SLACK_BYTES = 1 << 20;
 const dictionaryIds = new WeakMap<FlatVector, number>();
 
 /** The stable id of a chunk dictionary (codes of different dictionaries never compare). */
@@ -331,14 +333,21 @@ export class ColumnTarget {
     return made;
   }
 
-  /** The varlen buffer size a decode needing `bytes` grows to (`#varlen`'s policy). */
+  /**
+   * The varlen buffer size a decode needing `bytes` grows to (`#varlen`'s policy): doubling, but
+   * with at most `VARLEN_SLACK_BYTES` above the need, so a batch holding a large value takes that
+   * value's size, not twice the last buffer (page/read-bounds.ts `LARGE_VALUE_COPIES`).
+   */
   #grownSize(bytes: number): number {
-    return Math.max(bytes, 2 * this.#bytes.length, 4096);
+    return Math.max(bytes, Math.min(Math.max(2 * this.#bytes.length, 4096), VARLEN_SLACK_BYTES));
   }
 
-  /** Varlen bytes a decode needing `bytes` newly takes (0 when the buffer is large enough). */
+  /**
+   * Varlen bytes a decode needing `bytes` newly takes (0 when the buffer is large enough): the
+   * grown size less the old buffer, which `#varlen` gives back first.
+   */
   #varlenGrowth(bytes: number): number {
-    return this.#bytes.length >= bytes ? 0 : this.#grownSize(bytes);
+    return this.#bytes.length >= bytes ? 0 : this.#grownSize(bytes) - this.#bytes.length;
   }
 
   /** Bytes growing `b` to hold `rows` newly takes (0 when already big enough). */
@@ -436,24 +445,28 @@ export class ColumnTarget {
     this.#bytes = new Uint8Array(0);
   }
 
-  /** The varlen byte buffer, at least `bytes` long (grown, charged first). */
+  /**
+   * The varlen byte buffer, at least `bytes` long (grown, charged first). A decode writes it from
+   * the start and the last decode's borrow has ended, so the old bytes are dead: they go back
+   * before the new size is taken, and the two never overlap (an old 4 MB buffer beside a new
+   * 12 MB one was a third copy of a large value).
+   */
   #varlen(bytes: number): Uint8Array {
     if (this.#bytes.length >= bytes) return this.#bytes;
     const size = this.#grownSize(bytes);
+    this.#memory.give(this.#bytes.length);
+    this.#charged -= this.#bytes.length;
+    this.#bytes = new Uint8Array(0);
     this.#memory.take(size);
     this.#charged += size;
-    let next: Uint8Array;
     try {
-      next = new Uint8Array(size);
+      this.#bytes = new Uint8Array(size);
     } catch (error) {
       this.#memory.give(size);
       this.#charged -= size;
       throw error;
     }
-    this.#memory.give(this.#bytes.length);
-    this.#charged -= this.#bytes.length;
-    this.#bytes = next;
-    return next;
+    return this.#bytes;
   }
 
   /** Bytes a varlen decode of `spec` needs (0 for fixed-width columns). */

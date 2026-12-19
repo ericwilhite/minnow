@@ -1117,8 +1117,13 @@ export class KeyDelta implements OrderHost {
         visit.flush !== undefined && this._maxKeyBytes > 2048
           ? Math.max(1, Math.min(128, Math.floor((256 * 1024) / (this._maxKeyBytes + 256))))
           : 128;
+      // Entries walked since the last checkpoint, carried across keys: a slice of 128 keys of
+      // 127 entries each (16,256 entries) otherwise ran between two checkpoints, as a per-key
+      // count never reached the interval.
+      let walked = 0;
       for (let slot = 0; slot < keyCount;) {
         yield* checkpoint(check);
+        walked = 0;
         const limit = Math.min(slot + keySlice, keyCount);
         while (slot < limit) {
           slot = this.#emitSingles(order, slot, limit, bound, visit, keep, singles);
@@ -1157,11 +1162,13 @@ export class KeyDelta implements OrderHost {
             scratch = new Int32Array(16);
           }
           let count = 0;
-          let walked = 0;
           let forward = true;
           let reverse = true;
           for (let entry = head; entry >= 0; entry = next[entry] ?? -1) {
-            if ((++walked & 127) === 0) yield* checkpoint(check);
+            if (++walked >= 128) {
+              walked = 0;
+              yield* checkpoint(check);
+            }
             if ((seqs[entry] ?? 0) > bound) continue;
             const rowId = rowIds[entry] ?? 0;
             const tombstone = tombstones[entry] === 1;
