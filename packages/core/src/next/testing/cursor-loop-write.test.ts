@@ -16,7 +16,9 @@
  * does not detach) keeps strict order. Inside a transaction a request on the session is refused
  * with a TypeError, nothing of it run, until the caller closes the cursor or reads it to its end,
  * whether the cursor has 4 rows or 50,000 (client.ts `#heldBy`); outside one, the owner refuses
- * it when the cursor waits for its caller (a full window of frames not taken).
+ * it when the cursor waits for its caller (a full window of frames not taken). ROLLBACK is the
+ * exception: as in PostgreSQL, it ends the transaction and closes its cursors, at once, and the
+ * session takes statements again, as it does after the idle timeout ends the transaction.
  *
  * Closing a cursor early (`break`, `close()`) is PostgreSQL's `CLOSE`: it ends the cursor's
  * statement normally and does not abort the transaction. An `AbortSignal` cancel still does
@@ -48,8 +50,8 @@ const SELECT = "SELECT id, v, note FROM u ORDER BY id";
 const QUICK_MS = 10_000;
 const LOOP_MS = 25_000;
 
-async function setup(rows = ROWS) {
-  const owner = await publicOwner({ transactionIdleTimeoutMs: 60_000 });
+async function setup(rows = ROWS, transactionIdleTimeoutMs = 60_000) {
+  const owner = await publicOwner({ transactionIdleTimeoutMs });
   owners.push(owner);
   const channel = new MessageChannel();
   const protocol = new ProtocolClient();
@@ -60,7 +62,7 @@ async function setup(rows = ROWS) {
   await db.execute(
     `INSERT INTO u SELECT g, 0, repeat('n', 220) || g FROM generate_series(1, ${String(rows)}) g`,
   );
-  return { owner, db, protocol };
+  return { owner, db, protocol, port: channel.port1 };
 }
 
 /** Rejects with a timeout error if `promise` takes longer than `ms`. */
@@ -87,6 +89,20 @@ const refusedBy = (error: unknown): boolean =>
 
 const v7 = async (db: MinnowDatabaseClient) =>
   Number(((await db.query("SELECT v FROM u WHERE id = 7")).rows()[0] as { v: unknown }).v);
+const v3 = async (db: MinnowDatabaseClient) =>
+  Number(((await db.query("SELECT v FROM u WHERE id = 3")).rows()[0] as { v: unknown }).v);
+
+/** Session 0 takes statements again: a query, a write, and a transaction that commits. */
+async function sessionClean(db: MinnowDatabaseClient, what: string): Promise<void> {
+  expect((await within(db.query("SELECT 1 AS one"), QUICK_MS, what)).rows()).toEqual([{ one: 1 }]);
+  await within(db.execute("UPDATE u SET v = v + 1 WHERE id = 1"), QUICK_MS, what);
+  await within(db.execute("BEGIN"), QUICK_MS, what);
+  await within(db.execute("UPDATE u SET v = v + 1 WHERE id = 1"), QUICK_MS, what);
+  expect((await within(db.execute("COMMIT"), QUICK_MS, what)).command).toBe("COMMIT");
+  expect(
+    Number(((await db.query("SELECT v FROM u WHERE id = 1")).rows()[0] as { v: unknown }).v),
+  ).toBe(2);
+}
 
 it("an UPDATE in every frame of a same-client cursor commits at once; the cursor keeps its snapshot", async () => {
   const { db } = await setup();
@@ -683,4 +699,258 @@ it("a cursor cannot call nextval(): a cursor is a read (25006)", async () => {
   await cursor.close();
   // Nothing holds the session afterwards.
   expect((await db.execute("SELECT nextval('s') AS n")).rows()).toEqual([{ n: 1n }]);
+});
+
+// ---- ROLLBACK and the end of a transaction release its cursors (Neon P2-1, P2-2; Fable P2) ----
+
+/** What a test reads of a message the client posts to the owner. */
+interface WireMessage {
+  readonly t?: string;
+  readonly target?: number;
+  readonly close?: boolean;
+}
+
+/** Every message the client posts to the owner on `port`, and a way to add to them. */
+function wireTap(port: MessagePort) {
+  const sent: WireMessage[] = [];
+  const post = port.postMessage.bind(port);
+  let after: ((message: WireMessage) => void) | null = null;
+  let dropped: ((message: WireMessage) => boolean) | null = null;
+  vi.spyOn(port, "postMessage").mockImplementation(
+    (message: unknown, transfer?: Transferable[] | StructuredSerializeOptions) => {
+      const m = message as WireMessage;
+      sent.push(m);
+      if (dropped?.(m) === true) return;
+      post(message, transfer as Transferable[]);
+      after?.(m);
+    },
+  );
+  return {
+    sent,
+    /** Never delivers the messages `drop` accepts, as an older client would not send them. */
+    drop(drop: ((message: WireMessage) => boolean) | null) {
+      dropped = drop;
+    },
+    /** Posts what `make` returns straight after each message, as an older client might. */
+    follow(make: (message: WireMessage) => unknown) {
+      after = (message) => {
+        const extra = make(message);
+        if (extra !== undefined) post(extra);
+      };
+    },
+  };
+}
+
+it("BEGIN; UPDATE; cursor next(); SQL ROLLBACK or ABORT, unclosed: 4 or 50,000 rows, at once", async () => {
+  // PostgreSQL: ROLLBACK ends the transaction and closes its cursors. Never refused, never waiting
+  // for the cursor's caller (who waits for the ROLLBACK), and the session takes statements again.
+  for (const rows of [4, ROWS])
+    for (const end of ["ROLLBACK", "ABORT"]) {
+      const what = `${end} behind a ${String(rows)}-row cursor`;
+      const { db, protocol } = await setup(rows);
+      await db.execute("BEGIN");
+      await db.execute("UPDATE u SET v = 2 WHERE id = 3");
+      const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+      expect((await cursor.next()).done, what).toBe(false);
+      const started = Date.now();
+      const ended = await within(db.execute(end), QUICK_MS, what);
+      expect(Date.now() - started, what).toBeLessThan(2_000);
+      expect(ended.command, what).toBe("ROLLBACK");
+      // The ROLLBACK closed the cursor (PostgreSQL `CLOSE`): it ends, and holds nothing.
+      expect(await within(cursor.next(), QUICK_MS, what), what).toEqual({
+        done: true,
+        value: undefined,
+      });
+      expect(await v3(db), what).toBe(0);
+      await sessionClean(db, what);
+      expect(protocol.hasPins, what).toBe(false);
+    }
+});
+
+it("the idle timeout ends a transaction whose 4-row cursor is still open: session 0 goes on", async () => {
+  const { db, protocol } = await setup(4, 200);
+  const aborted = new Promise<number>((resolve) => {
+    protocol.onSessionAborted = resolve;
+  });
+  await db.execute("BEGIN");
+  await db.execute("UPDATE u SET v = 2 WHERE id = 3");
+  const cursor = db.cursor(SELECT, [], { frameRows: 1 });
+  await cursor.next();
+  expect(await within(aborted, QUICK_MS, "the idle timeout")).toBe(0);
+  // The transaction is over: the next statement says so (25P03), not that a cursor holds it.
+  await expect(db.query("SELECT 1")).rejects.toMatchObject({ sqlState: "25P03" });
+  expect((await db.execute("ROLLBACK")).command).toBe("ROLLBACK");
+  expect(await v3(db)).toBe(0);
+  await sessionClean(db, "after the idle timeout");
+  await cursor.close();
+});
+
+it("BEGIN, a cursor and COMMIT issued together: COMMIT is refused alike for 4 and 50,000 rows", async () => {
+  for (const rows of [4, ROWS]) {
+    const what = `${String(rows)} rows`;
+    const { db } = await setup(rows);
+    const begin = db.execute("BEGIN");
+    const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+    const settled = (promise: Promise<unknown>) =>
+      promise.then(
+        () => "ran",
+        (error: unknown) => (refusedBy(error) ? "refused" : error),
+      );
+    const commit = settled(db.execute("COMMIT"));
+    const update = settled(db.execute("UPDATE u SET v = 2 WHERE id = 3"));
+    await begin;
+    // The cursor runs inside the transaction BEGIN opens: it holds session 0 from the moment it
+    // is issued, whatever its size, and nothing behind it runs.
+    expect(await commit, what).toBe("refused");
+    expect(await update, what).toBe("refused");
+    expect((await cursor.next()).done, what).toBe(false);
+    await cursor.close();
+    await db.execute("UPDATE u SET v = 3 WHERE id = 3");
+    expect((await within(db.execute("COMMIT"), QUICK_MS, what)).command, what).toBe("COMMIT");
+    expect(await v3(db), what).toBe(3);
+    await sessionClean(db, what);
+  }
+});
+
+it("an autocommit cursor holds nothing: a statement issued beside it runs", async () => {
+  for (const rows of [4, ROWS]) {
+    const { db } = await setup(rows);
+    const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+    // Issued with no transaction open or opening: runs, as it does once the cursor has started.
+    await within(db.execute("UPDATE u SET v = 4 WHERE id = 3"), QUICK_MS, "the UPDATE");
+    expect((await cursor.next()).done).toBe(false);
+    expect(await v3(db)).toBe(4);
+    await cursor.close();
+  }
+});
+
+it("an older client's ROLLBACK behind a 50,000-row cursor it never closed: the owner closes it", async () => {
+  // The owner does not rely on the client closing the cursor first: a ROLLBACK arriving behind a
+  // transaction's cursor that waits for its caller closes it, and so does one queued before the
+  // cursor started streaming.
+  const { db, port } = await setup();
+  const tap = wireTap(port);
+  tap.drop((message) => message.t === "cancel" && message.close === true);
+  // The cursor waits for its caller when the ROLLBACK arrives.
+  await db.execute("BEGIN");
+  await db.execute("UPDATE u SET v = 2 WHERE id = 3");
+  const cursor = db.cursor(SELECT, [], { frameRows: 1000 });
+  await cursor.next();
+  // Past RELEASE_DELAY_MS: the frame taken is released on its own, and the owner fills the window
+  // again before the ROLLBACK arrives (a release riding on it would make room first).
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const ended = await within(db.execute("ROLLBACK"), QUICK_MS, "ROLLBACK");
+  expect(ended.command).toBe("ROLLBACK");
+  expect(await v3(db)).toBe(0);
+  // The ROLLBACK queues behind a whole-table UPDATE, then the cursor: it is waiting there when the
+  // cursor fills its window.
+  await db.execute("BEGIN");
+  const ahead = db.execute("UPDATE u SET v = v + 1");
+  const queued = db.cursor(SELECT, [], { frameRows: 1000 });
+  const rollback = db.execute("ROLLBACK");
+  await ahead;
+  expect((await within(rollback, QUICK_MS, "the queued ROLLBACK")).command).toBe("ROLLBACK");
+  await queued.close();
+  expect(
+    tap.sent.filter((message) => message.t === "cancel" && message.close === true),
+  ).toHaveLength(2);
+  tap.drop(null);
+  expect(await v3(db)).toBe(0);
+  await sessionClean(db, "after the older client's ROLLBACKs");
+});
+
+// ---- A close after an AbortSignal cancel never undoes the abort (Neon P3-2) ----
+
+/**
+ * Inside a transaction, aborts a running cursor with its AbortSignal and closes it at once
+ * (`close()`): what the transaction's next statement does.
+ */
+async function abortThenClose(db: MinnowDatabaseClient): Promise<unknown> {
+  const controller = new AbortController();
+  let next: unknown = null;
+  await db
+    .transaction(async (tx) => {
+      await tx.execute("UPDATE u SET v = 4 WHERE id = 7");
+      const cursor = tx.cursor(SELECT, [], { frameRows: 1000, signal: controller.signal });
+      await cursor.next();
+      controller.abort(new Error("stop"));
+      await cursor.close();
+      await tx.execute("UPDATE u SET v = 10 WHERE id = 7").catch((error: unknown) => {
+        next = error;
+      });
+    })
+    .catch(() => undefined);
+  return next;
+}
+
+/**
+ * Inside a session-0 transaction, a cursor queued behind a whole-table UPDATE the owner is still
+ * running is cancelled (an abort), then closed at once: how its statement ends.
+ */
+async function abortQueuedThenClose(
+  db: MinnowDatabaseClient,
+  protocol: ProtocolClient,
+): Promise<unknown> {
+  await db.execute("BEGIN");
+  const ahead = db.execute("UPDATE u SET v = v + 0");
+  const cursor = protocol.cursor(SELECT, [], { session: 0, queryOnly: true, frameRows: 1000 });
+  protocol.cancel(cursor.seq);
+  cursor.close();
+  const outcome = await cursor.done.then(
+    (summary) => (summary.closedEarly ? "closed" : "done"),
+    (error: unknown) => error,
+  );
+  await ahead;
+  await db.execute("ROLLBACK");
+  return outcome;
+}
+
+it("an AbortSignal cancel, then break or close() at once: the transaction still aborts (25P02)", async () => {
+  const { db, protocol } = await setup();
+  const controller = new AbortController();
+  let inner: unknown = null;
+  const outcome = db.transaction(async (tx) => {
+    await tx.execute("UPDATE u SET v = 4 WHERE id = 7");
+    for await (const frame of tx.cursor(SELECT, [], {
+      frameRows: 1000,
+      signal: controller.signal,
+    })) {
+      void frame;
+      controller.abort();
+      break;
+    }
+    await tx.execute("UPDATE u SET v = 10 WHERE id = 7").catch((error: unknown) => {
+      inner = error;
+    });
+  });
+  await expect(within(outcome, QUICK_MS, "the transaction")).rejects.toBeDefined();
+  expect(inner).toMatchObject({ sqlState: "25P02" });
+  expect(await v7(db)).toBe(0);
+  // close() too: the same as the abort alone.
+  expect(await abortThenClose(db)).toMatchObject({ sqlState: "25P02" });
+  expect(await v7(db)).toBe(0);
+  // A queued cursor: cancelled before it started, as the abort alone ends it, never a clean close.
+  expect(await abortQueuedThenClose(db, protocol)).toMatchObject({ name: "CancelledError" });
+  await sessionClean(db, "after the aborts");
+});
+
+it("after an abort the client sends no close; the owner ignores one that follows anyway", async () => {
+  const { db, protocol, port } = await setup();
+  const tap = wireTap(port);
+  // The client: a close after an abort is never sent (it would turn the abort into a clean close).
+  expect(await abortThenClose(db)).toMatchObject({ sqlState: "25P02" });
+  expect(await abortQueuedThenClose(db, protocol)).toMatchObject({ name: "CancelledError" });
+  const cancels = tap.sent.filter((message) => message.t === "cancel");
+  expect(cancels.length).toBeGreaterThanOrEqual(2);
+  expect(cancels.filter((message) => message.close === true)).toEqual([]);
+  // The owner: an older client's close straight after the abort changes nothing, for a running
+  // cursor and for a queued one.
+  tap.follow((message) =>
+    message.t === "cancel" && message.close === false
+      ? { t: "cancel", target: message.target, close: true }
+      : undefined,
+  );
+  expect(await abortThenClose(db)).toMatchObject({ sqlState: "25P02" });
+  expect(await abortQueuedThenClose(db, protocol)).toMatchObject({ name: "CancelledError" });
+  expect(await v7(db)).toBe(0);
 });

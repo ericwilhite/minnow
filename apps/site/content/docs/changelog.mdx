@@ -171,13 +171,17 @@ for the semver and stored-format compatibility policy.
   frames. Closing a cursor early inside a transaction (`break`, `cursor.close()`) now leaves the
   transaction open, as PostgreSQL's `CLOSE` does. Before, it aborted the transaction: the next
   statement failed with `25P02`, and `COMMIT` rolled back, dropping earlier writes. Cancelling
-  through an `AbortSignal` still aborts it. Inside a transaction, a statement issued while a
-  cursor is still open is now always refused with a `TypeError`, until the cursor is read to its
-  end or closed (`ROLLBACK` still runs). Before, it ran when the cursor's rows fit in its
+  through an `AbortSignal` still aborts it, also when `break` or `cursor.close()` follows at once.
+  Inside a transaction, a statement issued while a cursor is still open is now always refused with
+  a `TypeError`, until the cursor is read to its end or closed, from the moment the cursor is
+  opened (also while `BEGIN` is still in flight). Before, it ran when the cursor's rows fit in its
   prefetch window and was refused when they did not, so a loop could pass on a small table and
-  fail on real data. The refusal's message now names all three cases: transactions, row-locking
-  cursors, and cursors that call a volatile function (`random()`, `gen_random_uuid()`). See
-  [writing while a cursor is open](/docs/sql#writing-while-a-cursor-is-open).
+  fail on real data. After `BEGIN`, `ROLLBACK` and `ABORT` still run, at once and whatever the
+  cursor's size, and close the cursor, as PostgreSQL's `ROLLBACK` does. Once the transaction ends
+  (`ROLLBACK`, or the idle timeout), an unclosed cursor no longer holds the session. The refusal's
+  message now names all three cases: transactions, row-locking cursors, and cursors that call a
+  volatile function (`random()`, `gen_random_uuid()`). See [writing while a cursor is
+  open](/docs/sql#writing-while-a-cursor-is-open).
 - **No stored-format changes:** databases written by `1.0.0-beta.1` through `1.0.0-beta.3` open
   as before. Callers matching `StoreCorruptionError` or `kind === "corruption"` on future-format
   stores will now observe `DurableFormatError` and `kind === "unsupported-format"`.

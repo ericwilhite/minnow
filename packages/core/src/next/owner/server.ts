@@ -200,6 +200,11 @@ interface QueuedRequest {
   readonly session: number;
   /** COMMIT or ROLLBACK (`t: "commit"`/`"rollback"`): never refused behind a cursor. */
   readonly ending: boolean;
+  /**
+   * A ROLLBACK (`t: "rollback"`, or SQL `ROLLBACK` / `ABORT` on session 0): it ends the cursor that
+   * holds its session inside the transaction instead of waiting for it (#endHolderForRollback).
+   */
+  readonly rollback: boolean;
   cancelled: boolean;
   close: boolean;
   /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
@@ -1184,6 +1189,10 @@ class Connection {
       this.#serveBeside(slot, request, classified.planned, !this.#detaches(request));
       return;
     }
+    // PostgreSQL: ROLLBACK closes the transaction's cursors. One that holds the session would
+    // otherwise keep the ROLLBACK waiting for its caller, who waits for the ROLLBACK.
+    const rollback = request.t === "rollback" || classified.control === "rollback";
+    if (rollback) this.#endHolderForRollback(slot);
     if (!ending && this.#holderWaitsForCaller(slot)) {
       this.#refuseBehindCursor(request.seq);
       return;
@@ -1196,6 +1205,7 @@ class Connection {
     const queued: QueuedRequest = {
       session: slot.id,
       ending,
+      rollback,
       cancelled: false,
       close: false,
       refused: false,
@@ -1278,7 +1288,12 @@ class Connection {
   #classify(
     slot: SessionSlot,
     request: Request,
-  ): { readonly kind: "dml" | "read" | "other"; readonly planned: PlannedStatement | null } {
+  ): {
+    readonly kind: "dml" | "read" | "other";
+    readonly planned: PlannedStatement | null;
+    /** Transaction control's action (`PlannedStatement.control`), when it plans as one. */
+    readonly control?: PlannedStatement["control"];
+  } {
     if (request.retry) return { kind: "other", planned: null };
     if (request.t === "write")
       return {
@@ -1293,7 +1308,8 @@ class Connection {
     } catch {
       return { kind: "other", planned: null };
     }
-    if (planned.controlsTransaction) return { kind: "other", planned: null };
+    if (planned.controlsTransaction)
+      return { kind: "other", planned: null, control: planned.control };
     if (planned.kind === "modify") return { kind: "dml", planned: null };
     const lowered = planned.lowered;
     return planned.kind === "query" &&
@@ -1376,10 +1392,28 @@ class Connection {
     return this.#holding.has(seq) ? { holdsSession: true } : {};
   }
 
+  /**
+   * A ROLLBACK for `slot` arrived: the cursor holding its session inside the transaction is closed
+   * now (as `cancel { close: true }` does), so the ROLLBACK runs as soon as the cursor's statement
+   * has ended, not when its caller takes more frames. A cursor outside a transaction is not
+   * closed: ROLLBACK ends nothing of it.
+   */
+  #endHolderForRollback(slot: SessionSlot): void {
+    const holder = slot.holder;
+    if (holder !== null && this.#holding.has(holder.seq)) this.#cancel(holder.seq, true);
+  }
+
   /** The holder of `session`'s queue now waits for its caller: refuse what queued behind it. */
   #refuseQueuedBehindCursor(session: number): void {
     const slot = this.#sessions.get(session);
     if (slot === undefined || !this.#holderWaitsForCaller(slot)) return;
+    // A ROLLBACK waiting behind it ends it instead: nothing behind it is refused.
+    for (const queued of this.#queued.values())
+      if (queued.session === session && queued.rollback && !queued.cancelled && !queued.refused) {
+        this.#endHolderForRollback(slot);
+        if (!this.#holderWaitsForCaller(slot)) return;
+        break;
+      }
     for (const [seq, queued] of this.#queued) {
       if (queued.session !== session || queued.ending || queued.cancelled || queued.refused)
         continue;
@@ -2564,8 +2598,9 @@ class Connection {
     }
     const queued = this.#queued.get(target);
     if (queued !== undefined) {
+      // A close never turns an earlier abort into a clean close: the abort's error stands.
+      if (!queued.cancelled) queued.close = close;
       queued.cancelled = true;
-      queued.close ||= close;
       return;
     }
     this.#releaseInspection(target);
@@ -2592,6 +2627,8 @@ class Connection {
     }
     // Past the commit boundary the target's own reply answers the cancel.
     if (running.run?.reachedCommit === true) return;
+    // An abort already sent stands: a later close never turns it into a clean close.
+    if (close && running.cancelled) return;
     running.cancelled = true;
     if (close) {
       running.closeEarly = true;

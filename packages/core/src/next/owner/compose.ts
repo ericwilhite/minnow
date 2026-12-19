@@ -256,7 +256,7 @@ function oneTextRow(column: WireColumnMeta, value: string): ResultStream {
  * A result stream available before its execution exists (a write waits for the writer slot
  * first): it forwards to the execution's stream once attached.
  */
-class DeferredStream implements ResultStream {
+export class DeferredStream implements ResultStream {
   readonly columns: readonly OutputColumn[];
   #target: ResultStream | null = null;
   #failure: unknown = null;

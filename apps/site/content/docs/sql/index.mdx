@@ -84,7 +84,7 @@ for await (const frame of cursor) {
 }
 ```
 
-Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, it aborts the transaction.
+Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, it aborts the transaction, even if you `break` or call `cursor.close()` right after.
 
 ### Writing while a cursor is open
 
@@ -101,9 +101,11 @@ for await (const frame of db.cursor<{ order_id: number }>(
 }
 ```
 
+An open cursor keeps memory while it waits for you to read its next frame. If that leaves too little memory for a large write, the write is refused at once with a retryable `MemoryAdmissionError` (`overCap: false`), and the cursor keeps working. Retry the write after reading further or closing the cursor. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+
 Some cursors keep their session busy until they end:
 
-- **A cursor inside a transaction** (`db.transaction()`, or after `BEGIN`). A transaction runs one statement at a time. Until you read the cursor to its end or close it (`break`, `cursor.close()`), any other statement on the same transaction is refused at once with a `TypeError`, and nothing of it runs. This happens whether the cursor has 4 rows or 100,000, so a loop that works on a small test table works the same on real data. `ROLLBACK` is the only statement that still runs. `db.transaction()` closes any cursor you left open before it commits.
+- **A cursor inside a transaction** (`db.transaction()`, or after `BEGIN`). A transaction runs one statement at a time. Until you read the cursor to its end or close it (`break`, `cursor.close()`), any other statement on the same transaction is refused at once with a `TypeError`, and nothing of it runs. This happens whether the cursor has 4 rows or 100,000, so a loop that works on a small test table works the same on real data. It starts as soon as you open the cursor, even if `BEGIN` has not finished yet. After `BEGIN`, `ROLLBACK` (or `ABORT`) is the only statement that still runs: it runs at once, whatever the cursor's size, and closes the cursor, as PostgreSQL's `ROLLBACK` closes the transaction's cursors. (In `db.transaction()`, throw from the callback to roll back.) Once the transaction ends (`ROLLBACK`, or the idle timeout rolls it back), the cursor no longer holds the session, even if you never closed it. `db.transaction()` closes any cursor you left open before it commits.
 - **A row-locking cursor** (`FOR UPDATE`, `FOR SHARE`) **or a cursor that calls a volatile function** (`random()`, `gen_random_uuid()`), outside a transaction. While such a cursor waits for you to read more rows, any other statement on the same `db` is refused at once with a `TypeError`, and nothing of it runs. If its rows fit in its prefetch window, the statement waits for the cursor to end, then runs.
 
 A cursor cannot call `nextval()`: a cursor is a read, and it fails with SQLSTATE `25006`. To write between frames in these cases, read the cursor to its end first, or run the statement outside that transaction.

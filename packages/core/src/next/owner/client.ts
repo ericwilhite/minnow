@@ -346,6 +346,10 @@ class CursorQueue {
   holds: number | null = null;
   /** Its caller closed it, read it to its end, or it failed: it holds nothing from now on. */
   released = false;
+  /** Its request's seq (-1 until issued): its place among its session's requests. */
+  seq = -1;
+  /** Closes it as its caller's `close()` does (`ProtocolClient.cursor`); a ROLLBACK uses it. */
+  close: () => void = () => undefined;
   dictionaries = new StreamDictionaries();
   readonly columns: Promise<readonly WireColumnMeta[]>;
   resolveColumns: (columns: readonly WireColumnMeta[]) => void = () => undefined;
@@ -496,21 +500,34 @@ export class ProtocolClient {
   #livenessWaiter: Pending | null = null;
   #cursors = 0;
   /**
-   * Sessions held by a cursor inside a transaction, with those cursors: from when it is known to
-   * hold (a callback session's cursor as it is issued, a session-0 cursor once its first reply
-   * says `holdsSession`) until its caller closes it, reads it to its end, or it fails. A request
-   * on a held session other than a rollback is refused with a TypeError, nothing of it sent: in a
-   * transaction one statement runs at a time, and the cursor's statement lasts until its caller
-   * is done with it. Decided here, from what the caller did, so the refusal does not depend on
-   * whether the owner has already sent the cursor's last row (a small result) or waits for its
-   * caller to take more (owner/server.ts `#refuseBehindCursor`).
+   * Sessions held by a cursor inside a transaction, with those cursors: from when it is issued (a
+   * callback session's cursor; a session-0 cursor issued inside a transaction, or behind a BEGIN
+   * still in flight, `#session0InTransactionAt`), or else once a reply says `holdsSession`, until
+   * its caller closes it, reads it to its end, or it fails, or its transaction ends (a later
+   * session-0 reply says idle, or the idle timeout aborts it). A session-0 cursor held as it was
+   * issued is released by a reply that does not say `holdsSession`: it ran outside a transaction.
+   * A request on a held session other than a rollback is refused with a TypeError, nothing of it
+   * sent: in a transaction one statement runs at a time, and the cursor's statement lasts until
+   * its caller is done with it. A rollback closes the cursors holding its session first, as
+   * PostgreSQL's ROLLBACK closes the transaction's cursors. Decided here, from what the caller
+   * did, so the refusal does not depend on whether the owner has already sent the cursor's last
+   * row (a small result) or waits for its caller to take more (owner/server.ts
+   * `#refuseBehindCursor`).
    */
   readonly #heldBy = new Map<number, Set<CursorQueue>>();
   readonly #pending = new Map<number, Pending>();
   readonly #windowWaiters: WindowWaiter[] = [];
   readonly #live = new Set<ClientLiveState>();
   readonly #liveBySeq = new Map<number, ClientLiveState>();
-  readonly #session0 = { transaction: "idle" as TransactionState, unresolvedControl: 0 };
+  readonly #session0 = {
+    transaction: "idle" as TransactionState,
+    unresolvedControl: 0,
+    /**
+     * The highest seq whose reply said session 0 was idle after it: a cursor issued before it is
+     * no longer in a transaction, so a late `holdsSession` does not hold the session (#heldBy).
+     */
+    idleThrough: -1,
+  };
   #port: ProtocolPort | null = null;
   #generation = 0;
   #ownerId: string | null = null;
@@ -1488,8 +1505,10 @@ export class ProtocolClient {
       },
       queue,
     );
-    // A callback session is a transaction: its cursor holds it from the start (#heldBy).
-    if (seq >= 0 && session > 0) this.#hold(queue, session);
+    queue.seq = seq;
+    // A callback session is a transaction: its cursor holds it from the start (#heldBy). So does a
+    // session-0 cursor that will run inside a transaction, as far as this client knows.
+    if (seq >= 0 && (session > 0 || this.#session0InTransactionAt(seq))) this.#hold(queue, session);
     const done = promise.then((result) => result.summary);
     done.catch(() => {
       this.#unhold(queue);
@@ -1503,6 +1522,7 @@ export class ProtocolClient {
       queue.dictionaries = new StreamDictionaries();
       queue.wake?.();
     };
+    queue.close = stop;
     const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
     const release = (frame: FramePayload) => {
       this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
@@ -1551,6 +1571,29 @@ export class ProtocolClient {
     };
   }
 
+  /**
+   * Whether a session-0 request issued now as `seq` runs inside a transaction, as far as this
+   * client knows: the session's state, then the BEGIN, COMMIT and ROLLBACK still in flight before
+   * it, in issue order. Text that may do anything (`unknown`) counts as a BEGIN: a cursor held by
+   * mistake is released by its first reply (#heldBy).
+   */
+  #session0InTransactionAt(seq: number): boolean {
+    let open = this.#session0.transaction !== "idle";
+    if (this.#session0.unresolvedControl === 0) return open;
+    for (const pending of this.#pending.values()) {
+      if (pending.session !== 0 || pending.seq >= seq) continue;
+      if (pending.kind === "begin" || pending.kind === "unknown") open = true;
+      else if (pending.kind === "commit" || pending.kind === "rollback") open = false;
+    }
+    return open;
+  }
+
+  /** Releases every cursor holding `session` issued before `before` (#heldBy). */
+  #unholdSession(session: number, before = Number.POSITIVE_INFINITY): void {
+    for (const queue of [...(this.#heldBy.get(session) ?? [])])
+      if (queue.seq < before) this.#unhold(queue);
+  }
+
   /** `queue` holds `session` until its caller is done with it (#heldBy). */
   #hold(queue: CursorQueue, session: number): void {
     if (queue.released || queue.holds !== null || this.#closed) return;
@@ -1591,6 +1634,9 @@ export class ProtocolClient {
   cancel(seq: number, close = false): void {
     if (seq < 0) return; // Refused before a sequence was allocated.
     const pending = this.#pending.get(seq);
+    // An abort already requested stands: a later close (`break`, `close()`, a ROLLBACK) never
+    // turns it into a clean close, here or at the owner.
+    if (close && pending?.cancelRequested === true) return;
     if (pending && !close) pending.cancelRequested = true;
     if (pending !== undefined && !pending.sent) {
       if (!close) this.#fail(pending, new CancelledError());
@@ -1827,9 +1873,16 @@ export class ProtocolClient {
     // session stays lost until the owner's reply confirms it.
     if (session !== null && this.#isLost(session) && kind !== "rollback")
       return this.#refuse(new SessionLostError("transaction", undefined, "none"), cursor);
-    // A cursor its caller has not closed holds the session's transaction (#heldBy).
-    if (session !== null && kind !== "rollback" && this.#heldBy.has(session))
-      return this.#refuse(new TypeError(CURSOR_HOLDS_SESSION_MESSAGE), cursor);
+    // A cursor its caller has not closed holds the session's transaction (#heldBy). A rollback
+    // ends that transaction, and with it the cursor: it is closed first, so its cancel reaches the
+    // owner before the rollback, which then never waits for the cursor's caller. SQL ROLLBACK in
+    // a callback transaction is refused by the owner (the callback owns its boundary): it is not
+    // a rollback here.
+    const rollback = kind === "rollback" && (body.t === "rollback" || session === 0);
+    if (session !== null && this.#heldBy.has(session)) {
+      if (!rollback) return this.#refuse(new TypeError(CURSOR_HOLDS_SESSION_MESSAGE), cursor);
+      for (const queue of [...(this.#heldBy.get(session) ?? [])]) queue.close();
+    }
     const maxOutstanding = this.#sequencer.maxOutstanding;
     const totalInFlight = this.#pending.size + this.#windowWaiters.length;
     if (totalInFlight >= maxOutstanding)
@@ -2299,7 +2352,15 @@ export class ProtocolClient {
       summary.transaction === "idle"
     )
       this.#discharge(pending.session, pending.seq);
-    if (pending.session === 0) this.#session0.transaction = summary.transaction;
+    if (pending.session === 0) {
+      this.#session0.transaction = summary.transaction;
+      if (summary.transaction === "idle") {
+        // Every session-0 cursor issued before this request is outside a transaction now: none
+        // holds the session any longer (#heldBy).
+        this.#session0.idleThrough = Math.max(this.#session0.idleThrough, pending.seq);
+        this.#unholdSession(0, pending.seq);
+      }
+    }
     if (pending.session !== null) {
       if (
         this.#retiredSessions.has(pending.session) ||
@@ -2548,14 +2609,20 @@ export class ProtocolClient {
           pending.columns = message.columns;
           pending.columnsFromServer = true;
         }
-        // Before any frame reaches the caller, and before a settle issues waiting requests.
+        // Before any frame reaches the caller, and before a settle issues waiting requests. A
+        // session-0 cursor whose reply does not say it holds the session ran outside a
+        // transaction; one issued before a reply that said the session was idle is outside one
+        // too, whatever a late reply says (#heldBy).
         if (
-          message.holdsSession === true &&
           pending.cursor !== null &&
           !(pending.cursor instanceof ExportQueue) &&
           pending.session !== null
-        )
-          this.#hold(pending.cursor, pending.session);
+        ) {
+          if (message.holdsSession !== true) {
+            if (pending.session === 0) this.#unhold(pending.cursor);
+          } else if (pending.session !== 0 || pending.seq > this.#session0.idleThrough)
+            this.#hold(pending.cursor, pending.session);
+        }
         try {
           if (pending.cursor instanceof ExportQueue) {
             const queue = pending.cursor;
@@ -2760,6 +2827,8 @@ export class ProtocolClient {
         return;
       }
       case "sessionAborted":
+        // The idle timeout rolled the transaction back: no cursor holds it any longer (#heldBy).
+        this.#unholdSession(message.session);
         if (message.session === 0) this.#session0.transaction = "timedOut";
         if (!this.#retiredSessions.has(message.session))
           this.#sessions.set(message.session, "timedOut");
