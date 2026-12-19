@@ -5941,9 +5941,30 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const fixedMinimums = entries.map((entry) => entry.minimum);
       let windows = true,
         singleRows = false,
+        // The last recipe before refusing: two copies of each out-of-line value, not the
+        // four-copy envelope (page/read-bounds.ts `compactValues`).
+        compactValues = false,
         resultSizing = false,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
+      const sizeBound: typeof boundSource = (
+        view,
+        source,
+        governor,
+        signal,
+        target,
+        prefixRows,
+        caches,
+      ) =>
+        boundSource(
+          view,
+          compactValues ? { ...source, compactValues: true } : source,
+          governor,
+          signal,
+          target,
+          prefixRows,
+          caches,
+        );
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
@@ -5987,7 +6008,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           for (const source of sources) {
             const lookup = lookupSizing.get(source.id);
             const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
-              boundSource(
+              sizeBound(
                 runtime.sourceView(),
                 {
                   ...source,
@@ -6110,7 +6131,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 if (name === undefined || type === undefined)
                   throw new Error("Missing aggregate source column");
                 const cell = yield* readValue(
-                  boundSource(
+                  sizeBound(
                     runtime.sourceView(),
                     {
                       ...source,
@@ -6152,7 +6173,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     "XX000",
                   );
                 const row = yield* readValue(
-                  boundSource(
+                  sizeBound(
                     runtime.sourceView(),
                     {
                       ...source,
@@ -6183,7 +6204,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               if (name === undefined || type === undefined)
                 throw new Error("Missing semantic key column");
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6211,7 +6232,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               if (name === undefined || type === undefined)
                 throw new ExecutionError("Missing result column", "MINNOW_RESULT_SIZING", "XX000");
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6245,7 +6266,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               // into a fictitious >1-GiB minimum. This metadata-only, publication-stable
               // sizing pass releases every grant before complete execution admission.
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6355,6 +6376,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           // before staying on single-row fallback (if full batches still exceed cap, singleRows
           // is re-enabled on the next iteration and retryResidentSources returns false).
           singleRows = false;
+          continue;
+        }
+        if (!compactValues && minimum > runtime.sizingBytes) {
+          // Over the cap itself, not under passing pressure: the statement would be refused. Size
+          // its out-of-line values at the two copies a scan holds, without the envelope's
+          // headroom for later phases (a 64 MiB value at the default 256 MiB cap).
+          compactValues = true;
+          windows = false;
           continue;
         }
         // Opportunistically retain unretained memory segments even when the initial minimum

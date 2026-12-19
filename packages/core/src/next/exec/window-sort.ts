@@ -1167,37 +1167,18 @@ export class GroupedRows {
       return;
     }
     // Peer breaks and ties: a run equal on the first key is ordered by the others.
-    let start = s;
-    let checked = s;
-    for (let i = s + 1; i <= e; i++) {
-      if (
-        i < e &&
-        la[i] === la[i - 1] &&
-        ha[i] === ha[i - 1] &&
-        (header === null || header[ids[i] ?? 0] === header[ids[i - 1] ?? 0])
-      ) {
-        breaks[i] = 0;
-        continue;
-      }
-      if (i < e) breaks[i] = 1;
-      if (i - start > 1) {
-        if (i - start > SMALL_RANGE)
-          yield* mergeSortJob(
-            ids.subarray(start, i),
-            radix.idsB.subarray(start, i),
-            (a, b) => this.#compare(a, b, 1),
-            slice,
-          );
-        else insertionSort(ids, start, i, (a, b) => this.#compare(a, b, 1));
-        for (let j = start + 1; j < i; j++)
-          breaks[j] = this.#compare(ids[j - 1] ?? 0, ids[j] ?? 0, 1) === 0 ? 0 : 1;
-      }
-      start = i;
-      if (i - checked >= SLICE_ROWS) {
-        checked = i;
-        if (slice.due()) yield;
-      }
-    }
+    yield* peerBreaksJob(
+      ids,
+      breaks,
+      la,
+      ha,
+      header,
+      radix.idsB,
+      s,
+      e,
+      (a, b) => this.#compare(a, b, 1),
+      slice,
+    );
   }
 
   /** Frees the sort's arrays (after the window took the rows). */
@@ -3038,6 +3019,56 @@ class RadixBuffers {
     this.hiB = new Uint32Array(n);
     this.rankA = new Uint32Array(n);
     this.rankB = new Uint32Array(n);
+  }
+}
+
+/**
+ * Peer breaks of `ids[s … e)`, already ordered on its first key (`la`/`ha` words by position,
+ * `header` by id): each run equal on the first key is ordered by `compare` (the other keys, stable;
+ * `scratch` is the merge buffer) and `breaks` marks where its peers change. Every row and every
+ * comparison counts toward a deadline check (`SLICE_ROWS` rows, `Slice.tick` comparisons): a
+ * partition equal on its first key is one run, whose scan and peer comparisons otherwise ran
+ * without one, so it could neither yield nor be cancelled (Astra 1.0 review, P3).
+ */
+export function* peerBreaksJob(
+  ids: Int32Array,
+  breaks: Uint8Array,
+  la: Uint32Array,
+  ha: Uint32Array,
+  header: Uint8Array | null,
+  scratch: Int32Array,
+  s: number,
+  e: number,
+  compare: (a: number, b: number) => number,
+  slice: Slice,
+): SlicedJob<void> {
+  let start = s;
+  let rows = 0;
+  for (let i = s + 1; i <= e; i++) {
+    if (++rows >= SLICE_ROWS) {
+      rows = 0;
+      if (slice.due()) yield;
+    }
+    if (
+      i < e &&
+      la[i] === la[i - 1] &&
+      ha[i] === ha[i - 1] &&
+      (header === null || header[ids[i] ?? 0] === header[ids[i - 1] ?? 0])
+    ) {
+      breaks[i] = 0;
+      continue;
+    }
+    if (i < e) breaks[i] = 1;
+    if (i - start > 1) {
+      if (i - start > SMALL_RANGE)
+        yield* mergeSortJob(ids.subarray(start, i), scratch.subarray(start, i), compare, slice);
+      else insertionSort(ids, start, i, compare);
+      for (let j = start + 1; j < i; j++) {
+        breaks[j] = compare(ids[j - 1] ?? 0, ids[j] ?? 0) === 0 ? 0 : 1;
+        if (slice.tick()) yield;
+      }
+    }
+    start = i;
   }
 }
 

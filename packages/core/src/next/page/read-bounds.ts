@@ -28,6 +28,22 @@ import { groupAggregateMinimum } from "./group-aggregate.js";
 // plain constant load; an imported one is a live-binding read on every iteration, which V8 does
 // not hoist out of the loop (and is a getter call under SSR-style module transforms).
 const BATCH_ROWS = SHARED_BATCH_ROWS;
+/**
+ * Copies of a window's out-of-line values (page/large-value.ts) a stored scan holds at once while
+ * it decodes them: the values assembled from their parts (leased, `loadValues`) and the decoded
+ * output (exec/table-scan.ts `#workingSet` charges exactly these two). The output's byte buffer
+ * gives its old bytes back before it grows, and grows to the need rather than twice the last
+ * buffer (exec/column-target.ts `#varlen`), so the last batch's buffer is never a third copy. The
+ * parts are read through the read step's own bounded I/O (`MAX_READ_BYTES`), counted in `io`.
+ *
+ * The ordinary recipe still counts `ENVELOPE_VALUE_COPIES`: later phases of the same statement
+ * (an aggregate's output after a spill, say) are admitted after the scan and are not sized
+ * beside it, and that headroom is what has kept them inside the cap. Only a source the planner
+ * would otherwise refuse is sized with `compactValues` (exec/plan.ts), at the two copies a scan
+ * really holds: a legal 64 MiB value at the default 256 MiB cap asked 275-342 MB with four.
+ */
+const LARGE_VALUE_COPIES = 2;
+const ENVELOPE_VALUE_COPIES = 4;
 
 interface Snapshot {
   readonly pages: SpaceReader;
@@ -115,6 +131,11 @@ export interface ReadSource {
   readonly singleValueBound?: boolean;
   /** Explicit terminal export: sizing misses must not pollute the shared cache. */
   readonly retain?: boolean;
+  /**
+   * Count the two copies of each out-of-line value a scan holds (`LARGE_VALUE_COPIES`), not the
+   * four-copy envelope: the planner's last recipe before refusing a statement (exec/plan.ts).
+   */
+  readonly compactValues?: boolean;
   readonly id: number;
   readonly tableId: number;
   readonly columns: readonly number[];
@@ -293,8 +314,9 @@ function groupBoundKey(
   bitmapBytes: number,
   columnsKey: string,
   typesKey: string,
+  copies: number,
 ): string {
-  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}`;
+  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}`;
 }
 
 export function boundSource(
@@ -310,6 +332,7 @@ export function boundSource(
   signal.throwIfAborted();
   const directoryCache = directoryCacheFor(view.pages);
   const single = source.singleValueBound === true;
+  const copies = source.compactValues === true ? LARGE_VALUE_COPIES : ENVELOPE_VALUE_COPIES;
   if (single && source.columns.length !== 1)
     throw new TypeError("Single-value sizing needs one column");
   let floatColsMask = 0;
@@ -383,6 +406,7 @@ export function boundSource(
             bitmapBytes,
             columnsKey,
             typesKey,
+            copies,
           );
           const hit = groupBounds.get(key);
           if (
@@ -702,6 +726,7 @@ export function boundSource(
               segBitmapBytes,
               columnsKey,
               typesKey,
+              copies,
             )
           : null;
       if (segCacheKey !== null && groupBounds !== null) {
@@ -1229,7 +1254,7 @@ export function boundSource(
                 dictionaries +
                 largestOpen +
                 (held[w] ?? 0) +
-                4 * v +
+                copies * v +
                 output +
                 bitmapBytes;
               segMax = Math.max(segMax, wMax);

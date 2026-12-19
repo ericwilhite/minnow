@@ -79,7 +79,14 @@ import {
 } from "../vector/vector.js";
 import type { ByteWriter } from "./bytes.js";
 import { Catalog, encodeLogged, type LoggedChange } from "./catalog.js";
-import { ColumnChunk, encodeColumn, isNullAt, sourceSlot, MEMORY_CHUNK_ROWS } from "./columns.js";
+import {
+  checkValueBytes,
+  ColumnChunk,
+  encodeColumn,
+  isNullAt,
+  sourceSlot,
+  MEMORY_CHUNK_ROWS,
+} from "./columns.js";
 import type { KeyDelta } from "./key-hash.js";
 import type { Memtable } from "./memtable.js";
 import { MarkTable } from "./mark-table.js";
@@ -338,6 +345,19 @@ function all(values: ReadonlyArray<MaybePromise<void>>): MaybePromise<void> {
  * row 0) and write the wrong rows. Refused before anything is written. */
 function checkBatchRows(batch: Batch): void {
   if (batch.length > MAX_WRITE_BATCH_ROWS) throw new BatchTooLargeError(batch.length);
+}
+
+/** A stored value past the 64 MiB value limit could never be flushed: it is refused (54000,
+ * columns.ts `valueTooLarge`) before anything is written, at any memory cap. `names[k]` names
+ * `batch.columns[first + k]`. The memtable's columns refuse it again for values the write path
+ * makes itself (generated columns). */
+function checkBatchValues(batch: Batch, first: number, names: (k: number) => string): void {
+  const rows = batch.selection === null ? null : batch.selection.rows;
+  const count = batch.selection === null ? batch.length : batch.selection.count;
+  for (let c = first; c < batch.columns.length; c++) {
+    const vector = batch.columns[c];
+    if (vector !== undefined) checkValueBytes(vector, rows, count, names(c - first));
+  }
 }
 
 /** What a live re-key capture may still take (`left`), and an UPDATE's scratch, both allocated in
@@ -2405,6 +2425,7 @@ export class TableWriterImpl implements TableWriter {
 
   insert(batch: Batch, written: Selection | null): MaybePromise<number> {
     checkBatchRows(batch);
+    checkBatchValues(batch, 0, (k) => this.def.columns[k]?.name ?? String(k));
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
       this.statement.beginMutation();
@@ -3155,6 +3176,10 @@ export class TableWriterImpl implements TableWriter {
     prefetched?: PrefetchedRow,
   ): MaybePromise<number> {
     checkBatchRows(batch);
+    checkBatchValues(batch, 1, (k) => {
+      const id = this.#assigned[k];
+      return this.def.columns.find((column) => column.id === id)?.name ?? String(id);
+    });
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
       this.statement.beginMutation();
