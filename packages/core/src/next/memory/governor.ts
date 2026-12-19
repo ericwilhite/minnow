@@ -321,6 +321,11 @@ export interface MemoryGovernor {
   readonly reserveBytes: number;
   readonly usedBytes: number;
   readonly peakBytes: number;
+  /**
+   * Optional: the registered lifetime holdings (`registerPermanent`), held for good beside every
+   * request (`Governor.usableCapacity`). Without it, a caller counts none.
+   */
+  readonly permanentBytes?: number;
   admit(options: AdmitOptions): Promise<Grant>;
   /** One FIFO admission, then an atomic split. A zero-total group needs no shared capacity. */
   admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]>;
@@ -1832,6 +1837,12 @@ export class Governor implements MemoryGovernor {
     left: readonly Request[];
     /** Jobs whose owner's figure threw were refused here (`refuse`): `blocked` is stale. */
     refusedJobs: boolean;
+    /**
+     * The same state once every outside event has released what it keeps (`#outsideState`): the
+     * caches' pinned bytes, and the grants and pins of work parked on its caller
+     * (`waitForCaller`), each exactly as `state` counts it, loans as loans. Read on refusal only.
+     */
+    without: () => RoomState;
   } {
     const live = new Set(members);
     const jobs = new Set(this.#holders.filter((request) => request.holdings === null));
@@ -2047,10 +2058,13 @@ export class Governor implements MemoryGovernor {
     // their space's union under keys of their own, which no member's leaving removes; its grants
     // count in `computeState`, beside everything else counted.
     const parkedNow = this.#parkedReads();
+    const parkedKeys = new Set<Member>();
     for (const set of parkedNow.pins) {
       let union = unions.get(set.space);
       if (union === undefined) unions.set(set.space, (union = { members: new Map(), value: null }));
-      union.members.set({ ...PARKED_MEMBER }, set);
+      const key = { ...PARKED_MEMBER };
+      parkedKeys.add(key);
+      union.members.set(key, set);
     }
     for (const member of live) join(member);
     // Queued jobs' owners (each once, with any live member that is lent it).
@@ -2064,12 +2078,26 @@ export class Governor implements MemoryGovernor {
     let jobsHeld: { used: number; loaned: number } | null = null;
     let jobsGrants: Set<GrantImpl> | null = null;
     const state = (): RoomState => (stateCache ??= computeState());
-    const computeState = (): RoomState => {
-      let used = this.#staying + grantsUsed + plainPins + inputs,
+    /**
+     * `outside`: with what only an outside event releases (the caches' pinned bytes, the parked
+     * works' grants and pins). Without it (`without`), each owner's figure is read at the pins
+     * that then remain, so nothing it keeps is credited twice (Neon P2-3: the parked work's
+     * progress loan was credited to ordinary room).
+     */
+    const computeState = (outside = true): RoomState => {
+      let used = (outside ? this.#staying : this.permanentBytes) + grantsUsed + plainPins + inputs,
         loaned = grantsLoaned;
+      const values = new Map<PinSpace, number>();
       for (const [space, union] of unions) {
-        union.value ??= unionValue(space, [...union.members.values()]);
-        used += union.value;
+        let value: number;
+        if (outside) value = union.value ??= unionValue(space, [...union.members.values()]);
+        else {
+          const sets: PinSet[] = [];
+          for (const [member, set] of union.members) if (!parkedKeys.has(member)) sets.push(set);
+          value = sets.length === 0 ? 0 : unionValue(space, sets);
+        }
+        values.set(space, value);
+        used += value;
       }
       const lentGrants = new Set<Grant>();
       // Where each pin lies (`plainPinsIn`, `unionIn`): a member's figure pin in the owner it
@@ -2082,11 +2110,11 @@ export class Governor implements MemoryGovernor {
       let unionIn: Map<unknown, number> | null = null;
       if (unions.size > 0) {
         unionIn = new Map();
-        for (const [space, union] of unions)
+        for (const space of unions.keys())
           for (const entry of owners.values())
             if (entry.owner.pins === space) {
               const key = ownerKey(entry.owner);
-              unionIn.set(key, (unionIn.get(key) ?? 0) + (union.value ?? 0));
+              unionIn.set(key, (unionIn.get(key) ?? 0) + (values.get(space) ?? 0));
               break;
             }
       }
@@ -2146,11 +2174,13 @@ export class Governor implements MemoryGovernor {
       }
       // What work parked on an outside caller holds stays (`waitForCaller`), each grant once
       // beside everything counted above.
-      const parked = this.#callerHeld(
-        (grant) =>
-          grantRefs.has(grant) || lentGrants.has(grant) || (jobsGrants?.has(grant) ?? false),
-        parkedNow.grants,
-      );
+      const parked = outside
+        ? this.#callerHeld(
+            (grant) =>
+              grantRefs.has(grant) || lentGrants.has(grant) || (jobsGrants?.has(grant) ?? false),
+            parkedNow.grants,
+          )
+        : { used: 0, loaned: 0 };
       return {
         used: used + jobsHeld.used + parked.used,
         loaned: loaned + jobsHeld.loaned + parked.loaned,
@@ -2188,7 +2218,14 @@ export class Governor implements MemoryGovernor {
             break;
           }
       if (all && faultless())
-        return { state: full, blocked: [], jobsLeft: 0, left: [], refusedJobs: false };
+        return {
+          state: full,
+          blocked: [],
+          jobsLeft: 0,
+          left: [],
+          refusedJobs: false,
+          without: () => computeState(false),
+        };
     }
     for (let moved = true; moved;) {
       moved = false;
@@ -2237,6 +2274,7 @@ export class Governor implements MemoryGovernor {
       jobsLeft: jobs.size,
       left: [...jobs],
       refusedJobs: false,
+      without: () => computeState(false),
     };
     // An owner that broke the placement contract: the members keeping its grants are refused,
     // typed (the drain), or the caller's own check throws (`servableNow`); in a check with no
@@ -2613,7 +2651,14 @@ export class Governor implements MemoryGovernor {
       if (entry === undefined) owners.set(key, (entry = { owner, pins: 0, at: owners.size + 1 }));
       return entry;
     };
+    // The parked works' pins join their space's union, as `#bank` joins them: an owner's figure
+    // is read at that union even when no waiting member pins in its space (Neon P3-1).
     const unions = new Map<PinSpace, PinSet[]>();
+    for (const set of parked.pins) {
+      let union = unions.get(set.space);
+      if (union === undefined) unions.set(set.space, (union = []));
+      union.push(set);
+    }
     try {
       for (const m of members) {
         const pinned = m.holdings.pinned?.() ?? 0;
@@ -2776,6 +2821,10 @@ export class Governor implements MemoryGovernor {
     }
     for (const owner of owners.values()) for (const grant of owner.grants) reads.add(grant);
     for (const { returns } of jobs) for (const { grant } of returns ?? []) reads.add(grant);
+    // Work parked on its caller keeps its grants beside every member (`#callerHeld` below): bytes
+    // moved into one change what stays (Neon P3-1: such a move refused nothing until a later
+    // drain).
+    for (const grant of parkedNow.grants) reads.add(grant);
     this.#boundReads = reads;
     // Pins by identity lie in the owner of their space (the first counted), else in none.
     const unionIn = new Map<unknown, number>();
@@ -3006,7 +3055,7 @@ export class Governor implements MemoryGovernor {
         }
         return refused;
       }
-      const { blocked, state, refusedJobs } = this.#bank(members, true, [], true);
+      const { blocked, state, refusedJobs, without } = this.#bank(members, true, [], true);
       // Jobs whose owner's figure threw were just refused: what was blocked was judged with them
       // still queued. Judged again without them, never refused on that (#77 r3 review finding 6).
       if (refusedJobs) {
@@ -3039,6 +3088,12 @@ export class Governor implements MemoryGovernor {
       const rawRoom = roomMost(this, state, request.includesProgress);
       const available = Math.max(0, rawRoom);
       const pinned = this.pinnedCacheBytes + this.callerHeldBytes;
+      // The room once every outside event has released what it keeps, by the same rule: what
+      // those events keep, taken out of the state exactly as it was counted, loans as loans (Neon
+      // P2-3: the parked cursor's whole holding, its progress loan included, was added to an
+      // ordinary request's room, and a request that cannot fit on an idle database was named
+      // transient).
+      const freed = pinned > 0 ? roomMost(this, without(), request.includesProgress) : rawRoom;
       this.#reject(
         queue,
         request,
@@ -3058,9 +3113,9 @@ export class Governor implements MemoryGovernor {
           // query's 5 MiB parameter ran once the live query closed).
           core.length > 1
             ? "knot"
-            : pinned > 0 && request.bytes <= rawRoom + pinned
+            : pinned > 0 && request.bytes <= freed
               ? "external"
-              : this.permanentBytes > 0 && request.bytes <= rawRoom + pinned + this.permanentBytes
+              : this.permanentBytes > 0 && request.bytes <= freed + this.permanentBytes
                 ? "lifetime"
                 : "own",
         ),
@@ -3085,12 +3140,16 @@ export class Governor implements MemoryGovernor {
     const outside = this.pinnedCacheBytes + this.callerHeldBytes;
     if (outside <= 0) return false;
     const progress = this.#progress;
-    const { state, left } = this.#bank(members, false);
+    const { state, left, without } = this.#bank(members, false);
     if (this.#progress !== progress) return false;
+    let freed: RoomState | null = null;
     for (const job of left) {
       if (!candidate(job)) continue;
       const rawRoom = roomMost(this, state, job.includesProgress);
-      if (job.bytes > rawRoom + outside) continue;
+      // Fits once the outside events release what they keep, counted as the state counts it (a
+      // parked cursor's progress loan frees no ordinary room: Neon P2-3).
+      freed ??= without();
+      if (job.bytes > roomMost(this, freed, job.includesProgress)) continue;
       const queue = this.#queueOf(job);
       if (queue === null) continue;
       this.#reject(

@@ -4060,8 +4060,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
   }
 
-  /** Retry only after an operation has aborted its provisional writer and released its lock. */
-  #metadataRetry<T>(work: () => MaybePromise<T>, signal?: AbortSignal): MaybePromise<T> {
+  /**
+   * Retry only after an operation has aborted its provisional writer and released its lock.
+   * `statementWaits`: an executing statement awaits it (its growth is refused at once, transient,
+   * rather than left waiting for an outside event: `WriteCredits.growTo`).
+   */
+  #metadataRetry<T>(
+    work: () => MaybePromise<T>,
+    signal?: AbortSignal,
+    statementWaits = false,
+  ): MaybePromise<T> {
     return this.#metadataBudget.retry(
       work,
       () => {
@@ -4075,13 +4083,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         this.#check();
       },
-      signal ? (wanted) => this.#credits.growTo(this.#metadataGrant, wanted, signal) : undefined,
+      signal !== undefined || statementWaits
+        ? (wanted) =>
+            this.#credits.growTo(this.#metadataGrant, wanted, signal, false, statementWaits)
+        : undefined,
     );
   }
 
-  async #metadataAsync<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async #metadataAsync<T>(
+    work: () => Promise<T>,
+    signal?: AbortSignal,
+    statementWaits = false,
+  ): Promise<T> {
     try {
-      return await this.#metadataRetry(work, signal);
+      return await this.#metadataRetry(work, signal, statementWaits);
     } finally {
       this.#credits.retireMetadataHeadroom(0);
     }
@@ -4105,12 +4120,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal?: AbortSignal,
     includesProgress = false,
     holdings?: () => WaitingHoldings,
+    /**
+     * An executing statement awaits this minimum (its begin, step, catalog change, statement end
+     * or commit): its growth is refused at once, transient, rather than left waiting for an
+     * outside event (`WriteCredits.prepareMetadata`). Flushes, merges and recovery leave it unset.
+     */
+    statementWaits = false,
   ): MaybePromise<void> {
     if (this.#minimumState !== this.#state || this.#minimumCatalog !== catalog) {
       const refreshed = this.#recalculateMinimum(catalog, signal, holdings !== undefined);
       if (refreshed instanceof Promise)
         return this.#trackMinimum(
-          refreshed.then(() => this.#prepareMinimum(catalog, signal, includesProgress, holdings)),
+          refreshed.then(() =>
+            this.#prepareMinimum(catalog, signal, includesProgress, holdings, statementWaits),
+          ),
           holdings !== undefined,
         );
     }
@@ -4150,7 +4173,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // The flushes it waits for count as the owner's (`#flushing`).
       return this.#trackMinimum(
         (signal === undefined ? ended : waitCommandMaintenance(ended, signal)).then(() =>
-          this.#prepareMinimum(catalog, signal, includesProgress, holdings),
+          this.#prepareMinimum(catalog, signal, includesProgress, holdings, statementWaits),
         ),
         holdings !== undefined,
       );
@@ -4158,8 +4181,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // A statement's step carries its statement's holdings: the governor refuses its growth
     // (53200) when it could never be served beside them, the owner's queued growth included.
     const metadata = native
-      ? this.#credits.prepareNativeMinimum(headroom, signal, includesProgress)
-      : this.#credits.prepareMetadata(headroom, signal, false, holdings);
+      ? this.#credits.prepareNativeMinimum(headroom, signal, includesProgress, statementWaits)
+      : this.#credits.prepareMetadata(headroom, signal, false, holdings, statementWaits);
     if (metadata instanceof Promise) {
       // Only a statement's metadata growth carries its holdings; a native step's is the owner's
       // growth, and its step's credit is reclaimed when it ends.
@@ -4527,7 +4550,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (needed + rootBytes <= capacity && !this.#credits.hasLoans) {
         // This route proved the entire root +native compound step fits the same
         // selected capacity. Replenishing its own metadata is part of that step.
-        await this.#prepareMinimum(catalog, signal, capacity === this.#credits.governor.capBytes);
+        await this.#prepareMinimum(
+          catalog,
+          signal,
+          capacity === this.#credits.governor.capBytes,
+          undefined,
+          true,
+        );
         this.#credits.reclaimNativeStep();
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Native commit/maintenance can acquire a loan across the metadata await.
         if (!this.#credits.metadataReady || this.#credits.hasLoans) continue;
@@ -4597,7 +4626,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Admit the proposed schema before DDL mutates synchronous state/pins. */
   prepareCatalog(catalog: Catalog): MaybePromise<void> {
-    return this.#prepareMinimum(catalog);
+    return this.#prepareMinimum(catalog, undefined, false, undefined, true);
   }
 
   /** Charges (or returns) resident metadata bytes; async owners handle temporary pressure. */
@@ -4951,7 +4980,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#holdStep(bytes, growth, true);
     let admitted: MaybePromise<void>;
     try {
-      const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings);
+      const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings, true);
       admitted =
         prepared instanceof Promise
           ? this.#admitAfterMinimum(prepared, bytes, growth, step)
@@ -5177,12 +5206,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * A row read's refusal, deterministic (`overCap`) when what the read is known to hold at once
-   * (`knownBytes`, a lower bound: `KnownReadBytes`) exceeds what the cap admits for an ordinary
-   * request. The read learns its need one page at a time, so a refusal judged on the page it asks
-   * for next (fits once a live query closes) said nothing of the rows still to come: a bulk UPDATE
-   * of 60 rows of 5 MiB, which never fits at the default cap, was refused as transient beside a
-   * live query, and only once it closed as deterministic (Astra High P2). Every other refusal is
-   * returned as is.
+   * (`knownBytes`, a lower bound: `KnownReadBytes`) exceeds what an ordinary request may ever be
+   * granted beside the registered lifetime holdings (`usableCapacity`: they are held for good, on
+   * an idle database too, and the read's output is none of them). The read learns its need one
+   * page at a time, so a refusal judged on the page it asks for next (fits once a live query
+   * closes) said nothing of the rows still to come: a bulk UPDATE of 60 rows of 5 MiB, which never
+   * fits at the default cap, was refused as transient beside a live query, and only once it closed
+   * as deterministic (Astra High P2). With 45 rows (225 MiB, the cap admitting 224 less 3 MB held
+   * for good) the read knew only 220 MiB: the row still in a memtable counted nothing, and the
+   * lifetime holdings were left out (Astra P2, second round). Every other refusal is returned as
+   * is.
    */
   #readRefusal(error: unknown, knownBytes: (() => number) | undefined): unknown {
     if (!(error instanceof MemoryAdmissionError) || error.overCap || knownBytes === undefined)
@@ -5194,7 +5227,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return error;
     }
     const governor = this.#credits.governor;
-    const admits = governor.capBytes - governor.reserveBytes;
+    const admits = governor.capBytes - governor.reserveBytes - (governor.permanentBytes ?? 0);
     if (!(known > admits)) return error;
     return deterministicAdmissionError(
       "write path row read",
@@ -5493,7 +5526,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal: AbortSignal,
   ): Promise<PreparedWriteCredit> {
     signal.throwIfAborted();
-    await this.#prepareMinimum(undefined, signal);
+    await this.#prepareMinimum(undefined, signal, false, undefined, true);
     // The rows this step is admitted stay out of reclaim until `protectRows` installs its floor:
     // a drain the growth's own close starts may ask the row account to reclaim, and would take
     // back the idle bytes just grown (an untyped "Prepared row progress must already be
@@ -5510,6 +5543,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#grant,
           this.#grant.allocated + this.#grant.loaned + bytes + WRITE_ROW_STEP_BYTES + growth(),
           signal,
+          false,
+          true,
         );
       }
       this.#check();
@@ -5808,7 +5843,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     await this.#takeSlot("writer", options.signal);
     try {
       this.#check();
-      await this.#prepareMinimum(this.#catalog, options.signal);
+      await this.#prepareMinimum(this.#catalog, options.signal, false, undefined, true);
       options.signal?.throwIfAborted();
       this.#check();
       // Backpressure: frozen memtables awaiting publication past their cap, or memtables across
@@ -5819,7 +5854,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES) {
         if (this.#nextFlushReady() === null && !this.#freezeBlockingTails()) {
           // A freeze's state pin waits for its metadata (#freezeBuilds).
-          const froze = this.#metadataRetry(() => this.#freezeBuilds(), options.signal);
+          const froze = this.#metadataRetry(() => this.#freezeBuilds(), options.signal, true);
           if (!(froze instanceof Promise ? await froze : froze)) break;
         }
         const before = this.#flushProgress();
@@ -6275,7 +6310,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
     try {
       // Native roots fund every step against the whole cap; so does their statement end.
-      const admission = this.#prepareMinimum(tx.catalog, signal, tx.nativeCommands);
+      const admission = this.#prepareMinimum(
+        tx.catalog,
+        signal,
+        tx.nativeCommands,
+        undefined,
+        true,
+      );
       return admission instanceof Promise ? admission.catch(refused) : admission;
     } catch (error) {
       return refused(error);
@@ -6316,16 +6357,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async #commitFts(tx: TransactionImpl, request: CommitRequest | null): Promise<CommitReceipt> {
-    await this.#prepareMinimum(tx.catalog);
+    await this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
     let reservation: FtsMutationCommit | null = null;
     const keyed = await hasFtsKeyedWrites(tx, { signal: this.#commitAbort.signal });
     const mutations = keyed
-      ? await this.#metadataAsync(async () => this.#ensureFtsMutations())
+      ? await this.#metadataAsync(async () => this.#ensureFtsMutations(), undefined, true)
       : null;
     try {
       if (mutations !== null) {
-        reservation = await this.#metadataAsync(() =>
-          mutations.prepare(() => ftsMutationScan(tx), this.#commitAbort.signal),
+        reservation = await this.#metadataAsync(
+          () => mutations.prepare(() => ftsMutationScan(tx), this.#commitAbort.signal),
+          undefined,
+          true,
         );
         this.#ftsMutationCommit = { tx, reservation };
       }
@@ -6334,7 +6377,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (await hasFtsInserts(tx, { signal: this.#commitAbort.signal })) {
         const previous = this.#ftsPending;
         if (previous && previous.lsn > 0) await this.#appender.durable(previous.lsn);
-        let seal = await this.#metadataAsync(() => this.#stageFts(tx));
+        let seal = await this.#metadataAsync(() => this.#stageFts(tx), undefined, true);
         // The outer retry/admission await is part of preparation too. Seal the claim only
         // after it resumes, before dispatching to the row encoder.
         if (
@@ -6342,7 +6385,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           (seal.renderer !== this.#ftsRenderer ||
             !stableFtsRenderer(seal.renderer, seal.workspaceBytes))
         )
-          seal = await this.#metadataAsync(() => this.#stageFts(tx, false));
+          seal = await this.#metadataAsync(() => this.#stageFts(tx, false), undefined, true);
         tx.ftsSeal = seal;
       }
       // Reference-free keyed effects require no manifest publication, even if a flush is
@@ -6536,7 +6579,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): Promise<CommitReceipt> {
     try {
       this.#check();
-      const minimum = this.#prepareMinimum(tx.catalog);
+      const minimum = this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
       if (minimum instanceof Promise)
         return this.#commitAfterMinimum(minimum, tx, request, staged, preflighted);
       const commit = this.#credits.prepareCommit(this.#commitAbort.signal);
@@ -6670,7 +6713,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const guard = retryGuard("commit preparation");
     for (;;) {
       guard.retry();
-      const metadata = this.#prepareMinimum(tx.catalog);
+      const metadata = this.#prepareMinimum(tx.catalog, undefined, false, undefined, true);
       if (metadata instanceof Promise) {
         await metadata;
         continue;
@@ -9365,7 +9408,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return Promise.reject(error);
     }
     return this.#trackStaging(
-      this.#metadataAsync(() => this.#stageNow(candidates, signal), signal),
+      this.#metadataAsync(() => this.#stageNow(candidates, signal), signal, true),
     );
   }
 
@@ -9393,7 +9436,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * committed rows.
    */
   #restage(tx: TransactionImpl, id: number): Promise<Map<number, PublishedRows>> {
-    return this.#trackStaging(this.#metadataAsync(() => this.#restageNow(tx, id)));
+    return this.#trackStaging(this.#metadataAsync(() => this.#restageNow(tx, id), undefined, true));
   }
 
   async #restageNow(tx: TransactionImpl, id: number): Promise<Map<number, PublishedRows>> {

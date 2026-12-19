@@ -852,19 +852,39 @@ at once (`overCap: false`, retryable: "open cursors keep while they wait for the
 of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
 cursor itself is untouched. `callerHeldBytes` reports the parked total.
 
-Owner work is no member of a knot, but a statement can wait for it: its commit's preparation
-(`write/credits.ts` `prepareCommit`, admitted with `statementWaits`). Under load, an UPDATE's commit
-preparation queued while a second client's cursor ran; the cursor parked, and the UPDATE waited
-until that cursor's reader finished. `#refuseBesideOutside` refuses the oldest such job the safety
-order never serves when it would fit without the outside bytes (parked cursors, pinned cache
-bytes): transient, like a member. Other owner work (a flush, a merge) waits for those events. `memory/caller-wait.test.ts`
-holds the governor laws; `testing/cursor-caller-wait-memory.test.ts` the production repros.
+Owner work is no member of a knot, but a statement can wait for it: every writer growth an
+executing statement awaits is admitted with `statementWaits`. That is its commit's preparation
+(`write/credits.ts` `prepareCommit`) and its metadata minimum, rows, catalog, FTS and staging growth
+(`WritePathImpl.#prepareMinimum`, `#metadataRetry`, `WriteCredits.growTo`, each called with
+`statementWaits` from `begin`, a step's admission, `reserveCommandRows`, `prepareCatalog`,
+`prepareFtsMutation`, staging and commit). Under load, an UPDATE's commit preparation queued while
+a second client's cursor ran; the cursor parked, and the UPDATE waited until that cursor's reader
+finished. Then a statement's metadata minimum did the same: two clients' parked wide cursors, and
+a third client's 100-row UPDATE waited 43 s; 13 parked cursors, and a 1-row UPDATE or INSERT waited
+29-45 s, forever under a liveness lock (Fable P1). `#refuseBesideOutside` refuses the oldest such
+job the safety order never serves when it would fit without the outside bytes (parked cursors,
+pinned cache bytes): transient, like a member. Only the owner's background work (a flush, a merge,
+recovery) leaves `statementWaits` unset, and waits for those events.
+`memory/caller-wait.test.ts` holds the governor laws; `testing/cursor-caller-wait-memory.test.ts`
+the production repros.
+
+Whether a refusal fits once the outside bytes leave is read from the safety order's own state
+without them (`#bank`'s `without`): the pinned cache bytes, the parked grants and the parked pins,
+each taken out exactly as the state counted it, loans as loans, and each owner's figure read again
+at the pins that remain. A parked cursor's progress loan uses only physical room, so it frees no
+ordinary room (Neon P2-3: its whole holding was added to an ordinary request's room, and a request
+that cannot fit on an idle database was named transient). The parked grants are among the grants
+a credit move re-runs the knot check for (`#boundReads`), and the parked pins join their space's
+union in the knot cache's inputs (`#knotInputs`), as they do in the order (Neon P3-1).
 
 `#breakKnots` decides `overCap` from the unclamped room: a request that does not fit even after
 every staying byte (pinned cache, parked cursors) leaves is deterministic, never transient. The
-write path's row read records the large out-of-line bytes of whole pages it reads
-(`KnownReadBytes`); a transient refusal whose known need exceeds the usable cap is reported as
-deterministic, because no retry can fit it.
+write path's row read records what it copies into its output (`KnownReadBytes`): the large
+out-of-line bytes of whole pages it reads, and the variable-length bytes of the requested rows of
+unpublished memtables (a 45-row bulk UPDATE of 5 MiB rows knew only its 44 stored rows). A
+transient refusal whose known need exceeds what an ordinary request may ever be granted beside the
+lifetime holdings (`usableCapacity(false)`) is reported as deterministic, because no retry can fit
+it.
 
 ## Legacy isolated grants
 

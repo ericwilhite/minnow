@@ -201,10 +201,11 @@ export class WriteCredits {
     headroom: number,
     signal?: AbortSignal,
     includesProgress = false,
+    statementWaits = false,
   ): MaybePromise<void> {
     const metadata = this.metadata.allocated + headroom;
     if (this.#nativeReady() && this.metadata.held >= metadata) {
-      return this.prepareMetadata(headroom, signal, includesProgress);
+      return this.prepareMetadata(headroom, signal, includesProgress, undefined, statementWaits);
     }
     return this.#growTo(
       this.metadata,
@@ -214,6 +215,8 @@ export class WriteCredits {
       includesProgress,
       undefined,
       true,
+      undefined,
+      statementWaits,
     );
   }
 
@@ -739,12 +742,16 @@ export class WriteCredits {
     return this.#rowWait;
   }
 
-  /** Keep the next metadata step prepaid in addition to actual native live allocations. */
+  /**
+   * Keep the next metadata step prepaid in addition to actual native live allocations.
+   * `statementWaits`: an executing statement awaits this growth (`#growTo`).
+   */
   prepareMetadata(
     bytes: number,
     signal?: AbortSignal,
     includesProgress = false,
     holdings?: () => WaitingHoldings,
+    statementWaits = false,
   ): MaybePromise<void> {
     const before = this.#metadataHeadroom;
     // The complete simultaneous workspace, before any of its allocations or waits.
@@ -770,6 +777,7 @@ export class WriteCredits {
       undefined,
       false,
       holdings,
+      statementWaits,
     );
   }
 
@@ -812,14 +820,26 @@ export class WriteCredits {
   }
 
   /** Fund a next step after its provisional state has unwound. Only actual live
-   * bytes and the complete minimum of an already-running step survive the wait. */
+   * bytes and the complete minimum of an already-running step survive the wait.
+   * `statementWaits`: an executing statement awaits this growth (`#growTo`). */
   growTo(
     grant: Grant,
     wanted: number,
     signal?: AbortSignal,
     includesProgress = false,
+    statementWaits = false,
   ): Promise<void> {
-    return this.#growTo(grant, wanted, signal, 0, includesProgress);
+    return this.#growTo(
+      grant,
+      wanted,
+      signal,
+      0,
+      includesProgress,
+      undefined,
+      false,
+      undefined,
+      statementWaits,
+    );
   }
 
   async #growTo(
@@ -831,6 +851,13 @@ export class WriteCredits {
     funding?: "commit" | "merge",
     nativeMinimum = false,
     holdings?: () => WaitingHoldings,
+    /**
+     * An executing statement awaits this growth (a commit's preparation always does): the
+     * governor refuses it at once, transient, rather than leaving it waiting for an outside event
+     * (`NativeGrantGroupOptions.statementWaits`). Only the owner's own background work (a flush,
+     * a merge, recovery) leaves it unset.
+     */
+    statementWaits = false,
   ): Promise<void> {
     const accounts = [this.rows, this.metadata, this.commits, this.merge];
     const target = accounts.indexOf(grant);
@@ -978,9 +1005,11 @@ export class WriteCredits {
           // The writer holds its floors (and, inside a native step, the root its retained base)
           // through this wait and cannot release them: holder growth (GOVERNOR-WAIT-POLICY).
           holdsCredit: this.holderChain,
-          // A commit's preparation: its statement waits for it (refused, transient, rather than
-          // left waiting for a cursor's caller or a live query's close).
-          ...(funding === "commit" ? { statementWaits: true as const } : {}),
+          // Growth a statement waits for (a commit's preparation, a statement's metadata, rows
+          // or catalog step): refused, transient, rather than left waiting for a cursor's caller
+          // or a live query's close (Fable P1: a statement's metadata minimum waited 29-45 s, or
+          // forever under a liveness lock, beside parked cursors).
+          ...(funding === "commit" || statementWaits ? { statementWaits: true as const } : {}),
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
           // Joined only for the wait: most growth is served at once, and a statement's signal is

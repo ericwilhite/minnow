@@ -14,7 +14,14 @@
  * request whose shortfall exceeded the external bytes was still named transient.
  */
 import { afterEach, expect, it } from "vitest";
-import { Governor, reserveFor, type WaitingHoldings } from "./governor.js";
+import {
+  Governor,
+  reserveFor,
+  type LentHoldings,
+  type PinSet,
+  type PinSpace,
+  type WaitingHoldings,
+} from "./governor.js";
 
 const MiB = 1 << 20;
 const CAP = 32 * MiB;
@@ -261,3 +268,211 @@ it.each([
     expect(governor.usedBytes).toBe(0);
   },
 );
+
+/**
+ * Neon P2-3: a parked cursor's progress loan frees no ordinary room. A cursor parks holding 1 MiB
+ * of ordinary credit and a 4 MiB progress loan (`Grant.borrow`, physical room only). A statement
+ * keeping 24 MiB asks 6 MiB more, ordinary: once the cursor goes it has 28 − 24 = 4 MiB, so it can
+ * never fit, on an idle database too (`overCap: true`). The whole 5 MiB the cursor holds was added
+ * to the ordinary room, and it was named transient. Asking 4 MiB fits once the cursor goes:
+ * transient.
+ */
+it.each([
+  { ask: 6 * MiB, overCap: true },
+  { ask: 4 * MiB, overCap: false },
+])(
+  "counts a parked cursor's progress loan as no ordinary room (Neon P2-3: ask $ask, overCap $overCap)",
+  async ({ ask, overCap }) => {
+    const governor = new Governor(CAP);
+    expect(USABLE).toBe(28 * MiB);
+    const own = await governor.admit({ label: "own", minimumBytes: 24 * MiB, spillable: false });
+    const cursor = await governor.admit({ label: "cursor", minimumBytes: MiB, spillable: false });
+    const loan = await cursor.borrow(4 * MiB);
+    expect(cursor.loaned).toBe(4 * MiB);
+    const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+    expect(governor.callerHeldBytes).toBe(5 * MiB);
+    const refused = await within(group(governor, ask, { grants: [own] }));
+    expect(refused).toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200", overCap });
+    if (!overCap) expect((refused as Error).message).toMatch(/open cursors/u);
+    unpark();
+    loan.repay();
+    cursor.close();
+    own.close();
+    expect(governor.usedBytes).toBe(0);
+  },
+);
+
+/**
+ * Neon P2-3, for owner work a statement waits for (`#refuseBesideOutside`): beside a parked cursor
+ * holding 1 MiB and a 4 MiB progress loan, the writer keeps a 4 MiB floor and its commit asks
+ * 25 MiB, ordinary. Once the cursor goes it has 28 − 4 = 24 MiB: not this rule's (it waits, as
+ * other owner work does, and is served once the writer's floor goes). Counting the loan as
+ * ordinary room, it was refused as transient.
+ */
+it("leaves owner work beside a parked progress loan waiting when it would not fit once the cursor goes (Neon P2-3)", async () => {
+  const governor = new Governor(CAP);
+  const chain = governor.openHolderChain("writer", "writer");
+  const owner = await governor.admit({ label: "writer", minimumBytes: 4 * MiB, spillable: false });
+  const cursor = await governor.admit({ label: "cursor", minimumBytes: MiB, spillable: false });
+  const loan = await cursor.borrow(4 * MiB);
+  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+  const job = governor
+    .admitGroup({
+      label: "complete grow write commit buffers",
+      grants: [{ label: "growth", minimumBytes: 25 * MiB, spillable: false }],
+      holdsCredit: chain,
+      returns: () => [{ grant: owner, bytes: 0 }],
+      statementWaits: true,
+    })
+    .then(
+      (grants) => {
+        for (const grant of grants) grant.close();
+        return "served" as const;
+      },
+      (error: unknown) => error,
+    );
+  expect(await within(job)).toBe(PENDING);
+  unpark();
+  loan.repay();
+  cursor.close();
+  expect(await within(job)).toBe(PENDING);
+  owner.close();
+  expect(await within(job)).toBe("served");
+  chain.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+/**
+ * Neon P3-1: bytes moved into a parked work's grant (`transferCredit`) raise what stays beside every
+ * waiter, so the knot check runs at once (`#refuseDropped` reads only grants the last check read,
+ * and the parked works' grants were not among them). A waiter servable once a running holder ends
+ * is unservable once that holder's credit moves into the parked cursor's grant: refused then,
+ * transient (it fits once the cursor goes), not left waiting until some later drain.
+ */
+it("refuses at once a waiter that credit moved into a parked grant makes unservable (Neon P3-1)", async () => {
+  const governor = new Governor(CAP);
+  const own = await governor.admit({ label: "own", minimumBytes: 4 * MiB, spillable: false });
+  const cursor = await governor.admit({ label: "cursor", minimumBytes: 2 * MiB, spillable: false });
+  const running = await governor.admit({
+    label: "running",
+    minimumBytes: 10 * MiB,
+    spillable: false,
+  });
+  const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
+  // 4 + 2 + 20 ≤ 28 once the running holder ends: kept waiting.
+  const waiting = group(governor, 20 * MiB, { grants: [own] });
+  expect(await within(waiting)).toBe(PENDING);
+  // 8 MiB of the running holder's credit moves into the parked grant: 4 + 10 + 20 > 28.
+  expect(governor.transferCredit(running, cursor, 8 * MiB)).toBe(true);
+  const refused = await within(waiting, 0);
+  expect(refused).toMatchObject({
+    name: "MemoryAdmissionError",
+    sqlState: "53200",
+    overCap: false,
+  });
+  expect((refused as Error).message).toMatch(/open cursors/u);
+  unpark();
+  running.close();
+  cursor.close();
+  own.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+/**
+ * Neon P3-1: the knot check's cache keys on each owner's figure at the pins in it (`#knotInputs`),
+ * and the order counts the parked works' pins in their space's union, inside that space's owner
+ * (`#bank`). The cache read the union without them: with no waiting member pinning in the space,
+ * it read the owner's figure at 0 only, never at the parked pins the order reads it at.
+ *
+ * Cap 40 MiB (ordinary 35). The writer's 30 MiB account is lent to a waiting step S (6 MiB) and
+ * named by queued maintenance J (2 MiB, returning 2 MiB of it once served). A cursor parks with a
+ * snapshot pinning 2 MiB of the writer's space. The order: J (30 + 2 fits), then S beside 28 MiB
+ * kept (34 fits): no knot, and the cache keeps its inputs. Then the writer's figure at the parked
+ * pins alone changes (within its contract: never above its grants): S needs 30 + 6 > 35 after J,
+ * a knot of one. Test builds run the whole order on every cache hit and throw
+ * (`VERIFY_KNOT_CACHE`); with the parked pins among the inputs the check misses, and the order
+ * refuses S.
+ */
+it("keys the knot check's cache on an owner's figure at parked pins no waiter shares (Neon P3-1)", async () => {
+  expect(process.env.MINNOW_VERIFY_KNOT_CACHE).toBe("1");
+  const g = new Governor(40 * MiB);
+  expect(g.capBytes - g.reserveBytes).toBe(35 * MiB);
+  const chain = g.openHolderChain("writer", "writer");
+  chain.transactionOpen = true;
+  const w = await g.admit({ label: "writer", minimumBytes: 30 * MiB, spillable: false });
+  // The finite holder takes the rest of the ordinary room, so nothing is served now.
+  const f = await g.admit({
+    label: "finite",
+    minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes,
+    spillable: false,
+  });
+  const PARKED = 2 * MiB;
+  const space: PinSpace = {
+    union: (sets) => (sets.length === 0 ? 0 : PARKED),
+    version: () => 1,
+  };
+  const set: PinSet = { space };
+  const unpark = g.waitForCaller(() => ({ grants: [], pins: () => set }));
+  // The writer's figure: what it holds beyond the pins in it; with the knob on, at the parked
+  // pins it keeps its whole account.
+  let knob = false;
+  const owner: LentHoldings = {
+    grants: [w],
+    pins: space,
+    retained: (pins) => (knob && pins === PARKED ? w.held : Math.max(0, w.held - pins)),
+  };
+  const stop = new AbortController();
+  const settle = (work: Promise<ReadonlyArray<{ close(): void }>>) =>
+    work.then(
+      (grants) => {
+        for (const grant of grants) grant.close();
+        return "served";
+      },
+      (error: unknown) => String((error as { sqlState?: string }).sqlState ?? error),
+    );
+  const stats = { hits: 0, misses: 0 };
+  Governor.knotCacheStats = stats;
+  try {
+    const job = settle(
+      g.admitGroup({
+        label: "J",
+        grants: [{ label: "J", minimumBytes: 2 * MiB, spillable: false }],
+        holdsCredit: chain,
+        signal: stop.signal,
+        returns: () => [{ grant: w, bytes: 2 * MiB }],
+      }),
+    );
+    const step = settle(
+      g.admitGroup({
+        label: "S",
+        grants: [{ label: "S", minimumBytes: 6 * MiB, spillable: false }],
+        holdsCredit: chain,
+        signal: stop.signal,
+        holdings: () => ({ grants: [], lent: owner }),
+      }),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // No knot, decided by the whole order: the cache keeps these inputs.
+    g.give(0);
+    const misses = stats.misses;
+    expect(misses).toBeGreaterThan(0);
+    expect(await within(step, 0)).toBe(PENDING);
+    // Only the figure at the parked pins changes.
+    knob = true;
+    expect(() => {
+      g.give(0);
+    }).not.toThrow();
+    expect(stats.misses).toBeGreaterThan(misses);
+    expect(await within(step, 0)).toBe("53200");
+    knob = false;
+    stop.abort(new Error("cleanup"));
+    expect(await job).not.toBe("served");
+  } finally {
+    Governor.knotCacheStats = null;
+  }
+  unpark();
+  f.close();
+  w.close();
+  chain.close();
+  expect(g.usedBytes).toBe(0);
+});

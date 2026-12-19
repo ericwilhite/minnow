@@ -25,7 +25,16 @@
  *   an UPDATE the same way.
  * - Astra P2 (with Neon P3's unclamped room): 60 rows of 5 MiB beside a live query with a 1 MiB or
  *   5 MiB parameter were refused `overCap: false`, judged on the next 1 MiB page of a read that
- *   needs all 300 MiB at once; once the live query closed, `overCap: true`.
+ *   needs all 300 MiB at once; once the live query closed, `overCap: true`. Then 45 rows (225 MiB):
+ *   the read knew only the 44 stored rows' values, not the one still in a memtable, and compared
+ *   them with the cap less the reserve, not less the lifetime holdings too.
+ * - Fable P1: only a commit's preparation was holder growth the governor refuses beside parked
+ *   cursors (`statementWaits`); a statement's metadata minimum (its `begin`, its step) waited for
+ *   them. Two clients' parked `SELECT * FROM u ORDER BY id` over 60,000 rows of 5 KB, and a third
+ *   client's 100-row UPDATEs: the second waited 43 s (`GovernorStallError` "complete grow write path
+ *   metadata" under the stall detector). Thirteen parked cursors over 50,000 narrow rows: a 1-row
+ *   UPDATE or INSERT waited 29-45 s (the INSERT's wait ended by the sweep failing a cursor with
+ *   `SessionLostError`), and forever with the liveness lock held.
  *
  * Limits: the outcome of each statement beside an open cursor (applied or refused) depends on the
  * cap and the engine's sizing; the law is that it settles promptly, typed, and the cursor goes on.
@@ -407,13 +416,20 @@ it("a writer beside a slow second-client reader never waits for that reader", as
 });
 
 /**
- * Astra P2: a bulk UPDATE beside a live query that keeps a parameter. 60 rows of 5 MiB never fit
- * at the cap (its row read needs all 300 MiB at once): deterministic, beside the live query and
- * after it closes. 21 rows fit once the live query closes: transient beside it, then applied.
+ * Astra P2: a bulk UPDATE beside a live query that keeps a parameter. 30, 45 and 60 rows of 5 MiB
+ * never fit at the cap: deterministic, beside the live query and after it closes. 30 rows: the
+ * UPDATE's new versions and the rows it read need more than the cap at once (the memtable step).
+ * 45 and 60: the row read alone needs every value at once (225 and 300 MiB; the cap admits 224 MiB
+ * less what is held for good). 21 rows fit once the live query closes: transient beside it, then
+ * applied.
  */
 describe.each([
   { rows: 60, parameter: 1 * MiB, fits: false },
   { rows: 60, parameter: 5 * MiB, fits: false },
+  { rows: 45, parameter: 1 * MiB, fits: false },
+  { rows: 45, parameter: 5 * MiB, fits: false },
+  { rows: 30, parameter: 1 * MiB, fits: false },
+  { rows: 30, parameter: 5 * MiB, fits: false },
   { rows: 21, parameter: 5 * MiB, fits: true },
 ])(
   "a bulk UPDATE of $rows rows of 5 MiB beside a live query with a $parameter-byte parameter",
@@ -453,6 +469,123 @@ describe.each([
         } finally {
           if (!closed) await store.close();
         }
+      } finally {
+        await opened.close();
+      }
+    });
+  },
+);
+
+/** Polls until the governor counts more held for parked work than `before`. */
+async function parkedBeyond(governor: Governor, before: number) {
+  const deadline = performance.now() + QUICK_MS;
+  while (governor.callerHeldBytes <= before && performance.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(governor.callerHeldBytes).toBeGreaterThan(before);
+}
+
+/**
+ * Fable P1, the two-client form: two clients each park one `SELECT * FROM u ORDER BY id` over
+ * 60,000 rows of 5 KB (each sorts and holds about 120 MB while it waits for its caller), and a
+ * third client runs 100-row UPDATEs. Each settles at once, under the stall detector: the first is
+ * refused at its commit's preparation, the next ones at their metadata minimum (which waited 43 s).
+ * Refused transient, naming open cursors; the cursors read on, and once they close the UPDATE
+ * applies.
+ */
+it("100-row UPDATEs beside two other clients' parked wide cursors settle at once, and apply once they close", async () => {
+  Governor.stallAfterMs = 5_000;
+  const opened = await productionOwner();
+  try {
+    await opened.db.migrate(schema([u]));
+    await opened.db.execute(
+      "INSERT INTO u SELECT g, 0, repeat(md5(g::text), 156) FROM generate_series(1, 60000) g",
+    );
+    const cursors: Array<AsyncIterator<unknown>> = [];
+    for (let i = 0; i < 2; i++) {
+      const before = opened.governor.callerHeldBytes;
+      const reader = (await opened.connect()).db;
+      const cursor = reader.cursor("SELECT * FROM u ORDER BY id")[Symbol.asyncIterator]();
+      expect((await cursor.next()).done).toBe(false);
+      await parkedBeyond(opened.governor, before);
+      cursors.push(cursor);
+    }
+    const writer = (await opened.connect()).db;
+    for (let k = 0; k < 4; k++) {
+      const update = await timed(
+        "UPDATE",
+        writer.execute(
+          `UPDATE u SET v = v + 1 WHERE id > ${String(k * 100)} AND id <= ${String(k * 100 + 100)}`,
+        ),
+      );
+      expect(update.ms, `UPDATE ${String(k)} took too long`).toBeLessThan(2_000);
+      expect(update.error).toMatchObject(TRANSIENT);
+      expect((update.error as Error).message).toMatch(/open cursors/u);
+    }
+    for (const cursor of cursors) {
+      const next = await timed("cursor read", cursor.next());
+      expect(next.error).toBeNull();
+      await cursor.return?.();
+    }
+    expect(
+      (await timed("UPDATE after", writer.execute("UPDATE u SET v = v + 1 WHERE id <= 100"))).error,
+    ).toBeNull();
+    const v = (await writer.query("SELECT sum(v) AS s FROM u")).rows()[0] as { s: unknown };
+    expect(Number(v.s)).toBe(100);
+  } finally {
+    await opened.close();
+  }
+});
+
+/**
+ * Fable P1, the many-cursor form: 13 clients park a default cursor over 50,000 narrow rows (a 14th
+ * is refused: they keep the cap), then a 1-row UPDATE or INSERT. It settles at once, refused
+ * transient, naming open cursors, with and without the liveness lock (which exempts the cursors
+ * from the abandoned-stream sweep, so nothing else could end the wait); every cursor reads on.
+ */
+describe.each([
+  { statement: "UPDATE u SET v = v + 1 WHERE id = 1", liveness: false },
+  { statement: "INSERT INTO u VALUES (50001, 0, 'x')", liveness: false },
+  { statement: "UPDATE u SET v = v + 1 WHERE id = 1", liveness: true },
+  { statement: "INSERT INTO u VALUES (50001, 0, 'x')", liveness: true },
+])(
+  "$statement beside 13 parked cursors (liveness lock held: $liveness)",
+  ({ statement, liveness }) => {
+    it("settles at once, and every cursor reads on", async () => {
+      Governor.stallAfterMs = null;
+      const opened = await productionOwner();
+      try {
+        await fillNarrow(opened.db);
+        const cursors: Array<AsyncIterator<unknown>> = [];
+        let refused: unknown = null;
+        for (let i = 0; i < 14 && refused === null; i++) {
+          const before = opened.governor.callerHeldBytes;
+          const reader = await opened.connect();
+          if (liveness) reader.port.postMessage({ t: "liveness", held: true });
+          const cursor = reader.db.cursor("SELECT * FROM u ORDER BY id")[Symbol.asyncIterator]();
+          const first = await timed("cursor open", cursor.next());
+          if (first.error !== null) {
+            refused = first.error;
+            break;
+          }
+          await parkedBeyond(opened.governor, before);
+          cursors.push(cursor);
+        }
+        // The cap is full of cursors waiting for their callers: the last one is refused.
+        expect(refused).toMatchObject(TRANSIENT);
+        expect(cursors.length).toBeGreaterThan(1);
+        const writer = await opened.connect();
+        if (liveness) writer.port.postMessage({ t: "liveness", held: true });
+        const write = await timed("write", writer.db.execute(statement));
+        expect(write.ms, "the write took too long").toBeLessThan(QUICK_MS);
+        expect(write.error).toMatchObject(TRANSIENT);
+        expect((write.error as Error).message).toMatch(/open cursors/u);
+        expect(classifyError(write.error)).toMatchObject({ kind: "transient", retryable: true });
+        for (const cursor of cursors) {
+          const next = await timed("cursor read", cursor.next());
+          expect(next.error).toBeNull();
+          await cursor.return?.();
+        }
+        expect((await timed("write after", writer.db.execute(statement))).error).toBeNull();
       } finally {
         await opened.close();
       }

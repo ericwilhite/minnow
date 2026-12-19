@@ -14,6 +14,7 @@ import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
 import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
+import { isValid } from "../vector/validity.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
@@ -58,13 +59,17 @@ export function readRows(
 
 /**
  * What one row read (`readRows`) has learned it holds at once, a lower bound: the out-of-line
- * values (page/large-value.ts) of every stored page all of whose rows it requests. Such a page's
- * `largeRegion` is exactly its large values' bytes (stored raw, in parts that tile it), and the
- * read copies every requested value into its output, which it holds whole until it returns.
- * Recorded per group and column as each chunk's directory opens, before its values load, so a
- * read refused partway has recorded what it learned of every group it reached; a retry records the
- * same keys again, never adding twice. Anything not learned counts 0 (an unpublished memtable's
- * rows, a group whose directory was refused), so the total is never too large.
+ * values (page/large-value.ts) of every stored page all of whose rows it requests, and the
+ * variable-length bytes of every requested row of an unpublished memtable. Such a page's
+ * `largeRegion` is exactly its large values' bytes (stored raw, in parts that tile it); a
+ * memtable row's value is its bytes in the memtable's chunk; and the read copies every requested
+ * value into its output (`ColumnChunk.append`), which it holds whole until it returns, wherever the
+ * row lives (a memtable row flushed before a retry is read from its page instead, and copied the
+ * same). Recorded per segment and column: a stored group's as its chunk's directory opens, before
+ * its values load; a memtable's as its rows are located, before any wait. So a read refused
+ * partway has recorded what it learned of every segment it reached; a retry records the same keys
+ * again, never adding twice. Anything not learned counts 0 (a group whose directory was refused,
+ * a stored page some of whose rows are not requested), so the total is never too large.
  *
  * A bulk UPDATE whose rows read at once exceed what the cap admits can never be served, whatever
  * else is released (Astra High P2: 60 rows of 5 MiB beside a live query were refused as transient,
@@ -85,6 +90,37 @@ export class KnownReadBytes {
     if (bytes <= before) return;
     this.#bytes.set(key, bytes);
     this.#total += bytes - before;
+  }
+}
+
+/**
+ * The variable-length bytes of the requested rows of one unpublished memtable segment, per column
+ * (`KnownReadBytes`): exactly what the read copies of them into its output. Other layouts count 0.
+ */
+function recordMemtableBytes(
+  known: KnownReadBytes,
+  segmentIndex: number,
+  columns: ReadonlyArray<{ readonly id: number }>,
+  rows: ReadonlyArray<{ readonly position: number }>,
+  views: ReadonlyMap<number, SourceVectors>,
+): void {
+  const totals = new Float64Array(columns.length);
+  for (const { position } of rows) {
+    const vectors = views.get(Math.floor(position / MEMORY_CHUNK_ROWS));
+    if (vectors === undefined) continue;
+    const index = position % MEMORY_CHUNK_ROWS;
+    for (let c = 0; c < columns.length; c++) {
+      const vector = vectors[c];
+      if (vector?.form !== "flat" || vector.data.layout !== "varlen") continue;
+      if (!isValid(vector.validity, index)) continue;
+      const { offsets } = vector.data;
+      totals[c] = (totals[c] ?? 0) + Math.max(0, (offsets[index + 1] ?? 0) - (offsets[index] ?? 0));
+    }
+  }
+  for (let c = 0; c < columns.length; c++) {
+    const bytes = totals[c] ?? 0;
+    const column = columns[c];
+    if (bytes > 0 && column !== undefined) known.record(segmentIndex, column.id, bytes);
   }
 }
 
@@ -267,6 +303,7 @@ function readColumns(
             sources[slot] = vectors;
             sourceIndex[slot] = position % MEMORY_CHUNK_ROWS;
           }
+          if (known !== undefined) recordMemtableBytes(known, segmentIndex, columns, rows, views);
           continue;
         }
         const root = groupRootOf(memtable.published.groupRoot, budget);
