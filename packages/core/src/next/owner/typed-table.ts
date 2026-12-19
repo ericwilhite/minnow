@@ -243,42 +243,132 @@ function timestampTextMicros(value: string, zoned: boolean): bigint {
  */
 type KeyIdentity = (value: unknown) => string | undefined;
 
-const C_SPACE = /^[ \t\n\v\f\r]*|[ \t\n\v\f\r]*$/gu;
-const FLOAT_DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu;
 const UUID_TEXT = /^(?:\{[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}\}|[0-9a-f]{4}(?:-?[0-9a-f]{4}){7})$/iu;
 const TIME_TEXT = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(AM|PM))?$/iu;
-const f32 = new Float32Array(1);
-const f32Bits = new Uint32Array(f32.buffer);
 
 /** Float identity: `-0` is `0` and NaN equals NaN under SQL `=`, as PostgreSQL orders floats. */
 const floatIdentity = (value: number): string =>
   Number.isNaN(value) ? "NaN" : value === 0 ? "0" : String(value);
 
+// The float input below mirrors exec/parameters.ts (`FLOAT_TEXT`, `nextFloat32`, `compareDecimal`,
+// `float32Of`, `binaryFloat`, `floatParameter`) step for step. This module ships on the light
+// schema entry and cannot import the executor; typed-table.test.ts checks the two agree.
+
+/** Text float8in and float4in accept: strtod's decimal and hexadecimal forms, NaN (strtod also
+ * takes `nan(chars)`) and Infinity or inf, any case, between C spaces. */
+const FLOAT_TEXT =
+  /^[ \t\n\v\f\r]*(([+-]?)(?:0x([0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p([+-]?\d+))?|(\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|(nan(?:\([0-9a-z_]*\))?)|(inf(?:inity)?)))([^]*)$/iu;
+
+const f32 = new Float32Array(1);
+const f32Bits = new Uint32Array(f32.buffer);
+/** The float (binary32) next to the float `f`, toward `toward`. */
+function nextFloat32(f: number, toward: number): number {
+  if (f === 0) return toward > 0 ? 2 ** -149 : -(2 ** -149);
+  f32[0] = f;
+  f32Bits[0] = (f32Bits[0] ?? 0) + (toward > f === f > 0 ? 1 : -1);
+  return f32[0];
+}
+
+/** The sign of (decimal `text` − the finite double `d`), compared exactly. */
+function compareDecimal(text: string, d: number): number {
+  const [, sign, whole = "", fraction = "", exponent = "0"] =
+    /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(text) ?? [];
+  const written = `${whole}${fraction}`;
+  let end = written.length;
+  while (end > 0 && written.charCodeAt(end - 1) === 48) end--;
+  const digits = written.slice(0, end);
+  let left = BigInt(digits || "0") * (sign === "-" ? -1n : 1n);
+  const power = Number(exponent) - fraction.length + written.length - digits.length;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, d);
+  const high = view.getUint32(0);
+  const biased = (high >>> 20) & 0x7ff;
+  let n = (BigInt(high & 0xfffff) << 32n) | BigInt(view.getUint32(4));
+  if (biased !== 0) n |= 1n << 52n;
+  let right = d < 0 ? -n : n;
+  const k = (biased === 0 ? 1 : biased) - 1075;
+  if (power >= 0) left *= 10n ** BigInt(power);
+  else right *= 10n ** BigInt(-power);
+  if (k >= 0) right <<= BigInt(k);
+  else left <<= BigInt(-k);
+  return left > right ? 1 : left < right ? -1 : 0;
+}
+
 /**
- * The double a float slot reads (exec/parameters.ts `floatParameter`), rounded to binary32 for
- * REAL. A string whose double lies exactly between two binary32 values has no identity here:
- * strtof rounds its decimal text once, so only that text can decide, and SQL still does.
+ * strtof's one rounding of a decimal (`text`, whose nearest double is `parsed`; a number's text is
+ * `String(parsed)`) to a float. `Math.fround(parsed)` rounds twice, which differs only when
+ * `parsed` is the midpoint between two floats and the text is not: then the exact text decides.
+ * So the number `1.0000000596046448` (the double 1 + 2^-24, whose text lies above it) is the
+ * float 1 + 2^-23, not the 1 `Math.fround` gives.
+ */
+function float32Of(text: string | undefined, parsed: number): number {
+  const rounded = Math.fround(parsed);
+  if (rounded === parsed || !Number.isFinite(parsed)) return rounded;
+  const other = nextFloat32(rounded, parsed);
+  const extent = (f: number) => (f === Infinity ? 2 ** 128 : f === -Infinity ? -(2 ** 128) : f);
+  if ((extent(rounded) + extent(other)) / 2 !== parsed) return rounded;
+  const side = compareDecimal(text ?? String(parsed), parsed);
+  return side === 0 || side > 0 !== extent(other) > extent(rounded) ? rounded : other;
+}
+
+/** `mantissa` × 2^`exponent` (mantissa > 0) rounded once, to nearest and ties to even, to a
+ * binary float of `bits` significand bits whose least step is 2^`least`. */
+function binaryFloat(mantissa: bigint, exponent: number, bits: number, least: number): number {
+  const length = mantissa.toString(2).length;
+  const low = Math.max(exponent + length - bits, least);
+  if (low - exponent > length) return 0;
+  if (low > exponent) {
+    const shift = BigInt(low - exponent);
+    const kept = mantissa >> shift;
+    const rest = mantissa - (kept << shift);
+    const half = 1n << (shift - 1n);
+    mantissa = rest > half || (rest === half && (kept & 1n) === 1n) ? kept + 1n : kept;
+    exponent = low;
+  }
+  const half = Math.trunc(exponent / 2);
+  return Number(mantissa) * 2 ** half * 2 ** (exponent - half);
+}
+
+/**
+ * The float a REAL (`real`) or DOUBLE PRECISION slot binds `value` to, as the engine's
+ * `floatParameter` reads it, or `undefined` when that input refuses it (SQL then fails).
  */
 function floatKey(value: unknown, real: boolean): number | undefined {
+  if (typeof value === "number") {
+    if (!real) return value;
+    const rounded = float32Of(undefined, value);
+    return Number.isFinite(value) && (!Number.isFinite(rounded) || (rounded === 0 && value !== 0))
+      ? undefined
+      : rounded;
+  }
+  if (typeof value !== "string" && typeof value !== "bigint") return undefined;
+  const match = FLOAT_TEXT.exec(String(value));
+  if (match === null) return undefined;
+  const [, token = "", sign, hex, power, decimal, nan, , rest = ""] = match;
+  if (!/^[ \t\n\v\f\r]*$/u.test(rest) || (nan !== undefined && /[^\0-\x7f]/u.test(nan))) {
+    return undefined;
+  }
+  if (nan !== undefined) return NaN;
   let parsed: number;
-  let text = false;
-  if (typeof value === "number") parsed = value;
-  else if (typeof value === "bigint") parsed = Number(value);
-  else if (typeof value === "string") {
-    const token = value.replace(C_SPACE, "");
-    if (FLOAT_DECIMAL.test(token)) parsed = Number(token);
-    else if (/^[+-]?inf(?:inity)?$/iu.test(token))
-      parsed = token.startsWith("-") ? -Infinity : Infinity;
-    else if (/^nan$/iu.test(token)) parsed = NaN;
-    else return undefined;
-    text = true;
-  } else return undefined;
-  if (!real) return parsed;
-  const rounded = Math.fround(parsed);
-  if (!text || rounded === parsed || !Number.isFinite(parsed)) return rounded;
-  f32[0] = rounded;
-  f32Bits[0] = (f32Bits[0] ?? 0) + (parsed > rounded === rounded > 0 ? 1 : -1);
-  return (rounded + f32[0]) / 2 === parsed ? undefined : rounded;
+  let nonzero: boolean;
+  if (decimal !== undefined) {
+    parsed = Number(token);
+    if (real) parsed = float32Of(token, parsed);
+    nonzero = /[1-9]/u.test(decimal);
+  } else if (hex !== undefined) {
+    const [whole = "", fraction = ""] = hex.split(".");
+    const mantissa = BigInt(`0x${whole}${fraction}`);
+    nonzero = mantissa !== 0n;
+    const exponent = Number(power ?? 0) - 4 * fraction.length;
+    const magnitude = nonzero
+      ? real
+        ? binaryFloat(mantissa, exponent, 24, -149)
+        : binaryFloat(mantissa, exponent, 53, -1074)
+      : 0;
+    parsed = sign === "-" ? -magnitude : magnitude;
+  } else return sign === "-" ? -Infinity : Infinity;
+  const rounded = real ? Math.fround(parsed) : parsed;
+  return !Number.isFinite(rounded) || (rounded === 0 && nonzero) ? undefined : rounded;
 }
 
 const integerIdentity =
@@ -291,10 +381,15 @@ const integerIdentity =
     return typeof parsed === "bigint" ? String(parsed) : undefined;
   };
 
-/** NUMERIC equality ignores display scale: `1`, `1.0` and `+01.000` are one value. */
+/**
+ * NUMERIC equality ignores display scale: `1`, `1.0`, `+01.000` and `1n` are one value, as are
+ * `10n` and `"10.00"`: each reduces to one coefficient × 10^exponent without trailing zeros.
+ */
 const numericIdentity: KeyIdentity = (value) => {
-  if (typeof value === "bigint") return value === 0n ? "0" : `${String(value)}e0`;
-  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  // A bigint binds as its integer text's value (exec/parameters.ts), so it reads like `"10"`.
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") {
+    return undefined;
+  }
   const parsed = numericInput(String(value));
   if (typeof parsed === "string") {
     return parsed === "22P02" || parsed === "22003" ? undefined : parsed;

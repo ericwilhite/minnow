@@ -2,10 +2,13 @@
  * `typedTable()` against a real 1.0 `MinnowDatabase`: every handle operation is checked against
  * what plain SQL reads back, so the handle cannot drift from the engine it renders SQL for.
  */
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { column, schema, table, type AnyColumn, type AnyTable } from "../../engine/schema.js";
 import { MinnowError } from "../../minnow-error.js";
+import { seedsFor } from "../../testing/seeds.js";
 import { UniqueViolationError } from "../access/modify.js";
+import { floatParameter } from "../exec/parameters.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "./database.js";
 import { typedTable, type TypedTableFilter, type TypedTableKey } from "./typed-table.js";
@@ -596,6 +599,107 @@ describe("typedTable keys address exactly the rows SQL equality does", () => {
       unmatched: [1.0000001, "1.0000001"],
     },
     {
+      // 1.0000000596046448 is the double 1 + 2^-24, the midpoint between the floats 1 and
+      // 1 + 2^-23; its text lies above that midpoint, so strtof (one rounding) takes 1 + 2^-23,
+      // where Math.fround (two roundings) would tie to the even 1.
+      name: "real midpoint number rounds by its text",
+      key: () => column.real().unique(),
+      a: 1.0000001192092896,
+      equal: [
+        1.0000000596046448,
+        "1.0000000596046448",
+        // 1 + 3·2^-24, whose text lies below the midpoint: down to 1 + 2^-23, not up to even.
+        1.0000001788139343,
+        "1.0000001788139343",
+        "0x1.000002p0",
+      ],
+      distinct: 1,
+      // The exact midpoint text ties to even, 1 + 2^-22.
+      unmatched: ["1.000000178813934326171875", 1.0000002384185791],
+    },
+    {
+      name: "real exact midpoint text ties to even",
+      key: () => column.real().unique(),
+      a: 1,
+      equal: ["1.000000059604644775390625", "0x1.000001p0", "0x.8p1", 1n, 1.000000001],
+      distinct: 1.0000000596046448,
+    },
+    {
+      name: "real negative midpoint",
+      key: () => column.real().unique(),
+      a: -1.0000001192092896,
+      equal: [-1.0000000596046448, "-1.0000000596046448", " -1.0000000596046448 "],
+      distinct: -1,
+      unmatched: ["-1.000000059604644775390625"],
+    },
+    {
+      name: "real float32 limits",
+      key: () => column.real().unique(),
+      a: 3.4028234663852886e38,
+      equal: ["3.4028234663852886e38", "0x1.fffffep127", "340282346638528859811704183484516925440"],
+      distinct: 1.1754943508222875e-38,
+    },
+    {
+      name: "real least subnormal",
+      key: () => column.real().unique(),
+      a: 2 ** -149,
+      equal: ["1e-45", 1e-45, "0x1p-149", 1.401298464324817e-45],
+      distinct: 2 ** -148,
+    },
+    {
+      name: "real infinities",
+      key: () => column.real().unique(),
+      a: Number.POSITIVE_INFINITY,
+      equal: ["inf", "Infinity", " +INF ", "infinity"],
+      distinct: Number.NEGATIVE_INFINITY,
+      unmatched: ["-inf"],
+    },
+    {
+      name: "real NaN",
+      key: () => column.real().unique(),
+      a: Number.NaN,
+      equal: ["NaN", "nan", "nan(abc)", Number.NaN],
+      distinct: Number.POSITIVE_INFINITY,
+    },
+    {
+      name: "double hexadecimal and midpoints",
+      key: () => column.double().unique(),
+      a: 1,
+      equal: ["0x1p0", "0x.8p1", 1n, " 1e0 "],
+      distinct: 1 + 2 ** -52,
+      // Between float32 neighbours is not equal for a double.
+      unmatched: [1.0000000596046448, "1.000000059604644775390625"],
+    },
+    {
+      name: "numeric bigint and trailing zeros",
+      key: () => column.numeric().unique(),
+      a: 10n,
+      equal: ["10.00", 10, " +10.0 ", "1e1", "10"],
+      distinct: 100n,
+      unmatched: ["10.001", 1n],
+    },
+    {
+      name: "numeric negative bigint",
+      key: () => column.numeric().unique(),
+      a: -10n,
+      equal: ["-10.00", -10, "-1e1"],
+      distinct: 10n,
+    },
+    {
+      name: "numeric bigint zero",
+      key: () => column.numeric().unique(),
+      a: 0n,
+      equal: ["-0.00", -0, 0, "0e5"],
+      distinct: 1n,
+    },
+    {
+      name: "numeric large bigint",
+      key: () => column.numeric().unique(),
+      a: 10000000000000000000000000n,
+      equal: ["1e25", "10000000000000000000000000.000", 1e25],
+      distinct: 10000000000000000000000001n,
+    },
+    {
       name: "real negative zero",
       key: () => column.real().unique(),
       a: 0,
@@ -774,6 +878,228 @@ describe("typedTable keys address exactly the rows SQL equality does", () => {
       { entry_no: 2n, amount: "6" },
     ]);
   });
+});
+
+describe("typedTable REAL and NUMERIC key parts in composite keys", () => {
+  let db: MinnowDatabase;
+
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  });
+
+  afterEach(async () => {
+    await db.close();
+  });
+
+  it("refuses composite keys whose REAL or NUMERIC parts SQL holds equal", async () => {
+    const readings = table(
+      "readings",
+      { amount: column.numeric(), level: column.real(), memo: column.string() },
+      { primaryKey: ["amount", "level"] },
+    );
+    await db.migrate(schema([readings]));
+    const handle = typedTable(db, readings) as unknown as {
+      insert(rows: unknown[]): Promise<unknown>;
+      update(input: { keys: unknown[]; changes: { memo: string[] } }): Promise<{
+        affectedRows: number;
+      }>;
+      delete(input: { keys: unknown[] }): Promise<{ affectedRows: number }>;
+    };
+    await handle.insert([
+      { amount: 10n, level: 1, memo: "one" },
+      { amount: 10n, level: 1.0000001192092896, memo: "next" },
+    ]);
+    await expect(
+      handle.update({
+        keys: [
+          { amount: 10n, level: 1.0000001192092896 },
+          { amount: "10.00", level: 1.0000000596046448 },
+        ],
+        changes: { memo: ["a", "b"] },
+      }),
+    ).rejects.toThrow("Duplicate key in update");
+    await expect(
+      handle.delete({
+        keys: [
+          { amount: 10, level: "1" },
+          { amount: 10n, level: "1.000000059604644775390625" },
+        ],
+      }),
+    ).rejects.toThrow("Duplicate key in delete");
+    // 1 and 1.0000000596046448 are distinct rows to SQL: both change.
+    const updated = await handle.update({
+      keys: [
+        { amount: "10.00", level: 1 },
+        { amount: 10n, level: 1.0000000596046448 },
+      ],
+      changes: { memo: ["ONE", "NEXT"] },
+    });
+    expect(updated.affectedRows).toBe(2);
+    expect((await db.query("SELECT memo FROM readings ORDER BY level")).rows()).toEqual([
+      { memo: "ONE" },
+      { memo: "NEXT" },
+    ]);
+  });
+});
+
+describe("typedTable key identity agrees with the engine's parameter input", () => {
+  const SEEDS = seedsFor("next-typed-table-key-identity", [0x7a61, 0x51f3]);
+  /** A handle on a `.unique()` key whose executor never runs: delete() refuses duplicates first. */
+  const handleFor = (key: AnyColumn) =>
+    typedTable(
+      {
+        query: () => Promise.reject(new Error("no query expected")),
+        execute: () => Promise.resolve({ affectedRows: 0 } as never),
+      },
+      table("k", { k: key }),
+    ) as unknown as { delete(input: { keys: unknown[] }): Promise<unknown> };
+  const refusesPair = async (
+    handle: ReturnType<typeof handleFor>,
+    a: unknown,
+    b: unknown,
+  ): Promise<boolean> => {
+    try {
+      await handle.delete({ keys: [a, b] });
+      return false;
+    } catch (error) {
+      if (error instanceof TypeError && error.message.startsWith("Duplicate key")) return true;
+      throw error;
+    }
+  };
+
+  /** The exact decimal text of a finite double. */
+  const exactDecimal = (d: number): string => {
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, Math.abs(d));
+    const high = view.getUint32(0);
+    const biased = (high >>> 20) & 0x7ff;
+    let n = (BigInt(high & 0xfffff) << 32n) | BigInt(view.getUint32(4));
+    if (biased !== 0) n |= 1n << 52n;
+    const k = (biased === 0 ? 1 : biased) - 1075;
+    const sign = d < 0 ? "-" : "";
+    if (k >= 0) return `${sign}${String(n << BigInt(k))}`;
+    const digits = String(n * 5n ** BigInt(-k)).padStart(-k + 1, "0");
+    return `${sign}${digits.slice(0, k)}.${digits.slice(k)}`;
+  };
+  const f32 = new Float32Array(1);
+  const f32Bits = new Uint32Array(f32.buffer);
+  /** Spellings around the float32 with bits `bits` and its next neighbour up in magnitude. */
+  const floatSpellings = (bits: number): unknown[] => {
+    f32Bits[0] = bits;
+    const f = f32[0] ?? 0;
+    f32Bits[0] = bits + 1;
+    const g = f32[0] ?? 0;
+    if (!Number.isFinite(f) || !Number.isFinite(g)) return [f, String(f)];
+    const mid = (f + g) / 2;
+    return [
+      f,
+      g,
+      mid,
+      String(mid),
+      exactDecimal(mid),
+      ` ${exactDecimal(mid)}0 `,
+      mid.toExponential(20),
+      mid.toExponential(8),
+      String(f),
+      Math.fround(mid),
+      -mid,
+      String(-mid),
+      Number.isSafeInteger(f) ? BigInt(f) : f,
+    ];
+  };
+
+  it.each(SEEDS)(
+    "REAL and DOUBLE keys collide exactly when floatParameter agrees (seed %i)",
+    async (seed) => {
+      const real = handleFor(column.real().unique());
+      const double = handleFor(column.double().unique());
+      const bound = (kind: "float32" | "float64", value: unknown): number | undefined => {
+        try {
+          return floatParameter({ kind }, value as never);
+        } catch {
+          return undefined;
+        }
+      };
+      const sqlEqual = (x: number | undefined, y: number | undefined): boolean | undefined =>
+        x === undefined || y === undefined
+          ? undefined
+          : (Number.isNaN(x) && Number.isNaN(y)) || x === y;
+      await fc.assert(
+        fc.asyncProperty(
+          fc.oneof(
+            fc.integer({ min: 0, max: 0x7f7fffff }),
+            fc.integer({ min: 0x3f7ffff0, max: 0x3f800010 }),
+            fc.integer({ min: 0, max: 64 }),
+          ),
+          fc.boolean(),
+          fc.nat(),
+          fc.nat(),
+          async (bits, negative, i, j) => {
+            const spellings = floatSpellings(negative ? (bits | 0x80000000) >>> 0 : bits);
+            const a = spellings[i % spellings.length];
+            const b = spellings[j % spellings.length];
+            for (const [handle, kind] of [
+              [real, "float32"],
+              [double, "float64"],
+            ] as const) {
+              const equal = sqlEqual(bound(kind, a), bound(kind, b));
+              if (equal === undefined) continue; // SQL refuses the statement either way.
+              expect(await refusesPair(handle, a, b), `${kind} ${String(a)} vs ${String(b)}`).toBe(
+                equal,
+              );
+            }
+          },
+        ),
+        { seed, numRuns: 4000 },
+      );
+    },
+  );
+
+  it.each(SEEDS)(
+    "NUMERIC keys collide exactly when their values are equal (seed %i)",
+    async (seed) => {
+      const numeric = handleFor(column.numeric().unique());
+      /** coefficient × 10^-scale, compared exactly: PostgreSQL's numeric equality ignores scale. */
+      const value = (text: string): readonly [bigint, number] => {
+        const [whole = "", fraction = ""] = text.replace("-", "").split(".");
+        const coefficient = BigInt(`${whole}${fraction}` || "0");
+        return [text.startsWith("-") ? -coefficient : coefficient, fraction.length];
+      };
+      const equalValues = (x: string, y: string): boolean => {
+        const [cx, sx] = value(x);
+        const [cy, sy] = value(y);
+        return cx * 10n ** BigInt(sy) === cy * 10n ** BigInt(sx);
+      };
+      await fc.assert(
+        fc.asyncProperty(
+          fc.bigInt({ min: -(10n ** 30n), max: 10n ** 30n }),
+          fc.integer({ min: 0, max: 4 }),
+          fc.integer({ min: 0, max: 4 }),
+          fc.integer({ min: 0, max: 3 }),
+          fc.integer({ min: 0, max: 3 }),
+          async (base, zerosA, zerosB, formA, formB) => {
+            // Both sides spell `base` (or base + 1 on the right, for distinct pairs) four ways.
+            const spell = (n: bigint, zeros: number, form: number): [unknown, string] => {
+              const plain = String(n);
+              const scaled = zeros === 0 ? plain : `${plain}.${"0".repeat(zeros)}`;
+              if (form === 0) return [n, plain];
+              if (form === 1) return [scaled, scaled];
+              if (form === 2 && Number.isSafeInteger(Number(n))) return [Number(n), plain];
+              return [` +${scaled.replace("-", "")} `.replace("+", n < 0n ? "-" : "+"), scaled];
+            };
+            for (const right of [base, base + 1n, base * 10n]) {
+              const [a, textA] = spell(base, zerosA, formA);
+              const [b, textB] = spell(right, zerosB, formB);
+              expect(await refusesPair(numeric, a, b), `${String(a)} vs ${String(b)}`).toBe(
+                equalValues(textA, textB),
+              );
+            }
+          },
+        ),
+        { seed, numRuns: 2000 },
+      );
+    },
+  );
 });
 
 describe("typedTable array and JSON columns", () => {
