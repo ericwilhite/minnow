@@ -107,11 +107,22 @@ export class WriteCredits {
     const floor = Math.max(
       this.metadata.allocated + this.#metadataHeadroom,
       this.#commitMetadataFunding,
-      this.#mergeMetadataFunding,
     );
     return Math.max(
       0,
       Math.min(this.metadata.held, floor) - this.metadata.allocated - this.metadata.loaned,
+    );
+  }
+
+  /**
+   * Non-reclaimable writer metadata bytes during a row read (beyond `#lifetimeBytes`, which
+   * `permanentBytes` already deducts): staying metadata allocations and `openMetadataFloorBytes`.
+   * Resident memtables in `this.rows` can flush, and idle commit/merge credit is transferable via
+   * `fundFromIdle`, so neither is deducted as permanent.
+   */
+  readRetainedBytes(stayingMetadata = 0): number {
+    return (
+      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) + this.openMetadataFloorBytes
     );
   }
 

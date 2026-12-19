@@ -6,10 +6,12 @@
  * request order, built in `ColumnChunk`s (so at most `MEMORY_CHUNK_ROWS` rows per call).
  */
 import type { MaybePromise } from "../access/key-index.js";
-import type { PageEntry } from "../format/manifest.js";
+import type { GroupRoot, PageEntry } from "../format/manifest.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
+import { VALUE_PART_BYTES } from "../page/large-value.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ByteBudget } from "../storage/extents.js";
+import { layoutOf } from "../types.js";
 import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
 import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
@@ -51,10 +53,26 @@ export function readRows(
   shareDirectories = true,
   /** Records what the read learns it holds at once (`KnownReadBytes`). */
   known?: KnownReadBytes,
+  /** Optional early cap check invoked after directory/header discovery before allocating output. */
+  checkKnown?: () => void,
 ): MaybePromise<FlatVector[]> {
-  return readColumns(table, rowIds, budget, shareDirectories, null, null, known) as MaybePromise<
-    FlatVector[]
-  >;
+  // Charge the read's workspace and assembled output vectors to `budget` before allocation so
+  // `readRows` can never allocate large uncharged output arenas past the governor cap. The
+  // temporary output charge is released on return once all columns have fit simultaneously.
+  // Direct unit tests (`row-borrow.test.ts`) may omit `shared.budget` at runtime.
+  const hasBudget = (budget as ByteBudget | undefined) !== undefined;
+  const charges = hasBudget ? { gathered: 0, assembled: 0 } : null;
+  return readColumns(
+    table,
+    rowIds,
+    budget,
+    shareDirectories,
+    null,
+    charges,
+    false,
+    known,
+    checkKnown,
+  ) as MaybePromise<FlatVector[]>;
 }
 
 /**
@@ -79,10 +97,11 @@ export class KnownReadBytes {
   readonly #bytes = new Map<string, number>();
   readonly #byColumn = new Map<number, number>();
   #total = 0;
+  #maxStreamingPart = 0;
 
   /** The strict lower-bound peak bytes held simultaneously by the row read. */
   get total(): number {
-    return this.#total;
+    return this.#total + this.#maxStreamingPart;
   }
 
   /**
@@ -91,12 +110,13 @@ export class KnownReadBytes {
    * new memtable copy simultaneously.
    */
   totalFor(doubledColumnIds: ReadonlySet<number>): number {
-    let doubled = this.#total;
+    let doubled = this.#total + this.#maxStreamingPart;
     for (const columnId of doubledColumnIds) doubled += this.#byColumn.get(columnId) ?? 0;
     return doubled;
   }
 
-  record(group: number, columnId: number, bytes: number): void {
+  record(group: number, columnId: number, bytes: number, streamingPart = 0): void {
+    if (streamingPart > this.#maxStreamingPart) this.#maxStreamingPart = streamingPart;
     const key = `${String(group)}:${String(columnId)}`;
     const before = this.#bytes.get(key) ?? 0;
     if (bytes <= before) return;
@@ -176,8 +196,56 @@ export function readIndexedRows(
   // assembled chunk, which stays charged to `budget` until the caller frees `charged`.
   const charges = { gathered: 0, assembled: 0 };
   const done = (vectors: Vector[]) => ({ vectors, charged: charges.assembled });
-  const got = readColumns(table, rowIds, budget, false, read, charges);
+  const got = readColumns(table, rowIds, budget, false, read, charges, true);
   return got instanceof Promise ? got.then(done) : done(got);
+}
+
+interface DurableSegmentJob {
+  readonly segmentIndex: number;
+  readonly positions: Int32Array;
+  readonly order: ReadonlyArray<{ slot: number; position: number }>;
+  root: GroupRoot | null;
+  readonly rootPromise: Promise<GroupRoot> | null;
+  readonly readers: Array<ChunkReader | null>;
+}
+
+function setValidBit(validity: Uint32Array, slot: number): void {
+  validity[slot >>> 5] = (validity[slot >>> 5] ?? 0) | (1 << (slot & 31));
+}
+
+function varlenSlotLength(vector: Vector, index: number): number | null {
+  const flat =
+    vector.form === "flat" ? vector : vector.form === "constant" ? vector.value : vector.dictionary;
+  const slot =
+    vector.form === "flat"
+      ? index
+      : vector.form === "constant"
+        ? 0
+        : isValid(vector.validity, index)
+          ? (vector.codes[index] ?? 0)
+          : -1;
+  if (slot < 0 || !isValid(flat.validity, slot)) return null;
+  if (flat.data.layout !== "varlen") throw new TypeError("Expected varlen vector");
+  const { offsets } = flat.data;
+  return Math.max(0, (offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0));
+}
+
+function copyVarlenSlot(
+  vector: Vector,
+  index: number,
+  dest: Uint8Array,
+  destOffset: number,
+): number {
+  const flat =
+    vector.form === "flat" ? vector : vector.form === "constant" ? vector.value : vector.dictionary;
+  const slot =
+    vector.form === "flat" ? index : vector.form === "constant" ? 0 : (vector.codes[index] ?? 0);
+  if (flat.data.layout !== "varlen") throw new TypeError("Expected varlen vector");
+  const { offsets, bytes } = flat.data;
+  const start = offsets[slot] ?? 0;
+  const end = offsets[slot + 1] ?? start;
+  dest.set(bytes.subarray(start, end), destOffset);
+  return end - start;
 }
 
 function readColumns(
@@ -186,17 +254,18 @@ function readColumns(
   budget: ByteBudget,
   shareDirectories: boolean,
   read: ReadonlySet<number> | null,
-  /** When set, the vectors gathered and assembled are charged to `budget` (replay). */
+  /** When set, workspace, gathered buffers, and assembled output vectors are charged to `budget`. */
   charges: { gathered: number; assembled: number } | null = null,
+  /** True for replay (`readIndexedRows`), where the caller frees `charges.assembled`. */
+  retainAssembled = false,
   known?: KnownReadBytes,
+  checkKnown?: () => void,
 ): MaybePromise<Vector[]> {
   if (rowIds.length > MEMORY_CHUNK_ROWS) throw new RangeError("readRows reads one chunk of rows");
   const columns = table.columns;
   const wanted = (columnId: number) => read === null || read.has(columnId);
-  // Replay charges the assembled chunks' real arrays to `budget` before each is allocated (their
-  // full capacity and every arena growth: #70 round 8 review, a one-integer key held 8,192 bytes
-  // against 260 charged). A refusal is the read's own (`ReadDeniedError`): its retry is admitted
-  // more.
+  // Charge assembled output arrays to `budget` before each is allocated. A refusal is the read's
+  // own (`ReadDeniedError`): its retry is admitted more.
   const assembledCharge: Charge | undefined =
     charges === null
       ? undefined
@@ -211,19 +280,27 @@ function readColumns(
             charges.assembled -= bytes;
           },
         };
-  const chunks = (): Array<ColumnChunk | null> =>
-    columns.map((column) =>
-      wanted(column.id) ? new ColumnChunk(column.type, assembledCharge) : null,
-    );
-  // Replay funds the read's workspace before building it (#70 round 9 review: it grew 9.9 MB
-  // before the read's first charge): first each row's share, then each chunk's or group's.
+  // Compute the incremental shortfall above `budget`'s current unused headroom so `#retryReadWithBudget`
+  // (`target = floor + error.bytes`) asks for the exact working set rather than double-counting
+  // `budget`'s already-free credit.
+  const shortfall = (bytes: number): number => {
+    const g = budget as ByteBudget & { readonly held?: number; readonly allocated?: number };
+    if (typeof g.held === "number" && typeof g.allocated === "number") {
+      const unused = Math.max(0, g.held - g.allocated);
+      if (unused > 0 && bytes > unused) return bytes - unused;
+    }
+    return bytes;
+  };
+  // Fund the read's workspace before building it (#70 round 9 review: it grew 9.9 MB before the
+  // read's first charge): first each row's share, then each chunk's or group's.
   let workspace = 0;
   const fund = (bytes: number): void => {
     if (charges === null) return;
     if (!budget.allocate(bytes)) {
+      const ask = shortfall(bytes);
       budget.free(workspace);
       workspace = 0;
-      throw new ReadDeniedError(bytes);
+      throw new ReadDeniedError(ask);
     }
     workspace += bytes;
   };
@@ -261,23 +338,63 @@ function readColumns(
     groups.size *
       groupWorkspaceBytes(columns.length, columns.filter((column) => wanted(column.id)).length),
   );
-  // Each output column is filled slot by slot in request order: stage per-slot sources first.
-  const sources = new Array<SourceVectors | undefined>(rowIds.length);
-  const sourceIndex = new Int32Array(rowIds.length);
-  const pending: Array<Promise<void>> = [];
+  // Per-slot source maps: resident memtable slots live in `memSources`/`memIndex`; durable slots
+  // live in `durableSlotSeg`/`durableSlotPos`/`durableSlotOrder`.
+  const memSources = new Array<SourceVectors | undefined>(rowIds.length);
+  const memIndex = new Int32Array(rowIds.length);
+  const durableSlotSeg = new Int32Array(rowIds.length).fill(-1);
+  const durableSlotPos = new Int32Array(rowIds.length);
+  const durableSlotOrder = new Int32Array(rowIds.length);
+  const durableJobs: DurableSegmentJob[] = [];
   const borrowed = new Map<Memtable, Set<number>>();
   const release = (): void => {
     for (const [memtable, chunks] of borrowed) for (const chunk of chunks) memtable.unborrow(chunk);
     borrowed.clear();
   };
+  const closeAllReaders = (): void => {
+    for (const job of durableJobs) {
+      for (let c = 0; c < job.readers.length; c++) {
+        const reader = job.readers[c];
+        if (reader !== null && reader !== undefined) {
+          job.readers[c] = null;
+          reader.close();
+        }
+      }
+    }
+  };
   // A failed read gives back what it charged (its retry charges again).
   const unwind = (error: unknown): never => {
+    closeAllReaders();
     if (charges !== null) {
       budget.free(charges.gathered + charges.assembled);
       charges.gathered = charges.assembled = 0;
     }
     unfund();
     throw error;
+  };
+  const registerDurable = (
+    segmentIndex: number,
+    rows: ReadonlyArray<{ slot: number; position: number }>,
+    rootOrPromise: MaybePromise<GroupRoot>,
+  ): void => {
+    const order = [...rows].sort((a, b) => a.position - b.position);
+    const positions = Int32Array.from(order, (row) => row.position);
+    const jobIndex = durableJobs.length;
+    for (let k = 0; k < order.length; k++) {
+      const row = order[k];
+      if (row === undefined) continue;
+      durableSlotSeg[row.slot] = jobIndex;
+      durableSlotPos[row.slot] = row.position;
+      durableSlotOrder[row.slot] = k;
+    }
+    durableJobs.push({
+      segmentIndex,
+      positions,
+      order,
+      root: rootOrPromise instanceof Promise ? null : rootOrPromise,
+      rootPromise: rootOrPromise instanceof Promise ? rootOrPromise : null,
+      readers: new Array<ChunkReader | null>(columns.length).fill(null),
+    });
   };
   try {
     for (const [segmentIndex, rows] of bySegment) {
@@ -314,151 +431,454 @@ function readColumns(
               });
               views.set(chunk, vectors);
             }
-            sources[slot] = vectors;
-            sourceIndex[slot] = position % MEMORY_CHUNK_ROWS;
+            memSources[slot] = vectors;
+            memIndex[slot] = position % MEMORY_CHUNK_ROWS;
           }
           if (known !== undefined) recordMemtableBytes(known, segmentIndex, columns, rows, views);
           continue;
         }
-        const root = groupRootOf(memtable.published.groupRoot, budget);
-        pending.push(
-          root instanceof Promise
-            ? root.then((resolved) =>
-                readGroupRows(
-                  table,
-                  resolved,
-                  rows,
-                  sources,
-                  sourceIndex,
-                  budget,
-                  shareDirectories,
-                  wanted,
-                  charges,
-                  known,
-                  segmentIndex,
-                ),
-              )
-            : readGroupRows(
-                table,
-                root,
-                rows,
-                sources,
-                sourceIndex,
-                budget,
-                shareDirectories,
-                wanted,
-                charges,
-                known,
-                segmentIndex,
-              ),
-        );
+        registerDurable(segmentIndex, rows, groupRootOf(memtable.published.groupRoot, budget));
         continue;
       }
-      const root = segment.root(budget);
-      if (root instanceof Promise)
-        pending.push(
-          root.then((resolved) =>
-            readGroupRows(
-              table,
-              resolved,
-              rows,
-              sources,
-              sourceIndex,
-              budget,
-              shareDirectories,
-              wanted,
-              charges,
-              known,
-              segmentIndex,
-            ),
-          ),
-        );
-      else
-        pending.push(
-          readGroupRows(
-            table,
-            root,
-            rows,
-            sources,
-            sourceIndex,
-            budget,
-            shareDirectories,
-            wanted,
-            charges,
-            known,
-            segmentIndex,
-          ),
-        );
+      registerDurable(segmentIndex, rows, segment.root(budget));
     }
-    const assemble = (): Vector[] => {
-      let out: Array<ColumnChunk | null>;
-      try {
-        out = chunks();
-        fill(out);
-      } catch (error) {
-        if (error instanceof MemtableMemoryError) throw new ReadDeniedError(error.bytes);
-        throw error;
-      }
-      // An unused column's placeholder is one small object over its column's shared NULL scalar,
-      // charged with the chunk until the caller frees the read (#70 round 10 review: uncharged,
-      // 645,736 B for 1,024 columns).
-      if (charges !== null) {
-        let unused = 0;
-        for (const chunk of out) if (chunk === null) unused++;
-        const placeholders = unused * OBJECT_OVERHEAD_BYTES;
-        if (placeholders > 0 && assembledCharge?.allocate(placeholders) !== true)
-          throw new ReadDeniedError(placeholders);
-      }
-      const vectors = out.map((chunk, c) =>
-        chunk === null ? missingVector(need(columns[c]), rowIds.length) : chunk.view(),
-      );
-      // The groups' gathered vectors, and the workspace, are garbage once assembled.
+
+    const finalize = (vectors: Vector[]): Vector[] => {
       if (charges !== null && charges.gathered > 0) {
         budget.free(charges.gathered);
         charges.gathered = 0;
       }
       unfund();
+      if (!retainAssembled && charges !== null && charges.assembled > 0) {
+        budget.free(charges.assembled);
+        charges.assembled = 0;
+      }
       return vectors;
     };
-    const fill = (out: ReadonlyArray<ColumnChunk | null>): void => {
-      for (let slot = 0; slot < rowIds.length; slot++) {
-        const source = sources[slot];
-        if (source === undefined) throw new RangeError("A row was not read");
-        ONE[0] = sourceIndex[slot] ?? 0;
-        out.forEach((chunk, c) => {
-          if (chunk === null) return;
-          const vector = source[c];
-          if (vector === undefined) throw new RangeError("A row lacks a column");
-          chunk.append(vector, ONE, 0, 1);
-        });
+
+    const buildFixedColumn = (
+      c: number,
+      durableVectors: ReadonlyArray<Vector | undefined>,
+    ): Vector => {
+      const column = need(columns[c]);
+      let chunk: ColumnChunk;
+      try {
+        chunk = new ColumnChunk(column.type, assembledCharge);
+        for (let slot = 0; slot < rowIds.length; slot++) {
+          const d = durableSlotSeg[slot] ?? -1;
+          let src: Vector | undefined;
+          if (d < 0) {
+            src = memSources[slot]?.[c];
+            ONE[0] = memIndex[slot] ?? 0;
+          } else {
+            src = durableVectors[d];
+            ONE[0] = durableSlotOrder[slot] ?? 0;
+          }
+          if (src === undefined) throw new RangeError("A row lacks a column");
+          chunk.append(src, ONE, 0, 1);
+        }
+      } catch (error) {
+        if (error instanceof MemtableMemoryError) throw new ReadDeniedError(shortfall(error.bytes));
+        throw error;
       }
+      return chunk.view();
     };
-    if (pending.length === 0) {
+
+    // Synchronous fast path when every requested row lives in an unpublished memtable.
+    if (durableJobs.length === 0) {
       let result: Vector[];
       try {
-        result = assemble();
+        checkKnown?.();
+        // Pre-compute exact varlen sizes across ALL wanted varlen columns and charge their total
+        // upfront before allocating any output byte buffer so a denied attempt allocates 0 B.
+        const memVarlenTotals = new Float64Array(columns.length);
+        const memVarlenHasNull = new Uint8Array(columns.length);
+        let totalVarlenCharge = 0;
+        for (let c = 0; c < columns.length; c++) {
+          const column = need(columns[c]);
+          if (!wanted(column.id) || layoutOf(column.type) !== "varlen") continue;
+          let totalBytes = 0;
+          let hasNull = false;
+          for (let slot = 0; slot < rowIds.length; slot++) {
+            const src = memSources[slot]?.[c];
+            if (src === undefined) throw new RangeError("A row lacks a column");
+            const len = varlenSlotLength(src, memIndex[slot] ?? 0);
+            if (len === null) hasNull = true;
+            else totalBytes += len;
+          }
+          memVarlenTotals[c] = totalBytes;
+          memVarlenHasNull[c] = hasNull ? 1 : 0;
+          const validityBytes = hasNull ? Math.ceil(rowIds.length / 32) * 4 : 0;
+          totalVarlenCharge +=
+            dataBytes(column.type, rowIds.length, totalBytes) +
+            validityBytes +
+            2 * OBJECT_OVERHEAD_BYTES;
+        }
+        if (
+          totalVarlenCharge > 0 &&
+          assembledCharge !== undefined &&
+          !assembledCharge.allocate(totalVarlenCharge)
+        )
+          throw new ReadDeniedError(shortfall(totalVarlenCharge));
+
+        const vectors: Vector[] = [];
+        for (let c = 0; c < columns.length; c++) {
+          const column = need(columns[c]);
+          if (!wanted(column.id)) {
+            if (assembledCharge !== undefined && !assembledCharge.allocate(OBJECT_OVERHEAD_BYTES))
+              throw new ReadDeniedError(shortfall(OBJECT_OVERHEAD_BYTES));
+            vectors.push(missingVector(column, rowIds.length));
+            continue;
+          }
+          if (layoutOf(column.type) === "varlen") {
+            const totalBytes = memVarlenTotals[c] ?? 0;
+            const hasNull = memVarlenHasNull[c] === 1;
+            const offsets = new Int32Array(rowIds.length + 1);
+            const bytes = new Uint8Array(totalBytes);
+            const validity = hasNull ? new Uint32Array(Math.ceil(rowIds.length / 32)) : null;
+            let writePos = 0;
+            for (let slot = 0; slot < rowIds.length; slot++) {
+              const src = need(memSources[slot]?.[c]);
+              const idx = memIndex[slot] ?? 0;
+              if (varlenSlotLength(src, idx) !== null) {
+                if (validity !== null) setValidBit(validity, slot);
+                writePos += copyVarlenSlot(src, idx, bytes, writePos);
+              }
+              offsets[slot + 1] = writePos;
+            }
+            vectors.push({
+              form: "flat",
+              type: column.type,
+              length: rowIds.length,
+              validity,
+              data: { layout: "varlen", offsets, bytes },
+            });
+          } else {
+            vectors.push(buildFixedColumn(c, []));
+          }
+        }
+        result = finalize(vectors);
       } catch (error) {
         return unwind(error);
       }
       release();
       return result;
     }
-    // Every segment's read settles before the first refusal is thrown: a denied read is
-    // retried with its need admitted (engine.ts #replayRead), and the other segments' pages
-    // must be back in the account by then, or the retry counts them twice (#70 round 6).
-    return Promise.allSettled(pending)
-      .then((settled) => {
-        for (const result of settled) if (result.status === "rejected") throw result.reason;
-        return assemble();
-      })
+
+    // Async path for durable groups (or mixed memtable + durable):
+    // Pass 1: resolve all GroupRoots and open every wanted column's ChunkReader directory across
+    // all durable segments BEFORE loading any pages or values, recording `wholePagesLargeBytes`
+    // and checking `checkKnown?.()` so impossible reads refuse at 0 B of value allocations
+    // regardless of column order.
+    // Pass 2: assemble column by column, charging exact output FlatVector sizes BEFORE allocating
+    // and streaming durable out-of-line large values one part (<= 1 MiB) at a time directly into
+    // the final FlatVector.
+    const runDurable = async (): Promise<Vector[]> => {
+      // 1a. Settle all pending GroupRoot reads before opening directories.
+      const pendingRoots: Array<Promise<void>> = [];
+      for (const job of durableJobs) {
+        if (job.rootPromise !== null) {
+          pendingRoots.push(
+            job.rootPromise.then((resolved) => {
+              job.root = resolved;
+            }),
+          );
+        }
+      }
+      if (pendingRoots.length > 0) {
+        const settled = await Promise.allSettled(pendingRoots);
+        for (const s of settled) if (s.status === "rejected") throw s.reason;
+      }
+
+      // 1b. Open ChunkReader directories for all durable segments & wanted columns concurrently.
+      const shared = table.snapshot.shared;
+      const directories = shareDirectories ? directoryCacheFor(shared.space) : undefined;
+      const openTasks: Array<Promise<void>> = [];
+      for (const job of durableJobs) {
+        const root = job.root;
+        if (root === null) throw new RangeError("Missing resolved group root");
+        for (let c = 0; c < columns.length; c++) {
+          const column = need(columns[c]);
+          if (!wanted(column.id)) continue;
+          const stored = root.columns.find((chunk) => chunk.columnId === column.id);
+          if (stored === undefined) continue;
+          openTasks.push(
+            Promise.resolve(
+              ChunkReader.open(shared.space, stored, {
+                budget,
+                ...(directories === undefined ? {} : { directories }),
+              }),
+            ).then((reader) => {
+              job.readers[c] = reader;
+              const largeBytes = wholePagesLargeBytes(reader.directory.pages, job.positions);
+              known?.record(
+                job.segmentIndex,
+                column.id,
+                largeBytes,
+                largeBytes > 0 ? Math.min(VALUE_PART_BYTES, largeBytes) : 0,
+              );
+            }),
+          );
+        }
+      }
+      if (openTasks.length > 0) {
+        const settled = await Promise.allSettled(openTasks);
+        for (const s of settled) if (s.status === "rejected") throw s.reason;
+      }
+
+      // Check cap against all discovered directories + memtable bytes BEFORE loading any values.
+      checkKnown?.();
+
+      // 2a. Pre-flight all wanted varlen columns: load ONLY their tiny inline page headers
+      // (never `loadValuesOf`), compute exact total output bytes across ALL varlen columns,
+      // tighten `known` for partial pages, run `checkKnown?.()`, and charge the full varlen
+      // output byte total BEFORE allocating any `Uint8Array` so a denied attempt allocates 0 B
+      // and succeeds in a single retry round.
+      const varlenTotals = new Float64Array(columns.length);
+      const varlenHasNull = new Uint8Array(columns.length);
+      const missingSingles = new Array<Vector | undefined>(columns.length);
+      const headerTasks: Array<Promise<void>> = [];
+      for (let c = 0; c < columns.length; c++) {
+        const column = need(columns[c]);
+        if (!wanted(column.id) || layoutOf(column.type) !== "varlen") continue;
+        for (const job of durableJobs) {
+          const reader = job.readers[c];
+          if (reader !== null && reader !== undefined) {
+            headerTasks.push(
+              Promise.resolve(reader.load(reader.pagesForRows(job.positions))).then(
+                () => undefined,
+              ),
+            );
+          }
+        }
+      }
+      if (headerTasks.length > 0) {
+        const settled = await Promise.allSettled(headerTasks);
+        for (const s of settled) if (s.status === "rejected") throw s.reason;
+      }
+      let totalVarlenCharge = 0;
+      let maxStreamingPart = 0;
+      for (let c = 0; c < columns.length; c++) {
+        const column = need(columns[c]);
+        if (!wanted(column.id) || layoutOf(column.type) !== "varlen") continue;
+        const segTotals = new Float64Array(durableJobs.length);
+        const missingSingle = missingVector(column, 1);
+        missingSingles[c] = missingSingle;
+        let totalBytes = 0;
+        let hasNull = false;
+        for (let slot = 0; slot < rowIds.length; slot++) {
+          const d = durableSlotSeg[slot] ?? -1;
+          if (d < 0) {
+            const src = memSources[slot]?.[c];
+            if (src === undefined) throw new RangeError("A row lacks a column");
+            const len = varlenSlotLength(src, memIndex[slot] ?? 0);
+            if (len === null) hasNull = true;
+            else totalBytes += len;
+          } else {
+            const job = need(durableJobs[d]);
+            const reader = job.readers[c];
+            if (reader === null || reader === undefined) {
+              const len = varlenSlotLength(missingSingle, 0);
+              if (len === null) hasNull = true;
+              else totalBytes += len;
+            } else {
+              const len = reader.valueLength(durableSlotPos[slot] ?? 0);
+              if (len === null) hasNull = true;
+              else {
+                totalBytes += len;
+                segTotals[d] = (segTotals[d] ?? 0) + len;
+                if (reader.hasLarge) {
+                  const part = Math.min(VALUE_PART_BYTES, len);
+                  if (part > maxStreamingPart) maxStreamingPart = part;
+                }
+              }
+            }
+          }
+        }
+        if (known !== undefined) {
+          for (let d = 0; d < durableJobs.length; d++) {
+            const segBytes = segTotals[d] ?? 0;
+            if (segBytes > 0)
+              known.record(
+                need(durableJobs[d]).segmentIndex,
+                column.id,
+                segBytes,
+                maxStreamingPart,
+              );
+          }
+        }
+        varlenTotals[c] = totalBytes;
+        varlenHasNull[c] = hasNull ? 1 : 0;
+        const validityBytes = hasNull ? Math.ceil(rowIds.length / 32) * 4 : 0;
+        totalVarlenCharge +=
+          dataBytes(column.type, rowIds.length, totalBytes) +
+          validityBytes +
+          2 * OBJECT_OVERHEAD_BYTES;
+      }
+      checkKnown?.();
+      if (
+        totalVarlenCharge > 0 &&
+        assembledCharge !== undefined &&
+        !assembledCharge.allocate(totalVarlenCharge)
+      )
+        throw new ReadDeniedError(shortfall(totalVarlenCharge + maxStreamingPart));
+
+      // 2b. Column-by-column single-copy assembly (all varlen outputs already charged above).
+      const vectors: Vector[] = [];
+      for (let c = 0; c < columns.length; c++) {
+        const column = need(columns[c]);
+        if (!wanted(column.id)) {
+          if (assembledCharge !== undefined && !assembledCharge.allocate(OBJECT_OVERHEAD_BYTES))
+            throw new ReadDeniedError(shortfall(OBJECT_OVERHEAD_BYTES));
+          vectors.push(missingVector(column, rowIds.length));
+          continue;
+        }
+        if (layoutOf(column.type) === "varlen") {
+          const totalBytes = varlenTotals[c] ?? 0;
+          const hasNull = varlenHasNull[c] === 1;
+          const missingSingle = need(missingSingles[c]);
+          const offsets = new Int32Array(rowIds.length + 1);
+          const bytes = new Uint8Array(totalBytes);
+          const validity = hasNull ? new Uint32Array(Math.ceil(rowIds.length / 32)) : null;
+          let writePos = 0;
+          for (let slot = 0; slot < rowIds.length; slot++) {
+            const d = durableSlotSeg[slot] ?? -1;
+            if (d < 0) {
+              const src = need(memSources[slot]?.[c]);
+              const idx = memIndex[slot] ?? 0;
+              if (varlenSlotLength(src, idx) !== null) {
+                if (validity !== null) setValidBit(validity, slot);
+                writePos += copyVarlenSlot(src, idx, bytes, writePos);
+              }
+            } else {
+              const job = need(durableJobs[d]);
+              const reader = job.readers[c];
+              if (reader === null || reader === undefined) {
+                if (varlenSlotLength(missingSingle, 0) !== null) {
+                  if (validity !== null) setValidBit(validity, slot);
+                  writePos += copyVarlenSlot(missingSingle, 0, bytes, writePos);
+                }
+              } else {
+                const pos = durableSlotPos[slot] ?? 0;
+                const len = reader.valueLength(pos);
+                if (len !== null) {
+                  if (validity !== null) setValidBit(validity, slot);
+                  writePos += await reader.copyValueInto(pos, bytes, writePos);
+                }
+              }
+            }
+            offsets[slot + 1] = writePos;
+          }
+          // Close column `c`'s readers immediately before advancing to column `c + 1`.
+          for (const job of durableJobs) {
+            const reader = job.readers[c];
+            if (reader !== null && reader !== undefined) {
+              job.readers[c] = null;
+              reader.close();
+            }
+          }
+          vectors.push({
+            form: "flat",
+            type: column.type,
+            length: rowIds.length,
+            validity,
+            data: { layout: "varlen", offsets, bytes },
+          });
+        } else {
+          // Fixed-width column: load pages, gather per segment, close readers, assemble chunk.
+          const durableVectors = new Array<Vector | undefined>(durableJobs.length);
+          const gatherTasks: Array<Promise<void>> = [];
+          for (let d = 0; d < durableJobs.length; d++) {
+            const job = need(durableJobs[d]);
+            const reader = job.readers[c];
+            if (reader === null || reader === undefined) {
+              durableVectors[d] = missingVector(column, job.positions.length);
+              continue;
+            }
+            const stored = need(job.root?.columns.find((chunk) => chunk.columnId === column.id));
+            gatherTasks.push(
+              (async () => {
+                try {
+                  await reader.load(reader.pagesForRows(job.positions));
+                  const decimalInt128 = column.type.kind === "decimal" && reader.needsInt128;
+                  const decimalSpecials =
+                    column.type.kind === "decimal" && reader.hasDecimalSpecials;
+                  if (charges !== null) {
+                    const gathered =
+                      dataBytes(column.type, job.positions.length, 0) +
+                      (decimalInt128 ? job.positions.length * 8 : 0) +
+                      (decimalSpecials ? job.positions.length : 0) +
+                      (stored.statistics.nullCount === 0
+                        ? 0
+                        : Math.ceil(job.positions.length / 32) * 4) +
+                      2 * OBJECT_OVERHEAD_BYTES;
+                    if (!budget.allocate(gathered)) throw new ReadDeniedError(shortfall(gathered));
+                    charges.gathered += gathered;
+                  }
+                  const targetData: VectorData =
+                    column.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
+                      ? {
+                          layout: "decimal",
+                          scale: column.type.scale === null ? null : Math.max(0, column.type.scale),
+                          scales:
+                            column.type.scale === null
+                              ? new Uint16Array(job.positions.length)
+                              : null,
+                          coefficients: decimalInt128
+                            ? { repr: "int128", limbs: new Uint32Array(job.positions.length * 4) }
+                            : { repr: "int64", values: new BigInt64Array(job.positions.length) },
+                          specials: decimalSpecials ? new Uint8Array(job.positions.length) : null,
+                        }
+                      : allocateData(column.type, job.positions.length, 0, "int64");
+                  const target: FlatVector = {
+                    form: "flat",
+                    type: column.type,
+                    length: 0,
+                    validity:
+                      stored.statistics.nullCount === 0
+                        ? null
+                        : new Uint32Array(Math.ceil(job.positions.length / 32)),
+                    data: targetData,
+                  };
+                  reader.gather(job.positions, target, 0);
+                  target.length = job.positions.length;
+                  durableVectors[d] = target;
+                } finally {
+                  job.readers[c] = null;
+                  reader.close();
+                }
+              })(),
+            );
+          }
+          if (gatherTasks.length > 0) {
+            const settled = await Promise.allSettled(gatherTasks);
+            for (const s of settled) if (s.status === "rejected") throw s.reason;
+          }
+          vectors.push(buildFixedColumn(c, durableVectors));
+          if (charges !== null && charges.gathered > 0) {
+            budget.free(charges.gathered);
+            charges.gathered = 0;
+          }
+        }
+      }
+      return finalize(vectors);
+    };
+
+    return runDurable()
       .catch(unwind)
-      .finally(release);
+      .finally(() => {
+        closeAllReaders();
+        release();
+      });
   } catch (error) {
-    // If an earlier segment already started an async read before a later segment threw
+    // If an earlier segment already started an async root read before a later segment threw
     // synchronously (e.g. a peeked root hit ParseBudgetError), settle every started read before
     // freeing charges and unborrowing memtables so retries start with zero leaked bytes.
-    if (pending.length > 0) {
-      return Promise.allSettled(pending)
+    const started = durableJobs
+      .map((job) => job.rootPromise)
+      .filter((p): p is Promise<GroupRoot> => p !== null);
+    if (started.length > 0) {
+      return Promise.allSettled(started)
         .then(() => unwind(error))
         .finally(release);
     }
@@ -508,105 +928,6 @@ export function readRowRoots(
   // Settled before the first refusal is thrown, as readRows is.
   return Promise.allSettled(pending).then((settled) => {
     for (const result of settled) if (result.status === "rejected") throw result.reason;
-  });
-}
-
-async function readGroupRows(
-  table: TableSnapshotImpl,
-  root: import("../format/manifest.js").GroupRoot,
-  rows: ReadonlyArray<{ slot: number; position: number }>,
-  sources: Array<SourceVectors | undefined>,
-  sourceIndex: Int32Array,
-  budget: ByteBudget,
-  shareDirectories: boolean,
-  wanted: (columnId: number) => boolean,
-  charges: { gathered: number; assembled: number } | null,
-  known: KnownReadBytes | undefined,
-  segmentIndex: number,
-): Promise<void> {
-  const shared = table.snapshot.shared;
-  const positions = Int32Array.from(
-    [...rows].sort((a, b) => a.position - b.position),
-    (row) => row.position,
-  );
-  const order = [...rows].sort((a, b) => a.position - b.position);
-  const vectors: Array<Vector | undefined> = [];
-  // The owner's parsed directories: an UPDATE that completes rows one at a time (ON CONFLICT DO
-  // UPDATE) reads the same group's chunks again for every row.
-  const directories = shareDirectories ? directoryCacheFor(shared.space) : undefined;
-  for (const column of table.columns) {
-    const stored = root.columns.find((chunk) => chunk.columnId === column.id);
-    if (!wanted(column.id)) {
-      vectors.push(undefined);
-      continue;
-    }
-    if (stored === undefined) {
-      vectors.push(missingVector(column, positions.length));
-      continue;
-    }
-    const reader = await ChunkReader.open(shared.space, stored, {
-      budget,
-      ...(directories === undefined ? {} : { directories }),
-    });
-    try {
-      // Learned from the directory alone, before any value loads (`KnownReadBytes`).
-      known?.record(
-        segmentIndex,
-        column.id,
-        wholePagesLargeBytes(reader.directory.pages, positions),
-      );
-      await reader.load(reader.pagesForRows(positions));
-      // Out-of-line values decode only once loaded.
-      await reader.loadValuesOf(positions);
-      const bytes = reader.gatherBytes(positions);
-      const decimalInt128 = column.type.kind === "decimal" && reader.needsInt128;
-      const decimalSpecials = column.type.kind === "decimal" && reader.hasDecimalSpecials;
-      if (charges !== null) {
-        // Charged before it is allocated (freed once the chunk is assembled).
-        const gathered =
-          dataBytes(column.type, positions.length, bytes) +
-          (decimalInt128 ? positions.length * 8 : 0) +
-          (decimalSpecials ? positions.length : 0) +
-          (stored.statistics.nullCount === 0 ? 0 : Math.ceil(positions.length / 32) * 4) +
-          2 * OBJECT_OVERHEAD_BYTES;
-        if (!budget.allocate(gathered)) throw new ReadDeniedError(gathered);
-        charges.gathered += gathered;
-      }
-      const targetData: VectorData =
-        column.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
-          ? {
-              layout: "decimal",
-              scale: column.type.scale === null ? null : Math.max(0, column.type.scale),
-              scales: column.type.scale === null ? new Uint16Array(positions.length) : null,
-              coefficients: decimalInt128
-                ? { repr: "int128", limbs: new Uint32Array(positions.length * 4) }
-                : { repr: "int64", values: new BigInt64Array(positions.length) },
-              specials: decimalSpecials ? new Uint8Array(positions.length) : null,
-            }
-          : allocateData(column.type, positions.length, bytes, "int64");
-      const target: FlatVector = {
-        form: "flat",
-        type: column.type,
-        length: 0,
-        validity:
-          stored.statistics.nullCount === 0
-            ? null
-            : new Uint32Array(Math.ceil(positions.length / 32)),
-        // A stored page may contain any signed int64 word, 128-bit decimal coefficient, or
-        // decimal special. Match the chunk reader's exact target shape before gathering OLD
-        // values for keys, RETURNING and row completion.
-        data: targetData,
-      };
-      reader.gather(positions, target, 0);
-      target.length = positions.length;
-      vectors.push(target);
-    } finally {
-      reader.close();
-    }
-  }
-  order.forEach((row, k) => {
-    sources[row.slot] = vectors;
-    sourceIndex[row.slot] = k;
   });
 }
 

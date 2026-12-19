@@ -186,6 +186,8 @@ export interface ReadBound {
   readonly stepCovered?: true;
   /** True when sizing encountered an unretained memory segment and reserved its publication envelope. */
   readonly unretainedMemory?: true;
+  /** True when sizing visited at least one non-empty memory segment (unpublished memtable). */
+  readonly hasMemorySegment?: true;
   /** The batch byte target that `bytes` was sized for. */
   readonly targetBytes?: number;
 }
@@ -512,6 +514,7 @@ export function boundSource(
     const visits =
       listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
     let unretainedMemory = false;
+    let hasMemorySegment = false;
     for (let at = 0; at < visits; at++) {
       signal.throwIfAborted();
       if (remaining === 0) break;
@@ -529,6 +532,7 @@ export function boundSource(
           : segment.rowCount;
       if (remaining !== null) remaining = live === undefined ? null : Math.max(0, remaining - live);
       if (segment.kind === "memory") {
+        hasMemorySegment = true;
         safeFloatMask = 0;
         if (segment.liveRowCount !== 0) certificate.unknown();
         if (segment.readHint !== undefined && source.columns.length > 0) {
@@ -1335,6 +1339,7 @@ export function boundSource(
       ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
       ...(source.selectedRow === true ? { stepCovered: true as const } : {}),
       ...(unretainedMemory ? { unretainedMemory: true as const } : {}),
+      ...(hasMemorySegment ? { hasMemorySegment: true as const } : {}),
     };
   }
 }

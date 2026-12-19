@@ -1794,6 +1794,89 @@ export class ChunkReader {
   }
 
   /**
+   * Streams row `row`'s varlen value (page must be loaded) directly into `dest` starting at
+   * `destOffset`, holding at most one out-of-line part (`<= LARGE_PART_BYTES`) at a time on
+   * `this.#options.budget`. Returns the number of bytes copied (0 for null).
+   *
+   * Even when an out-of-line part is resident in `PageCache` (`#peek`), its byte length is
+   * transiently checked against `this.#options.budget` so warm and cold cache runs observe the
+   * exact same streaming memory peak.
+   */
+  async copyValueInto(row: number, dest: Uint8Array, destOffset: number): Promise<number> {
+    this.#live();
+    this.#options.signal?.throwIfAborted();
+    const page = pageIndexOf(this.directory.pages, row);
+    const entry = at(this.directory.pages, page);
+    const view: PageView = this.#view(page);
+    const local = row - entry.firstRow;
+    if (local < 0 || local >= entry.rowCount) throw new RangeError("Row outside the chunk");
+    if (view.allNull) return 0;
+    if (view.validity !== null && (((view.validity[local >>> 5] ?? 0) >>> (local & 31)) & 1) === 0)
+      return 0;
+    if (view.tag !== ValueTag.varlen) throw new TypeError("Expected varlen page");
+    if (view.kind === PageEncoding.dictionary) {
+      const dictionary = this.#dictionary;
+      const code = view.unsigned === null ? view.aux : (view.unsigned[local] ?? 0);
+      if (dictionary?.offsets === null || dictionary === null)
+        throw new TypeError("Missing varlen dictionary");
+      const from = dictionary.offsets[code] ?? 0;
+      const end = dictionary.offsets[code + 1] ?? 0;
+      dest.set(dictionary.bytes.subarray(from, end), destOffset);
+      return end - from;
+    }
+    if (view.kind === PageEncoding.constant) {
+      if (view.data === null) throw new TypeError("Missing constant bytes");
+      dest.set(view.data, destOffset);
+      return view.data.length;
+    }
+    if (!isLarge(view, local)) {
+      const offsets = view.unsigned;
+      const data = view.data;
+      if (view.kind !== PageEncoding.plain || offsets === null || data === null)
+        throw new TypeError("Expected plain varlen page");
+      const from = offsets[local] ?? 0;
+      const end = offsets[local + 1] ?? 0;
+      dest.set(data.subarray(from, end), destOffset);
+      return end - from;
+    }
+    const refs = this.#valueRefs(view, local);
+    let pos = destOffset;
+    for (const [index, ref] of refs.entries()) {
+      this.#live();
+      this.#options.signal?.throwIfAborted();
+      const loaded = this.#values?.get(row);
+      if (loaded !== undefined) {
+        const part = at(loaded.parts, index);
+        dest.set(part, pos);
+        pos += part.length;
+        continue;
+      }
+      const hit = this.#peek(ref);
+      if (hit !== null) {
+        const part = sized(hit, ref.length);
+        if (!this.#options.budget.allocate(ref.length)) throw new PageBudgetError(ref.length);
+        try {
+          dest.set(part, pos);
+          pos += part.length;
+        } finally {
+          this.#options.budget.free(ref.length);
+        }
+        continue;
+      }
+      const lease = await this.#space.read([ref], this.#options);
+      try {
+        this.#live();
+        const part = sized(lease.bytes[0], ref.length);
+        dest.set(part, pos);
+        pos += part.length;
+      } finally {
+        lease.release();
+      }
+    }
+    return pos - destOffset;
+  }
+
+  /**
    * Streams the value of chunk row `row` (its page must be loaded): an inline value as one
    * array, an out-of-line one part by part (≤ 1 MiB each, verified, charged while it is held).
    * Each yielded array is valid until the next step; nothing is yielded for null. Inline

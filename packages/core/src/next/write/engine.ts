@@ -5194,35 +5194,41 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * `MemoryAdmissionError` (53200).
    */
   readWithBudget<T>(
-    read: () => MaybePromise<T>,
+    read: (checkKnown?: () => void) => MaybePromise<T>,
     wait?: RowsWait,
     knownBytes?: () => number,
   ): MaybePromise<T> {
+    const checkKnown =
+      knownBytes === undefined
+        ? undefined
+        : () => {
+            const overflow = this.#knownReadOverflow(knownBytes, wait?.holdings);
+            if (overflow !== null) throw overflow;
+          };
+    const attempt = (): MaybePromise<T> => read(checkKnown);
     const verifyKnown = (value: T): T => {
-      if (knownBytes !== undefined) {
-        const overflow = this.#knownReadOverflow(knownBytes, wait?.holdings);
-        if (overflow !== null) throw overflow;
-      }
+      checkKnown?.();
       return value;
     };
     try {
-      const result = read();
+      const result = attempt();
       if (!(result instanceof Promise)) return verifyKnown(result);
       return result.then(verifyKnown, (error: unknown) => {
         if (!isBudgetRefusal(error)) throw error;
-        return this.#retryReadWithBudget(read, error, wait, knownBytes).then(verifyKnown);
+        return this.#retryReadWithBudget(attempt, error, wait, knownBytes).then(verifyKnown);
       });
     } catch (error) {
       if (!isBudgetRefusal(error)) throw error;
-      return this.#retryReadWithBudget(read, error, wait, knownBytes).then(verifyKnown);
+      return this.#retryReadWithBudget(attempt, error, wait, knownBytes).then(verifyKnown);
     }
   }
 
   /**
    * Maximum row-read working set an ordinary request can fit beside registered lifetime holdings,
    * the calling statement's own active grants (counted once on underlying `GrantImpl`s), and the
-   * writer's non-reclaimable open-transaction metadata headroom. All three remain charged on an
-   * idle database too.
+   * writer's non-reclaimable non-row retained floors (`readRetainedBytes`: open-transaction
+   * metadata floor, staying metadata, non-lifetime allocated row bytes, and idle commit/merge
+   * minimums). All of these remain charged on an idle database too.
    */
   #readAdmits(holdings: (() => WaitingHoldings) | undefined): number {
     const governor = this.#credits.governor;
@@ -5235,7 +5241,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         statementOwn = 0;
       }
     }
-    return Math.max(0, usable - statementOwn - this.#credits.openMetadataFloorBytes);
+    const writerRetained = this.#credits.readRetainedBytes(this.#stayingMetadataBytes());
+    return Math.max(0, usable - statementOwn - writerRetained);
   }
 
   /**
@@ -5253,6 +5260,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     } catch {
       return null;
     }
+    if (known <= 0) return null;
     const admits = this.#readAdmits(holdings);
     if (!(known > admits)) return null;
     return deterministicAdmissionError(

@@ -49,6 +49,7 @@ import { allocateSelection } from "../vector/validity.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import { expressionDataError } from "./expression-errors.js";
+import { ExpressionMemoryError } from "./kernels/vectors.js";
 import { isPromise, type BatchSource, type SourceItem } from "./pipeline.js";
 import { MemoryOutputs } from "./memory-output.js";
 
@@ -223,19 +224,27 @@ export class MemorySegmentScan implements BatchSource {
               Math.min(length, this.#liveEnd) - this.#start,
               length,
             );
-            const matched = this.selectRows({
-              length,
-              columns: this.#probeVectors,
-              selection: liveSel,
-            });
-            if (matched.count === 0) {
-              this.#chunk += 1;
-              this.#start = 0;
-              this.#liveEnd = MEMORY_CHUNK_ROWS;
-              continue;
+            let matched: Selection | null = null;
+            try {
+              matched = this.selectRows({
+                length,
+                columns: this.#probeVectors,
+                selection: liveSel,
+              });
+            } catch (error) {
+              if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError))
+                throw error;
             }
-            this.#start = matched.rows[0] ?? this.#start;
-            this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+            if (matched !== null) {
+              if (matched.count === 0) {
+                this.#chunk += 1;
+                this.#start = 0;
+                this.#liveEnd = MEMORY_CHUNK_ROWS;
+                continue;
+              }
+              this.#start = matched.rows[0] ?? this.#start;
+              this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+            }
           } else {
             this.#prefilteredChunk = this.#chunk;
           }
@@ -341,7 +350,7 @@ export class MemorySegmentScan implements BatchSource {
       try {
         selection = this.selectRows({ length: end - firstRow, columns: this.#vectors, selection });
       } catch (error) {
-        if (!expressionDataError(error)) throw error;
+        if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError)) throw error;
         const precise = this.#selectPrecise(end - firstRow, selection);
         selection = precise.selection;
         if (precise.stoppedAt >= 0) preciseEnd = firstRow + precise.stoppedAt;

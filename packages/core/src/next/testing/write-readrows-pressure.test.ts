@@ -651,8 +651,9 @@ describe("write-path readRows() under concurrent read pressure", () => {
           0,
         );
 
-        // Release segment 0 so readGroupRows opens ChunkReader, loads pages, and adds to
-        // charges.gathered AFTER segment 1 has already thrown synchronously.
+        // Release segment 0: in 2-pass readColumns, Pass 1 settles segment 0's in-flight root
+        // promise cleanly and unwinds without wasting Pass 2 column page gathers after segment 1
+        // has already thrown synchronously.
         seg0Released = true;
         releaseSeg0();
 
@@ -661,12 +662,9 @@ describe("write-path readRows() under concurrent read pressure", () => {
         expect(outcome.error).toBe(syncRefusal);
         expect(
           allocationsAfterRelease,
-          "segment 0 actually gathered real column pages after segment 1 threw",
-        ).toBeGreaterThan(0);
-        expect(peakHeld).toBeGreaterThan(heldBeforeRelease);
-        expect(held, "all workspace and charges.gathered bytes freed after segment 0 settled").toBe(
-          0,
-        );
+          "2-pass readColumns must not gather column pages after segment 1 already threw",
+        ).toBe(0);
+        expect(held, "all workspace bytes freed after segment 0 root settled").toBe(0);
       } finally {
         pin.release();
       }

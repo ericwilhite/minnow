@@ -2480,7 +2480,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           grant.allocated + need,
                           runtime.governor.usedBytes + need,
                         );
-                        const ok = await grant.reclaimRoom?.(need, runtime.signal);
+                        const ok = await runtime.reclaimForRequiredStep(
+                          grant,
+                          need,
+                          runtime.signal,
+                        );
                         if (!ok || grant.held - grant.allocated < need)
                           throw new MemoryAdmissionError(
                             "values expression",
@@ -2611,6 +2615,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
+                  reclaimFilterRoom: (bytes) =>
+                    runtime.reclaimForRequiredStep(grant, bytes, runtime.signal),
                   // An aborted scan's read in flight settles before the execution does.
                   retire: (work) => {
                     trackSizing(runtime.signal, work);
@@ -2997,16 +3003,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         (runtime.governor.usedBytes - (runtime.governor.loanedBytes ?? 0)),
                     );
                     const available = Math.min(physicalFree, ordinaryFree + effectiveProgress);
-                    // Only classify as deterministic (`overCap: true`) when retry on an unchanged
+                    // Classify as deterministic (`overCap: true`) when retry on an unchanged
                     // idle database is guaranteed to fail the same way: a bounded reservation, a
-                    // single expression buffer above `grantCap`, or an already-idle/evicted owner
-                    // (`otherWork === 0 && evictableCache === 0`). When `otherWork > 0` (including
-                    // an unflushed memtable whose idle spill shrinks the scan reservation on
-                    // retry), leave the refusal transient so callers can retry safely.
+                    // single expression buffer above `grantCap`, an already-idle/evicted owner
+                    // (`otherWork === 0 && evictableCache === 0`), or — when no source scans an
+                    // unpublished memory segment whose idle flush could shrink the scan
+                    // reservation — when the statement's own need exceeds `grantCap` or freeing
+                    // all evictable cache and other active work still cannot fit `borrowBytes`.
                     if (
                       (grant instanceof ReservedGrant && grant.bounded) ||
                       ownNeed > grantCap ||
-                      (otherWork === 0 && evictableCache === 0)
+                      (otherWork === 0 && evictableCache === 0) ||
+                      (!runtime.hasMemorySegmentScan &&
+                        (ownStatementNeed > grantCap ||
+                          available + evictableCache + otherWork < borrowBytes))
                     ) {
                       throw deterministicAdmissionError(
                         "projection expression",
@@ -4186,7 +4196,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       active.allocated + bytes,
                       runtime.governor.usedBytes + shortfall,
                     );
-                    const ok = await active.reclaimRoom?.(bytes, runtime.signal);
+                    const ok = await runtime.reclaimForRequiredStep(active, bytes, runtime.signal);
                     if (ok && allocatableFree(active) >= bytes) return null;
                     const afterFree = allocatableFree(active);
                     const borrowBytes = Math.max(0, bytes - afterFree);
@@ -6464,6 +6474,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         }
         break;
       }
+      runtime.setHasMemorySegmentScan(
+        sources.some((source) => bounds.get(source.id)?.hasMemorySegment === true),
+      );
       // The optional recipe must fit what admission can ever grant this statement
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.

@@ -42,7 +42,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -633,13 +633,25 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       fits: true,
     },
     {
+      // With readRows() pre-charging its output FlatVector plus <= 1 MiB streaming part (beside
+      // the trailing unflushed memtable chunk), 41 x 5 + 1 x 3 MiB (208 MiB) fits idle while
+      // 43 x 5 + 1 x 3 MiB (218 MiB) exceeds admits.
+      label: "41 x 5 MiB + 1 x 3 MiB @ 256 MiB UPDATE SET body = NULL",
+      cap: undefined,
+      rowSizes: [...Array<number>(41).fill(5 * MiB), 3 * MiB],
+      sql: "UPDATE t SET body = NULL",
+      liveCount: 1,
+      liveBytes: 5 * MiB,
+      fits: true,
+    },
+    {
       label: "43 x 5 MiB + 1 x 3 MiB @ 256 MiB UPDATE SET body = NULL",
       cap: undefined,
       rowSizes: [...Array<number>(43).fill(5 * MiB), 3 * MiB],
       sql: "UPDATE t SET body = NULL",
       liveCount: 1,
       liveBytes: 5 * MiB,
-      fits: true,
+      fits: false,
     },
     {
       label: "44 x 5 MiB @ 256 MiB UPDATE SET body = NULL (1 MiB live)",
@@ -745,13 +757,15 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
   });
 
   it("1 x 45..54 MiB reopened at 64 MiB matches idle feasibility beside a 5 MiB live query", async () => {
-    // Astra P2 #2 @ 9e2825fff: #readAdmits deducts statementOwn (governor.grantsHeldBytes) and
-    // writer openMetadataFloorBytes, so 45/50 MiB stay transient and succeed after close while
-    // 51..54 MiB report overCap: true both beside the live query and idle.
+    // Astra P2 #2 @ 9e2825fff + Round 10 pre-charged single-copy readRows(): charging both the
+    // exact output FlatVector and <= 1 MiB streaming part places the idle boundary at 49 MiB
+    // (49 + 1 = 50 MiB <= ~50.8 MiB admits), so 45/49 MiB stay transient and succeed after close
+    // while 50..54 MiB report overCap: true both beside the live query and idle.
     Governor.stallAfterMs = null;
     for (const { mib, fits } of [
       { mib: 45, fits: true },
-      { mib: 50, fits: true },
+      { mib: 49, fits: true },
+      { mib: 50, fits: false },
       { mib: 51, fits: false },
       { mib: 53, fits: false },
       { mib: 54, fits: false },
@@ -929,7 +943,12 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(first.error).toMatchObject(TRANSIENT);
           expect(classifyError(first.error)).toMatchObject({ retryable: true });
         }
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        const flushDeadline = performance.now() + 2_000;
+        while (
+          opened.governor.otherWorkHeldBytes({ grants: [] }) > 0 &&
+          performance.now() < flushDeadline
+        )
+          await new Promise((resolve) => setTimeout(resolve, 25));
         const second = await timed(
           "second repeat 30",
           opened.db.query("SELECT length(repeat(body, 30)) AS len FROM t"),
@@ -1007,11 +1026,12 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(res.error, `k=${String(k)} r=${String(round)}`).toBeNull();
         }
       }
-      // Park three cursors (~150 MiB held) so a 60 MiB projection (repeat(body, 12)) cannot fit
-      // beside them, yet fits once they close: must be refused transient (overCap: false).
+      // Park four cursors (~180 MiB held) so a 60 MiB projection (repeat(body, 12)) cannot fit
+      // beside them (fixed-width scalar max() no longer wastes a phantom progress reservation),
+      // yet fits once they close: must be refused transient (overCap: false).
       const sql = "SELECT max(length(repeat(body, 12))) FROM t";
       const cursors: Array<ReturnType<Db["cursor"]>> = [];
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < 4; i++) {
         const client = (await opened.connect()).db;
         const cur = client.cursor("SELECT id, body FROM t", [], { frameRows: 1 });
         await cur[Symbol.asyncIterator]().next();
@@ -1066,6 +1086,384 @@ describe("projection expression memory classification and warm-cache eviction", 
       expect(classifyError(join.error)).toMatchObject({ retryable: false });
     } finally {
       await opened.close();
+    }
+  });
+
+  it("Round 10: pre-charged single-copy readRows allocates 0 B on over-cap refusal, bounds 1x2x24 MiB to 48 MiB, is column-order independent, and matches cold/warm at 128 MiB", async () => {
+    Governor.stallAfterMs = null;
+    const OrigU8 = globalThis.Uint8Array;
+    const trackLargeAllocs = async (fn: () => Promise<void>): Promise<number> => {
+      let bytes = 0;
+      globalThis.Uint8Array = new Proxy(OrigU8, {
+        construct(target, args, newTarget) {
+          const inst = Reflect.construct(target, args, newTarget) as Uint8Array;
+          if (typeof args[0] === "number" && args[0] >= 4 * MiB) bytes += args[0];
+          return inst;
+        },
+      });
+      try {
+        await fn();
+      } finally {
+        globalThis.Uint8Array = OrigU8;
+      }
+      return bytes;
+    };
+
+    const multi4 = table(
+      "u4",
+      {
+        id: column.integer(),
+        a: column.text().nullable(),
+        b: column.text().nullable(),
+        c: column.text().nullable(),
+        d: column.text().nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+    const multi2 = table(
+      "u2",
+      {
+        id: column.integer(),
+        body: column.text().nullable(),
+        extra: column.text().nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+
+    // Astra P1 Repro B: 1 row x four 24 MiB @ 64 MiB -> overCap: true with 0 B large alloc.
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([multi4]));
+        await db.insert("u4", [
+          {
+            id: 1,
+            a: "a".repeat(24 * MiB),
+            b: "b".repeat(24 * MiB),
+            c: "c".repeat(24 * MiB),
+            d: "d".repeat(24 * MiB),
+          },
+        ]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        let error: unknown = null;
+        const allocBytes = await trackLargeAllocs(async () => {
+          try {
+            await db.execute("UPDATE u4 SET a = NULL, b = NULL, c = NULL, d = NULL");
+          } catch (e) {
+            error = e;
+          }
+        });
+        expect(error).toMatchObject(DETERMINISTIC);
+        expect(allocBytes, "over-cap refusal must allocate 0 B of large value buffers").toBe(0);
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await owner.close();
+      }
+    }
+
+    // Astra P1 Repro C: 1 row x two 24 MiB @ 64 MiB -> succeeds with exactly 48 MiB (never 112 MiB).
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([multi2]));
+        await db.insert("u2", [{ id: 1, body: "a".repeat(24 * MiB), extra: "b".repeat(24 * MiB) }]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        const allocBytes = await trackLargeAllocs(async () => {
+          await db.execute("UPDATE u2 SET body = NULL, extra = NULL");
+        });
+        expect(allocBytes, "single-copy pre-charged readRows allocates exactly 48 MiB").toBe(
+          48 * MiB,
+        );
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await owner.close();
+      }
+    }
+
+    // Astra P2 #2: multi-column order independence (44, 12) vs (12, 44) @ 64 MiB beside 5 MiB live.
+    for (const [s1, s2] of [
+      [44 * MiB, 12 * MiB],
+      [12 * MiB, 44 * MiB],
+    ] as const) {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([multi2]));
+        await db.insert("u2", [{ id: 1, body: "a".repeat(s1), extra: "b".repeat(s2) }]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch1 = new MessageChannel();
+      const ch2 = new MessageChannel();
+      owner.accept(ch1.port2);
+      owner.accept(ch2.port2);
+      const p1 = new ProtocolClient();
+      const p2 = new ProtocolClient();
+      await p1.connect(ch1.port1);
+      await p2.connect(ch2.port1);
+      const db = new MinnowDatabaseClient(p1, { ready: Promise.resolve() });
+      const liveDb = new MinnowDatabaseClient(p2, { ready: Promise.resolve() });
+      const store = liveDb.liveQuery("SELECT length($1) AS l", ["x".repeat(5 * MiB)] as never);
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      try {
+        let error: unknown = null;
+        const allocBytes = await trackLargeAllocs(async () => {
+          try {
+            await db.execute("UPDATE u2 SET body = NULL, extra = NULL");
+          } catch (e) {
+            error = e;
+          }
+        });
+        expect(error).toMatchObject(DETERMINISTIC);
+        expect(allocBytes).toBe(0);
+      } finally {
+        await store.close();
+        p1.close();
+        p2.close();
+        ch1.port1.close();
+        ch1.port2.close();
+        ch2.port1.close();
+        ch2.port2.close();
+        await owner.close();
+      }
+    }
+
+    // Fable P2-A: 21 x 5 MiB @ 128 MiB matches cold and warm cache (both overCap: true).
+    const run128 = async (warm: boolean): Promise<unknown> => {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        for (let id = 1; id <= 21; id++)
+          await db.insert("t", [{ id, n: 0, body: "x".repeat(5 * MiB) }]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 128 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        if (warm) await db.query("SELECT count(length(body)) FROM t");
+        try {
+          await db.execute("UPDATE t SET body = NULL");
+          return null;
+        } catch (e) {
+          return e;
+        }
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await owner.close();
+      }
+    };
+    expect(await run128(false)).toMatchObject(DETERMINISTIC);
+    expect(await run128(true)).toMatchObject(DETERMINISTIC);
+  });
+
+  it("Round 10: handles varlen filter ExpressionMemoryError cleanly, classifies impossible projections beside tiny live queries as overCap: true, and serves fixed scalar max(length(upper(body))) after unrelated SELECT", async () => {
+    Governor.stallAfterMs = null;
+
+    // Fable P1: 2048 x 1 KiB memtable + 300 x 4 KiB durable WHERE lower/upper/trim/replace(body) = 'x'
+    {
+      const opened = await productionOwner();
+      try {
+        await opened.db.migrate(schema([t]));
+        await opened.db.execute(
+          "INSERT INTO t SELECT g, 0, repeat('a', 1024) FROM generate_series(1, 2048) g",
+        );
+        for (const fn of [
+          "lower(body) = 'x'",
+          "upper(body) = 'X'",
+          "trim(body) = 'x'",
+          "replace(body, 'a', 'b') = 'x'",
+        ]) {
+          const res = await timed(fn, opened.db.query(`SELECT count(*) AS c FROM t WHERE ${fn}`));
+          expect(res.error, fn).toBeNull();
+        }
+        await opened.db.execute(
+          "INSERT INTO t SELECT g, 0, repeat('b', 4096) FROM generate_series(3001, 3300) g",
+        );
+        const mixed = await timed(
+          "300x4KiB lower",
+          opened.db.query("SELECT count(*) AS c FROM t WHERE lower(body) = 'x'"),
+        );
+        expect(mixed.error).toBeNull();
+      } finally {
+        await opened.close();
+      }
+    }
+
+    // Fable P1: huge single-row filter above cap surfaces typed 53200 MemoryAdmissionError (never raw ExpressionMemoryError)
+    {
+      const opened = await productionOwner(64 * MiB);
+      try {
+        await opened.db.migrate(schema([t]));
+        await opened.db.insert("t", [{ id: 1, n: 0, body: "a".repeat(8 * MiB) }]);
+        const huge = await timed(
+          "huge filter",
+          opened.db.query("SELECT count(*) FROM t WHERE repeat(body, 8) = 'x'"),
+        );
+        expect(huge.error).toBeInstanceOf(MemoryAdmissionError);
+        expect(classifyError(huge.error).sqlState).toBe("53200");
+      } finally {
+        await opened.close();
+      }
+    }
+
+    // Astra P2 #1: 52.5 MiB generate_series & durable 20 x 1 MiB repeat(25..40) beside tiny 19 KiB live query -> overCap: true
+    {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        for (let id = 1; id <= 20; id++)
+          await db.insert("t", [{ id, n: 0, body: "a".repeat(1 * MiB) }]);
+        await db.execute("CREATE TABLE pad (id INTEGER PRIMARY KEY, body TEXT)");
+        for (let id = 1; id <= 4; id++)
+          await db.execute(
+            `INSERT INTO pad VALUES (${String(id)}, repeat('z', ${String(4 * MiB)}))`,
+          );
+        await db.execute("DROP TABLE pad");
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch1 = new MessageChannel();
+      const ch2 = new MessageChannel();
+      owner.accept(ch1.port2);
+      owner.accept(ch2.port2);
+      const p1 = new ProtocolClient();
+      const p2 = new ProtocolClient();
+      await p1.connect(ch1.port1);
+      await p2.connect(ch2.port1);
+      const db = new MinnowDatabaseClient(p1, { ready: Promise.resolve() });
+      const liveDb = new MinnowDatabaseClient(p2, { ready: Promise.resolve() });
+      const store = liveDb.liveQuery("SELECT 1 AS l");
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      try {
+        const gs = await timed(
+          "52.5 MiB generate_series beside 19 KiB live",
+          db.query("SELECT length(repeat('x', g * 55050240)) FROM generate_series(1, 1) AS g"),
+        );
+        expect(gs.error).toMatchObject(DETERMINISTIC);
+        for (const k of [25, 30, 40]) {
+          const durable = await timed(
+            `durable 20x1 repeat(${String(k)}) beside 19 KiB live`,
+            db.query(`SELECT length(repeat(body, ${String(k)})) FROM t`),
+          );
+          expect(durable.error, `k=${String(k)}`).toMatchObject(DETERMINISTIC);
+        }
+      } finally {
+        await store.close();
+        p1.close();
+        p2.close();
+        ch1.port1.close();
+        ch1.port2.close();
+        ch2.port1.close();
+        ch2.port2.close();
+        await owner.close();
+      }
+    }
+
+    // Fable P2-B: 20 x 2 MiB @ 64 MiB Q1/Q2/Q3 max(length(upper(body))) succeeds before & after unrelated SELECT
+    {
+      const opened = await productionOwner(64 * MiB);
+      try {
+        await opened.db.migrate(schema([t]));
+        await opened.db.execute(
+          `INSERT INTO t SELECT g, 0, repeat('a', ${String(2 * MiB)}) FROM generate_series(1, 20) g`,
+        );
+        expect(
+          (await timed("Q1", opened.db.query("SELECT max(length(upper(body))) AS m FROM t"))).error,
+        ).toBeNull();
+        expect(
+          (
+            await timed(
+              "Q2",
+              opened.db.query("SELECT count(*) AS c FROM t WHERE length(upper(body)) > 5"),
+            )
+          ).error,
+        ).toBeNull();
+        expect(
+          (await timed("Q3", opened.db.query("SELECT max(length(upper(body))) AS m FROM t"))).error,
+        ).toBeNull();
+      } finally {
+        await opened.close();
+      }
     }
   });
 });

@@ -497,6 +497,14 @@ export class QueryRuntime {
     this.#resultRowProgress = bound;
   }
   #growthSlack = 0;
+  #requiredStepDepth = 0;
+  #hasMemorySegmentScan = false;
+  get hasMemorySegmentScan(): boolean {
+    return this.#hasMemorySegmentScan;
+  }
+  setHasMemorySegmentScan(value: boolean): void {
+    this.#hasMemorySegmentScan = value;
+  }
   /** Smaller result minima return credit to shared admission. Keep speculative
    * operator growth at its previous target instead of spending that saving on
    * a larger failed projection/hash attempt. No credit is held here: other
@@ -508,7 +516,8 @@ export class QueryRuntime {
   /**
    * Reclaims room for a required single-row step whose denial would raise a typed 53200 refusal
    * (rather than selecting a split or spill). Speculative `#growthSlack` must never turn a fitting
-   * required step into a typed refusal, so it is suspended only for this required reclaim call.
+   * required step into a typed refusal, so it is suspended via a re-entrant depth counter only
+   * for active required reclaim calls.
    */
   async reclaimForRequiredStep(
     grant: Grant,
@@ -516,12 +525,11 @@ export class QueryRuntime {
     signal?: AbortSignal,
   ): Promise<boolean> {
     if (grant.reclaimRoom === undefined) return false;
-    const saved = this.#growthSlack;
-    this.#growthSlack = 0;
+    this.#requiredStepDepth += 1;
     try {
       return await grant.reclaimRoom(bytes, signal);
     } finally {
-      this.#growthSlack = saved;
+      this.#requiredStepDepth -= 1;
     }
   }
   /**
@@ -541,7 +549,7 @@ export class QueryRuntime {
         this.governor.reserveBytes -
         this.governor.usedBytes +
         (this.governor.evictableCacheBytes ?? 0) -
-        this.#growthSlack,
+        (this.#requiredStepDepth > 0 ? 0 : this.#growthSlack),
     );
   }
   #resultCopySourceProgress: number | null = null;
@@ -1188,9 +1196,13 @@ export class QueryRuntime {
     (this.#columnProgress ??= new Map()).set(id, bound);
   }
   aggregateProgress(id: number, kind: string, layout: AggregateProgressLayout): void {
-    if (kind === "hybrid" || kind === "external" || kind === "restore")
+    if (kind === "hybrid" || kind === "external" || kind === "restore") {
       (this.#aggregateLanes ??= new Map()).set(id, { kind, layout });
-    else this.#aggregateLanes?.delete(id);
+      this.#helperOnlyProgress?.delete(id);
+    } else {
+      this.#aggregateLanes?.delete(id);
+      if (kind === "hash" || kind === "domain") this.helperOnlyProgress(id);
+    }
   }
   #laneBytes(
     rel: OperatorIdentity,

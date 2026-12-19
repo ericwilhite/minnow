@@ -95,7 +95,7 @@ import {
 import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import type { Loan } from "../memory/governor.js";
+import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { EncodedPageCheck } from "../page/consume.js";
 import { DecodeFact } from "../page/reader.js";
@@ -117,7 +117,6 @@ import {
   type TargetMemory,
   type OwnedColumn,
 } from "./column-target.js";
-import { expressionDataError } from "./expression-errors.js";
 import { Predicate } from "./filter.js";
 import {
   DeferredInitPlanError,
@@ -125,6 +124,7 @@ import {
   PendingSequenceError,
   type CompileContext,
 } from "./kernels/compile.js";
+import { ExpressionMemoryError } from "./kernels/vectors.js";
 import { MemorySegmentScan } from "./memory-scan.js";
 import {
   YIELD_INTERVAL_MS,
@@ -308,6 +308,8 @@ export interface TableScanOptions {
   readonly context: CompileContext;
   /** The pipeline grant's progress loans (R18.3); without them a refused single row fails. */
   readonly loans?: { borrow(bytes: number): Promise<Loan> };
+  /** Reclaims room for a required single-row filter expression step on the scan's grant. */
+  readonly reclaimFilterRoom?: (bytes: number) => Promise<boolean>;
   /**
    * False: pushed conjuncts run on decoded values (the fallback) even where the page format
    * pushes them down (tests compare the two). Default true.
@@ -1069,9 +1071,8 @@ export class TableScan implements BatchSource {
           : (batch) => {
               try {
                 return this.#memoryPredicate().select(batch);
-              } catch (error) {
-                if (expressionDataError(error)) this.#options.context.arena.retireVarlen();
-                throw error;
+              } finally {
+                this.#options.context.arena.retireVarlen();
               }
             },
         this.#options.boundedMemory === true
@@ -1098,37 +1099,86 @@ export class TableScan implements BatchSource {
       }
       const stepRows = this.#sequenceAttempt !== null ? 1 : needed;
       let item: SourceItem | null;
+      let filterLoan: Loan | null = null;
+      let filterNeed = 0;
       try {
-        item = yield* this.#wait(scan.next(stepRows));
-      } catch (error) {
-        const resolve = this.#options.context.resolveInitPlan;
-        if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-          yield resolve(error.slot);
-          continue;
+        for (;;) {
+          try {
+            item = yield* this.#wait(scan.next(filterNeed > 0 ? 1 : stepRows));
+            break;
+          } catch (error) {
+            this.#options.context.arena.retireVarlen();
+            const resolve = this.#options.context.resolveInitPlan;
+            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+              yield resolve(error.slot);
+              continue;
+            }
+            if (error instanceof ExpressionMemoryError) {
+              const need = Math.max(error.bytes, filterNeed * 2);
+              if (filterLoan !== null && need <= filterNeed)
+                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              if (filterLoan !== null) {
+                filterLoan.repay();
+                filterLoan = null;
+              }
+              const grown = yield* this.#growFilter(need, filterNeed > 0);
+              if (grown === "denied")
+                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              filterLoan = grown;
+              filterNeed = need;
+              continue;
+            }
+            throw error;
+          }
         }
-        throw error;
+      } finally {
+        filterLoan?.repay();
       }
       if (item === null) return null;
       let batch = this.#normalizeMemoryBatch(item.batch);
       if (this.#sequenceAttempt !== null && this.#options.filter !== null) {
         this.#sequenceAttempt.value += 1;
         let sel: Selection;
-        for (;;) {
-          try {
-            sel = this.#memoryPredicate().select(batch);
-            break;
-          } catch (error) {
-            const resolve = this.#options.context.resolveInitPlan;
-            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-              yield resolve(error.slot);
-              continue;
+        let seqLoan: Loan | null = null;
+        let seqNeed = 0;
+        try {
+          for (;;) {
+            try {
+              sel = this.#memoryPredicate().select(batch);
+              break;
+            } catch (error) {
+              this.#options.context.arena.retireVarlen();
+              const resolve = this.#options.context.resolveInitPlan;
+              if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+                yield resolve(error.slot);
+                continue;
+              }
+              if (error instanceof PendingSequenceError) {
+                yield error.wait;
+                continue;
+              }
+              if (error instanceof ExpressionMemoryError) {
+                const need = Math.max(error.bytes, seqNeed * 2);
+                if (seqLoan !== null && need <= seqNeed)
+                  throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+                if (seqLoan !== null) {
+                  seqLoan.repay();
+                  seqLoan = null;
+                }
+                const grown = yield* this.#growFilter(need, seqNeed > 0);
+                if (grown === "denied")
+                  throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+                seqLoan = grown;
+                seqNeed = need;
+                continue;
+              }
+              throw error;
+            } finally {
+              this.#options.context.arena.retireVarlen();
             }
-            if (error instanceof PendingSequenceError) {
-              yield error.wait;
-              continue;
-            }
-            throw error;
           }
+        } finally {
+          seqLoan?.repay();
         }
         if (sel.count === 0) {
           item.transfer?.release();
@@ -2179,15 +2229,40 @@ export class TableScan implements BatchSource {
     group.pendingAll = false;
   }
 
-  /** Evaluates `#residual.select(batch)`, resolving any lazily scheduled initPlan on first use. */
+  /**
+   * Acquires temporary room for a single-row filter expression step that exhausted the scan's
+   * arena: first via `reclaimFilterRoom` (unless already tried), then via a temporary progress
+   * loan. Returns the loan (or null when reclaim succeeded) or `"denied"` when no more room can
+   * be obtained without a borrow failure.
+   */
+  *#growFilter(bytes: number, skipReclaim: boolean): Step<Loan | null | "denied"> {
+    if (!skipReclaim && this.#options.reclaimFilterRoom !== undefined) {
+      const ok = yield* this.#wait(this.#options.reclaimFilterRoom(bytes));
+      if (ok) return null;
+    }
+    if (this.#options.loans !== undefined) {
+      return yield* this.#wait(this.#options.loans.borrow(bytes), (late) => {
+        late.repay();
+      });
+    }
+    return "denied";
+  }
+
+  #residualOut: Uint16Array | null = null;
+  #residualOne: Uint16Array | null = null;
+
+  /** Evaluates `#residual.select(batch)`, resolving any lazily scheduled initPlan on first use
+   * and falling back row-by-row (retiring varlen scratch after each row) on ExpressionMemoryError. */
   *#selectResidual(batch: Batch): Step<Selection> {
     const residual = this.#residual;
     if (residual === null) throw new TypeError("Missing residual predicate");
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+    const arena = this.#options.context.arena;
     for (;;) {
       try {
         return residual.select(batch);
       } catch (error) {
+        arena.retireVarlen();
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
           yield resolve(error.slot);
@@ -2197,9 +2272,73 @@ export class TableScan implements BatchSource {
           yield error.wait;
           continue;
         }
+        if (error instanceof ExpressionMemoryError) {
+          return yield* this.#selectResidualPrecise(residual, batch);
+        }
         throw error;
+      } finally {
+        arena.retireVarlen();
       }
     }
+  }
+
+  /** Row-by-row residual fallback when vectorized evaluation exceeds arena memory. */
+  *#selectResidualPrecise(residual: Predicate, batch: Batch): Step<Selection> {
+    const arena = this.#options.context.arena;
+    const total = batch.selection?.count ?? batch.length;
+    const out = (this.#residualOut ??= new Uint16Array(BATCH_ROWS));
+    const single = (this.#residualOne ??= new Uint16Array(1));
+    const oneSel: Selection = { rows: single, count: 1 };
+    let count = 0;
+    for (let k = 0; k < total; k++) {
+      const row = batch.selection !== null ? (batch.selection.rows[k] ?? 0) : k;
+      single[0] = row;
+      const oneBatch: Batch = { length: batch.length, columns: batch.columns, selection: oneSel };
+      let loan: Loan | null = null;
+      let need = 0;
+      let matched: Selection;
+      try {
+        for (;;) {
+          try {
+            matched = residual.select(oneBatch);
+            break;
+          } catch (error) {
+            arena.retireVarlen();
+            const resolve = this.#options.context.resolveInitPlan;
+            if (error instanceof DeferredInitPlanError && resolve !== undefined) {
+              yield resolve(error.slot);
+              continue;
+            }
+            if (error instanceof PendingSequenceError) {
+              yield error.wait;
+              continue;
+            }
+            if (error instanceof ExpressionMemoryError) {
+              const nextNeed = Math.max(error.bytes, need * 2);
+              if (loan !== null && nextNeed <= need)
+                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              if (loan !== null) {
+                loan.repay();
+                loan = null;
+              }
+              const grown = yield* this.#growFilter(nextNeed, need > 0);
+              if (grown === "denied")
+                throw new MemoryAdmissionError("filter expression", error.bytes, 0);
+              loan = grown;
+              need = nextNeed;
+              continue;
+            }
+            throw error;
+          } finally {
+            arena.retireVarlen();
+          }
+        }
+      } finally {
+        loan?.repay();
+      }
+      if (matched.count > 0) out[count++] = row;
+    }
+    return { rows: out, count };
   }
 
   /**

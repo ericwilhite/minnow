@@ -224,7 +224,7 @@ export interface EngineHooks {
    * a refusal it shows can never be served beside anything is deterministic (`overCap`).
    */
   readWithBudget?<T>(
-    read: () => MaybePromise<T>,
+    read: (checkKnown?: () => void) => MaybePromise<T>,
     wait?: RowsWait,
     knownBytes?: () => number,
   ): MaybePromise<T>;
@@ -1114,12 +1114,15 @@ export class StatementImpl implements Statement {
    * signal so transient concurrent read pressure waits cleanly in the session tier and genuine
    * cap exhaustion surfaces typed `MemoryAdmissionError` (53200).
    */
-  readWithBudget<T>(read: () => MaybePromise<T>, knownBytes?: () => number): MaybePromise<T> {
+  readWithBudget<T>(
+    read: (checkKnown?: () => void) => MaybePromise<T>,
+    knownBytes?: () => number,
+  ): MaybePromise<T> {
     const signal = this.#combinedSignal();
-    const attempt = (): MaybePromise<T> => {
+    const attempt = (checkKnown?: () => void): MaybePromise<T> => {
       this.#checkOpen();
       signal?.throwIfAborted();
-      return read();
+      return read(checkKnown);
     };
     const hooks = this.tx.hooks;
     if (hooks.readWithBudget !== undefined) {
@@ -1150,7 +1153,7 @@ export class StatementImpl implements Statement {
     // What the read learns it holds at once, kept across its retries (`KnownReadBytes`).
     const known = new KnownReadBytes();
     return this.readWithBudget(
-      () => readRows(table, rowIds, undefined, true, known),
+      (checkKnown) => readRows(table, rowIds, undefined, true, known, checkKnown),
       () => (unchanged === undefined ? known.total : known.totalFor(unchanged)),
     );
   }
