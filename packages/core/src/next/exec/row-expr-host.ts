@@ -11,9 +11,10 @@
  *   the event loop on slice expiry and honours cancellation.
  */
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
-import type { Grant } from "../memory/governor.js";
+import { ValueTooLargeError, type Grant } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
+import { DeferredGrant } from "./deferred-grant.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { installJsonHost, type JsonHost, type JsonMemory, type JsonNode } from "./kernels/json.js";
 import { ExpressionMemoryError, type OutputArena } from "./kernels/vectors.js";
@@ -62,13 +63,18 @@ class RowMemory implements JsonMemory {
  * `grant` / `grant.extra`, excluding unborrowed `ReservedGrant.progress` step-loan capacity).
  */
 export function allocatableFree(grant: Grant): number {
-  if (grant instanceof ReservedGrant) {
-    const progressUnused = grant.progress
-      ? Math.max(0, grant.progress.capacity - grant.progress.budget.allocated)
-      : 0;
-    return Math.max(0, grant.held - grant.allocated - progressUnused);
+  let target: Grant = grant;
+  while (target instanceof DeferredGrant) {
+    if (target.inner === null) return 0;
+    target = target.inner;
   }
-  return Math.max(0, grant.held - grant.allocated);
+  if (target instanceof ReservedGrant) {
+    const progressUnused = target.progress
+      ? Math.max(0, target.progress.capacity - target.progress.budget.allocated)
+      : 0;
+    return Math.max(0, target.held - target.allocated - progressUnused);
+  }
+  return Math.max(0, target.held - target.allocated);
 }
 
 /**
@@ -90,7 +96,7 @@ export async function ensurePoolRoom(
     const missing = bytes - pool.room;
     const free = allocatableFree(grant);
     if (missing > free && !grant.tryGrow(missing - free)) {
-      await grant.reclaimRoom?.(missing - free, signal);
+      await grant.reclaimRoom?.(missing, signal);
       signal.throwIfAborted();
       const afterReclaim = allocatableFree(grant);
       if (missing > afterReclaim) grant.tryGrow(missing - afterReclaim);
@@ -104,7 +110,10 @@ export async function ensurePoolRoom(
   try {
     await pool.need(bytes, grant, signal);
   } catch (error) {
-    if (error instanceof MemoryAdmissionError && onRefuse !== undefined) {
+    if (
+      (error instanceof MemoryAdmissionError || error instanceof ValueTooLargeError) &&
+      onRefuse !== undefined
+    ) {
       const missing = Math.max(1, bytes - pool.room);
       onRefuse(missing, allocatableFree(grant));
     }

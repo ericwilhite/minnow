@@ -4,7 +4,13 @@ import { DeferredGrant } from "./deferred-grant.js";
 import { allocatableFree } from "./row-expr-host.js";
 /** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import type { MaybePromise } from "../access/key-index.js";
-import { OBJECT_OVERHEAD_BYTES, bigintBytes, type Grant, type Loan } from "../memory/governor.js";
+import {
+  OBJECT_OVERHEAD_BYTES,
+  ValueTooLargeError,
+  bigintBytes,
+  type Grant,
+  type Loan,
+} from "../memory/governor.js";
 import { type PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import {
@@ -626,15 +632,34 @@ export class ResultSink implements Operator {
           )
             needed += bigintBytes(data.coefficients.values[slot] ?? 0n);
         }
+        const free = allocatableFree(this.grant);
+        const missing = Math.max(0, needed - free);
+        if (missing > 0 && this.grant.tryGrow(missing)) {
+          if (!frame.metadata) {
+            if (!this.grant.allocate(this.#metadataBytes))
+              throw new Error("result metadata reservation failed");
+            frame.metadata = true;
+          }
+          if (frame.extraBytes === 0 && !stage(frame))
+            throw new Error("result dictionary reservation failed");
+          if (pendingStore.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
+            throw new Error("result reservation did not cover one row");
+          this.#pending = null;
+          this.#at++;
+          this.#rows++;
+          if (this.#offer(frame, 1) === "blocked") {
+            this.#wait(this.channel.ready());
+            if (this.#at === count) this.#releaseInput();
+            return "blocked";
+          }
+          continue;
+        }
         const obtainRoom = (): Promise<Loan | null> => {
           const signal = this.#abortSignal();
-          const free = allocatableFree(this.grant);
-          const missing = Math.max(0, needed - free);
-          if (missing === 0 || this.grant.tryGrow(missing)) return Promise.resolve(null);
           return this.grant.borrow(needed, signal).catch(async (error: unknown) => {
-            if (error instanceof MemoryAdmissionError) {
+            if (error instanceof MemoryAdmissionError || error instanceof ValueTooLargeError) {
               if (!this.#aborted && this.grant.reclaimRoom !== undefined) {
-                await this.grant.reclaimRoom(missing, signal);
+                await this.grant.reclaimRoom(needed, signal);
                 signal.throwIfAborted();
                 const afterReclaim = allocatableFree(this.grant);
                 if (afterReclaim >= needed || this.grant.tryGrow(needed - afterReclaim)) {
@@ -653,6 +678,10 @@ export class ResultSink implements Operator {
             if (this.#aborted) {
               if (loan !== null && this.grant.loaned > 0) loan.repay();
               this.#check();
+            }
+            if (loan === null) {
+              const curFree = allocatableFree(this.grant);
+              if (curFree < needed) this.grant.tryGrow(needed - curFree);
             }
             frame.loan = loan;
             if (!frame.metadata) {

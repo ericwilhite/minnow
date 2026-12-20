@@ -1665,7 +1665,7 @@ class ComposedSession implements EngineSession {
       if (openRoot.op !== "modify") throw new TypeError("Missing modification root");
       const writePath = this.#writePath();
       const canRetryClean =
-        Object.keys(this.#txCounts).length === 0 &&
+        Object.values(this.#txCounts).every((n) => n === 0) &&
         tx.isClean === true &&
         writePath.hasReclaimableIdleState?.() === true;
       const startAttempt = (): {

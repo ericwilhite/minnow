@@ -6181,6 +6181,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#flushesWriting > 0 ||
       this.#merging ||
       this.#mergeScheduled ||
+      this.#spilling ||
       this.#commitRuns.size > 0 ||
       this.#appender.hasPendingWork
     )

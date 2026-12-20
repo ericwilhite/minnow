@@ -860,7 +860,7 @@ function fixedElementPayloadWidth(element: PhysicalType): number {
  * and unquoted whitespace.
  */
 function isPgWhitespace(code: number, ch: string): boolean {
-  if (code <= 32) return true;
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
   if (code < 128) return false;
   return /\s/.test(ch);
 }

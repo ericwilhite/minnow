@@ -2277,9 +2277,13 @@ describe("projection expression memory classification and warm-cache eviction", 
         }
       }
 
-      // 2048 KiB after 5-step preamble exceeds cap: never hangs in commit growth and every
+      // 2048 KiB after 5-step preamble now succeeds 3/3 after fixing reclaimRoom double-subtraction,
+      // and 2560 KiB genuinely exceeds the 64 MiB cap: never hangs in commit growth and every
       // subsequent retry after overCap:true fails the same way (never flips to OK).
-      {
+      for (const [kb, shouldFit] of [
+        [2048, true],
+        [2560, false],
+      ] as const) {
         const backend = new MemoryBackend();
         const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
         const ch = new MessageChannel();
@@ -2288,7 +2292,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         try {
-          const pad = "x".repeat(2048 * 1024);
+          const pad = "x".repeat(kb * 1024);
           await db.migrate(s);
           await db.insert("t", [
             { id: 1, n: 0, body: pad },
@@ -2300,11 +2304,15 @@ describe("projection expression memory classification and warm-cache eviction", 
             "INSERT INTO u SELECT id, 1, body FROM t ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1",
           );
           for (let attempt = 1; attempt <= 3; attempt++) {
-            const label = `64M 2048K attempt #${String(attempt)}`;
+            const label = `64M ${String(kb)}K attempt #${String(attempt)}`;
             const res = await timed(label, db.execute(sql));
             expect(res.ms, label).toBeLessThan(QUICK_MS);
-            expect(res.error, label).toMatchObject(DETERMINISTIC);
-            expect(classifyError(res.error).retryable, label).toBe(false);
+            if (shouldFit) {
+              expect(res.error, label).toBeNull();
+            } else {
+              expect(res.error, label).toMatchObject(DETERMINISTIC);
+              expect(classifyError(res.error).retryable, label).toBe(false);
+            }
           }
         } finally {
           proto.close();

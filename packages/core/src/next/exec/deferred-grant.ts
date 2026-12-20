@@ -39,6 +39,9 @@ export class DeferredGrant implements Grant {
       ? this.#target.adopt(take, bytes)
       : take(this.#target, bytes);
   }
+  get inner(): Grant | null {
+    return this.#target;
+  }
   get held(): number {
     return this.#target?.held ?? 0;
   }
@@ -56,6 +59,12 @@ export class DeferredGrant implements Grant {
   }
   tryGrow(bytes: number): boolean {
     return this.#target?.tryGrow(bytes) ?? false;
+  }
+  makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    return this.#target?.makeRoom?.(bytes, signal) ?? Promise.resolve(false);
+  }
+  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    return this.#target?.reclaimRoom?.(bytes, signal) ?? Promise.resolve(false);
   }
   release(bytes: number): void {
     this.#target?.release(bytes);

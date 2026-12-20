@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
+import { StepLoans } from "../memory/step-loans.js";
 import { ReservedGrant } from "./admission.js";
+import { DeferredGrant } from "./deferred-grant.js";
+import { allocatableFree } from "./row-expr-host.js";
 
 it("protects a later probe's fixed buffers while a hash build exhausts growth", async () => {
   const governor = new Governor(8 * 1024 * 1024);
@@ -120,5 +123,45 @@ it("growRequiredExtra bounds extra allocation to loan.bytes, closes the gate and
   grant.close();
   fixed.close();
   fixed2.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("unwraps DeferredGrant in allocatableFree and forwards reclaimRoom to its target", async () => {
+  const governor = new Governor(8 * 1024 * 1024);
+  const fixed = await governor.admit({
+    label: "fixed",
+    minimumBytes: 1024 + 65536,
+    spillable: true,
+  });
+  const extra = await governor.admit({ label: "extra", minimumBytes: 0, spillable: true });
+  const stepLoans = new StepLoans(fixed, 65536, "progress");
+  const reserved = new ReservedGrant(fixed, extra, 1024, stepLoans);
+  const deferred = new DeferredGrant("result");
+  deferred.install(reserved, () => undefined);
+
+  // Unborrowed progress capacity must NOT be counted as immediately allocatable.
+  expect(deferred.held).toBe(1024 + 65536);
+  expect(allocatableFree(deferred)).toBe(1024);
+
+  // reclaimRoom forwards through DeferredGrant to ReservedGrant.extra.
+  const spillable = await governor.admit({
+    label: "spillable",
+    minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+    spillable: true,
+  });
+  let reclaimed = 0;
+  spillable.onReclaimRequest(() => {
+    const idle = spillable.held - spillable.allocated;
+    if (idle > 0) {
+      reclaimed += idle;
+      spillable.release(idle);
+    }
+  });
+  expect(await deferred.reclaimRoom(16384)).toBe(true);
+  expect(reclaimed).toBeGreaterThan(0);
+
+  spillable.close();
+  deferred.close();
+  fixed.close();
   expect(governor.usedBytes).toBe(0);
 });
