@@ -1287,8 +1287,10 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Fable P2-A: 21 x 5 MiB @ 128 MiB matches cold and warm cache (both overCap: true).
-    const run128 = async (warm: boolean): Promise<unknown> => {
+    // Fable P2-A: cold and warm cache match at 128 MiB — feasible 21 x 5 MiB (105 MiB) succeeds
+    // both ways after idle writer forecast reclaim, and over-cap 22 x 5 MiB (110 MiB) refuses
+    // overCap: true both ways.
+    const run128 = async (rows: number, warm: boolean): Promise<unknown> => {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
       {
@@ -1298,7 +1300,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([t]));
-        for (let id = 1; id <= 21; id++)
+        for (let id = 1; id <= rows; id++)
           await db.insert("t", [{ id, n: 0, body: "x".repeat(5 * MiB) }]);
         proto.close();
         ch.port1.close();
@@ -1326,8 +1328,10 @@ describe("projection expression memory classification and warm-cache eviction", 
         await owner.close();
       }
     };
-    expect(await run128(false)).toMatchObject(DETERMINISTIC);
-    expect(await run128(true)).toMatchObject(DETERMINISTIC);
+    expect(await run128(21, false)).toBeNull();
+    expect(await run128(21, true)).toBeNull();
+    expect(await run128(22, false)).toMatchObject(DETERMINISTIC);
+    expect(await run128(22, true)).toMatchObject(DETERMINISTIC);
   });
 
   it("Round 10: handles varlen filter ExpressionMemoryError cleanly, classifies impossible projections beside tiny live queries as overCap: true, and serves fixed scalar max(length(upper(body))) after unrelated SELECT", async () => {
@@ -2526,6 +2530,283 @@ describe("projection expression memory classification and warm-cache eviction", 
       ch.port1.close();
       ch.port2.close();
       await owner.close();
+    }
+  });
+
+  it("Round 15 (Astra P2-1/2/3, Neon P1-1/2 & P2-1, Fable P2): classifies VALUES/SpillIo/ResultSink/array literals and eliminates db.transaction() DET->OK flips", async () => {
+    // 1. Astra P2-1/2/3 + Neon P1-1/2 + Neon P2-1 on a 64 MiB disk-backed DB.
+    const backend = new MemoryBackend();
+    const pad = table("pad", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const u = table(
+      "u",
+      {
+        id: column.integer(),
+        txt: column.text().nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+    const u2 = table(
+      "u2",
+      {
+        id: column.integer(),
+        txt: column.text().nullable(),
+        arr: column.array("bigint").nullable(),
+        tarr: column.array("text").nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+    {
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      writer.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      await db.migrate(schema([pad, u, u2]));
+      for (let i = 0; i < 20; i += 4) {
+        await db.insert(
+          "pad",
+          Array.from({ length: 4 }, (_, j) => ({ id: i + j + 1, body: "x".repeat(1 * MiB) })),
+        );
+      }
+      await db.insert("u", [{ id: 100, txt: "w".repeat(2 * MiB) }]);
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await writer.close();
+    }
+
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const ch = new MessageChannel();
+    owner.accept(ch.port2);
+    const proto = new ProtocolClient();
+    await proto.connect(ch.port1);
+    const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    try {
+      // Neon P2-1: Idle 64 MiB INSERT ... RETURNING with 3 x 3 MiB output columns succeeds.
+      {
+        const res = await db.execute(
+          "INSERT INTO u2(id, txt) VALUES (18, repeat('z', 3145728)) RETURNING id, txt AS b1, txt AS b2, txt AS b3",
+        );
+        const rows = [...res] as Array<{ id: number; b1: string; b2: string; b3: string }>;
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.id).toBe(18);
+        expect(rows[0]?.b1.length).toBe(3 * MiB);
+        expect(rows[0]?.b2.length).toBe(3 * MiB);
+        expect(rows[0]?.b3.length).toBe(3 * MiB);
+      }
+
+      // Park two cursors holding ~36 MiB of the 64 MiB cap.
+      const cur1 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const cur2 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const c1 = cur1[Symbol.asyncIterator]();
+      const c2 = cur2[Symbol.asyncIterator]();
+      try {
+        await c1.next();
+        await c2.next();
+        await new Promise((r) => setTimeout(r, 100));
+
+        // Cases that MUST refuse transient (never overCap: true) while parked and succeed once idle.
+        const mustBeTransient: Array<{
+          readonly name: string;
+          readonly run: () => Promise<unknown>;
+        }> = [
+          {
+            name: "Astra P2-1 / Neon P1-1 VALUES 10M plain",
+            run: () => db.execute("INSERT INTO u(id, txt) VALUES (1, repeat('a', 10485760))"),
+          },
+          {
+            name: "Astra P2-1 / Neon P1-1 VALUES 10M RETURNING",
+            run: () =>
+              db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id"),
+          },
+          {
+            name: "Astra P2-2 VALUES temp 24M expression",
+            run: () =>
+              db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)"),
+          },
+          {
+            name: "Neon P1-2 INSERT 3M RETURNING 4 cols",
+            run: () =>
+              db.execute(
+                "INSERT INTO u(id, txt) VALUES (5, repeat('z', 3145728)) RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
+              ),
+          },
+          {
+            name: "Neon P1-2 UPDATE 2M RETURNING 4 cols",
+            run: () =>
+              db.execute(
+                "UPDATE u SET id = id WHERE id = 100 RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
+              ),
+          },
+        ];
+        for (const c of mustBeTransient) {
+          const res = await timed(c.name, c.run());
+          expect(res.error, c.name).toMatchObject(TRANSIENT);
+          expect(classifyError(res.error).retryable, c.name).toBe(true);
+        }
+      } finally {
+        await c1.return?.();
+        await c2.return?.();
+      }
+
+      // Every parked-refused statement succeeds once cursors close (run RETURNING checks before the
+      // 10 MiB inserts grow table `u`'s merge forecast by 20 MiB).
+      await db.execute(
+        "INSERT INTO u(id, txt) VALUES (5, repeat('z', 3145728)) RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
+      );
+      await db.execute(
+        "UPDATE u SET id = id WHERE id = 100 RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4",
+      );
+      await db.execute("INSERT INTO u(id, txt) VALUES (1, repeat('a', 10485760))");
+      await db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id");
+      await db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)");
+      const row3 = [...(await db.query("SELECT txt FROM u WHERE id = 3"))] as Array<{
+        txt: string;
+      }>;
+      expect(row3).toEqual([{ txt: "25165824" }]);
+
+      // Astra P2-3 + Neon P1-2 (1M x 5 cols): succeed or refuse transient (NEVER overCap: true)
+      // while parked.
+      const cur3 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const cur4 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const c3 = cur3[Symbol.asyncIterator]();
+      const c4 = cur4[Symbol.asyncIterator]();
+      const nullBigintLit = `{${"NULL,".repeat(2_400_000)}NULL}`;
+      const nullTextLit = `{${"NULL,".repeat(2_400_000)}NULL}`;
+      const nbspTextLit = `{${"\u00A0".repeat(2_000_000)}a}`;
+      try {
+        await c3.next();
+        await c4.next();
+        await new Promise((r) => setTimeout(r, 100));
+        const okOrTransient: Array<{
+          readonly name: string;
+          readonly run: () => Promise<unknown>;
+        }> = [
+          {
+            name: "Neon P1-2 INSERT 1M RETURNING 5 cols",
+            run: () =>
+              db.execute(
+                "INSERT INTO u2(id, txt) VALUES (4, repeat('z', 1048576)) RETURNING id, txt AS b1, txt AS b2, txt AS b3, txt AS b4, txt AS b5",
+              ),
+          },
+          {
+            name: "Astra P2-3 bigint[] 2.4M NULLs",
+            run: () => db.insert("u2", [{ id: 10, txt: null, arr: nullBigintLit, tarr: null }]),
+          },
+          {
+            name: "Astra P2-3 text[] 2.4M NULLs",
+            run: () => db.insert("u2", [{ id: 11, txt: null, arr: null, tarr: nullTextLit }]),
+          },
+          {
+            name: "Astra P2-3 text[] 2M NBSP",
+            run: () => db.insert("u2", [{ id: 12, txt: null, arr: null, tarr: nbspTextLit }]),
+          },
+        ];
+        for (const c of okOrTransient) {
+          const res = await timed(c.name, c.run());
+          if (res.error !== null) {
+            expect(res.error, c.name).toMatchObject(TRANSIENT);
+            expect(classifyError(res.error).retryable, c.name).toBe(true);
+          }
+        }
+      } finally {
+        await c3.return?.();
+        await c4.return?.();
+      }
+    } finally {
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
+    }
+
+    // 2. Fable P2: db.transaction() 64 MiB 1728K & 2048K succeed 4/4 with zero DET->OK flips.
+    const f = table(
+      "f",
+      {
+        id: column.integer(),
+        n: column.integer(),
+        note: column.text(),
+        body: column.text(),
+      },
+      { primaryKey: ["id"] },
+    );
+    const txUpdate =
+      "UPDATE f SET n = n + 1 WHERE length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)";
+    for (const kb of [1728, 2048]) {
+      const txOwner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 64 * MiB });
+      const txCh = new MessageChannel();
+      txOwner.accept(txCh.port2);
+      const txProto = new ProtocolClient();
+      await txProto.connect(txCh.port1);
+      const txDb = new MinnowDatabaseClient(txProto, { ready: Promise.resolve() });
+      try {
+        await txDb.migrate(schema([f]));
+        const bodyPad = "x".repeat(kb * 1024);
+        for (let i = 1; i <= 3; i++) {
+          await txDb.insert("f", [{ id: i, n: 0, note: "n", body: bodyPad }]);
+        }
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          const label = `tx 64M ${String(kb)}K #${String(attempt)}`;
+          const res = await timed(
+            label,
+            txDb.transaction(async (tx) => {
+              await tx.execute(txUpdate);
+            }),
+          );
+          expect(res.ms, label).toBeLessThan(QUICK_MS);
+          expect(res.error, label).toBeNull();
+        }
+        const sumRes = await txDb.query("SELECT sum(n) AS total FROM f");
+        expect([...sumRes]).toEqual([{ total: 12 }]);
+      } finally {
+        txProto.close();
+        txCh.port1.close();
+        txCh.port2.close();
+        const closeStart = Date.now();
+        await txOwner.close();
+        expect(Date.now() - closeStart).toBeLessThan(QUICK_MS);
+      }
+    }
+
+    // 3. Clean-tx retry guard: nextval() fired in WHERE before 53200 must NOT retry/double-advance.
+    {
+      const seqOwner = await openOwner({
+        backend: new MemoryBackend(),
+        memoryLimitBytes: 64 * MiB,
+      });
+      const seqCh = new MessageChannel();
+      seqOwner.accept(seqCh.port2);
+      const seqProto = new ProtocolClient();
+      await seqProto.connect(seqCh.port1);
+      const seqDb = new MinnowDatabaseClient(seqProto, { ready: Promise.resolve() });
+      try {
+        await seqDb.migrate(schema([f]));
+        await seqDb.execute("CREATE SEQUENCE s");
+        const bodyPad = "x".repeat(2048 * 1024);
+        for (let i = 1; i <= 3; i++) {
+          await seqDb.insert("f", [{ id: i, n: 0, note: "n", body: bodyPad }]);
+        }
+        const res = await timed(
+          "tx nextval in WHERE refusal",
+          seqDb.transaction(async (tx) => {
+            await tx.execute(
+              "UPDATE f SET n = n + 1 WHERE nextval('s') > 0 AND length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)",
+            );
+          }),
+        );
+        expect(res.error).toMatchObject(DETERMINISTIC);
+        const after = [...(await seqDb.execute("SELECT nextval('s') AS v"))] as Array<{
+          v: bigint;
+        }>;
+        expect(after).toEqual([{ v: 2n }]);
+      } finally {
+        seqProto.close();
+        seqCh.port1.close();
+        seqCh.port2.close();
+        await seqOwner.close();
+      }
     }
   });
 });

@@ -246,9 +246,10 @@ export interface WritePath {
   /** True when the write path holds idle forecasts or committed unflushed memtables that can be
    * reclaimed once the writer slot is free. */
   hasReclaimableIdleState?(): boolean;
-  /** Retires idle forecasts and flushes committed memtables while the writer slot is free so a
-   * rolled-back autocommit statement can retry once on a clean cap. */
-  reclaimIdleForRetry?(signal?: AbortSignal): Promise<boolean>;
+  /** Retires idle forecasts and flushes committed memtables while the writer slot is free (or held
+   * by a clean transaction with zero uncommitted writes) so a rolled-back statement can retry once
+   * on a clean cap. */
+  reclaimIdleForRetry?(signal?: AbortSignal, cleanTx?: WriteTransaction): Promise<boolean>;
   readonly appliedLsn: number;
   readonly durableLsn: number;
   /** The latest committed catalog. */
@@ -312,6 +313,8 @@ export interface WriteTransaction {
   readonly holderChain: HolderChain;
   /** Committed catalog plus this transaction's DDL. */
   readonly catalog: CatalogView;
+  /** True when this transaction has recorded zero uncommitted writes/DDL so far. */
+  readonly isClean?: boolean;
   /** Sequence access bound to this transaction (sees this transaction's uncommitted RESTART IDENTITY resets). */
   readonly sequences?: SequenceAccess;
   readonly state: "open" | "committing" | "committed" | "rolledBack" | "failed";

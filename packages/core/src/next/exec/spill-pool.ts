@@ -274,6 +274,7 @@ export class SpillIo {
       readonly grant: Grant;
       readonly queryId: number;
       readonly signal?: AbortSignal;
+      readonly need?: (bytes: number) => Promise<void>;
     },
     readonly checkAborted: () => void,
     readonly pace?: () => Promise<void> | null,
@@ -293,6 +294,7 @@ export class SpillIo {
 
   /** Room in the pool for one bounded step of `bytes` (see `Pool`). */
   need(bytes: number): Promise<void> {
+    if (this.context.need !== undefined) return this.context.need(bytes);
     return this.pool.need(bytes, this.context.grant, this.context.signal);
   }
 

@@ -170,6 +170,7 @@ import {
   type TableSummary,
   type WritePath,
   type WritePathStats,
+  type WriteTransaction,
 } from "../access/write-path.js";
 import { RequestLedger } from "../format/ledger.js";
 import {
@@ -6172,58 +6173,130 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   hasReclaimableIdleState(): boolean {
     if (this.#closed || this.failure !== null) return false;
+    if (
+      this.#hasFrozen() ||
+      this.#unpublishedIdleState() ||
+      this.#flushing.size > 0 ||
+      this.#flushScheduled ||
+      this.#flushesWriting > 0 ||
+      this.#merging ||
+      this.#mergeScheduled ||
+      this.#commitRuns.size > 0 ||
+      this.#appender.hasPendingWork
+    )
+      return true;
+    let reclaimable = this.#arenaPool.bytes + this.#credits.reclaimableIdleForecastBytes();
     for (const state of this.#tables.values()) {
-      if (this.#liveContent(state) !== null) return true;
+      const live = this.#liveContent(state);
+      if (live !== null) reclaimable += live.bytes + live.deletions.bytes;
     }
-    if (this.#hasFrozen() || this.#unpublishedIdleState()) return true;
-    if (this.#arenaPool.bytes > 0) return true;
-    for (const grant of this.#credits.grants()) {
-      if (grant.held - grant.allocated - grant.loaned > 0) return true;
-    }
-    return false;
+    return reclaimable >= 262_144;
   }
 
-  async reclaimIdleForRetry(signal?: AbortSignal): Promise<boolean> {
+  async reclaimIdleForRetry(signal?: AbortSignal, cleanTx?: WriteTransaction): Promise<boolean> {
     signal?.throwIfAborted();
-    const healthy = () => !this.#closed && this.failure === null;
-    if (!healthy() || this.#holder !== null) return false;
-    this.#arenaPool.clear();
-    let reclaimed = this.#canRetireIdleForecasts()
-      ? this.#credits.reclaimIdleForecasts() > 0
-      : this.#credits.reclaimRows() > 0;
-    const spilled = this.#spillIdleMemtables();
+    const cleanHolder =
+      cleanTx !== undefined &&
+      cleanTx instanceof TransactionImpl &&
+      this.#holder === cleanTx &&
+      cleanTx.isClean
+        ? cleanTx
+        : undefined;
+    const canReclaim = () =>
+      !this.#closed &&
+      this.failure === null &&
+      (this.#holder === null ||
+        (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean));
+    if (!canReclaim()) return false;
+    const awaitWork = async (work: Promise<unknown>): Promise<void> => {
+      if (signal === undefined) {
+        await work;
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        void work.then(
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          },
+          (err: unknown) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          },
+        );
+      });
+    };
+    let reclaimed = false;
+    if (this.#arenaPool.bytes > 0) {
+      this.#arenaPool.clear();
+      reclaimed = true;
+    }
+    if (this.#canRetireIdleForecasts()) {
+      if (this.#credits.reclaimIdleForecasts() > 0) reclaimed = true;
+    } else if (this.#credits.reclaimRows() > 0) {
+      reclaimed = true;
+    }
+    if (this.#commitRuns.size > 0) {
+      reclaimed = true;
+      await awaitWork(Promise.allSettled(this.#commitRuns));
+      if (!canReclaim()) return reclaimed;
+    }
+    if (this.#appender.hasPendingWork) {
+      const wait = this.#appender.durable(this.#appender.lastLsn);
+      if (wait !== null) {
+        reclaimed = true;
+        await awaitWork(wait);
+        if (!canReclaim()) return reclaimed;
+      }
+    }
+    if (
+      this.#hasFrozen() ||
+      this.#flushing.size > 0 ||
+      this.#flushScheduled ||
+      this.#flushesWriting > 0
+    ) {
+      reclaimed = true;
+      if (this.#hasFrozen()) this.#scheduleFlush();
+      await awaitWork(this.#flushes);
+      if (!canReclaim()) return reclaimed;
+    }
+    if (this.#merging || this.#mergeScheduled) {
+      reclaimed = true;
+      await awaitWork(this.#merges);
+      if (!canReclaim()) return reclaimed;
+    }
+    const spilled = this.#spillIdleMemtables(cleanHolder);
     if (spilled && this.#spillRun !== null) {
       reclaimed = true;
-      const run = this.#spillRun;
-      if (signal === undefined) {
-        await run;
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = () => {
-            reject(
-              signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)),
-            );
-          };
-          if (signal.aborted) {
-            onAbort();
-            return;
-          }
-          signal.addEventListener("abort", onAbort, { once: true });
-          void run.then(
-            () => {
-              signal.removeEventListener("abort", onAbort);
-              resolve();
-            },
-            (err: unknown) => {
-              signal.removeEventListener("abort", onAbort);
-              reject(err instanceof Error ? err : new Error(String(err)));
-            },
-          );
-        });
-      }
-      if (healthy() && this.#canRetireIdleForecasts()) {
-        if (this.#credits.reclaimIdleForecasts() > 0) reclaimed = true;
-      }
+      await awaitWork(this.#spillRun);
+      if (!canReclaim()) return reclaimed;
+    }
+    if (this.#flushing.size > 0 || this.#flushScheduled || this.#flushesWriting > 0) {
+      reclaimed = true;
+      await awaitWork(this.#flushes);
+      if (!canReclaim()) return reclaimed;
+    }
+    if (this.#merging || this.#mergeScheduled) {
+      reclaimed = true;
+      await awaitWork(this.#merges);
+      if (!canReclaim()) return reclaimed;
+    }
+    if (this.#arenaPool.bytes > 0) {
+      this.#arenaPool.clear();
+      reclaimed = true;
+    }
+    if (this.#canRetireIdleForecasts()) {
+      if (this.#credits.reclaimIdleForecasts() > 0) reclaimed = true;
+    } else if (this.#credits.reclaimRows() > 0) {
+      reclaimed = true;
     }
     return reclaimed;
   }
@@ -8557,9 +8630,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * frozen row is committed. Deferred out of the governor's drain: republishing the state
    * charges its pin, which may need the metadata grant to grow.
    */
-  #spillIdleMemtables(): boolean {
+  #spillIdleMemtables(cleanHolder?: TransactionImpl): boolean {
     if (this.#spilling) return true;
-    if (this.#closed || this.failure !== null || this.#holder !== null) return false;
+    const canHold = () =>
+      this.#holder === null ||
+      (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean);
+    if (this.#closed || this.failure !== null || !canHold()) return false;
     if (
       ![...this.#tables.values()].some((state) => this.#liveContent(state) !== null) &&
       !this.#unpublishedIdleState()
@@ -8570,7 +8646,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .then(() =>
         this.#metadataRetry(() => {
           // Re-checked on every attempt: a transaction may take the slot while this waits.
-          if (this.#holder !== null) return false;
+          if (!canHold()) return false;
           let frozen = false;
           for (const state of this.#tables.values()) {
             const memtable = this.#liveContent(state);
@@ -8592,18 +8668,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // State only a publication releases (uncovered FTS mutation entries, unsettled index
         // records): one root with no table changes, once per logged change, so repeated reclaim
         // requests never publish in a loop.
-        if (
-          !this.#closed &&
-          this.failure === null &&
-          this.#holder === null &&
-          this.#unpublishedIdleState()
-        ) {
+        if (!this.#closed && this.failure === null && canHold() && this.#unpublishedIdleState()) {
           const at = this.#appender.lastLsn;
           // Marked only once published: a skipped publication (a transaction took the slot)
           // leaves the state eligible for the next idle reclaim.
           if (
             await this.#metadataAsync(() =>
-              this.#publishUnchanged("idle spill", () => !this.closed && this.#holder === null),
+              this.#publishUnchanged("idle spill", () => !this.closed && canHold()),
             )
           )
             this.#spillPublishedAt = at;

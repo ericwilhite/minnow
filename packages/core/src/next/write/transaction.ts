@@ -433,6 +433,11 @@ export class TransactionImpl implements WriteTransaction {
     return this.#open !== null && !this.#open.readOnly;
   }
 
+  /** True when this transaction has recorded zero uncommitted writes/DDL so far. */
+  get isClean(): boolean {
+    return this.undo.length === 0 && this.#open === null;
+  }
+
   get #savepoints(): Map<number, number> {
     return (this.#savepointMap ??= new Map());
   }

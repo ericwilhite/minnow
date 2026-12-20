@@ -620,6 +620,22 @@ export class WriteCredits {
     return this.reclaimRows();
   }
 
+  /** Exact idle forecast bytes that `reclaimIdleForecasts()` would release above active floors. */
+  reclaimableIdleForecastBytes(): number {
+    const working = this.#workingMinimum();
+    const idleAbove = (grant: Grant, floor: number): number =>
+      Math.max(0, grant.held - Math.max(grant.allocated + grant.loaned, floor));
+    return (
+      idleAbove(this.rows, Math.max(this.#rowsKept, working.rows ?? 0)) +
+      idleAbove(
+        this.metadata,
+        Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
+      ) +
+      idleAbove(this.commits, this.#commitFloor()) +
+      idleAbove(this.merge, Math.max(this.#mergeFloor, working.merge ?? 0))
+    );
+  }
+
   /** The owner calls this only between native steps. Future phase estimates are
    * revocable; live allocations, loans and a prepared row still belong to us. */
   reclaimIdleForecasts(): number {

@@ -53,7 +53,9 @@ import { StreamDictionaries, type WireDictionary } from "./frame.js";
  * ## The commit boundary (ruling R9)
  * `Run.reachedCommit` turns true just before `WriteTransaction.commit()` is called. Before it, the
  * run's signal aborts it (the execution cancels, the transaction rolls back); from it on the
- * signal is ignored.
+ * signal is ignored. If an autocommit commit is refused cleanly with `MemoryAdmissionError` before
+ * any WAL append or sequence side-effect and retries once after idle-writer reclaim, `reachedCommit`
+ * resets to false until the retry reaches commit.
  *
  * ## The synchronous point read (ruling R6)
  * `runNow` serves a `pointRead` query in an idle session (or a read-only transaction) inside the
@@ -1661,50 +1663,141 @@ class ComposedSession implements EngineSession {
       const tx = this.#tx;
       const openRoot = lowered.plan.root;
       if (openRoot.op !== "modify") throw new TypeError("Missing modification root");
-      const rowRules = new StatementRules(
-        tx.catalog,
-        openRoot.tableId,
-        this.#rules(() => tx.catalog),
-        openRoot,
-      );
-      const statement = tx.statement({
-        rules: (id) => rowRules.table(id),
-        targets: rowRules.targets,
-        signal: context.signal,
-      });
-      if (openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot)) {
-        registerMergeHooks(
-          statement,
-          this.#mergeTriggerHooks(statement, openRoot.tableId, context),
+      const writePath = this.#writePath();
+      const canRetryClean =
+        Object.keys(this.#txCounts).length === 0 &&
+        tx.isClean === true &&
+        writePath.hasReclaimableIdleState?.() === true;
+      const startAttempt = (): {
+        readonly execution: Execution;
+        readonly statement: Statement;
+      } => {
+        const rowRules = new StatementRules(
+          tx.catalog,
+          openRoot.tableId,
+          this.#rules(() => tx.catalog),
+          openRoot,
         );
+        const statement = tx.statement({
+          rules: (id) => rowRules.table(id),
+          targets: rowRules.targets,
+          signal: context.signal,
+        });
+        if (openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot)) {
+          registerMergeHooks(
+            statement,
+            this.#mergeTriggerHooks(statement, openRoot.tableId, context),
+          );
+        }
+        try {
+          const execution = this.#execute(
+            lowered.plan,
+            params,
+            context,
+            { snapshot: null, statement, rowRules },
+            "atExecuted",
+            batchInput,
+          );
+          return { execution, statement };
+        } catch (error) {
+          statement.rollback();
+          throw error;
+        }
+      };
+      if (!canRetryClean) {
+        let started: { readonly execution: Execution; readonly statement: Statement };
+        try {
+          started = startAttempt();
+        } catch (error) {
+          this.#state = "failed";
+          return failedRun(error);
+        }
+        const { execution, statement } = started;
+        const done = execution.executed.then((summary) => {
+          const counts = countsOf(summary, lowered, statement.catalog);
+          for (const [table, rows] of Object.entries(counts))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
+        });
+        return {
+          results: execution.results,
+          columns: lowered.columns,
+          done: this.#abortOnFailure(done),
+          get cleaned() {
+            return execution.settled?.() ?? execution.delivered;
+          },
+          reachedCommit: false,
+          commits: false,
+        };
       }
-      let execution: Execution;
-      try {
-        execution = this.#execute(
-          lowered.plan,
-          params,
-          context,
-          { snapshot: null, statement, rowRules },
-          "atExecuted",
-          batchInput,
-        );
-      } catch (error) {
-        statement.rollback();
-        this.#state = "failed";
-        return failedRun(error);
-      }
-      const done = execution.executed.then((summary) => {
-        const counts = countsOf(summary, lowered, statement.catalog);
-        for (const [table, rows] of Object.entries(counts))
-          this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-        return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
-      });
+      // First statement of an explicit transaction while idle writer forecasts/memtables exist:
+      // defer attaching results until `executed` succeeds so a pre-write 53200 can flush idle
+      // writer state while keeping this transaction's writer slot and retry once cleanly.
+      const stream = new DeferredStream(toOutputColumns(lowered.columns));
+      let retired: Promise<void> | undefined;
+      const runDone = (async (): Promise<RunOutcome> => {
+        for (let attempt = 0; ; attempt++) {
+          const startLsn = writePath.appliedLsn;
+          let current: { readonly execution: Execution; readonly statement: Statement } | null =
+            null;
+          try {
+            current = startAttempt();
+            const { execution, statement } = current;
+            retired = execution.settled?.() ?? execution.delivered;
+            stream.setCancelHook((reason) => execution.cancel(reason));
+            const summary = await execution.executed;
+            stream.attach(execution.results);
+            const counts = countsOf(summary, lowered, statement.catalog);
+            for (const [table, rows] of Object.entries(counts))
+              this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+            return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
+          } catch (error) {
+            stream.setCancelHook(null);
+            const touchedSequence =
+              writePath.appliedLsn !== startLsn || current?.execution.usedSequence?.() === true;
+            current?.execution.cancel(error);
+            await retired?.catch(() => undefined);
+            const cancelled = () => context.signal.aborted || stream.isCancelled;
+            if (
+              attempt === 0 &&
+              error instanceof MemoryAdmissionError &&
+              !cancelled() &&
+              !touchedSequence &&
+              tx.isClean === true &&
+              writePath.hasReclaimableIdleState?.() === true
+            ) {
+              retired = undefined;
+              const reclaimAbort = new AbortController();
+              const onAbort = () => reclaimAbort.abort(context.signal.reason);
+              context.signal.addEventListener("abort", onAbort, { once: true });
+              stream.setCancelHook((reason) => reclaimAbort.abort(reason));
+              let reclaimed: boolean;
+              try {
+                reclaimed =
+                  (await writePath
+                    .reclaimIdleForRetry?.(reclaimAbort.signal, tx)
+                    .catch(() => false)) ?? false;
+              } finally {
+                stream.setCancelHook(null);
+                context.signal.removeEventListener("abort", onAbort);
+              }
+              if (reclaimed && !cancelled()) continue;
+            }
+            stream.fail(error);
+            throw error;
+          }
+        }
+      })();
+      const tracked = this.#abortOnFailure(runDone);
       return {
-        results: execution.results,
+        results: stream,
         columns: lowered.columns,
-        done: this.#abortOnFailure(done),
+        done: tracked,
         get cleaned() {
-          return execution.settled?.() ?? execution.delivered;
+          return tracked.then(
+            () => retired,
+            () => retired,
+          );
         },
         reachedCommit: false,
         commits: false,
@@ -1967,8 +2060,19 @@ class ComposedSession implements EngineSession {
             await retired?.catch(() => undefined);
             run.reachedCommit = false;
             retired = undefined;
-            const reclaimed =
-              (await writePath.reclaimIdleForRetry?.(context.signal).catch(() => false)) ?? false;
+            const reclaimAbort = new AbortController();
+            const onAbort = () => reclaimAbort.abort(context.signal.reason);
+            context.signal.addEventListener("abort", onAbort, { once: true });
+            stream.setCancelHook((reason) => reclaimAbort.abort(reason));
+            let reclaimed: boolean;
+            try {
+              reclaimed =
+                (await writePath.reclaimIdleForRetry?.(reclaimAbort.signal).catch(() => false)) ??
+                false;
+            } finally {
+              stream.setCancelHook(null);
+              context.signal.removeEventListener("abort", onAbort);
+            }
             if (reclaimed && !cancelled()) continue;
           }
           // The run's stream ends with the error either way: a spool behind a failed commit (or a

@@ -92,6 +92,8 @@ export async function ensurePoolRoom(
     if (missing > free && !grant.tryGrow(missing - free)) {
       await grant.reclaimRoom?.(missing - free, signal);
       signal.throwIfAborted();
+      const afterReclaim = allocatableFree(grant);
+      if (missing > afterReclaim) grant.tryGrow(missing - afterReclaim);
     }
     const available = allocatableFree(grant);
     if (pool.loaned && available < missing) {

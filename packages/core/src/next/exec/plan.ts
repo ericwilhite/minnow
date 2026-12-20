@@ -2461,7 +2461,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       case "values": {
         const hasVariable = rel.rows.some((row) => row.some(jsonExpression));
         const compileRows = (context: CompileContext, charge: ByteCharge, signal?: AbortSignal) => {
-          const grant = hasVariable && "tryGrow" in charge ? (charge as Grant) : undefined;
+          const grant = "tryGrow" in charge ? (charge as Grant) : undefined;
           const host = hasVariable
             ? new RowExpressionHost(context.arena, {
                 signal,
@@ -2538,10 +2538,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   const ok = await runtime.reclaimForRequiredStep(grant, need, runtime.signal);
                   const afterFree = allocatableFree(grant);
                   if (!ok || afterFree < need) {
-                    const writeRowFloor =
-                      runtime.plan.root.op === "modify" && runtime.plan.root.kind !== "delete"
-                        ? need * 3
-                        : 0;
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
@@ -2550,7 +2546,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       grant.allocated + need,
                       Math.max(0, need - afterFree),
                       false,
-                      writeRowFloor,
+                      0,
                       false,
                     );
                   }

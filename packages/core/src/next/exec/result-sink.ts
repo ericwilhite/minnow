@@ -1,5 +1,7 @@
 import { ownedController } from "../signals.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { DeferredGrant } from "./deferred-grant.js";
+import { allocatableFree } from "./row-expr-host.js";
 /** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import type { MaybePromise } from "../access/key-index.js";
 import { OBJECT_OVERHEAD_BYTES, bigintBytes, type Grant, type Loan } from "../memory/governor.js";
@@ -47,6 +49,8 @@ export interface ResultSinkOptions {
   readonly maxRows?: number | null;
   /** Test clock only; production uses the worker's R23.5 clock, without starting a slice. */
   readonly now?: () => number;
+  /** Classifies a single-row result frame refusal when neither grant growth nor step loan fits. */
+  readonly onRefuse?: (needed: number, available: number) => never;
 }
 
 /** Frame wrappers coexist with a source's already charged result-owned buffers. */
@@ -71,6 +75,7 @@ export class ResultSink implements Operator {
   readonly deferEnd: boolean;
   readonly #maxRows: number | null;
   readonly #clock: TaskClock;
+  readonly #onRefuse: ((needed: number, available: number) => never) | undefined;
   #zeroSent = 0;
   readonly #dictionaries: ResultDictionaries;
   #dictionaryPlan: DictionaryPlan | null = null;
@@ -105,6 +110,7 @@ export class ResultSink implements Operator {
     this.deferEnd = options.deferEnd ?? false;
     this.#maxRows = options.maxRows ?? null;
     this.#clock = clockFor(options.now);
+    this.#onRefuse = options.onRefuse;
     if (this.#maxRows !== null && (!Number.isSafeInteger(this.#maxRows) || this.#maxRows <= 0))
       throw new TypeError("positive result frame row limit required");
     this.#metadataBytes = resultFrameMetadataBytes(types.length);
@@ -620,10 +626,32 @@ export class ResultSink implements Operator {
           )
             needed += bigintBytes(data.coefficients.values[slot] ?? 0n);
         }
+        const obtainRoom = (): Promise<Loan | null> => {
+          const signal = this.#abortSignal();
+          const free = allocatableFree(this.grant);
+          const missing = Math.max(0, needed - free);
+          if (missing === 0 || this.grant.tryGrow(missing)) return Promise.resolve(null);
+          return this.grant.borrow(needed, signal).catch(async (error: unknown) => {
+            if (error instanceof MemoryAdmissionError) {
+              if (!this.#aborted && this.grant.reclaimRoom !== undefined) {
+                await this.grant.reclaimRoom(missing, signal);
+                signal.throwIfAborted();
+                const afterReclaim = allocatableFree(this.grant);
+                if (afterReclaim >= needed || this.grant.tryGrow(needed - afterReclaim)) {
+                  return null;
+                }
+              }
+              if (this.#onRefuse !== undefined) {
+                this.#onRefuse(needed, allocatableFree(this.grant));
+              }
+            }
+            throw error;
+          });
+        };
         this.#wait(
-          this.grant.borrow(needed, this.#abortSignal()).then((loan) => {
+          obtainRoom().then((loan) => {
             if (this.#aborted) {
-              if (this.grant.loaned > 0) loan.repay();
+              if (loan !== null && this.grant.loaned > 0) loan.repay();
               this.#check();
             }
             frame.loan = loan;
@@ -639,13 +667,17 @@ export class ResultSink implements Operator {
             this.#pending = null;
             this.#at++;
             this.#rows++;
-            // A grant may own only one progress loan: do not start another frame until this one
-            // returns its loan, even when its payload is smaller than the wire credit window.
-            const returned = new Promise<void>((resolve) => {
-              frame.returned = resolve;
-            });
-            this.#offer(frame, 1);
-            this.#wait(this.channel.waitForRelease(returned));
+            if (loan !== null) {
+              // A grant may own only one progress loan: do not start another frame until this one
+              // returns its loan, even when its payload is smaller than the wire credit window.
+              const returned = new Promise<void>((resolve) => {
+                frame.returned = resolve;
+              });
+              this.#offer(frame, 1);
+              this.#wait(this.channel.waitForRelease(returned));
+            } else if (this.#offer(frame, 1) === "blocked") {
+              this.#wait(this.channel.ready());
+            }
           }),
         );
         return "blocked";

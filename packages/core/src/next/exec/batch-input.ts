@@ -859,17 +859,24 @@ function fixedElementPayloadWidth(element: PhysicalType): number {
  * source decimal characters, and variable-width elements exclude braces, quotes, escape slashes,
  * and unquoted whitespace.
  */
+function isPgWhitespace(code: number, ch: string): boolean {
+  if (code <= 32) return true;
+  if (code < 128) return false;
+  return /\s/.test(ch);
+}
+
 function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string): number {
   const fixedWidth = fixedElementPayloadWidth(element);
   let i = 0;
   const len = literal.length;
-  while (i < len && literal.charCodeAt(i) <= 32) i++;
+  while (i < len && isPgWhitespace(literal.charCodeAt(i), literal[i] ?? "")) i++;
   if (i < len && literal.charCodeAt(i) === 91) {
     // Optional dimension header `[1:3]=...`
     const eq = literal.indexOf("=", i);
     if (eq >= 0) i = eq + 1;
   }
   let elements = 0;
+  let nonNullElements = 0;
   let varBytes = 0;
   let inElement = false;
   let unquotedStart = -1;
@@ -877,8 +884,17 @@ function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string)
   const flushUnquoted = (): void => {
     if (!inElement) return;
     elements++;
-    if (fixedWidth === 0 && unquotedStart >= 0 && unquotedLastNonWs >= unquotedStart) {
-      varBytes += utf8Length(literal.slice(unquotedStart, unquotedLastNonWs + 1));
+    if (unquotedStart >= 0 && unquotedLastNonWs >= unquotedStart) {
+      const tokenLen = unquotedLastNonWs - unquotedStart + 1;
+      const isNull =
+        tokenLen === 4 &&
+        literal.slice(unquotedStart, unquotedLastNonWs + 1).toLowerCase() === "null";
+      if (!isNull) {
+        nonNullElements++;
+        if (fixedWidth === 0) {
+          varBytes += utf8Length(literal.slice(unquotedStart, unquotedLastNonWs + 1));
+        }
+      }
     }
     inElement = false;
     unquotedStart = -1;
@@ -899,20 +915,17 @@ function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string)
       continue;
     }
     if (ch === 34) {
-      // '"' quoted element
+      // '"' quoted element (quoted "NULL" is a literal string, never SQL NULL)
       i++;
       elements++;
+      nonNullElements++;
       let bytes = 0;
       while (i < len) {
-        const c = literal.charCodeAt(i);
+        let c = literal.charCodeAt(i);
         if (c === 92 && i + 1 < len) {
           i++;
-          const esc = literal.charCodeAt(i);
-          bytes += esc < 0x80 ? 1 : esc < 0x800 ? 2 : 3;
-          i++;
-          continue;
-        }
-        if (c === 34) {
+          c = literal.charCodeAt(i);
+        } else if (c === 34) {
           i++;
           break;
         }
@@ -939,7 +952,7 @@ function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string)
       unquotedLastNonWs = -1;
       continue;
     }
-    if (ch <= 32) {
+    if (isPgWhitespace(ch, literal[i] ?? "")) {
       i++;
       continue;
     }
@@ -952,8 +965,8 @@ function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string)
   }
   flushUnquoted();
   const bitmap = Math.ceil(elements / 8);
-  if (fixedWidth > 0) return elements * fixedWidth + bitmap;
-  return varBytes + elements * 4 + bitmap;
+  if (fixedWidth > 0) return nonNullElements * fixedWidth + bitmap;
+  return varBytes + nonNullElements * 4 + bitmap;
 }
 
 function exactArrayCellPayloadBytes(
@@ -980,14 +993,20 @@ function exactArrayCellPayloadBytes(
 function exactJsArrayPayloadBytes(element: PhysicalType, arr: readonly ParameterValue[]): number {
   const fixedWidth = fixedElementPayloadWidth(element);
   let bytes = 0;
+  let elements = 0;
   for (const item of arr) {
-    if (Array.isArray(item)) bytes += exactJsArrayPayloadBytes(element, item);
-    else if (fixedWidth > 0) bytes += fixedWidth;
-    else if (typeof item === "string") bytes += utf8Length(item);
-    else if (item instanceof Uint8Array) bytes += item.byteLength;
-    else if (typeof item === "bigint") bytes += bigintBytes(item);
+    if (Array.isArray(item)) {
+      bytes += exactJsArrayPayloadBytes(element, item);
+      continue;
+    }
+    elements++;
+    if (item === null) continue;
+    if (fixedWidth > 0) bytes += fixedWidth;
+    else if (typeof item === "string") bytes += utf8Length(item) + 4;
+    else if (item instanceof Uint8Array) bytes += item.byteLength + 4;
+    else if (typeof item === "bigint") bytes += bigintBytes(item) + 4;
   }
-  return bytes;
+  return bytes + Math.ceil(elements / 8);
 }
 
 function estimateJsArrayBytes(arr: readonly ParameterValue[], exact = false): number {

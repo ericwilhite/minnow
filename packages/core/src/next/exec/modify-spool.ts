@@ -26,9 +26,8 @@ export function wideRowStepBytes(valueBytes: number, columns: number): number {
 }
 
 export class ModifySpool implements Operator {
-  readonly #pool: Pool;
   readonly #grant: Grant;
-  readonly #onRefuse: ((missing: number, available: number) => never) | undefined;
+  readonly #pool: Pool;
   readonly #files: SpillFiles;
   readonly #pages: PageWriter;
   readonly #io: SpillIo;
@@ -52,9 +51,8 @@ export class ModifySpool implements Operator {
     readMultiplier = 1,
     onRefuse?: (missing: number, available: number) => never,
   ) {
-    const charge = new Charge(grant);
     this.#grant = grant;
-    this.#onRefuse = onRefuse;
+    const charge = new Charge(grant);
     this.#pool = sharedPool ?? new Pool(charge, modifySpoolBytes(types.length));
     this.#ownsPool = sharedPool === undefined;
     this.#readMultiplier = readMultiplier;
@@ -84,8 +82,19 @@ export class ModifySpool implements Operator {
     };
     this.#files = new SpillFiles(spill, queryId, spillBudget);
     this.#pages = new PageWriter(this.#pool, 16384);
-    this.#io = new SpillIo(this.#pool, this.#files, this.#pages, { grant, queryId, signal }, () =>
-      signal.throwIfAborted(),
+    this.#io = new SpillIo(
+      this.#pool,
+      this.#files,
+      this.#pages,
+      {
+        grant,
+        queryId,
+        signal,
+        ...(onRefuse === undefined
+          ? {}
+          : { need: (bytes) => ensurePoolRoom(this.#pool, grant, bytes, signal, onRefuse) }),
+      },
+      () => signal.throwIfAborted(),
     );
     this.#tape = new RecursiveTape(this.#io, 0);
     this.#store = new ColumnStore(types, this.#pool, { chunkRows: 256, targetBytes: 65536 });
@@ -106,13 +115,6 @@ export class ModifySpool implements Operator {
     await this.#tape.append(this.#store.vectors(), this.#store.rows);
     this.#io.reset(this.#store);
     this.#pages.shrinkIf(oversized || this.#pool.owes);
-  }
-  async #need(bytes: number): Promise<void> {
-    if (this.#onRefuse !== undefined) {
-      await ensurePoolRoom(this.#pool, this.#grant, bytes, this.signal, this.#onRefuse);
-      return;
-    }
-    await this.#io.need(bytes);
   }
   async #append(batch: Batch): Promise<void> {
     if (this.#sealed) throw new TypeError("Modification input spool is sealed");
@@ -136,13 +138,13 @@ export class ModifySpool implements Operator {
       if (this.#store.appendNeed(batch.columns, row) > 65536) {
         const views = batch.columns.map((column) => sortRowView(column, row));
         // Preflight the complete encode step before borrowing: a wide row gets one loan.
-        await this.#need(2 * PageWriter.encodedBytes(views, 1) + 65536);
+        await this.#io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
         await this.#tape.append(views, 1);
         this.#pages.shrinkIf(true);
         at++;
       } else if (copied === 0) {
         // A denied small row must obtain a complete step before retry, never spin.
-        await this.#need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
+        await this.#io.need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
       }
     }
   }
@@ -153,11 +155,16 @@ export class ModifySpool implements Operator {
     this.#pages.shrinkIf(true);
     this.#sealed = true;
   }
-  async drain(sink: Operator): Promise<void> {
+  async drain(sink: Operator, trimBeforePush = false): Promise<void> {
     if (!this.#sealed) throw new TypeError("Modification input spool is not sealed");
     this.#pending = this.#tape.each(
       this.types,
       async (columns, length) => {
+        if (trimBeforePush) {
+          this.#pool.trimStep();
+          const idle = this.#grant.held - this.#grant.allocated - this.#grant.loaned;
+          if (idle > 0) this.#grant.release(idle);
+        }
         await pushAndWait(sink, { columns, length, selection: null });
         return true;
       },

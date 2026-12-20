@@ -8,6 +8,7 @@ import type { Operator, Transfer } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
 import { sortRowView } from "./sort-row.js";
 import { Charge, Pool } from "./spill-pool.js";
+import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import { ensurePoolRoom } from "./row-expr-host.js";
 import { isValidSlot } from "./kernels/vectors.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
@@ -2875,7 +2876,42 @@ export class QueryExecution implements Execution {
       grant,
       this.results,
       Math.max(runtime.view.observedLsn, runtime.sequenceLsn),
-      { deferEnd: true, maxRows: this.request.resultFrameRows ?? null },
+      {
+        deferEnd: true,
+        maxRows: this.request.resultFrameRows ?? null,
+        onRefuse: (needed, available) => {
+          const governor = runtime.governor;
+          const permanent = governor.permanentBytes ?? 0;
+          const ordinaryUsable = Math.max(0, governor.capBytes - governor.reserveBytes - permanent);
+          const ownQueryHeld = runtime.ownHeldBytes;
+          const otherWork =
+            governor.otherWorkHeldBytes?.(runtime.waitingHoldings()) ??
+            Math.max(0, governor.usedBytes - permanent - ownQueryHeld);
+          const evictableCache = governor.evictableCacheBytes ?? 0;
+          const missing = Math.max(0, needed - available);
+          const ownNeed = grant.allocated + needed;
+          const ownStatementNeed = ownQueryHeld - grant.held + ownNeed;
+          if (
+            ownNeed > ordinaryUsable ||
+            (otherWork === 0 && evictableCache === 0) ||
+            ownStatementNeed > ordinaryUsable ||
+            available + evictableCache + otherWork < missing
+          ) {
+            throw deterministicAdmissionError(
+              grant.label,
+              Math.max(ownNeed, ownStatementNeed),
+              ordinaryUsable,
+              "needs more memory than the cap admits beside its own statement: plan smaller batches",
+            );
+          }
+          throw new MemoryAdmissionError(
+            grant.label,
+            needed,
+            available,
+            "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+          );
+        },
+      },
     );
     this.#bind(runtime, grant);
     try {
@@ -3122,7 +3158,7 @@ export class QueryExecution implements Execution {
     if (this.request.returning === "atCommit" && !this.#committed && !this.#aborted) return;
     this.#draining = true;
     void returned
-      .drain(sink)
+      .drain(sink, true)
       .then(() => sink.complete())
       .catch((error: unknown) => {
         sink.abort(error);
