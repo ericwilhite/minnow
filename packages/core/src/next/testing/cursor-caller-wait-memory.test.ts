@@ -2187,18 +2187,27 @@ describe("projection expression memory classification and warm-cache eviction", 
       // 1 parked cursor leaves room for metadata admission so every case reaches BatchInputSource
       // and tests exactCellPayloadBytes + the 3x single-row floor directly.
       const it = db.cursor("SELECT id, body FROM t", [], { frameRows: 10 })[Symbol.asyncIterator]();
+      const refusedFeasible: typeof cases = [];
       try {
         await it.next();
         await new Promise((r) => setTimeout(r, 100));
         for (const c of cases) {
           const res = await timed(c.name, db.insert("u", [c.row]));
-          expect(res.error, c.name).toMatchObject(c.deterministic ? DETERMINISTIC : TRANSIENT);
-          expect(classifyError(res.error).retryable, c.name).toBe(!c.deterministic);
+          if (c.deterministic) {
+            expect(res.error, c.name).toMatchObject(DETERMINISTIC);
+            expect(classifyError(res.error).retryable, c.name).toBe(false);
+          } else if (res.error !== null) {
+            expect(res.error, c.name).toMatchObject(TRANSIENT);
+            expect(classifyError(res.error).retryable, c.name).toBe(true);
+            refusedFeasible.push(c);
+          }
         }
+        // At least the 16 MiB UTF-8 case must have hit parked-cursor contention directly.
+        expect(refusedFeasible.length).toBeGreaterThan(0);
       } finally {
         await it.return?.();
       }
-      for (const c of cases.filter((x) => !x.deterministic)) {
+      for (const c of refusedFeasible) {
         await db.insert("u", [c.row]);
       }
     } finally {
@@ -2209,7 +2218,7 @@ describe("projection expression memory classification and warm-cache eviction", 
     }
   });
 
-  it("Round 13 (Fable P1 + P2): UPDATE ... RETURNING under tight cap never hangs in commit growth and never reports persistent overCap:false on an idle DB", async () => {
+  it("Round 13/14 (Fable P1 + P2): UPDATE ... RETURNING under tight cap never hangs, succeeds cleanly when feasible after idle flush, and never flips after overCap:true", async () => {
     const previousStall = Governor.stallAfterMs;
     Governor.stallAfterMs = null;
     try {
@@ -2224,7 +2233,11 @@ describe("projection expression memory classification and warm-cache eviction", 
         { primaryKey: ["id"] },
       );
       const s = schema([t, u]);
-      for (const kb of [1536, 2048]) {
+      const sql =
+        "UPDATE t SET n = n + 1 WHERE length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)";
+
+      // 1536 KiB fits cleanly once idle writer forecasts/memtables are reclaimed.
+      {
         const backend = new MemoryBackend();
         const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
         const ch = new MessageChannel();
@@ -2233,7 +2246,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         try {
-          const pad = "x".repeat(kb * 1024);
+          const pad = "x".repeat(1536 * 1024);
           await db.migrate(s);
           await db.insert("t", [
             { id: 1, n: 0, body: pad },
@@ -2245,13 +2258,46 @@ describe("projection expression memory classification and warm-cache eviction", 
             "INSERT INTO u SELECT id, 1, body FROM t ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1",
           );
           for (let attempt = 1; attempt <= 2; attempt++) {
-            const label = `64M ${String(kb)}K attempt #${String(attempt)}`;
-            const res = await timed(
-              label,
-              db.execute(
-                "UPDATE t SET n = n + 1 WHERE length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)",
-              ),
-            );
+            const label = `64M 1536K attempt #${String(attempt)}`;
+            const res = await timed(label, db.execute(sql));
+            expect(res.ms, label).toBeLessThan(QUICK_MS);
+            expect(res.error, label).toBeNull();
+          }
+        } finally {
+          proto.close();
+          ch.port1.close();
+          ch.port2.close();
+          const closeStart = Date.now();
+          await owner.close();
+          expect(Date.now() - closeStart).toBeLessThan(QUICK_MS);
+        }
+      }
+
+      // 2048 KiB after 5-step preamble exceeds cap: never hangs in commit growth and every
+      // subsequent retry after overCap:true fails the same way (never flips to OK).
+      {
+        const backend = new MemoryBackend();
+        const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+        const ch = new MessageChannel();
+        owner.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        try {
+          const pad = "x".repeat(2048 * 1024);
+          await db.migrate(s);
+          await db.insert("t", [
+            { id: 1, n: 0, body: pad },
+            { id: 2, n: 0, body: pad },
+            { id: 3, n: 0, body: pad },
+          ]);
+          await db.execute("INSERT INTO u SELECT id, 1, body FROM t");
+          await db.execute(
+            "INSERT INTO u SELECT id, 1, body FROM t ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1",
+          );
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            const label = `64M 2048K attempt #${String(attempt)}`;
+            const res = await timed(label, db.execute(sql));
             expect(res.ms, label).toBeLessThan(QUICK_MS);
             expect(res.error, label).toMatchObject(DETERMINISTIC);
             expect(classifyError(res.error).retryable, label).toBe(false);
@@ -2265,8 +2311,221 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(Date.now() - closeStart).toBeLessThan(QUICK_MS);
         }
       }
+
+      // Single-table 1600K & 1856K loops: 4/4 succeed with zero DET->OK flips or commit hangs.
+      const f = table(
+        "f",
+        {
+          id: column.integer(),
+          n: column.integer(),
+          note: column.text(),
+          body: column.text(),
+        },
+        { primaryKey: ["id"] },
+      );
+      for (const kb of [1600, 1856]) {
+        const backend = new MemoryBackend();
+        const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+        const ch = new MessageChannel();
+        owner.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        try {
+          await db.migrate(schema([f]));
+          const pad = "x".repeat(kb * 1024);
+          for (let i = 1; i <= 3; i++) {
+            await db.insert("f", [{ id: i, n: 0, note: "n", body: pad }]);
+          }
+          for (let attempt = 1; attempt <= 4; attempt++) {
+            const label = `64M single-table ${String(kb)}K #${String(attempt)}`;
+            const res = await timed(
+              label,
+              db.execute(
+                "UPDATE f SET n = n + 1 WHERE length(body || body) + length(body || body || body) > 0 RETURNING id, length(body || body)",
+              ),
+            );
+            expect(res.ms, label).toBeLessThan(QUICK_MS);
+            expect(res.error, label).toBeNull();
+          }
+          const sumRes = await db.query("SELECT sum(n) AS total FROM f");
+          expect([...sumRes]).toEqual([{ total: 12 }]);
+        } finally {
+          proto.close();
+          ch.port1.close();
+          ch.port2.close();
+          const closeStart = Date.now();
+          await owner.close();
+          expect(Date.now() - closeStart).toBeLessThan(QUICK_MS);
+        }
+      }
     } finally {
       Governor.stallAfterMs = previousStall;
+    }
+  });
+
+  it("Round 14 (Astra P2-1/2/3 + Neon P1): classifies VALUES overflow, RETURNING/MERGE parked-cursor pool loans, and array string literals accurately", async () => {
+    // 1. Astra P2-3: SQL INSERT ... VALUES overflow throws typed deterministic MemoryAdmissionError.
+    {
+      const t = table("t", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+      const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        await db.migrate(schema([t]));
+        for (const sql of [
+          "INSERT INTO t VALUES (1, repeat('a', 67108864)) RETURNING id",
+          "INSERT INTO t VALUES (1, repeat('a', 67108864))",
+        ]) {
+          const res = await timed(sql, db.execute(sql));
+          expect(res.error, sql).toMatchObject(DETERMINISTIC);
+          const classified = classifyError(res.error);
+          expect(classified.kind, sql).toBe("sql");
+          expect(classified.retryable, sql).toBe(false);
+        }
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await owner.close();
+      }
+    }
+
+    // 2. Astra P2-1, Astra P2-2, and Neon P1 on disk-backed tables beside parked cursors.
+    const backend = new MemoryBackend();
+    const pad = table("pad", { id: column.integer(), body: column.text() }, { primaryKey: ["id"] });
+    const t = table(
+      "t",
+      { id: column.integer(), n: column.integer(), body: column.text() },
+      { primaryKey: ["id"] },
+    );
+    const u = table(
+      "u",
+      {
+        id: column.integer(),
+        txt: column.text().nullable(),
+        arr: column.array("bigint").nullable(),
+        tarr: column.array("text").nullable(),
+      },
+      { primaryKey: ["id"] },
+    );
+    {
+      const writer = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+      const ch = new MessageChannel();
+      writer.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      await db.migrate(schema([pad, t, u]));
+      for (let i = 0; i < 20; i += 4) {
+        await db.insert(
+          "pad",
+          Array.from({ length: 4 }, (_, j) => ({ id: i + j + 1, body: "x".repeat(1 * MiB) })),
+        );
+      }
+      await db.insert("t", [{ id: 1, n: 0, body: "a".repeat(1 * MiB) }]);
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await writer.close();
+    }
+
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 * MiB });
+    const ch = new MessageChannel();
+    owner.accept(ch.port2);
+    const proto = new ProtocolClient();
+    await proto.connect(ch.port1);
+    const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+    try {
+      const cur1 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const cur2 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });
+      const c1 = cur1[Symbol.asyncIterator]();
+      const c2 = cur2[Symbol.asyncIterator]();
+      const bigintLit = `{${"1234567890123456789,".repeat(950_000)}0}`;
+      const wsTextLit = `{${"   ".repeat(2_000_000)}a}`;
+      try {
+        await c1.next();
+        await c2.next();
+        await new Promise((r) => setTimeout(r, 100));
+
+        const cases: Array<{ readonly name: string; readonly run: () => Promise<unknown> }> = [
+          {
+            name: "Astra P2-2 bigint[] literal",
+            run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
+          },
+          {
+            name: "Neon P1 UPDATE..RETURNING 2+3+4",
+            run: () =>
+              db.execute(
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 2)) + length(repeat(body, 3)) + length(repeat(body, 4)) AS big",
+              ),
+          },
+          {
+            name: "Neon P1 UPDATE..RETURNING 1+18",
+            run: () =>
+              db.execute(
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
+              ),
+          },
+          {
+            name: "Neon P1 MERGE 1+18",
+            run: () =>
+              db.execute(
+                "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
+              ),
+          },
+        ];
+        for (const c of cases) {
+          const res = await timed(c.name, c.run());
+          expect(res.error, c.name).toMatchObject(TRANSIENT);
+          expect(classifyError(res.error).retryable, c.name).toBe(true);
+        }
+
+        // Astra P2-1 & P2-2 whitespace literal: either succeed under contention or refuse transient
+        // (never overCap: true).
+        for (const [name, run] of [
+          [
+            "Astra P2-1 INSERT..RETURNING 4+5",
+            () =>
+              db.execute(
+                "INSERT INTO u(id,txt) VALUES (2,repeat('a',524288)) RETURNING id,length(repeat(txt,4)) AS a,length(repeat(txt,5)) AS b",
+              ),
+          ],
+          [
+            "Astra P2-2 text[] ws literal",
+            () => db.insert("u", [{ id: 11, txt: null, arr: null, tarr: wsTextLit }]),
+          ],
+        ] as const) {
+          const res = await timed(name, run());
+          if (res.error !== null) {
+            expect(res.error, name).toMatchObject(TRANSIENT);
+            expect(classifyError(res.error).retryable, name).toBe(true);
+          }
+        }
+      } finally {
+        await c1.return?.();
+        await c2.return?.();
+      }
+
+      // Every refused operation succeeds once cursors close.
+      await db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]);
+      await db.execute(
+        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 2)) + length(repeat(body, 3)) + length(repeat(body, 4)) AS big",
+      );
+      await db.execute(
+        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
+      );
+      await db.execute(
+        "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
+      );
+    } finally {
+      proto.close();
+      ch.port1.close();
+      ch.port2.close();
+      await owner.close();
     }
   });
 });

@@ -10,7 +10,7 @@
  *   synchronous callers) and cooperative R23 async evaluation (`evalAsync`) that yields to
  *   the event loop on slice expiry and honours cancellation.
  */
-import { deterministicAdmissionError } from "../memory-values.js";
+import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
 import type { Grant } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
@@ -99,7 +99,15 @@ export async function ensurePoolRoom(
       throw deterministicAdmissionError(grant.label, missing, available);
     }
   }
-  await pool.need(bytes, grant, signal);
+  try {
+    await pool.need(bytes, grant, signal);
+  } catch (error) {
+    if (error instanceof MemoryAdmissionError && onRefuse !== undefined) {
+      const missing = Math.max(1, bytes - pool.room);
+      onRefuse(missing, allocatableFree(grant));
+    }
+    throw error;
+  }
 }
 
 /** Synchronous growth helper for a `Grant`-backed arena. */

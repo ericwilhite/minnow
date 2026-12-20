@@ -841,11 +841,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #commitBuffers: CommitBuffers;
   readonly #commitRuns = new Set<Promise<unknown>>();
   /**
-   * Commit runs waiting with a statement's holdings (`#trackCommit`), never independent owner work
-   * that could free credit for that same waiting commit (`#ownWorkIdle`). Each is in
-   * `#commitRuns` too.
+   * Commit runs carrying a statement's holdings (`#trackCommit`). While such a commit is actively
+   * awaiting governor admission (`#statementCommitWaits > 0`), it is never independent owner work
+   * that could free credit for itself (`#ownWorkIdle`); during non-wait phases (such as FTS scans)
+   * `#statementCommitWaits` is 0 so concurrent readers still see active work.
    */
   readonly #statementCommits = new Set<Promise<unknown>>();
+  #statementCommitWaits = 0;
   #commitEncoding = 0;
   #metadataWriters = 0;
   #runReadersPending = 0;
@@ -4080,6 +4082,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     work: () => MaybePromise<T>,
     signal?: AbortSignal,
     statementWaits = false,
+    holdings?: () => WaitingHoldings,
   ): MaybePromise<T> {
     return this.#metadataBudget.retry(
       work,
@@ -4094,9 +4097,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         this.#check();
       },
-      signal !== undefined || statementWaits
-        ? (wanted) =>
-            this.#credits.growTo(this.#metadataGrant, wanted, signal, false, statementWaits)
+      signal !== undefined || statementWaits || holdings !== undefined
+        ? (wanted) => {
+            const grow = this.#credits.growTo(
+              this.#metadataGrant,
+              wanted,
+              signal,
+              false,
+              statementWaits,
+              holdings,
+            );
+            return holdings === undefined ? grow : this.#withStatementCommitWait(grow);
+          }
         : undefined,
     );
   }
@@ -4105,9 +4117,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     work: () => Promise<T>,
     signal?: AbortSignal,
     statementWaits = false,
+    holdings?: () => WaitingHoldings,
   ): Promise<T> {
     try {
-      return await this.#metadataRetry(work, signal, statementWaits);
+      return await this.#metadataRetry(work, signal, statementWaits, holdings);
     } finally {
       this.#credits.retireMetadataHeadroom(0);
     }
@@ -6157,6 +6170,73 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#writerHoldings ??= this.#makeWriterHoldings());
   }
 
+  hasReclaimableIdleState(): boolean {
+    if (this.#closed || this.failure !== null) return false;
+    for (const state of this.#tables.values()) {
+      if (this.#liveContent(state) !== null) return true;
+    }
+    if (this.#hasFrozen() || this.#unpublishedIdleState()) return true;
+    if (this.#arenaPool.bytes > 0) return true;
+    for (const grant of this.#credits.grants()) {
+      if (grant.held - grant.allocated - grant.loaned > 0) return true;
+    }
+    return false;
+  }
+
+  async reclaimIdleForRetry(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const healthy = () => !this.#closed && this.failure === null;
+    if (!healthy() || this.#holder !== null) return false;
+    this.#arenaPool.clear();
+    let reclaimed = this.#canRetireIdleForecasts()
+      ? this.#credits.reclaimIdleForecasts() > 0
+      : this.#credits.reclaimRows() > 0;
+    const spilled = this.#spillIdleMemtables();
+    if (spilled && this.#spillRun !== null) {
+      reclaimed = true;
+      const run = this.#spillRun;
+      if (signal === undefined) {
+        await run;
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            reject(
+              signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)),
+            );
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          void run.then(
+            () => {
+              signal.removeEventListener("abort", onAbort);
+              resolve();
+            },
+            (err: unknown) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
+        });
+      }
+      if (healthy() && this.#canRetireIdleForecasts()) {
+        if (this.#credits.reclaimIdleForecasts() > 0) reclaimed = true;
+      }
+    }
+    return reclaimed;
+  }
+
+  async #withStatementCommitWait<T>(work: Promise<T>): Promise<T> {
+    this.#statementCommitWaits++;
+    try {
+      return await work;
+    } finally {
+      this.#statementCommitWaits--;
+    }
+  }
+
   governorFree(): number {
     const governor = this.#governor;
     return Math.max(0, governor.capBytes - governor.reserveBytes - governor.usedBytes);
@@ -6342,7 +6422,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#credits.hasMergeStep &&
       this.#commitEncoding === 0 &&
       !this.#appender.hasPendingWork &&
-      this.#commitRuns.size === this.#statementCommits.size &&
+      (this.#commitRuns.size === 0 ||
+        (this.#commitRuns.size === this.#statementCommits.size &&
+          this.#statementCommitWaits > 0)) &&
       this.#minimumRuns.size === this.#statementMinimums.size &&
       this.#flushing.size === 0 &&
       !this.#flushScheduled &&
@@ -6466,11 +6548,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     request: CommitRequest | null,
     holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
-    await this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
+    const minimum = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
+    if (minimum instanceof Promise) {
+      await (holdings === undefined ? minimum : this.#withStatementCommitWait(minimum));
+    }
     let reservation: FtsMutationCommit | null = null;
     const keyed = await hasFtsKeyedWrites(tx, { signal: this.#commitAbort.signal });
     const mutations = keyed
-      ? await this.#metadataAsync(async () => this.#ensureFtsMutations(), undefined, true)
+      ? await this.#metadataAsync(async () => this.#ensureFtsMutations(), undefined, true, holdings)
       : null;
     try {
       if (mutations !== null) {
@@ -6478,6 +6563,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           () => mutations.prepare(() => ftsMutationScan(tx), this.#commitAbort.signal),
           undefined,
           true,
+          holdings,
         );
         this.#ftsMutationCommit = { tx, reservation };
       }
@@ -6486,7 +6572,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (await hasFtsInserts(tx, { signal: this.#commitAbort.signal })) {
         const previous = this.#ftsPending;
         if (previous && previous.lsn > 0) await this.#appender.durable(previous.lsn);
-        let seal = await this.#metadataAsync(() => this.#stageFts(tx), undefined, true);
+        let seal = await this.#metadataAsync(() => this.#stageFts(tx), undefined, true, holdings);
         // The outer retry/admission await is part of preparation too. Seal the claim only
         // after it resumes, before dispatching to the row encoder.
         if (
@@ -6494,7 +6580,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           (seal.renderer !== this.#ftsRenderer ||
             !stableFtsRenderer(seal.renderer, seal.workspaceBytes))
         )
-          seal = await this.#metadataAsync(() => this.#stageFts(tx, false), undefined, true);
+          seal = await this.#metadataAsync(
+            () => this.#stageFts(tx, false),
+            undefined,
+            true,
+            holdings,
+          );
         tx.ftsSeal = seal;
       }
       // Reference-free keyed effects require no manifest publication, even if a flush is
@@ -6764,8 +6855,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     preflighted: boolean,
     holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
+    const waited = holdings === undefined ? minimum : this.#withStatementCommitWait(minimum);
     return this.#trackCommit(
-      minimum.then(() => this.#commitNow(tx, request, staged, preflighted, holdings)),
+      waited.then(() => this.#commitNow(tx, request, staged, preflighted, holdings)),
       tx,
       holdings !== undefined,
     );
@@ -6847,12 +6939,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       guard.retry();
       const metadata = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
       if (metadata instanceof Promise) {
-        await metadata;
+        await (holdings === undefined ? metadata : this.#withStatementCommitWait(metadata));
         continue;
       }
       const ready = this.#credits.prepareCommit(this.#commitAbort.signal, holdings);
       if (!(ready instanceof Promise)) break;
-      await ready;
+      await (holdings === undefined ? ready : this.#withStatementCommitWait(ready));
     }
     this.#commitEncoding++;
     try {

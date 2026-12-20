@@ -243,6 +243,12 @@ export interface WritePath {
    * its transaction holds the turn, and what owner work waiting beside the open path (native
    * boot's scratch control) keeps. */
   writerHoldings(): LentHoldings;
+  /** True when the write path holds idle forecasts or committed unflushed memtables that can be
+   * reclaimed once the writer slot is free. */
+  hasReclaimableIdleState?(): boolean;
+  /** Retires idle forecasts and flushes committed memtables while the writer slot is free so a
+   * rolled-back autocommit statement can retry once on a clean cap. */
+  reclaimIdleForRetry?(signal?: AbortSignal): Promise<boolean>;
   readonly appliedLsn: number;
   readonly durableLsn: number;
   /** The latest committed catalog. */

@@ -2835,6 +2835,10 @@ export class QueryExecution implements Execution {
     return this.#runtime?.waitingHoldings() ?? { grants: [] };
   }
 
+  usedSequence(): boolean {
+    return (this.#runtime?.sequenceLsn ?? 0) > 0;
+  }
+
   cancel(reason?: unknown): void {
     if (this.#delivered) return;
     const error = new QueryCancelledError(reason);

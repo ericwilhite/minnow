@@ -779,10 +779,15 @@ function estimateCellBytes(
       return 64 + (type.binary ? 3 * rawLen : 2 * rawLen);
     }
     case "array": {
+      if (exact) return 64 + exactArrayCellPayloadBytes(type.element, col, row);
+      if (col.kind === "utf8") {
+        const len = (col.offsets[row + 1] ?? 0) - (col.offsets[row] ?? 0);
+        return 64 + len;
+      }
       if (col.kind === "values") {
         const v = col.values[row];
-        if (typeof v === "string") return 64 + (exact ? utf8Length(v) : 4 * v.length);
-        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v, exact);
+        if (typeof v === "string") return 64 + 4 * v.length;
+        if (Array.isArray(v)) return 64 + estimateJsArrayBytes(v, false);
       }
       return 128;
     }
@@ -821,21 +826,163 @@ function exactCellPayloadBytes(type: PhysicalType, col: BatchInputColumn, row: n
       }
       return 0;
     case "array":
-      if (col.kind === "values") {
-        const v = col.values[row];
-        if (typeof v === "string") return utf8Length(v);
-        if (Array.isArray(v)) return exactJsArrayPayloadBytes(v);
-      }
-      return 0;
+      return exactArrayCellPayloadBytes(type.element, col, row);
     default:
       return 0;
   }
 }
 
-function exactJsArrayPayloadBytes(arr: readonly ParameterValue[]): number {
+function fixedElementPayloadWidth(element: PhysicalType): number {
+  switch (element.kind) {
+    case "bool":
+      return 1;
+    case "int32":
+    case "float32":
+    case "date":
+      return 4;
+    case "int64":
+    case "float64":
+    case "time":
+    case "timestamp":
+      return 8;
+    case "uuid":
+    case "interval":
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Estimates the exact encoded physical payload bytes of a PostgreSQL array literal without
+ * constructing intermediate JS arrays: fixed-width elements count `count * width` rather than
+ * source decimal characters, and variable-width elements exclude braces, quotes, escape slashes,
+ * and unquoted whitespace.
+ */
+function exactPgArrayLiteralPayloadBytes(element: PhysicalType, literal: string): number {
+  const fixedWidth = fixedElementPayloadWidth(element);
+  let i = 0;
+  const len = literal.length;
+  while (i < len && literal.charCodeAt(i) <= 32) i++;
+  if (i < len && literal.charCodeAt(i) === 91) {
+    // Optional dimension header `[1:3]=...`
+    const eq = literal.indexOf("=", i);
+    if (eq >= 0) i = eq + 1;
+  }
+  let elements = 0;
+  let varBytes = 0;
+  let inElement = false;
+  let unquotedStart = -1;
+  let unquotedLastNonWs = -1;
+  const flushUnquoted = (): void => {
+    if (!inElement) return;
+    elements++;
+    if (fixedWidth === 0 && unquotedStart >= 0 && unquotedLastNonWs >= unquotedStart) {
+      varBytes += utf8Length(literal.slice(unquotedStart, unquotedLastNonWs + 1));
+    }
+    inElement = false;
+    unquotedStart = -1;
+    unquotedLastNonWs = -1;
+  };
+  while (i < len) {
+    const ch = literal.charCodeAt(i);
+    if (ch === 123 || ch === 125) {
+      // '{' or '}'
+      flushUnquoted();
+      i++;
+      continue;
+    }
+    if (ch === 44) {
+      // ','
+      flushUnquoted();
+      i++;
+      continue;
+    }
+    if (ch === 34) {
+      // '"' quoted element
+      i++;
+      elements++;
+      let bytes = 0;
+      while (i < len) {
+        const c = literal.charCodeAt(i);
+        if (c === 92 && i + 1 < len) {
+          i++;
+          const esc = literal.charCodeAt(i);
+          bytes += esc < 0x80 ? 1 : esc < 0x800 ? 2 : 3;
+          i++;
+          continue;
+        }
+        if (c === 34) {
+          i++;
+          break;
+        }
+        if (c < 0x80) {
+          bytes += 1;
+        } else if (c < 0x800) {
+          bytes += 2;
+        } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+          const next = literal.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            bytes += 4;
+            i += 2;
+            continue;
+          }
+          bytes += 3;
+        } else {
+          bytes += 3;
+        }
+        i++;
+      }
+      if (fixedWidth === 0) varBytes += bytes;
+      inElement = false;
+      unquotedStart = -1;
+      unquotedLastNonWs = -1;
+      continue;
+    }
+    if (ch <= 32) {
+      i++;
+      continue;
+    }
+    if (!inElement) {
+      inElement = true;
+      unquotedStart = i;
+    }
+    unquotedLastNonWs = i;
+    i++;
+  }
+  flushUnquoted();
+  const bitmap = Math.ceil(elements / 8);
+  if (fixedWidth > 0) return elements * fixedWidth + bitmap;
+  return varBytes + elements * 4 + bitmap;
+}
+
+function exactArrayCellPayloadBytes(
+  element: PhysicalType,
+  col: BatchInputColumn,
+  row: number,
+): number {
+  if (col.kind === "utf8") {
+    const start = col.offsets[row] ?? 0;
+    const end = col.offsets[row + 1] ?? 0;
+    return exactPgArrayLiteralPayloadBytes(
+      element,
+      utf8Decoder.decode(col.bytes.subarray(start, end)),
+    );
+  }
+  if (col.kind === "values") {
+    const v = col.values[row];
+    if (typeof v === "string") return exactPgArrayLiteralPayloadBytes(element, v);
+    if (Array.isArray(v)) return exactJsArrayPayloadBytes(element, v);
+  }
+  return 0;
+}
+
+function exactJsArrayPayloadBytes(element: PhysicalType, arr: readonly ParameterValue[]): number {
+  const fixedWidth = fixedElementPayloadWidth(element);
   let bytes = 0;
   for (const item of arr) {
-    if (Array.isArray(item)) bytes += exactJsArrayPayloadBytes(item);
+    if (Array.isArray(item)) bytes += exactJsArrayPayloadBytes(element, item);
+    else if (fixedWidth > 0) bytes += fixedWidth;
     else if (typeof item === "string") bytes += utf8Length(item);
     else if (item instanceof Uint8Array) bytes += item.byteLength;
     else if (typeof item === "bigint") bytes += bigintBytes(item);
@@ -1985,8 +2132,7 @@ export class BatchInputSource implements BatchSource {
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
-                const totalNeed = Math.max(this.#grant.allocated + need, this.#usedBytes() + need);
-                throw new MemoryAdmissionError("batch input json", totalNeed, this.#capBytes);
+                this.#throwAdmissionError(need);
               }
             }
           }
@@ -2009,8 +2155,7 @@ export class BatchInputSource implements BatchSource {
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
-                const totalNeed = Math.max(this.#grant.allocated + need, this.#usedBytes() + need);
-                throw new MemoryAdmissionError("batch input jsonb", totalNeed, this.#capBytes);
+                this.#throwAdmissionError(need);
               }
             }
           }
@@ -2029,8 +2174,7 @@ export class BatchInputSource implements BatchSource {
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
-                const totalNeed = Math.max(this.#grant.allocated + need, this.#usedBytes() + need);
-                throw new MemoryAdmissionError("batch input jsonb", totalNeed, this.#capBytes);
+                this.#throwAdmissionError(need);
               }
             }
           }

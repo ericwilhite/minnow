@@ -1,4 +1,5 @@
 import { LiveRuntime } from "../live/runtime.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { attachConstEval } from "../lower/const-eval.js";
 import { evalConstScalar } from "./const-eval.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
@@ -262,6 +263,7 @@ export class DeferredStream implements ResultStream {
   #failure: unknown = null;
   #failed = false;
   #cancelled: { reason: unknown } | null = null;
+  #onCancel: ((reason: unknown) => void) | null = null;
   #paced = false;
   #waiting: Array<() => void> = [];
 
@@ -273,13 +275,25 @@ export class DeferredStream implements ResultStream {
   attach(target: ResultStream): void {
     if (this.#target !== null || this.#failed) return;
     this.#target = target;
+    this.#onCancel = null;
     if (this.#paced) target.pacedByCaller?.();
     if (this.#cancelled !== null) target.cancel(this.#cancelled.reason);
     this.#wake();
   }
 
+  /** Forwards pre-attachment cancellations to the active attempt (`#autocommit`). */
+  setCancelHook(hook: ((reason: unknown) => void) | null): void {
+    this.#onCancel = hook;
+    if (this.#cancelled !== null && hook !== null) hook(this.#cancelled.reason);
+  }
+
+  get isCancelled(): boolean {
+    return this.#cancelled !== null;
+  }
+
   fail(error: unknown): void {
     if (this.#target !== null) return;
+    this.#onCancel = null;
     this.#failed = true;
     this.#failure = error;
     this.#wake();
@@ -304,7 +318,10 @@ export class DeferredStream implements ResultStream {
 
   cancel(reason?: unknown): void {
     if (this.#target !== null) this.#target.cancel(reason);
-    else this.#cancelled ??= { reason };
+    else {
+      this.#cancelled ??= { reason };
+      this.#onCancel?.(reason);
+    }
   }
 
   pacedByCaller(): void {
@@ -1695,7 +1712,7 @@ class ComposedSession implements EngineSession {
     }
     return this.#autocommit(
       lowered.columns,
-      (tx, stream) => {
+      (tx) => {
         const active =
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
@@ -1745,7 +1762,6 @@ class ComposedSession implements EngineSession {
           statement.rollback();
           throw error;
         }
-        stream.attach(execution.results);
         return {
           executed: execution.executed.then((summary) => ({
             command: active.command,
@@ -1753,10 +1769,12 @@ class ComposedSession implements EngineSession {
             counts: countsOf(summary, active, statement.catalog),
             tables: active.writes,
           })),
+          results: execution.results,
           acknowledge: () => {
             execution.acknowledgeCommit();
           },
           holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
+          usedSequence: () => execution.usedSequence?.() === true,
           abort: (reason: unknown) => {
             execution.cancel(reason);
           },
@@ -1868,12 +1886,15 @@ class ComposedSession implements EngineSession {
         counts: Record<string, number> | null;
         tables: readonly number[];
       }>;
+      readonly results?: ResultStream;
       readonly acknowledge: () => void;
       readonly abort: (reason: unknown) => void;
       /** The statement's execution has given back its resources (`Run.cleaned`). */
       readonly settled?: () => Promise<void>;
       /** Grants/pins held by the execution across `tx.commit()` (autocommit `atCommit` RETURNING). */
       readonly holdings?: () => StatementHoldings;
+      /** True if the execution advanced/observed any non-transactional sequence LSN. */
+      readonly usedSequence?: () => boolean;
     },
     context: RunContext,
   ): Run {
@@ -1882,53 +1903,79 @@ class ComposedSession implements EngineSession {
     const writePath = this.#writePath();
     let retired: Promise<void> | undefined;
     run.done = (async (): Promise<RunOutcome> => {
-      let tx: WriteTransaction;
-      try {
-        tx = await writePath.begin({ signal: context.signal });
-      } catch (error) {
-        stream.fail(error);
-        throw error;
-      }
-      let started: ReturnType<typeof body> | null = null;
-      try {
-        started = body(tx, stream);
-        retired = started.settled?.();
-        const executed = await started.executed;
-        context.signal.throwIfAborted();
-        run.reachedCommit = true;
-        const receipt = await tx.commit(
-          context.request === null
-            ? null
-            : {
-                ...context.request,
-                counts: executed.counts ?? {},
-                // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
-                returning: columns.length > 0,
-                command: executed.command,
-              },
-          started.holdings,
-        );
-        if (writePath.durability === "strict") await receipt.durable;
-        started.acknowledge();
-        // A body without rows (DDL) never attached a stream: the result is empty.
-        stream.attach(emptyStream());
-        if (receipt.wrote) {
-          this.#lastCommitLsn = receipt.lsn;
-          this.#engine.committed(executed.tables);
+      for (let attempt = 0; ; attempt++) {
+        let tx: WriteTransaction;
+        try {
+          tx = await writePath.begin({ signal: context.signal });
+        } catch (error) {
+          stream.fail(error);
+          throw error;
         }
-        return {
-          command: executed.command,
-          rowCount: executed.rowCount,
-          counts: executed.counts,
-          lsn: receipt.wrote ? receipt.lsn : null,
-        };
-      } catch (error) {
-        // The run's stream ends with the error either way: a spool behind a failed commit (or a
-        // failed durability wait past the boundary) is discarded, never delivered.
-        started?.abort(error);
-        if (!run.reachedCommit) tx.rollback();
-        stream.fail(error);
-        throw error;
+        const startLsn = writePath.appliedLsn;
+        let started: ReturnType<typeof body> | null = null;
+        try {
+          started = body(tx, stream);
+          retired = started.settled?.();
+          stream.setCancelHook((reason) => started?.abort(reason));
+          const executed = await started.executed;
+          context.signal.throwIfAborted();
+          run.reachedCommit = true;
+          const receipt = await tx.commit(
+            context.request === null
+              ? null
+              : {
+                  ...context.request,
+                  counts: executed.counts ?? {},
+                  // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
+                  returning: columns.length > 0,
+                  command: executed.command,
+                },
+            started.holdings,
+          );
+          if (writePath.durability === "strict") await receipt.durable;
+          stream.attach(started.results ?? emptyStream());
+          started.acknowledge();
+          if (receipt.wrote) {
+            this.#lastCommitLsn = receipt.lsn;
+            this.#engine.committed(executed.tables);
+          }
+          return {
+            command: executed.command,
+            rowCount: executed.rowCount,
+            counts: executed.counts,
+            lsn: receipt.wrote ? receipt.lsn : null,
+          };
+        } catch (error) {
+          stream.setCancelHook(null);
+          const touchedSequence =
+            writePath.appliedLsn !== startLsn || started?.usedSequence?.() === true;
+          started?.abort(error);
+          if (!run.reachedCommit) tx.rollback();
+          // If an autocommit statement hit 53200 before touching any non-transactional sequence
+          // while idle writer forecasts or committed unflushed memtables remain reclaimable,
+          // retire the aborted attempt, flush the idle writer state once, and re-run cleanly.
+          // Feasible statements then succeed on the first call, and truly over-cap statements
+          // refuse deterministically without flipping on subsequent retries.
+          const cancelled = () => context.signal.aborted || stream.isCancelled;
+          if (
+            attempt === 0 &&
+            error instanceof MemoryAdmissionError &&
+            !cancelled() &&
+            !touchedSequence &&
+            writePath.hasReclaimableIdleState?.() === true
+          ) {
+            await retired?.catch(() => undefined);
+            run.reachedCommit = false;
+            retired = undefined;
+            const reclaimed =
+              (await writePath.reclaimIdleForRetry?.(context.signal).catch(() => false)) ?? false;
+            if (reclaimed && !cancelled()) continue;
+          }
+          // The run's stream ends with the error either way: a spool behind a failed commit (or a
+          // failed durability wait past the boundary) is discarded, never delivered.
+          stream.fail(error);
+          throw error;
+        }
       }
     })();
     run.done.catch(() => undefined);

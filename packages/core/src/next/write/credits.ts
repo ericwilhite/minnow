@@ -854,6 +854,7 @@ export class WriteCredits {
     signal?: AbortSignal,
     includesProgress = false,
     statementWaits = false,
+    holdings?: () => WaitingHoldings,
   ): Promise<void> {
     return this.#growTo(
       grant,
@@ -863,7 +864,7 @@ export class WriteCredits {
       includesProgress,
       undefined,
       false,
-      undefined,
+      holdings,
       statementWaits,
     );
   }

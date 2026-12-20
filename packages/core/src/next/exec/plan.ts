@@ -257,6 +257,7 @@ function throwExpressionAdmissionError(
   borrowBytes: number,
   allowBoundedExtra: boolean,
   statementFloor = 0,
+  allowProgress = true,
 ): never {
   const permanent = runtime.governor.permanentBytes ?? 0;
   const ordinaryUsable = Math.max(
@@ -264,7 +265,7 @@ function throwExpressionAdmissionError(
     runtime.governor.capBytes - runtime.governor.reserveBytes - permanent,
   );
   const maxProgress =
-    grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
+    allowProgress && grant instanceof ReservedGrant && (allowBoundedExtra || !grant.bounded)
       ? (grant.progress?.capacity ?? 0)
       : 0;
   // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
@@ -1906,6 +1907,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   if (idle > 0) grant.release(idle);
                 });
                 const pool = new Pool(new Charge(grant), poolMinimum(runtime));
+                const classifyModifyRefusal = (missing: number, available: number): never =>
+                  throwExpressionAdmissionError(
+                    runtime,
+                    grant,
+                    grant.label,
+                    missing,
+                    grant.allocated + missing,
+                    Math.max(0, missing - available),
+                    false,
+                    0,
+                    false,
+                  );
                 const input = new ModifySpool(
                   types(rel.input),
                   grant,
@@ -1918,6 +1931,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       Math.max(1, variableColumns(types(rel.input))) +
                     (runtime.request.rowRules?.progressCopies() ?? 0) /
                       Math.max(1, variableColumns(types(rel.input))),
+                  classifyModifyRefusal,
                 );
                 const returned = hasReturning
                   ? new ModifySpool(
@@ -1928,22 +1942,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       runtime.signal,
                       pool,
                       2,
+                      classifyModifyRefusal,
                     )
                   : null;
                 const arena = new OutputArena(pool, MODIFY_ROWS);
                 const rowHost = new RowExpressionHost(arena, {
                   signal: runtime.signal,
                   grow: grantGrow(grant),
-                  onRefuse: (missing) =>
-                    throwExpressionAdmissionError(
-                      runtime,
-                      grant,
-                      grant.label,
-                      missing,
-                      grant.allocated + missing,
-                      Number.POSITIVE_INFINITY,
-                      false,
-                    ),
+                  onRefuse: classifyModifyRefusal,
                 });
                 const statement = runtime.request.statement;
                 const table = statement?.catalog.table(rel.tableId);
@@ -2494,6 +2500,85 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             (context, grant) => compileRows(context, grant, runtime.signal),
             ({ rows, host, arena, grant }) => {
               let at = 0;
+              const evaluateRowAsync = async (
+                row: (typeof rows)[number],
+                firstError?: DeferredInitPlanError | PendingSequenceError | ExpressionMemoryError,
+              ): Promise<{ readonly batch: Batch }> => {
+                host?.retire();
+                if (grant) {
+                  const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                  if (idle > 0) grant.release(idle);
+                }
+                const guard = retryGuard("values expression");
+                let columns: Vector[];
+                let need = 0;
+                const handleError = async (error: unknown): Promise<void> => {
+                  const retiredVarlen = arena.retireVarlenBytes();
+                  if (error instanceof DeferredInitPlanError) {
+                    await runtime.resolveInitPlan(error.slot);
+                    return;
+                  }
+                  if (error instanceof PendingSequenceError) {
+                    await error.wait;
+                    return;
+                  }
+                  if (!(error instanceof ExpressionMemoryError)) throw error;
+                  const denied = Math.max(retiredVarlen + error.bytes, host?.consumeDenied() ?? 0);
+                  const free = grant ? allocatableFree(grant) : 0;
+                  need = Math.max(need + Math.max(4096, denied), free + denied);
+                  guard.round(need);
+                  if (!grant)
+                    throw deterministicAdmissionError(
+                      "values expression",
+                      need,
+                      runtime.governor.capBytes,
+                    );
+                  const spare = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                  if (spare > 0) grant.release(spare);
+                  const ok = await runtime.reclaimForRequiredStep(grant, need, runtime.signal);
+                  const afterFree = allocatableFree(grant);
+                  if (!ok || afterFree < need) {
+                    const writeRowFloor =
+                      runtime.plan.root.op === "modify" && runtime.plan.root.kind !== "delete"
+                        ? need * 3
+                        : 0;
+                    throwExpressionAdmissionError(
+                      runtime,
+                      grant,
+                      "values expression",
+                      need,
+                      grant.allocated + need,
+                      Math.max(0, need - afterFree),
+                      false,
+                      writeRowFloor,
+                      false,
+                    );
+                  }
+                };
+                if (firstError !== undefined) await handleError(firstError);
+                for (;;) {
+                  runtime.signal.throwIfAborted();
+                  try {
+                    columns = [];
+                    for (const expr of row)
+                      columns.push(
+                        host && host.nodeCount > 0
+                          ? await host.evalAsync(() => expr.evaluate(EMPTY, null))
+                          : expr.evaluate(EMPTY, null),
+                      );
+                    break;
+                  } catch (error) {
+                    await handleError(error);
+                  }
+                }
+                return {
+                  batch: {
+                    length: 1,
+                    columns,
+                    selection: null,
+                  },
+                };
+              };
               const source: BatchSource = {
                 next() {
                   if (at === rows.length || stops.some((stop) => stop())) return null;
@@ -2509,104 +2594,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       };
                     } catch (error) {
                       if (
-                        !(error instanceof DeferredInitPlanError) &&
-                        !(error instanceof PendingSequenceError)
-                      )
-                        throw error;
-                      return (async () => {
-                        let next: DeferredInitPlanError | PendingSequenceError = error;
-                        for (;;) {
-                          arena.retireVarlen();
-                          if (next instanceof DeferredInitPlanError)
-                            await runtime.resolveInitPlan(next.slot);
-                          else await next.wait;
-                          try {
-                            return {
-                              batch: {
-                                length: 1,
-                                columns: row.map((expr) => expr.evaluate(EMPTY, null)),
-                                selection: null,
-                              },
-                            };
-                          } catch (retryError) {
-                            if (
-                              retryError instanceof DeferredInitPlanError ||
-                              retryError instanceof PendingSequenceError
-                            ) {
-                              next = retryError;
-                              continue;
-                            }
-                            throw retryError;
-                          }
-                        }
-                      })();
+                        error instanceof DeferredInitPlanError ||
+                        error instanceof PendingSequenceError ||
+                        error instanceof ExpressionMemoryError
+                      ) {
+                        return evaluateRowAsync(row, error);
+                      }
+                      throw error;
                     }
                   }
-                  return (async () => {
-                    host.retire();
-                    if (grant) {
-                      const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
-                      if (idle > 0) grant.release(idle);
-                    }
-                    const guard = retryGuard("values expression");
-                    let columns: Vector[];
-                    let need = 0;
-                    for (;;) {
-                      runtime.signal.throwIfAborted();
-                      try {
-                        columns = [];
-                        for (const expr of row)
-                          columns.push(await host.evalAsync(() => expr.evaluate(EMPTY, null)));
-                        break;
-                      } catch (error) {
-                        arena.retireVarlen();
-                        if (error instanceof DeferredInitPlanError) {
-                          await runtime.resolveInitPlan(error.slot);
-                          continue;
-                        }
-                        if (error instanceof PendingSequenceError) {
-                          await error.wait;
-                          continue;
-                        }
-                        if (!(error instanceof ExpressionMemoryError)) throw error;
-                        const denied = Math.max(error.bytes, host.consumeDenied());
-                        const free = grant ? Math.max(0, grant.held - grant.allocated) : 0;
-                        need = Math.max(need + Math.max(4096, denied), free + denied);
-                        guard.round(need);
-                        if (!grant)
-                          throw new MemoryAdmissionError(
-                            "values expression",
-                            need,
-                            runtime.governor.capBytes,
-                          );
-                        const spare =
-                          grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
-                        if (spare > 0) grant.release(spare);
-                        const totalNeed = Math.max(
-                          grant.allocated + need,
-                          runtime.governor.usedBytes + need,
-                        );
-                        const ok = await runtime.reclaimForRequiredStep(
-                          grant,
-                          need,
-                          runtime.signal,
-                        );
-                        if (!ok || grant.held - grant.allocated < need)
-                          throw new MemoryAdmissionError(
-                            "values expression",
-                            totalNeed,
-                            runtime.governor.capBytes,
-                          );
-                      }
-                    }
-                    return {
-                      batch: {
-                        length: 1,
-                        columns,
-                        selection: null,
-                      },
-                    };
-                  })();
+                  return evaluateRowAsync(row);
                 },
                 abort() {
                   at = rows.length;

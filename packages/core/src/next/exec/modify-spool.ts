@@ -5,6 +5,7 @@ import type { Batch } from "../vector/vector.js";
 import type { SpillService } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ColumnStore } from "./column-store.js";
+import { ensurePoolRoom } from "./row-expr-host.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
 import { RecursiveTape } from "./recursive-tape.js";
@@ -26,6 +27,8 @@ export function wideRowStepBytes(valueBytes: number, columns: number): number {
 
 export class ModifySpool implements Operator {
   readonly #pool: Pool;
+  readonly #grant: Grant;
+  readonly #onRefuse: ((missing: number, available: number) => never) | undefined;
   readonly #files: SpillFiles;
   readonly #pages: PageWriter;
   readonly #io: SpillIo;
@@ -47,8 +50,11 @@ export class ModifySpool implements Operator {
     readonly signal: AbortSignal,
     sharedPool?: Pool,
     readMultiplier = 1,
+    onRefuse?: (missing: number, available: number) => never,
   ) {
     const charge = new Charge(grant);
+    this.#grant = grant;
+    this.#onRefuse = onRefuse;
     this.#pool = sharedPool ?? new Pool(charge, modifySpoolBytes(types.length));
     this.#ownsPool = sharedPool === undefined;
     this.#readMultiplier = readMultiplier;
@@ -101,6 +107,13 @@ export class ModifySpool implements Operator {
     this.#io.reset(this.#store);
     this.#pages.shrinkIf(oversized || this.#pool.owes);
   }
+  async #need(bytes: number): Promise<void> {
+    if (this.#onRefuse !== undefined) {
+      await ensurePoolRoom(this.#pool, this.#grant, bytes, this.signal, this.#onRefuse);
+      return;
+    }
+    await this.#io.need(bytes);
+  }
   async #append(batch: Batch): Promise<void> {
     if (this.#sealed) throw new TypeError("Modification input spool is sealed");
     const count = batch.selection?.count ?? batch.length;
@@ -123,13 +136,13 @@ export class ModifySpool implements Operator {
       if (this.#store.appendNeed(batch.columns, row) > 65536) {
         const views = batch.columns.map((column) => sortRowView(column, row));
         // Preflight the complete encode step before borrowing: a wide row gets one loan.
-        await this.#io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
+        await this.#need(2 * PageWriter.encodedBytes(views, 1) + 65536);
         await this.#tape.append(views, 1);
         this.#pages.shrinkIf(true);
         at++;
       } else if (copied === 0) {
         // A denied small row must obtain a complete step before retry, never spin.
-        await this.#io.need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
+        await this.#need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
       }
     }
   }

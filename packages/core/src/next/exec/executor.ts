@@ -308,6 +308,8 @@ export interface Execution {
   /** Grants and pins this execution holds until delivered/cancelled (used by autocommit
    * `tx.commit()` so commit-buffer growth never deadlocks behind an `atCommit` RETURNING statement). */
   waitingHoldings?(): StatementHoldings;
+  /** True if this execution observed or advanced any sequence LSN (`nextval`/`setval`). */
+  usedSequence?(): boolean;
   /** Cancels (see "Cancellation"). Idempotent; a no-op once `delivered` settled. */
   cancel(reason?: unknown): void;
 }
