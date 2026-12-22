@@ -5233,6 +5233,35 @@ export const ARRAY_CAST_REACH = [
   "refused",
 ] as const;
 
+/** DISTINCT scalar aggregates in the operator that builds a group's array, text or JSON. */
+export const DISTINCT_SIBLING_TYPES = [
+  "integer",
+  "bigint",
+  "numeric",
+  "real",
+  "double precision",
+  "text",
+  "date",
+  "jsonb",
+] as const;
+export const DISTINCT_SIBLINGS = [
+  "array_agg",
+  "string_agg",
+  "json_agg",
+  "jsonb_object_agg",
+] as const;
+export const DISTINCT_SIBLING_REACH = [
+  ...DISTINCT_SIBLING_TYPES.map((type) => `count ${type}` as const),
+  ...DISTINCT_SIBLINGS,
+  "grouped",
+  "ungrouped",
+  "rollup",
+  "FILTER",
+  "NULL only group",
+  "repeat across sorted batches",
+  "no rows",
+] as const;
+
 export const MERGE_SOURCES = ["VALUES", "query", "table", "view"] as const;
 /** What a MERGE reads from, with its columns renamed by the alias and not, by what it does. */
 export const MERGE_SOURCE_REACH = [

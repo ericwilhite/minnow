@@ -5,7 +5,11 @@ import { arrayElementTag } from "../../vector/array-value.js";
 import { JsonGroupRow } from "./json-group-row.js";
 import { JsonGroupKeys } from "./json-group-keys.js";
 import { JSON_VALUE_KINDS } from "../kernels/json-value.js";
-import { JsonOrdinaryTransition, ordinaryJsonCall } from "./json-ordinary.js";
+import {
+  JsonOrdinaryTransition,
+  ordinaryJsonCall,
+  ordinaryJsonSortTypes,
+} from "./json-ordinary.js";
 /** File-backed JSON transitions share the ordinary sort, spill and phase admission protocol. */
 import type { Rel, AggregateCall } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
@@ -47,6 +51,10 @@ const INT8: PhysicalType = { kind: "int64" };
 // Two bounded record writers, shared page/directory scratch and grouping metadata.
 // Each transition separately funds its 64 KiB serializer plus bounded metadata;
 // input sort grants and growing values are charged outside this fixed workspace.
+const ordinaryJsonSortMinimum = (call: AggregateCall): number => {
+  const types = ordinaryJsonSortTypes(call);
+  return types ? sortMinimumBytes(types) : 0;
+};
 const ownMinimum = (rel: AggregateRel) => (512 << 10) + rel.aggregates.length * (256 << 10);
 export const isJsonAggregate = (call: AggregateCall): boolean =>
   isSequenceAggregate(call) ||
@@ -91,9 +99,12 @@ export function jsonAggregateMinimum(rel: AggregateRel, input: readonly Physical
       });
   }
   if (rel.groupingSets !== null)
-    throw new UnsupportedPlanError("mixed JSON aggregate transitions or grouping sets", {
-      construct: "aggregate",
-    });
+    throw new UnsupportedPlanError(
+      "array_agg, string_agg or a JSON aggregate in one pass over grouping sets",
+      {
+        construct: "aggregate",
+      },
+    );
   return (
     ownMinimum(rel) +
     (rel.groupBy.length ? sortMinimumBytes([...input, INT8]) : 0) +
@@ -101,7 +112,7 @@ export function jsonAggregateMinimum(rel: AggregateRel, input: readonly Physical
       (n, c) =>
         n +
         (!isJsonAggregate(c)
-          ? 0
+          ? ordinaryJsonSortMinimum(c)
           : c.fn.includes("object")
             ? jsonObjectMinimum(c)
             : c.distinct || c.orderBy.length
@@ -120,7 +131,7 @@ export const jsonAggregateLoans = (rel: AggregateRel): number =>
     (n, c) =>
       n +
       (!isJsonAggregate(c)
-        ? 0
+        ? Number(ordinaryJsonSortTypes(c) !== null)
         : c.fn.includes("object")
           ? (c.orderBy.length ? 1 : 0) + (c.fn === "jsonb_object_agg" || c.json?.unique ? 1 : 0)
           : c.distinct || c.orderBy.length
@@ -248,7 +259,10 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     };
     let loanSlot = rel.groupBy.length ? 2 : 1;
     for (const call of rel.aggregates) {
-      if (!isJsonAggregate(call)) this.#transitions.push(new JsonOrdinaryTransition(call, this));
+      if (!isJsonAggregate(call))
+        this.#transitions.push(
+          new JsonOrdinaryTransition(call, this, ordinaryJsonSortTypes(call) ? loanSlot++ : 0),
+        );
       else if (isSequenceAggregate(call))
         this.#transitions.push(
           new SequenceTransition(call, this, call.distinct || call.orderBy.length ? loanSlot++ : 0),

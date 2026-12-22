@@ -981,7 +981,7 @@
       "id": "aggregate.distinct-argument",
       "status": "supported",
       "example": "SELECT region, COUNT(DISTINCT amount) AS amounts, COUNT(DISTINCT active) AS states, SUM(amount) AS total FROM rows GROUP BY region",
-      "notes": "COUNT/SUM/AVG/MIN/MAX accept DISTINCT. Each one keeps its own set of values, so several can appear in one select, beside ordinary aggregates, inside expressions, and in HAVING."
+      "notes": "COUNT/SUM/AVG/MIN/MAX accept DISTINCT. Each one keeps its own set of values, so several can appear in one select, beside ordinary aggregates, ARRAY_AGG, STRING_AGG, and the JSON aggregates, inside expressions, and in HAVING."
     },
     {
       "id": "join.multi-key",

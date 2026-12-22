@@ -236,9 +236,12 @@ function aggregateDraft(
         nullable: false,
         big: false,
       };
+    const counted = settleArg(first);
+    if (distinct && counted.expr.type.kind === "json" && !counted.expr.type.binary)
+      throw new PlanningError("could not identify an equality operator for type json", "42883");
     return {
       fn: "count",
-      args: [settleArg(first)],
+      args: [counted],
       distinct,
       orderBy: [],
       type: INT8,

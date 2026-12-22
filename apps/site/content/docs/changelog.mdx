@@ -153,6 +153,10 @@ for the semver and stored-format compatibility policy.
     are close together but far from zero, such as 1000000001 and 1000000002, no longer lose their
     spread to rounding, integer and `NUMERIC` results have PostgreSQL's display scale, and the
     functions accept `DISTINCT`, `FILTER`, and `OVER`.
+  - `COUNT(DISTINCT ...)`, `SUM(DISTINCT ...)`, `AVG(DISTINCT ...)` and the other `DISTINCT`
+    aggregates can now share a `SELECT` with `ARRAY_AGG`, `STRING_AGG`, and the JSON aggregates.
+    Before, the query was refused, with a message about JSON aggregation. `COUNT(DISTINCT ...)` over a
+    `JSON` column fails with `42883`, as in PostgreSQL.
   - A `MERGE` source can rename its columns: `USING (VALUES (1, 2)) AS s(a, b)`. This also works for a
     query, a table, and a view.
   - A cast can name an array type: `ARRAY[]::INT[]`, `'{1,2}'::INT[]`, or
