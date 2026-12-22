@@ -13,10 +13,15 @@ import { invalidNumericTarget } from "../../engine/catalog-ddl-sources.js";
  * expressions. Names resolve through a `Scope`; types follow PostgreSQL (lower/coerce.ts).
  */
 import type { CatalogView } from "../access/catalog.js";
-import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/functions.js";
+import {
+  explicitCastAllowed,
+  NON_STRICT_FUNCTIONS,
+  VOLATILE_FUNCTIONS,
+  sqlTypeOf,
+} from "../ir/functions.js";
 import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
 import {
   decorrelatedOriginOf,
@@ -30,6 +35,7 @@ import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.j
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
+  canImplicitlyCast,
   isChar,
   coerce,
   commonType,
@@ -713,6 +719,62 @@ function arrayItems(
   return { element: named, list };
 }
 
+/**
+ * A cast to `element[]`. Over an ARRAY constructor the cast is each item's, as PostgreSQL's
+ * transformArrayExpr has it: `ARRAY['1']::int[]` reads '1' as an integer, `ARRAY[]::int[]` has a
+ * type, and a nested constructor is cast the same way.
+ */
+function arrayCast(
+  operand: Expression,
+  element: PhysicalType,
+  scope: Scope,
+  state: ExpressionState,
+): Typed {
+  if (element.kind === "json") throw unsupported("function", "ARRAY of json");
+  const type: PhysicalType = { kind: "array", element: baseType(element) };
+  if (operand.kind === "call" && operand.name === "ARRAY") {
+    if (operand.arguments.length === 0)
+      return arrayCast({ kind: "literal", value: "{}" }, type.element, scope, state);
+    let nested = false;
+    const items = operand.arguments.map((item) => {
+      const typed =
+        item.kind === "call" && item.name === "ARRAY"
+          ? arrayCast(item, element, scope, state)
+          : lowerExpression(item, scope, state);
+      nested ||= typed.pending === undefined && typed.expr.type.kind === "array";
+      return typed;
+    });
+    return {
+      expr: {
+        op: "call",
+        fn: "array_construct",
+        args: items.map((item) => arrayItemCast(item, nested ? type : element, state).expr),
+        type,
+      },
+      nullable: false,
+      big: false,
+    };
+  }
+  return arrayItemCast(lowerExpression(operand, scope, state), { kind: "array", element }, state);
+}
+
+/** An explicit cast, refused here where the executor converts no such array. */
+function arrayItemCast(typed: Typed, type: PhysicalType, state: ExpressionState): Typed {
+  if (type.kind === "array") {
+    const from = typed.pending === undefined ? typed.expr.type : null;
+    const base: PhysicalType = { kind: "array", element: baseType(type.element) };
+    if (
+      !samePhysicalType(type, base) ||
+      (from !== null && explicitCastAllowed(from, base) && !canImplicitlyCast(from, base))
+    )
+      throw unsupported(
+        "function",
+        `a cast ${from === null ? "" : `from ${operandName(from)} `}to ${operandName(type)}, except over an ARRAY constructor`,
+      );
+  }
+  return coerce(typed, type, "explicit", state.parameters);
+}
+
 const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">> = {
   "=": "=",
   "!=": "<>",
@@ -1353,6 +1415,12 @@ function lowerCall(
         }
       }
       return result;
+    }
+    case "MINNOW_ARRAY_CAST": {
+      const [operand, target] = args;
+      if (operand === undefined || target === undefined)
+        throw new PlanningError("Malformed CAST", "42601");
+      return arrayCast(operand, castTargetType(target, state.catalog), scope, state);
     }
     case "ARRAY": {
       if (args.length === 0)

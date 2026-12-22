@@ -1645,7 +1645,7 @@
       "id": "type.array",
       "status": "supported",
       "example": "SELECT ARRAY[1, 2] AS pair",
-      "notes": "Constructors and array columns use canonical JSON text at the JavaScript boundary. One-based scalar subscripts, ARRAY_AGG, and ANY/ALL over an array are supported. Array concatenation and array functions such as array_length are not."
+      "notes": "Constructors and array columns use canonical JSON text at the JavaScript boundary. One-based scalar subscripts, ARRAY_AGG, ANY/ALL over an array, and casts to an array type, as in ARRAY[]::int[] or '{1,2}'::int[], are supported. Array concatenation and array functions such as array_length are not."
     },
     {
       "id": "type.array-subscript",
@@ -1926,7 +1926,7 @@
       "id": "function.unnest",
       "status": "supported",
       "example": "SELECT x FROM unnest(ARRAY[3, 1, 2]) AS x",
-      "notes": "UNNEST over an ARRAY constructor produces typed rows and supports WITH ORDINALITY and output column aliases. Table-correlated array inputs and arbitrary array expressions are not supported."
+      "notes": "UNNEST over an ARRAY constructor, with or without a cast to an array type, produces typed rows and supports WITH ORDINALITY and output column aliases. Table-correlated array inputs and arbitrary array expressions are not supported."
     },
     {
       "id": "function.generate-series",

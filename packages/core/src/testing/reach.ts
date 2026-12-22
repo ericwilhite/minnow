@@ -5200,6 +5200,39 @@ export const VARIANCE_REACH = [
   "22003",
 ] as const;
 
+/** Casts to an array type: where the array comes from, by what its elements are cast to. */
+export const ARRAY_CAST_SOURCES = [
+  "constructor",
+  "empty constructor",
+  "nested constructor",
+  "column members",
+  "text literal",
+  "array column",
+  "parameter",
+] as const;
+export const ARRAY_CAST_ELEMENTS = [
+  "smallint",
+  "int",
+  "bigint",
+  "numeric",
+  "double precision",
+  "text",
+  "boolean",
+] as const;
+export const ARRAY_CAST_REACH = [
+  ...ARRAY_CAST_SOURCES.flatMap((source) =>
+    ARRAY_CAST_ELEMENTS.map((element) => `${source} as ${element}[]` as const),
+  ),
+  ...(["ANY", "ALL"] as const).flatMap((quantifier) =>
+    (["empty", "parameter", "NULL member", "NULL operand"] as const).map(
+      (shape) => `${quantifier} over ${shape}` as const,
+    ),
+  ),
+  "stored",
+  "unnested",
+  "refused",
+] as const;
+
 export const INTEGER_QUOTIENT_REACH = [
   "power-of-10000 divisor",
   "wide signed numerator",

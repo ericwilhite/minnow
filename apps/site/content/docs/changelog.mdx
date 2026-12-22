@@ -153,6 +153,11 @@ for the semver and stored-format compatibility policy.
     are close together but far from zero, such as 1000000001 and 1000000002, no longer lose their
     spread to rounding, integer and `NUMERIC` results have PostgreSQL's display scale, and the
     functions accept `DISTINCT`, `FILTER`, and `OVER`.
+  - A cast can name an array type: `ARRAY[]::INT[]`, `'{1,2}'::INT[]`, or
+    `CAST(ARRAY['1', '2'] AS INT[])`, also inside `= ANY(...)` and `UNNEST(...)`. A placeholder
+    takes one too: `= ANY($1::INT[])` no longer fails with "requires array on right side". Casting an
+    existing array to a type that its elements do not widen to, such as `INT[]` to `TEXT[]`, is not
+    supported yet.
   - `SUM` over `BIGINT` with a moving window frame no longer loses a unit when the running total is
     close to 9,007,199,254,740,991.
   - `SELECT *` over a `NATURAL JOIN` lists the shared columns in the first table's order, so

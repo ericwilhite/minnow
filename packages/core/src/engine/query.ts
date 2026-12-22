@@ -331,6 +331,7 @@ export const scalarFunctionNames: ReadonlySet<string> = new Set([
   "IS_JSON",
   "ARRAY",
   "MINNOW_ARRAY_AT",
+  "MINNOW_ARRAY_CAST",
   "MINNOW_ARRAY_FROM_JSON",
   "MINNOW_ARRAY_ELEMENT",
   "MINNOW_JSON_GET",
@@ -8866,6 +8867,25 @@ function quantifiedArrayCondition(
   left: Expression,
   array: Expression,
 ): Expression {
+  if (array.kind === "call" && array.name === "MINNOW_ARRAY_CAST") {
+    // `ARRAY[1, 2]::int[]` over constants stays a list, each member cast, so it can use an index.
+    const [operand, element] = array.arguments;
+    if (
+      element !== undefined &&
+      operand?.kind === "call" &&
+      operand.name === "ARRAY" &&
+      operand.arguments.length > 0 &&
+      operand.arguments.every(({ kind }) => kind === "literal" || kind === "parameter")
+    )
+      return quantifiedArrayCondition(operator, all, left, {
+        ...operand,
+        arguments: operand.arguments.map((member) => ({
+          kind: "call",
+          name: "CAST",
+          arguments: [member, element],
+        })),
+      });
+  }
   if (array.kind === "call" && array.name === "ARRAY") {
     const right: Expression = { kind: "list", items: array.arguments };
     // next/'s lowering keeps PostgreSQL's ARRAY typing for the list (a side table, json-call-sources.ts).
@@ -12425,6 +12445,27 @@ class Parser {
   }
 
   /**
+   * `operand` cast to the type name that follows: a CAST call, whose target travels as a literal
+   * second argument. next/ also takes PostgreSQL's array types, `T[]` and `T[3]` in any number of
+   * dimensions (it ignores both the size and the number), with the element type as the target.
+   */
+  #castTo(operand: Expression): Expression {
+    const target = this.#castTargetLiteral();
+    let array = false;
+    while (recordDeclaredTypes && this.#peek().text === "[") {
+      const sized = this.tokens[this.#index + 1]?.kind === "number" ? 1 : 0;
+      if (this.tokens[this.#index + 1 + sized]?.text !== "]") break;
+      this.#index += 2 + sized;
+      array = true;
+    }
+    return {
+      kind: "call",
+      name: array ? "MINNOW_ARRAY_CAST" : "CAST",
+      arguments: [operand, target],
+    };
+  }
+
+  /**
    * A CAST target as the literal second argument of the CAST call. TIMESTAMP, TIMESTAMP WITHOUT
    * TIME ZONE, and DATETIME carry the `timestamp` mark: the value is the same instant as a
    * TIMESTAMPTZ cast's, but PostgreSQL renders it as text without the zone.
@@ -14279,7 +14320,7 @@ class Parser {
         token?.kind === "operator" &&
         token.text === "::" &&
         expression.kind === "call" &&
-        expression.name === "CAST"
+        (expression.name === "CAST" || expression.name === "MINNOW_ARRAY_CAST")
       ) {
         // `::` binds tighter than every operator, so a top-level CAST here casts the call.
         at = end;
@@ -14446,9 +14487,13 @@ class Parser {
       const upper = table.toUpperCase();
       if (upper === "UNNEST") {
         this.#expectPunctuation("(");
-        const array = this.#expression();
+        const operand = this.#expression();
         this.#expectPunctuation(")");
-        if (array.kind !== "call" || array.name !== "ARRAY")
+        // A cast of the constructor to T[] is each member's cast to T.
+        const cast = operand.kind === "call" && operand.name === "MINNOW_ARRAY_CAST";
+        const array = cast ? operand.arguments[0] : operand;
+        const element = cast ? operand.arguments[1] : undefined;
+        if (array?.kind !== "call" || array.name !== "ARRAY")
           throw new TypeError("UNNEST currently requires an ARRAY constructor");
         if (
           array.arguments.some(
@@ -14470,12 +14515,18 @@ class Parser {
           array.arguments.length === 0
             ? [{ kind: "literal", value: null } satisfies Expression]
             : array.arguments
-        ).map((expression, index): CompiledQuery => ({
+        ).map((member, index): CompiledQuery => ({
           sql: "(unnest row)",
           base: noFromSource(),
           joins: [],
           select: [
-            { expression, alias },
+            {
+              expression:
+                element === undefined
+                  ? member
+                  : { kind: "call", name: "CAST", arguments: [member, element] },
+              alias,
+            },
             ...(ordinality
               ? [
                   {
@@ -15073,12 +15124,16 @@ class Parser {
   }
 
   /**
-   * The array operand of ANY or ALL. A placeholder may carry PostgreSQL's array cast,
-   * `$1::int[]`, which types each bound member; any other operand is an ordinary expression
-   * that evaluates to an array (an ARRAY constructor, an array column).
+   * The array operand of ANY or ALL: an ordinary expression that evaluates to an array (an ARRAY
+   * constructor, an array column). 0.x has no cast to an array type, so it reads the one form it
+   * binds here, a placeholder's `$1::int[]`, as a cast of each bound member.
    */
   #arrayOperand(): Expression {
-    if (this.#peek().kind === "parameter" && this.tokens[this.#index + 1]?.text === "::") {
+    if (
+      !recordDeclaredTypes &&
+      this.#peek().kind === "parameter" &&
+      this.tokens[this.#index + 1]?.text === "::"
+    ) {
       const parameter = this.#parameterExpression();
       this.#index += 1;
       const { value: target, ...declared } = this.#castTarget();
@@ -15166,11 +15221,7 @@ class Parser {
       if (operator === "::") {
         // PostgreSQL's postfix cast binds tighter than every binary operator, so it applies to
         // the term just parsed and rides the same CAST call as the standard spelling.
-        left = {
-          kind: "call",
-          name: "CAST",
-          arguments: [left, this.#castTargetLiteral()],
-        };
+        left = this.#castTo(left);
         continue;
       }
       if (operator === "->" || operator === "->>") {
@@ -15658,10 +15709,9 @@ class Parser {
       this.#expectPunctuation("(");
       const operand = this.#expression();
       this.#keyword("AS");
-      const target = this.#castTargetLiteral();
+      const cast = this.#castTo(operand);
       this.#expectPunctuation(")");
-      // CAST rides the call machinery: the target travels as a literal second argument.
-      return { kind: "call", name: "CAST", arguments: [operand, target] };
+      return cast;
     }
     if (this.parsingTypeModifiers && this.#peek().kind === "string") {
       // Type-name constants are expression syntax; their input functions do not run here.
@@ -20808,7 +20858,10 @@ function defaultAlias(expression: Expression): string {
       expression.reference.split(".").at(-1) ??
       expression.reference
     );
-  if (expression.kind === "call" && expression.name === "CAST") {
+  if (
+    expression.kind === "call" &&
+    (expression.name === "CAST" || expression.name === "MINNOW_ARRAY_CAST")
+  ) {
     // PostgreSQL names `CAST(placed AS DATE)` and `placed::date` after what they cast.
     const operand = expression.arguments[0];
     if (operand?.kind === "column" || operand?.kind === "call") return defaultAlias(operand);

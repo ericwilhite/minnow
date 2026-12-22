@@ -91,6 +91,8 @@ export type ScalarFunctionName =
   | "TO_JSON"
   | "IS_JSON"
   | "MINNOW_ARRAY_AT"
+  /** next/ only: a cast to an array type, `[operand, element type]`. */
+  | "MINNOW_ARRAY_CAST"
   | "MINNOW_ARRAY_FROM_JSON"
   | "MINNOW_ARRAY_ELEMENT"
   | "ARRAY"
