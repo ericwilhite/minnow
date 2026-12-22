@@ -175,6 +175,7 @@ const SUITES: Suite[] = [
     name: "next-compaction-generated",
     file: "packages/core/src/next/testing/compaction-generated.test.ts",
   },
+  { name: "next-write-merges", file: "packages/core/src/next/write/merge.test.ts" },
   {
     name: "next-write-extent-deltas",
     file: "packages/core/src/next/write/extent-deltas.test.ts",

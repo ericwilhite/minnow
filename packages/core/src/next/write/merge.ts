@@ -120,6 +120,24 @@ export function sortedRuns(runs: readonly RunRef[], from: number, to: number): n
   return count;
 }
 
+/**
+ * Where `compact()`'s next merge starts in one index's runs (newest first); it ends at the oldest.
+ * Whole sorted runs, at least two of them when there are, and more while they are within `pieces`
+ * runs. A merge that starts inside a sorted run leaves that run's first pieces beside its output, so
+ * an index of more than `pieces` pieces would never become one sorted run.
+ */
+export function compactFrom(runs: readonly RunRef[], pieces: number): number {
+  let from = runs.length,
+    sorted = 0;
+  for (let k = runs.length - 1; k >= 0; k--) {
+    if (need(runs[k]).continues === true) continue;
+    if (sorted >= 2 && runs.length - k > pieces) break;
+    from = k;
+    sorted += 1;
+  }
+  return from;
+}
+
 export interface MergePlan {
   /** Inputs: `runs[from, to)`, every run of `level`. */
   readonly from: number;

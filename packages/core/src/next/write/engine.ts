@@ -337,6 +337,7 @@ import {
 } from "./runs.js";
 import { Sequences, type TxSequenceOverlay } from "./sequences.js";
 import {
+  compactFrom,
   DEFAULT_MERGE_POLICY,
   levelZero,
   MERGE_FIXED_BYTES,
@@ -348,6 +349,7 @@ import {
   runExtent,
   type MergePlan,
   type MergePolicy,
+  sortedRuns,
 } from "./merge.js";
 import {
   compactGroupBatch,
@@ -409,6 +411,8 @@ export const LOG_RECYCLE_BYTES = 8 * 1024 * 1024;
  */
 export const IDLE_GARBAGE_BYTES = 16 * 1024 * 1024;
 
+/** Index run pieces `compact()` merges at once, unless two sorted runs have more between them. */
+const COMPACT_MERGE_PIECES = 16;
 /** The write path's working memory admitted at open (scan buffer, key batches, metadata). */
 const MINIMUM_BYTES = RECOVERY_SCAN_BYTES + 4 * 1024 * 1024;
 /** Pending-build record, boxed LSNs and map capacity, including its retained DROP boundary. */
@@ -7365,6 +7369,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         return;
       this.#scheduleFlush();
       this.#scheduleMerge();
+      // compact() holds the merges back: without a task of its own it would never finish.
+      if (this.#compacting) await yieldTask();
     }
   }
 
@@ -9071,6 +9077,48 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return flush;
   }
 
+  /**
+   * Flushes one table for compaction, whose caller holds the writer slot and has frozen its live
+   * memtable. On the flush chain, after `earlier` (which the caller waits for in its own way): an
+   * idle reclaim, a finalized TRUNCATE or a rollback schedules a flush at any time, and two flushes
+   * of one table would both fold its frozen memtables and retire its directory and statistics.
+   * What the earlier flushes left is chosen when it runs; nothing runs once the caller gave up.
+   */
+  async #flushForCompaction(
+    state: TableState,
+    wait: (earlier: Promise<void>) => Promise<void>,
+    signal?: AbortSignal,
+    statementWaits = false,
+  ): Promise<void> {
+    const earlier = this.#flushes;
+    let waiting = true;
+    const flush = earlier.then(async () => {
+      if (
+        !waiting ||
+        this.#compactionStopped() ||
+        this.#tables.get(state.tableId) !== state ||
+        state.pendingTruncate !== null ||
+        quietTable(state)
+      )
+        return;
+      const set = state.view.memtables.filter(awaitsFlush);
+      const through = Math.max(state.flushedThroughLsn, this.durableLsn);
+      await this.#metadataAsync(
+        () => this.#writeFlushBatch([{ state, set, through }]),
+        signal,
+        statementWaits,
+      );
+    });
+    this.#flushes = flush.catch(() => undefined);
+    try {
+      await wait(earlier);
+    } catch (error) {
+      waiting = false;
+      throw error;
+    }
+    await flush;
+  }
+
   async #writeFlushBatchWithFallback(entries: readonly FlushBatchEntry[]): Promise<void> {
     const publishState = { switched: false };
     try {
@@ -9119,6 +9167,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let plans: Array<{
       readonly state: TableState;
       readonly view: TableView;
+      /** What this flush replaces and retires, still the table's when it publishes. */
+      readonly pages: TableState["pages"];
+      readonly statistics: BlobRef | null;
       readonly set: readonly Memtable[];
       readonly through: number;
       readonly historical: TableDef;
@@ -9147,6 +9198,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         plans.push({
           state: entry.state,
           view: entry.state.view,
+          pages: entry.state.pages,
+          statistics: entry.state.root?.statistics ?? null,
           set: entry.set,
           through: entry.through,
           historical,
@@ -9468,8 +9521,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // retires everything the dropped table reached, and these groups would be reachable from
       // no root (found by the R25 delta test: extents retired twice). Its memtables go with the
       // drop.
+      // Compaction and tail relocation replace a table's directory, pages and statistics, and
+      // retire the old ones, off the flush chain: a flush made from those publishes nothing, or it
+      // would retire them again and bring the replaced groups back. What it flushed still waits.
       if (
-        encodedPlans.some((item) => this.#tables.get(item.plan.state.tableId) !== item.plan.state)
+        encodedPlans.some(
+          ({ plan }) =>
+            this.#tables.get(plan.state.tableId) !== plan.state ||
+            plan.state.view.groups !== plan.view.groups ||
+            plan.state.pages !== plan.pages ||
+            (plan.state.root?.statistics ?? null) !== plan.statistics,
+        )
       ) {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
@@ -11508,23 +11570,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
           last.measure();
           this.#setView(state, { ...state.view });
         }
-        const set = state.view.memtables.filter(awaitsFlush);
-        const through = Math.max(state.flushedThroughLsn, this.durableLsn);
-        if (set.length > 0 || !quietTable(state)) {
-          const tableDroppedBefore = this.maintenance.groupsDropped;
-          await this.#metadataAsync(
-            () => this.#writeFlushBatch([{ state, set, through }]),
-            signal,
-            true,
-          );
-          const tableDrops = this.maintenance.groupsDropped - tableDroppedBefore;
-          if (tableDrops > 0) {
-            groupsDropped += tableDrops;
-            touchedTables.add(state.tableId);
-            statisticsRefreshed += 1;
-          }
+        const tableDroppedBefore = this.maintenance.groupsDropped;
+        await this.#flushForCompaction(
+          state,
+          (earlier) => this.#waitBackgroundForCompact(earlier, signal),
+          signal,
+          true,
+        );
+        const tableDrops = this.maintenance.groupsDropped - tableDroppedBefore;
+        if (tableDrops > 0) {
+          groupsDropped += tableDrops;
+          touchedTables.add(state.tableId);
+          statisticsRefreshed += 1;
         }
       }
+      this.#check();
 
       // Publish catalog/staging updates if the root lags behind committed DDL (e.g. DROP TABLE).
       if (this.#root.catalogVersion !== this.#catalog.version || this.#hasUnclaimedStaging()) {
@@ -11556,9 +11616,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#check();
             signal?.throwIfAborted();
             const runs = state.view.runs.get(index.id) ?? [];
-            if (runs.length <= 1) break;
-            const take = Math.min(runs.length, 16);
-            const from = runs.length - take;
+            // The pieces of one split output are one sorted run: merging them again changes nothing.
+            if (sortedRuns(runs, 0, runs.length) <= 1) break;
+            const from = compactFrom(runs, COMPACT_MERGE_PIECES);
             const merged = await this.#metadataAsync(
               () => this.#compactMergeIndexRuns(state, index.id, from, runs.length, true, signal),
               signal,
@@ -11670,12 +11730,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             signal?.throwIfAborted();
             const runs = state.view.runs.get(index.id) ?? [];
             const emptyTableHasRun =
-              runs.length === 1 &&
-              state.view.groups.liveRowCount === 0 &&
-              need(runs[0]).entryCount > 0;
-            if (runs.length <= 1 && !emptyTableHasRun) break;
-            const take = Math.min(runs.length, 16);
-            const from = runs.length - take;
+              state.view.groups.liveRowCount === 0 && runs.some((run) => run.entryCount > 0);
+            if (sortedRuns(runs, 0, runs.length) <= 1 && !emptyTableHasRun) break;
+            const from = compactFrom(runs, COMPACT_MERGE_PIECES);
             const merged = await this.#metadataAsync(
               () => this.#compactMergeIndexRuns(state, index.id, from, runs.length, true, signal),
               signal,
@@ -12046,9 +12103,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           last.measure();
           this.#setView(state, { ...state.view });
         }
-        const set = state.view.memtables.filter(awaitsFlush);
-        const through = Math.max(state.flushedThroughLsn, this.durableLsn);
-        await this.#metadataAsync(() => this.#writeFlushBatch([{ state, set, through }]));
+        await this.#flushForCompaction(state, (earlier) => earlier);
       }
       if (
         this.#compactionStopped() ||

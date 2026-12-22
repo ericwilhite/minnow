@@ -2114,8 +2114,11 @@ const HEAP_ALLOWANCE = 8 * MiB;
  */
 const GROUP_WALK_ALLOWANCE = MiB;
 /** Inside a read attempt, against what it and the owner's accounts charged meanwhile: the
- * collector's noise (the review's 128 KiB). */
-const READ_ALLOWANCE = 128 * 1024;
+ * collector's noise (the review's 128 KiB). Coverage's own counters land on this heap the first time
+ * a read runs a function: at most 12 KB measured without them, 117 KB with them here and 129 KB on
+ * CI, so a coverage run allows 512 KiB. Every other run keeps 128 KiB, and both are far below what
+ * the check is for (9.9 MB of uncharged workspace). */
+const READ_ALLOWANCE = (process.env.MINNOW_COVERAGE_RUN === "1" ? 512 : 128) * 1024;
 
 /** The smallest whole-MiB cap whose ordinary capacity holds `bytes`. */
 const fitCap = (bytes: number) => {

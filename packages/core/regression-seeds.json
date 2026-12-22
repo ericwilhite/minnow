@@ -27,7 +27,8 @@
     "B8 rekey-history seeds 8806/8807 preserve the catalog identity boundary: an old table rekey pending during DROP/CREATE of its SQL name must reset without stale notices.",
     "B8 cleanup-fence seeds 8812/8813 force asynchronous result cleanup after producer completion; owner close must wait before releasing its lifetime.",
     "B8 rejected-delivery seeds8826/8827 preserve a decoder rejection before snapshot installation: resource credit may return, but the last accepted result/rekey watermark must not advance.",
-    "Interaction simulator over next/ seeds 5-12 of base, constraints, schema changes and full text once failed on read-queues-behind-own-write: a read on a session queued behind that session's own write waiting for the writer turn."
+    "Interaction simulator over next/ seeds 5-12 of base, constraints, schema changes and full text once failed on read-queues-behind-own-write: a read on a session queued behind that session's own write waiting for the writer turn.",
+    "Next-write merge seeds 203 and 204 preserve compaction flushing a table beside a scheduled flush of the same frozen memtable: 204 failed on CI (oldest Node 3/7) with an ExtentSinkError, 203 wrote every index entry of the memtable twice. The ordering is forced in compaction-flush-race.test.ts. Seeds 920005 and 920015 preserve compact() cutting into a sorted run of more than 16 pieces, which it then rewrote on every pass without ever finishing."
   ],
   "suites": {
     "next-execution-retirement": [8850, 8851],
@@ -53,6 +54,7 @@
     "fts-oracle": [],
     "live-differential": [213708905],
     "next-compaction-generated": [83, 7919],
+    "next-write-merges": [203, 204, 920005, 920015],
     "next-write-extent-deltas": [701, 704],
     "live-correctness": [],
     "key-forwards": [],
