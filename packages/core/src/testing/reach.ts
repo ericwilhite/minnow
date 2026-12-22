@@ -5855,6 +5855,7 @@ export const JSON_AGGREGATE_REACH = [
   "unique object keys",
   "exact text",
   "UTF8 key order",
+  "scalar subquery value",
 ] as const;
 
 export const JSON_AGGREGATE_CAP_REACH = [
@@ -5922,6 +5923,7 @@ export const JSON_RECORD_REACH = [
   "absent outer row",
   "aggregate record separators",
   "exact PG text",
+  "scalar subquery value",
 ] as const;
 
 export const JSON_BLOB_LIFETIME_REACH = [

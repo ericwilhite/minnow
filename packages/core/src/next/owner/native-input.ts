@@ -9,10 +9,10 @@ import { bigintBytes, stringBytes } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { compileModificationInput } from "../exec/plan.js";
 import { NativeParameterBinding } from "../exec/native-parameters.js";
-import { loanedResults, QueryRuntime, type Program, type ProgramSink } from "../exec/run.js";
+import { QueryRuntime, type Program, type ProgramSink } from "../exec/run.js";
 import { sizingSettled } from "../page/read-bounds.js";
 import type { ImageCaptureContext } from "./registry-images.js";
-import { DeferredGrant } from "../exec/deferred-grant.js";
+import { DeferredGrant, deferredResultAllocator } from "../exec/deferred-grant.js";
 import {
   NumericOutOfRangeError,
   PlanStaleError,
@@ -200,7 +200,7 @@ export class NativeInputProgram {
           binding,
         );
         runtime.nativeInputTargets = request.targets ?? null;
-        runtime.resultAllocator(loanedResults(deferred, request.signal));
+        runtime.resultAllocator(deferredResultAllocator(deferred, request.signal));
         runtime.enablePhases();
         runtime.atomicResult(deferred, 0);
         await input(runtime, target);

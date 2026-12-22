@@ -173,6 +173,9 @@ for the semver and stored-format compatibility policy.
     close to 9,007,199,254,740,991.
   - `SELECT *` over a `NATURAL JOIN` lists the shared columns in the first table's order, so
     `INSERT INTO ... SELECT *` stores each value in the right column.
+  - A subquery that returns one value and does not use the outer query, such as
+    `SELECT (SELECT string_agg(name, ',') FROM customers)`, can now build text or JSON. Before, it
+    failed with an internal error.
   - Extremely deep or large SQL is refused with an error instead of exhausting the engine.
 - **PostgreSQL compatibility notes (`@minnowdb/core`).** The notes in `sql-feature-matrix.json`, shown
   on the [compatibility page](/docs/sql/feature-matrix), described 0.x in about 55 places, such as

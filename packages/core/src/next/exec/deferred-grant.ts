@@ -1,6 +1,7 @@
 import { ReservedGrant } from "./admission.js";
 /** The result sink has no buffers before the plan's atomic whole-minimum admission. */
 import { GrantClosedError, type Grant, type Loan } from "../memory/governor.js";
+import { ResultBuffers, type ResultAllocator } from "./result-buffer.js";
 
 export class DeferredGrant implements Grant {
   readonly spillable = true;
@@ -85,4 +86,21 @@ export class DeferredGrant implements Grant {
     this.#target = null;
     this.#onClose = null;
   }
+}
+
+/** The result recipe of a runtime without a result sink (a modification's input, a scalar
+ * subquery): each owned value borrows its room from the lane admitted for delivering it. */
+export function deferredResultAllocator(
+  deferred: DeferredGrant,
+  signal?: AbortSignal,
+): ResultAllocator {
+  return async (bytes) => {
+    const loan = await deferred.borrow(bytes, signal);
+    try {
+      return new ResultBuffers(deferred, bytes, () => loan.repay());
+    } catch (error) {
+      loan.repay();
+      throw error;
+    }
+  };
 }
