@@ -24,7 +24,8 @@ console, and browser benchmarks.
 
 - **PostgreSQL-style SQL.** Joins, CTEs, window functions, grouping sets, upserts, `RETURNING`,
   triggers, stored generated columns, full-text search (`MATCH` / `BM25`), exact `NUMERIC`,
-  `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, `BYTEA`, sequences, and savepoints. See the
+  `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, `BYTEA` (through the schema DSL), sequences, and
+  savepoints. See the
   [PostgreSQL compatibility matrix](https://minnowdb.com/docs/sql/feature-matrix/).
 - **Fast local analytics & point lookups.** Columnar compressed storage reads only the columns a
   query uses, skips non-matching segments, and accelerates selective filters and sorts with
