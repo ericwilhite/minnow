@@ -36,7 +36,15 @@ for (const seed of seedsFor("next-write-column-borrow", [0xb3d1]))
           const result = JSON.parse(
             execFileSync(
               process.execPath,
-              ["--expose-gc", "scripts/write-column-lifetime-probe.mts", JSON.stringify(histories)],
+              [
+                "--expose-gc",
+                // V8's background compiler holds the arguments of the call it is optimizing until
+                // its job ends, collections included: Node 22 showed a null bitmap still alive in
+                // about 3% of runs, gone at the next look. The same code is optimized in place.
+                "--no-concurrent-recompilation",
+                "scripts/write-column-lifetime-probe.mts",
+                JSON.stringify(histories),
+              ],
               {
                 encoding: "utf8",
                 timeout: 60000,
