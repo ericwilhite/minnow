@@ -1,11 +1,16 @@
 import type { EntityDefinition } from "../../apps/site/bench/benchmark.ts";
 
+/** The generated strings that hold a JSON document. */
+const JSON_COLUMNS: readonly string[] = ["documents.data"];
+
 /** Shared by the timed loaders and PostgreSQL reference. Published 0.x uses logical types. */
 export function starTypes(
   entity: EntityDefinition,
   scale: number,
 ): Array<{ duckdb: string; sqlite: string; next: string }> {
   return entity.columns.map((column) => {
+    if (JSON_COLUMNS.includes(`${entity.name}.${column.name}`))
+      return { duckdb: "VARCHAR", sqlite: "TEXT", next: "JSONB" };
     if (column.type === "string") return { duckdb: "VARCHAR", sqlite: "TEXT", next: "TEXT" };
     if (column.type === "boolean") return { duckdb: "BOOLEAN", sqlite: "INTEGER", next: "BOOLEAN" };
     if (column.type === "datetime")

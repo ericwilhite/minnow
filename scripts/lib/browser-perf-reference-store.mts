@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
+  SMOKE_DATASETS,
   analyticsCells,
   analyticsDataset,
   principalRows,
@@ -12,7 +13,6 @@ import {
 } from "../browser-perf/catalogue.ts";
 import type { PostgresField, PostgresRow } from "../browser-perf/postgres-reference.mts";
 
-export const REFERENCE_DATASETS = ["S01", "W50K"] as const;
 export const REFERENCE_PG_VERSION = "180003";
 
 /** Qualify only the unfiltered full projection whose values the wide generator can prove. */
@@ -40,8 +40,7 @@ const sourceHash = (paths: readonly string[]): string =>
   hash(paths.map((file) => fileHash(fileURLToPath(new URL(`../../${file}`, import.meta.url)))));
 
 export function referenceQueries(id: string): Map<string, { sql: string; ordered: boolean }> {
-  if (!REFERENCE_DATASETS.some((name) => name === id))
-    throw new Error(`${id}: no qualified PostgreSQL reference`);
+  if (!SMOKE_DATASETS.includes(id)) throw new Error(`${id}: no qualified PostgreSQL reference`);
   const dataset = analyticsDataset(id);
   return new Map(
     analyticsCells(dataset).map(({ query }) => [
@@ -57,6 +56,7 @@ export function referenceKey(id: string): string {
     "apps/site/bench/benchmark.ts",
     "scripts/browser-perf/catalogue.ts",
     "scripts/browser-perf/dataset-counts.ts",
+    "scripts/browser-perf/entities.ts",
     "scripts/browser-perf/page/canonical.ts",
     "scripts/browser-perf/star-types.ts",
     "scripts/browser-perf/page/wide-data.ts",

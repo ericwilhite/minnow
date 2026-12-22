@@ -45,8 +45,12 @@ try {
               const open = await page.call("open", { engine, db: id, fresh: true }, 120_000);
               assert(open.ok, JSON.stringify(open));
               const load =
-                dataset.kind === "S"
-                  ? await page.call("loadStar", { scale: dataset.scale }, 600_000)
+                dataset.kind !== "W"
+                  ? await page.call(
+                      "loadStar",
+                      { kind: dataset.kind, scale: dataset.scale },
+                      600_000,
+                    )
                   : await page.call(
                       "loadWide",
                       { rows: dataset.rows, columns: dataset.columns },

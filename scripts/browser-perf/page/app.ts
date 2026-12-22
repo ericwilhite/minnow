@@ -17,8 +17,8 @@ import * as duckdb from "@duckdb/duckdb-wasm";
 import { MinnowDatabaseClient } from "../../../packages/core/dist/engine/client.js";
 import { deleteOpfsDatabase } from "../../../packages/core/dist/storage/opfs/index.js";
 import * as arrow from "apache-arrow";
-import { commerceEntities, generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
-import { STAR_TABLES, type EngineId, type MinnowVariant } from "../catalogue.ts";
+import { generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
+import { type EngineId, type MinnowVariant } from "../catalogue.ts";
 import type {
   LoadResult,
   MeasuredSample,
@@ -32,6 +32,7 @@ import type {
   QueryResult,
   SqlitePragmaSet,
 } from "../protocol.ts";
+import { datasetEntities } from "../entities.ts";
 import { starTypes } from "../star-types.ts";
 import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arrow.ts";
 import { decimalText, WrongResult, type ResultView } from "./canonical.ts";
@@ -818,11 +819,11 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
 }
 
 // ------------------------------------------------------------------------------------------------
-// Loading the star schema (the site bench's commerce generator)
+// Loading the star schema (the site bench's commerce generator) or the text table
 
-async function loadStar(input: { scale: number }): Promise<LoadResult> {
+async function loadStar(input: { kind: "S" | "T"; scale: number }): Promise<LoadResult> {
   const target = engine();
-  const entities = commerceEntities.filter((entity) => STAR_TABLES.includes(entity.name));
+  const entities = datasetEntities(input.kind);
   const timings = { genMs: 0, convertMs: 0, engineMs: 0 };
   const rowsByTable: Record<string, number> = {};
   const started = performance.now();

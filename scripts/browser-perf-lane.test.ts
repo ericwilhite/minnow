@@ -1,15 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { commerceEntities } from "../apps/site/bench/benchmark.ts";
 import {
   ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
   sqlFor,
-  STAR_TABLES,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
 import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
+import { datasetEntities } from "./browser-perf/entities.ts";
 import { canonicalValue } from "./browser-perf/page/canonical.ts";
 import { dimensionTables, wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
@@ -454,9 +453,7 @@ describe("browser lane datasets", () => {
               ...Object.fromEntries(dimensionTables().map(({ name, rows }) => [name, rows.length])),
             }
           : Object.fromEntries(
-              commerceEntities
-                .filter(({ name }) => STAR_TABLES.includes(name))
-                .map(({ name, rows }) => [name, rows(dataset.scale)]),
+              datasetEntities(dataset.kind).map(({ name, rows }) => [name, rows(dataset.scale)]),
             );
       expect(DATASET_COUNTS[dataset.id], dataset.id).toEqual(population);
     }
@@ -475,7 +472,7 @@ describe("browser lane datasets", () => {
     expect(fk && Number(wideValue(fk, 7, 100))).toBeLessThanOrEqual(100);
   });
 
-  it("puts the spill shapes only on 1M-row tables, under both caps", () => {
+  it("puts the wide spill shapes only on 1M-row tables, under both caps", () => {
     const w1m = analyticsCells(analyticsDataset("W1M")).map((c) => c.id);
     expect(w1m).toContain("W1M/spill_group_1m@64MiB");
     expect(w1m).toContain("W1M/spill_sort_wide_text@256MiB");
@@ -484,6 +481,16 @@ describe("browser lane datasets", () => {
       false,
     );
     expect(new Set(w1m).size).toBe(w1m.length);
+    // The long texts are enough to spill on their own, under one smaller cap.
+    expect(
+      analyticsCells(analyticsDataset("T5K")).flatMap(({ id, budget }) => budget && id),
+    ).toEqual(
+      expect.arrayContaining([
+        "T5K/spill_text_group@32MiB",
+        "T5K/spill_text_distinct@32MiB",
+        "T5K/spill_text_sort@32MiB",
+      ]),
+    );
   });
 
   it("substitutes row-relative offsets", () => {

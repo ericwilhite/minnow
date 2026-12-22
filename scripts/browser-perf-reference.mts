@@ -37,7 +37,7 @@ if (
   (mode !== undefined && mode !== "--verify") ||
   process.argv.length > 5
 )
-  throw new Error("Usage: browser-perf-reference <S01|W50K> <directory [--verify]|--key>");
+  throw new Error("Usage: browser-perf-reference <S01|W50K|T5K> <directory [--verify]|--key>");
 
 if (mode === "--verify") openReferenceStore(output, id).close();
 else if (output === "--key") console.log(referenceKey(id));

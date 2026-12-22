@@ -2122,6 +2122,30 @@
           "coldMs": 326,
           "warmMs": 32.8
         },
+        "T5K/concat_group_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/concat_order_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/concat_select": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/json_key_group_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/json_key_select": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_distinct@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_group@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_sort@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
         "W50K/agg_3dims_20aggs": {
           "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
         },
@@ -2388,6 +2412,30 @@
           "workload": "e6ddc8c3f19a0fd08302b5d0b89c8e84c3b8652877b0022aaefdea7c996963a3",
           "coldMs": 358,
           "warmMs": 33.6
+        },
+        "T5K/concat_group_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/concat_order_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/concat_select": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/json_key_group_by": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/json_key_select": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_distinct@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_group@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
+        },
+        "T5K/spill_text_sort@32MiB": {
+          "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
         },
         "W50K/agg_3dims_20aggs": {
           "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."

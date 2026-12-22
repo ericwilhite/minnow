@@ -35,7 +35,7 @@ on:
         type: choice
         options: [all, legacy, next-opfs, next-idb]
       scale:
-        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (rebuild-only: W50K, S01), or all"
+        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (rebuild-only: W50K, S01, T5K), or all"
         default: default
         type: choice
         options: [default, large, smoke, all]
@@ -64,7 +64,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        scale: [S01, W50K]
+        scale: [S01, W50K, T5K]
     steps:
       - uses: actions/checkout@v5
       - name: Measure hosted reference scratch capacity
@@ -174,7 +174,7 @@ jobs:
           MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && inputs.measure_margin || false }}
         run: |
           SMOKE=false
-          if [[ "$SCALE" == smoke ]]; then SMOKE=true SCALE=W50K,S01; fi
+          if [[ "$SCALE" == smoke ]]; then SMOKE=true SCALE=W50K,S01,T5K; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
           if [[ "$MEASURE_MARGIN" == true ]]; then
             args+=(--measure-margin)

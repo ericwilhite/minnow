@@ -45,7 +45,16 @@ export interface StarDataset {
   readonly large: boolean;
 }
 
-export type AnalyticsDataset = WideDataset | StarDataset;
+/** One small table of names, JSON documents and 1 KiB texts (`documents` in `entities.ts`). */
+export interface TextDataset {
+  readonly id: string;
+  readonly kind: "T";
+  /** Rows in the table. */
+  readonly scale: number;
+  readonly large: false;
+}
+
+export type AnalyticsDataset = WideDataset | StarDataset | TextDataset;
 
 export const ANALYTICS_DATASETS: readonly AnalyticsDataset[] = [
   { id: "W1M", kind: "W", columns: 200, rows: 1_000_000, large: false },
@@ -53,12 +62,13 @@ export const ANALYTICS_DATASETS: readonly AnalyticsDataset[] = [
   { id: "S1", kind: "S", scale: 333, large: false },
   { id: "W5M", kind: "W", columns: 200, rows: 5_000_000, large: true },
   { id: "S5", kind: "S", scale: 1_667, large: true },
-  // Tiny copies of the same shapes, for checking the lane's mechanics in seconds. Never in a
-  // default or large run; ask for them by name with `--scale=W50K,S01`.
+  // Small datasets for the nightly 1.0 lanes: tiny copies of the same shapes, and the text and
+  // JSON shapes. Never in a default or large run; ask for them with `--scale=W50K,S01,T5K`.
   { id: "W50K", kind: "W", columns: 200, rows: 50_000, large: false },
   { id: "S01", kind: "S", scale: 10, large: false },
+  { id: "T5K", kind: "T", scale: 5_000, large: false },
 ];
-export const SMOKE_DATASETS: readonly string[] = ["W50K", "S01"];
+export const SMOKE_DATASETS: readonly string[] = ["W50K", "S01", "T5K"];
 
 /** SQLite is optional on the analytics suite, and only where it finishes in reasonable time. */
 export const SQLITE_ANALYTICS_DATASETS: readonly string[] = ["W1M", "S1", "W50K", "S01"];
@@ -78,12 +88,21 @@ export function principalRows(dataset: AnalyticsDataset): number {
   return dataset.kind === "W" ? dataset.rows : 0;
 }
 
+/** The table a reopen reports the row count of. */
+export const PRINCIPAL_TABLES: Readonly<Record<AnalyticsDataset["kind"], string>> = {
+  W: "events_wide",
+  S: "order_items",
+  T: "documents",
+};
+
 export interface AnalyticsQuery {
   readonly id: string;
-  readonly family: "scan" | "agg" | "join" | "win" | "sort" | "spill" | "star";
+  readonly family: "scan" | "agg" | "join" | "win" | "sort" | "spill" | "star" | "text";
   readonly sql: string;
   /** SQLite dialect override. */
   readonly sqlite?: string;
+  /** DuckDB override. */
+  readonly duckdb?: string;
   /** Results have a top-level ORDER BY. The rebuild checks row multiplicity and each reply's order. */
   readonly ordered?: boolean;
   /** `export` drains the cursor and verifies every streamed value. */
@@ -394,6 +413,70 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
   },
 ];
 
+// DuckDB-Wasm downloads its JSON extension on first use; the lane must not need the network.
+const DUCKDB_CITY = `regexp_extract(data, '"city":"([^"]*)"', 1)`;
+
+/**
+ * Everyday text work the wide and star shapes never touched: joining strings, reading a JSON key,
+ * and grouping, deduplicating and sorting long texts that do not fit in memory. All of them were
+ * once far slower than they should be, and no cell noticed.
+ */
+export const TEXT_QUERIES: readonly AnalyticsQuery[] = [
+  {
+    id: "concat_select",
+    family: "text",
+    sql: "SELECT id, first_name || ' ' || last_name AS name FROM documents",
+  },
+  {
+    id: "concat_order_by",
+    family: "text",
+    ordered: true,
+    sql: "SELECT id, first_name || ' ' || last_name AS name FROM documents ORDER BY first_name || ' ' || last_name, id",
+  },
+  {
+    id: "concat_group_by",
+    family: "text",
+    ordered: true,
+    sql: "SELECT first_name || ' ' || last_name AS name, COUNT(*) AS n FROM documents GROUP BY first_name || ' ' || last_name ORDER BY name",
+  },
+  {
+    id: "json_key_select",
+    family: "text",
+    sql: "SELECT id, data->>'city' AS city FROM documents",
+    duckdb: `SELECT id, ${DUCKDB_CITY} AS city FROM documents`,
+  },
+  {
+    id: "json_key_group_by",
+    family: "text",
+    ordered: true,
+    sql: "SELECT data->>'city' AS city, COUNT(*) AS n FROM documents GROUP BY data->>'city' ORDER BY city",
+    duckdb: `SELECT ${DUCKDB_CITY} AS city, COUNT(*) AS n FROM documents GROUP BY 1 ORDER BY city`,
+  },
+  {
+    id: "spill_text_group",
+    family: "spill",
+    ordered: true,
+    sql: "SELECT body, COUNT(*) AS n FROM documents GROUP BY body ORDER BY n DESC, body LIMIT 100",
+  },
+  {
+    id: "spill_text_distinct",
+    family: "spill",
+    sql: "SELECT COUNT(*) AS n FROM (SELECT DISTINCT body FROM documents) t",
+  },
+  {
+    id: "spill_text_sort",
+    family: "spill",
+    ordered: true,
+    sql: "SELECT id, body FROM documents ORDER BY body, id",
+  },
+];
+
+const QUERIES: Readonly<Record<AnalyticsDataset["kind"], readonly AnalyticsQuery[]>> = {
+  W: WIDE_QUERIES,
+  S: STAR_QUERIES,
+  T: TEXT_QUERIES,
+};
+
 /** The star-schema tables the queries above read. q12, q13 and q16's tables are not loaded. */
 export const STAR_TABLES: readonly string[] = [
   "regions",
@@ -418,9 +501,15 @@ export const SPILL_BUDGETS: ReadonlyArray<{ readonly label: string; readonly byt
 ];
 /** The spill shapes measure 1M-row work; on the smaller tables they would not spill. */
 export const SPILL_DATASETS: readonly string[] = ["W1M", "W5M", "W50K"];
+/** 5 MB of texts spill under the smallest round cap a 1.0 database can write with. */
+export const TEXT_SPILL_BUDGETS: typeof SPILL_BUDGETS = [
+  { label: "32MiB", bytes: 32 * 1024 * 1024 },
+];
 
 export function sqlFor(query: AnalyticsQuery, engine: EngineId, rows: number): string {
-  const text = (engine === "sqlite" ? query.sqlite : undefined) ?? query.sql;
+  const dialect =
+    engine === "sqlite" ? query.sqlite : engine === "duckdb" ? query.duckdb : undefined;
+  const text = dialect ?? query.sql;
   return text
     .replaceAll("${R50}", String(Math.floor(rows * 0.5)))
     .replaceAll("${R50+99}", String(Math.floor(rows * 0.5) + 99))
@@ -439,14 +528,14 @@ export interface AnalyticsCell {
 
 export function analyticsCells(dataset: AnalyticsDataset): AnalyticsCell[] {
   const cells: AnalyticsCell[] = [];
-  const queries = dataset.kind === "W" ? WIDE_QUERIES : STAR_QUERIES;
-  for (const query of queries) {
+  const text = dataset.kind === "T";
+  for (const query of QUERIES[dataset.kind]) {
     if (query.family !== "spill") {
       cells.push({ id: `${dataset.id}/${query.id}`, dataset, query });
       continue;
     }
-    if (!SPILL_DATASETS.includes(dataset.id)) continue;
-    for (const budget of SPILL_BUDGETS) {
+    if (!text && !SPILL_DATASETS.includes(dataset.id)) continue;
+    for (const budget of text ? TEXT_SPILL_BUDGETS : SPILL_BUDGETS) {
       cells.push({ id: `${dataset.id}/${query.id}@${budget.label}`, dataset, query, budget });
     }
   }

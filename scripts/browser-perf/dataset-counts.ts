@@ -20,6 +20,7 @@ export const DATASET_COUNTS: Readonly<Record<string, Readonly<Record<string, num
     payment_transactions: 20_000,
     returns: 1_000,
   },
+  T5K: { documents: 5_000 },
   S1: {
     regions: 5_328,
     customers: 66_600,

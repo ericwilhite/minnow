@@ -14,6 +14,7 @@ import {
   POINT_ROWS,
   POINT_UUID_ROWS,
   analyticsCells,
+  PRINCIPAL_TABLES,
   principalRows,
   sqlFor,
   type AnalyticsCell,
@@ -313,7 +314,7 @@ async function reopenAndCount(
 ): Promise<ReopenCheck> {
   const counts = DATASET_COUNTS[dataset.id];
   if (counts === undefined) throw new Error(`Missing row count manifest for ${dataset.id}`);
-  const expected = counts[dataset.kind === "W" ? "events_wide" : "order_items"];
+  const expected = counts[PRINCIPAL_TABLES[dataset.kind]];
   if (expected === undefined) throw new Error(`Missing principal count for ${dataset.id}`);
   const page = await ctx.browser.openPage();
   try {
@@ -437,13 +438,17 @@ async function ensureLoaded(
     p.resetPeak();
     const cpu0 = p.cpu();
     const loadTimeout =
-      (dataset.kind === "W" ? dataset.rows * dataset.columns * 0.02 : dataset.scale * 600) +
-      600_000;
+      600_000 +
+      (dataset.kind === "W"
+        ? dataset.rows * dataset.columns * 0.02
+        : dataset.kind === "S"
+          ? dataset.scale * 600
+          : 0);
     const loaded = await attempt(
       () =>
         dataset.kind === "W"
           ? page.call("loadWide", { columns: dataset.columns, rows: dataset.rows }, loadTimeout)
-          : page.call("loadStar", { scale: dataset.scale }, loadTimeout),
+          : page.call("loadStar", { kind: dataset.kind, scale: dataset.scale }, loadTimeout),
       "load",
     );
     const cpu1 = p.cpu();

@@ -16,8 +16,8 @@
  *   --scale=default|large|all|<ids> analytics datasets; default W1M,W500,S1; large W5M,S5
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
  *   --with-sqlite                   add SQLite-Wasm to legacy analytics (W1M, S1, W50K, S01)
- *   --with-competitors              add SQLite-Wasm and PGlite to rebuild analytics (W50K, S01);
- *                                   timed and answer-checked, excluded from baseline verdicts
+ *   --with-competitors              add SQLite-Wasm and PGlite to rebuild analytics (W50K, S01,
+ *                                   T5K); *                                   timed and answer-checked, excluded from baseline verdicts
  *   --warm=<n>                      warm runs per cell (default and minimum 5)
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
@@ -45,6 +45,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   NEXT_MEMORY_LIMIT_BYTES,
+  SMOKE_DATASETS,
   SQLITE_ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
@@ -137,13 +138,11 @@ const bufferRefusal = new RegExp(
 );
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
-  flag("with-competitors") && COMPETITOR_DATASETS.includes(dataset.id)
+  flag("with-competitors") && SMOKE_DATASETS.includes(dataset.id)
     ? ["minnow", "duckdb", "sqlite", "pglite"]
     : flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
       ? ["minnow", "duckdb", "sqlite"]
       : ["minnow", "duckdb"];
-/** The scales with a PostgreSQL reference, so every competitor's answer can be checked. */
-const COMPETITOR_DATASETS: readonly string[] = ["W50K", "S01"];
 const POINT_ENGINES: EngineId[] = ["minnow", "sqlite"];
 
 // ------------------------------------------------------------------------------------------------
