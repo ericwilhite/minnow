@@ -149,11 +149,12 @@ import type {
   StatementPlanner,
   PlannerContext,
 } from "./planner.js";
-import type {
-  TransactionState,
-  WireColumnMeta,
-  WireUpsertConflictWhere,
-  WireValue,
+import {
+  DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+  type TransactionState,
+  type WireColumnMeta,
+  type WireUpsertConflictWhere,
+  type WireValue,
 } from "./protocol.js";
 
 export interface ComposeOptions {
@@ -260,7 +261,7 @@ function oneTextRow(column: WireColumnMeta, value: string): ResultStream {
  * first): it forwards to the execution's stream once attached.
  */
 export class DeferredStream implements ResultStream {
-  readonly columns: readonly OutputColumn[];
+  columns: readonly OutputColumn[];
   #target: ResultStream | null = null;
   #failure: unknown = null;
   #failed = false;
@@ -271,6 +272,11 @@ export class DeferredStream implements ResultStream {
 
   constructor(columns: readonly OutputColumn[]) {
     this.columns = columns;
+  }
+
+  /** Updates column metadata when an autocommit statement re-lowers against a newer catalog. */
+  setColumns(columns: readonly OutputColumn[]): void {
+    if (this.#target === null) this.columns = columns;
   }
 
   /** Attaches the stream once; later calls are ignored. */
@@ -936,6 +942,18 @@ class ComposedEngine implements CatalogOwnerEngine {
           return report;
         });
     }
+    if (op === "compact") {
+      if (args.length > 1) return Promise.reject(new TypeError("Invalid compact arguments"));
+      const rawTable = args[0] ?? null;
+      if (rawTable !== null && typeof rawTable !== "string")
+        return Promise.reject(new TypeError("Invalid compact arguments"));
+      if (this.#options.writePath.compact === undefined)
+        return Promise.reject(new TypeError("Compaction is unavailable on this write path"));
+      return this.#options.writePath.compact({
+        ...(rawTable === null ? {} : { tableName: rawTable }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+      });
+    }
     if (op === "migrate") {
       if (args.length !== 5) return Promise.reject(new TypeError("Invalid migrate arguments"));
       const [schemaJson, rawLiterals, allowDestructive, schemaOwnsDatabase, expectedVersion] = args;
@@ -1043,6 +1061,8 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
 
 /** A `Run` whose `reachedCommit` the composition sets as it crosses the boundary. */
 interface MutableRun extends Run {
+  columns?: readonly WireColumnMeta[];
+  catalogVersion?: number;
   done: Promise<RunOutcome>;
   cleaned?: Promise<void> | undefined;
   reachedCommit: boolean;
@@ -1052,10 +1072,12 @@ function makeRun(
   results: ResultStream,
   commits: boolean,
   columns?: readonly WireColumnMeta[],
+  catalogVersion?: number,
 ): MutableRun {
   return {
     results,
     ...(columns === undefined ? {} : { columns }),
+    ...(catalogVersion === undefined ? {} : { catalogVersion }),
     done: Promise.resolve({ command: "", rowCount: null, counts: null, lsn: null }),
     reachedCommit: false,
     commits,
@@ -1177,10 +1199,17 @@ class ComposedSession implements EngineSession {
 
   /** Plans only: a statement takes the snapshot when it runs (`#guard`, `statementFailed`). */
   plan(text: string): PlannedStatement {
-    const catalog = this.#catalog();
+    return this.#planAt(text, this.#catalog());
+  }
+
+  #planAt(text: string, catalog: CatalogView): PlannedStatement {
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
-    if (this.#tx === null || catalog.version === this.#writePath().catalog.version)
+    if (
+      this.#tx === null ||
+      catalog !== this.#tx.catalog ||
+      catalog.version === this.#writePath().catalog.version
+    )
       return this.#engine.plan(text, catalog);
     const cache = (this.#privatePlans ??= this.#engine.privatePlans());
     const cached = cache.get(text);
@@ -1353,7 +1382,9 @@ class ComposedSession implements EngineSession {
         (lowered.action === "rollbackTo" && this.#state === "failed"));
     if (this.#state === "failed" && !ends) return new InFailedTransactionError();
     if (this.#state === "timedOut" && !ends)
-      return new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0);
+      return new TransactionIdleTimeoutError(
+        this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+      );
     // The planned kind decides, as PostgreSQL's does: a query or data statement takes the
     // snapshot at its analysis (`analyze_requires_snapshot`), a schema change when it runs
     // (`PlannedStmtRequiresSnapshot`, utility.c); transaction control, SET, RESET and SHOW take
@@ -1417,6 +1448,12 @@ class ComposedSession implements EngineSession {
     const releasePin = () => {
       if (!inReadOnly) pin.release();
     };
+    // If a concurrent DDL commit advanced the in-memory catalog ahead of the pinned durable
+    // snapshot, fall back to `#query` which re-lowers against `pin.catalog`.
+    if (pin.catalog.version !== lowered.plan.catalogVersion) {
+      releasePin();
+      return null;
+    }
     let execution: Execution;
     try {
       execution = this.#execute(
@@ -1490,6 +1527,12 @@ class ComposedSession implements EngineSession {
     done.catch(() => undefined);
     return {
       results: run.results,
+      get columns() {
+        return run.columns;
+      },
+      get catalogVersion() {
+        return run.catalogVersion;
+      },
       done,
       get cleaned() {
         return run.cleaned;
@@ -1510,9 +1553,25 @@ class ComposedSession implements EngineSession {
       this.#hasWrites = true;
     switch (lowered.kind) {
       case "query":
-        return this.#query(lowered, boundParameters(statement, params), context);
+        return this.#query(lowered, boundParameters(statement, params), context, (catalog) => {
+          const fresh = this.#relowerStatement(statement.text, catalog);
+          if (fresh.lowered.kind !== "query")
+            throw new PlanningError("Statement kind changed after catalog update", "0A000");
+          return { lowered: fresh.lowered, params: boundParameters(fresh, params) };
+        });
       case "modify":
-        return this.#modify(lowered, boundParameters(statement, params), context);
+        return this.#modify(
+          lowered,
+          boundParameters(statement, params),
+          context,
+          undefined,
+          (catalog) => {
+            const fresh = this.#relowerStatement(statement.text, catalog);
+            if (fresh.lowered.kind !== "modify")
+              throw new PlanningError("Statement kind changed after catalog update", "0A000");
+            return { lowered: fresh.lowered, params: boundParameters(fresh, params) };
+          },
+        );
       case "ddl":
         return this.#ddl(lowered, context);
       case "transactionControl":
@@ -1540,10 +1599,18 @@ class ComposedSession implements EngineSession {
     }
   }
 
+  #relowerStatement(text: string, catalog: CatalogView): PlannedStatement {
+    return this.#planAt(text, catalog);
+  }
+
   #query(
     lowered: Extract<LoweredStatement, { kind: "query" }>,
     params: readonly WireValue[],
     context: RunContext,
+    relower?: (catalog: CatalogView) => {
+      readonly lowered: Extract<LoweredStatement, { kind: "query" }>;
+      readonly params: readonly WireValue[];
+    },
   ): Run {
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
@@ -1553,11 +1620,17 @@ class ComposedSession implements EngineSession {
         signal: context.signal,
       });
       let execution: Execution;
+      let activeLowered = lowered;
       try {
+        const active =
+          relower !== undefined && statement.view.catalog.version !== lowered.plan.catalogVersion
+            ? relower(statement.view.catalog)
+            : { lowered, params };
+        activeLowered = active.lowered;
         // It holds the writer turn: the writer's holdings stay while it waits.
         execution = this.#execute(
-          lowered.plan,
-          params,
+          active.lowered.plan,
+          active.params,
           context,
           {
             snapshot: statement.view,
@@ -1574,7 +1647,12 @@ class ComposedSession implements EngineSession {
       const done = execution.executed.then(
         async (summary) => {
           await statement.end();
-          return { command: lowered.command, rowCount: summary.rowCount, counts: null, lsn: null };
+          return {
+            command: activeLowered.command,
+            rowCount: summary.rowCount,
+            counts: null,
+            lsn: null,
+          };
         },
         async (error: unknown) => {
           if (context.closedEarly?.() === true) {
@@ -1586,7 +1664,7 @@ class ComposedSession implements EngineSession {
               statement.rollback();
               throw error;
             }
-            return closedEarlyOutcome(lowered.command);
+            return closedEarlyOutcome(activeLowered.command);
           }
           statement.rollback();
           throw error;
@@ -1594,6 +1672,8 @@ class ComposedSession implements EngineSession {
       );
       return {
         results: execution.results,
+        columns: activeLowered.columns,
+        catalogVersion: activeLowered.plan.catalogVersion,
         get cleaned() {
           return execution.settled?.() ?? execution.delivered;
         },
@@ -1608,10 +1688,16 @@ class ComposedSession implements EngineSession {
       if (!inReadOnly) pin.release();
     };
     let execution: Execution;
+    let activeLowered = lowered;
     try {
+      const active =
+        relower !== undefined && pin.catalog.version !== lowered.plan.catalogVersion
+          ? relower(pin.catalog)
+          : { lowered, params };
+      activeLowered = active.lowered;
       execution = this.#execute(
-        lowered.plan,
-        params,
+        active.lowered.plan,
+        active.params,
         context,
         { snapshot: pin, statement: null },
         "atExecuted",
@@ -1624,16 +1710,18 @@ class ComposedSession implements EngineSession {
     const done = execution.executed
       .then(
         (summary) => ({
-          command: lowered.command,
+          command: activeLowered.command,
           rowCount: summary.rowCount,
           counts: null,
           lsn: null,
         }),
-        (error: unknown) => closedEarlyOr(error, context, lowered.command),
+        (error: unknown) => closedEarlyOr(error, context, activeLowered.command),
       )
       .finally(releasePin);
     return {
       results: execution.results,
+      columns: activeLowered.columns,
+      catalogVersion: activeLowered.plan.catalogVersion,
       get cleaned() {
         return execution.settled?.() ?? execution.delivered;
       },
@@ -1648,21 +1736,37 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     batchInput?: BatchInput,
-    relower?: (catalog: CatalogView) => LoweredModify,
+    relower?: (catalog: CatalogView) => {
+      readonly lowered: LoweredModify;
+      readonly params: readonly WireValue[];
+    },
   ): Run {
-    const root = lowered.plan.root;
-    if (root.op === "modify" && nativeTriggerFiringEnabled()) {
-      const catalog = this.#tx?.catalog ?? this.#writePath().catalog;
-      if (!(root.kind === "merge" && this.#canUseMergeTriggerHooks(catalog, root))) {
-        const reach = statementRuleReach(catalog, root.tableId, root);
-        if (reach.triggers || reach.unsupportedReferentialActions)
-          return this.#nativeModify(lowered, params, context, batchInput, relower);
-      }
-    }
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
-      const openRoot = lowered.plan.root;
-      if (openRoot.op !== "modify") throw new TypeError("Missing modification root");
+      let active: LoweredModify;
+      let activeParams: readonly WireValue[];
+      let openRoot: Extract<PhysicalPlan["root"], { op: "modify" }>;
+      try {
+        const resolved =
+          relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
+            ? relower(tx.catalog)
+            : { lowered, params };
+        active = resolved.lowered;
+        activeParams = resolved.params;
+        if (active.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+        openRoot = active.plan.root;
+      } catch (error) {
+        this.#state = "failed";
+        return failedRun(error);
+      }
+      if (
+        nativeTriggerFiringEnabled() &&
+        !(openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot))
+      ) {
+        const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
+        if (reach.triggers || reach.unsupportedReferentialActions)
+          return this.#nativeModify(active, activeParams, context, batchInput);
+      }
       const writePath = this.#writePath();
       const canRetryClean =
         Object.values(this.#txCounts).every((n) => n === 0) &&
@@ -1691,8 +1795,8 @@ class ComposedSession implements EngineSession {
         }
         try {
           const execution = this.#execute(
-            lowered.plan,
-            params,
+            active.plan,
+            activeParams,
             context,
             { snapshot: null, statement, rowRules },
             "atExecuted",
@@ -1714,14 +1818,15 @@ class ComposedSession implements EngineSession {
         }
         const { execution, statement } = started;
         const done = execution.executed.then((summary) => {
-          const counts = countsOf(summary, lowered, statement.catalog);
+          const counts = countsOf(summary, active, statement.catalog);
           for (const [table, rows] of Object.entries(counts))
             this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-          return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
+          return { command: active.command, rowCount: summary.rowCount, counts, lsn: null };
         });
         return {
           results: execution.results,
-          columns: lowered.columns,
+          columns: active.columns,
+          catalogVersion: active.plan.catalogVersion,
           done: this.#abortOnFailure(done),
           get cleaned() {
             return execution.settled?.() ?? execution.delivered;
@@ -1733,7 +1838,7 @@ class ComposedSession implements EngineSession {
       // First statement of an explicit transaction while idle writer forecasts/memtables exist:
       // defer attaching results until `executed` succeeds so a pre-write 53200 can flush idle
       // writer state while keeping this transaction's writer slot and retry once cleanly.
-      const stream = new DeferredStream(toOutputColumns(lowered.columns));
+      const stream = new DeferredStream(toOutputColumns(active.columns));
       let retired: Promise<void> | undefined;
       const runDone = (async (): Promise<RunOutcome> => {
         for (let attempt = 0; ; attempt++) {
@@ -1747,10 +1852,10 @@ class ComposedSession implements EngineSession {
             stream.setCancelHook((reason) => execution.cancel(reason));
             const summary = await execution.executed;
             stream.attach(execution.results);
-            const counts = countsOf(summary, lowered, statement.catalog);
+            const counts = countsOf(summary, active, statement.catalog);
             for (const [table, rows] of Object.entries(counts))
               this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-            return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
+            return { command: active.command, rowCount: summary.rowCount, counts, lsn: null };
           } catch (error) {
             stream.setCancelHook(null);
             const touchedSequence =
@@ -1791,7 +1896,8 @@ class ComposedSession implements EngineSession {
       const tracked = this.#abortOnFailure(runDone);
       return {
         results: stream,
-        columns: lowered.columns,
+        columns: active.columns,
+        catalogVersion: active.plan.catalogVersion,
         done: tracked,
         get cleaned() {
           return tracked.then(
@@ -1806,10 +1912,12 @@ class ComposedSession implements EngineSession {
     return this.#autocommit(
       lowered.columns,
       (tx) => {
-        const active =
+        const resolved =
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
-            : lowered;
+            : { lowered, params };
+        const active = resolved.lowered;
+        const activeParams = resolved.params;
         const activeRoot = active.plan.root;
         if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
         if (
@@ -1819,7 +1927,9 @@ class ComposedSession implements EngineSession {
           const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
           if (reach.triggers || reach.unsupportedReferentialActions)
             return {
-              executed: this.#executeNativeOnTx(active, params, context, tx, batchInput),
+              executed: this.#executeNativeOnTx(active, activeParams, context, tx, batchInput),
+              columns: active.columns,
+              catalogVersion: active.plan.catalogVersion,
               acknowledge: () => undefined,
               abort: () => undefined,
             };
@@ -1845,7 +1955,7 @@ class ComposedSession implements EngineSession {
         try {
           execution = this.#execute(
             active.plan,
-            params,
+            activeParams,
             context,
             { snapshot: null, statement, rowRules },
             "atCommit",
@@ -1863,6 +1973,8 @@ class ComposedSession implements EngineSession {
             tables: active.writes,
           })),
           results: execution.results,
+          columns: active.columns,
+          catalogVersion: active.plan.catalogVersion,
           acknowledge: () => {
             execution.acknowledgeCommit();
           },
@@ -1929,24 +2041,36 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     batchInput?: BatchInput,
-    relower?: (catalog: CatalogView) => LoweredModify,
+    relower?: (catalog: CatalogView) => {
+      readonly lowered: LoweredModify;
+      readonly params: readonly WireValue[];
+    },
   ): Run {
-    const execute = async (tx: WriteTransaction) => {
-      const active =
-        relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
-          ? relower(tx.catalog)
-          : lowered;
-      return this.#executeNativeOnTx(active, params, context, tx, batchInput);
-    };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = execute(this.#tx).then(({ command, rowCount, counts }) => {
-        for (const [table, rows] of Object.entries(counts))
-          this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-        return { command, rowCount, counts, lsn: null };
-      });
+      const tx = this.#tx;
+      let active = lowered;
+      let activeParams = params;
+      try {
+        if (relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion) {
+          const resolved = relower(tx.catalog);
+          active = resolved.lowered;
+          activeParams = resolved.params;
+        }
+      } catch (error) {
+        this.#state = "failed";
+        return failedRun(error);
+      }
+      const done = this.#executeNativeOnTx(active, activeParams, context, tx, batchInput).then(
+        ({ command, rowCount, counts }) => {
+          for (const [table, rows] of Object.entries(counts))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          return { command, rowCount, counts, lsn: null };
+        },
+      );
       return {
         results: emptyStream(),
-        columns: lowered.columns,
+        columns: active.columns,
+        catalogVersion: active.plan.catalogVersion,
         done: this.#abortOnFailure(done),
         reachedCommit: false,
         commits: false,
@@ -1954,11 +2078,20 @@ class ComposedSession implements EngineSession {
     }
     return this.#autocommit(
       lowered.columns,
-      (tx) => ({
-        executed: execute(tx),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
+      (tx) => {
+        const resolved =
+          relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
+            ? relower(tx.catalog)
+            : { lowered, params };
+        const active = resolved.lowered;
+        return {
+          executed: this.#executeNativeOnTx(active, resolved.params, context, tx, batchInput),
+          columns: active.columns,
+          catalogVersion: active.plan.catalogVersion,
+          acknowledge: () => undefined,
+          abort: () => undefined,
+        };
+      },
       context,
     );
   }
@@ -1980,6 +2113,10 @@ class ComposedSession implements EngineSession {
         tables: readonly number[];
       }>;
       readonly results?: ResultStream;
+      /** Updated output columns if the statement re-lowered against `tx.catalog`. */
+      readonly columns?: readonly WireColumnMeta[];
+      /** Catalog version the statement actually lowered against. */
+      readonly catalogVersion?: number;
       readonly acknowledge: () => void;
       readonly abort: (reason: unknown) => void;
       /** The statement's execution has given back its resources (`Run.cleaned`). */
@@ -2008,6 +2145,12 @@ class ComposedSession implements EngineSession {
         let started: ReturnType<typeof body> | null = null;
         try {
           started = body(tx, stream);
+          const activeColumns = started.columns ?? columns;
+          if (started.columns !== undefined) {
+            run.columns = started.columns;
+            stream.setColumns(toOutputColumns(started.columns));
+          }
+          if (started.catalogVersion !== undefined) run.catalogVersion = started.catalogVersion;
           retired = started.settled?.();
           stream.setCancelHook((reason) => started?.abort(reason));
           const executed = await started.executed;
@@ -2020,7 +2163,7 @@ class ComposedSession implements EngineSession {
                   ...context.request,
                   counts: executed.counts ?? {},
                   // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
-                  returning: columns.length > 0,
+                  returning: activeColumns.length > 0,
                   command: executed.command,
                 },
             started.holdings,
@@ -2169,14 +2312,37 @@ class ComposedSession implements EngineSession {
       }
       return a.length - i - (b.length - j);
     };
+    // Per statement, per catalog view: the triggers that fire for one target, event and timing,
+    // in firing order, and each body's lowered plan. Every row of a MERGE fires the same bodies,
+    // so lowering (parse, bind, plan) once per body instead of once per row is the same plan:
+    // the catalog view is immutable (access/catalog.ts), the body's parameter types are fixed by
+    // its definition, and a plan is reusable data (owner plan caches re-execute plans too). A
+    // statement whose catalog view changes (a sequence step publishes a new view) re-lowers.
+    let memoCatalog: CatalogView | null = null;
+    const firingMemo = new Map<string, TriggerDef[]>();
+    const loweredMemo = new Map<object, ReturnType<StatementPlanner["lower"]>>();
+    const memoFor = (): void => {
+      if (memoCatalog === statement.catalog) return;
+      memoCatalog = statement.catalog;
+      firingMemo.clear();
+      loweredMemo.clear();
+    };
     const triggersFor = (
       targetTableId: number,
       event: "insert" | "update" | "delete",
       timing: "before" | "after",
-    ): TriggerDef[] =>
-      statement.catalog.triggers
-        .filter((t) => t.tableId === targetTableId && t.event === event && t.timing === timing)
-        .sort((a, b) => compareNames(a.name, b.name) || a.id - b.id);
+    ): TriggerDef[] => {
+      memoFor();
+      const key = `${String(targetTableId)}:${event}:${timing}`;
+      let firing = firingMemo.get(key);
+      if (firing === undefined) {
+        firing = statement.catalog.triggers
+          .filter((t) => t.tableId === targetTableId && t.event === event && t.timing === timing)
+          .sort((a, b) => compareNames(a.name, b.name) || a.id - b.id);
+        firingMemo.set(key, firing);
+      }
+      return firing;
+    };
 
     const readBinding = (
       table: TableDef,
@@ -2206,13 +2372,18 @@ class ComposedSession implements EngineSession {
       values: readonly WireValue[],
     ): Promise<void> => {
       context.signal.throwIfAborted();
-      const options = this.#engine.options;
-      const lowered = options.planner.lower(body.sql, {
-        catalog: statement.catalog,
-        statistics: this.#engine.statistics,
-        costs: options.costs ?? EXECUTOR_COSTS,
-        parameterTypes: body.bindings.map((b) => b.type),
-      });
+      memoFor();
+      let lowered = loweredMemo.get(body);
+      if (lowered === undefined) {
+        const options = this.#engine.options;
+        lowered = options.planner.lower(body.sql, {
+          catalog: statement.catalog,
+          statistics: this.#engine.statistics,
+          costs: options.costs ?? EXECUTOR_COSTS,
+          parameterTypes: body.bindings.map((b) => b.type),
+        });
+        loweredMemo.set(body, lowered);
+      }
       if (lowered.kind !== "modify" || lowered.plan.root.op !== "modify")
         throw new TypeError("Trigger body must be a modification");
       const root = lowered.plan.root;
@@ -2406,10 +2577,18 @@ class ComposedSession implements EngineSession {
         return Promise.resolve();
       },
       flushAfter: async () => {
-        while (afterQueue.length > 0) {
-          const entry = afterQueue.shift();
-          if (!entry) break;
-          await runBody(entry.body, entry.values);
+        // Indexed, not `shift()`: a MERGE over n rows queues n entries, and shifting each was
+        // O(n) of its own. A body that queues more (it cannot: bodies fire no MERGE hooks) would
+        // still be reached by the index.
+        let next = 0;
+        try {
+          while (next < afterQueue.length) {
+            const entry = afterQueue[next++];
+            if (!entry) break;
+            await runBody(entry.body, entry.values);
+          }
+        } finally {
+          afterQueue.splice(0, next);
         }
       },
       close: () => {
@@ -2666,7 +2845,9 @@ class ComposedSession implements EngineSession {
     if (this.#state === "failed") return failedRun(new InFailedTransactionError());
     if (this.#state === "timedOut")
       return failedRun(
-        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
+        new TransactionIdleTimeoutError(
+          this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+        ),
       );
     this.#takeSnapshot();
     const command = batchWriteCommand(input);
@@ -2680,9 +2861,10 @@ class ComposedSession implements EngineSession {
     }
     if (this.#state === "open") this.#hasWrites = true;
     const batchInput: BatchInput = { columns: input.columns, rowCount: input.rowCount };
-    return this.#modify(lowered, [], context, batchInput, (catalog) =>
-      this.#lowerBatchWrite(input, catalog),
-    );
+    return this.#modify(lowered, [], context, batchInput, (catalog) => ({
+      lowered: this.#lowerBatchWrite(input, catalog),
+      params: [],
+    }));
   }
 
   #lowerBatchWrite(
@@ -2786,7 +2968,9 @@ class ComposedSession implements EngineSession {
     if (state === "timedOut") {
       this.#state = "idle";
       return failedRun(
-        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
+        new TransactionIdleTimeoutError(
+          this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+        ),
       );
     }
     if (state === "failed") {
@@ -2878,7 +3062,9 @@ interface BatchWritePayload {
 
 const BATCH_CONFLICT_OPERATORS = new Set<string>(["=", "<>", "<", "<=", ">", ">=", "is", "is not"]);
 
-function isBatchWireValue(value: unknown): value is WireValue {
+const MAX_BATCH_WIRE_VALUE_DEPTH = 32;
+
+function isBatchWireValue(value: unknown, depth = 0): value is WireValue {
   if (
     value === null ||
     typeof value === "boolean" ||
@@ -2889,7 +3075,13 @@ function isBatchWireValue(value: unknown): value is WireValue {
     value instanceof Uint8Array
   )
     return true;
-  if (Array.isArray(value)) return value.every(isBatchWireValue);
+  if (Array.isArray(value)) {
+    if (depth >= MAX_BATCH_WIRE_VALUE_DEPTH) return false;
+    for (const item of value) {
+      if (!isBatchWireValue(item, depth + 1)) return false;
+    }
+    return true;
+  }
   return false;
 }
 

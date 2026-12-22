@@ -1639,6 +1639,67 @@ export class RunReader {
     });
   }
 
+  /**
+   * Entries of `key` in this run, in row-id order (appended to `out`), reading at most one block
+   * at a time so peak lease memory stays within one block (~4 KiB) even when a key spans multiple
+   * blocks. Synchronous when all needed blocks are cached.
+   */
+  lookupBounded(
+    space: SpaceReader,
+    key: Uint8Array,
+    out: RunEntry[],
+    budget: ByteBudget,
+    signal: AbortSignal,
+    hash?: number,
+    bloomHash?: number,
+  ): MaybePromise<void> {
+    if ((this.ref.encoding ?? 1) === 2)
+      return this.#lookupOverflow(space, key, out, budget, hash, bloomHash);
+    if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
+    const [first, end] = this.#blocksFor(key);
+    if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
+    for (let block = first; block < end; block++) {
+      signal.throwIfAborted();
+      const ref = need(this.#blocks[block]);
+      const peeked = space.peek(ref);
+      if (peeked !== null) {
+        validateCached(space, ref, peeked);
+        searchBlock(peeked, key, out, true);
+      } else {
+        return this.#lookupBoundedAsync(space, key, out, budget, signal, block, end);
+      }
+    }
+  }
+
+  async #lookupBoundedAsync(
+    space: SpaceReader,
+    key: Uint8Array,
+    out: RunEntry[],
+    budget: ByteBudget,
+    signal: AbortSignal,
+    fromBlock: number,
+    endBlock: number,
+  ): Promise<void> {
+    for (let block = fromBlock; block < endBlock; block++) {
+      signal.throwIfAborted();
+      const ref = need(this.#blocks[block]);
+      const peeked = space.peek(ref);
+      if (peeked !== null) {
+        validateCached(space, ref, peeked);
+        searchBlock(peeked, key, out, true);
+        continue;
+      }
+      const lease = await space.read([ref], { budget, signal });
+      try {
+        const bytes = need(lease.bytes[0]);
+        validateCached(space, ref, bytes);
+        searchBlock(bytes, key, out, true);
+      } finally {
+        lease.release();
+      }
+    }
+  }
+
   async #lookupOverflow(
     space: SpaceReader,
     key: Uint8Array,

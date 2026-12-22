@@ -67,7 +67,7 @@ import type {
   GroupRoot,
   RunRef,
 } from "../format/manifest.js";
-import type { KeyBatch } from "../keys/key-encoding.js";
+import { isCompleteEqualityKey, type KeyBatch } from "../keys/key-encoding.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ColumnStatistics } from "../types.js";
 import { packLocator } from "../vector/locator.js";
@@ -78,7 +78,7 @@ import { MEMORY_CHUNK_ROWS, type ColumnChunk as MemoryColumn } from "./columns.j
 import type { GroupDirectory } from "./groups.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import type { KeyDelta } from "./key-hash.js";
-import type { RunEntry, RunReader } from "./runs.js";
+import { MAX_KEY_BYTES, type RunEntry, type RunReader } from "./runs.js";
 import {
   groupDeletions,
   resolveTableView,
@@ -1643,7 +1643,23 @@ export class ViewIndex implements IndexReader {
     }
     this.#hitCount = 0;
     this.#deadRows?.clear();
-    const done = this.#resolveFrom(bytes, start, end, 0, 0);
+    const done = this.#resolveLayers({
+      bytes,
+      start,
+      end,
+      hash1: this.#hashes.first,
+      hash2: this.#hashes.second,
+      unique: this.def.unique,
+      layerEntries: this.#layer,
+      bounded: null,
+      addDead: (rowId) => {
+        this.#dead.add(rowId);
+      },
+      isDead: (rowId) => this.#deadRows?.has(rowId) === true,
+      addHit: (rowId) => this.#hit(rowId),
+      hasHit: () => this.#hitCount > 0,
+      skipRun: (run) => this.#skip?.has(run) === true,
+    });
     return done instanceof Promise ? done : undefined;
   }
 
@@ -1704,25 +1720,62 @@ export class ViewIndex implements IndexReader {
   }
 
   /**
-   * Resolution from layer `from`, sub-layer `sub`. A memtable is one layer: its first `head`
-   * sub-layers are its delta (one), or, once published and its deltas dropped, its published
-   * run's pieces (`encodeDelta` splits a run of wide keys); sub-layer `head + j` is its staged run
-   * j, whose entries count only for rows the view sees (runs carry no seq).
+   * Resolves a complete unique equality key using bounded run lookups (`lookupBounded`) and
+   * cancellation checks, sharing the exact MVCC layer resolution logic with `resolve()`.
    */
-  #resolveFrom(
-    bytes: Uint8Array,
-    start: number,
-    end: number,
-    from: number,
-    sub: number,
-  ): MaybePromise<void> {
+  resolveBoundedUnique(
+    key: Uint8Array,
+    budget: ByteBudget,
+    signal: AbortSignal,
+    isClosed: () => boolean,
+  ): MaybePromise<number | null> {
+    const hashes = { first: 0, second: 0 };
+    hashKey(key, 0, key.length, hashes);
+    let dead: Set<number> | null = null;
+    let found: number | null = null;
+    const done = this.#resolveLayers({
+      bytes: key,
+      start: 0,
+      end: key.length,
+      hash1: hashes.first | 0,
+      hash2: hashes.second | 0,
+      unique: true,
+      layerEntries: [],
+      bounded: { budget, signal, isClosed },
+      addDead: (rowId) => {
+        (dead ??= new Set()).add(rowId);
+      },
+      isDead: (rowId) => dead?.has(rowId) === true,
+      addHit: (rowId) => {
+        found = rowId;
+      },
+      hasHit: () => found !== null,
+      skipRun: (run) => runOutsideKeys(run, key),
+    });
+    return done instanceof Promise ? done.then(() => (isClosed() ? null : found)) : found;
+  }
+
+  /**
+   * Shared MVCC resolution across memtable deltas, published runs, staged runs, and durable runs.
+   * A memtable is one layer: its first `head` sub-layers are its delta (one), or, once published
+   * and its deltas dropped, its published run's pieces (`encodeDelta` splits a run of wide keys);
+   * sub-layer `head + j` is its staged run j, whose entries count only for rows the view sees.
+   */
+  #resolveLayers(ctx: ResolveContext, from = 0, sub = 0): MaybePromise<void> {
     const bound = this.table.snapshot.bound;
-    const unique = this.def.unique;
+    const unique = ctx.unique;
     const memtables = this.table.tableView.memtables;
     const runs = this.table.tableView.runs.get(this.def.id) ?? NO_RUNS;
     const layers = memtables.length + runs.length;
-    const key = () => (start === 0 && end === bytes.length ? bytes : bytes.subarray(start, end));
+    const key = () =>
+      ctx.start === 0 && ctx.end === ctx.bytes.length
+        ? ctx.bytes
+        : ctx.bytes.subarray(ctx.start, ctx.end);
     for (let layer = from; layer < layers; layer++, sub = 0) {
+      if (ctx.bounded !== null) {
+        if (ctx.bounded.isClosed()) return;
+        ctx.bounded.signal.throwIfAborted();
+      }
       if (layer < memtables.length) {
         const memtable = need(memtables[memtables.length - 1 - layer]);
         const published = memtable.published;
@@ -1733,46 +1786,42 @@ export class ViewIndex implements IndexReader {
             : (published.runs.get(this.def.id) ?? NO_RUNS);
         const head = own === null ? 1 : Math.max(1, own.length);
         if (own === null) {
-          if (sub === 0 && this.#deltaLayer(memtable, bytes, start, end, bound) && unique) return;
-        } else
+          if (sub === 0 && this.#deltaLayer(memtable, ctx, bound) && unique) return;
+        } else {
           for (let k = sub; k < own.length; k++) {
             const run = need(own[k]);
-            if (this.#skip?.has(run) === true) continue;
-            const pending = this.#runLayer(run, key(), layer, k + 1, Infinity);
+            if (ctx.skipRun(run)) continue;
+            const pending = this.#runLayer(ctx, run, key(), layer, k + 1, Infinity);
             if (pending !== null) return pending;
-            if (unique && this.#hitCount > 0) return;
+            if (unique && ctx.hasHit()) return;
           }
+        }
         const staged = memtable.staged?.runs.get(this.def.id);
         if (staged === undefined) continue;
         const limit = memtable.visibleRowIdEnd(bound);
+        if (limit <= memtable.firstRowId) continue;
         for (let k = Math.max(0, sub - head); k < staged.length; k++) {
           const run = need(staged[k]);
-          if (this.#skip?.has(run) === true) continue;
-          const pending = this.#runLayer(run, key(), layer, head + k + 1, limit);
+          if (ctx.skipRun(run)) continue;
+          const pending = this.#runLayer(ctx, run, key(), layer, head + k + 1, limit);
           if (pending !== null) return pending;
-          if (unique && this.#hitCount > 0) return;
+          if (unique && ctx.hasHit()) return;
         }
         continue;
       }
       const run = runs[layer - memtables.length];
-      if (run === undefined || this.#skip?.has(run) === true) continue;
-      const pending = this.#runLayer(run, key(), layer, -1, Infinity);
+      if (run === undefined || ctx.skipRun(run)) continue;
+      const pending = this.#runLayer(ctx, run, key(), layer, -1, Infinity);
       if (pending !== null) return pending;
-      if (unique && this.#hitCount > 0) return;
+      if (unique && ctx.hasHit()) return;
     }
   }
 
   /** One delta layer; true when it added a live row. */
-  #deltaLayer(
-    memtable: Memtable,
-    bytes: Uint8Array,
-    start: number,
-    end: number,
-    bound: number,
-  ): boolean {
+  #deltaLayer(memtable: Memtable, ctx: ResolveContext, bound: number): boolean {
     const delta = memtable.deltas.get(this.def.id);
     if (delta === undefined) return false;
-    const keySlot = delta.find(bytes, start, end, this.#hashes.first);
+    const keySlot = delta.find(ctx.bytes, ctx.start, ctx.end, ctx.hash1);
     if (keySlot < 0) return false;
     // Entries on a key's chain are linked newest-first, and every tombstone follows its put, so a
     // single newest-first walk encounters each rowId's tombstone before its put.
@@ -1781,13 +1830,13 @@ export class ViewIndex implements IndexReader {
       if (delta.seq(entry) > bound) continue;
       const rowId = delta.rowId(entry);
       if (delta.isTombstone(entry)) {
-        this.#dead.add(rowId);
+        ctx.addDead(rowId);
         continue;
       }
-      if (this.#deadRows?.has(rowId) === true) continue;
-      this.#hit(rowId);
+      if (ctx.isDead(rowId)) continue;
+      ctx.addHit(rowId);
       added = true;
-      if (this.def.unique) return true;
+      if (ctx.unique) return true;
     }
     return added;
   }
@@ -1798,6 +1847,7 @@ export class ViewIndex implements IndexReader {
    * `limit` (a row id) are not visible.
    */
   #runLayer(
+    ctx: ResolveContext,
     run: RunRef,
     key: Uint8Array,
     layer: number,
@@ -1808,16 +1858,21 @@ export class ViewIndex implements IndexReader {
     const reader = shared.runReader(run);
     if (reader instanceof Promise)
       return reader.then(async (loaded) => {
-        const pending = this.#readRunLayer(loaded, key, layer, next, limit);
+        if (ctx.bounded !== null) {
+          if (ctx.bounded.isClosed()) return;
+          ctx.bounded.signal.throwIfAborted();
+        }
+        const pending = this.#readRunLayer(ctx, loaded, key, layer, next, limit);
         if (pending !== null) return await pending;
-        if (this.def.unique && this.#hitCount > 0) return;
-        await this.#continueRun(key, layer, next);
+        if (ctx.unique && ctx.hasHit()) return;
+        await this.#continueRun(ctx, layer, next);
       });
-    return this.#readRunLayer(reader, key, layer, next, limit);
+    return this.#readRunLayer(ctx, reader, key, layer, next, limit);
   }
 
   /** Consume the reader returned by an asynchronous open, even if it cannot stay cached. */
   #readRunLayer(
+    ctx: ResolveContext,
     reader: RunReader,
     key: Uint8Array,
     layer: number,
@@ -1825,39 +1880,46 @@ export class ViewIndex implements IndexReader {
     limit: number,
   ): Promise<void> | null {
     const shared = this.table.snapshot.shared;
-    const entries = this.#layer;
+    const entries = ctx.layerEntries;
     entries.length = 0;
-    const read = reader.lookup(
-      shared.space,
-      key,
-      entries,
-      shared.budget,
-      this.#hashes.first,
-      this.#hashes.second,
-    );
+    const read =
+      ctx.bounded !== null
+        ? reader.lookupBounded(
+            shared.space,
+            key,
+            entries,
+            ctx.bounded.budget,
+            ctx.bounded.signal,
+            ctx.hash1,
+            ctx.hash2,
+          )
+        : reader.lookup(shared.space, key, entries, shared.budget, ctx.hash1, ctx.hash2);
     if (read instanceof Promise)
       return read.then(async () => {
-        this.#applyLayer(entries, limit);
-        if (this.def.unique && this.#hitCount > 0) return;
-        await this.#continueRun(key, layer, next);
+        if (ctx.bounded !== null) {
+          if (ctx.bounded.isClosed()) return;
+          ctx.bounded.signal.throwIfAborted();
+        }
+        this.#applyLayer(ctx, entries, limit);
+        if (ctx.unique && ctx.hasHit()) return;
+        await this.#continueRun(ctx, layer, next);
       });
-    this.#applyLayer(entries, limit);
+    this.#applyLayer(ctx, entries, limit);
     return null;
   }
 
-  #continueRun(key: Uint8Array, layer: number, next: number): MaybePromise<void> {
+  #continueRun(ctx: ResolveContext, layer: number, next: number): MaybePromise<void> {
     return next < 0
-      ? this.#resolveFrom(key, 0, key.length, layer + 1, 0)
-      : this.#resolveFrom(key, 0, key.length, layer, next);
+      ? this.#resolveLayers(ctx, layer + 1, 0)
+      : this.#resolveLayers(ctx, layer, next);
   }
 
-  #applyLayer(layer: readonly RunEntry[], limit: number): void {
-    for (const entry of layer) if (entry.tombstone) this.#dead.add(entry.rowId);
+  #applyLayer(ctx: ResolveContext, layer: readonly RunEntry[], limit: number): void {
+    for (const entry of layer) if (entry.tombstone) ctx.addDead(entry.rowId);
     for (const entry of layer) {
-      if (entry.tombstone || entry.rowId >= limit || this.#deadRows?.has(entry.rowId) === true)
-        continue;
-      this.#hit(entry.rowId);
-      if (this.def.unique) return;
+      if (entry.tombstone || entry.rowId >= limit || ctx.isDead(entry.rowId)) continue;
+      ctx.addHit(entry.rowId);
+      if (ctx.unique) return;
     }
   }
 
@@ -1927,21 +1989,99 @@ export class ViewIndex implements IndexReader {
     if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
     if (
       this.def.unique &&
-      this.def.columnIds.length === 1 &&
+      this.table.snapshot.bound < PENDING_BASE + MAX_STATEMENTS &&
       key.length > 0 &&
-      this.table.snapshot.bound < PENDING_BASE + MAX_STATEMENTS
+      key.length <= MAX_KEY_BYTES &&
+      this.#isCompleteIndexKey(key) &&
+      !this.#hasOverflowRuns()
     ) {
       const hit = this.#probeUniqueResident(key);
       if (hit !== undefined) return this.#singleProbePlan(hit);
+      return this.#pointProbePlan(key);
     }
     return planIndexRange(this, prefixRange(key), "asc");
   }
 
+  #isCompleteIndexKey(key: Uint8Array): boolean {
+    const types = [];
+    for (const colId of this.def.columnIds) {
+      const col = this.table.column(colId);
+      if (col === undefined) return false;
+      types.push(col.type);
+    }
+    return isCompleteEqualityKey(key, types);
+  }
+
+  /** Whether any durable, published, or visible staged run for this index uses encoding 2 (overflow). */
+  #hasOverflowRuns(): boolean {
+    const id = this.def.id;
+    const bound = this.table.snapshot.bound;
+    for (const run of this.table.tableView.runs.get(id) ?? NO_RUNS) {
+      if ((run.encoding ?? 1) === 2) return true;
+    }
+    for (const memtable of this.table.tableView.memtables) {
+      const published = memtable.published;
+      if (published !== null && memtable.deltasDropped) {
+        for (const run of published.runs.get(id) ?? NO_RUNS) {
+          if ((run.encoding ?? 1) === 2) return true;
+        }
+      }
+      if (memtable.staged !== null && memtable.visibleRowIdEnd(bound) > memtable.firstRowId) {
+        for (const run of memtable.staged.runs.get(id) ?? NO_RUNS) {
+          if ((run.encoding ?? 1) === 2) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Whether this pinned view has any run layer (durable, published, or visible staged) to probe. */
+  #hasProbeRuns(): boolean {
+    const id = this.def.id;
+    if ((this.table.tableView.runs.get(id)?.length ?? 0) > 0) return true;
+    const bound = this.table.snapshot.bound;
+    for (const memtable of this.table.tableView.memtables) {
+      const published = memtable.published;
+      if (published !== null && memtable.deltasDropped && (published.runs.get(id)?.length ?? 0) > 0)
+        return true;
+      if (
+        memtable.staged !== null &&
+        memtable.visibleRowIdEnd(bound) > memtable.firstRowId &&
+        (memtable.staged.runs.get(id)?.length ?? 0) > 0
+      )
+        return true;
+    }
+    return false;
+  }
+
   /**
-   * O(1) resident hash probe for a 1-column unique index under a non-`readOwn` bound:
+   * Dedicated point-probe plan for complete exact equality keys across encoding-1 runs and
+   * resident memtable deltas: uses O(1) `KeyDelta.find()` and `RunReader.lookupBounded()`
+   * (resident fences + Bloom filters + 1-block leases, ~16 KiB minimumBytes instead of 2.125 MiB).
+   */
+  #pointProbePlan(key: Uint8Array): IndexRangePlan {
+    const table = this.table;
+    const minimumBytes = this.#hasProbeRuns() ? POINT_PROBE_RUN_BYTES : 0;
+    let opened = false;
+    return {
+      minimumBytes,
+      open: ({ budget, signal }): IndexCursor => {
+        if (opened) throw new TypeError("Index range plan has already opened");
+        opened = true;
+        table.snapshot.check();
+        signal.throwIfAborted();
+        if (budget.held - budget.allocated < minimumBytes)
+          throw new RangeError("Index range grant is smaller than the planned minimum");
+        return new PointProbeCursor(this, key, budget, signal);
+      },
+    };
+  }
+
+  /**
+   * O(1) resident hash probe for a complete unique key under a non-`readOwn` bound:
    * - `number`: live `rowId` found in a resident memtable delta (unique, so no older layer can add one)
    * - `null`: confirmed absent (all layers are resident memtables with no durable/staged runs)
-   * - `undefined`: durable, published, or staged runs may hold the key; fall back to `planIndexRange`.
+   * - `undefined`: durable, published, or staged runs may hold the key; fall back to point probe.
    */
   #probeUniqueResident(key: Uint8Array): number | null | undefined {
     const bound = this.table.snapshot.bound;
@@ -1966,7 +2106,8 @@ export class ViewIndex implements IndexReader {
           }
         }
       }
-      if (memtable.staged !== null) return undefined;
+      if (memtable.staged !== null && memtable.visibleRowIdEnd(bound) > memtable.firstRowId)
+        return undefined;
     }
     const runs = this.table.tableView.runs.get(this.def.id);
     return runs === undefined || runs.length === 0 ? null : undefined;
@@ -1974,9 +2115,12 @@ export class ViewIndex implements IndexReader {
 
   #singleProbePlan(rowId: number | null): IndexRangePlan {
     const table = this.table;
+    let opened = false;
     return {
       minimumBytes: 0,
       open: ({ signal }): IndexCursor => {
+        if (opened) throw new TypeError("Index range plan has already opened");
+        opened = true;
         table.snapshot.checkRead();
         if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         let remaining = rowId !== null;
@@ -2070,11 +2214,56 @@ export class ViewIndex implements IndexReader {
       }
       const delta = memtable.deltas.get(this.def.id);
       if (delta === undefined) continue;
-      for (let slot = 0; slot < delta.keyCount; slot++) {
-        let visible = false;
-        for (let entry = delta.head(slot); entry >= 0; entry = delta.nextEntry(entry))
-          if (delta.seq(entry) <= bound) visible = true;
-        if (visible) add(delta.keyBytes(slot));
+      const ordered = delta.ordered();
+      if (ordered !== null) {
+        const lower = range.lower;
+        let pos =
+          lower === null
+            ? ordered.first(1)
+            : ordered.seek((entry) => {
+                const key = delta.keyBytes(delta.keyOf(entry));
+                const order = compareBytes(key, 0, key.length, lower.key, 0, lower.key.length);
+                if (order < 0) return -1;
+                if (lower.kind === "after" && startsWith(key, lower.key)) return -1;
+                return 0;
+              });
+        let lastSlot = -1;
+        while (pos !== -1) {
+          const entry = ordered.at(pos);
+          if (entry < 0) break;
+          const slot = delta.keyOf(entry);
+          if (slot !== lastSlot) {
+            const key = delta.keyBytes(slot);
+            if (range.upper !== null) {
+              const order = compareBytes(
+                key,
+                0,
+                key.length,
+                range.upper.key,
+                0,
+                range.upper.key.length,
+              );
+              if (
+                range.upper.kind === "before"
+                  ? order >= 0
+                  : order > 0 && !startsWith(key, range.upper.key)
+              )
+                break;
+            }
+            if (delta.seq(entry) <= bound) {
+              add(key);
+              lastSlot = slot;
+            }
+          }
+          pos = ordered.step(pos, 1);
+        }
+      } else {
+        for (let slot = 0; slot < delta.keyCount; slot++) {
+          let visible = false;
+          for (let entry = delta.head(slot); entry >= 0; entry = delta.nextEntry(entry))
+            if (delta.seq(entry) <= bound) visible = true;
+          if (visible) add(delta.keyBytes(slot));
+        }
       }
     }
     for (const run of this.table.tableView.runs.get(this.def.id) ?? []) {
@@ -2090,6 +2279,126 @@ export class ViewIndex implements IndexReader {
       for (const rowId of [...rows].sort((a, b) => a - b)) out.push({ key, rowId });
     }
     return out;
+  }
+}
+
+const POINT_PROBE_RUN_BYTES = 16 * 1024;
+
+interface ResolveContext {
+  readonly bytes: Uint8Array;
+  readonly start: number;
+  readonly end: number;
+  readonly hash1: number;
+  readonly hash2: number;
+  readonly unique: boolean;
+  readonly layerEntries: RunEntry[];
+  readonly bounded: {
+    readonly budget: ByteBudget;
+    readonly signal: AbortSignal;
+    readonly isClosed: () => boolean;
+  } | null;
+  readonly addDead: (rowId: number) => void;
+  readonly isDead: (rowId: number) => boolean;
+  readonly addHit: (rowId: number) => void;
+  readonly hasHit: () => boolean;
+  readonly skipRun: (run: RunRef) => boolean;
+}
+
+/**
+ * Fast point-probe cursor for complete exact unique equality keys over encoding-1 runs and
+ * memtable deltas. Delegates MVCC layer resolution to `ViewIndex.resolveBoundedUnique` (minKey/maxKey
+ * pruning + resident fences + Bloom filters + 1-block leases, stopping on the first live match).
+ */
+class PointProbeCursor implements IndexCursor {
+  readonly #index: ViewIndex;
+  readonly #key: Uint8Array;
+  readonly #budget: ByteBudget;
+  readonly #signal: AbortSignal;
+  #resolved = false;
+  #closed = false;
+  #rowId: number | null = null;
+
+  constructor(index: ViewIndex, key: Uint8Array, budget: ByteBudget, signal: AbortSignal) {
+    this.#index = index;
+    this.#key = key;
+    this.#budget = budget;
+    this.#signal = signal;
+  }
+
+  next(out: Float64Array): MaybePromise<number> {
+    if (this.#closed) return 0;
+    this.#index.table.snapshot.checkRead();
+    this.#signal.throwIfAborted();
+    if (out.length === 0) return 0;
+    if (!this.#resolved) {
+      const pending = this.#resolve();
+      if (pending instanceof Promise) {
+        return pending.then(() => {
+          if (this.#closed) return 0;
+          this.#index.table.snapshot.checkRead();
+          this.#signal.throwIfAborted();
+          return this.#emit(out);
+        });
+      }
+    }
+    return this.#emit(out);
+  }
+
+  skip(count: number): MaybePromise<number> {
+    if (!Number.isSafeInteger(count) || count < 0)
+      throw new RangeError("Index cursor skip count must be a non-negative safe integer");
+    if (this.#closed) return 0;
+    this.#index.table.snapshot.checkRead();
+    this.#signal.throwIfAborted();
+    if (count === 0) return 0;
+    if (!this.#resolved) {
+      const pending = this.#resolve();
+      if (pending instanceof Promise) {
+        return pending.then(() => {
+          if (this.#closed) return 0;
+          this.#index.table.snapshot.checkRead();
+          this.#signal.throwIfAborted();
+          return this.#consume();
+        });
+      }
+    }
+    return this.#consume();
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#rowId = null;
+  }
+
+  #resolve(): MaybePromise<void> {
+    const result = this.#index.resolveBoundedUnique(
+      this.#key,
+      this.#budget,
+      this.#signal,
+      () => this.#closed,
+    );
+    if (result instanceof Promise) {
+      return result.then((rowId) => {
+        this.#resolved = true;
+        this.#rowId = this.#closed ? null : rowId;
+      });
+    }
+    this.#resolved = true;
+    this.#rowId = this.#closed ? null : result;
+  }
+
+  #emit(out: Float64Array): number {
+    const rowId = this.#rowId;
+    if (rowId === null) return 0;
+    this.#rowId = null;
+    out[0] = this.#index.table.locator(rowId);
+    return 1;
+  }
+
+  #consume(): number {
+    if (this.#rowId === null) return 0;
+    this.#rowId = null;
+    return 1;
   }
 }
 

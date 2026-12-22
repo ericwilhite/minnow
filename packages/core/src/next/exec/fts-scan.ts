@@ -4,6 +4,7 @@
  */
 import {
   FtsStatsAccumulator,
+  FtsValueTooLargeError,
   bm25DocumentScore,
   compileAsciiFtsQuery,
   scanAsciiUtf8Cell,
@@ -287,7 +288,13 @@ export class FtsScanOperator implements Operator {
       const slot = slotIndex(input, row);
       const start = data.offsets[slot] ?? 0;
       const end = data.offsets[slot + 1] ?? 0;
-      const cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, freqs, maskOut);
+      let cellLen: number;
+      try {
+        cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, freqs, maskOut);
+      } catch (error) {
+        if (error instanceof FtsValueTooLargeError) continue;
+        throw error;
+      }
       if (cellLen < 0) {
         freqs.fill(0);
         return -1;
@@ -308,10 +315,22 @@ export class FtsScanOperator implements Operator {
     for (const column of call.columns) {
       const input = batch.columns[column];
       if (!input) throw new RangeError("FTS input column vanished");
-      const text = ftsValue(input, row);
+      let text: string | undefined;
+      try {
+        text = ftsValue(input, row);
+      } catch (error) {
+        if (error instanceof FtsValueTooLargeError) continue;
+        throw error;
+      }
       if (text !== undefined) {
+        let tokens: readonly string[];
+        try {
+          tokens = tokenize(text);
+        } catch (error) {
+          if (error instanceof FtsValueTooLargeError) continue;
+          throw error;
+        }
         any = true;
-        const tokens = tokenize(text);
         length += tokens.length;
         for (let t = 0; t < tokens.length; t++) {
           const token = tokens[t];

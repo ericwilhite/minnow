@@ -27,12 +27,15 @@ import {
   ints,
   powerLossImage,
   tableInput,
+  TEXT,
+  texts,
 } from "../write/test-support.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
-const COMMITS = 240;
+const COMMITS = 40;
+const PAYLOAD_BYTES = 400_000;
 const BOUND_MS = 150;
-const READ_DELAY_MS = 4;
+const READ_DELAY_MS = 100;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -44,7 +47,7 @@ async function until(condition: () => boolean, ms: number): Promise<void> {
   }
 }
 
-/** A crashed store whose log holds COMMITS committed single-row transactions. */
+/** A crashed store whose log spans ~16 MiB across COMMITS committed transactions (multiple 1 MiB recovery windows). */
 async function crashedStore() {
   const writer = new Harness("strict", "sim", undefined, undefined, { logRecycleBytes: 1 << 30 });
   const path = await writer.open();
@@ -52,12 +55,13 @@ async function crashedStore() {
   await autocommit(path, async (s) => {
     const created = await s.changeCatalog({
       kind: "createTable",
-      table: tableInput("t", [column("id", INT)], { primaryKey: null }),
+      table: tableInput("t", [column("id", INT), column("pad", TEXT)], { primaryKey: null }),
     });
     table = created.id ?? -1;
   });
+  const pad = "p".repeat(PAYLOAD_BYTES);
   for (let id = 0; id < COMMITS; id++)
-    await autocommit(path, (s) => s.table(table).insert(batch(ints([id])), null));
+    await autocommit(path, (s) => s.table(table).insert(batch(ints([id]), texts([pad])), null));
   const image = powerLossImage(writer.disk);
   await writer.close();
   return image;
@@ -178,7 +182,7 @@ it("a recovery that runs far past the no-progress bound opens with every row", a
     expect(outcome).toBeNull();
     expect(connector.status).toBe("connected");
     expect(elapsed, "recovery ran far past the no-progress bound").toBeGreaterThan(10 * BOUND_MS);
-    expect(counts.logReads, "recovery read the log frame by frame").toBeGreaterThan(COMMITS);
+    expect(counts.logReads, "recovery read the log in multiple windows").toBeGreaterThanOrEqual(12);
     const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
     expect(
       (await db.query("SELECT count(*), sum(id) FROM t")).tuples().map((row) => row.map(Number)),
@@ -192,7 +196,7 @@ it("a recovery that runs far past the no-progress bound opens with every row", a
 }, 120_000);
 
 it("a recovery that stops part way is still torn down after one silent bound", async () => {
-  const hangAt = COMMITS; // about half way through the log's frames
+  const hangAt = 8; // about half way through the 1 MiB recovery windows
   const { outcome, connector, phases, counts, close } = await openSlowly(
     await crashedStore(),
     hangAt,

@@ -68,6 +68,7 @@ import {
 } from "./sort.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
+import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import {
   WindowError,
@@ -1134,7 +1135,11 @@ class Evaluator implements Operator {
     this.charge = new Charge(context.grant);
     // Flags, remembered keys, staging and output coexist in one prepaid step envelope.
     this.pool = new Pool(this.charge, POOL_BYTES, true);
-    this.files = new SpillFiles(context.spill, context.queryId, this.charge);
+    this.files = new SpillFiles(
+      context.spill,
+      context.queryId,
+      loanGuardedSpillCharge(context.grant, this.charge),
+    );
     this.pages = new PageWriter(this.pool, 16 * 1024);
     this.io = new SpillIo(this.pool, this.files, this.pages, context, () => {
       this.checkAborted();

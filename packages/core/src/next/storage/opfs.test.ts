@@ -17,6 +17,7 @@ import {
 } from "./contract.js";
 import {
   EPOCH_SLOT_BYTES,
+  OPFS_TRANSIENT_RETRY_DELAYS_MS,
   createOpfsBackend,
   encodeEpochSlot,
   webLocks,
@@ -522,6 +523,32 @@ describe("OPFS acquisition I/O (mobile flash: every platform call is a round tri
     // All nine existing files' handles in flight together, not one after another.
     expect(stats.maxInFlight).toBe(9);
     await second.release();
+  });
+
+  it("retries WebKit's transient UnknownError while opening handles, and propagates a persistent one", async () => {
+    let failures = 0;
+    const { backend } = await instrumented((name) => {
+      if (name !== "data" || failures === 0) return null;
+      failures--;
+      return Object.assign(new Error("The operation failed for an unknown transient reason"), {
+        name: "UnknownError",
+      });
+    });
+    const first = await backend.acquire({ timeoutMs: 2_000 });
+    await first.release();
+    // Two transient failures on an existing store: both retried, every handle closed between.
+    failures = 2;
+    const second = await backend.acquire({ timeoutMs: 2_000 });
+    expect(second.epoch).toBe(first.epoch + 1);
+    expect(failures).toBe(0);
+    await second.release();
+    // Past the retry budget the error propagates, and a leaked handle would block the next open.
+    failures = OPFS_TRANSIENT_RETRY_DELAYS_MS.length + 1;
+    await expect(backend.acquire({ timeoutMs: 2_000 })).rejects.toThrow("unknown transient");
+    failures = 0;
+    const third = await backend.acquire({ timeoutMs: 200 });
+    expect(third.epoch).toBe(second.epoch + 1);
+    await third.release();
   });
 
   it("a failed open closes every handle that opened beside it, and throws the first in file order", async () => {

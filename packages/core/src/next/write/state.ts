@@ -160,6 +160,19 @@ export function groupDeletions(view: TableView, groupId: number, bound: number):
   return out;
 }
 
+/** Whether `groupId` has any uncommitted or newer deletions with `seq > after`. */
+export function groupHasDeletesAfter(view: TableView, groupId: number, after: number): boolean {
+  const marks = view.groupDeletes.byGroup.get(groupId);
+  if (marks !== undefined) {
+    for (const seq of marks.values()) if (seq > after) return true;
+  }
+  const source = view.groupSources.get(groupId);
+  if (source !== undefined) {
+    for (const seq of source.deletions.values()) if (seq > after) return true;
+  }
+  return false;
+}
+
 export interface WriteState {
   readonly root: ManifestRoot;
   readonly tables: ReadonlyMap<number, TableView>;

@@ -893,6 +893,16 @@ function checkOpenedFormats(
 }
 
 /**
+ * WebKit's OPFS backend sporadically fails an operation with `UnknownError` ("for an unknown
+ * transient reason") under handle churn. Acquisition retries it after these delays (ms), only in
+ * its read-only phase: Blob inspection, and `openFiles` before its first mutation, which closes
+ * every handle it opened on failure. Persistence past the budget propagates.
+ */
+export const OPFS_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [5, 25];
+
+const isTransientOpfsError = (error: unknown): boolean => errorName(error) === "UnknownError";
+
+/**
  * Opens every file's handle in parallel and advances the epoch; on any failure closes every handle
  * it opened, then throws (quota failures as `StoreQuotaError`), so a retry finds the files free.
  */
@@ -1145,14 +1155,32 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
         return orderRefusals(entries, identity);
       };
       let lastBusyError: unknown = null;
+      /** Waits out one transient `UnknownError`, or returns false when the budget is spent. */
+      const retryTransient = async (
+        error: unknown,
+        attempt: { count: number },
+        deadline: number,
+      ): Promise<boolean> => {
+        const wait = OPFS_TRANSIENT_RETRY_DELAYS_MS[attempt.count];
+        if (!isTransientOpfsError(error) || wait === undefined || Date.now() + wait > deadline)
+          return false;
+        attempt.count++;
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, wait);
+        });
+        return true;
+      };
       const inspect = async (): Promise<OwnerIdentity> => {
         let delay = 1;
+        const transient = { count: 0 };
         for (;;) {
           try {
             const identity = await readInspect();
             lastBusyError = null;
             return identity;
           } catch (error) {
+            // Inspection only reads, so a transient failure is always safe to repeat.
+            if (await retryTransient(error, transient, acquireDeadline)) continue;
             if (!isBusyError(error)) throw error;
             lastBusyError = error;
             // Some engines deny even read-only Blob snapshots while a SAH is held. A names
@@ -1187,22 +1215,32 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
               if (Date.now() > deadline) throw new OwnerUnresponsiveError(timeoutMs);
             };
             let delay = 1;
+            const transient = { count: 0 };
             for (;;) {
               // No Blob re-inspection before the first attempt: `openFiles` re-validates every
               // format under the handles, and its epoch compare-and-swap refuses any identity but
               // `expected` before anything is written. A busy attempt re-inspects below.
               beforeMutation();
+              const attempt = { mutating: false };
               try {
                 const files = await openFiles(
                   options.directory,
                   options.name,
                   expected,
                   next,
-                  beforeMutation,
+                  () => {
+                    beforeMutation();
+                    attempt.mutating = true;
+                  },
                 );
                 lastBusyError = null;
                 return files;
               } catch (error) {
+                // Before its first mutation `openFiles` has only opened (and closed) handles, so a
+                // transient failure there is repeated as it is. After it, the epoch may have
+                // moved: the failure propagates rather than meeting a compare-and-swap it lost.
+                if (!attempt.mutating && (await retryTransient(error, transient, deadline)))
+                  continue;
                 if (!isBusyError(error)) throw error;
                 lastBusyError = error;
                 // A busy open can outlive the pre-fence snapshot while a healthy owner recovers.

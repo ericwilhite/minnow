@@ -1352,9 +1352,7 @@ describe("MinnowDialect", () => {
           columnChunks: () => {
             throw new Error("unused");
           },
-          values: () => {
-            throw new Error("unused");
-          },
+          values: () => [includeDomain ? "1e400" : "2"],
           [Symbol.iterator]: function* () {
             yield { amount: includeDomain ? "1e400" : "2" };
           },
@@ -1781,5 +1779,60 @@ describe("arithmetic scalar functions over exact NUMERIC columns", () => {
     expectTypeOf<DecodedRow["rejected"]>().not.toExtend<number>();
     void query;
     void decodedQuery;
+  });
+});
+
+describe("64-bit integer results", () => {
+  const bigintSchema = schema([
+    table("counters", {
+      id: column.integer().unique(),
+      big: column.bigint(),
+      small: column.integer(),
+    }),
+  ]);
+
+  it("types bigint casts, sequences and integer-preserving arithmetic as bigint, as the engine returns them", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.migrate(bigintSchema);
+      await database.execute("CREATE SEQUENCE ticket_ids");
+      await database.execute("INSERT INTO counters VALUES (1, 9007199254740993, -7)");
+      const db = createKysely({ driver: database, schema: bigintSchema });
+      const query = db
+        .selectFrom("counters")
+        .select((eb) => [
+          eb.cast("small", "bigint").as("cast_big"),
+          eb.cast("small", "integer").as("cast_int"),
+          eb.fn("nextval", [sql.lit("ticket_ids")]).as("next"),
+          eb.fn("abs", ["big"]).as("abs_big"),
+          eb.fn("mod", ["big", "small"]).as("mod_big"),
+          eb.fn("abs", ["small"]).as("abs_int"),
+          eb.fn("round", ["big"]).as("round_big"),
+          eb.fn("sqrt", ["big"]).as("sqrt_big"),
+        ]);
+      type Row = Awaited<ReturnType<typeof query.execute>>[number];
+      expectTypeOf<Row["cast_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["cast_int"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["next"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["abs_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["mod_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["abs_int"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["round_big"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["sqrt_big"]>().toEqualTypeOf<number>();
+      // The values the engine returns match the types.
+      const [row] = await query.execute();
+      expect(row).toEqual({
+        cast_big: -7n,
+        cast_int: -7,
+        next: 1n,
+        abs_big: 9007199254740993n,
+        mod_big: 9007199254740993n % -7n,
+        abs_int: 7,
+        round_big: 9007199254740992,
+        sqrt_big: Math.sqrt(Number(9007199254740993n)),
+      });
+    } finally {
+      await database.close();
+    }
   });
 });

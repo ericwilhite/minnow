@@ -1604,6 +1604,7 @@ function groupPrefix(bytes: Uint8Array) {
     reader.uint();
   }
   reader.uint();
+  reader.uint();
   const rowIds = reader.at;
   expect(reader.u8()).toBe(0);
   expect(reader.count(1)).toBe(1);

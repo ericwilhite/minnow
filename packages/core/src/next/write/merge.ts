@@ -197,7 +197,15 @@ class OwnedCursor implements MergeHead {
     }
   }
   #opened = false;
+  #pendingLoad: Promise<boolean> | null = null;
+  #exhausted = false;
   async load(): Promise<boolean> {
+    if (this.#pendingLoad !== null) {
+      const pending = this.#pendingLoad;
+      this.#pendingLoad = null;
+      return await pending;
+    }
+    if (this.#exhausted) return false;
     if (!this.#opened) {
       await this.#input.open();
       this.#input.pending = false;
@@ -206,6 +214,14 @@ class OwnedCursor implements MergeHead {
     return await this.#input.advance();
   }
   advance(): boolean {
+    if (!this.#opened || this.#exhausted) return false;
+    const next = this.#input.advance();
+    if (next === true) return true;
+    if (next === false) {
+      this.#exhausted = true;
+      return false;
+    }
+    this.#pendingLoad = next;
     return false;
   }
   get bytes(): Uint8Array {
@@ -226,6 +242,9 @@ class OwnedCursor implements MergeHead {
   release(): void {
     if (this.#closed) return;
     this.#closed = true;
+    const pending = this.#pendingLoad;
+    this.#pendingLoad = null;
+    pending?.catch(() => undefined);
     this.#input.close();
     this.budget.free(this.#bytes);
   }
@@ -472,7 +491,7 @@ class PieceCursor implements MergeHead {
     }
   }
   advance(): boolean {
-    return false;
+    return this.#current !== null && this.#current.advance();
   }
   get bytes(): Uint8Array {
     return need(this.#current).bytes;

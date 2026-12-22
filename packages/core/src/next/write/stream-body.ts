@@ -528,16 +528,17 @@ export async function streamBody(
     writer.varuint(mutation.tableId);
     writer.varuint(mutation.schemaVersion);
   }
+  for (const reset of sequenceResets) {
+    writer.u8(KIND.sequence);
+    writer.varuint(reset.sequenceId);
+    writer.bigint(reset.reservedThrough);
+  }
+  // FTS effect must remain strictly last so `#sealFtsClaim` patches `invalidated` at the final byte.
   if (tx.ftsEffect) {
     writer.u8(KIND.fts);
     writer.varuint(tx.ftsEffect.transaction);
     writer.varuint(tx.ftsEffect.rootSequence);
     writer.u8(tx.ftsEffect.invalidated ? 1 : 0);
-  }
-  for (const reset of sequenceResets) {
-    writer.u8(KIND.sequence);
-    writer.varuint(reset.sequenceId);
-    writer.bigint(reset.reservedThrough);
   }
   return count;
 }

@@ -504,4 +504,131 @@ describe("1.0 explain viewer, ARIA roles, Escape handling, and destroy teardown"
     expect(Number.isNaN(desc[1])).toBe(true);
     expect(desc.slice(2)).toEqual([2, 1, Number.NEGATIVE_INFINITY]);
   });
+
+  it("P3-16 & double-mount: sets isOpen=false on destroy() and cleans up prior mount on same root", () => {
+    const { target } = makeNativeStub();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = host.attachShadow({ mode: "open" });
+
+    const first = createDevtools(root, target, { mode: "inline" });
+    expect(first.isOpen).toBe(true);
+    first.destroy();
+    expect(first.isOpen).toBe(false);
+
+    // Mounting twice on the same shadow root cleans up the first panel rather than stacking two.
+    const a = createDevtools(root, target, { mode: "inline" });
+    expect(a.isOpen).toBe(true);
+    const b = createDevtools(root, target, { mode: "inline" });
+    expect(a.isOpen).toBe(false);
+    expect(b.isOpen).toBe(true);
+    expect(root.querySelectorAll(".panel")).toHaveLength(1);
+    b.destroy();
+    expect(b.isOpen).toBe(false);
+    host.remove();
+  });
+
+  it("keeps restore status successful when onRestored() throws synchronously", async () => {
+    const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+      let v = n;
+      for (let b = 0; b < 8; b += 1) v = (v >>> 1) ^ ((v & 1) === 0 ? 0 : 0xedb88320);
+      return v >>> 0;
+    });
+    const crc32 = (bytes: Uint8Array): number => {
+      let v = 0xffffffff;
+      for (const byte of bytes) v = (v >>> 8) ^ (crcTable[(v ^ byte) & 255] ?? 0);
+      return (v ^ 0xffffffff) >>> 0;
+    };
+    const catPartFrameSize = 48;
+    const archive = new Uint8Array(64 + 48 + catPartFrameSize + 128);
+    const hv = new DataView(archive.buffer, 0, 64);
+    hv.setUint32(0, 0x4e534e4d, true);
+    hv.setUint16(4, 1, true);
+    hv.setUint32(8, 64, true);
+    hv.setUint32(12, 1, true);
+    archive.fill(0xab, 16, 32);
+    hv.setUint32(32, 77, true);
+    hv.setUint32(60, crc32(archive.subarray(0, 60)), true);
+    const fv1 = new DataView(archive.buffer, 64, 48);
+    fv1.setUint32(0, 0x46534e4d, true);
+    archive[68] = 1;
+    fv1.setUint32(16, 1, true);
+    fv1.setUint32(36, crc32(archive.subarray(64, 100)), true);
+    fv1.setUint32(40, crc32(archive.subarray(64, 104)), true);
+    const fv2 = new DataView(archive.buffer, 112, catPartFrameSize);
+    fv2.setUint32(0, 0x46534e4d, true);
+    archive[116] = 2;
+    fv2.setUint32(8, 1, true);
+    fv2.setUint32(16, 1, true);
+    fv2.setUint32(24, 1, true);
+    fv2.setUint32(28, 4, true);
+    fv2.setUint32(36, crc32(archive.subarray(112, 148)), true);
+    fv2.setUint32(40, 0x01020304, true);
+    fv2.setUint32(44, crc32(archive.subarray(112, 156)), true);
+    const footerAt = 64 + 48 + catPartFrameSize;
+    const fEnd = new DataView(archive.buffer, footerAt, 128);
+    fEnd.setUint32(0, 0x46534e4d, true);
+    archive[footerAt + 4] = 255;
+    fEnd.setUint32(8, 3, true);
+    fEnd.setUint32(16, 2, true);
+    fEnd.setUint32(28, 80, true);
+    fEnd.setUint32(36, crc32(archive.subarray(footerAt, footerAt + 36)), true);
+    archive.fill(0xab, footerAt + 40, footerAt + 56);
+    fEnd.setUint32(40 + 16, 77, true);
+    fEnd.setUint32(40 + 32, 3, true);
+    fEnd.setUint32(40 + 40, 1, true);
+    fEnd.setUint32(40 + 48, 1, true);
+    fEnd.setUint32(40 + 56, 5, true);
+    fEnd.setUint32(120, crc32(archive.subarray(footerAt, footerAt + 120)), true);
+
+    const { target } = makeNativeStub();
+    const importSnapshot = vi.fn(async () => undefined);
+    const snapshotTarget: DevtoolsClient = {
+      ...target,
+      exportSnapshot: async () => archive,
+      importSnapshot,
+    };
+    const onRestored = vi.fn(() => {
+      throw new Error("host reopen failed synchronously");
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = host.attachShadow({ mode: "open" });
+    const handle = createDevtools(root, snapshotTarget, {
+      mode: "inline",
+      onRestored,
+      storageKey: `ux-restore-${crypto.randomUUID()}`,
+    });
+
+    try {
+      const picker = root.querySelector<HTMLInputElement>("input.snap-file");
+      if (picker === null) throw new Error("Missing file picker");
+      const file = new File([archive], "snap.minnow");
+      Object.defineProperty(picker, "files", { configurable: true, value: [file] });
+      picker.dispatchEvent(new Event("change"));
+
+      // Confirm the restore dialog.
+      await vi.waitFor(() => {
+        const buttons = [...root.querySelectorAll<HTMLButtonElement>("button")];
+        const confirmBtn = buttons.find((btn) => btn.textContent === "Restore database");
+        expect(confirmBtn).toBeDefined();
+        confirmBtn?.click();
+      });
+
+      await vi.waitFor(() => {
+        expect(importSnapshot).toHaveBeenCalledTimes(1);
+        expect(onRestored).toHaveBeenCalledTimes(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const status = root.querySelector<HTMLElement>(".snap-status");
+      expect(status?.textContent).toMatch(/^restored /);
+      expect(status?.className).toContain("ok");
+      expect(status?.className).not.toContain("warn");
+    } finally {
+      handle.destroy();
+      host.remove();
+    }
+  });
 });

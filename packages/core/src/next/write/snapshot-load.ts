@@ -154,6 +154,8 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   readonly checkValidator?: SnapshotCheckValidator;
   /** Owner-supplied FTS value renderer (`write/` renders text/enum/bool natively when omitted). */
   readonly ftsRenderer?: FtsWriteRenderer;
+  /** Keep small (<= 256 KiB) staged column blocks in governor-charged memory instead of scratch extents. Defaults to true. */
+  readonly inlineStaging?: boolean;
 }
 
 const CHECK_BATCH_VARLEN_BYTES = 1 << 20;
@@ -946,6 +948,7 @@ async function loadAttempt(
           scratchWriter,
           budget,
           options,
+          options.inlineStaging !== false,
         );
         staged.push(current);
         columnIndex++;

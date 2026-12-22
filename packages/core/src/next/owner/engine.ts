@@ -138,8 +138,10 @@ export type RunOutcome = Pick<StatementSummary, "command" | "rowCount" | "counts
 export interface Run {
   /** The executor's stream (B4), pulled by the server. Empty for statements without rows. */
   readonly results: ResultStream;
-  /** Output column metadata when the request was not pre-planned (batch writes with RETURNING). */
-  readonly columns?: readonly WireColumnMeta[];
+  /** Output column metadata when the request was not pre-planned or was re-lowered for a newer catalog. */
+  readonly columns?: readonly WireColumnMeta[] | undefined;
+  /** Catalog version the run was actually lowered against when it differs from the initial plan. */
+  readonly catalogVersion?: number | undefined;
   /** Owner-facing: the terminal `done` may be sent (see "Completions"). */
   readonly done: Promise<RunOutcome>;
   /** After all frames return, fences result-grant/borrowed-IO cleanup. Live teardown awaits

@@ -267,3 +267,21 @@ describe("previewQuery", () => {
     expect(previewQuery(insert, classifyStatement(insert))).toBeUndefined();
   });
 });
+
+describe("a query's own limit", () => {
+  // The console adds its row cap to a query without one: a second LIMIT is a syntax error.
+  it.each([
+    "SELECT name || '!' FROM people ORDER BY id LIMIT 2",
+    "SELECT id::int4 AS x FROM people ORDER BY name LIMIT 2",
+    "SELECT name || '!' FROM people ORDER BY id FETCH FIRST 2 ROWS ONLY",
+    "SELECT * FROM people LIMIT 2",
+  ])("is found in %s", (sql) => {
+    expect(classifyStatement(sql)).toEqual({ kind: "select", limited: true });
+  });
+  it("is not found in an unlimited query", () => {
+    expect(classifyStatement("SELECT name || '!' FROM people ORDER BY id")).toEqual({
+      kind: "select",
+      limited: false,
+    });
+  });
+});

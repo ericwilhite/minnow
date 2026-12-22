@@ -10,7 +10,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { describe, expect, it, vi } from "vitest";
 import { SessionLostError } from "../errors.js";
 import { ProtocolClient } from "../owner/client.js";
-import { ReleaseUnsettledError } from "../storage/contract.js";
+import { ReleaseUnsettledError, StoreQuotaError } from "../storage/contract.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
 import { Governor } from "../memory/governor.js";
@@ -308,6 +308,7 @@ async function controlledHost(
   release: () => ReturnType<OwnerEngineFactory<unknown>["closeFence"]>,
   path = new StandinWritePath(),
   closeSession?: () => Promise<void>,
+  health: { failure: Error | null; quotaRestartMs?: number } = { failure: null },
 ) {
   const registry = new FakeLockRegistry();
   const channel = new MessageChannel();
@@ -343,9 +344,11 @@ async function controlledHost(
       },
       ...(closeSession === undefined ? {} : { closeSession }),
       open: () => engine,
+      healthError: () => health.failure,
     },
     {
       locks: registry.context(),
+      ...(health.quotaRestartMs === undefined ? {} : { quotaRestartMs: health.quotaRestartMs }),
       post: (status) => {
         statuses.push(status);
       },
@@ -357,6 +360,71 @@ async function controlledHost(
 }
 
 describe("the complete step-down contract", () => {
+  /**
+   * Law: docs/storage "Quota self-healing" (the owner steps down cleanly and never wedges) and
+   * errors.ts (a refusal for space is typed). On a full origin every successor failed at its first
+   * background flush: owners replaced each other about once a second (62 in 60 s in Chromium), and
+   * a read and a write waited through all of them without an answer.
+   */
+  it.each([
+    ["the refusal itself", () => new StoreQuotaError()],
+    ["a failure it caused", () => new Error("flush failed", { cause: new StoreQuotaError() })],
+  ])(
+    "a new owner failed by a full origin answers requests before it steps down (%s)",
+    async (_, failure) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const health = { failure: null as Error | null, quotaRestartMs: 1_000 };
+      const readyAt = performance.now();
+      const h = await controlledHost(() => undefined, new StandinWritePath(), undefined, health);
+      const stopped = () => h.statuses.some((status) => status.t === "minnow:stopped");
+      try {
+        health.failure = failure();
+        // The health check of each request finds the failure; the owner still answers it.
+        for (let k = 0; k < 3; k++) {
+          const settled = h.client.query("SELECT 1").then(
+            () => "answered",
+            () => "answered",
+          );
+          expect(await Promise.race([settled, sleep(200).then(() => "no answer")])).toBe(
+            "answered",
+          );
+          expect(stopped(), "the owner still serves").toBe(false);
+        }
+        await vi.waitFor(() => {
+          expect(stopped()).toBe(true);
+        }, 5_000);
+        expect(performance.now() - readyAt).toBeGreaterThanOrEqual(990);
+        expect(h.events).toEqual(["engine close", "release"]);
+      } finally {
+        h.client.close();
+        log.mockRestore();
+      }
+    },
+  );
+
+  it("steps down at once for a full origin once it served long enough, and for any other failure", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      for (const [failure, quotaRestartMs] of [
+        [new StoreQuotaError(), 0],
+        [new Error("disk failed"), 60_000],
+      ] as const) {
+        const health = { failure: null as Error | null, quotaRestartMs };
+        const h = await controlledHost(() => undefined, new StandinWritePath(), undefined, health);
+        health.failure = failure;
+        // Nothing reconnects this client, so its request settles only when it closes.
+        const request = h.client.query("SELECT 1").catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(h.statuses.some((status) => status.t === "minnow:stopped")).toBe(true);
+        }, 2_000);
+        h.client.close();
+        await request;
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("awaits the factory's storage session close before releasing the lease", async () => {
     const sessionClose = deferred<undefined>();
     const release = deferred<undefined>();
@@ -587,6 +655,39 @@ describe("the complete step-down contract", () => {
     expect(error).toMatchObject({ effect: "unknown" });
     expect(log.mock.calls.flat().map(String).join(" ")).toMatch(/reload/iu);
     await vi.waitFor(() => expect(h.registry.held(ownerLockName("controlled"))).toBe(false));
+    await path.flush();
+    await h.engine.close();
+    h.client.close();
+    log.mockRestore();
+  });
+
+  it("leaves the default session usable when an autocommit write was pending at an unsettled release", async () => {
+    // Law: errors.ts, "send ROLLBACK to use the session again" is for a lost transaction, and an
+    // autocommit statement has none. Browser evidence: an IndexedDB UnknownError burst left a
+    // page that never opened a transaction refused for good.
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const path = new StandinWritePath({ autoFlush: false });
+    const h = await controlledHost(() => {
+      throw new ReleaseUnsettledError({
+        drained: 0,
+        aborted: 1,
+        unsettled: 1,
+        transactions: [],
+        waitedMs: 1500,
+      });
+    }, path);
+    await flushUntil(path, h.client.query("CREATE TABLE pending (id INT PRIMARY KEY)"));
+    const diagnostic = deferred<undefined>();
+    h.client.onOwnerError = () => diagnostic.resolve(undefined);
+    const write = h.client
+      .query("INSERT INTO pending VALUES (1)", [], { mutation: true })
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(path.appliedLsn).toBeGreaterThan(path.durableLsn));
+    await h.started.stop("closing", true);
+    await diagnostic.promise;
+    // The write may have become durable: its own outcome stays unknown.
+    expect(await write).toMatchObject({ name: "SessionLostError", effect: "unknown" });
+    expect(h.client.lostSessions.size).toBe(0);
     await path.flush();
     await h.engine.close();
     h.client.close();

@@ -46,6 +46,10 @@ export function toRunnableBody(compiled: string): string {
       if (clause === undefined) return `__require(${JSON.stringify(specifier)});`;
       return `const ${binding(clause)} = __require(${JSON.stringify(specifier)});`;
     })
+    .replace(
+      DYNAMIC_IMPORT,
+      (_whole, _quote, specifier: string) => `__import(${JSON.stringify(specifier)})`,
+    )
     .replace(/^([ \t]*)export\s+(?=(?:async\s+)?(?:const|let|var|function|class)\b)/gm, "$1")
     .replace(/^[ \t]*export\s*\{[^}]*\}\s*;?[ \t]*$/gm, "");
 }
@@ -138,8 +142,16 @@ export async function runSnippet(compiled: string, scope: RunScope): Promise<Run
     return found;
   };
 
-  const names = [...Object.keys(scope.globals), "console", "__require"];
-  const values = [...Object.values(scope.globals), printer, require];
+  const dynamicImport = (specifier: string): Promise<unknown> => {
+    try {
+      return Promise.resolve(require(specifier));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+
+  const names = [...Object.keys(scope.globals), "console", "__require", "__import"];
+  const values = [...Object.values(scope.globals), printer, require, dynamicImport];
   const started = performance.now();
   try {
     const returned = await new AsyncFunction(...names, toRunnableBody(compiled))(...values);

@@ -132,6 +132,8 @@ function watchStepWaits() {
   /** Each admission token's step (`observeRelief` names the token, run inside the step's tag). */
   const tokens = new WeakMap<object, object>();
   const observed = new Map<object, object>();
+  /** Each step's most tables with a frozen memtable its relief awaited at once. */
+  const relieved = new Map<object, number>();
   /** The writer's growth made outside every step inside a flush, still listed. */
   const outside = new Set<StepWait>();
   const list = (step: object, wait: StepWait) => {
@@ -155,6 +157,7 @@ function watchStepWaits() {
     if (flushing !== null && flushing.length > 0) {
       const tables = new Set(flushing);
       relieving.set(step, tables);
+      relieved.set(step, Math.max(relieved.get(step) ?? 0, tables.size));
       for (const wait of outside) if (tables.has(need(wait.flush))) list(step, wait);
     } else {
       relieving.delete(step);
@@ -230,6 +233,8 @@ function watchStepWaits() {
     tick: () => ++clock,
     /** Whether the step's relief awaits a flush now (`WritePathImpl.observeRelief`). */
     relieving: (tag: object) => relieving.has(tag),
+    /** The most tables with a frozen memtable the step's relief awaited at once (0: no relief). */
+    relieved: (tag: object) => relieved.get(tag) ?? 0,
     /** The admission tokens each step's relief was observed under. */
     tokens: (tag: object) =>
       [...observed].filter(([, step]) => step === tag).map(([token]) => token),
@@ -399,6 +404,8 @@ interface Outcome {
   readonly failure: string;
   /** Flushes during the step; pins its freezes funded from its hold. */
   readonly flushes: number;
+  /** The most tables with a frozen memtable the step's relief awaited at once (0: no relief). */
+  readonly relieved: number;
   readonly pins: number;
   /** How far the row floor rose above what the row account holds once a pin moved (0: never). */
   readonly floorAbove: number;
@@ -846,6 +853,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
           r,
           failure,
           flushes,
+          relieved: steps.relieved(stepId),
           pins,
           floorAbove,
           admitted,
@@ -1914,14 +1922,18 @@ it("refuses an UPDATE whose step can never be funded, typed, before either half"
   }).toEqual({ admitted: true, step: "typed", failure: "null", stored: 0 });
 }, 60_000);
 
-// UPDATE's delete half opens a live memtable for its tombstones when none is live, and pins the new
-// state: inside its step now (LIVE_KEY_WRITER_UNSTEPPED ruling 1), so a pin neither the metadata
-// account nor the step's hold funds is the step's freeze's refusal, typed 53200, before the
-// statement's effect, nothing stored. It escaped as an untyped ParseBudgetError (#89 r4 review
-// P2-3: an upsert over SQL, beside other sessions). Forced: the metadata account and the move of the
-// hold's credit into it refuse only the delete half's publication. `spilled`: the statement finds
-// no live memtable, and the spill's flush is released once the step's relief awaits it.
-it("refuses the pin of the delete half's new memtable in its step, typed, nothing stored", async () => {
+// A freeze publishes a new state over the root already published, and every state over one root
+// shares that root's space pin (`#pinRoot`, state-pin-publish-race.test.ts): it charges no pin, so
+// no pressure on the metadata account can refuse it. Each state had its own pin before, and these
+// tests forced that pin's refusal (#89 r2 review P2-2 to r8 review P2-1), which is now unreachable.
+// They keep the same pressure (the metadata account and the move of the hold's credit into it refuse
+// everything a freeze asks) and hold the freeze to the stronger law: it asks nothing, and the
+// step is written.
+
+// UPDATE's delete half opens a live memtable for its tombstones when none is live, inside its step
+// (LIVE_KEY_WRITER_UNSTEPPED ruling 1). `spilled`: the statement finds no live memtable, and the
+// spill's flush is released once the step's relief awaits it.
+it("charges no pin for the delete half's new memtable in its step", async () => {
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { liveMemtable } = engine;
@@ -1932,9 +1944,11 @@ it("refuses the pin of the delete half's new memtable in its step, typed, nothin
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { allocate } = budget;
   let deleteHalf = false;
+  let opened = 0;
   let refused = 0;
   engine.liveMemtable = function (this: WritePathImpl, ...args) {
     deleteHalf = args[1] === 0;
+    if (deleteHalf && this.stepHeld) opened++;
     try {
       return liveMemtable.apply(this, args);
     } finally {
@@ -1942,7 +1956,11 @@ it("refuses the pin of the delete half's new memtable in its step, typed, nothin
     }
   };
   governor.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
-    return deleteHalf ? false : transferCredit.call(this, source, target, bytes);
+    if (deleteHalf) {
+      refused++;
+      return false;
+    }
+    return transferCredit.call(this, source, target, bytes);
   };
   budget.allocate = function (this: MetadataBudget, bytes: number) {
     if (deleteHalf) {
@@ -1956,13 +1974,21 @@ it("refuses the pin of the delete half's new memtable in its step, typed, nothin
       { kind: "update", rows: 2, width: MiB / 2, memtableRows: 2, share: 0.9, spilled: true },
       false,
     );
-    expect(refused, "the new state's pin was refused").toBeGreaterThan(0);
+    expect(opened, "the delete half opened its memtable in the step").toBeGreaterThan(0);
+    expect(refused, "charges the new state asked").toBe(0);
     expect({
       admitted: outcome.admitted,
-      step: typed(outcome.step) ? "typed" : outcome.step,
+      step: outcome.step,
+      ended: outcome.ended,
       failure: outcome.failure,
       stored: outcome.stored,
-    }).toEqual({ admitted: true, step: "typed", failure: "null", stored: 0 });
+    }).toEqual({
+      admitted: true,
+      step: "written",
+      ended: "committed",
+      failure: "null",
+      stored: 2,
+    });
   } finally {
     engine.liveMemtable = liveMemtable;
     governor.transferCredit = transferCredit;
@@ -1971,15 +1997,10 @@ it("refuses the pin of the delete half's new memtable in its step, typed, nothin
 }, 60_000);
 
 // Relief's freezes (`#relieve`: the largest live memtables frozen to make room for a step's rows)
-// published their new state outside `#freezing`, so a refused pin escaped as the untyped
-// ParseBudgetError (346 bytes; #89 r4 review P2-2, 6 of 6 runs). Now it is charged as a step's
-// freeze's: from the step's hold, else refused typed before relief's effect (the memtable live, the
-// state unpublished), and that refusal is relief's "not enough freed": the step waits for its rows
-// in the governor, and is written or refused 53200 (the history checks every row stored). Forced: the
-// metadata account and the move of the hold's credit into it refuse only relief's publication,
-// once the history's setup has run. Relief is private, so it is told by its frame.
+// charge no pin either (the note above), and the history checks every row stored. The pressure is
+// armed once the history's setup has run. Relief is private, so a charge is told by its frame.
 for (const kind of ["insert", "update"] as const)
-  it(`refuses the pin of relief's freeze typed, and the step waits for its rows (${kind})`, async () => {
+  it(`charges no pin for relief's freeze (${kind})`, async () => {
     const governor = Governor.prototype;
     // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
     const { tryAdmit, transferCredit } = governor;
@@ -2002,7 +2023,11 @@ for (const kind of ["insert", "update"] as const)
       return tryAdmit.apply(this, args);
     };
     governor.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
-      return relief() ? false : transferCredit.call(this, source, target, bytes);
+      if (relief()) {
+        refused++;
+        return false;
+      }
+      return transferCredit.call(this, source, target, bytes);
     };
     budget.allocate = function (this: MetadataBudget, bytes: number) {
       if (relief()) {
@@ -2016,14 +2041,11 @@ for (const kind of ["insert", "update"] as const)
         { kind, rows: 4, width: MiB, memtableRows: 8, share: 0.9, preRows: 4, preWide: false },
         false,
       );
-      expect(refused, "relief's new state's pin was refused").toBeGreaterThan(0);
-      expect({
-        step: outcome.step === "written" || typed(outcome.step) ? "written or typed" : outcome.step,
-        ended: outcome.ended,
-        failure: outcome.failure,
-      }).toEqual({
-        step: "written or typed",
-        ended: outcome.step === "written" ? "committed" : "n/a",
+      expect(outcome.relieved, "relief froze a memtable").toBeGreaterThan(0);
+      expect(refused, "charges relief's new state asked").toBe(0);
+      expect({ step: outcome.step, ended: outcome.ended, failure: outcome.failure }).toEqual({
+        step: "written",
+        ended: "committed",
         failure: "null",
       });
     } finally {
@@ -2336,37 +2358,29 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
   reach.assertReached();
 }, 600_000);
 
-// Relief refused part way (#89 r6 review P2-1): `#relieve` freezes the two largest live memtables,
-// and a refused pin threw out of the loop before relief staged and scheduled the flush. With the
-// first freeze published and the second refused, the first memtable stayed frozen with no flush,
-// and the step waited in the governor for memory its own flush would free: stalled while the other
-// holder kept its memory, refused 53200 once it let go, where it is written in milliseconds
-// unforced. A refusal now stops the freezing, not the relief. Forced at each of relief's pins in
-// turn (the first, the second, every one), with the other holder keeping its memory or letting go.
+// Relief beside a holder that keeps its memory or lets go: `#relieve` freezes the two largest live
+// memtables an attempt, and the step is written at once from what they free, never waiting in the
+// governor for memory its own flush would free. The metadata account and the move of the hold's
+// credit refuse everything relief's publications ask, which is nothing: a freeze charges no pin
+// (the note at "the delete half's new memtable"). A refused pin once threw out of relief with its
+// first memtable frozen and unflushed (#89 r6 review P2-1), or after one attempt (#89 r7 P2-1), and
+// the step stalled.
 // Shape: u holds 6 × 1 MiB committed live rows, t one small row; the other holder takes all free
-// memory but 64 KiB; the step inserts 2 × 1 MiB into t. Or the first freeze is short (#89 r7 review
-// P2-1): v holds 3 × 1 MiB and u 2 × 1 MiB, so flushing v, relief's first freeze, does not fund the
-// step on its own; relief that threw the refusal after that attempt left the step waiting in the
-// governor for u's memory (stalled while the holder kept its memory), and it now tries again,
-// freezing u, the memtable whose pin was refused, and t. Or, with no pin refused, the memory relief
-// could free is spread over 40 live memtables of 128 KiB (#89 r8 review P2-1): relief that stopped
-// after 8 attempts (16 freezes) left the step waiting in the governor for the 24 it had not frozen,
-// stalled while the holder kept its memory (main the same); it now goes on while an attempt froze
-// something.
-// With the first pin refused, nothing is frozen and u's rows stay: the step waits, so only a holder
-// that lets go is drawn there (one that keeps its memory would stall it by construction).
-const RELIEF_REFUSED = [
-  ["first", "lets go", "first freeze funds"],
-  ["second", "keeps", "first freeze funds"],
-  ["second", "lets go", "first freeze funds"],
-  ["every", "lets go", "first freeze funds"],
-  ["second", "keeps", "first freeze short"],
-  ["second", "lets go", "first freeze short"],
-  ["no", "keeps", "forty small"],
-  ["no", "lets go", "forty small"],
+// memory but 64 KiB; the step inserts 2 × 1 MiB into t. Or the first attempt is short: v holds
+// 3 × 1 MiB and u 2 × 1 MiB. Or the memory relief could free is spread over 40 live memtables of
+// 128 KiB (#89 r8 review P2-1): relief that stopped after 8 attempts (16 freezes) left the step
+// waiting in the governor for the 24 it had not frozen, stalled while the holder kept its memory
+// (main the same); it now goes on while an attempt froze something.
+const RELIEF = [
+  ["keeps", "first freeze funds"],
+  ["lets go", "first freeze funds"],
+  ["keeps", "first freeze short"],
+  ["lets go", "first freeze short"],
+  ["keeps", "forty small"],
+  ["lets go", "forty small"],
 ] as const;
-for (const [refused, holder, shape] of RELIEF_REFUSED)
-  it(`relief whose ${refused} pin is refused still flushes what it froze (holder ${holder}, ${shape})`, async () => {
+for (const [holder, shape] of RELIEF)
+  it(`relief's freezes charge no pin and fund the step at once (holder ${holder}, ${shape})`, async () => {
     Governor.stallAfterMs = 5_000;
     const harness = new Harness("strict", "memory");
     const governor = new Governor(32 * MiB);
@@ -2380,8 +2394,7 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
     const { transferCredit } = prototype;
     const steps = watchStepWaits();
     let armed = false;
-    let pins = 0;
-    let refusedPins = 0;
+    let charges = 0;
     const reliefPin = () => {
       if (!armed) return false;
       const limit = Error.stackTraceLimit;
@@ -2390,24 +2403,16 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
       Error.stackTraceLimit = limit;
       return stack.includes("#relieve") && stack.includes("#setView");
     };
-    // The pin a relief publication charges: refused when it is the one this case refuses. The
-    // move of the hold's credit into the account is refused with it.
-    let refusing = false;
+    // Anything a relief publication asks is refused, from the account or the hold's credit.
     budget.allocate = function (this: MetadataBudget, bytes: number) {
-      if (reliefPin()) {
-        pins++;
-        refusing =
-          refused === "every" ||
-          (refused === "first" ? pins === 1 : refused === "second" && pins === 2);
-        if (refusing) {
-          refusedPins++;
-          return false;
-        }
-      }
-      return allocate.call(this, bytes);
+      if (!reliefPin()) return allocate.call(this, bytes);
+      charges++;
+      return false;
     };
     prototype.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
-      return reliefPin() && refusing ? false : transferCredit.call(this, source, target, bytes);
+      if (!reliefPin()) return transferCredit.call(this, source, target, bytes);
+      charges++;
+      return false;
     };
     const undo: Array<() => void> = [];
     let other: Grant | null = null;
@@ -2495,29 +2500,14 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
       const frozen = [t, ...filled]
         .flatMap((id) => path.state().tables.get(id)?.memtables ?? [])
         .filter((memtable) => memtable.state === "frozen").length;
-      if (refused === "no") expect(refusedPins).toBe(0);
-      else expect(refusedPins, "the pin this case refuses was refused").toBeGreaterThan(0);
-      const answer = step === "written" ? step : typed(step) ? "written or typed" : step;
+      expect(steps.relieved(stepId), "relief froze a memtable").toBeGreaterThan(0);
+      expect(charges, "charges relief's publications asked").toBe(0);
       expect({
-        answer,
+        answer: step,
         waited: path.maintenance.rowWaits > waitsBefore,
         frozen,
         failure: path.failure === null ? "null" : answerOf(path.failure),
-      }).toEqual({
-        // What the first freeze made room for funds the step at once: written with no wait. When it
-        // is short, relief's next attempt freezes the rest: written with no wait too, as when relief
-        // needs more than 8 attempts. With nothing frozen, the step waits, then is written or
-        // refused typed.
-        answer:
-          refused === "second" || refused === "no"
-            ? "written"
-            : answer === "written"
-              ? step
-              : "written or typed",
-        waited: refused !== "second" && refused !== "no",
-        frozen: 0,
-        failure: "null",
-      });
+      }).toEqual({ answer: "written", waited: false, frozen: 0, failure: "null" });
       other?.close();
       other = null;
       for (const each of undo.splice(0)) each();
@@ -2713,15 +2703,13 @@ it("ends a foreign-key child's statement beside R committed or refused typed", a
   });
 }, 60_000);
 
-// A freeze's pin the step's hold cannot fund is refused typed, before the step's effect, and the
-// write path stays usable (#89 r3 review P2-1): the state pin's ParseBudgetError escaped untyped
-// when the pin count ran out (`#chargeMetadata`; only a rollback reserve's was mapped). Here, while
-// the step's freezes charge, the metadata account cannot grow and the move of a pin's credit into it
-// is refused, as when the count is spent. Both are forced: left to the history, whether the account
-// grew decided whether a pin moved at all (#89 r3 CI 46953183965: none moved under coverage).
-it("refuses a freeze's pin its hold cannot fund, typed", async () => {
-  // Refused only for the new state's pin of a step's freeze (`liveMemtable` with rows, inside the
-  // step's hold): the metadata account's other growth moves credit from the rows too.
+// A step's freezes ask no pin of its hold: with the metadata account unable to grow and every move
+// of the hold's credit into it refused while they publish, the step is written as it is unforced.
+// The state pin's ParseBudgetError escaped here untyped when the hold's pin count ran out (#89 r3
+// review P2-1); the shared root pin leaves nothing to refuse (the note above).
+it("charges no pin for a step's own freezes", async () => {
+  // Only a step's freeze (`liveMemtable` with rows, inside the step's hold): the metadata account's
+  // other growth moves credit from the rows too.
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { liveMemtable } = engine;
@@ -2736,6 +2724,7 @@ it("refuses a freeze's pin its hold cannot fund, typed", async () => {
   // Armed once the history's setup has run: its earlier writes take steps of their own.
   let armed = false;
   let freezing = false;
+  let freezes = 0;
   let refused = 0;
   governor.tryAdmit = function (this: Governor, ...args) {
     if (args[0].label === "another holder") armed = true;
@@ -2743,8 +2732,11 @@ it("refuses a freeze's pin its hold cannot fund, typed", async () => {
   };
   engine.liveMemtable = function (this: WritePathImpl, ...args) {
     freezing = armed && this.stepHeld && args[1] !== 0;
+    const before = this.state();
     try {
-      return liveMemtable.apply(this, args);
+      const live = liveMemtable.apply(this, args);
+      if (freezing && this.state() !== before) freezes++;
+      return live;
     } finally {
       freezing = false;
     }
@@ -2757,13 +2749,17 @@ it("refuses a freeze's pin its hold cannot fund, typed", async () => {
     return transfer.call(this, source, target, bytes);
   };
   budget.allocate = function (this: MetadataBudget, bytes: number) {
-    return freezing ? false : allocate.call(this, bytes);
+    if (!freezing) return allocate.call(this, bytes);
+    refused++;
+    return false;
   };
   try {
     const outcome = await history(PINNED_G2B);
-    expect(refused, "a pin's move was refused").toBeGreaterThan(0);
-    expect({ typed: typed(outcome.step), failure: outcome.failure }).toEqual({
-      typed: true,
+    expect(freezes, "states the step's freezes published").toBeGreaterThan(0);
+    expect(refused, "charges they asked").toBe(0);
+    expect({ step: outcome.step, ended: outcome.ended, failure: outcome.failure }).toEqual({
+      step: "written",
+      ended: "committed",
       failure: "null",
     });
   } finally {
@@ -2839,7 +2835,7 @@ it("clears the row floor only on the newest hold's release, by identity", async 
   expect(governor.usedBytes).toBe(0);
 });
 
-it("holds a DELETE publication pin when admission relief flushes the tombstone receiver", async () => {
+it("a DELETE charges no publication pin when admission relief flushes the tombstone receiver", async () => {
   const h = new Harness("strict", "memory");
   const path = await h.open();
   const admit = path.admit.bind(path);
@@ -2868,9 +2864,11 @@ it("holds a DELETE publication pin when admission relief flushes the tombstone r
     const receivers = tables.map((id) => need(path.state().tables.get(id)?.memtables.at(-1)));
     const receiver = need(receivers[1]);
     expect(receiver.state).toBe("live");
-    const reliefDenied = new Set<number>();
+    // The delete's publications: relief's freezes of both tables, then the tombstones' new memtable.
+    const frozen = new Set<number>();
     let opening = false;
-    let denied = false;
+    let opened = 0;
+    let charges = 0;
     path.admit = (bytes, growth, wait, rows, token) =>
       admit(
         bytes,
@@ -2885,6 +2883,7 @@ it("holds a DELETE publication pin when admission relief flushes the tombstone r
         "published",
       );
       opening = true;
+      opened++;
       try {
         return live(id, rows);
       } finally {
@@ -2892,30 +2891,26 @@ it("holds a DELETE publication pin when admission relief flushes the tombstone r
       }
     };
     budget.allocate = function (bytes) {
-      if (opening && !denied) {
-        denied = true;
-        return false;
-      }
-      // Both relief freezes must use the fallback too. Deny the first state-pin charge for each
-      // frozen memtable, without denying the allocation once its transfer funded the pin.
-      const frozen = receivers.find(
-        (memtable) => memtable.state === "frozen" && !reliefDenied.has(memtable.tableId),
-      );
-      if (bytes === 346 && frozen !== undefined) {
-        reliefDenied.add(frozen.tableId);
+      const stack = new Error().stack ?? "";
+      if (opening || (stack.includes("#relieve") && stack.includes("#setView"))) {
+        charges++;
         return false;
       }
       return allocate.call(this, bytes);
     };
     const pins = path.maintenance.stepPins;
+    WritePathImpl.observeRelief = (_token, flushing) => {
+      for (const id of flushing ?? []) frozen.add(id);
+    };
     await autocommit(path, async (s) => {
       expect(await s.table(t).delete(batch(locators(await locate(s.view, t, [42]), t)), null)).toBe(
         1,
       );
     });
-    expect(reliefDenied.size, "both relief freezes needed fallback credit").toBe(2);
-    expect(denied, "the new publication had to use its fallback credit").toBe(true);
-    expect(path.maintenance.stepPins - pins).toBe(3);
+    expect([...frozen].sort(), "relief froze both tables").toEqual([...tables].sort());
+    expect(opened, "the tombstones' memtable was opened").toBeGreaterThan(0);
+    expect(charges, "charges the publications asked").toBe(0);
+    expect(path.maintenance.stepPins - pins, "pins funded from the step's hold").toBe(0);
     const view = path.pin();
     try {
       expect(await rowsOf(view, t)).toEqual([]);
@@ -2926,6 +2921,7 @@ it("holds a DELETE publication pin when admission relief flushes the tombstone r
     path.admit = admit;
     path.liveMemtable = live;
     budget.allocate = allocate;
+    WritePathImpl.observeRelief = null;
     await h.close();
   }
 });

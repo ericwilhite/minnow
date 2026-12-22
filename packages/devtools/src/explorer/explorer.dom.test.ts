@@ -170,3 +170,29 @@ describe("explorer live mode and a page in flight", () => {
     });
   });
 });
+
+describe("explorer key edits", () => {
+  it("rereads a row whose key was edited by its new key, in place", async () => {
+    const { database, explorer, rows, cell } = await harness();
+    close = async () => {
+      explorer.destroy();
+      await database.close();
+    };
+    expect(cell(3, 0)).toBe("3");
+    const target = explorer.node.querySelector('.grid-row[data-index="3"]')?.children[0];
+    target?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    const input = explorer.node.querySelector<HTMLInputElement>(".cell-input");
+    expect(input).not.toBeNull();
+    if (input === null) return;
+    input.value = "9003";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    // The row stays where it was, showing what landed: its new key.
+    await vi.waitFor(() => {
+      expect(cell(3, 0)).toBe("9003");
+    });
+    expect(rows()).toBe(200);
+    expect(
+      (await database.query("SELECT event_id FROM events WHERE event_id IN (3, 9003)")).rows(),
+    ).toEqual([{ event_id: 9003 }]);
+  });
+});

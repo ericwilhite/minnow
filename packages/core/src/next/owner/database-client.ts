@@ -1,6 +1,8 @@
 import { linkSignals, ownedController, sharedSignal, sharedSignalCache } from "../signals.js";
 import type {
   CheckIntegrityOptions,
+  CompactOptions,
+  CompactReport,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
@@ -20,6 +22,8 @@ import type {
 } from "./snapshot-api.js";
 export type {
   CheckIntegrityOptions,
+  CompactOptions,
+  CompactReport,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
@@ -59,13 +63,14 @@ import type {
 } from "./api.js";
 export type { StorageStats, UpsertConflictOperator, UpsertConflictWhere, UpsertOptions };
 import { resultColumn } from "./api.js";
-import { ProtocolClient, type ProtocolTask } from "./client.js";
+import { assertSqlArgs, ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
 import type { WireInputColumn } from "./frame.js";
-import { localClone } from "./local-clone.js";
+import { localClone, sharedMemoryRefusal } from "./local-clone.js";
+import { copyUint8Array, isSharedMemory, isUint8ArrayBrand } from "../buffer-brand.js";
 import {
   DEFAULT_RESULT_WINDOW_BYTES,
   type WireUpsertConflictWhere,
@@ -212,9 +217,30 @@ export interface ClientLifecycle {
 interface Shared {
   readonly protocol: ProtocolClient;
   readonly calls: Set<Promise<unknown>>;
-  readonly cursors: Set<Cursor<unknown>>;
+  readonly cursors: Set<WeakRef<Cursor<unknown>>>;
   closing: boolean;
   nextSession: number;
+}
+interface WeakSetPrunerEntry {
+  readonly set: { delete(value: never): boolean };
+  readonly ref: WeakRef<object>;
+}
+// Use a plain data token (never a closure created alongside `store` or `cursor`), because JS
+// engines share one lexical context across sibling closures in the same function scope and would
+// keep the weakly tracked object strongly reachable through the FinalizationRegistry held value.
+const weakSetPruner =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<WeakSetPrunerEntry>(({ set, ref }) => {
+        set.delete(ref as never);
+      })
+    : null;
+
+function registerWeakSetCleanup<T extends object>(
+  set: Set<WeakRef<T>>,
+  ref: WeakRef<T>,
+  target: T,
+): void {
+  weakSetPruner?.register(target, { set, ref }, ref);
 }
 interface Scope {
   active: boolean;
@@ -236,26 +262,59 @@ const UPSERT_CONFLICT_OPERATORS = new Set<string>([
   "is not",
 ]);
 
-function isWireValue(value: unknown): value is WireValue {
+/** Nesting past this is refused: no SQL array has that many dimensions, and a recursive copy
+ * of a deeper caller value could overflow the stack. */
+const MAX_CONFLICT_VALUE_DEPTH = 32;
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- Intrinsic, called with its receiver.
+const intrinsicGetTime = Date.prototype.getTime;
+
+function invalidConflictValue(): TypeError {
+  return new TypeError("upsert conflictWhere.value must be a valid parameter value");
+}
+
+/**
+ * Validates and copies a guarded upsert's comparison value in one walk, so what is sent is what
+ * was checked and the caller cannot change it afterwards. Bytes and dates are copied through their
+ * internal slots (an overridden `getTime`, `buffer` or `length` changes nothing); shared memory is
+ * refused like every other protocol input (local-clone.ts); a cyclic or deeper-than-any-SQL-array
+ * value is refused with `TypeError` instead of overflowing the stack.
+ */
+function cloneConflictValue(value: unknown, ancestors: Set<unknown>, depth: number): WireValue {
   if (
     value === null ||
     typeof value === "boolean" ||
     typeof value === "number" ||
     typeof value === "bigint" ||
-    typeof value === "string" ||
-    value instanceof Date ||
-    value instanceof Uint8Array
+    typeof value === "string"
   )
-    return true;
-  if (Array.isArray(value)) return value.every(isWireValue);
-  return false;
-}
-
-function cloneWireValue(value: WireValue): WireValue {
-  if (value instanceof Uint8Array) return new Uint8Array(value);
-  if (value instanceof Date) return new Date(value.getTime());
-  if (Array.isArray(value)) return value.map(cloneWireValue);
-  return value;
+    return value;
+  if (typeof value !== "object") throw invalidConflictValue();
+  if (isSharedMemory(value)) throw sharedMemoryRefusal();
+  if (isUint8ArrayBrand(value)) return copyUint8Array(value);
+  if (Array.isArray(value)) {
+    if (depth >= MAX_CONFLICT_VALUE_DEPTH)
+      throw new TypeError(
+        `upsert conflictWhere.value nests deeper than ${String(MAX_CONFLICT_VALUE_DEPTH)} arrays`,
+      );
+    if (ancestors.has(value)) throw new TypeError("upsert conflictWhere.value contains a cycle");
+    ancestors.add(value);
+    const source = value as readonly unknown[];
+    const length = source.length;
+    const copy = new Array<WireValue>(length);
+    for (let i = 0; i < length; i++) copy[i] = cloneConflictValue(source[i], ancestors, depth + 1);
+    ancestors.delete(value);
+    return copy;
+  }
+  // Brand-check [[DateValue]] directly so cross-realm Date instances are copied cleanly without
+  // relying on same-realm `instanceof Date`.
+  let time: number;
+  try {
+    time = intrinsicGetTime.call(value);
+  } catch {
+    throw invalidConflictValue();
+  }
+  return new Date(time);
 }
 
 function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
@@ -266,12 +325,11 @@ function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
     throw new TypeError("upsert conflictWhere.column must be a non-empty string");
   if (typeof candidate.operator !== "string" || !UPSERT_CONFLICT_OPERATORS.has(candidate.operator))
     throw new TypeError(`Invalid upsert conflictWhere operator: ${String(candidate.operator)}`);
-  if (!isWireValue(candidate.value))
-    throw new TypeError("upsert conflictWhere.value must be a valid parameter value");
+  const value = cloneConflictValue(candidate.value, new Set(), 0);
   if (
     (candidate.operator === "is" || candidate.operator === "is not") &&
-    candidate.value !== null &&
-    typeof candidate.value !== "boolean"
+    value !== null &&
+    typeof value !== "boolean"
   )
     throw new TypeError(
       `upsert conflictWhere operator "${candidate.operator}" requires null or a boolean value`,
@@ -279,7 +337,7 @@ function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
   return {
     column: candidate.column,
     operator: candidate.operator as UpsertConflictOperator,
-    value: cloneWireValue(candidate.value),
+    value,
   };
 }
 
@@ -365,6 +423,11 @@ class ClientSql implements SqlExecutor {
     queryOnly: boolean,
     prepared: number | null = null,
   ): Promise<Result<TRow>> {
+    try {
+      assertSqlArgs(sql, params);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new TypeError(String(error)));
+    }
     return this.request(
       {
         t: "statement",
@@ -407,6 +470,10 @@ class ClientSql implements SqlExecutor {
   ): Cursor<TRow> {
     this.check();
     const signal = this.signal(options.signal);
+    const sharedCursors = this.shared.cursors;
+    const scope = this.scope;
+    let sharedRef: WeakRef<Cursor<unknown>> | null = null;
+    let scopeCursor: Cursor<unknown> | null = null;
     const cursor = clientCursor<TRow>(
       this.shared.protocol,
       sql,
@@ -414,18 +481,27 @@ class ClientSql implements SqlExecutor {
       this.session,
       { ...options, ...(signal === undefined ? {} : { signal }) },
       () => {
-        this.shared.cursors.delete(cursor);
-        this.scope?.cursors.delete(cursor);
+        if (sharedRef !== null) {
+          sharedCursors.delete(sharedRef);
+          weakSetPruner?.unregister(sharedRef);
+        }
+        if (scope !== null && scopeCursor !== null) scope.cursors.delete(scopeCursor);
       },
       prepared,
       () => this.check(),
     );
-    this.shared.cursors.add(cursor);
-    this.scope?.cursors.add(cursor);
+    sharedRef = new WeakRef(cursor);
+    sharedCursors.add(sharedRef);
+    registerWeakSetCleanup(sharedCursors, sharedRef, cursor);
+    if (scope !== null) {
+      scopeCursor = cursor;
+      scope.cursors.add(scopeCursor);
+    }
     return cursor;
   }
   async prepare(sql: string, options: CallOptions = {}): Promise<PreparedStatement> {
     this.check();
+    assertSqlArgs(sql);
     const signal = this.signal(options.signal);
     signal?.throwIfAborted();
     const task = this.shared.protocol.prepareTask(sql, this.session);
@@ -544,7 +620,7 @@ class ClientSql implements SqlExecutor {
   }
 }
 export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
-  readonly #liveStores = new Set<{ close(): Promise<void> }>();
+  readonly #liveStores = new Set<WeakRef<{ close(): Promise<void> }>>();
   readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
   readonly #activeTransactions = new Set<Scope>();
   liveQuery<R extends object = Row>(
@@ -553,21 +629,26 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     options: LiveStoreOptions<R> = {},
   ): LiveStore<R> {
     this.check();
+    assertSqlArgs(sql, params);
     const store = new LiveStore<R>(this.shared.protocol, sql, params, options);
     // A parameter or options getter can close the client while the store captures its source.
     if (this.shared.closing) {
       void this.track(store.close());
       throw new ClientClosedError();
     }
+    const stores = this.#liveStores;
+    const ref = new WeakRef<{ close(): Promise<void> }>(store);
     const close = store.close.bind(store);
     store.close = async () => {
       try {
         await close();
       } finally {
-        this.#liveStores.delete(store);
+        stores.delete(ref);
+        weakSetPruner?.unregister(ref);
       }
     };
-    this.#liveStores.add(store);
+    stores.add(ref);
+    registerWeakSetCleanup(stores, ref, store);
     return store;
   }
   readonly #lifecycle: ClientLifecycle;
@@ -717,6 +798,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   /** Logical lowered operators; never executes SQL or claims runtime measurements. */
   async explain(sql: string, options: CallOptions = {}): Promise<ExplainDescription> {
     this.check();
+    assertSqlArgs(sql);
     options.signal?.throwIfAborted();
     const task = await this.track(
       callTask(
@@ -771,6 +853,28 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
       ),
     );
     return task.value as ReindexReport;
+  }
+  /**
+   * Compacts dead/sparse row groups, refreshes planning statistics, merges index runs, and
+   * relocates tail extents into lower free space so backing files can shrink.
+   */
+  async compact(options: CompactOptions = {}): Promise<CompactReport> {
+    this.check();
+    options.signal?.throwIfAborted();
+    const args = options.tableName === undefined ? [] : [options.tableName];
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send(
+          { t: "admin", op: "compact", args },
+          options.signal === undefined
+            ? { mutation: true }
+            : { signal: options.signal, mutation: true },
+        ),
+        options.signal,
+      ),
+    );
+    return task.value as CompactReport;
   }
   /** Reports governor and write-path memory accounting snapshot from the owner. */
   async memoryStats(options: CallOptions = {}): Promise<MemoryStats> {
@@ -938,9 +1042,19 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     if (!this.shared.protocol.connected) this.shared.protocol.close();
     return (this.#close = (async () => {
       try {
-        await Promise.allSettled([...this.#liveStores].map((store) => store.close()));
+        await Promise.allSettled(
+          [...this.#liveStores].flatMap((ref) => {
+            const store = ref.deref();
+            return store === undefined ? [] : [store.close()];
+          }),
+        );
         await Promise.allSettled([...this.#snapshotStreams].map((stream) => stream.close()));
-        await Promise.allSettled([...this.shared.cursors].map((cursor) => cursor.close()));
+        await Promise.allSettled(
+          [...this.shared.cursors].flatMap((ref) => {
+            const cursor = ref.deref();
+            return cursor === undefined ? [] : [cursor.close()];
+          }),
+        );
         // Roll back any locally held uncommitted transactions before draining independent calls:
         // once closing begins, no further COMMIT can run, so rolling them back immediately
         // releases any held writer turn and lets independent or queued writes finish cleanly

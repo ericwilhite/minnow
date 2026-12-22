@@ -42,6 +42,7 @@ import {
   LegacyDataError,
   LogCorruptionError,
   ManifestCorruptionError,
+  OriginPersistenceRequiredError,
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
@@ -64,6 +65,7 @@ import {
 } from "./errors.js";
 import { ProtocolError } from "./protocol.js";
 import { MinnowError } from "../../minnow-error.js";
+import { SqlCompileError } from "../../engine/errors.js";
 
 function wireRoundTrip(error: Error): Error {
   return fromWireError(toWireError(error), ownerErrorRegistry);
@@ -704,6 +706,43 @@ describe("1.0 classifyError()", () => {
       classifyError({ name: "UnsupportedPageLayoutError", code: "MINNOW_PAGE_UNSUPPORTED_LAYOUT" })
         .kind,
     ).not.toBe("unsupported-format");
+  });
+
+  it("classifies SqlCompileError and OriginPersistenceRequiredError, live, wired and by name", async () => {
+    const compile: ErrorClassification = {
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: null,
+    };
+    const parse = new SqlCompileError('syntax error at or near "SELEC"', 0, 5);
+    expect(classifyError(parse)).toEqual(compile);
+    expect(classifyError(wireRoundTrip(parse))).toEqual(compile);
+    expect(classifyError({ name: "SqlCompileError", message: "x" })).toEqual(compile);
+    expect(classifyError({ code: "MINNOW_SQL_COMPILE" })).toEqual(compile);
+    expect(classifyError(new RecordedFailureError("MINNOW_SQL_COMPILE"))).toEqual(compile);
+    expect(classifyError(new Error("wrapped", { cause: parse }))).toEqual(compile);
+
+    const persistence: ErrorClassification = {
+      kind: "quota",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlState: null,
+    };
+    const refused = new OriginPersistenceRequiredError("persistent storage was denied");
+    expect(classifyError(refused)).toEqual(persistence);
+    expect(classifyError(wireRoundTrip(refused))).toEqual(persistence);
+    expect(classifyError({ name: "OriginPersistenceRequiredError" })).toEqual(persistence);
+    expect(classifyError({ code: "MINNOW_ORIGIN_PERSISTENCE_REQUIRED" })).toEqual(persistence);
+
+    // Both public entries export the classes `classifyError` and `instanceof` checks name.
+    for (const entry of [await import("./entries/client.js"), await import("./entries/index.js")]) {
+      expect(entry.OriginPersistenceRequiredError).toBe(OriginPersistenceRequiredError);
+      expect(entry.UnsupportedCatalogError).toBe(UnsupportedCatalogError);
+      expect(entry.UnsupportedEncodingError).toBe(UnsupportedEncodingError);
+    }
   });
 
   it("looks recorded codes up as own entries and returns a fresh classification each time", () => {

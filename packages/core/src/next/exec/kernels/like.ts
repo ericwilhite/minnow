@@ -18,6 +18,8 @@ import {
 } from "./vectors.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+/** A dictionary entry not matched yet (0 false, 1 true, 2 NULL entry). */
+const UNKNOWN = 3;
 
 function invalidEscape(): never {
   throw new ExecutionError(
@@ -291,6 +293,76 @@ function matchFastSingle(
   }
 }
 
+/** ASCII A-Z to a-z; other bytes unchanged. */
+function foldByte(b: number): number {
+  return b >= 65 && b <= 90 ? b + 32 : b;
+}
+
+function foldedEqualAt(hay: Uint8Array, at: number, needle: Uint8Array, nLen: number): boolean {
+  for (let k = 0; k < nLen; k++) if (foldByte(hay[at + k] ?? 0) !== needle[k]) return false;
+  return true;
+}
+
+/**
+ * `matchFastSingle` for ILIKE: `plan`'s needle is the lowercased ASCII pattern literal, and each
+ * text byte folds A-Z. Exact only where folding bytes is `likeLower` on code points: the caller
+ * keeps rows with a non-ASCII byte off this path under a Unicode ctype (a KELVIN SIGN lowers to
+ * "k"). Under C/POSIX only A-Z fold, and a multibyte character never equals an ASCII byte.
+ */
+function matchFoldedSingle(
+  bytes: Uint8Array,
+  from: number,
+  end: number,
+  plan: FastLikePlan,
+): boolean {
+  if (plan.kind === "any") return true;
+  const needle = plan.needle;
+  const nLen = needle.length;
+  const len = end - from;
+  if (len < nLen) return false;
+  switch (plan.kind) {
+    case "exact":
+      return len === nLen && foldedEqualAt(bytes, from, needle, nLen);
+    case "prefix":
+      return foldedEqualAt(bytes, from, needle, nLen);
+    case "suffix":
+      return foldedEqualAt(bytes, end - nLen, needle, nLen);
+    case "contains": {
+      const b0 = needle[0] ?? 0;
+      for (let at = from; at <= end - nLen; at++)
+        if (foldByte(bytes[at] ?? 0) === b0 && foldedEqualAt(bytes, at, needle, nLen)) return true;
+      return false;
+    }
+  }
+}
+
+function asciiOnly(bytes: Uint8Array, from: number, end: number): boolean {
+  for (let i = from; i < end; i++) if ((bytes[i] ?? 0) >= 0x80) return false;
+  return true;
+}
+
+/**
+ * The fast plan of an ILIKE pattern of ASCII bytes, over its lowercased bytes; null when the
+ * pattern has a non-ASCII byte or its escape is an ASCII letter (lowering would turn the
+ * opposite-case letter in the pattern into an escape character, violating PostgreSQL's
+ * case-sensitive escape rule).
+ */
+function analyzeFoldedLike(
+  p: Uint8Array,
+  start: number,
+  stop: number,
+  escape: number,
+): FastLikePlan | null {
+  if ((escape >= 65 && escape <= 90) || (escape >= 97 && escape <= 122)) return null;
+  const lowered = new Uint8Array(stop - start);
+  for (let i = start; i < stop; i++) {
+    const b = p[i] ?? 0;
+    if (b >= 0x80) return null;
+    lowered[i - start] = foldByte(b);
+  }
+  return analyzeFastLike(lowered, 0, lowered.length, escape);
+}
+
 /**
  * Whole-buffer Boyer-Moore-Horspool (for needles >= 3 bytes) or `Uint8Array.indexOf` (1-2 bytes)
  * sweep for dense `flat` text batches with `%literal%`.
@@ -477,6 +549,14 @@ export function compileLike(
   let cachedDictPatVec: FlatVector | null = null;
   let cachedDictResults: Uint8Array | null = null;
   let cachedDictHasNulls = false;
+  // Lazy per-entry answers for other constant patterns over a dictionary (UNKNOWN until needed).
+  let lazyDictId = -1;
+  let lazyDictVec: FlatVector | null = null;
+  let lazyPatVec: FlatVector | null = null;
+  let lazyResults: Uint8Array | null = null;
+  // The case-folded plan of a constant ILIKE pattern.
+  let foldedPatVec: FlatVector | null = null;
+  let foldedPlan: FastLikePlan | null = null;
 
   return {
     type: { kind: "bool" },
@@ -657,6 +737,122 @@ export function compileLike(
             )
               ? hitVal
               : missVal;
+            setValidity(out.validity, row, true);
+          }
+          out.vector.length = batch.length;
+          out.vector.validity = nulls ? out.validity : null;
+          return out.vector;
+        }
+      }
+
+      // Any other constant pattern over a dictionary (`_`, an inner `%`, ILIKE): each entry is
+      // matched at most once, when a row first needs it, so an entry no row reaches cannot
+      // raise the pattern's 22025.
+      if (validEscape && b.form === "constant" && isValidSlot(b, 0) && a.form === "dictionary") {
+        const dict = a.dictionary;
+        if (
+          lazyDictId !== a.dictionaryId ||
+          lazyDictVec !== dict ||
+          lazyPatVec !== bv ||
+          lazyResults === null
+        ) {
+          lazyDictId = a.dictionaryId;
+          lazyDictVec = dict;
+          lazyPatVec = bv;
+          lazyResults = new Uint8Array(dict.length).fill(UNKNOWN);
+        } else if (lazyResults.length < dict.length) {
+          const grown = new Uint8Array(dict.length).fill(UNKNOWN);
+          grown.set(lazyResults);
+          lazyResults = grown;
+        }
+        const results = lazyResults;
+        const codes = a.codes;
+        const aVal = a.validity;
+        const pStart = bv.data.offsets[0] ?? 0,
+          pStop = bv.data.offsets[1] ?? 0;
+        const dVal = dict.validity;
+        const active = rowsIn(rows);
+        let nulls = false;
+        for (let k = 0; k < count; k++) {
+          const row = active[k] ?? 0;
+          if (aVal !== null && ((aVal[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+            setValidity(out.validity, row, false);
+            nulls = true;
+            continue;
+          }
+          const code = codes[row] ?? 0;
+          let r = results[code] ?? UNKNOWN;
+          if (r === UNKNOWN) {
+            if (dVal !== null && ((dVal[code >>> 5] ?? 0) & (1 << (code & 31))) === 0) r = 2;
+            else {
+              const m = matchLike(
+                av.data.bytes,
+                av.data.offsets[code] ?? 0,
+                av.data.offsets[code + 1] ?? 0,
+                bv.data.bytes,
+                pStart,
+                pStop,
+                e,
+                mode === "ilike",
+                unicode,
+              );
+              r = +(negated ? !m : m);
+            }
+            results[code] = r;
+          }
+          if (r === 2) {
+            setValidity(out.validity, row, false);
+            nulls = true;
+            continue;
+          }
+          values[row] = r;
+          setValidity(out.validity, row, true);
+        }
+        out.vector.length = batch.length;
+        out.vector.validity = nulls ? out.validity : null;
+        return out.vector;
+      }
+
+      // Constant ASCII ILIKE pattern over flat text: case-folded byte matching, rows with a
+      // non-ASCII byte under a Unicode ctype take the general matcher.
+      if (
+        mode === "ilike" &&
+        validEscape &&
+        b.form === "constant" &&
+        isValidSlot(b, 0) &&
+        a.form === "flat"
+      ) {
+        if (foldedPatVec !== bv) {
+          foldedPatVec = bv;
+          foldedPlan = analyzeFoldedLike(
+            bv.data.bytes,
+            bv.data.offsets[0] ?? 0,
+            bv.data.offsets[1] ?? 0,
+            e,
+          );
+        }
+        const plan = foldedPlan;
+        if (plan !== null) {
+          const aBytes = av.data.bytes,
+            aOffsets = av.data.offsets;
+          const pStart = bv.data.offsets[0] ?? 0,
+            pStop = bv.data.offsets[1] ?? 0;
+          const active = rowsIn(rows);
+          let nulls = false;
+          for (let k = 0; k < count; k++) {
+            const row = active[k] ?? 0;
+            if (!isValidTextSlot(a, row)) {
+              setValidity(out.validity, row, false);
+              nulls = true;
+              continue;
+            }
+            const from = aOffsets[row] ?? 0,
+              end = aOffsets[row + 1] ?? 0;
+            const m =
+              !unicode || asciiOnly(aBytes, from, end)
+                ? matchFoldedSingle(aBytes, from, end, plan)
+                : matchLike(aBytes, from, end, bv.data.bytes, pStart, pStop, e, true, unicode);
+            values[row] = +(negated ? !m : m);
             setValidity(out.validity, row, true);
           }
           out.vector.length = batch.length;

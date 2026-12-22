@@ -10,7 +10,7 @@ import {
   type StatementSummary,
 } from "./protocol.js";
 import { decodeFlat, scalarValue, required } from "./result-values.js";
-import { columnView, materialize, valid, type Slot } from "./result-columns.js";
+import { columnView, concatFlatColumns, materialize, valid, type Slot } from "./result-columns.js";
 /** Cached public `ResultColumn` projection per shared `WireColumnMeta[]` (e.g. client column cache). */
 const cachedColumns = new WeakMap<readonly WireColumnMeta[], readonly ResultColumn[]>();
 function publicColumns(meta: readonly WireColumnMeta[]): readonly ResultColumn[] {
@@ -233,16 +233,47 @@ class NativeResult<TRow> implements Result<TRow> {
     const index = this.#index(column),
       existing = this.#views?.get(index);
     if (existing) return existing;
-    const view =
-      this.#frames.length === 1
-        ? required(this.columnChunks(index)[0])
-        : columnView(
-            required(this.#meta[index]).type,
-            materialize(required(this.#meta[index]).type, this.rowCount, (row) => {
-              const at = this.#locate(row);
-              return this.#slot(required(at.frame.columns[index]), at.row);
-            }),
-          );
+    const type = required(this.#meta[index]).type;
+    let view: ColumnView;
+    if (this.#frames.length === 1) {
+      view = required(this.columnChunks(index)[0]);
+    } else {
+      let allFlat = this.#frames.length > 0;
+      const flats: Array<{ readonly flat: WireFlat; readonly rows: number }> = [];
+      for (const frame of this.#frames) {
+        const vector = required(frame.columns[index]);
+        if (vector.form !== "flat") {
+          allFlat = false;
+          break;
+        }
+        flats.push({ flat: vector, rows: frame.rowCount });
+      }
+      const fast = allFlat ? concatFlatColumns(type, this.rowCount, flats) : null;
+      if (fast !== null) {
+        view = columnView(type, fast);
+      } else {
+        let frameIndex = 0;
+        let frameStart = 0;
+        view = columnView(
+          type,
+          materialize(type, this.rowCount, (row) => {
+            if (row < frameStart) {
+              frameIndex = 0;
+              frameStart = 0;
+            }
+            while (
+              frameIndex < this.#frames.length &&
+              row >= frameStart + required(this.#frames[frameIndex]).rowCount
+            ) {
+              frameStart += required(this.#frames[frameIndex]).rowCount;
+              frameIndex++;
+            }
+            const frame = required(this.#frames[frameIndex]);
+            return this.#slot(required(frame.columns[index]), row - frameStart);
+          }),
+        );
+      }
+    }
     (this.#views ??= new Map<number, ColumnView>()).set(index, view);
     return view;
   }

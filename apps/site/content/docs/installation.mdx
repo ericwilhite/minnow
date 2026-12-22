@@ -42,8 +42,10 @@ Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAs
   Minnow 1.0 is currently in beta (`1.0.0-beta.3`, published under the npm `@beta` tag while
   `latest` stays on `0.x`). Opening a 0.x database name with 1.0 refuses immediately with
   `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. During the 1.0 beta, the
-  stored format may still change between beta builds; automatic on-open upgrades lock in starting
-  with `1.0.0` GA. See [Support & versioning](/docs/reference/versioning).
+  stored format may still change between beta builds. A database written by a beta with a different
+  format is refused unchanged with `DurableFormatError`; it is not upgraded. Automatic on-open
+  upgrades start with databases written by `1.0.0` GA. See [Moving data from a
+  beta](/docs/reference/versioning#moving-data-from-a-beta).
 </Callout>
 
 ## Standard browser setup (recommended)

@@ -269,6 +269,17 @@ const engineHealthError = (engine: OwnerEngine): Error | null => {
   return writePath?.failure ?? null;
 };
 
+/**
+ * What a request loses with its connection: administration that names no session (`compact`,
+ * `reindex`) depends on no transaction, so only its result; everything else, an inspection bound to
+ * a session included (`describeCatalog`, `explain`), the transaction it ran in.
+ */
+const lostWith = (request: Request): "result" | "transaction" =>
+  request.t === "admin" && request.session === undefined ? "result" : "transaction";
+
+/** The shortest time between two hello-time sweeps of the owner's per-client state. */
+export const HELLO_SWEEP_INTERVAL_MS = 1_000;
+
 export class OwnerServer {
   readonly #engine: OwnerEngine;
   readonly #options: OwnerServerOptions;
@@ -425,13 +436,34 @@ export class OwnerServer {
    */
   claimGeneration(clientId: string, generation: number): boolean {
     const now = this.#now();
-    for (const [id, seen] of this.#generations)
-      if (now - seen.atMs > CLIENT_RETRY_WINDOW_MS) this.#generations.delete(id);
+    // Both sweeps walk every client the owner remembers. Run on every hello, a mass reconnect
+    // (every tab of an origin after a restart) costs clients × remembered entries, so they run at
+    // most once per `HELLO_SWEEP_INTERVAL_MS` (and again whenever the clock steps back). Neither
+    // decides anything: an entry swept a moment late is only memory kept a moment longer, and the
+    // generation check below reads this client's own entry against the window itself.
+    if (
+      now - this.#lastHelloSweepAtMs >= HELLO_SWEEP_INTERVAL_MS ||
+      now < this.#lastHelloSweepAtMs
+    ) {
+      this.#lastHelloSweepAtMs = now;
+      for (const [id, seen] of this.#generations)
+        if (now - seen.atMs > CLIENT_RETRY_WINDOW_MS) this.#generations.delete(id);
+      // Every page load is a new client, so its hello is what grows the ledger: prune it here.
+      this.#engine.ledger.prune(now);
+    }
     const seen = this.#generations.get(clientId);
-    if (seen !== undefined && generation <= seen.generation) return false;
+    if (
+      seen !== undefined &&
+      now - seen.atMs <= CLIENT_RETRY_WINDOW_MS &&
+      generation <= seen.generation
+    )
+      return false;
     this.#generations.set(clientId, { generation, atMs: now });
     return true;
   }
+
+  /** When `claimGeneration` last swept the generations and pruned the ledger. */
+  #lastHelloSweepAtMs = Number.NEGATIVE_INFINITY;
 
   /** A newer generation of `clientId` connected: older connections of it end. */
   supersede(clientId: string, generation: number, except: Connection): void {
@@ -1569,7 +1601,7 @@ class Connection {
         t: "error",
         seq: request.seq,
         error: toWireError(
-          new SessionLostError("transaction", request.seq, control ? "none" : "unknown"),
+          new SessionLostError(lostWith(request), request.seq, control ? "none" : "unknown"),
         ),
       });
       return;
@@ -1582,7 +1614,13 @@ class Connection {
     if (planError !== null) {
       // Admitted: a statement that failed to lower takes the snapshot it would have taken in
       // PostgreSQL before failing; an unadmitted, expired or refused retry above took none.
-      if (lowering.text !== null) session?.statementFailed(lowering.text);
+      if (typeof lowering.text === "string") {
+        try {
+          session?.statementFailed(lowering.text);
+        } catch {
+          // Never drop the error reply or leave a transaction/write turn wedged on a failed rule check.
+        }
+      }
       session?.fail();
       this.#finishLedger(request, planned, before, session, null, true, planError);
       this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
@@ -1620,6 +1658,7 @@ class Connection {
         : plan(entry.text);
     }
     if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
+    if (typeof text !== "string") throw new ProtocolError("Statement text must be a string");
     return plan(text);
   }
 
@@ -1652,7 +1691,7 @@ class Connection {
         this.post({
           t: "error",
           seq,
-          error: toWireError(new SessionLostError("transaction", seq, "unknown")),
+          error: toWireError(new SessionLostError(lostWith(request), seq, "unknown")),
         });
         return;
       case "inFlight": {
@@ -2236,7 +2275,11 @@ class Connection {
     const engine = this.#server.engine;
     run.done.catch(() => undefined);
     const wantRows = "result" in request ? request.result.wantRows : false;
-    const columnsMeta = planned?.columns ?? run.columns ?? [];
+    // Read columns and catalogVersion lazily from `run` first: a query or autocommit write that
+    // re-lowered against a pinned snapshot or newer transaction catalog populates `run.columns`
+    // and `run.catalogVersion` with the actual execution schema (e.g. `SELECT *` / `RETURNING *`).
+    const activeColumns = () => run.columns ?? planned?.columns ?? [];
+    const activeCatalogVersion = () => run.catalogVersion ?? planned?.catalogVersion ?? -1;
     let columnsSent = false;
     const stream: Stream = {
       results: run.results,
@@ -2272,7 +2315,7 @@ class Connection {
       for (const frame of pending) for (const buffer of frame.transfer) transfer.push(buffer);
       const columns = columnsSent
         ? null
-        : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1, session);
+        : this.#columnsFor(request, activeColumns(), activeCatalogVersion(), session);
       columnsSent = true;
       const recycle = "result" in request && request.result.recycle === true;
       this.post(
@@ -2379,10 +2422,10 @@ class Connection {
         this.#finishLedger(request, planned, before, session, outcome, false, null, run);
         this.#terminalDone(
           request,
-          planned,
+          activeCatalogVersion(),
           [],
           columnsSent,
-          columnsMeta,
+          activeColumns(),
           outcome,
           session,
           true,
@@ -2390,16 +2433,16 @@ class Connection {
         );
         return;
       }
-      if (this.#drainingForRestore && !(run.reachedCommit && columnsMeta.length === 0))
+      if (this.#drainingForRestore && !(run.reachedCommit && activeColumns().length === 0))
         throw running.lost ?? new SessionLostError("result", request.seq);
       stream.finished = true;
       this.#finishLedger(request, planned, before, session, outcome, false, null, run);
       this.#terminalDone(
         request,
-        planned,
+        activeCatalogVersion(),
         pending,
         columnsSent,
-        columnsMeta,
+        activeColumns(),
         outcome,
         session,
         false,
@@ -2430,10 +2473,10 @@ class Connection {
         };
         this.#terminalDone(
           request,
-          planned,
+          activeCatalogVersion(),
           [],
           columnsSent,
-          columnsMeta,
+          activeColumns(),
           outcome,
           session,
           true,
@@ -2477,7 +2520,7 @@ class Connection {
 
   #terminalDone(
     request: Request,
-    planned: PlannedStatement | null,
+    columnsCatalog: number,
     frames: ResultFrame[],
     columnsSent: boolean,
     columnsMeta: readonly WireColumnMeta[],
@@ -2504,18 +2547,17 @@ class Connection {
     this.#sweepIfNeeded();
     this.#watchIfNeeded();
     const summary = this.#summary(outcome, session, closedEarly);
-    const plannedCatalog = planned?.catalogVersion ?? -1;
     const columns = columnsSent
       ? null
-      : this.#columnsFor(request, columnsMeta, plannedCatalog, session);
+      : this.#columnsFor(request, columnsMeta, columnsCatalog, session);
     const recycle = "result" in request && request.result.recycle === true;
     this.post(
       {
         t: "done",
         seq: request.seq,
         columns,
-        ...(plannedCatalog !== summary.catalogVersion
-          ? { columnsCatalogVersion: plannedCatalog }
+        ...(columnsCatalog !== summary.catalogVersion
+          ? { columnsCatalogVersion: columnsCatalog }
           : {}),
         frames: frames.map((frame) => frame.payload),
         ...this.#frameReturns(request, frames),
@@ -2587,7 +2629,7 @@ class Connection {
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
           returning:
-            (planned?.kind === "modify" && planned.columns.length > 0) ||
+            (planned?.kind === "modify" && (run?.columns?.length ?? planned.columns.length) > 0) ||
             (request.t === "write" && (run?.columns?.length ?? 0) > 0),
           command: outcome?.command ?? planned?.lowered.command ?? request.t.toUpperCase(),
           ...(failed ? { code: errorCode(error) } : {}),

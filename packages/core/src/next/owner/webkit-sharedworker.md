@@ -44,6 +44,23 @@ The fix is in election.ts "Reaching the owner": bounded, retried broker requests
 id the broker answers once, and an instance id that makes owners register again and clients ask
 again.
 
+## Second quirk (found 2026-12-21): reattached port drop and `.close()` main-thread freeze
+
+When two tabs survive the creator tab's close (without COOP/COEP too) and WebKit replaces the
+SharedWorker:
+
+- One surviving tab's reattached `SharedWorker.port` can deliver the new `instance` announcement
+  and then silently drop subsequent outbound `postMessage` calls until the page opens a fresh
+  `SharedWorker`.
+- Calling `MessagePort.close()` on that retired `SharedWorker.port` while the same document holds
+  the newer `SharedWorker.port` corrupts WebKit's per-document SharedWorker state so that the next
+  SharedWorker replacement (closing the second owner tab) permanently freezes the surviving tab's
+  main thread (run loop idle, timers and JS evaluation dead).
+
+`OwnerConnector` (`connector.ts`) handles both: when a broker `instance` id changes on the active
+port while asks are in flight, it rotates immediately to `#freshBrokerPort()`, and retires old
+broker ports by clearing `onmessage = null` instead of calling `.close()`.
+
 ## Repro
 
 Scripts and raw results: `~/.cache/b5-opfs-close/` on the machine where this was found

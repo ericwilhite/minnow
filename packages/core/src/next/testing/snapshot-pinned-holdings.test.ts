@@ -113,9 +113,10 @@ it("waits for an older snapshot that alone keeps flushed rows, then serves the r
 }, 60_000);
 
 it("counts a snapshot's own pin of a superseded state (Astra, review of #56)", async () => {
-  // The snapshot pins the state after `t`; `u` supersedes it. Its root, its space pin and the
-  // group directories only it keeps stay until it closes: a request of what it reported
-  // servable waited forever when they counted nothing.
+  // The snapshot pins the state after `t`; `u`, published in a new root, supersedes it. Its root,
+  // that root's space pin and the group directories only it keeps stay until it closes: a request of
+  // what it reported servable waited forever when they counted nothing. (States over one root share
+  // its pin, so one that supersedes it with no new root leaves the snapshot nothing of its own.)
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
   const governor = new Governor(32 * MiB);
@@ -128,6 +129,8 @@ it("counts a snapshot's own pin of a superseded state (Astra, review of #56)", a
     snapshot = core.harness.path.pin();
     await core.execute("CREATE TABLE u(id INT PRIMARY KEY)");
     await core.harness.path.quiesce();
+    expect(snapshot.blockedBytes(), "the current root's pin is not its own").toBe(0);
+    await core.harness.path.recycleLog();
     const pinned = snapshot;
     const holdings = () => ({ grants: [], pinned: () => pinned.blockedBytes() });
     const servable = governor.servableNow(holdings());
@@ -170,7 +173,8 @@ it("counts a superseded state another snapshot also pins: it returns only when b
     await core.execute("CREATE TABLE t(id INT PRIMARY KEY)");
     pins.push(core.harness.path.pin(), core.harness.path.pin());
     await core.execute("CREATE TABLE u(id INT PRIMARY KEY)");
-    await core.harness.path.quiesce();
+    // A new root: the superseded state's own root and pin are what the two pins keep.
+    await core.harness.path.recycleLog();
     const [first, second] = pins;
     if (first === undefined || second === undefined) throw new Error("two pins");
     const both = first.blockedBytes();

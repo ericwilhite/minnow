@@ -1,5 +1,6 @@
 import { compileQuery, compileStatement, type CompiledStatement } from "@minnowdb/core/query";
 import { sqlIdentifier } from "./sql/literal.js";
+import { hasTopLevelLimit } from "./sql/split.js";
 
 /**
  * What a statement will do, read off the compiled plan rather than the text. Matching on the
@@ -52,7 +53,12 @@ export function classifyStatement(sql: string): StatementIntent {
     case "delete":
       return { kind: "delete", table: statement.table, filtered: statement.predicates.length > 0 };
     case "select":
-      return { kind: "select", limited: compileQuery(sql).limit !== undefined };
+      // The compiled limit may sit on an inner plan (an ORDER BY of a column the query does not
+      // return is wrapped in a projection), so the statement's own text is read too.
+      return {
+        kind: "select",
+        limited: compileQuery(sql).limit !== undefined || hasTopLevelLimit(sql),
+      };
     case "create-table":
       return executeIntent(statement.kind, {
         title: `Create table ${statement.table}`,

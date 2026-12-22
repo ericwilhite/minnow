@@ -661,6 +661,10 @@ export interface ExtentSpace extends ExtentReader {
    * check failed. Throws `Error("Extent audit: …")` for a stable difference. Tests only.
    */
   audit(signal?: AbortSignal): Promise<void>;
+  /** Settles every background reclaim/release currently in flight. */
+  settled?(): Promise<void>;
+  /** Total and largest contiguous tracked free run strictly below `maxOffset`. */
+  freeSpaceBelow?(maxOffset: number): { readonly total: number; readonly largest: number };
   /** Stops new work, drains accepted publication/writer/mutation work, then returns cache memory.
    * Does not close the session. Idempotent. Late pin releases perform no backend work.
    */

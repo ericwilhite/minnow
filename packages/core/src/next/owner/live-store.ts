@@ -2,6 +2,7 @@
 import { ioLink, ownedController } from "../signals.js";
 import type { Param, Result, Row } from "./api.js";
 import {
+  assertSqlArgs,
   ProtocolClient,
   type ClientLiveOptions,
   type ClientLiveHandle,
@@ -35,7 +36,38 @@ import {
 } from "./errors.js";
 const CLIENT_LIVE_CAP = 64 * 1048576;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
+// Shared pre-built abort reason so aborting from inside `LiveStore.#stop()` / `#loading()` never
+// captures a V8 stack frame whose receiver strongly retains the `LiveStore` via `#gcToken.abort`.
+const LIVE_ABORT_REASON =
+  typeof DOMException === "function"
+    ? new DOMException("Live store stopped", "AbortError")
+    : new Error("Live store stopped");
 const accounts = new WeakMap<ProtocolClient, { used: number }>();
+
+interface LiveStoreGcToken {
+  closed: boolean;
+  readonly client: ProtocolClient;
+  readonly account: { used: number };
+  used: number;
+  abort: AbortController | null;
+}
+
+const liveStoreGc =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<LiveStoreGcToken>((token) => {
+        if (token.closed) return;
+        token.closed = true;
+        token.abort?.abort(LIVE_ABORT_REASON);
+        token.abort = null;
+        if (token.used > 0) {
+          token.account.used = Math.max(0, token.account.used - token.used);
+          token.used = 0;
+          if (token.account.used === 0 && accounts.get(token.client) === token.account) {
+            accounts.delete(token.client);
+          }
+        }
+      })
+    : null;
 
 function liveStoreClosedError(): ClientClosedError {
   const error = new ClientClosedError();
@@ -89,6 +121,7 @@ export class LiveStore<R extends object = Row> {
   };
   readonly #cap: number;
   readonly #account: { used: number };
+  readonly #gcToken: LiveStoreGcToken;
   readonly #state: LiveState<R>;
   #keyed: LiveRows<R> | null;
   #details: RowsSnapshot<R> | null = null;
@@ -124,6 +157,7 @@ export class LiveStore<R extends object = Row> {
     params: readonly Param[] = [],
     options: LiveStoreOptions<R> = {},
   ) {
+    assertSqlArgs(sql, params);
     const { key, table, maxRows, memoryBytes, decode } = options;
     this.#options = {
       ...(key === undefined ? {} : { key }),
@@ -141,6 +175,13 @@ export class LiveStore<R extends object = Row> {
       throw new RangeError("A live window needs a positive integer limit");
     this.#account = accounts.get(client) ?? { used: 0 };
     accounts.set(client, this.#account);
+    this.#gcToken = {
+      closed: false,
+      client,
+      account: this.#account,
+      used: 0,
+      abort: this.#abort,
+    };
     this.#state = LiveState.create<R>(this.#budget);
     try {
       this.#source =
@@ -165,10 +206,12 @@ export class LiveStore<R extends object = Row> {
               ...(maxRows === undefined ? {} : { maxRows }),
             });
     } catch (error) {
+      this.#gcToken.closed = true;
       this.#free(this.#source);
       this.#state.close();
       throw error;
     }
+    liveStoreGc?.register(this, this.#gcToken, this.#gcToken);
   }
   get usedBytes(): number {
     return this.#used;
@@ -197,11 +240,13 @@ export class LiveStore<R extends object = Row> {
     if (bytes > this.#cap - this.#used || bytes > CLIENT_LIVE_CAP - this.#account.used)
       return false;
     this.#used += bytes;
+    this.#gcToken.used = this.#used;
     this.#account.used += bytes;
     return true;
   }
   #free(bytes: number): void {
     this.#used -= bytes;
+    this.#gcToken.used = this.#used;
     this.#account.used -= bytes;
     if (this.#account.used === 0 && accounts.get(this.client) === this.#account)
       accounts.delete(this.client);
@@ -279,7 +324,10 @@ export class LiveStore<R extends object = Row> {
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = null;
     this.#token++;
-    this.#abort?.abort();
+    const controller = this.#abort;
+    this.#abort = null;
+    this.#gcToken.abort = null;
+    controller?.abort(LIVE_ABORT_REASON);
     this.#handle?.close();
     this.#handle = null;
     this.#wait?.resolve();
@@ -288,18 +336,21 @@ export class LiveStore<R extends object = Row> {
   #loading(): void {
     if (this.#closed || this.#replacement !== null) return;
     this.#token++;
-    this.#abort?.abort();
+    const previous = this.#abort;
     this.#abort = ownedController();
+    this.#gcToken.abort = this.#abort;
+    previous?.abort(LIVE_ABORT_REASON);
     this.#state.loading();
   }
   #settle(): void {
     this.#wait?.resolve();
     this.#wait = null;
-    if (!this.#closed && this.#listeners === 0 && this.#idle === null)
+    if (!this.#closed && this.#listeners === 0 && this.#idle === null) {
       this.#idle = setTimeout(() => {
         this.#idle = null;
         if (this.#listeners === 0) this.#stop();
       }, 30_000);
+    }
   }
   #reset(): void {
     if (this.#closed || this.#replacement !== null) return;
@@ -370,6 +421,10 @@ export class LiveStore<R extends object = Row> {
     }
     this.#starting = true;
     const token = this.#token;
+    if (this.#abort === null) {
+      this.#abort = ownedController();
+      this.#gcToken.abort = this.#abort;
+    }
     try {
       const handle = this.client.subscribeLive(this.#sql, this.#params, {
         onLoading: () => this.#loading(),
@@ -684,11 +739,14 @@ export class LiveStore<R extends object = Row> {
       this.#keyed?.close();
       this.#keyed = null;
       this.#abort = null;
+      this.#gcToken.abort = null;
       this.#free(this.#retained);
       this.#free(this.#source);
       this.#source = 0;
       this.#free(this.#diagnostic);
       this.#diagnostic = 0;
+      this.#gcToken.closed = true;
+      liveStoreGc?.unregister(this.#gcToken);
       this.#sql = "";
       this.#params = [];
       this.#options = {};

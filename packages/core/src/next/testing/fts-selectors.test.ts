@@ -1,4 +1,4 @@
-/** Independent golden selectors: managed index reader15/writer15, manifest18/commitBody10.
+/** Independent golden selectors: group decoded bytes, reader16/writer16, manifest19/commitBody10.
  * These are development bytes, not a supported predecessor or an indexed-query claim.
  */
 import fc from "fast-check";
@@ -30,12 +30,12 @@ for (const seed of seedsFor("next-fts-selectors", [0xb817, 0xb818]))
           const encoded = encodeRootSlot(sequence, payload);
           expect((encoded[10] ?? 0) >>> 5, "u32 capability escape ABI").toBe(7);
           const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
-          expect(view.getUint32(16, true), "reader15 ABI").toBe(15);
-          reach.reach("reader15 barrier");
-          expect(view.getUint32(20, true), "writer15 ABI").toBe(15);
-          reach.reach("writer15 barrier");
-          expect(encoded[11], "manifest18 ABI").toBe(16);
-          reach.reach("manifest18 barrier");
+          expect(view.getUint32(16, true), "reader16 ABI").toBe(16);
+          reach.reach("reader16 barrier");
+          expect(view.getUint32(20, true), "writer16 ABI").toBe(16);
+          reach.reach("writer16 barrier");
+          expect(encoded[11], "manifest19 ABI").toBe(17);
+          reach.reach("manifest19 barrier");
           const decoded = decodeRootSlot(encoded);
           expect(decoded?.sequence).toBe(sequence);
           expect(decoded?.root).toEqual(payload);

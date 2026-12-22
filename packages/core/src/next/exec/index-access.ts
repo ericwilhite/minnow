@@ -1,8 +1,16 @@
 /** Native planner index input: prepaid cursors, bounded locator sorting and physical fetches. */
 import { ownedSignal } from "../signals.js";
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
-import { SnapshotReleasedError, type TableSnapshot } from "../access/snapshot.js";
-import type { ByteBudget } from "../access/space.js";
+import { MemoDeclinedError, ReaderMemo } from "../access/reader-memo.js";
+import {
+  MEMORY_CHUNK_ROWS,
+  SnapshotReleasedError,
+  type MemoryReadContext,
+  type MemorySegment,
+  type Segment,
+  type TableSnapshot,
+} from "../access/snapshot.js";
+import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch, type KeyWriter } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
@@ -25,7 +33,15 @@ import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kerne
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
 import { selectedSegment } from "./late-fetch.js";
-import { pushAndWait, taskClock, yieldTask, type Operator, type Transfer } from "./pipeline.js";
+import {
+  isPromise,
+  pushAndWait,
+  taskClock,
+  yieldTask,
+  type Operator,
+  type Transfer,
+} from "./pipeline.js";
+import { MemoryOutputs } from "./memory-output.js";
 import type { QueryRuntime, OperatorIdentity } from "./run.js";
 import { SortOperator } from "./sort.js";
 import { bindParameter, nullParameter } from "./parameters.js";
@@ -798,116 +814,386 @@ class IndexFetch implements Operator {
   #checkPin(): void {
     if (this.runtime.view.released) throw new SnapshotReleasedError();
   }
+  async #readMemoryRowDirect(
+    source: MemorySegment,
+    position: number,
+    colIds: readonly number[],
+    pages: SpaceReader,
+    outputs: MemoryOutputs,
+    memo: ReaderMemo | null,
+    vectors: Vector[],
+    targetBytes: number,
+  ): Promise<readonly Vector[] | null> {
+    if (colIds.length === 0) return vectors;
+    const chunk = Math.floor(position / MEMORY_CHUNK_ROWS);
+    const row = position % MEMORY_CHUNK_ROWS;
+    const plain: MemoryReadContext = {
+      pages,
+      budget: this.grant,
+      signal: this.runtime.signal,
+    };
+    const readOnce = async (ctx: MemoryReadContext): Promise<readonly Vector[] | null> => {
+      if (source.readRow !== undefined) {
+        const pending = source.readRow(
+          { columns: colIds, chunk, startRow: row, maxRows: 1, targetBytes },
+          ctx,
+          (needs) => outputs.prepare(needs),
+        );
+        const results = isPromise(pending) ? await pending : pending;
+        if (results?.length !== colIds.length) return null;
+        for (let c = 0; c < colIds.length; c++) {
+          const result = results[c];
+          if (result?.firstRow !== row || result.rowCount !== 1) return null;
+          vectors[c] = result.vector;
+        }
+        return vectors;
+      }
+      const pending = source.readHint(
+        { columns: colIds, chunk, startRow: row, maxRows: 1, targetBytes },
+        ctx,
+      );
+      const hint = isPromise(pending) ? await pending : pending;
+      if (hint.rowCount !== 1) return null;
+      const out = outputs.prepare(hint.outputs);
+      for (let c = 0; c < colIds.length; c++) {
+        const target = out[c];
+        if (target === undefined) return null;
+        const read = source.chunk(colIds[c] ?? -1, chunk, target, row, { hint, context: ctx });
+        const result = isPromise(read) ? await read : read;
+        if (result.firstRow !== row || result.rowCount !== 1) return null;
+        vectors[c] = result.vector;
+      }
+      return vectors;
+    };
+    if (memo === null || memo.closed) return readOnce(plain);
+    try {
+      return await readOnce({ ...plain, readers: memo });
+    } catch (error) {
+      if (error instanceof MemoDeclinedError) {
+        memo.close();
+        return readOnce(plain);
+      }
+      throw error;
+    }
+  }
+  #releaseMemoryFetch(state: {
+    memOutputs: MemoryOutputs | null;
+    memMemo: ReaderMemo | null;
+  }): void {
+    state.memOutputs?.close();
+    state.memOutputs = null;
+    state.memMemo?.close();
+    state.memMemo = null;
+  }
+  #releaseGroupScan(groupScanState: { scan: TableScan | null }): void {
+    const existing = groupScanState.scan;
+    if (existing !== null) {
+      existing.abort();
+      if (this.#scan === existing) this.#scan = null;
+      groupScanState.scan = null;
+    }
+  }
+  /**
+   * Fast reusable direct point-read for memory segments (avoids per-row `new TableScan()` and
+   * `BATCH_ROWS`-sized `#memoryBuffers` allocations). Releases any open group scan before
+   * charging `memOutputs`/`memMemo`, and releases `memOutputs`/`memMemo` before returning `false`
+   * to fall through to `TableScan`, so `this.grant` never holds both paths simultaneously.
+   */
+  async #tryReadMemoryRow(
+    table: TableSnapshot,
+    source: MemorySegment,
+    position: number,
+    locator: number,
+    colIds: readonly number[],
+    pages: SpaceReader,
+    targetBytes: number,
+    state: {
+      colTypes: PhysicalType[] | null;
+      memOutputs: MemoryOutputs | null;
+      memMemo: ReaderMemo | null;
+      memVectors: Vector[] | null;
+    },
+    groupScanState: { scan: TableScan | null },
+  ): Promise<boolean> {
+    this.#releaseGroupScan(groupScanState);
+    if (state.colTypes === null) {
+      state.colTypes = colIds.map((id) => {
+        const def = table.columns.find((c) => c.id === id);
+        if (def === undefined) throw new RangeError(`Column ${String(id)} is not in the table`);
+        return def.type;
+      });
+      state.memVectors = new Array<Vector>(colIds.length);
+    }
+    if (colIds.length > 0 && state.memOutputs === null) {
+      try {
+        state.memOutputs = new MemoryOutputs(state.colTypes, this.grant);
+        state.memMemo = new ReaderMemo(this.grant, this.runtime.signal);
+      } catch (error) {
+        if (error instanceof ReadDeniedError || error instanceof MemoryAdmissionError) {
+          this.#releaseMemoryFetch(state);
+          return false;
+        }
+        throw error;
+      }
+    }
+    if (colIds.length > 0 && (state.memOutputs === null || state.memVectors === null)) {
+      this.#releaseMemoryFetch(state);
+      return false;
+    }
+    let direct: readonly Vector[] | null;
+    try {
+      direct =
+        colIds.length === 0
+          ? (state.memVectors ?? [])
+          : state.memOutputs !== null && state.memVectors !== null
+            ? await this.#readMemoryRowDirect(
+                source,
+                position,
+                colIds,
+                pages,
+                state.memOutputs,
+                state.memMemo,
+                state.memVectors,
+                targetBytes,
+              )
+            : null;
+    } catch (error) {
+      if (error instanceof ReadDeniedError || error instanceof MemoryAdmissionError) {
+        this.#releaseMemoryFetch(state);
+        return false;
+      }
+      throw error;
+    }
+    if (direct === null) {
+      this.#releaseMemoryFetch(state);
+      return false;
+    }
+    this.#last = locator;
+    let output: Batch = { length: 1, columns: direct, selection: null };
+    if (this.rel.emitLocator) {
+      const data = this.#locator.data;
+      if (data.layout !== "f64") throw new TypeError("Index locator output layout");
+      data.values[0] = locator;
+      this.#locator.length = 1;
+      output = { length: 1, columns: [...direct, this.#locator], selection: null };
+    }
+    await pushAndWait(this.sink, output);
+    if (taskClock.due()) await yieldTask();
+    return true;
+  }
+  /**
+   * Reads a contiguous locator run via a reusable `group` `TableScan` or a one-row fallback
+   * memory `TableScan`. Always releases any direct memory fetch buffers first so `this.grant`
+   * never double-charges both fetch paths.
+   */
+  async #readLocatorRun(
+    table: TableSnapshot,
+    source: Segment,
+    position: number,
+    locator: number,
+    length: number,
+    colIds: readonly number[],
+    pages: SpaceReader,
+    directories: ReturnType<typeof directoryCacheFor>,
+    targetBytes: number,
+    remainingRef: { value: number },
+    memState: { memOutputs: MemoryOutputs | null; memMemo: ReaderMemo | null },
+    groupScanState: { scan: TableScan | null },
+  ): Promise<boolean> {
+    this.#releaseMemoryFetch(memState);
+    remainingRef.value = length;
+
+    let scan: TableScan;
+    let reusableGroupScan = false;
+    if (source.kind === "group") {
+      const existing = groupScanState.scan;
+      if (existing?.retargetLocatorRun(source, position, position + length) === true) {
+        scan = existing;
+        reusableGroupScan = true;
+      } else {
+        this.#releaseGroupScan(groupScanState);
+        groupScanState.scan = new TableScan({
+          table,
+          locatorRun: { group: source, from: position, to: position + length },
+          columns: colIds,
+          filter: null,
+          emitLocator: false,
+          pages,
+          ...(directories === undefined ? {} : { directories }),
+          reads: this.runtime.request.reads,
+          budget: this.grant,
+          context: this.context,
+          targetBytes,
+          boundedMemory: true,
+          rowsNeeded: () =>
+            this.rowsNeeded !== undefined
+              ? Math.min(remainingRef.value, this.rowsNeeded())
+              : this.canStop
+                ? 1
+                : remainingRef.value,
+          loans: { borrow: (bytes) => this.grant.borrow(bytes, this.runtime.signal) },
+        });
+        scan = groupScanState.scan;
+        reusableGroupScan = true;
+      }
+    } else {
+      this.#releaseGroupScan(groupScanState);
+      scan = new TableScan({
+        table: {
+          tableId: table.tableId,
+          schemaVersion: table.schemaVersion,
+          columns: table.columns,
+          segments: [selectedSegment(source, 0, new Uint16Array([position]))],
+          liveRowCount: 1,
+        },
+        columns: colIds,
+        filter: null,
+        emitLocator: false,
+        pages,
+        ...(directories === undefined ? {} : { directories }),
+        reads: this.runtime.request.reads,
+        budget: this.grant,
+        context: this.context,
+        targetBytes,
+        boundedMemory: true,
+        rowsNeeded: () => 1,
+        loans: { borrow: (bytes) => this.grant.borrow(bytes, this.runtime.signal) },
+      });
+    }
+    this.#scan = scan;
+    try {
+      for (let n = 0; n < length;) {
+        if (n > 0) {
+          this.runtime.signal.throwIfAborted();
+          if (this.stopped()) return false;
+          this.#checkPin();
+        }
+        if (this.rowsNeeded?.() === 0) return false;
+        remainingRef.value = length - n;
+        let item = await scan.next();
+        // A selected memory position can lie after several byte-bounded prefixes.
+        // Empty prefixes still made physical progress; only source end omits a row.
+        while (item && (item.batch.selection?.count ?? item.batch.length) === 0) {
+          item.transfer?.release();
+          item = await scan.next();
+        }
+        const got = item ? (item.batch.selection?.count ?? item.batch.length) : 0;
+        if (!item || got < 1 || got > remainingRef.value)
+          throw new RangeError("Index omitted physical row");
+        this.#last = locator + n + got - 1;
+        try {
+          let output = item.batch;
+          if (this.rel.emitLocator) {
+            const data = this.#locator.data;
+            if (data.layout !== "f64") throw new TypeError("Index locator output layout");
+            const selRows = output.selection?.rows ?? null;
+            for (let i = 0; i < got; i++)
+              data.values[selRows === null ? i : (selRows[i] ?? 0)] = locator + n + i;
+            this.#locator.length = output.length;
+            output = { ...output, columns: [...output.columns, this.#locator] };
+          }
+          await pushAndWait(this.sink, output);
+        } finally {
+          item.transfer?.release();
+        }
+        n += got;
+      }
+      return true;
+    } finally {
+      if (!reusableGroupScan) {
+        scan.abort();
+        if (this.#scan === scan) this.#scan = null;
+      }
+    }
+  }
   async #read(batch: Batch): Promise<void> {
     const input = batch.columns[0];
     if (input?.form !== "flat" || input.data.layout !== "f64")
       throw new TypeError("Index locator layout");
     this.#table ??= await this.runtime.table(this.rel.tableId, this.grant);
+    const table = this.#table;
     const directories = directoryCacheFor(this.runtime.view.pages);
+    const pages = this.runtime.readPages(this.runtime.view.pages);
+    const targetBytes = indexFetchTarget(this.runtime.governor.capBytes);
     const count = batch.selection?.count ?? batch.length;
-    for (let k = 0; k < count; k++) {
-      this.runtime.signal.throwIfAborted();
-      if (this.stopped()) return;
-      const row = batch.selection?.rows[k] ?? k,
-        locator = input.data.values[row] ?? -1;
-      if (this.unique && locator === this.#last) continue;
-      if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
-      this.runtime.signal.throwIfAborted();
-      this.#checkPin();
-      const source = this.#table.segments[locatorSegment(locator)];
-      const position = locatorPosition(locator);
-      if (!source || position >= source.rowCount)
-        throw new RangeError("Index locator outside snapshot");
-      // Look only at the borrowed locator vector. Never read a row ahead of downstream demand,
-      // cross a group, bridge a gap, or bypass the spillable duplicate check.
-      let length = 1;
-      if (source.kind === "group" && this.seen === null)
-        while (
-          k + length < count &&
-          position + length < source.rowCount &&
-          input.data.values[batch.selection?.rows[k + length] ?? k + length] === locator + length
-        )
-          length++;
-      let remaining = length;
-      const scan = new TableScan({
-        ...(source.kind === "group"
-          ? {
-              table: this.#table,
-              locatorRun: { group: source, from: position, to: position + length },
-            }
-          : {
-              table: {
-                tableId: this.#table.tableId,
-                schemaVersion: this.#table.schemaVersion,
-                columns: this.#table.columns,
-                segments: [selectedSegment(source, 0, new Uint16Array([position]))],
-                liveRowCount: 1,
-              },
-            }),
-        columns: this.rel.columns,
-        filter: null,
-        emitLocator: false,
-        pages: this.runtime.readPages(this.runtime.view.pages),
-        ...(directories === undefined ? {} : { directories }),
-        reads: this.runtime.request.reads,
-        budget: this.grant,
-        context: this.context,
-        targetBytes: indexFetchTarget(this.runtime.governor.capBytes),
-        boundedMemory: true,
-        rowsNeeded:
-          source.kind === "group"
-            ? () =>
-                this.rowsNeeded !== undefined
-                  ? Math.min(remaining, this.rowsNeeded())
-                  : this.canStop
-                    ? 1
-                    : remaining
-            : () => 1,
-        loans: { borrow: (bytes) => this.grant.borrow(bytes, this.runtime.signal) },
-      });
-      this.#scan = scan;
-      try {
-        for (let n = 0; n < length;) {
-          if (n > 0) {
-            this.runtime.signal.throwIfAborted();
-            if (this.stopped()) return;
-            this.#checkPin();
-          }
+    const colIds = this.rel.columns;
+    const memState = {
+      colTypes: null as PhysicalType[] | null,
+      memOutputs: null as MemoryOutputs | null,
+      memMemo: null as ReaderMemo | null,
+      memVectors: null as Vector[] | null,
+    };
+    const groupScanState: { scan: TableScan | null } = { scan: null };
+    const remainingRef = { value: 0 };
+    try {
+      for (let k = 0; k < count; k++) {
+        this.runtime.signal.throwIfAborted();
+        if (this.stopped()) return;
+        const row = batch.selection?.rows[k] ?? k,
+          locator = input.data.values[row] ?? -1;
+        if (this.unique && locator === this.#last) continue;
+        if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
+        this.runtime.signal.throwIfAborted();
+        this.#checkPin();
+        const source = table.segments[locatorSegment(locator)];
+        const position = locatorPosition(locator);
+        if (!source || position >= source.rowCount)
+          throw new RangeError("Index locator outside snapshot");
+
+        if (source.kind === "memory") {
           if (this.rowsNeeded?.() === 0) return;
-          remaining = length - n;
-          let item = await scan.next();
-          // A selected memory position can lie after several byte-bounded prefixes.
-          // Empty prefixes still made physical progress; only source end omits a row.
-          while (item && (item.batch.selection?.count ?? item.batch.length) === 0) {
-            item.transfer?.release();
-            item = await scan.next();
+          if (
+            await this.#tryReadMemoryRow(
+              table,
+              source,
+              position,
+              locator,
+              colIds,
+              pages,
+              targetBytes,
+              memState,
+              groupScanState,
+            )
+          ) {
+            continue;
           }
-          const got = item ? (item.batch.selection?.count ?? item.batch.length) : 0;
-          if (!item || got < 1 || got > remaining)
-            throw new RangeError("Index omitted physical row");
-          this.#last = locator + n + got - 1;
-          try {
-            let output = item.batch;
-            if (this.rel.emitLocator) {
-              const data = this.#locator.data;
-              if (data.layout !== "f64") throw new TypeError("Index locator output layout");
-              const selRows = output.selection?.rows ?? null;
-              for (let i = 0; i < got; i++)
-                data.values[selRows === null ? i : (selRows[i] ?? 0)] = locator + n + i;
-              this.#locator.length = output.length;
-              output = { ...output, columns: [...output.columns, this.#locator] };
-            }
-            await pushAndWait(this.sink, output);
-          } finally {
-            item.transfer?.release();
-          }
-          n += got;
+        }
+
+        // Look only at the borrowed locator vector. Never read a row ahead of downstream demand,
+        // cross a group, bridge a gap, or bypass the spillable duplicate check.
+        let length = 1;
+        if (source.kind === "group" && this.seen === null)
+          while (
+            k + length < count &&
+            position + length < source.rowCount &&
+            input.data.values[batch.selection?.rows[k + length] ?? k + length] === locator + length
+          )
+            length++;
+
+        if (
+          !(await this.#readLocatorRun(
+            table,
+            source,
+            position,
+            locator,
+            length,
+            colIds,
+            pages,
+            directories,
+            targetBytes,
+            remainingRef,
+            memState,
+            groupScanState,
+          ))
+        ) {
+          return;
         }
         k += length - 1;
-      } finally {
-        scan.abort();
-        this.#scan = null;
       }
+    } finally {
+      this.#releaseGroupScan(groupScanState);
+      this.#scan = null;
+      this.#releaseMemoryFetch(memState);
     }
   }
   finish() {

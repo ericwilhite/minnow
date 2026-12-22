@@ -17,6 +17,20 @@
  * (`packages/db/tests/oracle-reach.ts`). Like ./seeds.ts, this module is excluded from the
  * published tarball.
  */
+/** Explicit whole-database and per-table compaction in the interaction simulator. */
+export const INTERACTION_COMPACT_REACH = ["compact-database", "compact-table"] as const;
+
+/** next/testing/compaction-generated.test.ts: what the empty memtable an undone write leaves met. */
+export const COMPACTION_UNDO_REACH = [
+  "rows rewritten after an undone insert",
+  "rows rewritten after an undone delete",
+  "rows rewritten after an undone update",
+  "rows rewritten after a savepoint rollback",
+  "rows rewritten after a refused update",
+  "inserted right after the rewrite",
+  "reopened after the rewrite",
+] as const;
+
 export const B9_DECIMAL_SUFFIX_REACH = [
   "flat",
   "dictionary",
@@ -1225,6 +1239,7 @@ export const BROKER_RESTART_STATES = [
   "restart while the owner is registered",
   "restart with a client waiting",
   "duplicate request delivered",
+  "broker died without a word",
 ] as const;
 
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */
@@ -6749,9 +6764,9 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader15 barrier",
-  "writer15 barrier",
-  "manifest18 barrier",
+  "reader16 barrier",
+  "writer16 barrier",
+  "manifest19 barrier",
   "commit body10",
   "wide sequence preserved",
   "checksummed roundtrip",

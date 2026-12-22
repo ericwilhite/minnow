@@ -42,15 +42,40 @@ interface BoundStore<TSnapshot> {
 const refreshes = new WeakMap<object, Promise<void>>();
 const refreshErrors = new WeakMap<object, unknown>();
 const boundStores = new WeakMap<object, BoundStore<unknown>>();
+const suspenseBoundStores = new WeakMap<object, BoundStore<unknown>>();
 
-function bindStore<TSnapshot>(query: LiveExternalStore<TSnapshot>): BoundStore<TSnapshot> {
-  let bound = boundStores.get(query);
+function bindStore<TSnapshot>(
+  query: LiveExternalStore<TSnapshot>,
+  suspense: boolean,
+): BoundStore<TSnapshot> {
+  const cache = suspense ? suspenseBoundStores : boundStores;
+  let bound = cache.get(query);
   if (bound === undefined) {
     bound = {
-      subscribe: (listener: () => void) => query.subscribe(listener),
+      subscribe: suspense
+        ? (listener: () => void) => {
+            try {
+              return query.subscribe(listener);
+            } catch (error: unknown) {
+              // Under React Suspense's reveal throttle, a parent `useEffect` cleanup can close a
+              // replaced store before React flushes the delayed child's `useSyncExternalStore`
+              // passive mount effect. Swallowing `MINNOW_CLIENT_CLOSED` here avoids tripping the
+              // ErrorBoundary during a parameter switch while permanently closed stores still
+              // surface `ClientClosedError` through `refresh()` on render.
+              if (
+                error !== null &&
+                typeof error === "object" &&
+                (error as { readonly code?: unknown }).code === "MINNOW_CLIENT_CLOSED"
+              ) {
+                return () => undefined;
+              }
+              throw error;
+            }
+          }
+        : (listener: () => void) => query.subscribe(listener),
       getSnapshot: () => query.getSnapshot(),
     };
-    boundStores.set(query, bound);
+    cache.set(query, bound);
   }
   return bound as BoundStore<TSnapshot>;
 }
@@ -82,6 +107,26 @@ function refreshOnce(store: RefreshableLiveExternalStore<unknown>): Promise<void
   return refresh;
 }
 
+const scheduledRetries = new WeakSet<RefreshableLiveExternalStore<unknown>>();
+
+// Start the deduplicated background retry for a cached refresh error after the current render
+// work has finished, never from inside render: `refresh()` may notify subscribers synchronously,
+// and React's synchronous error-recovery render runs in the same task, so it still sees the
+// cached error and the error reaches the ErrorBoundary instead of a fresh suspension.
+function scheduleRetry(store: RefreshableLiveExternalStore<unknown>): void {
+  if (scheduledRetries.has(store)) return;
+  scheduledRetries.add(store);
+  queueMicrotask(() => {
+    scheduledRetries.delete(store);
+    if (!refreshErrors.has(store) || refreshes.has(store)) return;
+    try {
+      void refreshOnce(store).catch(() => undefined);
+    } catch (error: unknown) {
+      refreshErrors.set(store, error);
+    }
+  });
+}
+
 function readLiveQuery<TSnapshot>(
   query: LiveExternalStore<TSnapshot>,
   suspense: boolean,
@@ -93,7 +138,7 @@ function readLiveQuery<TSnapshot>(
     snapshot: TSnapshot;
   } | null>(null);
   const [, forceErrorRender] = useReducer((count: number) => count + 1, 0);
-  const bound = bindStore(query);
+  const bound = bindStore(query, suspense);
   const snapshot = useSyncExternalStore(bound.subscribe, bound.getSnapshot, bound.getSnapshot);
   const status = (snapshot as StatusSnapshot | null)?.status;
   const committedReady = status === "ready" ? snapshot : undefined;
@@ -153,16 +198,20 @@ function readLiveQuery<TSnapshot>(
   if (suspense) {
     if (refreshErrors.has(query)) {
       const error = refreshErrors.get(query);
+      const inFlight = refreshes.get(query);
+      const mounted = settledForQuery.current?.query === query;
+      if (inFlight !== undefined && !mounted) {
+        // An ErrorBoundary reset while the background retry is still running waits for that
+        // retry instead of rethrowing the stale error: success renders the recovered rows, and a
+        // new rejection is cached and thrown by the render that follows.
+        // eslint-disable-next-line @typescript-eslint/only-throw-error
+        throw inFlight;
+      }
       const retry = (query as Partial<RefreshableLiveExternalStore<TSnapshot>>).refresh;
-      if (typeof retry === "function") {
-        // Trigger a deduplicated background retry so a transiently failed custom store can clear
-        // `refreshErrors` for a subsequent ErrorBoundary reset, while throwing synchronously keeps
-        // React's immediate retry bounded (preventing infinite loops on permanently closed stores).
-        try {
-          void refreshOnce(query as RefreshableLiveExternalStore<unknown>).catch(() => undefined);
-        } catch {
-          // Synchronous refresh errors stay masked by the cached rejection thrown below.
-        }
+      if (inFlight === undefined && typeof retry === "function") {
+        // Retry in the background, after this render, so a transiently failed custom store can
+        // clear `refreshErrors` for a later ErrorBoundary reset. Render itself starts nothing.
+        scheduleRetry(query as RefreshableLiveExternalStore<unknown>);
       }
       // Rethrow terminal refresh rejection synchronously so React's ErrorBoundary catches it
       // instead of re-suspending in an infinite render loop (e.g. after db.close()/store.close()).
@@ -235,7 +284,7 @@ export function useLiveSelector<TSnapshot, TSelected>(
   options: UseLiveSelectorOptions<TSnapshot, TSelected>,
 ): TSelected {
   const { select, isEqual = Object.is } = options;
-  const bound = bindStore(query);
+  const bound = bindStore(query, false);
   const instRef = useRef<SelectorCommitState<TSelected> | null>(null);
   let inst: SelectorCommitState<TSelected>;
   if (instRef.current === null) {

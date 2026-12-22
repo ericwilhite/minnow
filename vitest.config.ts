@@ -100,6 +100,8 @@ export default defineConfig({
       MINNOW_RETRY_GUARD: "64",
       MINNOW_REQUIRE_HOLDER_REPORTS: "1",
       MINNOW_VERIFY_KNOT_CACHE: "1",
+      // An instrumented run: a test of wall-clock bounds may allow for V8 coverage's slowdown.
+      MINNOW_COVERAGE_RUN: process.argv.some((arg) => arg.startsWith("--coverage")) ? "1" : "",
     },
     projects: [
       {

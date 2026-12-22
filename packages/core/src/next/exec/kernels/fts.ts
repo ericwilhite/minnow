@@ -1,5 +1,6 @@
 /** MATCH is non-strict: NULL cells do not hide a match in another field. */
 import {
+  FtsValueTooLargeError,
   compileAsciiFtsQuery,
   scanAsciiUtf8Cell,
   tokenize,
@@ -127,7 +128,13 @@ export class FtsMatchNode implements Compiled {
             const start = data.offsets[slot] ?? 0;
             const end = data.offsets[slot + 1] ?? 0;
             maskScratch[0] = mask;
-            const cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, null, maskScratch);
+            let cellLen: number;
+            try {
+              cellLen = scanAsciiUtf8Cell(data.bytes, start, end, ascii, null, maskScratch);
+            } catch (error) {
+              if (error instanceof FtsValueTooLargeError) continue;
+              throw error;
+            }
             if (cellLen >= 0) {
               any = true;
               mask = maskScratch[0];
@@ -136,10 +143,22 @@ export class FtsMatchNode implements Compiled {
             }
           }
         }
-        const rendered = ftsValue(input, row);
+        let rendered: string | undefined;
+        try {
+          rendered = ftsValue(input, row);
+        } catch (error) {
+          if (error instanceof FtsValueTooLargeError) continue;
+          throw error;
+        }
         if (rendered !== undefined) {
+          let tokens: readonly string[];
+          try {
+            tokens = tokenize(rendered);
+          } catch (error) {
+            if (error instanceof FtsValueTooLargeError) continue;
+            throw error;
+          }
           any = true;
-          const tokens = tokenize(rendered);
           for (let t = 0; t < tokens.length; t++) {
             const token = tokens[t];
             if (token === undefined) throw new Error("FTS token vanished");

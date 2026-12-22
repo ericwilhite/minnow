@@ -273,11 +273,14 @@ export interface TableRules {
 
 abstract class ConstraintError extends MinnowError {
   abstract override readonly sqlState: string;
+  readonly tableName?: string;
   constructor(
     message: string,
     readonly tableId: number,
+    tableName?: string,
   ) {
     super(message);
+    if (tableName !== undefined) this.tableName = tableName;
   }
 }
 
@@ -302,13 +305,28 @@ export class BatchTooLargeError extends MinnowError {
 export class UniqueViolationError extends ConstraintError {
   readonly code = "MINNOW_UNIQUE_VIOLATION";
   readonly sqlState = "23505";
+  readonly indexName?: string;
+  readonly constraintName?: string;
+  readonly columnName?: string;
   constructor(
     tableId: number,
     readonly indexId: number,
     readonly key: Uint8Array,
+    names?: {
+      readonly tableName?: string;
+      readonly indexName?: string;
+      readonly constraintName?: string;
+      readonly columnName?: string;
+    },
   ) {
-    super(`Duplicate key in unique index ${String(indexId)}`, tableId);
+    const indexLabel = names?.indexName !== undefined ? `"${names.indexName}"` : String(indexId);
+    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
+    super(`Duplicate key in unique index ${indexLabel}${tableSuffix}`, tableId, names?.tableName);
     this.name = "UniqueViolationError";
+    if (names?.indexName !== undefined) this.indexName = names.indexName;
+    const constraint = names?.constraintName ?? names?.indexName;
+    if (constraint !== undefined) this.constraintName = constraint;
+    if (names?.columnName !== undefined) this.columnName = names.columnName;
   }
 }
 
@@ -319,14 +337,30 @@ export class UniqueViolationError extends ConstraintError {
 export class ForeignKeyViolationError extends ConstraintError {
   readonly code = "MINNOW_FOREIGN_KEY_VIOLATION";
   readonly sqlState = "23503";
+  readonly constraintName?: string;
+  readonly childTableName?: string;
   constructor(
     tableId: number,
     readonly foreignKeyId: number,
     readonly problem: "missingParent" | "referenced",
     readonly key: Uint8Array,
+    names?: {
+      readonly tableName?: string;
+      readonly constraintName?: string;
+      readonly childTableName?: string;
+    },
   ) {
-    super(`Foreign key ${String(foreignKeyId)} violated (${problem})`, tableId);
+    const fkLabel =
+      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(foreignKeyId);
+    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
+    const detail =
+      problem === "referenced" && names?.childTableName !== undefined
+        ? `referenced by "${names.childTableName}"`
+        : problem;
+    super(`Foreign key ${fkLabel}${tableSuffix} violated (${detail})`, tableId, names?.tableName);
     this.name = "ForeignKeyViolationError";
+    if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
+    if (names?.childTableName !== undefined) this.childTableName = names.childTableName;
   }
 }
 
@@ -334,13 +368,29 @@ export class ForeignKeyViolationError extends ConstraintError {
 export class RestrictViolationError extends ConstraintError {
   readonly code = "MINNOW_RESTRICT_VIOLATION";
   readonly sqlState = "23001";
+  readonly constraintName?: string;
+  readonly childTableName?: string;
   constructor(
     tableId: number,
     readonly foreignKeyId: number,
     readonly key: Uint8Array,
+    names?: {
+      readonly tableName?: string;
+      readonly constraintName?: string;
+      readonly childTableName?: string;
+    },
   ) {
-    super(`Foreign key ${String(foreignKeyId)} restricts the parent change`, tableId);
+    const fkLabel =
+      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(foreignKeyId);
+    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
+    super(
+      `Foreign key ${fkLabel} restricts the parent change${tableSuffix}`,
+      tableId,
+      names?.tableName,
+    );
     this.name = "RestrictViolationError";
+    if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
+    if (names?.childTableName !== undefined) this.childTableName = names.childTableName;
   }
 }
 
@@ -348,13 +398,18 @@ export class RestrictViolationError extends ConstraintError {
 export class NotNullViolationError extends ConstraintError {
   readonly code = "MINNOW_NOT_NULL_VIOLATION";
   readonly sqlState = "23502";
+  readonly columnName?: string;
   constructor(
     tableId: number,
     readonly columnId: number,
     readonly row: number,
+    names?: { readonly tableName?: string; readonly columnName?: string },
   ) {
-    super(`Null value in non-null column ${String(columnId)}`, tableId);
+    const colLabel = names?.columnName !== undefined ? `"${names.columnName}"` : String(columnId);
+    const tableSuffix = names?.tableName !== undefined ? ` of table "${names.tableName}"` : "";
+    super(`Null value in non-null column ${colLabel}${tableSuffix}`, tableId, names?.tableName);
     this.name = "NotNullViolationError";
+    if (names?.columnName !== undefined) this.columnName = names.columnName;
   }
 }
 
@@ -362,13 +417,22 @@ export class NotNullViolationError extends ConstraintError {
 export class ClosedSetViolationError extends ConstraintError {
   readonly code = "MINNOW_CLOSED_SET_VIOLATION";
   readonly sqlState = "23514";
+  readonly columnName?: string;
   constructor(
     tableId: number,
     readonly columnId: number,
     readonly row: number,
+    names?: { readonly tableName?: string; readonly columnName?: string },
   ) {
-    super(`Value outside the closed set of column ${String(columnId)}`, tableId);
+    const colLabel = names?.columnName !== undefined ? `"${names.columnName}"` : String(columnId);
+    const tableSuffix = names?.tableName !== undefined ? ` of table "${names.tableName}"` : "";
+    super(
+      `Value outside the closed set of column ${colLabel}${tableSuffix}`,
+      tableId,
+      names?.tableName,
+    );
     this.name = "ClosedSetViolationError";
+    if (names?.columnName !== undefined) this.columnName = names.columnName;
   }
 }
 
@@ -376,13 +440,19 @@ export class ClosedSetViolationError extends ConstraintError {
 export class CheckViolationError extends ConstraintError {
   readonly code = "MINNOW_CHECK_VIOLATION";
   readonly sqlState = "23514";
+  readonly constraintName?: string;
   constructor(
     tableId: number,
     readonly checkId: number,
     readonly row: number,
+    names?: { readonly tableName?: string; readonly constraintName?: string },
   ) {
-    super(`Check constraint ${String(checkId)} violated`, tableId);
+    const checkLabel =
+      names?.constraintName !== undefined ? `"${names.constraintName}"` : String(checkId);
+    const tableSuffix = names?.tableName !== undefined ? ` on table "${names.tableName}"` : "";
+    super(`Check constraint ${checkLabel}${tableSuffix} violated`, tableId, names?.tableName);
     this.name = "CheckViolationError";
+    if (names?.constraintName !== undefined) this.constraintName = names.constraintName;
   }
 }
 
@@ -398,13 +468,70 @@ export class CardinalityViolationError extends ConstraintError {
     tableId: number,
     readonly row: number,
     command?: "ON CONFLICT DO UPDATE" | "MERGE",
+    tableName?: string,
   ) {
     super(
       command === undefined
         ? "A command cannot affect a row a second time"
         : `${command} command cannot affect row a second time`,
       tableId,
+      tableName,
     );
     this.name = "CardinalityViolationError";
   }
+}
+
+/**
+ * Resolves catalog table/column/constraint names for a constraint violation error so callers and
+ * logs see human-readable names alongside the stable numeric IDs.
+ */
+export function uniqueViolationNames(
+  catalog: CatalogView,
+  tableId: number,
+  indexId: number,
+): {
+  readonly tableName?: string;
+  readonly indexName?: string;
+  readonly constraintName?: string;
+  readonly columnName?: string;
+} {
+  const table = catalog.table(tableId);
+  if (table === undefined) return {};
+  const index = table.indexes.find((candidate) => candidate.id === indexId);
+  const columnName =
+    index?.columnIds.length === 1
+      ? table.columns.find((col) => col.id === index.columnIds[0])?.name
+      : undefined;
+  return {
+    tableName: table.name,
+    ...(index === undefined ? {} : { indexName: index.name, constraintName: index.name }),
+    ...(columnName === undefined ? {} : { columnName }),
+  };
+}
+
+export function foreignKeyViolationNames(
+  catalog: CatalogView,
+  tableId: number,
+  foreignKeyId: number,
+): {
+  readonly tableName?: string;
+  readonly constraintName?: string;
+  readonly childTableName?: string;
+} {
+  const table = catalog.table(tableId);
+  let constraintName: string | undefined;
+  let childTableName: string | undefined;
+  for (const candidate of catalog.tables) {
+    const fk = candidate.foreignKeys.find((item) => item.id === foreignKeyId);
+    if (fk !== undefined) {
+      constraintName = fk.name;
+      childTableName = candidate.name;
+      break;
+    }
+  }
+  return {
+    ...(table === undefined ? {} : { tableName: table.name }),
+    ...(constraintName === undefined ? {} : { constraintName }),
+    ...(childTableName === undefined ? {} : { childTableName }),
+  };
 }

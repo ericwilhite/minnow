@@ -7,7 +7,7 @@
  * SQLSTATEs (`2201B`, `22023`, `54000`, `0A000`).
  */
 import type { PhysicalType } from "../../types.js";
-import type { Batch, Selection, Vector } from "../../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { MAX_TEXT_OUTPUT_BYTES, readText, VarlenTextOut } from "./text.js";
 import {
@@ -20,6 +20,8 @@ import {
 } from "./vectors.js";
 
 const MAX_NESTING_DEPTH = 64;
+/** A dictionary entry not matched yet. */
+const UNKNOWN = 2;
 const MAX_PATTERN_CHARS = 16_384;
 const MAX_STATES = 65_536;
 const MAX_REPEAT = 255;
@@ -1061,67 +1063,85 @@ export class PosixRegex {
     this.#start = compiled.start;
   }
 
-  /** Fast O(N * S) lockstep Thompson NFA boolean match (zero per-character heap allocations). */
+  /** `test`'s scratch, allocated on first use and reused by every later call. */
+  #testSeen: Int32Array | null = null;
+  #testCurr: Int32Array | null = null;
+  #testNext: Int32Array | null = null;
+  #testStack: Int32Array | null = null;
+  /** `test`'s visit generation: grows across calls, so `#testSeen` never needs clearing. */
+  #testGen = 0;
+
+  /** Fast O(N * S) lockstep Thompson NFA boolean match (no heap allocation per call once warm). */
   test(input: string): boolean {
     if (input.length > MAX_TEXT_OUTPUT_BYTES)
       limitExceeded("regular expression input exceeds scalar size limit");
     const ins = this.#instructions;
     const nStates = ins.length;
-    const seen = new Int32Array(nStates);
-    const curr = new Int32Array(nStates);
-    const next = new Int32Array(nStates);
-    const epsStack = new Int32Array(nStates * 2 + 2);
+    let seen = this.#testSeen;
+    if (seen === null) {
+      seen = this.#testSeen = new Int32Array(nStates);
+      this.#testGen = 0;
+    } else if (this.#testGen > 0x3fff_ffff - input.length - 2) {
+      seen.fill(0);
+      this.#testGen = 0;
+    }
+    const curr = (this.#testCurr ??= new Int32Array(nStates));
+    const next = (this.#testNext ??= new Int32Array(nStates));
+    const epsStack = (this.#testStack ??= new Int32Array(nStates * 2 + 2));
+    const start = this.#start;
+    const anchored = this.#anchoredAtZero;
     let currLen = 0;
-    let gen = 0;
-
-    const addClosure = (startPc: number, inputStr: string, pos: number): boolean => {
-      let top = 0;
-      epsStack[top++] = startPc;
-      while (top > 0) {
-        const pc = epsStack[--top] ?? 0;
-        if (seen[pc] === gen) continue;
-        seen[pc] = gen;
-        const inst = ins[pc];
-        if (inst === undefined) continue;
-        if (inst.kind === "match") return true;
-        if (inst.kind === "split") {
-          epsStack[top++] = inst.second;
-          epsStack[top++] = inst.first;
-        } else if (inst.kind === "save") {
-          epsStack[top++] = inst.next;
-        } else if (inst.kind === "assert") {
-          if (inst.accepts(inputStr, pos)) epsStack[top++] = inst.next;
-        } else {
-          curr[currLen++] = pc;
+    let gen = this.#testGen;
+    try {
+      const len = input.length;
+      for (let pos = 0; ;) {
+        gen += 1;
+        const prevLen = currLen;
+        currLen = 0;
+        // Each closure: depth-first over epsilon edges; true when it reaches the match state.
+        for (let i = -1; i < prevLen; i++) {
+          let pc: number;
+          if (i < 0) {
+            if (pos !== 0 && anchored) continue;
+            pc = start;
+          } else pc = next[i] ?? 0;
+          let top = 0;
+          epsStack[top++] = pc;
+          while (top > 0) {
+            const at = epsStack[--top] ?? 0;
+            if (seen[at] === gen) continue;
+            seen[at] = gen;
+            const inst = ins[at];
+            if (inst === undefined) continue;
+            if (inst.kind === "match") return true;
+            if (inst.kind === "split") {
+              epsStack[top++] = inst.second;
+              epsStack[top++] = inst.first;
+            } else if (inst.kind === "save") {
+              epsStack[top++] = inst.next;
+            } else if (inst.kind === "assert") {
+              if (inst.accepts(input, pos)) epsStack[top++] = inst.next;
+            } else {
+              curr[currLen++] = at;
+            }
+          }
         }
-      }
-      return false;
-    };
-
-    const len = input.length;
-    for (let pos = 0; ;) {
-      gen += 1;
-      const prevLen = currLen;
-      currLen = 0;
-      if (pos === 0 || !this.#anchoredAtZero) {
-        if (addClosure(this.#start, input, pos)) return true;
-      }
-      for (let i = 0; i < prevLen; i++) {
-        if (addClosure(next[i] ?? 0, input, pos)) return true;
-      }
-      if (pos >= len) return false;
-      if (currLen === 0 && this.#anchoredAtZero) return false;
-      const cp = input.codePointAt(pos) ?? 0;
-      const step = cp > 0xffff ? 2 : 1;
-      let nextLen = 0;
-      for (let i = 0; i < currLen; i++) {
-        const inst = ins[curr[i] ?? 0];
-        if (inst?.kind === "character" && inst.matches(cp)) {
-          next[nextLen++] = inst.next;
+        if (pos >= len) return false;
+        if (currLen === 0 && anchored) return false;
+        const cp = input.codePointAt(pos) ?? 0;
+        const step = cp > 0xffff ? 2 : 1;
+        let nextLen = 0;
+        for (let i = 0; i < currLen; i++) {
+          const inst = ins[curr[i] ?? 0];
+          if (inst?.kind === "character" && inst.matches(cp)) {
+            next[nextLen++] = inst.next;
+          }
         }
+        currLen = nextLen;
+        pos += step;
       }
-      currLen = nextLen;
-      pos += step;
+    } finally {
+      this.#testGen = gen;
     }
   }
 
@@ -1596,6 +1616,12 @@ export function compileRegex(
     if (srcArg === undefined || patArg === undefined || flagArg === undefined)
       throw new TypeError("regex_match expects 3 arguments");
     const out = arena.flat({ kind: "bool" });
+    // Answers by dictionary entry for a constant pattern and flags (UNKNOWN until a row needs
+    // one, so an entry no row reaches is never matched).
+    let dictId = -1;
+    let dictVec: FlatVector | null = null;
+    let dictRegex: PosixRegex | null = null;
+    let dictResults: Uint8Array | null = null;
     return {
       type: { kind: "bool" },
       evaluate(batch: Batch, rows: Selection | null): Vector {
@@ -1606,6 +1632,79 @@ export function compileRegex(
         let nulls = false;
         const count = countIn(rows, batch.length);
         const idx = rowsIn(rows);
+        if (p.form === "constant" && f.form === "constant") {
+          // One pattern for the batch: decoded and compiled (or cache-checked) once.
+          if (!isValidSlot(p, 0) || !isValidSlot(f, 0)) {
+            for (let k = 0; k < count; k++) setValidity(out.validity, idx[k] ?? 0, false);
+            out.vector.length = batch.length;
+            out.vector.validity = out.validity;
+            return out.vector;
+          }
+          let regex: PosixRegex | null = null;
+          const pattern = (): PosixRegex =>
+            (regex ??= getRegex(readText(p, 0), readText(f, 0), false));
+          if (s.form === "dictionary") {
+            const dict = s.dictionary;
+            const dVal = dict.validity;
+            // The answers this batch reads, made current at its first non-NULL row: the
+            // pattern compiles (and may fail) only when a row needs it, as row by row.
+            let results: Uint8Array | null = null;
+            for (let k = 0; k < count; k++) {
+              const row = idx[k] ?? 0;
+              if (!isValidSlot(s, row)) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              const code = s.codes[row] ?? 0;
+              if (dVal !== null && ((dVal[code >>> 5] ?? 0) & (1 << (code & 31))) === 0) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              if (results === null) {
+                const compiled = pattern();
+                if (
+                  dictId !== s.dictionaryId ||
+                  dictVec !== dict ||
+                  dictRegex !== compiled ||
+                  dictResults === null
+                ) {
+                  dictId = s.dictionaryId;
+                  dictVec = dict;
+                  dictRegex = compiled;
+                  dictResults = new Uint8Array(dict.length).fill(UNKNOWN);
+                } else if (dictResults.length < dict.length) {
+                  const grown = new Uint8Array(dict.length).fill(UNKNOWN);
+                  grown.set(dictResults);
+                  dictResults = grown;
+                }
+                results = dictResults;
+              }
+              let r = results[code] ?? UNKNOWN;
+              if (r === UNKNOWN) {
+                r = pattern().test(readText(s, row)) ? 1 : 0;
+                results[code] = r;
+              }
+              values[row] = r;
+              setValidity(out.validity, row, true);
+            }
+          } else {
+            for (let k = 0; k < count; k++) {
+              const row = idx[k] ?? 0;
+              if (!isValidSlot(s, row)) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              values[row] = pattern().test(readText(s, row)) ? 1 : 0;
+              setValidity(out.validity, row, true);
+            }
+          }
+          out.vector.length = batch.length;
+          out.vector.validity = nulls ? out.validity : null;
+          return out.vector;
+        }
         for (let k = 0; k < count; k++) {
           const row = idx[k] ?? 0;
           if (!isValidSlot(s, row) || !isValidSlot(p, row) || !isValidSlot(f, row)) {

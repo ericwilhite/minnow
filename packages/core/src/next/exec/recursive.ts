@@ -10,6 +10,7 @@ import { UnsupportedPlanError } from "./errors.js";
 import { ColumnStore } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
+import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { RecursiveTape } from "./recursive-tape.js";
 import { ProjectOperator, FilterOperator } from "./filter.js";
 import type { CompileContext } from "./kernels/compile.js";
@@ -282,7 +283,11 @@ export class RecursiveOperator {
     this.#selected = new Uint16Array(BATCH_ROWS);
     this.#charge = new Charge(options.grant);
     this.#pool = new Pool(this.#charge, layout.pool);
-    this.#files = new SpillFiles(options.spill, options.queryId, this.#charge);
+    this.#files = new SpillFiles(
+      options.spill,
+      options.queryId,
+      loanGuardedSpillCharge(options.grant, this.#charge),
+    );
     this.#pages = new PageWriter(this.#pool, 16384);
     const io = new SpillIo(
       this.#pool,

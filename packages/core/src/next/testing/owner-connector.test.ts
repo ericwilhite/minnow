@@ -10,6 +10,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { BROKER_PROTOCOL, hostLockName, type HostContext } from "../owner/election.js";
 import { OwnerUnreachableError } from "../owner/errors.js";
+import { OwnerServer } from "../owner/server.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { cleanups as harnessCleanups, harness } from "./owner-harness.js";
 
@@ -85,6 +86,15 @@ async function failureWithoutDeadline(start: () => Promise<void>) {
   } finally {
     vi.clearAllTimers();
     vi.useRealTimers();
+  }
+}
+
+/** Polls until `condition()` holds or fails after `timeoutMs` (avoids fixed-sleep flakes). */
+async function until(condition: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() >= deadline) throw new Error("Condition did not settle in time");
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
 
@@ -329,5 +339,574 @@ describe("workerOwner leaves nothing behind when the owner cannot be started", (
     expect(workers).toBeGreaterThanOrEqual(1);
     await Promise.resolve();
     expect(registry.held(hostLockName("db"))).toBe(false);
+  });
+
+  it("rotates to a fresh broker port immediately on broker instance replacement without closing the retired port (WebKit 26.6)", async () => {
+    const registry = new FakeLockRegistry();
+    const { server } = harness();
+    void registry
+      .context()
+      .request(hostLockName("db"), {}, () => new Promise<void>(() => undefined));
+    const clientPorts: MessagePort[] = [];
+    const brokerPorts: MessagePort[] = [];
+    let closedRetired = 0;
+    let connectIndex = 0;
+    const client = new ProtocolClient();
+    const c = new OwnerConnector({
+      database: "db",
+      client,
+      locks: registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        const index = brokerPorts.length;
+        brokerPorts.push(port1);
+        clientPorts.push(port2);
+        const origClose = port2.close.bind(port2);
+        port2.close = () => {
+          if (index === 0) closedRetired++;
+          origClose();
+        };
+        port1.onmessage = (event: MessageEvent) => {
+          const message = event.data as Record<string, unknown>;
+          if (message.t !== "connect") return;
+          connectIndex++;
+          if (index === 0 && connectIndex === 1) {
+            // Simulate WebKit 26.6 replacing the SharedWorker under port 0: port 0 delivers the
+            // new instance announcement, then silently drops outbound messages sent on port 0.
+            port1.postMessage({
+              t: "instance",
+              v: BROKER_PROTOCOL,
+              supportedMin: BROKER_PROTOCOL,
+              instance: "inst-2",
+            });
+            return;
+          }
+          if (index === 0) return; // reattached port 0 drops subsequent outbound asks
+          const channel = new MessageChannel();
+          server.accept(channel.port1);
+          harnessCleanups.push(() => {
+            channel.port1.close();
+            channel.port2.close();
+          });
+          port1.postMessage(
+            { t: "port", nonce: message.nonce, ownerId: "owner-1", port: channel.port2 },
+            [channel.port2],
+          );
+        };
+        // First port initially sees inst-1; rotated port sees inst-2.
+        port1.postMessage({
+          t: "instance",
+          v: BROKER_PROTOCOL,
+          supportedMin: BROKER_PROTOCOL,
+          instance: index === 0 ? "inst-1" : "inst-2",
+        });
+        cleanups.push(() => {
+          port1.close();
+          origClose();
+        });
+        return port2;
+      },
+      startOwner: null,
+      context: page,
+      announcements: false,
+      // Long timeout: only immediate rotation on instance change can connect within 500 ms.
+      brokerTimeoutMs: 5_000,
+      brokerBoundMs: 10_000,
+    });
+    cleanups.push(() => {
+      c.close();
+      client.close();
+    });
+    // Wait a tick so port 0 receives inst-1 before #ask() runs? Even better: start() opens port 0,
+    // receives inst-1, sends connect #1, gets inst-2 on port 0, rotates to port 1, connects immediately.
+    const started = Date.now();
+    await c.start();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(c.status).toBe("connected");
+    expect(client.ownerId).toBe("owner-1");
+    expect(brokerPorts).toHaveLength(2);
+    // Retired port 0 was detached, not .close()'d (calling .close() on a retired SharedWorker
+    // port freezes surviving tabs on the next SharedWorker replacement in WebKit 26.6).
+    expect(clientPorts[0]?.onmessage).toBeNull();
+    expect(closedRetired).toBe(0);
+  });
+
+  it("owner host requests a fresh broker port on broker instance replacement and registers without timing out (WebKit 26.6)", async () => {
+    const { startOwnerHost } = await import("../owner/host.js");
+    const registry = new FakeLockRegistry();
+    const { engine } = harness();
+    const clientChannel = new MessageChannel();
+    const broker1 = new MessageChannel();
+    const broker2 = new MessageChannel();
+    const statuses: Array<{ t: string; instance?: string }> = [];
+    const registrations: Array<{ port: number; instance?: string }> = [];
+    let closedRetired = 0;
+    const origClose1 = broker1.port2.close.bind(broker1.port2);
+    broker1.port2.close = () => {
+      closedRetired++;
+      origClose1();
+    };
+    broker1.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register") return;
+      registrations.push({ port: 1, instance: msg.instance as string });
+      // Initial instance acknowledges normally; replacement instance drops outbound registers
+      // on the reattached port (WebKit 26.6 quirk).
+      if (msg.instance === "inst-1") {
+        broker1.port1.postMessage({
+          t: "registrationAck",
+          db: "db",
+          ownerId: msg.ownerId,
+          instance: "inst-1",
+        });
+      }
+    };
+    broker2.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register") return;
+      registrations.push({ port: 2, instance: msg.instance as string });
+      broker2.port1.postMessage({
+        t: "registrationAck",
+        db: "db",
+        ownerId: msg.ownerId,
+        instance: msg.instance,
+      });
+    };
+    const host = await startOwnerHost(
+      {
+        t: "minnow:host",
+        database: "db",
+        build: "test",
+        clientPort: clientChannel.port1,
+        brokerPort: broker1.port2,
+        settings: {},
+      },
+      {
+        openFence: () => ({}),
+        closeFence: () => undefined,
+        open: () => engine,
+      },
+      {
+        locks: registry.context(),
+        registrationTimeoutMs: 50,
+        registrationBoundMs: 300,
+        post: (status) => {
+          statuses.push(status);
+          if (status.t === "minnow:reattachBroker") {
+            host.attachBroker?.(broker2.port2);
+            broker2.port1.postMessage({
+              t: "instance",
+              v: BROKER_PROTOCOL,
+              supportedMin: BROKER_PROTOCOL,
+              instance: status.instance,
+            });
+          }
+        },
+      },
+    );
+    cleanups.push(() => {
+      void host.stop("closing", false);
+      clientChannel.port1.close();
+      clientChannel.port2.close();
+      broker1.port1.close();
+      origClose1();
+      broker2.port1.close();
+      broker2.port2.close();
+    });
+    // First instance registers cleanly on port 1.
+    broker1.port1.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-1",
+    });
+    await until(() => host.registration.confirmed && host.registration.instance === "inst-1");
+    expect(host.registration.confirmed).toBe(true);
+    expect(host.registration.instance).toBe("inst-1");
+    // SharedWorker replaced under port 1: port 1 delivers inst-2 then drops registers; host asks
+    // for a fresh broker port and confirms on port 2 without stepping down or closing port 1.
+    broker1.port1.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-2",
+    });
+    await until(
+      () =>
+        host.registration.confirmed &&
+        host.registration.instance === "inst-2" &&
+        registrations.some((r) => r.port === 2 && r.instance === "inst-2"),
+    );
+    expect(statuses.some((s) => s.t === "minnow:reattachBroker" && s.instance === "inst-2")).toBe(
+      true,
+    );
+    expect(host.registration.confirmed).toBe(true);
+    expect(host.registration.instance).toBe("inst-2");
+    expect(host.registration.error).toBeNull();
+    expect(registrations.some((r) => r.port === 2 && r.instance === "inst-2")).toBe(true);
+    expect(broker1.port2.onmessage).toBeNull();
+    expect(closedRetired).toBe(0);
+  });
+
+  it("owner host attachBroker(port2) re-registers on port2 even after registrationAck already arrived on port1", async () => {
+    const { startOwnerHost } = await import("../owner/host.js");
+    const registry = new FakeLockRegistry();
+    const { engine } = harness();
+    const clientChannel = new MessageChannel();
+    const broker1 = new MessageChannel();
+    const broker2 = new MessageChannel();
+    const registrations: Array<{ port: number; instance?: string }> = [];
+    broker1.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register") return;
+      registrations.push({ port: 1, instance: msg.instance as string });
+      broker1.port1.postMessage({
+        t: "registrationAck",
+        db: "db",
+        ownerId: msg.ownerId,
+        instance: msg.instance,
+      });
+    };
+    broker2.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register") return;
+      registrations.push({ port: 2, instance: msg.instance as string });
+      broker2.port1.postMessage({
+        t: "registrationAck",
+        db: "db",
+        ownerId: msg.ownerId,
+        instance: msg.instance,
+      });
+    };
+    const host = await startOwnerHost(
+      {
+        t: "minnow:host",
+        database: "db",
+        build: "test",
+        clientPort: clientChannel.port1,
+        brokerPort: broker1.port2,
+        settings: {},
+      },
+      {
+        openFence: () => ({}),
+        closeFence: () => undefined,
+        open: () => engine,
+      },
+      {
+        locks: registry.context(),
+        registrationTimeoutMs: 50,
+        registrationBoundMs: 500,
+        post: () => undefined,
+      },
+    );
+    cleanups.push(() => {
+      void host.stop("closing", false);
+      clientChannel.port1.close();
+      clientChannel.port2.close();
+      broker1.port1.close();
+      broker1.port2.close();
+      broker2.port1.close();
+      broker2.port2.close();
+    });
+    broker1.port1.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-1",
+    });
+    await until(() => host.registration.confirmed && host.registration.instance === "inst-1");
+    // Broker replacement announces inst-2 and registrationAck arrives on port 1 BEFORE attachBroker(port2).
+    broker1.port1.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-2",
+    });
+    await until(() => host.registration.confirmed && host.registration.instance === "inst-2");
+    expect(registrations.some((r) => r.port === 1 && r.instance === "inst-2")).toBe(true);
+    // Attaching port2 must still reset confirmation and re-register on port2 so Broker.#owners updates.
+    host.attachBroker?.(broker2.port2);
+    expect(host.registration.confirmed).toBe(false);
+    await until(
+      () =>
+        host.registration.confirmed &&
+        host.registration.instance === "inst-2" &&
+        registrations.some((r) => r.port === 2 && r.instance === "inst-2"),
+    );
+    expect(host.registration.error).toBeNull();
+    expect(broker1.port2.onmessage).toBeNull();
+  });
+
+  it("owner host keeps accepting client ports on the previous broker port until registrationAck arrives on the new port", async () => {
+    const { startOwnerHost } = await import("../owner/host.js");
+    const registry = new FakeLockRegistry();
+    const { engine } = harness();
+    const clientChannel = new MessageChannel();
+    const broker1 = new MessageChannel();
+    const broker2 = new MessageChannel();
+    const ack2: { send: (() => void) | null } = { send: null };
+    broker1.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register") return;
+      broker1.port1.postMessage({
+        t: "registrationAck",
+        db: "db",
+        ownerId: msg.ownerId,
+        instance: msg.instance,
+      });
+    };
+    broker2.port1.onmessage = (event: MessageEvent) => {
+      const msg = event.data as Record<string, unknown>;
+      if (msg.t !== "register" || ack2.send !== null) return;
+      ack2.send = () => {
+        broker2.port1.postMessage({
+          t: "registrationAck",
+          db: "db",
+          ownerId: msg.ownerId,
+          instance: msg.instance,
+        });
+      };
+    };
+    const host = await startOwnerHost(
+      {
+        t: "minnow:host",
+        database: "db",
+        build: "test",
+        clientPort: clientChannel.port1,
+        brokerPort: broker1.port2,
+        settings: {},
+      },
+      {
+        openFence: () => ({}),
+        closeFence: () => undefined,
+        open: () => engine,
+      },
+      {
+        locks: registry.context(),
+        registrationTimeoutMs: 50,
+        registrationBoundMs: 1_000,
+        post: () => undefined,
+      },
+    );
+    const forwarded = new MessageChannel();
+    const peer = new ProtocolClient();
+    cleanups.push(() => {
+      peer.close();
+      void host.stop("closing", false);
+      clientChannel.port1.close();
+      clientChannel.port2.close();
+      broker1.port1.close();
+      broker1.port2.close();
+      broker2.port1.close();
+      broker2.port2.close();
+      forwarded.port1.close();
+      forwarded.port2.close();
+    });
+    broker1.port1.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-1",
+    });
+    await until(() => host.registration.confirmed && host.registration.instance === "inst-1");
+    host.attachBroker?.(broker2.port2);
+    await until(() => ack2.send !== null);
+    expect(host.registration.confirmed).toBe(false);
+    // Forward a client port on the previous broker port before port2 is acknowledged.
+    broker1.port1.postMessage({ t: "client", port: forwarded.port1 }, [forwarded.port1]);
+    await peer.connect(forwarded.port2);
+    const res = await peer.query("SELECT 1 AS n");
+    expect(res.rows()).toEqual([[1]]);
+    // Once port2 acknowledges registration, port1 is detached.
+    ack2.send?.();
+    await until(() => host.registration.confirmed && broker1.port2.onmessage === null);
+    expect(broker1.port2.onmessage).toBeNull();
+  });
+
+  it("retries instead of throwing OwnerUnreachableError when a successor registers mid-probe against a hung owner", async () => {
+    const registry = new FakeLockRegistry();
+    // Hold the host lock continuously so watch.gone.aborted remains false; only `registered` wakes #attach.
+    void registry
+      .context()
+      .request(hostLockName("db"), {}, () => new Promise<void>(() => undefined));
+    const owner1 = harness();
+    const owner2 = harness();
+    const server2 = new OwnerServer(owner2.engine, {
+      ownerId: "owner-2",
+      epoch: 2,
+      build: "test",
+    });
+    const owner1Ref: { port: MessagePort | null } = { port: null };
+    let connectCount = 0;
+    let unreachableCalls = 0;
+    const client = new ProtocolClient();
+    const c = new OwnerConnector({
+      database: "db",
+      client,
+      locks: registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = (event: MessageEvent) => {
+          const message = event.data as Record<string, unknown>;
+          if (message.t !== "connect") return;
+          connectCount++;
+          if (connectCount === 1) {
+            const channel = new MessageChannel();
+            owner1Ref.port = channel.port1;
+            owner1.server.accept(channel.port1);
+            cleanups.push(() => {
+              channel.port1.close();
+              channel.port2.close();
+            });
+            port1.postMessage(
+              { t: "port", nonce: message.nonce, ownerId: "owner-1", port: channel.port2 },
+              [channel.port2],
+            );
+            return;
+          }
+          if (connectCount === 2) {
+            // Reconnect probe against the still-hung owner-1: ignore hello, then announce
+            // successor owner-2 mid-probe so `abortOnRegistration` fires while host lock stays held.
+            const hung = new MessageChannel();
+            cleanups.push(() => {
+              hung.port1.close();
+              hung.port2.close();
+            });
+            hung.port1.onmessage = () => {
+              port1.postMessage({ t: "registered", db: "db", ownerId: "owner-2" });
+            };
+            port1.postMessage(
+              { t: "port", nonce: message.nonce, ownerId: "owner-1", port: hung.port2 },
+              [hung.port2],
+            );
+            return;
+          }
+          // Retry after `registered` connects to successor owner-2.
+          const channel = new MessageChannel();
+          server2.accept(channel.port1);
+          cleanups.push(() => {
+            channel.port1.close();
+            channel.port2.close();
+          });
+          port1.postMessage(
+            { t: "port", nonce: message.nonce, ownerId: "owner-2", port: channel.port2 },
+            [channel.port2],
+          );
+        };
+        port1.postMessage({
+          t: "instance",
+          v: BROKER_PROTOCOL,
+          supportedMin: BROKER_PROTOCOL,
+          instance: "inst-1",
+        });
+        cleanups.push(() => {
+          port1.close();
+          port2.close();
+        });
+        return port2;
+      },
+      startOwner: null,
+      context: page,
+      announcements: false,
+      silenceDeadlineMs: 15,
+      unresponsiveAfterMs: 30,
+      handshakeTimeoutMs: 500,
+      brokerTimeoutMs: 200,
+      brokerBoundMs: 2_000,
+      onUnreachable: () => {
+        unreachableCalls++;
+      },
+    });
+    cleanups.push(() => {
+      c.close();
+      client.close();
+    });
+    await c.start();
+    expect(client.ownerId).toBe("owner-1");
+    // Make owner-1's connection completely silent so silence probing marks it dead and reconnects.
+    expect(owner1Ref.port).not.toBeNull();
+    if (owner1Ref.port !== null) owner1Ref.port.onmessage = null;
+    const result = await client.query("SELECT 1");
+    expect(result.summary.command).toBe("SELECT");
+    expect(c.status).toBe("connected");
+    expect(client.ownerId).toBe("owner-2");
+    expect(connectCount).toBe(3);
+    expect(unreachableCalls).toBe(0);
+  });
+
+  it("rotates idle tabs to a fresh broker port on broker instance replacement without closing the retired port", async () => {
+    const registry = new FakeLockRegistry();
+    const { server } = harness();
+    void registry
+      .context()
+      .request(hostLockName("db"), {}, () => new Promise<void>(() => undefined));
+    const brokerPorts: MessagePort[] = [];
+    const clientPorts: MessagePort[] = [];
+    let closedRetired = 0;
+    const client = new ProtocolClient();
+    const c = new OwnerConnector({
+      database: "db",
+      client,
+      locks: registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        const index = brokerPorts.length;
+        brokerPorts.push(port1);
+        clientPorts.push(port2);
+        const origClose = port2.close.bind(port2);
+        port2.close = () => {
+          if (index === 0) closedRetired++;
+          origClose();
+        };
+        port1.onmessage = (event: MessageEvent) => {
+          const message = event.data as Record<string, unknown>;
+          if (message.t !== "connect") return;
+          if (index === 0 && brokerPorts.length > 1) return; // dead reattached port
+          const channel = new MessageChannel();
+          server.accept(channel.port1);
+          harnessCleanups.push(() => {
+            channel.port1.close();
+            channel.port2.close();
+          });
+          port1.postMessage(
+            { t: "port", nonce: message.nonce, ownerId: "owner-1", port: channel.port2 },
+            [channel.port2],
+          );
+        };
+        port1.postMessage({
+          t: "instance",
+          v: BROKER_PROTOCOL,
+          supportedMin: BROKER_PROTOCOL,
+          instance: index === 0 ? "inst-1" : "inst-2",
+        });
+        cleanups.push(() => {
+          port1.close();
+          origClose();
+        });
+        return port2;
+      },
+      startOwner: null,
+      context: page,
+      announcements: false,
+      brokerTimeoutMs: 5_000,
+      brokerBoundMs: 10_000,
+    });
+    cleanups.push(() => {
+      c.close();
+      client.close();
+    });
+    await c.start();
+    expect(c.status).toBe("connected");
+    expect(brokerPorts).toHaveLength(1);
+    // While idle (no broker requests in flight), SharedWorker replaces under port 0.
+    brokerPorts[0]?.postMessage({
+      t: "instance",
+      v: BROKER_PROTOCOL,
+      supportedMin: BROKER_PROTOCOL,
+      instance: "inst-2",
+    });
+    await until(() => brokerPorts.length === 2);
+    expect(clientPorts[0]?.onmessage).toBeNull();
+    expect(closedRetired).toBe(0);
   });
 });

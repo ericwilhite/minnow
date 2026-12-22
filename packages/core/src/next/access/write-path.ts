@@ -290,6 +290,12 @@ export interface WritePath {
    */
   reindex?(options?: ReindexOptions): Promise<ReindexReport>;
   /**
+   * Drops dead row groups, compacts sparse/fragmented groups into dense groups, refreshes table
+   * planning statistics, merges index runs, and relocates tail extents into lower free space so
+   * backing files (e.g. OPFS `data`) can physically shrink back toward live data size.
+   */
+  compact?(options?: CompactOptions): Promise<CompactReport>;
+  /**
    * The planning summary of a committed table (ruling R17.7), synchronously, or null for a table
    * the committed catalog lacks. Maintained at flush (from the chunks' exact statistics) plus the
    * memtables' row counts; lowering's `PlanningStatistics` reads it (lower/statistics.ts).
@@ -482,6 +488,33 @@ export interface ReindexReport {
   readonly stillInvalid: readonly InvalidIndexReport[];
   /** Table IDs whose catalog changed. */
   readonly changedTableIds: readonly number[];
+}
+
+export interface CompactOptions {
+  /** Compact only this table (by name). Omit to compact the entire database. */
+  readonly tableName?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface CompactReport {
+  /** Tables that had row groups dropped/rewritten/relocated or index runs merged. */
+  readonly tablesCompacted: number;
+  /** Empty (100% deleted) row groups dropped. */
+  readonly groupsDropped: number;
+  /** Sparse or fragmented row groups rewritten into dense groups. */
+  readonly groupsRewritten: number;
+  /** New dense row groups created by compaction. */
+  readonly groupsCreated: number;
+  /** High-offset row groups relocated verbatim into lower free space. */
+  readonly groupsRelocated: number;
+  /** Index run merge passes executed. */
+  readonly indexRunsMerged: number;
+  /** Tables whose planning statistics were refreshed. */
+  readonly statisticsRefreshed: number;
+  /** Allocated data space high-water mark (`dataBytes`) before compaction. */
+  readonly bytesBefore: number;
+  /** Allocated data space high-water mark (`dataBytes`) after compaction. */
+  readonly bytesAfter: number;
 }
 
 export interface WritePathOptions {

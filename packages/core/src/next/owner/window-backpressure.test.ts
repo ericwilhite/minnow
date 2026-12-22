@@ -71,4 +71,31 @@ describe("ProtocolClient request window backpressure", () => {
       await db.close();
     }
   });
+
+  // Law: protocol.ts, "Requests on one session run in arrival order". 193 statements is where
+  // the client starts to queue locally (256 - 64); 400 is past the whole window.
+  it.each([
+    [192, "ROLLBACK", 0],
+    [200, "ROLLBACK", 0],
+    [400, "ROLLBACK", 0],
+    [400, "COMMIT", 400],
+  ])(
+    "never lets %i pipelined statements be passed by their transaction's %s",
+    async (count, end, rows) => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+        const calls: Array<Promise<unknown>> = [db.execute("BEGIN")];
+        for (let i = 0; i < count; i++) calls.push(db.execute("INSERT INTO t VALUES ($1)", [i]));
+        calls.push(db.execute(end));
+        // Behind the end, in order too: outside the transaction, it commits on its own.
+        calls.push(db.execute("INSERT INTO t VALUES (-1)"));
+        await Promise.all(calls);
+        const total = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM t");
+        expect(total.rows()[0]?.n).toBe(rows + 1);
+      } finally {
+        await db.close();
+      }
+    },
+  );
 });

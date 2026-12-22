@@ -5,11 +5,13 @@
  */
 import { describe, expect, it } from "vitest";
 import { CatalogChangeError } from "../access/catalog.js";
+import { CLIENT_RETRY_WINDOW_MS } from "../format/ledger.js";
 import {
   CardinalityViolationError,
   CheckViolationError,
   ConflictKind,
   ForeignKeyViolationError,
+  RestrictViolationError,
   NotNullViolationError,
   UniqueViolationError,
 } from "../access/modify.js";
@@ -243,7 +245,7 @@ describe("modify", () => {
     const [nine] = await locate(path, parent, [9]);
     await expect(
       autocommit(path, (s) => s.table(parent).delete(batch(locators([nine ?? 0], parent)), null)),
-    ).rejects.toThrow(ForeignKeyViolationError);
+    ).rejects.toThrow(RestrictViolationError);
     const tree = await createTable(
       path,
       [column("id", INT, false), column("up", INT)],
@@ -513,6 +515,51 @@ describe("transactions", () => {
         kind: "duplicate",
         outcome: { kind: "committed", returning, command: returning ? "INSERT" : "MERGE" },
       });
+    await harness.close();
+  });
+
+  it("leaves clients idle past the retry window out of the root's ledger checkpoint", async () => {
+    // format/ledger.ts "Durability and bounds": a client with no outcome, no end marker and no
+    // request for a window is forgotten. The root checkpoints the ledger after pruning it, so
+    // dead clients (one per page load) never accumulate toward the root slot's size limit.
+    const harness = new Harness("strict", "sim", 1);
+    const path = await harness.open();
+    const t = await createTable(path, [column("id", INT, false)]);
+    const identity = (clientId: string, atMs: number) => ({
+      clientId,
+      sessionId: "s",
+      generation: 1,
+      sequence: 1,
+      sentAtMs: atMs,
+      resolvedThrough: 0,
+      scope: "standalone" as const,
+    });
+    const old = Date.now() - 2 * CLIENT_RETRY_WINDOW_MS;
+    // A page that ran one read a long time ago and went away.
+    expect(path.ledger.admit(identity("0a".repeat(16), old), old).kind).toBe("execute");
+    path.ledger.settle("0a".repeat(16), 1);
+    // A live client whose commit the root covers.
+    const live = identity("0b".repeat(16), Date.now());
+    expect(path.ledger.admit(live, Date.now()).kind).toBe("execute");
+    const tx = await path.begin();
+    const s = tx.statement({ rules });
+    await s.table(t).insert(batch(ints([1])), null);
+    await s.end();
+    const receipt = await tx.commit({
+      clientId: new Uint8Array(16).fill(0x0b),
+      sequence: 1,
+      sentAtMs: live.sentAtMs,
+      counts: { inserted: 1 },
+      returning: false,
+      command: "INSERT",
+    });
+    await receipt.durable;
+    // A later commit freezes that memtable (one row each): its flush publishes a root covering it.
+    for (const id of [2, 3])
+      await autocommit(path, (statement) => statement.table(t).insert(batch(ints([id])), null));
+    await path.quiesce();
+    expect(path.state().root.globalLsn).toBeGreaterThanOrEqual(receipt.lsn);
+    expect(path.state().root.clients.map((client) => client.clientId)).toEqual(["0b".repeat(16)]);
     await harness.close();
   });
 });

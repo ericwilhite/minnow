@@ -19,7 +19,7 @@ import { allocateData, dataBytes } from "../vector/vector.js";
 import { isValid } from "../vector/validity.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 import { ReadDeniedError } from "../storage/extents.js";
-import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
+import { ColumnChunk, gatherExactColumn, MEMORY_CHUNK_ROWS, sourceSlot } from "./columns.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import type { TableSnapshotImpl } from "./view.js";
 
@@ -478,27 +478,47 @@ function readColumns(
       durableVectors: ReadonlyArray<Vector | undefined>,
     ): Vector => {
       const column = need(columns[c]);
-      let chunk: ColumnChunk;
-      try {
-        chunk = new ColumnChunk(column.type, assembledCharge);
-        for (let slot = 0; slot < rowIds.length; slot++) {
-          const d = durableSlotSeg[slot] ?? -1;
-          let src: Vector | undefined;
-          if (d < 0) {
-            src = memSources[slot]?.[c];
-            ONE[0] = memIndex[slot] ?? 0;
-          } else {
-            src = durableVectors[d];
-            ONE[0] = durableSlotOrder[slot] ?? 0;
+      const n = rowIds.length;
+      if (layoutOf(column.type) === "decimal") {
+        let chunk: ColumnChunk;
+        try {
+          chunk = new ColumnChunk(column.type, assembledCharge);
+          for (let slot = 0; slot < n; slot++) {
+            const d = durableSlotSeg[slot] ?? -1;
+            let src: Vector | undefined;
+            if (d < 0) {
+              src = memSources[slot]?.[c];
+              ONE[0] = memIndex[slot] ?? 0;
+            } else {
+              src = durableVectors[d];
+              ONE[0] = durableSlotOrder[slot] ?? 0;
+            }
+            if (src === undefined) throw new RangeError("A row lacks a column");
+            chunk.append(src, ONE, 0, 1);
           }
-          if (src === undefined) throw new RangeError("A row lacks a column");
-          chunk.append(src, ONE, 0, 1);
+        } catch (error) {
+          if (error instanceof MemtableMemoryError)
+            throw new ReadDeniedError(shortfall(error.bytes));
+          throw error;
         }
-      } catch (error) {
-        if (error instanceof MemtableMemoryError) throw new ReadDeniedError(shortfall(error.bytes));
-        throw error;
+        return chunk.view();
       }
-      return chunk.view();
+      return gatherExactColumn(
+        column.type,
+        n,
+        (slot, out) => {
+          const d = durableSlotSeg[slot] ?? -1;
+          const src = d < 0 ? memSources[slot]?.[c] : durableVectors[d];
+          if (src === undefined) throw new RangeError("A row lacks a column");
+          sourceSlot(src, d < 0 ? (memIndex[slot] ?? 0) : (durableSlotOrder[slot] ?? 0), out);
+        },
+        assembledCharge === undefined
+          ? undefined
+          : (chargeBytes) => {
+              if (!assembledCharge.allocate(chargeBytes))
+                throw new ReadDeniedError(shortfall(chargeBytes));
+            },
+      );
     };
 
     // Synchronous fast path when every requested row lives in an unpublished memtable.

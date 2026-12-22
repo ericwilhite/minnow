@@ -277,7 +277,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
     if (token === generation) total = undefined;
     try {
       const result = await target.query(buildCountQuery(current, filterBar.filters()));
-      if (token !== generation) return;
+      if (isDestroyed() || token !== generation) return;
       const value = result.rows[0]?.row_count;
       total = typeof value === "number" ? value : undefined;
     } catch {
@@ -493,13 +493,16 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
     run: () => Promise<string>,
   ): Promise<void> {
     if (!(await confirm.ask(request))) {
-      setStatus("cancelled");
+      if (!isDestroyed()) setStatus("cancelled");
       return;
     }
+    // Closed while the confirmation was open: nothing is written.
+    if (isDestroyed()) return;
     try {
-      setStatus(await run());
+      const done = await run();
+      if (!isDestroyed()) setStatus(done);
     } catch (error) {
-      setStatus(messageOf(error));
+      if (!isDestroyed()) setStatus(messageOf(error));
     }
   }
 
@@ -559,8 +562,10 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
               to: parsed.value,
             });
             // Keyed updates read then mutate, so the row is refetched rather than patched — the
-            // grid shows what actually landed, not what was asked for.
-            await refreshRow(current, key);
+            // grid shows what actually landed, not what was asked for. An edit of the key itself
+            // moved the row: it is read by its new key and found in the grid by its old one.
+            const nextKey = column.isUniqueKey ? parsed.value : key;
+            await refreshRow(current, key, nextKey);
             return `updated ${String(changed)} row`;
           },
         ).finally(flushLive);
@@ -568,8 +573,15 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
     });
   }
 
-  /** Rereads one row after a write, so the grid never shows an optimistic guess. */
-  async function refreshRow(current: TableInfo, key: QueryValue): Promise<void> {
+  /**
+   * Rereads one row after a write, so the grid never shows an optimistic guess. `key` finds the
+   * row in the grid; `readKey` (its key after the write, when the write changed it) reads it.
+   */
+  async function refreshRow(
+    current: TableInfo,
+    key: QueryValue,
+    readKey: QueryValue = key,
+  ): Promise<void> {
     const keyColumn = current.columns.find((column) => column.isUniqueKey);
     if (keyColumn === undefined) return;
     const result = await target.query(
@@ -580,12 +592,12 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
         // matches what is being looked at.
         filters: [
           ...filterBar.filters(),
-          { column: keyColumn.name, type: keyColumn.type, operator: "=", values: [key] },
+          { column: keyColumn.name, type: keyColumn.type, operator: "=", values: [readKey] },
         ],
         limit: 1,
       }),
     );
-    if (table !== current) return;
+    if (isDestroyed() || table !== current) return;
     // Found again by key: a live update while the write ran may have moved the row.
     const index = indexOfKey(current, key);
     const row = result.rows[0];
@@ -624,6 +636,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
               current,
               picked.map((entry) => entry.key),
             );
+      if (isDestroyed()) return removed === 1 ? "deleted 1 row" : `deleted ${String(removed)} rows`;
       // Found again by key — the confirmation was open long enough for a live update to move
       // them — and removed highest first, so each removal leaves the lower indexes where they were.
       if (table === current) {
@@ -645,6 +658,7 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
     if (current === undefined || editor === undefined) return;
     await withWrite(confirmInsert(current, values), async () => {
       const inserted = await applyInsert(editor, current, values);
+      if (isDestroyed()) return `inserted ${String(inserted)} row`;
       insertForm.close();
       addRow.focus();
       await reload({ recount: true });
@@ -661,9 +675,9 @@ export function createExplorer(deps: ExplorerDeps): ExplorerView {
   async function copy(text: string, what: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(text);
-      setStatus(`copied ${what}`);
+      if (!isDestroyed()) setStatus(`copied ${what}`);
     } catch (error) {
-      setStatus(`could not copy: ${messageOf(error)}`);
+      if (!isDestroyed()) setStatus(`could not copy: ${messageOf(error)}`);
     }
   }
 

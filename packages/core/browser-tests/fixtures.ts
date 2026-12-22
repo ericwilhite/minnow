@@ -63,13 +63,14 @@ export const test = base.extend<{ storageContext: BrowserContext }>({
     const profile = info.outputPath("storage-profile");
     const environment =
       browserName === "webkit" ? { ...process.env, CFFIXED_USER_HOME: profile } : undefined;
-    // Opt-in for hosts where Playwright's WebKit build lacks system libraries (non-Ubuntu Linux):
-    // MINNOW_WEBKIT_EXECUTABLE names a launcher that supplies them (see the storage probe's
-    // webkit-run.sh). Unset, nothing changes.
-    const webkitExecutable =
-      browserName === "webkit" ? process.env.MINNOW_WEBKIT_EXECUTABLE : undefined;
+    // Opt-in for hosts where Playwright's bundled browser lacks system libraries or needs an
+    // override: MINNOW_WEBKIT_EXECUTABLE (WebKit) or project launchOptions.executablePath
+    // (which carries MINNOW_FIREFOX_EXECUTABLE_PATH from playwright.shared.mjs).
+    const configuredExecutable =
+      (browserName === "webkit" ? process.env.MINNOW_WEBKIT_EXECUTABLE : undefined) ??
+      info.project.use.launchOptions?.executablePath;
     const persistent = await launcher.launchPersistentContext(profile, {
-      ...(webkitExecutable === undefined ? {} : { executablePath: webkitExecutable }),
+      ...(configuredExecutable === undefined ? {} : { executablePath: configuredExecutable }),
       baseURL: info.project.use.baseURL ?? "",
       // Playwright's macOS WebKit embedder redirects IndexedDB and caches into userDataDir but
       // leaves OPFS in Cocoa's application-wide data directory. Isolate that default under this

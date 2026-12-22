@@ -826,6 +826,7 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
                 startup,
               ),
             governor,
+            { inlineStaging: false },
           );
           expect(pressured).toBe(true);
           expect(retried).toBe(true);

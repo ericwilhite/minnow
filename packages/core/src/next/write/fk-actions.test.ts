@@ -5,7 +5,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import type { TableInput } from "../access/catalog.js";
-import { ForeignKeyViolationError, NotNullViolationError } from "../access/modify.js";
+import { NotNullViolationError, RestrictViolationError } from "../access/modify.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import type { WritePathImpl } from "./engine.js";
 import {
@@ -141,7 +141,7 @@ describe("foreign-key actions", () => {
     const [one] = await locate(path, p, [1]);
     await expect(
       autocommit(path, (s) => s.table(p).delete(batch(locators([one ?? 0], p)), null)),
-    ).rejects.toThrow(ForeignKeyViolationError);
+    ).rejects.toThrow(RestrictViolationError);
     const id = path.catalog.table(p)?.columns[0]?.id ?? 0;
     await autocommit(path, (s) =>
       s.table(p, { assigned: [id] }).update(batch(locators([one ?? 0], p), ints([7])), null),

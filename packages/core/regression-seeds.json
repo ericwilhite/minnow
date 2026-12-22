@@ -52,6 +52,7 @@
     "compaction-interleave": [],
     "fts-oracle": [],
     "live-differential": [213708905],
+    "next-compaction-generated": [83, 7919],
     "next-write-extent-deltas": [701, 704],
     "live-correctness": [],
     "key-forwards": [],

@@ -824,7 +824,13 @@ function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
       input: DeleteBatchInput,
     ): Promise<DeleteBatchResult> => {
       if (typeof native.delete !== "function") throw new TypeError("delete is unavailable");
-      const keyName = primaryKeys.get(tableName);
+      let keyName = primaryKeys.get(tableName);
+      // Keys are learned by listing tables: a delete before any listing (or of a table created
+      // since) lists them first, as an update does.
+      if (keyName === undefined) {
+        await target.listTables();
+        keyName = primaryKeys.get(tableName);
+      }
       if (keyName === undefined) {
         throw new TypeError(`Cannot delete from ${tableName} without a single-column primary key`);
       }

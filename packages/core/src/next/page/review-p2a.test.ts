@@ -718,12 +718,13 @@ describe("review B2-p2a #7: decoders accept only canonical bytes", () => {
       rowIds: { kind: "dense" },
       columns: [chunk(1, { kind: "int32", bits: 32 }), chunk(2, { kind: "float64" })],
     });
-    // Find the type table: after the header, the extent table, the row count and row-id kind.
+    // Find the type table: after the header, the extent table, rowCount, decodedBytes and row-id kind.
     const reader = new ByteReader(bytes);
     reader.u32();
     reader.u8();
     const extents = reader.uint();
     for (let k = 0; k < extents * 2; k++) reader.uint();
+    reader.uint();
     reader.uint();
     reader.u8();
     const countAt = reader.at;

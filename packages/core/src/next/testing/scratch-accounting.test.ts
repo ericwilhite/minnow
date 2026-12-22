@@ -248,62 +248,75 @@ for (const seed of seedsFor("scratch-free-fragments", [885, 886]))
     expect(control.used).toBe(0);
   }, 60_000);
 
-it("holds the control charge until an interrupted release settles and sweep can retry", async () => {
-  reach.beginHistory();
-  const data = fresh(),
-    metadata = fresh();
-  const backing = new FileScratch(data, () => undefined, metadata);
-  const control = {
-    used: 0,
-    allocate(n: number) {
-      this.used += n;
-      return true;
-    },
-    free(n: number) {
-      this.used -= n;
-    },
-  };
-  let start!: () => void, unblock!: () => void;
-  const started = new Promise<void>((resolve) => {
-    start = resolve;
-  });
-  const gate = new Promise<void>((resolve) => {
-    unblock = resolve;
-  });
-  let fail = true;
-  const scratch = {
-    metadata: () => backing.metadata(),
-    write: (offset: number, bytes: Uint8Array) => backing.write(offset, bytes),
-    readInto: (offset: number, bytes: Uint8Array) => backing.readInto(offset, bytes),
-    truncate: (size: number) => backing.truncate(size),
-    async release(ranges: readonly DataRange[]) {
-      start();
-      await gate;
-      expect(control.used).toBe(SCRATCH_CONTROL_BYTES);
-      if (fail) {
-        fail = false;
-        throw Error("interrupted release");
-      }
-      await backing.release(ranges);
-    },
-  };
-  const service = new ScratchSpillService(scratch, { budget: control });
-  const refused = { allocate: () => false, free: () => undefined };
-  const file = await service.create(1, refused);
-  await file.append(new Uint8Array(4096));
-  const closing = file.close();
-  await started;
-  const sweeping = service.sweep();
-  expect(control.used).toBe(SCRATCH_CONTROL_BYTES);
-  unblock();
-  await expect(closing).rejects.toThrow("interrupted release");
-  await sweeping;
-  const next = await service.create(2, refused);
-  expect((await next.append(new Uint8Array(4096))).offset).toBe(0);
-  await service.close();
-  expect(control.used).toBe(0);
-  reach.reach("release failure and sweep retry");
-});
+// The only file's close discards the whole space, so its interrupted release leaves nothing to
+// report; beside another file that still holds extents, the close reports the failure.
+it.each([
+  { files: "the only file", shared: false },
+  { files: "one of two files", shared: true },
+])(
+  "holds the control charge until an interrupted release settles and sweep can retry ($files)",
+  async ({ shared }) => {
+    reach.beginHistory();
+    const data = fresh(),
+      metadata = fresh();
+    const backing = new FileScratch(data, () => undefined, metadata);
+    const control = {
+      used: 0,
+      allocate(n: number) {
+        this.used += n;
+        return true;
+      },
+      free(n: number) {
+        this.used -= n;
+      },
+    };
+    let start!: () => void, unblock!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    let fail = true;
+    const scratch = {
+      metadata: () => backing.metadata(),
+      write: (offset: number, bytes: Uint8Array) => backing.write(offset, bytes),
+      readInto: (offset: number, bytes: Uint8Array) => backing.readInto(offset, bytes),
+      truncate: (size: number) => backing.truncate(size),
+      async release(ranges: readonly DataRange[]) {
+        start();
+        await gate;
+        expect(control.used).toBe(SCRATCH_CONTROL_BYTES);
+        if (fail) {
+          fail = false;
+          throw Error("interrupted release");
+        }
+        await backing.release(ranges);
+      },
+    };
+    const service = new ScratchSpillService(scratch, { budget: control });
+    const refused = { allocate: () => false, free: () => undefined };
+    const file = await service.create(1, refused);
+    await file.append(new Uint8Array(4096));
+    const other = shared ? await service.create(3, refused) : null;
+    await other?.append(new Uint8Array(4096));
+    const closing = file.close().then(
+      () => "closed",
+      (error: unknown) => String(error),
+    );
+    await started;
+    const sweeping = service.sweep();
+    expect(control.used).toBe(SCRATCH_CONTROL_BYTES);
+    unblock();
+    expect(await closing).toMatch(shared ? "interrupted release" : "closed");
+    await sweeping;
+    const next = await service.create(2, refused);
+    expect((await next.append(new Uint8Array(4096))).offset).toBe(0);
+    await service.close();
+    expect(control.used).toBe(0);
+    reach.reach("release failure and sweep retry");
+  },
+);
 
 it("refuses damaged ownership pages without returning their extents for reuse", async () => {
   reach.beginHistory();

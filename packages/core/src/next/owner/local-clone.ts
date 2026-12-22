@@ -40,6 +40,8 @@
  */
 import {
   arrayBufferState,
+  hostBrandChecksAvailable,
+  isAnyArrayBufferBrand,
   isArrayBufferBrand,
   isSharedArrayBufferBrand,
   isSharedMemory,
@@ -151,8 +153,13 @@ function refuseSharedIn(root: unknown): void {
  * array-like and ignores the offset. When the object has no `length` and no `Symbol.iterator`
  * anywhere on its chain (`in` runs no getter), that read runs no caller code and makes an empty
  * array. An object that has either property pays for the throwing checks instead.
+ *
+ * Where the host has non-throwing internal-slot checks (`util.types` in Node, Deno and Bun:
+ * buffer-brand.ts), they answer for every object: no exception, no `in` lookups that a proxy
+ * could observe, and an object with a `length` key (every result column) costs nothing extra.
  */
 function isAnyBuffer(value: object): boolean {
+  if (hostBrandChecksAvailable) return isAnyArrayBufferBrand(value);
   if ("length" in value || Symbol.iterator in value)
     return isSharedArrayBufferBrand(value) || isArrayBufferBrand(value);
   try {

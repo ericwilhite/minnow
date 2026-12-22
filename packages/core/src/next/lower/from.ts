@@ -1,5 +1,6 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
 import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
+import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
@@ -274,6 +275,7 @@ function tableEntry(
   nullSupplied: boolean,
   table: TableDef,
   alias: string,
+  explicitAlias: boolean,
   builder: PlanBuilder,
 ): Entry {
   const read = new TableRead(table, alias);
@@ -284,10 +286,14 @@ function tableEntry(
     const decl = def.declared.declaredTypeName?.toLowerCase();
     return decl === "varchar" || decl === "character varying";
   };
+  const qualifiers =
+    !explicitAlias && alias !== table.name && alias.toLowerCase() === table.name.toLowerCase()
+      ? [alias, table.name]
+      : [alias];
   return {
     source,
     kind,
-    qualifiers: [alias, table.name],
+    qualifiers,
     nullSupplied,
     read,
     resolve: (name) => {
@@ -396,6 +402,10 @@ export function lowerFrom(
   builder: PlanBuilder,
   options: FromOptions,
 ): FromClause {
+  for (const join of joins) {
+    if (join.natural === true)
+      throw new PlanningError("unresolved NATURAL join reached lowering", "XX000");
+  }
   const lowerInner = options.lowerBlock;
   const fullAt = joins.reduce((last, join, index) => (join.full === true ? index : last), -1);
   const entries: Entry[] = [base, ...joins].map((source, position) => {
@@ -461,7 +471,15 @@ export function lowerFrom(
       viewSources(builder.catalog).tables.get(source.table);
     if (table === undefined)
       throw new PlanningError(`relation "${source.table}" does not exist`, "42P01");
-    return tableEntry(id, kind, nullSupplied, table, source.alias, builder);
+    return tableEntry(
+      id,
+      kind,
+      nullSupplied,
+      table,
+      source.alias,
+      hasExplicitSourceAlias(source),
+      builder,
+    );
   });
   const typedOf = (entry: Entry, found: Resolved): Typed => {
     const expr = column(virtual(entry.source, found.local), found.type);
@@ -682,7 +700,10 @@ export function lowerFrom(
     const state = builder.state;
     const wasVolatile = state.volatile;
     state.volatile = false;
-    const inner = lowerInner(request.block, builder, resolver);
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog);
+    const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
     if (request.kind !== "exists" && inner.columns.length !== 1)
@@ -1454,7 +1475,13 @@ export function lowerFrom(
       const initialInitSlots =
         builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
       promoteZeroSourceErrors(pool, initialInitSlots);
-      const derivedEquivalences = deriveSameSourceEquivalences(entries, pool, joinConditions);
+      const equivalences = deriveSameSourceEquivalences(
+        entries,
+        pool,
+        joinConditions,
+        initialInitSlots,
+      );
+      const derivedEquivalences = equivalences.bySource;
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
         const initSlots =
           builder.initPlans.length === 0
@@ -1652,11 +1679,24 @@ export function lowerFrom(
         );
         group = [];
         const conditions = joinConditions.get(entry.source) ?? [];
-        const own = conditions.filter(
-          (typed) =>
-            entry.kind !== "full" && subset(sourcesOf(typed.expr), new Set([entry.source])),
-        );
-        const unit = unitOf(entry, own);
+        const own = conditions.filter((typed) => {
+          if (entry.kind === "full") return false;
+          const srcs = sourcesOf(typed.expr);
+          return (
+            srcs.size === 1 &&
+            srcs.has(entry.source) &&
+            !exprMayBeVolatile(typed.expr) &&
+            !exprUsesInitPlan(typed.expr, initialInitSlots)
+          );
+        });
+        // For LEFT and SEMI joins, unmatched RHS rows never affect the output, so constant /
+        // range / IN predicates known on preserved-side equi-join keys (including transitively
+        // through equivalence classes) can safely prune the RHS scan / enable RHS index access.
+        const propagatedRhs =
+          entry.kind === "left" || entry.kind === "semi"
+            ? equivalences.forOuterJoinRhs(entry.source, acc.sources, conditions)
+            : [];
+        const unit = unitOf(entry, propagatedRhs.length === 0 ? own : [...own, ...propagatedRhs]);
         const rest = conditions.filter((typed) => !own.includes(typed));
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
@@ -1705,8 +1745,9 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
         return true;
       case "call":
         return (
-          ["COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG"].includes(expression.name) ||
-          expression.arguments.some(walk)
+          ["COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "BOOL_AND", "BOOL_OR"].includes(
+            expression.name,
+          ) || expression.arguments.some(walk)
         );
       case "binary":
       case "condition":
@@ -2190,18 +2231,141 @@ function isConstantFalseExpr(expr: ScalarExpr): boolean {
  * PostgreSQL's EquivalenceClass closure. Skipped if any conjunct in the group has a constant error
  * so derived row filters cannot suppress plan-time constant errors.
  */
+type ConstantColumnFact =
+  | {
+      readonly kind: "compare";
+      readonly cmp: "=" | "<" | "<=" | ">" | ">=";
+      readonly value: ScalarExpr;
+      readonly type: PhysicalType;
+      readonly key: string;
+    }
+  | {
+      readonly kind: "inList";
+      readonly list: readonly ScalarExpr[];
+      readonly type: PhysicalType;
+      readonly key: string;
+    };
+
+function isPurePropagatableConstant(
+  expr: ScalarExpr,
+  initSlots: ReadonlySet<number> | null,
+): boolean {
+  if (expr.op === "literal") return expr.value.validity === null;
+  if (expr.op === "param") return !initSlots?.has(expr.slot);
+  return false;
+}
+
+const MAX_CONSTANT_VARLEN_KEY_BYTES = 128;
+
+function bytesToHexKey(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function constantExprKey(expr: ScalarExpr): string | null {
+  if (expr.op === "param") return `p:${String(expr.slot)}`;
+  if (expr.op === "literal") {
+    const data = expr.value.data;
+    switch (data.layout) {
+      case "bool":
+      case "i32":
+      case "f32":
+      case "f64":
+        return `${data.layout}:${String(data.values[0])}`;
+      case "int64":
+        return `i64:${String(data.values.values[0])}`;
+      case "varlen": {
+        const start = data.offsets[0] ?? 0;
+        const end = data.offsets[1] ?? 0;
+        if (end - start > MAX_CONSTANT_VARLEN_KEY_BYTES) return null;
+        return `v:${bytesToHexKey(data.bytes.subarray(start, end))}`;
+      }
+      case "fixed16":
+        return `u:${bytesToHexKey(data.bytes.subarray(0, 16))}`;
+      case "decimal": {
+        const coeffKey =
+          data.coefficients.repr === "int128"
+            ? `${String(data.coefficients.limbs[0])},${String(data.coefficients.limbs[1])},${String(data.coefficients.limbs[2])},${String(data.coefficients.limbs[3])}`
+            : String(data.coefficients.values[0]);
+        return `d:${String(data.scale ?? data.scales?.[0] ?? 0)}:${coeffKey}:${String(data.specials?.[0] ?? 0)}`;
+      }
+      case "interval":
+        return `iv:${String(data.months[0])}:${String(data.days[0])}:${String(data.micros.values[0])}`;
+      default: {
+        const _: never = data;
+        return _;
+      }
+    }
+  }
+  return null;
+}
+
+function materializeConstantFact(
+  col: Extract<ScalarExpr, { op: "column" }>,
+  fact: ConstantColumnFact,
+): Typed {
+  if (fact.kind === "compare") {
+    return {
+      expr: {
+        op: "compare",
+        cmp: fact.cmp,
+        left: col,
+        right: fact.value,
+        collation: null,
+        type: { kind: "bool" },
+      },
+      nullable: true,
+      big: false,
+    };
+  }
+  return {
+    expr: {
+      op: "inList",
+      arg: col,
+      list: fact.list,
+      negated: false,
+      collation: null,
+      type: { kind: "bool" },
+    },
+    nullable: true,
+    big: false,
+  };
+}
+
+interface EquivalencePropagation {
+  readonly bySource: Map<number, Typed[]>;
+  readonly forOuterJoinRhs: (
+    rhsSource: number,
+    accSources: ReadonlySet<number>,
+    joinConds: readonly Typed[],
+  ) => Typed[];
+}
+
+const FLIP_RANGE_CMP = {
+  "=": "=",
+  "<": ">",
+  "<=": ">=",
+  ">": "<",
+  ">=": "<=",
+} as const;
+
 function deriveSameSourceEquivalences(
   entries: readonly Entry[],
   pool: readonly Conjunct[],
   joinConditions: ReadonlyMap<number, readonly Typed[]>,
-): Map<number, Typed[]> {
-  const result = new Map<number, Typed[]>();
+  initSlots: ReadonlySet<number> | null,
+): EquivalencePropagation {
+  const bySource = new Map<number, Typed[]>();
+  const empty: EquivalencePropagation = { bySource, forOuterJoinRhs: () => [] };
   const nonNullSources = new Set(
     entries
       .filter((e) => !e.nullSupplied && (e.kind === "base" || e.kind === "inner"))
       .map((e) => e.source),
   );
-  if (nonNullSources.size < 2) return result;
+  if (nonNullSources.size === 0) return empty;
   const all: Typed[] = [];
   for (const c of pool) {
     if (!c.used) all.push(c.typed);
@@ -2209,11 +2373,13 @@ function deriveSameSourceEquivalences(
   for (const source of nonNullSources) {
     for (const c of joinConditions.get(source) ?? []) all.push(c);
   }
-  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return result;
+  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return empty;
 
   const parent = new Map<number, number>();
   const colExpr = new Map<number, Extract<ScalarExpr, { op: "column" }>>();
   const existingPairs = new Set<string>();
+  const factsByCol = new Map<number, ConstantColumnFact[]>();
+  const factKeysByCol = new Map<number, Set<string>>();
   const find = (x: number): number => {
     let r = x;
     while (parent.get(r) !== r) r = parent.get(r) ?? r;
@@ -2225,36 +2391,124 @@ function deriveSameSourceEquivalences(
     }
     return r;
   };
+  const registerCol = (col: Extract<ScalarExpr, { op: "column" }>): void => {
+    if (!parent.has(col.index)) {
+      parent.set(col.index, col.index);
+      colExpr.set(col.index, col);
+    }
+  };
+  const recordFact = (
+    col: Extract<ScalarExpr, { op: "column" }>,
+    fact: ConstantColumnFact,
+  ): void => {
+    registerCol(col);
+    let keys = factKeysByCol.get(col.index);
+    if (keys === undefined) {
+      keys = new Set<string>();
+      factKeysByCol.set(col.index, keys);
+    }
+    if (keys.has(fact.key)) return;
+    keys.add(fact.key);
+    let list = factsByCol.get(col.index);
+    if (list === undefined) {
+      list = [];
+      factsByCol.set(col.index, list);
+    }
+    list.push(fact);
+  };
+
   for (const c of all) {
     const e = c.expr;
-    if (
-      e.op === "compare" &&
-      e.cmp === "=" &&
+    if (exprMayBeVolatile(e) || exprUsesInitPlan(e, initSlots)) continue;
+    if (e.op === "compare" && byteCollation(e.collation)) {
+      if (
+        e.cmp === "=" &&
+        e.left.op === "column" &&
+        e.right.op === "column" &&
+        e.left.index !== e.right.index &&
+        samePhysicalType(e.left.type, e.right.type) &&
+        nonNullSources.has(sourceOf(e.left.index)) &&
+        nonNullSources.has(sourceOf(e.right.index))
+      ) {
+        const lo = Math.min(e.left.index, e.right.index);
+        const hi = Math.max(e.left.index, e.right.index);
+        existingPairs.add(`${String(lo)}:${String(hi)}`);
+        registerCol(e.left);
+        registerCol(e.right);
+        const ra = find(e.left.index);
+        const rb = find(e.right.index);
+        if (ra !== rb) parent.set(ra, rb);
+        continue;
+      }
+      if (e.cmp !== "<>") {
+        if (
+          e.left.op === "column" &&
+          nonNullSources.has(sourceOf(e.left.index)) &&
+          isPurePropagatableConstant(e.right, initSlots) &&
+          samePhysicalType(e.left.type, e.right.type)
+        ) {
+          const valKey = constantExprKey(e.right);
+          if (valKey !== null) {
+            recordFact(e.left, {
+              kind: "compare",
+              cmp: e.cmp,
+              value: e.right,
+              type: e.left.type,
+              key: `cmp:${e.cmp}:${valKey}`,
+            });
+          }
+        } else if (
+          e.right.op === "column" &&
+          nonNullSources.has(sourceOf(e.right.index)) &&
+          isPurePropagatableConstant(e.left, initSlots) &&
+          samePhysicalType(e.right.type, e.left.type)
+        ) {
+          const valKey = constantExprKey(e.left);
+          if (valKey !== null) {
+            const cmp = FLIP_RANGE_CMP[e.cmp];
+            recordFact(e.right, {
+              kind: "compare",
+              cmp,
+              value: e.left,
+              type: e.right.type,
+              key: `cmp:${cmp}:${valKey}`,
+            });
+          }
+        }
+      }
+    } else if (
+      e.op === "inList" &&
+      !e.negated &&
       byteCollation(e.collation) &&
-      e.left.op === "column" &&
-      e.right.op === "column" &&
-      e.left.index !== e.right.index &&
-      samePhysicalType(e.left.type, e.right.type) &&
-      nonNullSources.has(sourceOf(e.left.index)) &&
-      nonNullSources.has(sourceOf(e.right.index))
+      e.arg.op === "column" &&
+      nonNullSources.has(sourceOf(e.arg.index)) &&
+      e.list.length > 0 &&
+      e.list.every(
+        (item) =>
+          isPurePropagatableConstant(item, initSlots) && samePhysicalType(item.type, e.arg.type),
+      )
     ) {
-      const lo = Math.min(e.left.index, e.right.index);
-      const hi = Math.max(e.left.index, e.right.index);
-      existingPairs.add(`${String(lo)}:${String(hi)}`);
-      if (!parent.has(e.left.index)) {
-        parent.set(e.left.index, e.left.index);
-        colExpr.set(e.left.index, e.left);
+      const itemKeys: string[] = [];
+      let allKeyed = true;
+      for (const item of e.list) {
+        const itemKey = constantExprKey(item);
+        if (itemKey === null) {
+          allKeyed = false;
+          break;
+        }
+        itemKeys.push(itemKey);
       }
-      if (!parent.has(e.right.index)) {
-        parent.set(e.right.index, e.right.index);
-        colExpr.set(e.right.index, e.right);
+      if (allKeyed) {
+        recordFact(e.arg, {
+          kind: "inList",
+          list: e.list,
+          type: e.arg.type,
+          key: `in:${itemKeys.join("|")}`,
+        });
       }
-      const ra = find(e.left.index);
-      const rb = find(e.right.index);
-      if (ra !== rb) parent.set(ra, rb);
     }
   }
-  if (parent.size === 0) return result;
+  if (parent.size === 0) return empty;
 
   const classes = new Map<number, number[]>();
   for (const idx of parent.keys()) {
@@ -2263,43 +2517,123 @@ function deriveSameSourceEquivalences(
     if (list === undefined) classes.set(root, [idx]);
     else list.push(idx);
   }
-  for (const members of classes.values()) {
-    const bySource = new Map<number, number[]>();
+  const classFacts = new Map<number, ConstantColumnFact[]>();
+  for (const [root, members] of classes) {
+    // 1. Same-source column-to-column equalities (existing closure).
+    const bySrc = new Map<number, number[]>();
+    const combinedFacts: ConstantColumnFact[] = [];
+    const combinedKeys = new Set<string>();
     for (const idx of members) {
       const src = sourceOf(idx);
-      const list = bySource.get(src);
-      if (list === undefined) bySource.set(src, [idx]);
+      const list = bySrc.get(src);
+      if (list === undefined) bySrc.set(src, [idx]);
       else list.push(idx);
-    }
-    for (const [src, cols] of bySource) {
-      if (cols.length < 2) continue;
-      cols.sort((a, b) => a - b);
-      const firstIdx = at(cols, 0);
-      const first = colExpr.get(firstIdx);
-      if (first === undefined) continue;
-      const derived = result.get(src) ?? [];
-      for (let i = 1; i < cols.length; i++) {
-        const otherIdx = at(cols, i);
-        if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
-        const other = colExpr.get(otherIdx);
-        if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
-        derived.push({
-          expr: {
-            op: "compare",
-            cmp: "=",
-            left: first,
-            right: other,
-            collation: null,
-            type: { kind: "bool" },
-          },
-          nullable: true,
-          big: false,
-        });
+      for (const fact of factsByCol.get(idx) ?? []) {
+        if (combinedKeys.has(fact.key)) continue;
+        combinedKeys.add(fact.key);
+        combinedFacts.push(fact);
       }
-      if (derived.length > 0) result.set(src, derived);
+    }
+    if (combinedFacts.length > 0) classFacts.set(root, combinedFacts);
+    for (const [src, cols] of bySrc) {
+      if (cols.length >= 2) {
+        cols.sort((a, b) => a - b);
+        const firstIdx = at(cols, 0);
+        const first = colExpr.get(firstIdx);
+        if (first !== undefined) {
+          const derived = bySource.get(src) ?? [];
+          for (let i = 1; i < cols.length; i += 1) {
+            const otherIdx = at(cols, i);
+            if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
+            const other = colExpr.get(otherIdx);
+            if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
+            derived.push({
+              expr: {
+                op: "compare",
+                cmp: "=",
+                left: first,
+                right: other,
+                collation: null,
+                type: { kind: "bool" },
+              },
+              nullable: true,
+              big: false,
+            });
+          }
+          if (derived.length > 0) bySource.set(src, derived);
+        }
+      }
+    }
+    // 2. Transitive constant / range / IN propagation across every member of the equivalence class.
+    if (combinedFacts.length > 0 && members.length >= 2) {
+      for (const idx of members) {
+        const targetCol = colExpr.get(idx);
+        if (targetCol === undefined) continue;
+        const already = factKeysByCol.get(idx);
+        const src = sourceOf(idx);
+        let derived = bySource.get(src);
+        for (const fact of combinedFacts) {
+          if (already?.has(fact.key) === true) continue;
+          if (!samePhysicalType(targetCol.type, fact.type)) continue;
+          if (derived === undefined) {
+            derived = [];
+            bySource.set(src, derived);
+          }
+          derived.push(materializeConstantFact(targetCol, fact));
+        }
+      }
     }
   }
-  return result;
+
+  const forOuterJoinRhs = (
+    rhsSource: number,
+    accSources: ReadonlySet<number>,
+    joinConds: readonly Typed[],
+  ): Typed[] => {
+    const out: Typed[] = [];
+    const seen = new Set<string>();
+    for (const c of joinConds) {
+      const e = c.expr;
+      if (
+        e.op !== "compare" ||
+        e.cmp !== "=" ||
+        !byteCollation(e.collation) ||
+        e.left.op !== "column" ||
+        e.right.op !== "column" ||
+        !samePhysicalType(e.left.type, e.right.type)
+      ) {
+        continue;
+      }
+      const leftSrc = sourceOf(e.left.index);
+      const rightSrc = sourceOf(e.right.index);
+      let lhsCol: Extract<ScalarExpr, { op: "column" }> | null = null;
+      let rhsCol: Extract<ScalarExpr, { op: "column" }> | null = null;
+      if (rightSrc === rhsSource && accSources.has(leftSrc) && nonNullSources.has(leftSrc)) {
+        lhsCol = e.left;
+        rhsCol = e.right;
+      } else if (
+        leftSrc === rhsSource &&
+        accSources.has(rightSrc) &&
+        nonNullSources.has(rightSrc)
+      ) {
+        lhsCol = e.right;
+        rhsCol = e.left;
+      }
+      if (lhsCol === null || rhsCol === null || !parent.has(lhsCol.index)) continue;
+      const facts = classFacts.get(find(lhsCol.index));
+      if (facts === undefined) continue;
+      for (const fact of facts) {
+        if (!samePhysicalType(rhsCol.type, fact.type)) continue;
+        const dedupeKey = `${String(rhsCol.index)}:${fact.key}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push(materializeConstantFact(rhsCol, fact));
+      }
+    }
+    return out;
+  };
+
+  return { bySource, forOuterJoinRhs };
 }
 
 /**

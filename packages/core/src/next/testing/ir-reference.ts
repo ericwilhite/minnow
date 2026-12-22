@@ -586,6 +586,12 @@ function aggregate(fn: string, values: readonly Value[], type: PhysicalType): Va
       return present.reduce((best, value) =>
         compareValues(value, best) * (fn === "max" ? 1 : -1) > 0 ? value : best,
       );
+    case "bool_and":
+      if (present.length === 0) return null;
+      return present.every((value) => value === true);
+    case "bool_or":
+      if (present.length === 0) return null;
+      return present.some((value) => value === true);
   }
   throw new ReferenceUnsupportedError(`aggregate ${fn}`);
 }

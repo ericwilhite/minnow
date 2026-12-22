@@ -1,29 +1,100 @@
 /** Expressions that use the shared resumable variable-output evaluation frame. */
 import type { ScalarExpr } from "./ir.js";
 
+/**
+ * Input kinds whose PostgreSQL output text has a small fixed bound, so `x::text` runs as one
+ * synchronous, precharged batch kernel (exec/kernels/text-output.ts) instead of in the
+ * resumable frame: at most 11 bytes for an int4, 20 for an int8, 24 for a float8
+ * ("-1.7976931348623157e+308"), 36 for a uuid and 15 for a time ("23:59:59.999999").
+ */
+export const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "uuid",
+  "time",
+]);
+/** Bytes any row of a bounded cast may take (48 is more than any kind above). */
+export const BOUNDED_TEXT_WIDTH = 48;
+/** DATE and TIMESTAMP text fits 48 bytes, INTERVAL 128 (exec/kernels/temporal-text.ts). */
+const TEMPORAL_TEXT_WIDTH: Readonly<Record<string, number>> = {
+  date: 48,
+  timestamp: 48,
+  interval: 128,
+};
+/**
+ * The most bytes a row of `a || b` may take for a `textcat` to run as a synchronous batch
+ * kernel. A batch of 2,048 such rows stays far below the 64 MiB text output limit, so the
+ * kernel never refuses a value PostgreSQL would produce.
+ */
+export const BOUNDED_TEXTCAT_BYTES = 8192;
+
+/**
+ * The most UTF-8 bytes `expr`, a TEXT expression, can produce for any row, when that bound is
+ * known from the plan alone and every part runs synchronously, or null. Known: a TEXT literal,
+ * a `varchar(n)`/`char(n)` column (4n), a cast to TEXT of a bounded kind above or of a temporal
+ * kind, a `varchar(n)` cast, a TEXT-to-TEXT cast of a bounded input, and `textcat` of two
+ * bounded operands.
+ */
+export function boundedTextBytes(expr: ScalarExpr): number | null {
+  if (expr.type.kind !== "text") return null;
+  switch (expr.op) {
+    case "literal": {
+      const data = expr.value.data;
+      if (data.layout !== "varlen") return null;
+      return Math.max(0, (data.offsets[1] ?? 0) - (data.offsets[0] ?? 0));
+    }
+    case "column":
+      return expr.type.maxLength === undefined ? null : 4 * expr.type.maxLength;
+    case "cast": {
+      if (expr.jsonCanonical) return null;
+      if (expr.type.maxLength !== undefined) {
+        if (expr.type.fixed === true) return null;
+        const input = expr.input.type.kind;
+        return input === "text" || BOUNDED_TEXT_KINDS.has(input) || input in TEMPORAL_TEXT_WIDTH
+          ? 4 * expr.type.maxLength
+          : null;
+      }
+      const from = expr.input.type.kind;
+      if (BOUNDED_TEXT_KINDS.has(from)) return BOUNDED_TEXT_WIDTH;
+      const temporal = TEMPORAL_TEXT_WIDTH[from];
+      if (temporal !== undefined) return temporal;
+      return from === "text" ? boundedTextBytes(expr.input) : null;
+    }
+    case "call": {
+      if (expr.fn !== "textcat" || expr.args.length !== 2) return null;
+      const [left, right] = expr.args;
+      const a = left === undefined ? null : boundedTextBytes(left);
+      const b = right === undefined ? null : boundedTextBytes(right);
+      return a === null || b === null ? null : a + b;
+    }
+    default:
+      return null;
+  }
+}
+
+/** `a || b` over two TEXT operands whose rows are small enough for a synchronous kernel. */
+export function boundedTextcat(expr: ScalarExpr): boolean {
+  if (expr.op !== "call" || expr.fn !== "textcat") return false;
+  const bytes = boundedTextBytes(expr);
+  return bytes !== null && bytes <= BOUNDED_TEXTCAT_BYTES;
+}
+
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
 export function jsonExpression(expr: ScalarExpr): boolean {
   if (
     expr.op === "cast" &&
     expr.type.kind === "text" &&
-    [
-      "bool",
-      "int32",
-      "int64",
-      "float32",
-      "float64",
-      "decimal",
-      "time",
-      "uuid",
-      "array",
-      "bytes",
-    ].includes(expr.input.type.kind)
+    ["decimal", "array", "bytes"].includes(expr.input.type.kind)
   )
     return true;
 
   if (
     expr.op === "call" &&
-    ["textcat", "array_cat", "array_append", "array_prepend"].includes(expr.fn)
+    ["textcat", "array_cat", "array_append", "array_prepend"].includes(expr.fn) &&
+    !boundedTextcat(expr)
   )
     return true;
   if (expr.op === "cast" && expr.jsonCanonical) return jsonExpression(expr.input);
@@ -85,7 +156,8 @@ export function expandingJsonExpression(expr: ScalarExpr): boolean {
 
   if (
     expr.op === "call" &&
-    ["textcat", "array_cat", "array_append", "array_prepend"].includes(expr.fn)
+    ["textcat", "array_cat", "array_append", "array_prepend"].includes(expr.fn) &&
+    !boundedTextcat(expr)
   )
     return true;
   if (expr.op === "cast" && expr.jsonCanonical) return expandingJsonExpression(expr.input);

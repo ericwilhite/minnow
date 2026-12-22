@@ -11,7 +11,9 @@
  * - `restamp` changes an entry's seq (commit turns pending seqs into the LSN).
  * - `sorted` lists keys in byte order with their entries in row-id order (a run's input).
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { MaybePromise } from "../access/key-index.js";
+import { PENDING_BASE } from "../access/snapshot.js";
 import { taskClock, yieldTask } from "../exec/pipeline.js";
 import { hashKey } from "./key-hashes.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -21,6 +23,15 @@ import { charged, copyRange, MemtableMemoryError, UNCHARGED, type Charge } from 
 import { OrderedEntries, type OrderHost } from "./ordered-entries.js";
 
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
+
+export class KeyDeltaInvariantError extends MinnowError {
+  readonly code = "MINNOW_KEY_DELTA_INVARIANT";
+  override readonly sqlState = "XX000";
+  constructor(message: string) {
+    super(message);
+    this.name = "KeyDeltaInvariantError";
+  }
+}
 
 /** A delta's order once made: the `OrderedEntries` object and its fields (its key delta is its
  * host: no charge object or closures). */
@@ -274,6 +285,13 @@ export class KeyDelta implements OrderHost {
   private _next: Int32Array;
   private _keyOf: Int32Array;
   entryCount = 0;
+  private _committedCount = 0;
+  private _committedMin = Infinity;
+  private _committedMax = 0;
+  private _minSeq = Infinity;
+  private _maxSeq = 0;
+  private _seqBoundsValid = true;
+  private _hasPopped = false;
 
   /** Bytes held (charged). */
   get bytes(): number {
@@ -322,6 +340,46 @@ export class KeyDelta implements OrderHost {
     }
     for (let k = 0; k < length; k++) if (arena[keyStart + k] !== key[start + k]) return false;
     return true;
+  }
+
+  /** Lowest seq among entries `0 … entryCount − 1`, or Infinity when empty. O(1) in common paths. */
+  minSeq(): number {
+    if (this.entryCount === 0) return Infinity;
+    if (!this._seqBoundsValid) this.#recomputeSeqBounds();
+    return this._minSeq;
+  }
+
+  /** Highest seq among entries `0 … entryCount − 1`, or 0 when empty. O(1) in common paths. */
+  maxSeq(): number {
+    if (this.entryCount === 0) return 0;
+    if (!this._seqBoundsValid) this.#recomputeSeqBounds();
+    return this._maxSeq;
+  }
+
+  #recordSeq(entryBase: number, seq: number): void {
+    if (seq < PENDING_BASE && entryBase === this._committedCount) {
+      if (seq < this._committedMin) this._committedMin = seq;
+      if (seq > this._committedMax) this._committedMax = seq;
+      this._committedCount = this.entryCount;
+    }
+    if (this._seqBoundsValid) {
+      if (seq < this._minSeq) this._minSeq = seq;
+      if (seq > this._maxSeq) this._maxSeq = seq;
+    }
+  }
+
+  #recomputeSeqBounds(): void {
+    let min = this._committedCount > 0 ? this._committedMin : Infinity;
+    let max = this._committedCount > 0 ? this._committedMax : 0;
+    const seqs = this._seqs;
+    for (let i = this._committedCount; i < this.entryCount; i++) {
+      const s = seqs[i] ?? 0;
+      if (s < min) min = s;
+      if (s > max) max = s;
+    }
+    this._minSeq = min;
+    this._maxSeq = max;
+    this._seqBoundsValid = true;
   }
 
   /** The newest entry of key slot `keySlot`, or −1. */
@@ -457,7 +515,12 @@ export class KeyDelta implements OrderHost {
     rowId: number,
     seq: number,
   ): boolean {
-    if (!this._ascendingKeys || count === 0) return false;
+    if (
+      !this._ascendingKeys ||
+      count === 0 ||
+      (this._ordered !== null ? !this._ordered.canAddLinear(this.entryCount) : this.entryCount > 0)
+    )
+      return false;
     const first = offsets[0] ?? 0;
     const width = (offsets[1] ?? 0) - first;
     if (width !== 5 && width !== 9) return false;
@@ -606,11 +669,12 @@ export class KeyDelta implements OrderHost {
     if (width > this._maxKeyBytes) this._maxKeyBytes = width;
     this.keyCount = keyBase + count;
     this.entryCount = entryBase + count;
+    this.#recordSeq(entryBase, seq);
     if (entryBase === this._ascendingEntryPrefix && keyBase === entryBase) {
       this._ascendingEntryPrefix = entryBase + count;
     }
     if (!this._ordered.addLinearBatch(entryBase, count)) {
-      for (let k = 0; k < count; k++) this._ordered.add(entryBase + k, true);
+      throw new KeyDeltaInvariantError("Ordered linear batch invariant violated");
     }
     return true;
   }
@@ -662,6 +726,19 @@ export class KeyDelta implements OrderHost {
       this._head[keySlot] = entry;
       this.entryCount = entry + 1;
     }
+    if (this.entryCount > entryBase) this.#recordSeq(entryBase, seq);
+  }
+
+  /** Upper bound on transient + retained bytes `buildBulkOrder()` may reserve from `_charge`. */
+  bulkOrderBytes(): number {
+    if (this._ordered !== null || this.entryCount === 0) return 0;
+    const order = this.orderBytes(this.entryCount);
+    const maxChain = this._hasPopped
+      ? this.entryCount
+      : Math.max(1, this.entryCount - this.keyCount + 1);
+    const chainCap = grownTo(64, maxChain);
+    const chainPeak = chainCap > 64 ? chainCap * 4 + (chainCap / 2) * 4 : 64 * 4;
+    return order + this.keyCount * 4 + 1024 * 4 + chainPeak;
   }
 
   /**
@@ -674,6 +751,7 @@ export class KeyDelta implements OrderHost {
     this.#reserve(ORDER_OBJECT_BYTES);
     const ordered = new OrderedEntries(this);
     this._ordered = ordered;
+    let scratchBytes = 0;
     try {
       if (this._ascendingKeys && this.keyCount === this.entryCount) {
         // Strictly ascending unique keys added in ascending rowId order: implicit linear prefix.
@@ -690,6 +768,9 @@ export class KeyDelta implements OrderHost {
         }
       }
       const keyCount = this.keyCount;
+      const keyOrderBytes = keyCount * 4;
+      this.#reserve(keyOrderBytes);
+      scratchBytes += keyOrderBytes;
       const keyOrder = new Int32Array(keyCount);
       for (let i = 0; i < keyCount; i++) keyOrder[i] = i;
       if (!this._ascendingKeys && keyCount > 1) {
@@ -704,7 +785,13 @@ export class KeyDelta implements OrderHost {
       const nexts = this._next;
       const rowIds = this._rowIds;
       const tombstones = this._tombstones;
+      const initialChainBytes = 64 * 4;
+      this.#reserve(initialChainBytes);
+      scratchBytes += initialChainBytes;
       let chain = new Int32Array(64);
+      const flushBufBytes = 1024 * 4;
+      this.#reserve(flushBufBytes);
+      scratchBytes += flushBufBytes;
       const flushBuf = new Int32Array(1024);
       let flushLen = 0;
       for (let i = 0; i < keyCount; i++) {
@@ -715,9 +802,16 @@ export class KeyDelta implements OrderHost {
         let prevEntry = Infinity;
         for (let e = heads[keySlot] ?? -1; e >= 0; e = nexts[e] ?? -1) {
           if (len === chain.length) {
-            const grown = new Int32Array(chain.length * 2);
+            const nextLen = chain.length * 2;
+            const nextBytes = nextLen * 4;
+            this.#reserve(nextBytes);
+            scratchBytes += nextBytes;
+            const grown = new Int32Array(nextLen);
             grown.set(chain);
+            const prevBytes = chain.byteLength;
             chain = grown;
+            this.#free(prevBytes);
+            scratchBytes -= prevBytes;
           }
           chain[len++] = e;
           const r = rowIds[e] ?? 0;
@@ -763,6 +857,8 @@ export class KeyDelta implements OrderHost {
       this._ordered = null;
       this.#free(ORDER_OBJECT_BYTES);
       throw error;
+    } finally {
+      this.#free(scratchBytes);
     }
   }
 
@@ -792,6 +888,7 @@ export class KeyDelta implements OrderHost {
       this._ascendingEntryPrefix++;
     this._head[keySlot] = entry;
     this.entryCount = entry + 1;
+    this.#recordSeq(entry, seq);
     return entry;
   }
 
@@ -814,20 +911,74 @@ export class KeyDelta implements OrderHost {
   pop(entry: number): void {
     if (entry !== this.entryCount - 1)
       throw new RangeError("Key delta entries are removed newest first");
+    const removed = this._seqs[entry] ?? 0;
     this._ascendingEntryPrefix = Math.min(this._ascendingEntryPrefix, entry);
     this._ordered?.remove(entry);
     const keySlot = this._keyOf[entry] ?? 0;
     this._head[keySlot] = this._next[entry] ?? -1;
     this.entryCount = entry;
+    this._hasPopped = true;
+    if (entry === 0) {
+      this._committedCount = 0;
+      this._committedMin = Infinity;
+      this._committedMax = 0;
+      this._minSeq = Infinity;
+      this._maxSeq = 0;
+      this._seqBoundsValid = true;
+    } else if (entry < this._committedCount) {
+      this._committedCount = 0;
+      this._committedMin = Infinity;
+      this._committedMax = 0;
+      this._seqBoundsValid = false;
+    } else if (entry === this._committedCount) {
+      this._minSeq = this._committedMin;
+      this._maxSeq = this._committedMax;
+      this._seqBoundsValid = true;
+    } else if (this._seqBoundsValid && (removed === this._minSeq || removed === this._maxSeq)) {
+      this._seqBoundsValid = false;
+    }
   }
 
   restamp(entry: number, seq: number): void {
-    this._seqs[entry] = seq;
+    this.restampRange(entry, entry + 1, seq);
   }
 
   /** Restamps entries `from … to − 1`. */
   restampRange(from: number, to: number, seq: number): void {
+    if (to <= from) return;
     this._seqs.fill(seq, from, to);
+    if (from === 0 && to === this.entryCount) {
+      if (seq < PENDING_BASE) {
+        this._committedCount = to;
+        this._committedMin = seq;
+        this._committedMax = seq;
+      } else {
+        this._committedCount = 0;
+        this._committedMin = Infinity;
+        this._committedMax = 0;
+      }
+      this._minSeq = seq;
+      this._maxSeq = seq;
+      this._seqBoundsValid = true;
+    } else if (from === this._committedCount && seq < PENDING_BASE) {
+      if (seq < this._committedMin) this._committedMin = seq;
+      if (seq > this._committedMax) this._committedMax = seq;
+      this._committedCount = to;
+      if (to === this.entryCount) {
+        this._minSeq = this._committedMin;
+        this._maxSeq = this._committedMax;
+        this._seqBoundsValid = true;
+      } else {
+        this._seqBoundsValid = false;
+      }
+    } else {
+      if (from < this._committedCount) {
+        this._committedCount = 0;
+        this._committedMin = Infinity;
+        this._committedMax = 0;
+      }
+      this._seqBoundsValid = false;
+    }
   }
 
   /** The key slot an entry belongs to. */

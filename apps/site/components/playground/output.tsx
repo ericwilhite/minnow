@@ -38,12 +38,45 @@ function unprintable(value: unknown): string | undefined {
   return undefined;
 }
 
-/** JSON, with dates as dates and a cycle reported rather than thrown. */
+function formatDate(value: Date): string {
+  const ms = value.getTime();
+  return Number.isNaN(ms) ? "Invalid Date" : value.toISOString().replace("T", " ").slice(0, 19);
+}
+
+/** JSON, with dates, bigints, binary views, maps/sets, errors and cycles handled safely. */
 function json(value: unknown, indent?: number): string {
   try {
     return JSON.stringify(
       value,
-      (_key, item: unknown) => (item instanceof Date ? cell(item) : item),
+      function (this: unknown, key, item: unknown) {
+        // `JSON.stringify` invokes `.toJSON()` before the replacer, turning invalid `Date`s into
+        // `null` before we see them; inspect the raw property on `this` to preserve `Invalid Date`.
+        const raw =
+          key !== "" && typeof this === "object" && this !== null
+            ? (this as Record<string, unknown>)[key]
+            : item;
+        if (raw instanceof Date) return formatDate(raw);
+        if (typeof item === "number" && !Number.isFinite(item)) return String(item);
+        if (typeof item === "bigint") return `${item.toString()}n`;
+        if (item instanceof Uint8Array) {
+          const preview = Array.from(item.subarray(0, 8), (b) =>
+            b.toString(16).padStart(2, "0"),
+          ).join(" ");
+          return `Uint8Array(${String(item.byteLength)})${item.byteLength > 0 ? ` [${preview}${item.byteLength > 8 ? " …" : ""}]` : ""}`;
+        }
+        if (item instanceof Map) {
+          const entries = Array.from(item.entries());
+          const allStringKeys = entries.every(([k]) => typeof k === "string");
+          return {
+            $Map: allStringKeys
+              ? (Object.fromEntries(entries) as Record<string, unknown>)
+              : (entries as unknown[]),
+          };
+        }
+        if (item instanceof Set) return { $Set: Array.from(item) as unknown[] };
+        if (item instanceof Error) return `${item.name}: ${item.message}`;
+        return item;
+      },
       indent,
     );
   } catch {
@@ -55,7 +88,7 @@ function json(value: unknown, indent?: number): string {
 function cell(value: unknown): string {
   if (value === null) return "null";
   if (value === undefined) return "";
-  if (value instanceof Date) return value.toISOString().replace("T", " ").slice(0, 19);
+  if (value instanceof Date) return formatDate(value);
   if (typeof value === "number") return Number.isInteger(value) ? String(value) : value.toFixed(2);
   if (typeof value === "string") return value;
   return unprintable(value) ?? json(value);
@@ -119,6 +152,13 @@ export function Output({
   idle: string;
 }) {
   if (failure === undefined && entries.length === 0) {
+    if (elapsedMs !== undefined) {
+      return (
+        <p className="p-3 text-xs text-fd-muted-foreground">
+          Ran in {elapsedMs.toFixed(1)} ms (no console output)
+        </p>
+      );
+    }
     return <p className="p-3 text-xs text-fd-muted-foreground">{idle}</p>;
   }
 

@@ -155,22 +155,22 @@ function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Err
     return exception;
   }
   const constructor = registry.get(serialized.name);
-  let error: Error;
+  // Allocate a real `Error` instance first so it owns the engine's `[[ErrorData]]` internal slot
+  // (`Error.isError(err) === true`, `structuredClone(err)` keeps name/message/stack, and live
+  // errors always have a stack even if none crossed the wire), then install the typed prototype.
+  const error = new Error(serialized.message);
   if (constructor !== undefined) {
-    error = Object.create(constructor.prototype as object) as Error;
+    Object.setPrototypeOf(error, constructor.prototype as object);
   } else if (builtinErrorNames.has(serialized.name)) {
     const builtin = (globalThis as Record<string, unknown>)[serialized.name];
-    error =
-      typeof builtin === "function"
-        ? (Object.create((builtin as { prototype: object }).prototype) as Error)
-        : new Error(serialized.message);
+    if (typeof builtin === "function") {
+      Object.setPrototypeOf(error, (builtin as { prototype: object }).prototype);
+    }
   } else if (
     typeof serialized.props?.code === "string" &&
     serialized.props.code.startsWith("MINNOW_")
   ) {
-    error = Object.create(MinnowError.prototype) as Error;
-  } else {
-    error = new Error(serialized.message);
+    Object.setPrototypeOf(error, MinnowError.prototype);
   }
   Object.defineProperty(error, "message", {
     value: serialized.message,
@@ -213,6 +213,9 @@ export {
   StoreLockedError,
   LegacyDataError,
   StoreConflictError,
+  OriginPersistenceRequiredError,
+  UnsupportedCatalogError,
+  UnsupportedEncodingError,
 };
 
 export const toWireError = (error: unknown): WireError => serializeWireError(error);

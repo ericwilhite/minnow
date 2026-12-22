@@ -46,6 +46,7 @@ export function TypeScriptConsole({
   const [status, setStatus] = useState<Status>({ kind: "loading" });
   const [result, setResult] = useState<RunResult>();
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(false);
 
   // The client is read through a ref so a snippet always runs against the live database, without
   // the editor being torn down and rebuilt whenever the host hands over a new one.
@@ -55,12 +56,14 @@ export function TypeScriptConsole({
   }, [client]);
 
   const run = useCallback(async (): Promise<void> => {
+    if (runningRef.current) return;
     const current = editorRef.current;
     const monaco = api.current;
     if (current === undefined || monaco === undefined) return;
     const model = current.getModel();
     if (model === null) return;
 
+    runningRef.current = true;
     setRunning(true);
     setResult(undefined);
     try {
@@ -86,21 +89,21 @@ export function TypeScriptConsole({
         return;
       }
 
-      const [{ createKysely, search }, kysely, core, coreClient] = await Promise.all([
+      const [minnowKysely, kysely, core, coreClient] = await Promise.all([
         import("@minnowdb/kysely"),
         import("kysely"),
         import("@minnowdb/core"),
         import("@minnowdb/core/client"),
       ]);
-      const db = createKysely({
+      const db = minnowKysely.createKysely({
         driver: database.current,
         schema: (await import("@/lib/dataset/retail")).retailDefinition,
       });
       setResult(
         await runSnippet(compiled.javascript, {
           modules: {
-            "@minnowdb/kysely": { createKysely, search },
-            kysely: { sql: kysely.sql },
+            "@minnowdb/kysely": minnowKysely,
+            kysely,
             "@minnowdb/core": core,
             "@minnowdb/core/client": coreClient,
           } satisfies Record<PlaygroundRuntimeModule, unknown>,
@@ -113,6 +116,7 @@ export function TypeScriptConsole({
         errors: [error instanceof Error ? error.message : String(error)],
       });
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   }, []);

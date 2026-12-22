@@ -73,11 +73,15 @@ function parseByteaHex(text: string): Uint8Array | undefined {
 const hexDigits = "0123456789abcdef";
 
 /** PostgreSQL hex-format representation for BYTEA values (`\x...`). */
+/** Two lowercase hex digits per byte value, built once. */
+const HEX_BYTES: readonly string[] = Array.from(
+  { length: 256 },
+  (_, byte) => (hexDigits[byte >> 4] ?? "") + (hexDigits[byte & 15] ?? ""),
+);
+
 export function byteaHex(value: Uint8Array): string {
   let text = "\\x";
-  for (const byte of value) {
-    text += (hexDigits[byte >> 4] ?? "") + (hexDigits[byte & 15] ?? "");
-  }
+  for (const byte of value) text += HEX_BYTES[byte] ?? "";
   return text;
 }
 

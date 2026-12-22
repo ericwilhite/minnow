@@ -305,6 +305,13 @@ it.each(cases)("%s on %s => exit %d", async (mode, cell, expected) => {
   const next = mode.startsWith("next-");
   const oldArgs = process.argv,
     oldExit = process.exitCode;
+  // The checked-in CI baseline these cases judge against, whichever machine runs them.
+  const host = { platform: process.platform, arch: process.arch };
+  const pretend = (platform: string, arch: string) => {
+    Object.defineProperty(process, "platform", { ...own, value: platform });
+    Object.defineProperty(process, "arch", { ...own, value: arch });
+  };
+  const own = { configurable: true, enumerable: true, writable: false } as const;
   const silent = vi.spyOn(console, "log").mockImplementation(() => undefined);
   try {
     if (next) {
@@ -343,6 +350,7 @@ it.each(cases)("%s on %s => exit %d", async (mode, cell, expected) => {
           ]
         : []),
     ];
+    pretend("linux", "x64");
     await import("./browser-perf.mts");
     const actual = Number(process.exitCode);
     expect(readFileSync(baseline)).toEqual(before);
@@ -354,6 +362,7 @@ it.each(cases)("%s on %s => exit %d", async (mode, cell, expected) => {
   } finally {
     silent.mockRestore();
     vi.unstubAllEnvs();
+    pretend(host.platform, host.arch);
     process.argv = oldArgs;
     process.exitCode = oldExit;
     rmSync(scratch, { recursive: true, force: true });

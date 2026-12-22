@@ -39,8 +39,10 @@ const stream = streamNdjson(db, `SELECT order_id, total, tags FROM orders ORDER 
 
 Each line is one valid JSON object. `BIGINT` values serialize as exact JSON integer tokens (without intermediate `Number` rounding), `Uint8Array` `BYTEA` columns serialize as PostgreSQL `\x...` hex strings, and arrays and ISO timestamp strings serialize cleanly without throwing on `JSON.stringify`.
 
+> **Non-finite floats (`NaN`, `Infinity`, `-Infinity`):** RFC 8259 JSON has no representation for `NaN` or infinite numbers, so `streamNdjson` errors the stream with a `RangeError` if a row contains a non-finite float (such as `REAL`/`DOUBLE PRECISION` `'NaN'::float8` or `'Infinity'::float8`). If a query may produce non-finite floats, convert them in SQL first (for example `CASE WHEN v = 'NaN'::float8 OR v = 'Infinity'::float8 OR v = '-Infinity'::float8 THEN NULL ELSE v END`) or use `streamCsv`, which emits `NaN` / `Infinity` as plain text fields. When reading via `new Response(stream).blob()` or a `ReadableStreamDefaultReader`, a stream error rejects the promise.
+
 ## Backpressure & cancellation
 
-- Both helpers respect `ReadableStream` backpressure — Minnow only fetches the next cursor frame when the consumer pulls from the stream.
+- Both helpers respect `ReadableStream` backpressure — the underlying database cursor opens lazily on the first pull, and Minnow only fetches the next cursor frame when the consumer pulls from the stream.
 - Cancelling the reader (or aborting `{ signal }`) closes the underlying cursor on the owner worker immediately and frees its memory grant.
 - Works cleanly with File System Access API (`showSaveFilePicker()` → `stream.pipeTo(writable)`) for multi-megabyte exports directly to disk without buffering a `Blob` in RAM.

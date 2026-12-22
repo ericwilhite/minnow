@@ -191,3 +191,72 @@ describe("one-pass reads leave the eviction order alone: the reviewer's cases", 
     ]).toEqual([false, true]);
   });
 });
+
+describe("recharging a one-pass pinned blob recycles probation only (TLA-ts page-cache)", () => {
+  /** A cache whose governor charges fail past `cap` bytes. */
+  function capped() {
+    const memory = { cached: 0, cap: Number.POSITIVE_INFINITY };
+    const session = {
+      readDataInto(at: number, out: Uint8Array): Promise<void> {
+        out.set(data.subarray(at, at + out.length));
+        return Promise.resolve();
+      },
+    } as unknown as StoreSession;
+    const pages = new PageCache(session);
+    pages.attach({
+      charge(bytes) {
+        if (memory.cached + bytes > memory.cap) return false;
+        memory.cached += bytes;
+        return true;
+      },
+      release(bytes) {
+        memory.cached -= bytes;
+      },
+    });
+    return { pages, memory };
+  }
+
+  it("keeps a protected blob released at a full cache by recycling unpinned probation", async () => {
+    const { pages, memory } = capped();
+    const budget = countingBudget(Number.POSITIVE_INFINITY);
+    const [a, b] = [refs[0], refs[1]];
+    if (a === undefined || b === undefined) throw new Error("no refs");
+    (await pages.read([a], { budget })).release();
+    pages.peek(a); // reused: protected
+    (await pages.read([b], { budget })).release(); // probation: b
+    expect(pages.stats.protectedBytes).toBe(BLOB);
+    const held = await pages.read([a], { budget, once: true }); // listed, pinned, protected
+    memory.cap = memory.cached; // a's bytes come back only if b is recycled
+    held.release();
+    expect(pages.peek(a, { once: true }), "the protected blob stays").not.toBeNull();
+    expect(pages.peek(b, { once: true }), "probation paid for it").toBeNull();
+    expect(pages.stats.protectedBytes).toBe(BLOB);
+    expect(memory.cached).toBeLessThanOrEqual(memory.cap);
+    pages.close();
+    expect(budget.used).toBe(0);
+  });
+
+  it("drops the released blob instead of counting a pinned or protected one as recyclable", async () => {
+    const { pages, memory } = capped();
+    const budget = countingBudget(Number.POSITIVE_INFINITY);
+    const [a, b, c] = [refs[0], refs[1], refs[2]];
+    if (a === undefined || b === undefined || c === undefined) throw new Error("no refs");
+    (await pages.read([a], { budget })).release();
+    pages.peek(a); // a protected
+    (await pages.read([b], { budget })).release();
+    pages.peek(b); // b protected
+    (await pages.read([c], { budget })).release(); // c probation
+    const heldA = await pages.read([a], { budget, once: true }); // protected, listed pinned
+    const heldC = await pages.read([c], { budget, once: true }); // probation, listed pinned
+    memory.cap = memory.cached; // no unpinned probation is left to recycle
+    heldA.release();
+    // Nothing in probation could pay: a is dropped rather than overcharging the governor.
+    expect(pages.peek(a, { once: true })).toBeNull();
+    expect(pages.peek(b, { once: true })).not.toBeNull();
+    expect(memory.cached).toBeLessThanOrEqual(memory.cap);
+    heldC.release();
+    expect(memory.cached).toBeLessThanOrEqual(memory.cap);
+    pages.close();
+    expect(budget.used).toBe(0);
+  });
+});

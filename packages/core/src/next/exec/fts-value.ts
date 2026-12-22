@@ -1,5 +1,10 @@
 /** Version-2 native FTS logical rendering; never tokenize encoded vector bytes or dictionary codes. */
-import { MAX_INDEXED_STRING_CHARACTERS, renderDocumentValue } from "../full-text.js";
+import {
+  FtsValueTooLargeError,
+  MAX_INDEXED_STRING_CHARACTERS,
+  renderDocumentValue,
+} from "../full-text.js";
+export { FtsValueTooLargeError };
 import { formatDate, formatTimestamp, unixMillisFromTimestamp } from "../temporal.js";
 import type { PhysicalType } from "../types.js";
 import { formatSqlTime as ftsTimeText } from "../temporal-text.js";
@@ -52,7 +57,7 @@ function decimalText(coefficient: bigint, scale: number): string {
 /** FTS owns this bounded scratch already; casts use the same renderer with a
  * real row workspace. The document cap belongs here, never inside array_out. */
 function arrayText(bytes: Uint8Array, element: PhysicalType): string {
-  const limit = () => new RangeError("Full-text values cannot exceed 16384 characters");
+  const limit = () => new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   class DocumentOutput extends JsonOutput {
     override put(byte: number): void {
       if (this.position >= 4 * MAX_INDEXED_STRING_CHARACTERS) throw limit();
@@ -138,13 +143,12 @@ export function ftsValue(vector: Vector, row: number): string | undefined {
       if (vector.type.kind === "bytes") {
         const start = data.offsets[slot] ?? 0,
           end = data.offsets[slot + 1] ?? 0;
-        if (end - start > 8191)
-          throw new RangeError("Full-text values cannot exceed 16384 characters");
+        if (end - start > 8191) throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
         return hexText(data.bytes.subarray(start, end));
       }
       const bytes = (data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0);
       if (bytes > 4 * MAX_INDEXED_STRING_CHARACTERS)
-        throw new RangeError("Full-text values cannot exceed 16384 characters");
+        throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
       return decodeUtf8(data, slot);
     }
     case "interval":

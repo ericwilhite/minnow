@@ -365,7 +365,7 @@ interface GroupColumn {
 }
 
 /** An open group segment and where the scan is in it. */
-interface OpenGroup {
+class OpenGroup {
   owned: boolean;
   retained: number;
   retired: boolean;
@@ -396,6 +396,82 @@ interface OpenGroup {
   pendingFiltered: boolean;
   /** The pending positions are the whole selection of their range (nothing emitted yet). */
   fresh: boolean;
+
+  constructor(init: {
+    owned: boolean;
+    retained: number;
+    retired: boolean;
+    allOpen: boolean;
+    windowRows: number;
+    windowEnd: number;
+    anyLarge: boolean;
+    releasedThrough: number[];
+    releaseAt: Int32Array;
+    segment: GroupSegment;
+    columns: readonly GroupColumn[];
+    pushed: readonly PushedColumn[];
+    deferred: readonly number[];
+    deletions: DeletionVector | null;
+    pickedRows: Uint16Array | null;
+    pickedAt: number;
+    from: number;
+    pendingCount: number;
+    pendingFrom: number;
+    pendingTo: number;
+    pendingAll: boolean;
+    pendingFiltered: boolean;
+    fresh: boolean;
+  }) {
+    this.owned = init.owned;
+    this.retained = init.retained;
+    this.retired = init.retired;
+    this.allOpen = init.allOpen;
+    this.windowRows = init.windowRows;
+    this.windowEnd = init.windowEnd;
+    this.anyLarge = init.anyLarge;
+    this.releasedThrough = init.releasedThrough;
+    this.releaseAt = init.releaseAt;
+    this.segment = init.segment;
+    this.columns = init.columns;
+    this.pushed = init.pushed;
+    this.deferred = init.deferred;
+    this.deletions = init.deletions;
+    this.pickedRows = init.pickedRows;
+    this.pickedAt = init.pickedAt;
+    this.from = init.from;
+    this.pendingCount = init.pendingCount;
+    this.pendingFrom = init.pendingFrom;
+    this.pendingTo = init.pendingTo;
+    this.pendingAll = init.pendingAll;
+    this.pendingFiltered = init.pendingFiltered;
+    this.fresh = init.fresh;
+  }
+
+  /**
+   * Re-aims this open group at a new locator-run start `from`, releasing any column pages that
+   * must be reread backwards and resetting all cursor/pending/window state in one place.
+   */
+  rewind(from: number): void {
+    if (from < this.from) {
+      for (const col of this.columns) {
+        const pages = col.pages;
+        if (pages === null) continue;
+        const [page] = pages.pagesInRange(from, from + 1);
+        if (!pages.isLoaded(page)) pages.release();
+      }
+    }
+    this.from = from;
+    this.pendingCount = 0;
+    this.pendingFrom = from;
+    this.pendingTo = from;
+    this.pendingAll = false;
+    this.pendingFiltered = false;
+    this.fresh = true;
+    this.windowRows = 0;
+    this.windowEnd = 0;
+    this.releasedThrough.fill(0);
+    this.releaseAt.fill(-1);
+  }
 }
 
 /** Skipping a source decode cannot hide its demanded safe-number checks. The source
@@ -569,11 +645,13 @@ export class TableScan implements BatchSource {
   readonly #sequenceAttempt: { value: number } | null;
   #aborted = false;
   #released = false;
+  #locatorRun: TableScanOptions["locatorRun"];
   /** The suspended step's resumption, settled once it has run to its end (`retire`). */
   #inFlight: Promise<unknown> | null = null;
 
   constructor(options: TableScanOptions) {
     this.#options = options;
+    this.#locatorRun = options.locatorRun;
     this.#reads = options.reads;
     this.#injected = !engineChunkReads(options.reads);
     this.#transferOutputs =
@@ -721,7 +799,7 @@ export class TableScan implements BatchSource {
       this.#loan !== null ||
       this.#options.filter !== null ||
       this.emitReserved !== TableScan.prototype.emitReserved ||
-      this.#options.locatorRun !== undefined ||
+      this.#locatorRun !== undefined ||
       group.deletions !== null ||
       group.pickedRows !== null ||
       group.pendingCount !== 0 ||
@@ -928,7 +1006,7 @@ export class TableScan implements BatchSource {
         this.abort();
         return null;
       }
-      const run = this.#options.locatorRun;
+      const run = this.#locatorRun;
       const segment: Segment | undefined =
         run === undefined
           ? this.#options.table.segments[this.#segment]
@@ -959,6 +1037,26 @@ export class TableScan implements BatchSource {
   }
 
   /**
+   * Re-aims an open `locatorRun` scan at a new `[from, to)` range inside `group`, reusing
+   * `this.#targets`, `this.#scratchBuf`, and (when `group` matches) already-open `ChunkReader`s
+   * and loaded pages. Caller must invoke this only after releasing the previous emitted item.
+   */
+  retargetLocatorRun(group: GroupSegment, from: number, to: number): boolean {
+    if (this.#released || this.#aborted || this.#locatorRun === undefined) return false;
+    this.#endBorrow();
+    this.#locatorRun = { group, from, to };
+    this.#segment = 0;
+    if (this.#group !== null) {
+      if (this.#group.segment === group && !this.#group.retired) {
+        this.#group.rewind(from);
+      } else {
+        this.#closeSegment();
+      }
+    }
+    return true;
+  }
+
+  /**
    * The previous batch's borrow ended, or a candidate the residual rejected is done: release its
    * values, and repay a loan it needed (its buffers go back first) before the scan moves on or
    * borrows again.
@@ -970,7 +1068,7 @@ export class TableScan implements BatchSource {
     }
     this.#memory.settle();
     // A locator run is funded for one row. Its output must not overlap the next row's page reads.
-    if (this.#loan !== null || this.#options.locatorRun !== undefined)
+    if (this.#loan !== null || this.#locatorRun !== undefined)
       for (const target of this.#targets) target.shrink();
     if (this.#loan !== null) {
       try {
@@ -1254,7 +1352,7 @@ export class TableScan implements BatchSource {
     if (
       this.#options.filter !== null ||
       this.#options.emitLocator ||
-      this.#options.locatorRun !== undefined ||
+      this.#locatorRun !== undefined ||
       this.#rowsNeeded() === 0 ||
       segment.rowCount <= 0 ||
       segment.liveRowCount !== segment.rowCount
@@ -1331,7 +1429,7 @@ export class TableScan implements BatchSource {
   }
 
   *#open(segment: GroupSegment): Step<OpenGroup | null> {
-    const run = this.#options.locatorRun;
+    const run = this.#locatorRun;
     yield* this.#wait(run ? segment.root() : prepareGroup(segment, this.#options.columns), () =>
       segment.releaseRoot?.(),
     );
@@ -1473,7 +1571,7 @@ export class TableScan implements BatchSource {
       const releaseAt = new Int32Array(columns.length);
       const anyLarge = columns.some((c) => c.hasLarge);
       const allOpen = eagerSet === null;
-      return {
+      return new OpenGroup({
         owned:
           this.#transferOutputs !== false &&
           allOpen &&
@@ -1513,7 +1611,7 @@ export class TableScan implements BatchSource {
         pendingAll: false,
         pendingFiltered: false,
         fresh: false,
-      };
+      });
     } catch (error) {
       for (const pages of opened) pages.close();
       this.#endSegment(segment);
@@ -1655,14 +1753,14 @@ export class TableScan implements BatchSource {
         yield* this.#pace();
         continue;
       }
-      const end = this.#options.locatorRun?.to ?? segment.rowCount;
+      const end = this.#locatorRun?.to ?? segment.rowCount;
       if (group.from >= end) return null;
       if (
         this.#options.filter === null &&
         group.deletions === null &&
         !group.anyLarge &&
         !group.owned &&
-        this.#options.locatorRun === undefined &&
+        this.#locatorRun === undefined &&
         !this.#options.emitLocator &&
         this.#loan === null
       ) {
@@ -1688,7 +1786,7 @@ export class TableScan implements BatchSource {
             ? this.#rowsNeeded()
             : BATCH_ROWS;
       let to = Math.min(from + rangeRows, end);
-      if (this.#options.locatorRun !== undefined && to - from > 1) {
+      if (this.#locatorRun !== undefined && to - from > 1) {
         // Selected-row sizing funds at most one data page per column. Stay within the single page
         // containing `from` across every column so multi-row locator batches never load a second
         // page per column.
@@ -1750,7 +1848,7 @@ export class TableScan implements BatchSource {
             group.deferred.length === 0 &&
             group.pushed.length > 0 &&
             !group.anyLarge &&
-            this.#options.locatorRun === undefined &&
+            this.#locatorRun === undefined &&
             this.emitReserved === TableScan.prototype.emitReserved &&
             count <= 256 &&
             to < end &&

@@ -25,6 +25,7 @@ import {
   MICROS_PER_DAY,
   applyDecimalTypmod,
   decimalToFloat,
+  safeDecimalToFloat,
   floatToDecimal,
   roundDecimalCoefficient as roundCoefficient,
   samePhysicalType,
@@ -322,12 +323,22 @@ class ToFloat extends CastNode {
         else {
           // PostgreSQL parses the numeric's text as a float: a finite value past the float range
           // is an overflow, a nonzero one that rounds to zero an underflow (22003).
-          const c = coefficientAt(d, slot);
-          v = decimalToFloat(c, scaleAt(d, slot));
+          const coefficients = d.coefficients;
+          let zero: boolean;
+          if (coefficients.repr === "safe") {
+            // Safe tier: no BigInt or decimal text (Clinger's exact fast path when it applies).
+            const c = coefficients.values[slot] ?? 0;
+            zero = c === 0;
+            v = safeDecimalToFloat(c, scaleAt(d, slot));
+          } else {
+            const c = coefficientAt(d, slot);
+            zero = c === 0n;
+            v = decimalToFloat(c, scaleAt(d, slot));
+          }
           const rounded = real ? Math.fround(v) : v;
           if (!Number.isFinite(rounded))
             throw new NumericOutOfRangeError("value out of range: overflow");
-          if (rounded === 0 && c !== 0n)
+          if (rounded === 0 && !zero)
             throw new NumericOutOfRangeError("value out of range: underflow");
         }
       } else {

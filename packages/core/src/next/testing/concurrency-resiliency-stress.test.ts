@@ -29,7 +29,7 @@ import {
   ownerErrorRegistry,
   toWireError,
 } from "../owner/errors.js";
-import type { OwnerHost } from "../owner/host.js";
+import { QUOTA_RESTART_MS, type OwnerHost } from "../owner/host.js";
 import * as writeEngine from "../write/engine.js";
 import { INT, autocommit, column, tableInput } from "../write/test-support.js";
 import { openOwner, startNativeOwnerHost } from "../owner/native-boot.js";
@@ -476,10 +476,12 @@ describe("owner self-healing on quota and transient IO failures", () => {
       if (publishTripped()) break;
     }
     // Wait for the background failure to step down the first owner automatically (without sending
-    // any further writes!).
+    // any further writes!). A full origin holds a new owner for QUOTA_RESTART_MS after it was ready.
     const stopReason = await Promise.race([
       firstHandle.stopped,
-      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 2_000)),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve("timeout"), QUOTA_RESTART_MS + 2_000),
+      ),
     ]);
     expect(stopReason).toBe("closing");
     expect(firstHost.server.steppingDown).toBe("closing");

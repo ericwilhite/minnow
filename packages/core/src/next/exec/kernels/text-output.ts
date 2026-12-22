@@ -6,11 +6,92 @@ import { int64At } from "../../vector/int64.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { valueBytes } from "../array-data.js";
-import { sqlArrayText, sqlHex, sqlScalarText } from "../sql-array-text.js";
+import { sqlArrayText, sqlHex, sqlScalarText, sqlUuidText } from "../sql-array-text.js";
+import { formatSqlTime } from "../../temporal-text.js";
+import { BOUNDED_TEXT_KINDS, BOUNDED_TEXT_WIDTH } from "../../ir/json-expression.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
+import { jsonFloatText } from "./json-float.js";
 import { compileJson } from "./json.js";
+import { writeSelectedVarlenOffsets } from "./text.js";
 import { decimalAscii, jsonAscii } from "./json-value.js";
 import { coefficientAt, scaleAt, specialAt } from "./numeric.js";
-import { isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  ascendingSelection,
+  countIn,
+  flatOf,
+  isValidSlot,
+  rowsIn,
+  slotIndex,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
+
+/** `bounded::text` for the kinds above: ASCII written straight into a precharged buffer. */
+class ScalarText implements Compiled {
+  readonly #out: FlatVector;
+  readonly #validity: Uint32Array;
+  constructor(
+    readonly type: PhysicalType,
+    readonly input: Compiled,
+    arena: OutputArena,
+  ) {
+    const out = arena.flat(type, arena.capacity * BOUNDED_TEXT_WIDTH);
+    this.#out = out.vector;
+    this.#validity = out.validity;
+  }
+  #text(value: Vector, row: number): string {
+    const kind = this.input.type.kind;
+    const d = flatOf(value).data,
+      slot = slotIndex(value, row);
+    switch (d.layout) {
+      case "bool":
+        return d.values[slot] !== 0 ? "true" : "false";
+      case "i32":
+        return String(d.values[slot] ?? 0);
+      case "f32":
+      case "f64":
+        return jsonFloatText(d.values[slot] ?? 0, kind === "float32");
+      case "int64": {
+        if (kind === "time") return formatSqlTime(int64At(d.values, slot));
+        // A safe int64 holds an exact integer: its text is the bigint's text (no "-0").
+        const values = d.values;
+        return values.repr === "safe"
+          ? String(values.values[slot] ?? 0)
+          : String(values.values[slot] ?? 0n);
+      }
+      case "fixed16":
+        return sqlUuidText(d.bytes.subarray(16 * slot, 16 * (slot + 1)));
+      default:
+        throw new TypeError(`Unexpected ${d.layout} input to a bounded text cast`);
+    }
+  }
+  evaluate(batch: Batch, selection: Selection | null): Vector {
+    const input = this.input.evaluate(batch, selection);
+    const output = this.#out.data;
+    if (output.layout !== "varlen") throw new TypeError("Expected text output");
+    const bytes = output.bytes,
+      offsets = output.offsets;
+    const ascending = ascendingSelection(selection);
+    const rows = rowsIn(ascending),
+      count = countIn(ascending, batch.length);
+    this.#validity.fill(0);
+    // Only selected rows cost work; a gap reads as empty, so offsets stay monotone.
+    writeSelectedVarlenOffsets(offsets, batch.length, rows, count, (row, at) => {
+      if (isValidSlot(input, row)) {
+        const text = this.#text(input, row);
+        if (at + text.length > bytes.length)
+          throw new RangeError("Scalar text exceeded its fixed output bound");
+        for (let i = 0; i < text.length; i++) bytes[at++] = text.charCodeAt(i);
+        this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      }
+      return at;
+    });
+    this.#out.length = batch.length;
+    this.#out.validity = this.#validity;
+    return this.#out;
+  }
+}
 export function compileTextOutput(
   type: PhysicalType,
   input: Compiled,
@@ -20,6 +101,7 @@ export function compileTextOutput(
     throw new UnsupportedPlanError("bounded or unsupported output-function cast", {
       construct: "cast",
     });
+  if (BOUNDED_TEXT_KINDS.has(input.type.kind)) return new ScalarText(type, input, arena);
   if (input.type.kind === "array") {
     try {
       arrayElementTag(input.type.element);

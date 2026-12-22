@@ -275,17 +275,23 @@ export class ChangeFeed {
       this.#event.catalog = true;
       this.#rekeyReset = true;
     }
-    if (this.#rekeyReset) this.#floor = lsn;
-    for (let i = 0; i < this.#pendingCount; i++) {
-      const effect = this.#pending[i];
-      if (effect !== null && effect !== undefined) {
-        effect.lsn = lsn;
-        this.#history[this.#historyCount++] = effect;
-        this.#pending[i] = null;
+    if (this.#rekeyReset) {
+      this.#floor = lsn;
+      this.#dropPending();
+      this.#dropHistory();
+      this.#rekeyReset = false;
+    } else {
+      for (let i = 0; i < this.#pendingCount; i++) {
+        const effect = this.#pending[i];
+        if (effect !== null && effect !== undefined) {
+          effect.lsn = lsn;
+          this.#history[this.#historyCount++] = effect;
+          this.#pending[i] = null;
+        }
       }
+      this.#historyBytes += this.#pendingBytes;
+      this.#pendingBytes = this.#pendingCount = 0;
     }
-    this.#historyBytes += this.#pendingBytes;
-    this.#pendingBytes = this.#pendingCount = 0;
     this.#event.previousLsn = this.#event.lsn;
     this.#event.lsn = lsn;
     this.#prepared = null;

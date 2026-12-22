@@ -88,8 +88,7 @@ describe("confirmRestore", () => {
       taken: "2026-08-16T10:11:12.000Z",
       call: "importSnapshot(bytes)",
     });
-    // The empty-store rule is the one thing that decides whether the load can work at all.
-    expect(request.warning).toMatch(/has to be empty/);
+    expect(request.warning).toMatch(/replaces the current database/i);
     expect(request.confirmLabel).toBe("Restore database");
   });
 });

@@ -103,7 +103,7 @@ export function confirmRestore(fileName: string, summary: DevtoolsSnapshotSummar
     facts,
     confirmLabel: "Restore database",
     warning:
-      "The database has to be empty. One that already holds data refuses the load rather than merging two histories.",
+      "Restoring replaces the current database with this snapshot. Any open clients on the previous database must reopen or reload before running more queries.",
   };
 }
 

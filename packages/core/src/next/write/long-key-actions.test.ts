@@ -306,8 +306,10 @@ for (const seed of seedsFor("next-long-fk-fallback", [0xb516]))
               remove = () =>
                 autocommit(h.path, (s) => s.table(p).delete(batch(locators([next], p)), null));
             if (action === "restrict")
+              // PostgreSQL 18: RESTRICT refuses with 23001 (23503 is NO ACTION's code).
               await expect(remove()).rejects.toMatchObject({
-                code: "MINNOW_FOREIGN_KEY_VIOLATION",
+                code: "MINNOW_RESTRICT_VIOLATION",
+                sqlState: "23001",
               });
             else await remove();
             view = h.path.pin();

@@ -159,7 +159,7 @@ FROM monthly
 ORDER BY month
 ```
 
-Generate calendars, trees, or graph traversals with `WITH RECURSIVE`:
+Generate calendars and number series with `WITH RECURSIVE`:
 
 ```sql
 WITH RECURSIVE months(month) AS (
@@ -169,6 +169,8 @@ WITH RECURSIVE months(month) AS (
 )
 SELECT month FROM months
 ```
+
+The recursive part can filter and compute from the rows of the previous step. These forms are not supported yet and fail with SQLSTATE `0A000`: a join in the recursive part (so a tree or graph cannot be walked in one query), `UNION` without `ALL`, and `TEXT`, `NUMERIC`, or other variable-width columns.
 
 Or use `generate_series()` directly for numeric and timestamp ranges:
 

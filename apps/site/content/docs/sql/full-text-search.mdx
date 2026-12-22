@@ -59,8 +59,8 @@ Multiple terms combine with AND — a row matches when it contains all of them.
 ## How values are tokenized
 
 - **Predictable Unicode tokenization:** Values are NFKC-normalized, lowercased, and split on non-alphanumeric boundaries.
-- **CJK support out of the box:** Chinese, Japanese, and Korean runs are indexed as character bigrams — no dictionary downloads required.
+- **Chinese and Japanese out of the box:** Chinese and Japanese runs are indexed as character pairs, so a search finds words inside longer text with no dictionary to download. Korean text is split at spaces, like English: search for a word and its endings with a prefix, such as `한국*`.
 - **No hidden stemming or stop words:** `running` does not match `run`, so search behavior is completely predictable across languages.
-- **Native durable postings:** Full-text indexes survive `INSERT`, `UPDATE`, `DELETE`, reopen, and portable snapshot export/import automatically. Individual rendered full-text values are capped at 16,384 characters (exceeding that limit raises a `RangeError` during full-text evaluation).
+- **Native durable postings:** Full-text indexes survive `INSERT`, `UPDATE`, `DELETE`, reopen, and portable snapshot export/import automatically. A value longer than 16,384 characters is skipped by full-text indexing and matching; queries on the rest of the column keep working. Only the first 4,096 words of a value are searchable.
 
 Using Kysely? `@minnowdb/kysely` provides typed `search.match()` and `search.rank()` helpers — see the [Kysely guide](/docs/adapters/kysely).

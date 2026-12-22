@@ -6,10 +6,10 @@ import type {
   StorageBackend,
   StoreSession,
 } from "@minnowdb/core/storage/contracts";
-import { Kysely } from "kysely";
+import { Kysely, sql } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MinnowDialect } from "./dialect.js";
-import { decodedRows, MinnowKyselyDriver } from "./driver.js";
+import { decodedRows, isStreamableRawSql, MinnowKyselyDriver } from "./driver.js";
 
 interface PersonTable {
   id: number;
@@ -512,5 +512,340 @@ describe("buffered query cancellation", () => {
     } finally {
       await database.close();
     }
+  });
+});
+
+describe("Kysely transaction lifecycle (TLA-ts driver counterexamples)", () => {
+  /** A driver whose transaction body waits at `proceed` after BEGIN, before the caller's body. */
+  function gatedDriver(database: MinnowDatabase) {
+    let entered!: () => void;
+    let proceed!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const go = new Promise<void>((resolve) => {
+      proceed = resolve;
+    });
+    const driver: MinnowSqlDriver = {
+      query: database.query.bind(database),
+      execute: database.execute.bind(database),
+      cursor: database.cursor.bind(database),
+      prepare: database.prepare.bind(database),
+      describeCatalog: database.describeCatalog.bind(database),
+      transaction: (body, options) =>
+        database.transaction(async (tx) => {
+          entered();
+          await go;
+          return body(tx);
+        }, options),
+    };
+    return { driver, started, proceed };
+  }
+
+  /** Settles within `ms`, or reports that it hung. */
+  const within = <T>(work: Promise<T>, ms = 1_500): Promise<T | "hung"> =>
+    Promise.race([work, new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), ms))]);
+
+  it("refuses a second BEGIN on a connection whose transaction is open, which stays usable", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.execute("CREATE TABLE lifecycle (id INT PRIMARY KEY)");
+      const driver = new MinnowKyselyDriver(database);
+      const compile = new Kysely<{ lifecycle: { id: number } }>({
+        dialect: new MinnowDialect({ driver: database }),
+      });
+      const connection = await driver.acquireConnection();
+      await driver.beginTransaction(connection, {});
+      const second = await within(
+        driver.beginTransaction(connection, {}).then(
+          () => "began",
+          (error: unknown) => String(error),
+        ),
+      );
+      expect(second).toMatch(/already has an active transaction/);
+      // The first transaction was neither orphaned nor released: it commits its own work.
+      await connection.executeQuery(compile.insertInto("lifecycle").values({ id: 1 }).compile());
+      expect(await within(driver.commitTransaction(connection))).toBeUndefined();
+      await driver.releaseConnection(connection);
+      expect((await database.query("SELECT id FROM lifecycle")).rows()).toEqual([{ id: 1 }]);
+      // The FIFO gate moved on: the next connection is handed out.
+      const next = await within(driver.acquireConnection());
+      expect(next).not.toBe("hung");
+      if (next !== "hung") await driver.releaseConnection(next);
+      await compile.destroy();
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("refuses BEGIN on a released connection", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const driver = new MinnowKyselyDriver(database);
+      const connection = await driver.acquireConnection();
+      await driver.releaseConnection(connection);
+      await expect(driver.beginTransaction(connection, {})).rejects.toThrow(/released/);
+      const next = await within(driver.acquireConnection());
+      expect(next).not.toBe("hung");
+      if (next !== "hung") await driver.releaseConnection(next);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it.each(["release", "rollback"] as const)(
+    "rejects a BEGIN that a %s ended before it was ready, and never uses its transaction",
+    async (ending) => {
+      const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        await database.execute("CREATE TABLE lifecycle (id INT PRIMARY KEY)");
+        const { driver: gated, started, proceed } = gatedDriver(database);
+        const driver = new MinnowKyselyDriver(gated);
+        const compile = new Kysely<{ lifecycle: { id: number } }>({
+          dialect: new MinnowDialect({ driver: database }),
+        });
+        const connection = await driver.acquireConnection();
+        const begin = driver.beginTransaction(connection, {}).then(
+          () => "began",
+          (error: unknown) => String(error),
+        );
+        await started; // BEGIN ran; the transaction is not ready yet
+        const ended =
+          ending === "release"
+            ? driver.releaseConnection(connection)
+            : driver.rollbackTransaction(connection);
+        proceed();
+        expect(await within(begin)).toMatch(/ended before BEGIN/);
+        expect(await within(ended)).toBeUndefined();
+        // The failed BEGIN released the connection: it refuses any further statement.
+        await expect(
+          connection.executeQuery(compile.insertInto("lifecycle").values({ id: 6 }).compile()),
+        ).rejects.toThrow(/released/);
+        await driver.releaseConnection(connection);
+        // Nothing runs inside the rolled-back transaction: the next connection is handed out,
+        // and its write goes to the database itself.
+        const next = await within(driver.acquireConnection());
+        expect(next).not.toBe("hung");
+        if (next !== "hung") {
+          await next.executeQuery(compile.insertInto("lifecycle").values({ id: 7 }).compile());
+          await driver.releaseConnection(next);
+        }
+        expect((await database.query("SELECT id FROM lifecycle")).rows()).toEqual([{ id: 7 }]);
+        await compile.destroy();
+      } finally {
+        await database.close();
+      }
+    },
+  );
+
+  it.each(["commit", "rollback"] as const)(
+    "releaseConnection() waits for an in-flight %s before unlocking the next caller",
+    async (action) => {
+      const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        await database.execute("CREATE TABLE settle_race (id INT PRIMARY KEY)");
+        let settlingStarted!: () => void;
+        let allowSettle!: () => void;
+        const enteredSettle = new Promise<void>((resolve) => {
+          settlingStarted = resolve;
+        });
+        const proceedSettle = new Promise<void>((resolve) => {
+          allowSettle = resolve;
+        });
+        const slowDriver: MinnowSqlDriver = {
+          query: database.query.bind(database),
+          execute: database.execute.bind(database),
+          cursor: database.cursor.bind(database),
+          prepare: database.prepare.bind(database),
+          describeCatalog: database.describeCatalog.bind(database),
+          transaction: (body, options) =>
+            database.transaction(async (tx) => {
+              try {
+                return await body(tx);
+              } finally {
+                settlingStarted();
+                await proceedSettle;
+              }
+            }, options),
+        };
+        const driver = new MinnowKyselyDriver(slowDriver);
+        const compile = new Kysely<{ settle_race: { id: number } }>({
+          dialect: new MinnowDialect({ driver: database }),
+        });
+        const conn = await driver.acquireConnection();
+        await driver.beginTransaction(conn, {});
+        await conn.executeQuery(compile.insertInto("settle_race").values({ id: 1 }).compile());
+
+        const finishing =
+          action === "commit" ? driver.commitTransaction(conn) : driver.rollbackTransaction(conn);
+        await enteredSettle;
+
+        let nextAcquired = false;
+        const releasing = driver.releaseConnection(conn);
+        const nextPromise = driver.acquireConnection().then((next) => {
+          nextAcquired = true;
+          return next;
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(nextAcquired).toBe(false);
+
+        allowSettle();
+        await Promise.all([finishing, releasing]);
+        const nextConn = await within(nextPromise);
+        expect(nextAcquired).toBe(true);
+        expect(nextConn).not.toBe("hung");
+        if (nextConn !== "hung") await driver.releaseConnection(nextConn);
+        expect((await database.query("SELECT id FROM settle_race")).rows()).toEqual(
+          action === "commit" ? [{ id: 1 }] : [],
+        );
+        await compile.destroy();
+      } finally {
+        await database.close();
+      }
+    },
+  );
+
+  it("hands the connection on when a COMMIT fails while releaseConnection() waits for it", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      let allow!: () => void;
+      const proceed = new Promise<void>((resolve) => {
+        allow = resolve;
+      });
+      const failing: MinnowSqlDriver = {
+        query: database.query.bind(database),
+        execute: database.execute.bind(database),
+        cursor: database.cursor.bind(database),
+        prepare: database.prepare.bind(database),
+        describeCatalog: database.describeCatalog.bind(database),
+        transaction: async (body, options) => {
+          await database.transaction(body, options);
+          await proceed;
+          throw new Error("commit failed");
+        },
+      };
+      const driver = new MinnowKyselyDriver(failing);
+      const connection = await driver.acquireConnection();
+      await driver.beginTransaction(connection, {});
+      const committing = driver.commitTransaction(connection).then(
+        () => "committed",
+        (error: unknown) => String(error),
+      );
+      const releasing = driver.releaseConnection(connection);
+      allow();
+      // The failure is the committer's alone: the release and the next caller go on.
+      expect(await within(committing)).toBe("Error: commit failed");
+      expect(await within(releasing)).toBeUndefined();
+      const next = await within(driver.acquireConnection());
+      expect(next).not.toBe("hung");
+      if (next !== "hung") await driver.releaseConnection(next);
+      expect(await within(driver.destroy())).toBeUndefined();
+    } finally {
+      await database.close();
+    }
+  });
+});
+
+describe("connection use after release and raw-SQL streaming", () => {
+  /** A driver that counts how statements reach the database. */
+  function countingDriver(database: MinnowDatabase) {
+    const calls = { execute: 0, cursor: 0 };
+    const driver: MinnowSqlDriver = {
+      query: database.query.bind(database),
+      execute: (...args: Parameters<MinnowDatabase["execute"]>) => {
+        calls.execute++;
+        return database.execute(...args);
+      },
+      cursor: (...args: Parameters<MinnowDatabase["cursor"]>) => {
+        calls.cursor++;
+        return database.cursor(...args);
+      },
+      prepare: database.prepare.bind(database),
+      describeCatalog: database.describeCatalog.bind(database),
+      transaction: database.transaction.bind(database),
+    };
+    return { driver, calls };
+  }
+
+  it("refuses executeQuery and streamQuery on a released connection with TypeError", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const driver = new MinnowKyselyDriver(database);
+      const connection = await driver.acquireConnection();
+      await driver.releaseConnection(connection);
+      const query = sql`select 1 as one`.compile(
+        new Kysely<object>({ dialect: new MinnowDialect({ driver: database }) }),
+      );
+      await expect(connection.executeQuery(query)).rejects.toThrow(TypeError);
+      await expect(connection.executeQuery(query)).rejects.toThrow(/released/);
+      const stream = connection.streamQuery(query, 10);
+      await expect(stream.next()).rejects.toThrow(/released/);
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("streams a read-only raw SELECT through the cursor and buffers anything that may write", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.execute("CREATE TABLE nums (n INT PRIMARY KEY)");
+      await database.execute("CREATE SEQUENCE seq");
+      await database.execute("INSERT INTO nums SELECT i FROM generate_series(1, 25) g(i)");
+      const { driver: counting, calls } = countingDriver(database);
+      const driver = new MinnowKyselyDriver(counting);
+      const kysely = new Kysely<object>({ dialect: new MinnowDialect({ driver: database }) });
+      const connection = await driver.acquireConnection();
+      const drain = async (text: ReturnType<typeof sql>) => {
+        const chunks: number[] = [];
+        for await (const chunk of connection.streamQuery(text.compile(kysely), 10))
+          chunks.push(chunk.rows.length);
+        return chunks;
+      };
+      // A plain read: frames from the cursor, never one buffered result.
+      const sum = (chunks: number[]) => chunks.reduce((a, b) => a + b, 0);
+      const plain = await drain(sql`/* lead */ (select n from nums order by n)`);
+      expect(sum(plain)).toBe(25);
+      expect(plain.length).toBeGreaterThan(1);
+      expect(calls).toEqual({ execute: 0, cursor: 1 });
+      const cte = await drain(sql`with t as (select n from nums) select n from t`);
+      expect(sum(cte)).toBe(25);
+      expect(cte.length).toBeGreaterThan(1);
+      expect(calls).toEqual({ execute: 0, cursor: 2 });
+      // A sequence call, or anything naming a writing word, is buffered through execute.
+      expect(await drain(sql`select nextval('seq') as v`)).toEqual([1]);
+      expect(await drain(sql`select n from nums order by n for update`)).toEqual([10, 10, 5]);
+      expect(calls).toEqual({ execute: 2, cursor: 2 });
+      await driver.releaseConnection(connection);
+      await kysely.destroy();
+    } finally {
+      await database.close();
+    }
+  });
+
+  it("classifies raw SQL conservatively", () => {
+    for (const text of [
+      "select 1",
+      "  SELECT * FROM t",
+      "-- note\nselect 1",
+      "/* a */ /* b */ values (1)",
+      "((select 1))",
+      "with t as (select 1) select * from t",
+      "table t",
+    ])
+      expect(isStreamableRawSql(text), text).toBe(true);
+    for (const text of [
+      "insert into t values (1)",
+      "update t set a = 1",
+      "with d as (delete from t returning *) select * from d",
+      "select * from t for update",
+      "select nextval('s')",
+      "select * into copy from t",
+      "begin",
+      "-- unterminated comment",
+      "/* unterminated",
+      "explain select 1",
+    ])
+      expect(isStreamableRawSql(text), text).toBe(false);
   });
 });

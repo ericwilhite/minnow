@@ -70,9 +70,9 @@ describe("circular foreign keys in single-pass migrate()", () => {
       await db.execute("INSERT INTO orders (id, customer_id, total) VALUES (10, 1, 100)");
       await db.execute("UPDATE customers SET last_order_id = 10 WHERE id = 1");
 
-      // ON DELETE RESTRICT blocks deleting referenced customer.
+      // ON DELETE RESTRICT blocks deleting referenced customer (PostgreSQL 18: 23001).
       await expect(db.execute("DELETE FROM customers WHERE id = 1")).rejects.toSatisfy(
-        (err: unknown) => sqlStateOf(err) === "23503",
+        (err: unknown) => sqlStateOf(err) === "23001",
       );
 
       // ON DELETE SET NULL clears customers.last_order_id when order 10 is deleted.

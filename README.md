@@ -13,8 +13,11 @@ console, and browser benchmarks.
 > **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.3`, published
 > under npm's `@beta` dist-tag while `latest` stays on `0.x`). Opening a 0.x database name with 1.0
 > refuses immediately with `LegacyDataError` without touching your 0.x data. During the 1.0 beta,
-> the stored format may still change between beta builds; automatic on-open upgrades lock in
-> starting with `1.0.0` GA. See [Support & versioning](https://minnowdb.com/docs/reference/versioning/)
+> the stored format may still change between beta builds. A database written by a beta with a
+> different format is refused unchanged with `DurableFormatError`; it is **not** upgraded. Export a
+> snapshot with the beta that wrote it and import it into the new build. Automatic on-open upgrades
+> start with databases written by `1.0.0` GA. See
+> [Moving data from a beta](https://minnowdb.com/docs/reference/versioning/#moving-data-from-a-beta)
 > and the [Changelog](https://minnowdb.com/docs/changelog/).
 
 ## Why Minnow

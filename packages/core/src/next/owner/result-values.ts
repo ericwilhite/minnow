@@ -227,9 +227,9 @@ export function decodeFlat(
       if (meta.type.kind !== "bytes" && meta.type.kind !== "array") {
         const { bytes, offsets } = data;
         if (length >= offsets.length) throw new ProtocolError("A result field is missing");
-        // Bulk UTF-8 decode for contiguous 7-bit ASCII varlen columns: one TextDecoder call
-        // instead of one subarray + ICU boundary crossing per row.
-        if (validity === null && length >= 4) {
+        // Bulk UTF-8 decode for contiguous 7-bit ASCII varlen columns (both non-null and
+        // nullable): one TextDecoder call instead of one subarray + ICU boundary crossing per row.
+        if (length >= 4) {
           const base = offsets[0] ?? 0;
           const end = offsets[length] ?? 0;
           if (base >= 0 && end >= base && end <= bytes.length) {
@@ -245,19 +245,51 @@ export function decodeFlat(
             }
             if (monotonic) {
               let ascii = true;
-              for (let p = base; p < end; p++) {
+              let p = base;
+              const byteOff = bytes.byteOffset + base;
+              const align = (4 - (byteOff & 3)) & 3;
+              const headEnd = Math.min(end, base + align);
+              for (; p < headEnd; p++) {
                 if (((bytes[p] ?? 0) & 0x80) !== 0) {
                   ascii = false;
                   break;
                 }
               }
+              if (ascii && end - p >= 4) {
+                const words = (end - p) >>> 2;
+                const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset + p, words);
+                for (let w = 0; w < words; w++) {
+                  if (((u32[w] ?? 0) & 0x80808080) !== 0) {
+                    ascii = false;
+                    break;
+                  }
+                }
+                p += words * 4;
+              }
+              if (ascii) {
+                for (; p < end; p++) {
+                  if (((bytes[p] ?? 0) & 0x80) !== 0) {
+                    ascii = false;
+                    break;
+                  }
+                }
+              }
               if (ascii) {
                 const whole = utf8.decode(bytes.subarray(base, end));
-                for (let row = 0; row < length; row++) {
-                  out[offset + row] = whole.slice(
-                    (offsets[row] ?? 0) - base,
-                    (offsets[row + 1] ?? 0) - base,
-                  );
+                if (validity === null) {
+                  for (let row = 0; row < length; row++) {
+                    out[offset + row] = whole.slice(
+                      (offsets[row] ?? 0) - base,
+                      (offsets[row + 1] ?? 0) - base,
+                    );
+                  }
+                } else {
+                  for (let row = 0; row < length; row++) {
+                    out[offset + row] =
+                      (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0
+                        ? whole.slice((offsets[row] ?? 0) - base, (offsets[row + 1] ?? 0) - base)
+                        : null;
+                  }
                 }
                 return;
               }

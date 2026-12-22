@@ -210,9 +210,9 @@ class ModelStore implements FormatUpgradeHost<Extent> {
         throw new DurableFormatError(
           `Stored format ${String(Math.max(state.root, state.barrier))} is newer than this build's ${String(build)}; a newer Minnow wrote it`,
         );
-      if (state.root < FIRST_SUPPORTED_FORMAT_VERSION)
+      if (state.root < 15)
         throw new DurableFormatError(
-          `Stored format ${String(state.root)} predates the first supported 1.0 format ${String(FIRST_SUPPORTED_FORMAT_VERSION)}`,
+          `Stored format ${String(state.root)} predates the first supported 1.0 format 15`,
         );
       if (state.barrier < build) store.stampBarrier(build);
       return store;

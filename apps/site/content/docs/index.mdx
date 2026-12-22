@@ -7,8 +7,9 @@ Minnow is a columnar SQL database built for the browser. It stores data locally 
 
 <Callout title="Minnow 1.0 is in beta (1.0.0-beta.3)">
   Install the 1.0 beta with `npm install @minnowdb/core@beta`. The stored format may still change
-  during beta; automatic on-open upgrades lock in at `1.0.0` GA. See [Support &
-  versioning](/docs/reference/versioning).
+  during beta, and a database written by a beta with a different format is refused, not upgraded.
+  Automatic on-open upgrades start with databases written by `1.0.0` GA. See [Moving data from a
+  beta](/docs/reference/versioning#moving-data-from-a-beta).
 </Callout>
 
 ```ts

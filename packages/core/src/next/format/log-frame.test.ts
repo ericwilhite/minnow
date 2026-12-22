@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
 import {
+  FRAME_HEADER_BYTES,
   LogCorruptionError,
   MAX_FRAME_BODY_BYTES,
   MAX_FRAME_BYTES,
@@ -248,13 +250,14 @@ describe("log header slots and the acknowledged boundary", () => {
 });
 
 describe("incremental recovery scan (review A1-2 finding 10)", () => {
-  it("scans a log far larger than its memory cap, one frame at a time, with the same result", async () => {
-    const CAP = 64 * 1024;
+  it("scans a log far larger than its memory cap, one window at a time, with the same result", async () => {
+    // The scan's memory is its admitted `RECOVERY_SCAN_BYTES`: one window, never the whole log.
+    const CAP = RECOVERY_SCAN_BYTES;
     // ~2.4 MB of log: 300 transactions of 1–3 parts, 8 KiB bodies, then an abandoned tail part.
     const counts = Array.from({ length: 300 }, (_, i) => 1 + (i % 3));
     const frames = transactions([...counts, 2], SALT, 1, 8 * 1024);
     const bytes = concat(frames.slice(0, -1).map((f) => f.bytes));
-    expect(bytes.length).toBeGreaterThan(30 * CAP);
+    expect(bytes.length).toBeGreaterThan(2 * CAP);
     let largestRead = 0;
     let totalRead = 0;
     const reader = {
@@ -324,6 +327,156 @@ describe("incremental recovery scan (review A1-2 finding 10)", () => {
   });
 });
 
+describe("windowed recovery reads", () => {
+  const sink = () => {
+    const seen: number[] = [];
+    let staged: number[] = [];
+    let abandoned = 0;
+    return {
+      seen,
+      get abandoned() {
+        return abandoned;
+      },
+      part(frame: { lsn: number }) {
+        staged.push(frame.lsn);
+      },
+      commit() {
+        seen.push(...staged);
+        staged = [];
+      },
+      abandon(parts: number) {
+        abandoned = parts;
+        staged = [];
+      },
+    };
+  };
+
+  it("reads a log of small frames a window at a time, not twice per frame", async () => {
+    // ~8 MiB of 64-byte-body frames: the per-frame scan made two reads (two IndexedDB
+    // transactions) for each of ~90,000 frames.
+    const frames = transactions(Array<number>(90_000).fill(1), SALT, 1, 64);
+    const bytes = concat(frames.map((f) => f.bytes));
+    let reads = 0;
+    const reader = {
+      length: bytes.length,
+      read: async (offset: number, length: number) => {
+        reads++;
+        return bytes.slice(offset, offset + length);
+      },
+    };
+    const collected = sink();
+    const summary = await scanLogIncremental(
+      reader,
+      [null, null],
+      INCARNATION,
+      collected,
+      unlimited,
+    );
+    expect(collected.seen.length).toBe(90_000);
+    expect(summary.validEnd).toBe(bytes.length);
+    expect(reads).toBeLessThanOrEqual(Math.ceil(bytes.length / MAX_FRAME_BYTES) + 1);
+  });
+
+  it.each(seedsFor("next-log-window", [0x10f, 77, 4242]))(
+    "matches the in-memory scan across window edges, torn tails and damage (seed %i)",
+    async (seed) => {
+      const random = mulberry32(seed);
+      for (let round = 0; round < 6; round++) {
+        // Bodies up to the largest frame, so frames straddle window edges in every position.
+        const counts = Array.from({ length: 6 + Math.floor(random() * 10) }, () =>
+          random() < 0.3 ? 2 + Math.floor(random() * 2) : 1,
+        );
+        let chain = SALT;
+        let lsn = 1;
+        const parts: Uint8Array[] = [];
+        for (const count of counts)
+          for (let partIndex = 0; partIndex < count; partIndex++) {
+            const size = random() < 0.2 ? MAX_FRAME_BODY_BYTES : Math.floor(random() * 300_000) + 1;
+            const encoded = encodeFrame(
+              { salt: SALT, lsn, partIndex, partCount: count },
+              body(lsn, size),
+              chain,
+            );
+            chain = encoded.chain;
+            parts.push(encoded.bytes);
+            lsn++;
+          }
+        let bytes = concat(parts);
+        const damage = random();
+        if (damage < 0.35) bytes = bytes.slice(0, Math.floor(random() * bytes.length));
+        else if (damage < 0.7) {
+          const at = Math.floor(random() * bytes.length);
+          bytes[at] = (bytes[at] ?? 0) ^ 0x5a;
+        }
+        const whole = scanLog(bytes, [null, null], INCARNATION);
+        let largest = 0;
+        const reader = {
+          length: bytes.length,
+          read: async (offset: number, length: number) => {
+            if (offset < 0 || offset + length > bytes.length) throw new RangeError("past the end");
+            largest = Math.max(largest, length);
+            return bytes.slice(offset, offset + length);
+          },
+        };
+        const collected = sink();
+        const summary = await scanLogIncremental(
+          reader,
+          [null, null],
+          INCARNATION,
+          collected,
+          unlimited,
+        );
+        expect(largest).toBeLessThanOrEqual(RECOVERY_SCAN_BYTES);
+        expect(collected.seen).toEqual(whole.frames.map((frame) => frame.lsn));
+        expect(collected.abandoned).toBe(whole.abandonedParts);
+        expect(summary).toEqual({
+          validEnd: whole.validEnd,
+          chain: whole.chain,
+          lastLsn: whole.lastLsn,
+          abandonedParts: whole.abandonedParts,
+          header: whole.header,
+        });
+      }
+    },
+  );
+
+  it("falls back to exact per-frame reads when a window read fails past the valid frames", async () => {
+    const frames = transactions([1, 1, 1], SALT, 1, 4096);
+    const valid = concat(frames.map((f) => f.bytes));
+    // A reader that cannot serve the torn bytes after the valid frames: a window covering them
+    // fails, while the frame-by-frame reads never touch them.
+    const bytes = concat([valid, new Uint8Array(8192)]);
+    const reader = {
+      length: bytes.length,
+      read: async (offset: number, length: number) => {
+        if (offset + length > valid.length + FRAME_HEADER_BYTES)
+          throw new Error("unreadable torn tail");
+        return bytes.slice(offset, offset + length);
+      },
+    };
+    const collected = sink();
+    const summary = await scanLogIncremental(
+      reader,
+      [null, null],
+      INCARNATION,
+      collected,
+      unlimited,
+    );
+    expect(collected.seen).toEqual([1, 2, 3]);
+    expect(summary.validEnd).toBe(valid.length);
+    // A failing exact read still fails the scan exactly as before.
+    const broken = {
+      length: bytes.length,
+      read: async () => {
+        throw new Error("log unreadable");
+      },
+    };
+    await expect(
+      scanLogIncremental(broken, [null, null], INCARNATION, sink(), unlimited),
+    ).rejects.toThrow("log unreadable");
+  });
+});
+
 describe("recovery memory (review A1-3 finding 7)", () => {
   const MiB = 1024 * 1024;
   const reader = (bytes: Uint8Array, reads: number[] = []) => ({
@@ -374,7 +527,8 @@ describe("recovery memory (review A1-3 finding 7)", () => {
     );
     expect(committed).toBe(2);
     expect(summary.validEnd).toBe(4 * MAX_FRAME_BYTES);
-    expect(Math.max(...reads)).toBe(MAX_FRAME_BYTES);
+    // One window, never more than the admitted minimum, always holding a whole frame.
+    expect(Math.max(...reads)).toBe(RECOVERY_SCAN_BYTES);
     expect(peak).toBe(RECOVERY_SCAN_BYTES);
     expect(grant.allocated).toBe(0);
     expect(governor.peakBytes).toBeLessThanOrEqual(governor.capBytes);

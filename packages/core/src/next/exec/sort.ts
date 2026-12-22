@@ -50,6 +50,7 @@ import {
   type Vector,
 } from "../vector/vector.js";
 import { lsdSortIds } from "./sort-lsd.js";
+import { validAt } from "./kernels/vectors.js";
 import { ColumnarSortOperator, columnarSort } from "./sort-columnar.js";
 import type { TaskClock } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
@@ -88,6 +89,7 @@ import {
 } from "./sort-keys.js";
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
+import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 
 type MaybePromise<T> = T | Promise<T>;
@@ -391,6 +393,115 @@ type Range =
  * What both operators share: rows with keys in a store, compaction, runs, merge. It owns its
  * grant and closes it at the end.
  */
+/**
+ * Top-N gate on a leading byte-order TEXT key (keys mode, no partition): rejects the rows whose
+ * raw UTF-8 value is strictly worse than the k-th kept row's, before their full keys are
+ * encoded. Byte-order TEXT keys sort as their bytes do (a prefix first), so a strictly worse
+ * first value proves the whole key worse; equal values (ties) reach the full comparator. The
+ * copied value is charged while held; refused room turns the gate off (no row is lost).
+ */
+class TextFirstGate {
+  ready = false;
+  #null = false;
+  #value: Uint8Array = new Uint8Array(0);
+  #held = 0;
+  #off = false;
+  readonly rows = new Uint16Array(BATCH_ROWS);
+  constructor(
+    readonly key: SortColumn,
+    readonly charge: Charge,
+  ) {}
+  /** Charge for `rows`, taken by the sorter before the gate exists. */
+  static readonly SCRATCH_BYTES = 2 * BATCH_ROWS;
+  /** Takes the k-th row's value (slot `row` of the store's chunk `vector`). */
+  capture(vector: FlatVector, row: number): void {
+    if (this.#off) return;
+    if (!validAt(vector.validity, row)) {
+      this.#release();
+      this.#null = true;
+      this.ready = true;
+      return;
+    }
+    const data = vector.data;
+    if (data.layout !== "varlen") throw new TypeError("TextFirstGate expects varlen data");
+    const start = data.offsets[row] ?? 0,
+      end = data.offsets[row + 1] ?? 0;
+    if (!this.charge.allocate(end - start)) {
+      this.close();
+      this.#off = true;
+      return;
+    }
+    this.#release();
+    this.#held = end - start;
+    this.#value = data.bytes.slice(start, end);
+    this.#null = false;
+    this.ready = true;
+  }
+  /** The rows of `ids` (or 0 … count) that may still beat the threshold, into `rows`. */
+  filter(vector: Vector, ids: Uint16Array | null, count: number): number {
+    const nullsFirst = this.key.nulls === "first",
+      desc = this.key.direction === "desc";
+    const thresholdNull = this.#null,
+      value = this.#value;
+    // Output order of a NULL against a non-NULL value: first or last whatever the direction.
+    const nullOrder = nullsFirst ? -1 : 1;
+    let flat: FlatVector, codes: Uint16Array | Int32Array | null, validity: Uint32Array | null;
+    if (vector.form === "flat") {
+      flat = vector;
+      codes = null;
+      validity = vector.validity;
+    } else if (vector.form === "dictionary") {
+      flat = vector.dictionary;
+      codes = vector.codes;
+      validity = vector.validity;
+    } else {
+      flat = vector.value;
+      codes = null;
+      validity = null;
+    }
+    const data = flat.data;
+    if (data.layout !== "varlen") throw new TypeError("TextFirstGate expects varlen data");
+    const bytes = data.bytes,
+      offsets = data.offsets,
+      slotValidity = flat.validity;
+    const constant = vector.form === "constant";
+    let m = 0;
+    for (let k = 0; k < count; k++) {
+      const row = ids === null ? k : (ids[k] ?? 0);
+      const slot = constant ? 0 : codes === null ? row : (codes[row] ?? 0);
+      // A row's own NULL, or (dictionary, constant) a NULL entry.
+      const isNull =
+        (!constant && !validAt(validity, row)) ||
+        ((codes !== null || constant) && !validAt(slotValidity, slot));
+      let order: number;
+      if (isNull) order = thresholdNull ? 0 : nullOrder;
+      else if (thresholdNull) order = -nullOrder;
+      else {
+        order = compareRanges(
+          bytes,
+          offsets[slot] ?? 0,
+          offsets[slot + 1] ?? 0,
+          value,
+          0,
+          value.length,
+        );
+        if (desc) order = -order;
+      }
+      if (order <= 0) this.rows[m++] = row;
+    }
+    return m;
+  }
+  #release(): void {
+    if (this.#held > 0) this.charge.free(this.#held);
+    this.#held = 0;
+    this.#value = new Uint8Array(0);
+  }
+  close(): void {
+    this.#release();
+    this.ready = false;
+  }
+}
+
 class Sorter {
   #checkpointWork: Promise<void> | null = null;
   #checkpointClose: Promise<void> | null = null;
@@ -449,6 +560,8 @@ class Sorter {
   /** Direct mode: the threshold's prefix words. */
   #thresholdWords: Uint32Array | null = null;
   readonly #firstThreshold: FirstKeyThreshold | null;
+  /** The leading byte-order TEXT key's top-N gate (keys mode, no partition), or null. */
+  readonly #textGate: TextFirstGate | null;
   /** Fixed-width keys encoded straight into the prefix words (no key bytes, no refinement). */
   readonly direct: boolean;
   readonly directEncoder: DirectKeyEncoder | null;
@@ -517,16 +630,11 @@ class Sorter {
     this.#identity = BATCH_IDENTITY;
     this.groupKept = new Uint16Array(BATCH_ROWS);
     this.radix = new RadixScratch();
-    this.files = new SpillFiles(context.spill, context.queryId, {
-      // A backend's retained write buffer outlives this bounded step. It may use ordinary
-      // credit, never progress credit that the row/page step must repay before another input.
-      allocate: (bytes) => {
-        const grant = context.grant;
-        if (grant.loaned > 0 && bytes > grant.held - grant.loaned - grant.allocated) return false;
-        return this.charge.allocate(bytes);
-      },
-      free: (bytes) => this.charge.free(bytes),
-    });
+    this.files = new SpillFiles(
+      context.spill,
+      context.queryId,
+      loanGuardedSpillCharge(context.grant, this.charge),
+    );
     this.pages = new PageWriter(this.pool, 16 * 1024);
     this.io = new SpillIo(this.pool, this.files, this.pages, context, () => {
       this.checkAborted();
@@ -551,6 +659,19 @@ class Sorter {
       first !== undefined &&
       directWidth(spec.types, [first]) !== null
         ? new FirstKeyThreshold(first, spec.withTies ? 0 : spec.keep)
+        : null;
+    const firstType = first === undefined ? undefined : spec.types[first.column];
+    this.#textGate =
+      this.mode === "keys" &&
+      !this.direct &&
+      spec.partition === 0 &&
+      spec.keep !== null &&
+      first !== undefined &&
+      firstType?.kind === "text" &&
+      firstType.fixed !== true &&
+      isByteCollation(first.collation) &&
+      this.charge.allocate(TextFirstGate.SCRATCH_BYTES)
+        ? new TextFirstGate(first, this.charge)
         : null;
     this.directEncoder = this.direct
       ? new DirectKeyEncoder(spec.types, spec.keys, this.pool)
@@ -853,6 +974,20 @@ class Sorter {
     let n = count;
     const threshold = this.#threshold;
     if (threshold !== null && this.spec.partition === 0) {
+      // A leading TEXT value strictly worse than the k-th row's decides without the full key.
+      const text = this.#textGate;
+      if (text?.ready === true) {
+        const vector = columns[text.key.column];
+        if (vector !== undefined) {
+          const passed = text.filter(vector, ids, count);
+          this.profile.rejected += count - passed;
+          if (passed === 0) return;
+          if (passed < count) {
+            ids = text.rows.subarray(0, passed);
+            count = passed;
+          }
+        }
+      }
       // Top-N: rows whose key cannot beat the k-th best so far are not stored at all.
       const encoded = encoder.encode(columns, ids, 0, count);
       if (encoded.done < count) return this.#split(columns, ids, count, encoded);
@@ -1225,6 +1360,12 @@ class Sorter {
       else {
         const [bytes, start, end] = keyOf(this.store, this.keyColumn, id);
         this.#threshold = bytes.slice(start, end);
+        const text = this.#textGate;
+        if (text !== null)
+          text.capture(
+            this.store.chunk(text.key.column, id >>> this.store.chunkShift),
+            id & this.store.chunkMask,
+          );
       }
     }
     if (this.spec.partition > 0) yield* this.#setGroupThresholds(survivors, keep, slice);
@@ -2066,8 +2207,12 @@ class Sorter {
       this.#operandLoan.repay();
       this.#operandLoan = null;
     }
+    this.pages.shrinkIf(true);
     if (this.#rowStep !== null) {
+      this.encoder?.reset();
+      this.partEncoder?.reset();
       this.#rowStep.release();
+      this.pool.trimStep();
       this.#rowStep.loan.repay();
       this.#rowStep = null;
     }
@@ -2394,6 +2539,10 @@ class Sorter {
     this.encoder?.close(this.pool);
     this.directEncoder?.close(this.pool);
     this.#groups?.close();
+    if (this.#textGate !== null) {
+      this.#textGate.close();
+      this.charge.free(TextFirstGate.SCRATCH_BYTES);
+    }
     if (this.#thresholdBytes > 0) this.charge.free(this.#thresholdBytes);
     this.#thresholdBytes = 0;
     if (this.#partDictBytes > 0) {

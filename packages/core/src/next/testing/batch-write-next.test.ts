@@ -723,8 +723,8 @@ describe("next/ typed batch CRUD (ComposedSession.write + IR input)", () => {
       await db.insert("children_setnull", [{ id: 20, pid: 1 }]);
       await db.insert("children_restrict", [{ id: 30, pid: 2 }]);
 
-      // Deleting parent 2 fails with 23503 (RESTRICT)
-      await expectSqlState(() => db.delete("parents", [{ id: 2 }]), "23503");
+      // Deleting parent 2 fails with 23001 (RESTRICT; PostgreSQL 18 keeps 23503 for NO ACTION)
+      await expectSqlState(() => db.delete("parents", [{ id: 2 }]), "23001");
       // Deleting parent 1 cascades to children_cascade and sets NULL in children_setnull
       await db.delete("parents", [{ id: 1 }]);
       expect((await db.query("SELECT * FROM children_cascade")).rowCount).toBe(0);

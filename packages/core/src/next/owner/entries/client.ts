@@ -3,6 +3,8 @@ export { MinnowDatabaseClient } from "../database-client.js";
 export type {
   CheckIntegrityOptions,
   ClientLifecycle,
+  CompactOptions,
+  CompactReport,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
@@ -99,6 +101,7 @@ export {
   LogCorruptionError,
   ManifestCorruptionError,
   NoActiveTransactionError,
+  OriginPersistenceRequiredError,
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
@@ -118,6 +121,8 @@ export {
   SupersededError,
   TransactionIdleTimeoutError,
   TransactionModeError,
+  UnsupportedCatalogError,
+  UnsupportedEncodingError,
   WritePathFailedError,
 } from "../errors.js";
 export {

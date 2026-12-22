@@ -2,7 +2,10 @@
  * DROP TABLE under memory pressure beside waiting readers (#77 review, "DROP makes").
  *
  * A read-only transaction A is older than two drops; A's wide read and C's wide read wait in the
- * governor (a finite holder takes most of the room). The second DROP's state change, published
+ * governor (a finite holder takes most of the room: what is left, with the writer's idle credit
+ * it reclaims, stays below one read's minimum; since c3c89da4c a scan under tight headroom holds
+ * two copies of each value, not four, so the rows are 4.5 MB: a 19.6 MB minimum, as 3 MB
+ * rows needed before). The second DROP's state change, published
  * once the drop is durable, needs a few hundred bytes of metadata for its state's pin, and none
  * is free.
  *
@@ -42,8 +45,8 @@ it("drops a table's state under metadata pressure and refuses no bystander reade
   try {
     await other.query("CREATE TABLE big (id integer PRIMARY KEY, v text)");
     await other.query("CREATE TABLE small (id integer PRIMARY KEY)");
-    for (let k = 1; k <= 6; k++)
-      await other.query("INSERT INTO big VALUES ($1, $2)", [k, "b".repeat(3_000_000)]);
+    for (let k = 1; k <= 4; k++)
+      await other.query("INSERT INTO big VALUES ($1, $2)", [k, "b".repeat(4_500_000)]);
     await other.query("INSERT INTO small VALUES (1)");
     await w.h.path.quiesce();
     for (const name of ["dropped1", "dropped2"]) {

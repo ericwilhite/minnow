@@ -70,6 +70,12 @@ export interface OwnerLedger {
     /** Callback IDs never recur; the end marker is reclaimable after this terminal ACK. */
     terminalSequence?: number,
   ): void;
+  /**
+   * Forgets what no accepted retry can need any more: outcomes past the window, end markers past
+   * two, and clients idle for a window that hold neither. Each page load is a new client, so the
+   * owner prunes on every hello, or the ledger (and the root's checkpoint of it) grows forever.
+   */
+  prune(nowMs: number): void;
 }
 
 export interface AnsweredRequest {

@@ -1067,6 +1067,7 @@ export function windowOutputType(
   window: WindowSpec,
   innerSchema: readonly SqlColumnSchema[],
 ): SqlColumnType {
+  if (window.name === "BOOL_AND" || window.name === "BOOL_OR") return "boolean";
   const carries =
     window.name === "MIN" ||
     window.name === "MAX" ||
@@ -1409,6 +1410,8 @@ const aggregateNames = new Set<AggregateName>([
   "AVG",
   "MIN",
   "MAX",
+  "BOOL_AND",
+  "BOOL_OR",
   "JSON_ARRAYAGG",
   "STRING_AGG",
   "PERCENTILE_CONT",
@@ -1917,8 +1920,9 @@ function compileQueryInternal(
   if (text.length === 0) throw new SqlCompileError("Enter a SELECT query", offset, 0);
   let parser: Parser | undefined;
   let plan: CompiledQuery;
+  let tokens: Token[];
   try {
-    const tokens = tokenize(text);
+    tokens = tokenize(text);
     rejectSemicolons(tokens);
     parser = new Parser(tokens, recordDeclaredTypes ? text : "", false, legacy);
     plan = parser.parse(text);
@@ -1950,7 +1954,12 @@ function compileQueryInternal(
     // errors locate on the statement like any other compile failure.
     throwLocated(error, offset, { start: 0, end: text.length });
   }
-  if (parser.parameterCount > 0) compiled.parameterCount = parser.parameterCount;
+  if (parser.parameterCount > 0) {
+    compiled.parameterCount = parser.parameterCount;
+    if (recordDeclaredTypes) {
+      rememberNamedPlaceholders(compiled, namedPlaceholdersFromTokens(tokens));
+    }
+  }
   // The ORDER-BY-expression desugar wraps the parsed block in a projection, and execution paths
   // run that inner block on its own. The flags have to travel with it, or CURRENT_TIMESTAMP in a
   // WHERE clause would reach the executor unresolved whenever the query sorts by a hidden column.
@@ -2934,13 +2943,23 @@ function compileStatementInternal(
     if (keyword === "MERGE") {
       parser = new Parser(tokens, text, false, legacy);
       const statement = parser.parseMerge();
-      if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
+      if (parser.parameterCount > 0) {
+        statement.parameterCount = parser.parameterCount;
+        if (recordDeclaredTypes) {
+          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
+        }
+      }
       return statement;
     }
     if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE") {
       parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseMutation(keyword);
-      if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
+      if (parser.parameterCount > 0) {
+        statement.parameterCount = parser.parameterCount;
+        if (recordDeclaredTypes) {
+          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
+        }
+      }
       return statement;
     }
     if (keyword === "CREATE") {
@@ -3009,7 +3028,12 @@ function compileStatementInternal(
         return parser.parseCreateIndex();
       }
       const statement = parser.parseCreateTable();
-      if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
+      if (parser.parameterCount > 0) {
+        statement.parameterCount = parser.parameterCount;
+        if (recordDeclaredTypes) {
+          rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
+        }
+      }
       return statement;
     }
     if (keyword === "ALTER") {
@@ -3055,7 +3079,12 @@ function compileStatementInternal(
       parser = new Parser(tokens, "", false, legacy);
       const statement = parser.parseStatementWithCtes();
       if (statement !== undefined) {
-        if (parser.parameterCount > 0) statement.parameterCount = parser.parameterCount;
+        if (parser.parameterCount > 0) {
+          statement.parameterCount = parser.parameterCount;
+          if (recordDeclaredTypes) {
+            rememberNamedPlaceholders(statement, namedPlaceholdersFromTokens(tokens));
+          }
+        }
         return statement;
       }
       // Plain WITH ... SELECT: fall through to the ordinary query route below.
@@ -3656,9 +3685,27 @@ function bindBlock(block: CompiledQuery, values: readonly QueryParameter[]): voi
  * plan is not expected to hold — a typed array, a Map, a class instance — falls back to
  * structuredClone for that value, so the copy is exact whatever arrives.
  */
+/** Hard AST node ceiling for `clonePlanTree` so nested CTE self-joins cannot blow up O(2^k). */
+const MAX_CLONED_AST_NODES = 100_000;
+
+interface CloneBudget {
+  remaining: number;
+  position?: number;
+  length?: number;
+}
+
 export function clonePlanTree<T>(value: T): T {
   planCloneStats.clones += 1;
-  return cloneTreeValue(value) as T;
+  return cloneTreeValue(value, new Map<object, unknown>(), {
+    remaining: MAX_CLONED_AST_NODES,
+  }) as T;
+}
+
+function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
+  planCloneStats.clones += 1;
+  budget.position = position;
+  budget.length = length;
+  return cloneTreeValue(value, new Map<object, unknown>(), budget) as T;
 }
 
 /** A whole-plan pass copy (the pass returns it in place of its input). Metered at its own size. */
@@ -3695,6 +3742,15 @@ export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[
   return discardedExistsByBlock.get(owner) ?? [];
 }
 
+/** Replaces the recorded discarded EXISTS blocks on `owner` (e.g. after front-end preparation). */
+export function replaceDiscardedExists(
+  owner: CompiledQuery,
+  blocks: readonly CompiledQuery[],
+): void {
+  if (blocks.length === 0) discardedExistsByBlock.delete(owner);
+  else discardedExistsByBlock.set(owner, [...blocks]);
+}
+
 function copyDiscardedExists(source: object, target: object): void {
   const list = discardedExistsByBlock.get(source);
   if (list !== undefined) discardedExistsByBlock.set(target, [...list]);
@@ -3712,10 +3768,15 @@ export function decorrelatedOriginOf(expr: object): Expression | undefined {
   return decorrelatedOriginByExpr.get(expr);
 }
 
-function copyDecorrelatedOrigin(source: object, target: object, memo: Map<object, unknown>): void {
+function copyDecorrelatedOrigin(
+  source: object,
+  target: object,
+  memo: Map<object, unknown>,
+  budget?: CloneBudget,
+): void {
   const origin = decorrelatedOriginByExpr.get(source);
   if (origin !== undefined) {
-    decorrelatedOriginByExpr.set(target, cloneTreeValue(origin, memo) as Expression);
+    decorrelatedOriginByExpr.set(target, cloneTreeValue(origin, memo, budget) as Expression);
   }
 }
 
@@ -3994,10 +4055,21 @@ function copyLoweredStructured<T>(value: T): T {
 /** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
 export const planCloneStats = { clones: 0 };
 
-function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unknown {
+function cloneTreeValue(
+  value: unknown,
+  memo = new Map<object, unknown>(),
+  budget?: CloneBudget,
+): unknown {
   if (typeof value !== "object" || value === null) return value;
   const existing = memo.get(value);
   if (existing !== undefined) return existing;
+  if (budget !== undefined && (budget.remaining -= 1) < 0) {
+    throw new SqlCompileError(
+      `SQL plan exceeds maximum AST size (${String(MAX_CLONED_AST_NODES)} nodes)`,
+      budget.position ?? 0,
+      budget.length ?? 0,
+    );
+  }
   if (value instanceof Date) {
     chargeNode(value);
     const copy = copyDate(value);
@@ -4013,7 +4085,7 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
     const copy = new Array<unknown>(value.length);
     memo.set(value, copy);
     for (let index = 0; index < value.length; index += 1)
-      copy[index] = cloneTreeValue(value[index], memo);
+      copy[index] = cloneTreeValue(value[index], memo, budget);
     return copy;
   }
   const prototype = Object.getPrototypeOf(value) as unknown;
@@ -4027,15 +4099,16 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
   const copy: Record<string, unknown> = {};
   memo.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo);
+    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo, budget);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
   if (recordDeclaredTypes) {
     copyCatalogDeclarations(value, copy);
     copyDiscardedExists(value, copy);
-    copyDecorrelatedOrigin(value, copy, memo);
+    copyDecorrelatedOrigin(value, copy, memo, budget);
     copyExplicitSourceAlias(value, copy);
+    copyNamedPlaceholders(value, copy);
     if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
   }
   if (c11NumericCasts.has(value)) c11NumericCasts.add(copy);
@@ -4048,7 +4121,11 @@ function cloneTreeValue(value: unknown, memo = new Map<object, unknown>()): unkn
   copyLateralColumnAliases(value, copy);
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
-  mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression, memo) as Expression);
+  mapWindowInputs(
+    value,
+    copy,
+    (expression) => cloneTreeValue(expression, memo, budget) as Expression,
+  );
   copySeriesArgumentCount(value, copy);
   copyIntervalArithmeticSource(value, copy);
   return copy;
@@ -4621,7 +4698,14 @@ export function inferBlockSchema(
     ) {
       return "string";
     }
-    if (expression.name === "JSON_EXISTS" || expression.name === "IS_JSON") return "boolean";
+    if (
+      expression.name === "JSON_EXISTS" ||
+      expression.name === "IS_JSON" ||
+      expression.name === "BOOL_AND" ||
+      expression.name === "BOOL_OR"
+    ) {
+      return "boolean";
+    }
     const simple = simpleScalarFunctions.get(expression.name);
     if (simple !== undefined) {
       if (simple.returns === "argument") {
@@ -11276,6 +11360,22 @@ class Parser {
   #recursiveCandidate: { name: string; reference: string } | undefined;
   #hasInvalidNumericTarget = false;
   #declarationScopes?: Map<object, readonly CompiledQuery[]>;
+  #expressionDepth = 0;
+  readonly #cteCloneBudget: CloneBudget = { remaining: MAX_CLONED_AST_NODES };
+
+  #checkExpressionDepth(
+    token: Token,
+    depth = this.#expressionDepth,
+    limit = MAX_SQL_NESTING_DEPTH,
+  ): void {
+    if (depth > limit) {
+      throw new SqlCompileError(
+        `SQL nesting cannot exceed ${String(limit)} levels`,
+        token.start,
+        Math.max(1, token.end - token.start),
+      );
+    }
+  }
 
   constructor(
     private readonly tokens: Token[],
@@ -14614,7 +14714,12 @@ class Parser {
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
       this.rowLocking = strongestRowLock([this.rowLocking, cte.rowLocking]);
-      const source = clonePlanTree(cte);
+      const source = clonePlanTreeBudgeted(
+        cte,
+        this.#cteCloneBudget,
+        tableToken.start,
+        Math.max(1, tableToken.end - tableToken.start),
+      );
       this.#cteReferences.add(source);
       if (this.#peek().text === "(") {
         this.#expectPunctuation("(");
@@ -14635,7 +14740,12 @@ class Parser {
       const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
-        recursive: clonePlanTree(recursive),
+        recursive: clonePlanTreeBudgeted(
+          recursive,
+          this.#cteCloneBudget,
+          tableToken.start,
+          Math.max(1, tableToken.end - tableToken.start),
+        ),
       };
       if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
       return recSource;
@@ -14714,8 +14824,15 @@ class Parser {
 
   #notExpression(): Expression {
     if (this.#isKeyword("NOT")) {
+      const token = this.#peek();
       this.#keyword("NOT");
-      return { kind: "not", operand: this.#notExpression() };
+      this.#expressionDepth += 1;
+      try {
+        this.#checkExpressionDepth(token);
+        return { kind: "not", operand: this.#notExpression() };
+      } finally {
+        this.#expressionDepth -= 1;
+      }
     }
     return this.#comparisonExpression();
   }
@@ -15135,7 +15252,8 @@ class Parser {
         };
         continue;
       }
-      const operator = this.#peek().text;
+      const opToken = this.#peek();
+      const operator = opToken.text;
       // A bracket after a complete expression is PostgreSQL's array subscript, which has no
       // other reading in this grammar — name the missing feature instead of "Expected eof".
       if (operator === "[") {
@@ -15335,19 +15453,31 @@ class Parser {
     }
     if (token.kind === "operator" && token.text === "-") {
       this.#index += 1;
-      return {
-        kind: "binary",
-        operator: "*",
-        left: { kind: "literal", value: -1 },
-        // In PostgreSQL a postfix `::` (and a subscript) binds tighter than unary minus:
-        // `-'1.5'::numeric` is -('1.5'::numeric). next/ reads it so; 0.x keeps (-x)::t.
-        right: recordDeclaredTypes ? this.#additive(30) : this.#primary(),
-      };
+      this.#expressionDepth += 1;
+      try {
+        this.#checkExpressionDepth(token);
+        return {
+          kind: "binary",
+          operator: "*",
+          left: { kind: "literal", value: -1 },
+          // In PostgreSQL a postfix `::` (and a subscript) binds tighter than unary minus:
+          // `-'1.5'::numeric` is -('1.5'::numeric). next/ reads it so; 0.x keeps (-x)::t.
+          right: recordDeclaredTypes ? this.#additive(30) : this.#primary(),
+        };
+      } finally {
+        this.#expressionDepth -= 1;
+      }
     }
     if (token.kind === "operator" && token.text === "+") {
       // Unary plus is the identity the standard allows in front of any numeric operand.
       this.#index += 1;
-      return this.#primary();
+      this.#expressionDepth += 1;
+      try {
+        this.#checkExpressionDepth(token);
+        return this.#primary();
+      } finally {
+        this.#expressionDepth -= 1;
+      }
     }
     if (token.kind === "operator" && token.text === "*" && !this.parsingTypeModifiers) {
       this.#index += 1;
@@ -15445,27 +15575,33 @@ class Parser {
       return { kind: "literal", value: null };
     }
     if (upper === "CASE") {
-      let operand: Expression | undefined;
-      if (!this.#isKeyword("WHEN")) operand = this.#expression();
-      const branches: Array<{ when: Expression; then: Expression }> = [];
-      while (this.#isKeyword("WHEN")) {
-        this.#keyword("WHEN");
-        let when = this.#expression();
-        // The simple form CASE x WHEN v desugars to searched equality comparisons.
-        if (operand !== undefined) {
-          when = { kind: "condition", operator: "=", left: copyLowered(operand), right: when };
+      this.#expressionDepth += 1;
+      try {
+        this.#checkExpressionDepth(token);
+        let operand: Expression | undefined;
+        if (!this.#isKeyword("WHEN")) operand = this.#expression();
+        const branches: Array<{ when: Expression; then: Expression }> = [];
+        while (this.#isKeyword("WHEN")) {
+          this.#keyword("WHEN");
+          let when = this.#expression();
+          // The simple form CASE x WHEN v desugars to searched equality comparisons.
+          if (operand !== undefined) {
+            when = { kind: "condition", operator: "=", left: copyLowered(operand), right: when };
+          }
+          this.#keyword("THEN");
+          branches.push({ when, then: this.#expression() });
         }
-        this.#keyword("THEN");
-        branches.push({ when, then: this.#expression() });
+        if (branches.length === 0) throw new TypeError("CASE requires at least one WHEN branch");
+        let otherwise: Expression | undefined;
+        if (this.#isKeyword("ELSE")) {
+          this.#keyword("ELSE");
+          otherwise = this.#expression();
+        }
+        this.#keyword("END");
+        return { kind: "case", branches, ...(otherwise === undefined ? {} : { otherwise }) };
+      } finally {
+        this.#expressionDepth -= 1;
       }
-      if (branches.length === 0) throw new TypeError("CASE requires at least one WHEN branch");
-      let otherwise: Expression | undefined;
-      if (this.#isKeyword("ELSE")) {
-        this.#keyword("ELSE");
-        otherwise = this.#expression();
-      }
-      this.#keyword("END");
-      return { kind: "case", branches, ...(otherwise === undefined ? {} : { otherwise }) };
     }
     if (upper === "EXISTS" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
@@ -15913,12 +16049,16 @@ class Parser {
         return this.#orderedSetAggregate(upper);
       }
       if (statisticalAggregates.has(upper)) return this.#statisticalAggregate(upper);
-      if (upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR") {
+      if (
+        !recordDeclaredTypes &&
+        (upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR")
+      ) {
         return this.#booleanAggregate(upper);
       }
       // SUBSTRING/CEILING/CHAR_LENGTH are standard spellings; SUBSTR/CEIL/LENGTH are the
       // canonical plan names. ANY_VALUE picks an implementation-dependent row of the group
-      // (T626); MIN is one such choice and reuses its accumulator exactly.
+      // (T626); MIN is one such choice and reuses its accumulator exactly. EVERY is SQL's
+      // synonym for BOOL_AND; next/ lowers BOOL_AND/BOOL_OR directly to its BoolAccumulator.
       const nativeJsonAggregate =
         recordDeclaredTypes &&
         /^JSONB?_(?:AGG(?:_STRICT)?|OBJECT_AGG(?:_UNIQUE)?(?:_STRICT)?)$/u.test(upper);
@@ -15928,7 +16068,9 @@ class Parser {
           ? "JSON_ARRAYAGG"
           : upper === "ANY_VALUE"
             ? "MIN"
-            : (functionSpellings.get(upper) ?? upper)
+            : upper === "EVERY"
+              ? "BOOL_AND"
+              : (functionSpellings.get(upper) ?? upper)
       ) as AggregateName | ScalarFunctionName;
       if (
         name === "MINNOW_TUPLE_KEY" ||
@@ -16370,6 +16512,11 @@ class Parser {
       name: fn,
       arguments: [copyLowered(operand)],
     });
+    const sampleForm = name !== "VAR_POP" && name !== "STDDEV_POP";
+    if (recordDeclaredTypes) {
+      const spread = this.#nativeVariance(argument, aggregate, sampleForm);
+      return name.startsWith("VAR") ? spread : { kind: "call", name: "SQRT", arguments: [spread] };
+    }
     const squares = aggregate("SUM", {
       kind: "binary",
       operator: "*",
@@ -16404,8 +16551,7 @@ class Parser {
       },
     };
     // Bare VARIANCE and STDDEV are the sample forms, as in PostgreSQL.
-    const sample = name !== "VAR_POP" && name !== "STDDEV_POP";
-    const divisor: Expression = sample
+    const divisor: Expression = sampleForm
       ? {
           kind: "binary",
           operator: "-",
@@ -16419,8 +16565,73 @@ class Parser {
   }
 
   /**
-   * EVERY/BOOL_AND and BOOL_OR over a boolean argument: the extremes of the argument read as
-   * 0 or 1 answer both, so they reuse MIN and MAX rather than adding an accumulator.
+   * next/'s variance, as PostgreSQL's numeric_stddev_internal computes it:
+   * (n·sum(x²) − sum(x)²) / (n·(n − 1)), or n² for the population form. Too few values (one for
+   * the sample form) are NULL, not a division by zero, and a spread that rounds to zero or below
+   * is 0, so SQRT never meets a negative. Every product goes through a NUMERIC factor: integer
+   * arguments multiply without int4/int8 overflow, and float arguments stay double precision.
+   */
+  #nativeVariance(
+    argument: Expression,
+    aggregate: (fn: AggregateName, operand: Expression) => Expression,
+    sample: boolean,
+  ): Expression {
+    const binary = (
+      operator: "*" | "-" | "/",
+      left: Expression,
+      right: Expression,
+    ): Expression => ({
+      kind: "binary",
+      operator,
+      left: copyLowered(left),
+      right: copyLowered(right),
+    });
+    const numeric = (operand: Expression): Expression =>
+      binary("*", operand, { kind: "literal", value: 1, decimal: true });
+    const integer = (value: number): Expression => ({ kind: "literal", value });
+    const count = aggregate("COUNT", argument);
+    const total = aggregate("SUM", argument);
+    const squares = aggregate("SUM", binary("*", numeric(argument), argument));
+    const spread = binary(
+      "-",
+      binary("*", numeric(count), squares),
+      binary("*", numeric(total), total),
+    );
+    const divisor = binary("*", numeric(count), sample ? binary("-", count, integer(1)) : count);
+    return {
+      kind: "case",
+      branches: [
+        {
+          when: {
+            kind: "condition",
+            operator: ">",
+            left: copyLowered(count),
+            right: integer(sample ? 1 : 0),
+          },
+          then: {
+            kind: "case",
+            branches: [
+              {
+                when: {
+                  kind: "condition",
+                  operator: ">",
+                  left: copyLowered(spread),
+                  right: integer(0),
+                },
+                then: binary("/", spread, divisor),
+              },
+            ],
+            otherwise: integer(0),
+          },
+        },
+      ],
+    };
+  }
+
+  /**
+   * EVERY/BOOL_AND and BOOL_OR over a boolean argument: map true -> 1, false -> 0, and leave
+   * NULL as NULL (no ELSE branch), so MIN and MAX skip NULLs and return NULL for all-NULL or
+   * empty groups, matching PostgreSQL's three-valued boolean aggregate semantics.
    */
   #booleanAggregate(name: string): Expression {
     const argument = this.#expression();
@@ -16428,10 +16639,21 @@ class Parser {
     if (hasAggregate(argument)) {
       throw new TypeError(`${name} cannot take another aggregate as its argument`);
     }
+    // Evaluate `argument` exactly once (preserving volatile arguments such as `random() > 0.5`),
+    // enforce boolean typing via `argument AND true`, and cast to integer (`true -> 1`,
+    // `false -> 0`, `NULL -> NULL`) so MIN/MAX skip NULLs and return NULL for all-NULL groups.
     const indicator: Expression = {
-      kind: "case",
-      branches: [{ when: argument, then: { kind: "literal", value: 1 } }],
-      otherwise: { kind: "literal", value: 0 },
+      kind: "call",
+      name: "CAST",
+      arguments: [
+        {
+          kind: "logical",
+          operator: "and",
+          left: argument,
+          right: { kind: "literal", value: true },
+        },
+        { kind: "literal", value: "number-integer", declaredTypeName: "integer" },
+      ],
     };
     return {
       kind: "condition",
@@ -19140,6 +19362,15 @@ export function planHasNaturalJoins(plan: CompiledQuery): boolean {
   forEachNestedBlock(plan, (inner) => {
     nested ||= planHasNaturalJoins(inner);
   });
+  const inspect = (expression: Expression): void => {
+    if (nested) return;
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      nested = planHasNaturalJoins(expression.block);
+      return;
+    }
+    childExpressions(expression).forEach(inspect);
+  };
+  forEachBlockExpression(plan, inspect);
   return nested;
 }
 
@@ -19155,6 +19386,14 @@ export function expandNaturalJoins(
   if (!planHasNaturalJoins(plan)) return plan;
   const expandBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, expandBlock);
+    const expandNested = (expression: Expression): void => {
+      if (expression.kind === "subquery" || expression.kind === "exists") {
+        expandBlock(expression.block);
+        return;
+      }
+      childExpressions(expression).forEach(expandNested);
+    };
+    forEachBlockExpression(block, expandNested);
     const sources = [block.base, ...block.joins];
     block.joins.forEach((join, index) => {
       if (join.natural !== true) return;
@@ -20427,7 +20666,12 @@ function mergedWildcardColumns(
       leftSet === null
         ? windowCols
         : windowCols.filter((col) => col.qualifier !== undefined && leftSet.has(col.qualifier));
-    const merged = names.flatMap((name): WildcardCol[] => {
+    // USING lists its columns in the written order; NATURAL in the left side's (PostgreSQL 7.2.1).
+    const ordered =
+      join.using === undefined
+        ? [...new Set(leftPart.map((column) => column.name))].filter((name) => names.includes(name))
+        : names;
+    const merged = ordered.flatMap((name): WildcardCol[] => {
       const column = leftPart.find((candidate) => candidate.name === name);
       if (column === undefined) return [];
       if (hasFull) {
@@ -20853,19 +21097,58 @@ function validNumericLiteral(text: string, radix: number): boolean {
   return new RegExp(pattern).test(text);
 }
 
-/**
- * The `$n` placeholders a statement's text names, as 0-based indexes; null for `?` placeholders,
- * which are numbered in order and so leave no gap.
- */
-export function namedPlaceholders(sql: string): ReadonlySet<number> | null {
+const parsedNamedPlaceholderMap = new WeakMap<object, ReadonlySet<number> | null>();
+
+function rememberNamedPlaceholders(target: object, named: ReadonlySet<number> | null): void {
+  parsedNamedPlaceholderMap.set(target, named);
+}
+
+function copyNamedPlaceholders(source: object, target: object): void {
+  if (parsedNamedPlaceholderMap.has(source)) {
+    parsedNamedPlaceholderMap.set(target, parsedNamedPlaceholderMap.get(source) ?? null);
+  }
+}
+
+/** Named `$n` placeholders recorded during parsing, or undefined when not captured on `target`. */
+export function parsedNamedPlaceholders(target: object): ReadonlySet<number> | null | undefined {
+  return parsedNamedPlaceholderMap.get(target);
+}
+
+function namedPlaceholdersFromTokens(tokens: readonly Token[]): ReadonlySet<number> | null {
   const named = new Set<number>();
-  for (const token of tokenize(sql)) {
+  for (const token of tokens) {
     if (token.kind !== "parameter") continue;
     if (token.text === "") return null;
     named.add(Number(token.text) - 1);
   }
   return named;
 }
+
+/**
+ * The `$n` placeholders a statement's text names, as 0-based indexes; null for `?` placeholders,
+ * which are numbered in order and so leave no gap.
+ */
+export function namedPlaceholders(sql: string): ReadonlySet<number> | null {
+  return namedPlaceholdersFromTokens(tokenize(sql));
+}
+
+const ESCAPE_STRING_SIMPLE: ReadonlyMap<string, string> = new Map([
+  ["n", "\n"],
+  ["t", "\t"],
+  ["r", "\r"],
+  ["b", "\b"],
+  ["f", "\f"],
+]);
+
+const isAsciiSpace = (c: number): boolean =>
+  c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+const isIdentStart = (c: number): boolean =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isIdentPart = (c: number): boolean =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+const isHexDigitOrUnderscore = (c: number): boolean =>
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c === 95;
 
 function tokenize(sql: string): Token[] {
   // next/ refuses NUL anywhere in a statement, a quoted identifier too, as PostgreSQL has no text
@@ -20874,8 +21157,10 @@ function tokenize(sql: string): Token[] {
     const nul = sql.indexOf(NUL);
     if (nul >= 0) throw new SqlCompileError("Unsupported SQL character: U+0000", nul, 1);
   }
+  const len = sql.length;
   const tokens: Token[] = [];
   let nestingDepth = 0;
+  let hasUnicodeStrings = false;
   const push = (token: Token): void => {
     if (tokens.length >= MAX_SQL_TOKENS) {
       throw new SqlCompileError(
@@ -20901,13 +21186,18 @@ function tokenize(sql: string): Token[] {
     tokens.push(token);
   };
   let index = 0;
-  while (index < sql.length) {
-    const character = sql[index] ?? "";
-    if (/\s/.test(character)) {
+  while (index < len) {
+    const code = sql.charCodeAt(index);
+    if (isAsciiSpace(code)) {
+      index += 1;
+      while (index < len && isAsciiSpace(sql.charCodeAt(index))) index += 1;
+      continue;
+    }
+    if (code >= 128 && /\s/.test(sql[index] ?? "")) {
       index += 1;
       continue;
     }
-    if ((character === "E" || character === "e") && sql[index + 1] === "'") {
+    if ((code === 69 || code === 101) && sql.charCodeAt(index + 1) === 39) {
       // E'…': a string with C-style backslash escapes.
       const start = index;
       if (declaredTypesActive()) {
@@ -20915,7 +21205,7 @@ function tokenize(sql: string): Token[] {
           sql,
           start,
           index + 1,
-          () => new SqlCompileError("Unterminated string literal", start, sql.length - start),
+          () => new SqlCompileError("Unterminated string literal", start, len - start),
         );
         push({ kind: "string", text: scanned.value, start, end: scanned.end });
         index = scanned.end;
@@ -20924,9 +21214,9 @@ function tokenize(sql: string): Token[] {
       index += 2;
       let value = "";
       let closed = false;
-      while (index < sql.length) {
+      while (index < len) {
         const current = sql[index] ?? "";
-        if (current === "'" && sql[index + 1] === "'") {
+        if (current === "'" && sql.charCodeAt(index + 1) === 39) {
           value += "'";
           index += 2;
         } else if (current === "'") {
@@ -20935,14 +21225,7 @@ function tokenize(sql: string): Token[] {
           break;
         } else if (current === "\\") {
           const next = sql[index + 1] ?? "";
-          const simple = new Map([
-            ["n", "\n"],
-            ["t", "\t"],
-            ["r", "\r"],
-            ["b", "\b"],
-            ["f", "\f"],
-          ]);
-          const escaped = simple.get(next);
+          const escaped = ESCAPE_STRING_SIMPLE.get(next);
           if (escaped !== undefined) {
             value += escaped;
             index += 2;
@@ -20967,15 +21250,15 @@ function tokenize(sql: string): Token[] {
         }
       }
       if (!closed) {
-        throw new SqlCompileError("Unterminated string literal", start, sql.length - start);
+        throw new SqlCompileError("Unterminated string literal", start, len - start);
       }
       push({ kind: "string", text: value, start, end: index });
       continue;
     }
     if (
-      (character === "U" || character === "u") &&
-      sql[index + 1] === "&" &&
-      sql[index + 2] === "'" &&
+      (code === 85 || code === 117) &&
+      sql.charCodeAt(index + 1) === 38 &&
+      sql.charCodeAt(index + 2) === 39 &&
       declaredTypesActive()
     ) {
       // U&'…': a string with Unicode escapes, decoded once its UESCAPE clause, if any, is read.
@@ -20983,10 +21266,10 @@ function tokenize(sql: string): Token[] {
       index += 3;
       let raw = "";
       for (;;) {
-        if (index >= sql.length)
-          throw new SqlCompileError("Unterminated string literal", start, sql.length - start);
-        if (sql[index] !== "'") raw += sql[index++] ?? "";
-        else if (sql[index + 1] === "'") {
+        if (index >= len)
+          throw new SqlCompileError("Unterminated string literal", start, len - start);
+        if (sql.charCodeAt(index) !== 39) raw += sql[index++] ?? "";
+        else if (sql.charCodeAt(index + 1) === 39) {
           raw += "'";
           index += 2;
         } else {
@@ -20997,26 +21280,37 @@ function tokenize(sql: string): Token[] {
         }
       }
       index += 1;
+      hasUnicodeStrings = true;
       push({ kind: "string", text: raw, unicode: true, start, end: index });
       continue;
     }
-    if (/[A-Za-z_]/.test(character)) {
+    if (isIdentStart(code)) {
       const start = index++;
-      while (index < sql.length && /[A-Za-z0-9_]/.test(sql[index] ?? "")) index += 1;
+      while (index < len && isIdentPart(sql.charCodeAt(index))) index += 1;
       push({ kind: "identifier", text: sql.slice(start, index), start, end: index });
       continue;
     }
-    if (/\d/.test(character) || (character === "." && /\d/.test(sql[index + 1] ?? ""))) {
+    if (isDigit(code) || (code === 46 && isDigit(sql.charCodeAt(index + 1)))) {
       const start = index;
       // T661: 0x/0o/0b integers. The radix prefix is checked before the decimal scan, which
       // would otherwise stop at the letter and leave `x1F` looking like an identifier.
-      const radix = { x: 16, o: 8, b: 2 }[(sql[index + 1] ?? "").toLowerCase()];
-      if (character === "0" && radix !== undefined) {
+      const nextCode = sql.charCodeAt(index + 1);
+      const radix =
+        code === 48
+          ? nextCode === 120 || nextCode === 88
+            ? 16
+            : nextCode === 111 || nextCode === 79
+              ? 8
+              : nextCode === 98 || nextCode === 66
+                ? 2
+                : undefined
+          : undefined;
+      if (radix !== undefined) {
         index += 2;
-        while (index < sql.length && /[0-9a-fA-F_]/.test(sql[index] ?? "")) index += 1;
+        while (index < len && isHexDigitOrUnderscore(sql.charCodeAt(index))) index += 1;
         const spelled = sql.slice(start, index);
         const digits = sql.slice(
-          start + (recordDeclaredTypes && sql[start + 2] === "_" ? 3 : 2),
+          start + (recordDeclaredTypes && sql.charCodeAt(start + 2) === 95 ? 3 : 2),
           index,
         );
         const value = Number.parseInt(digits.replaceAll("_", ""), radix);
@@ -21037,35 +21331,68 @@ function tokenize(sql: string): Token[] {
         });
         continue;
       }
+      let hasDot = code === 46;
+      let hasUnderscore = false;
+      let hasExp = false;
       index += 1;
       // T662: underscores may separate digits.
-      while (index < sql.length && /[\d._]/.test(sql[index] ?? "")) index += 1;
+      while (index < len) {
+        const c = sql.charCodeAt(index);
+        if (isDigit(c)) {
+          index += 1;
+        } else if (c === 46) {
+          hasDot = true;
+          index += 1;
+        } else if (c === 95) {
+          hasUnderscore = true;
+          index += 1;
+        } else {
+          break;
+        }
+      }
       // Scientific notation: an exponent marker joins the token only when digits follow, so
       // `1e2` is the numeric constant 100 while `SELECT 1 e` still reads `e` as an alias.
-      if (/[eE]/.test(sql[index] ?? "")) {
-        const signed = /[+-]/.test(sql[index + 1] ?? "") ? 1 : 0;
-        if (/\d/.test(sql[index + 1 + signed] ?? "")) {
+      const expCode = sql.charCodeAt(index);
+      if (expCode === 101 || expCode === 69) {
+        const signCode = sql.charCodeAt(index + 1);
+        const signed = signCode === 43 || signCode === 45 ? 1 : 0;
+        if (isDigit(sql.charCodeAt(index + 1 + signed))) {
+          hasExp = true;
           index += 2 + signed;
-          const digit = recordDeclaredTypes ? /[\d_]/ : /\d/;
-          while (index < sql.length && digit.test(sql[index] ?? "")) index += 1;
+          while (index < len) {
+            const c = sql.charCodeAt(index);
+            if (isDigit(c)) {
+              index += 1;
+            } else if (recordDeclaredTypes && c === 95) {
+              hasUnderscore = true;
+              index += 1;
+            } else {
+              break;
+            }
+          }
         }
+      }
+      const spelled = sql.slice(start, index);
+      // Fast path for plain ASCII integer literals (no `.`, `_`, or exponent).
+      if (!hasDot && !hasUnderscore && !hasExp) {
+        push({ kind: "number", text: spelled, start, end: index });
+        continue;
       }
       // `.5` is 0.5. The 0.x engine reads `5.` as 5.0. next/ reads it as PostgreSQL's
       // numeric_in does: a point with no digits after it adds no fraction digit (`5.` is 5,
       // `5.e1` is 50, `1_000.` is 1000), and the constant stays numeric (`5e0`). Every literal
       // takes this path, so one pattern test finds the trailing point for both engines.
-      const spelled = sql.slice(start, index);
       let text = spelled;
-      if (spelled.startsWith(".")) text = `0${spelled}`;
+      if (code === 46) text = `0${spelled}`;
       else if (/^\d[\d_]*\.(?:[eE][+-]?\d[\d_]*)?$/.test(spelled)) {
         const point = spelled.indexOf(".");
         if (recordDeclaredTypes)
           text = `${spelled.slice(0, point)}e${point + 1 === spelled.length ? "0" : spelled.slice(point + 2)}`;
-        else if (!spelled.includes("_")) text = spelled.replace(".", ".0");
+        else if (!hasUnderscore) text = spelled.replace(".", ".0");
       }
       if (!validNumericLiteral(text, 10))
         throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
-      text = text.replaceAll("_", "");
+      if (hasUnderscore) text = text.replaceAll("_", "");
       push({
         kind: "number",
         text,
@@ -21075,15 +21402,27 @@ function tokenize(sql: string): Token[] {
       });
       continue;
     }
-    if (character === "'") {
+    if (code === 39) {
       const start = index++;
-      let value = "";
+      const firstQuote = sql.indexOf("'", index);
+      if (firstQuote === -1)
+        throw new SqlCompileError("Unterminated string literal", start, len - start);
+      if (
+        sql.charCodeAt(firstQuote + 1) !== 39 &&
+        (!declaredTypesActive() || quoteContinuation(sql, firstQuote + 1) < 0)
+      ) {
+        index = firstQuote + 1;
+        push({ kind: "string", text: sql.slice(start + 1, firstQuote), start, end: index });
+        continue;
+      }
+      let value = sql.slice(start + 1, firstQuote);
+      index = firstQuote;
       let closed = false;
-      while (index < sql.length) {
-        if (sql[index] === "'" && sql[index + 1] === "'") {
+      while (index < len) {
+        if (sql.charCodeAt(index) === 39 && sql.charCodeAt(index + 1) === 39) {
           value += "'";
           index += 2;
-        } else if (sql[index] === "'") {
+        } else if (sql.charCodeAt(index) === 39) {
           // next/ joins constants continued across a newline, as PostgreSQL does; 0.x does not.
           const continued = declaredTypesActive() ? quoteContinuation(sql, index + 1) : -1;
           if (continued >= 0) {
@@ -21093,29 +21432,57 @@ function tokenize(sql: string): Token[] {
           index += 1;
           closed = true;
           break;
-        } else value += sql[index++] ?? "";
+        } else {
+          const nextQuote = sql.indexOf("'", index);
+          if (nextQuote === -1) break;
+          value += sql.slice(index, nextQuote);
+          index = nextQuote;
+        }
       }
-      if (!closed)
-        throw new SqlCompileError("Unterminated string literal", start, sql.length - start);
+      if (!closed) throw new SqlCompileError("Unterminated string literal", start, len - start);
       push({ kind: "string", text: value, start, end: index });
       continue;
     }
-    if (character === '"') {
+    if (code === 34) {
       const start = index++;
-      let value = "";
+      const firstQuote = sql.indexOf('"', index);
+      if (firstQuote === -1) {
+        throw new SqlCompileError("Unterminated quoted identifier", start, len - start);
+      }
+      if (sql.charCodeAt(firstQuote + 1) !== 34) {
+        index = firstQuote + 1;
+        if (firstQuote === start + 1) {
+          throw new SqlCompileError("Quoted identifiers cannot be empty", start, index - start);
+        }
+        push({
+          kind: "identifier",
+          text: sql.slice(start + 1, firstQuote),
+          quoted: true,
+          start,
+          end: index,
+        });
+        continue;
+      }
+      let value = sql.slice(start + 1, firstQuote);
+      index = firstQuote;
       let closed = false;
-      while (index < sql.length) {
-        if (sql[index] === '"' && sql[index + 1] === '"') {
+      while (index < len) {
+        if (sql.charCodeAt(index) === 34 && sql.charCodeAt(index + 1) === 34) {
           value += '"';
           index += 2;
-        } else if (sql[index] === '"') {
+        } else if (sql.charCodeAt(index) === 34) {
           index += 1;
           closed = true;
           break;
-        } else value += sql[index++] ?? "";
+        } else {
+          const nextQuote = sql.indexOf('"', index);
+          if (nextQuote === -1) break;
+          value += sql.slice(index, nextQuote);
+          index = nextQuote;
+        }
       }
       if (!closed) {
-        throw new SqlCompileError("Unterminated quoted identifier", start, sql.length - start);
+        throw new SqlCompileError("Unterminated quoted identifier", start, len - start);
       }
       if (value.length === 0) {
         throw new SqlCompileError("Quoted identifiers cannot be empty", start, index - start);
@@ -21123,132 +21490,249 @@ function tokenize(sql: string): Token[] {
       push({ kind: "identifier", text: value, quoted: true, start, end: index });
       continue;
     }
-    if (character === "?") {
+    if (code === 63) {
       push({ kind: "parameter", text: "", start: index, end: index + 1 });
       index += 1;
       continue;
     }
-    if (character === "$") {
+    if (code === 36) {
       const start = index++;
+      const next = sql.charCodeAt(index);
+      if (isDigit(next)) {
+        index += 1;
+        while (index < len && isDigit(sql.charCodeAt(index))) index += 1;
+        push({ kind: "parameter", text: sql.slice(start + 1, index), start, end: index });
+        continue;
+      }
       // $tag$ … $tag$: a dollar-quoted string, whose body is taken verbatim.
-      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(start));
-      if (tagMatch !== null) {
-        const tag = tagMatch[0];
-        const bodyStart = start + tag.length;
+      let tagEnd = -1;
+      if (next === 36) {
+        tagEnd = index;
+      } else if (isIdentStart(next)) {
+        let j = index + 1;
+        while (j < len && isIdentPart(sql.charCodeAt(j))) j += 1;
+        if (sql.charCodeAt(j) === 36) tagEnd = j;
+      }
+      if (tagEnd !== -1) {
+        const tag = sql.slice(start, tagEnd + 1);
+        const bodyStart = tagEnd + 1;
         const close = sql.indexOf(tag, bodyStart);
         if (close === -1) {
-          throw new SqlCompileError("Unterminated dollar-quoted string", start, sql.length - start);
+          throw new SqlCompileError("Unterminated dollar-quoted string", start, len - start);
         }
         push({ kind: "string", text: sql.slice(bodyStart, close), start, end: close + tag.length });
         index = close + tag.length;
         continue;
       }
-      while (index < sql.length && /\d/.test(sql[index] ?? "")) index += 1;
-      const digits = sql.slice(start + 1, index);
-      if (digits.length === 0) {
-        throw new SqlCompileError("Expected a parameter number after $", start, 1);
-      }
-      push({ kind: "parameter", text: digits, start, end: index });
-      continue;
+      throw new SqlCompileError("Expected a parameter number after $", start, 1);
     }
-    const pair = sql.slice(index, index + 2);
-    if (pair === "--") {
-      // E161: a simple comment runs to the end of the line. PostgreSQL's scanner ends it at a
-      // line feed or a carriage return (scan.l `newline [\n\r]`); next/ reads it so (it compiles
-      // under `compileWithDeclaredTypes`). 0.x ends it at a line feed only, so the view, CHECK,
-      // generated-column and trigger texts a 0.x database stored read as they did (user ruling).
-      index += 2;
-      while (
-        index < sql.length &&
-        sql[index] !== "\n" &&
-        (sql[index] !== "\r" || !recordDeclaredTypes)
-      )
+    switch (code) {
+      case 45: {
+        // - , -- , -> , ->>
+        const next = sql.charCodeAt(index + 1);
+        if (next === 45) {
+          // E161: a simple comment runs to the end of the line. PostgreSQL's scanner ends it at a
+          // line feed or a carriage return (scan.l `newline [\n\r]`); next/ reads it so (it
+          // compiles under `compileWithDeclaredTypes`). 0.x ends it at a line feed only, so the
+          // view, CHECK, generated-column and trigger texts a 0.x database stored read as they did.
+          index += 2;
+          while (
+            index < len &&
+            sql.charCodeAt(index) !== 10 &&
+            (sql.charCodeAt(index) !== 13 || !recordDeclaredTypes)
+          ) {
+            index += 1;
+          }
+          index += 1;
+          continue;
+        }
+        if (next === 62) {
+          if (sql.charCodeAt(index + 2) === 62) {
+            push({ kind: "operator", text: "->>", start: index, end: index + 3 });
+            index += 3;
+          } else {
+            push({ kind: "operator", text: "->", start: index, end: index + 2 });
+            index += 2;
+          }
+          continue;
+        }
+        push({ kind: "operator", text: "-", start: index, end: index + 1 });
         index += 1;
-      // Past the line's end; one past the text's end ends the loop below as well.
-      index += 1;
-      continue;
-    }
-    if (pair === "/*") {
-      // T351: bracketed comments, nested as PostgreSQL nests them (`/* a /* b */ c */` is one).
-      const start = index;
-      let depth = 0;
-      while (index < sql.length) {
-        const next = sql.slice(index, index + 2);
-        if (next === "/*") {
-          depth += 1;
-          index += 2;
-        } else if (next === "*/") {
-          depth -= 1;
-          index += 2;
-          if (depth === 0) break;
-        } else index += 1;
+        continue;
       }
-      if (depth !== 0) {
-        throw new SqlCompileError("Unterminated comment", start, sql.length - start);
+      case 47: {
+        // / , /* ... */
+        if (sql.charCodeAt(index + 1) === 42) {
+          // T351: bracketed comments, nested as PostgreSQL nests them (`/* a /* b */ c */` is one).
+          const start = index;
+          let depth = 0;
+          while (index < len) {
+            const c0 = sql.charCodeAt(index);
+            const c1 = sql.charCodeAt(index + 1);
+            if (c0 === 47 && c1 === 42) {
+              depth += 1;
+              index += 2;
+            } else if (c0 === 42 && c1 === 47) {
+              depth -= 1;
+              index += 2;
+              if (depth === 0) break;
+            } else {
+              index += 1;
+            }
+          }
+          if (depth !== 0) {
+            throw new SqlCompileError("Unterminated comment", start, len - start);
+          }
+          continue;
+        }
+        push({ kind: "operator", text: "/", start: index, end: index + 1 });
+        index += 1;
+        continue;
       }
-      continue;
+      case 59:
+        // Statement separators lex normally; the routers reject them everywhere except inside
+        // a CREATE TRIGGER body, which is the one multi-statement construct.
+        push({ kind: "punctuation", text: ";", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 40:
+        push({ kind: "punctuation", text: "(", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 41:
+        push({ kind: "punctuation", text: ")", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 91:
+        push({ kind: "punctuation", text: "[", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 93:
+        push({ kind: "punctuation", text: "]", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 44:
+        push({ kind: "punctuation", text: ",", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 46:
+        push({ kind: "punctuation", text: ".", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 43:
+        push({ kind: "operator", text: "+", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 42:
+        push({ kind: "operator", text: "*", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 37:
+        push({ kind: "operator", text: "%", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 61:
+        push({ kind: "operator", text: "=", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 94:
+        push({ kind: "operator", text: "^", start: index, end: index + 1 });
+        index += 1;
+        continue;
+      case 62:
+        if (sql.charCodeAt(index + 1) === 61) {
+          push({ kind: "operator", text: ">=", start: index, end: index + 2 });
+          index += 2;
+        } else {
+          push({ kind: "operator", text: ">", start: index, end: index + 1 });
+          index += 1;
+        }
+        continue;
+      case 60: {
+        const next = sql.charCodeAt(index + 1);
+        if (next === 61) {
+          push({ kind: "operator", text: "<=", start: index, end: index + 2 });
+          index += 2;
+        } else if (next === 62) {
+          push({ kind: "operator", text: "<>", start: index, end: index + 2 });
+          index += 2;
+        } else {
+          push({ kind: "operator", text: "<", start: index, end: index + 1 });
+          index += 1;
+        }
+        continue;
+      }
+      case 33: {
+        // != , !~ , !~* , !~~ , !~~*
+        const next = sql.charCodeAt(index + 1);
+        if (next === 61) {
+          push({ kind: "operator", text: "!=", start: index, end: index + 2 });
+          index += 2;
+          continue;
+        }
+        if (next === 126) {
+          const third = sql.charCodeAt(index + 2);
+          if (third === 126) {
+            if (sql.charCodeAt(index + 3) === 42) {
+              push({ kind: "operator", text: "!~~*", start: index, end: index + 4 });
+              index += 4;
+            } else {
+              push({ kind: "operator", text: "!~~", start: index, end: index + 3 });
+              index += 3;
+            }
+          } else if (third === 42) {
+            push({ kind: "operator", text: "!~*", start: index, end: index + 3 });
+            index += 3;
+          } else {
+            push({ kind: "operator", text: "!~", start: index, end: index + 2 });
+            index += 2;
+          }
+          continue;
+        }
+        break;
+      }
+      case 126: {
+        // ~ , ~* , ~~ , ~~*
+        const next = sql.charCodeAt(index + 1);
+        if (next === 126) {
+          if (sql.charCodeAt(index + 2) === 42) {
+            push({ kind: "operator", text: "~~*", start: index, end: index + 3 });
+            index += 3;
+          } else {
+            push({ kind: "operator", text: "~~", start: index, end: index + 2 });
+            index += 2;
+          }
+        } else if (next === 42) {
+          push({ kind: "operator", text: "~*", start: index, end: index + 2 });
+          index += 2;
+        } else {
+          push({ kind: "operator", text: "~", start: index, end: index + 1 });
+          index += 1;
+        }
+        continue;
+      }
+      case 124:
+        if (sql.charCodeAt(index + 1) === 124) {
+          push({ kind: "operator", text: "||", start: index, end: index + 2 });
+          index += 2;
+          continue;
+        }
+        break;
+      case 58:
+        if (sql.charCodeAt(index + 1) === 58) {
+          // PostgreSQL's postfix cast, `expression::type`.
+          push({ kind: "operator", text: "::", start: index, end: index + 2 });
+          index += 2;
+          continue;
+        }
+        break;
+      default:
+        break;
     }
-    if (character === ";") {
-      // Statement separators lex normally; the routers reject them everywhere except inside
-      // a CREATE TRIGGER body, which is the one multi-statement construct.
-      push({ kind: "punctuation", text: ";", start: index, end: index + 1 });
-      index += 1;
-      continue;
-    }
-    if (pair === "->" && sql[index + 2] === ">") {
-      push({ kind: "operator", text: "->>", start: index, end: index + 3 });
-      index += 3;
-      continue;
-    }
-    // PostgreSQL's operator spellings of LIKE: ~~, !~~, ~~*, !~~*.
-    const likeOperator = /^!?~~\*?/.exec(sql.slice(index, index + 4))?.[0];
-    if (likeOperator !== undefined) {
-      push({
-        kind: "operator",
-        text: likeOperator,
-        start: index,
-        end: index + likeOperator.length,
-      });
-      index += likeOperator.length;
-      continue;
-    }
-    if ([">=", "<=", "!=", "<>", "||", "->"].includes(pair)) {
-      push({ kind: "operator", text: pair, start: index, end: index + 2 });
-      index += 2;
-      continue;
-    }
-    if (pair === "::") {
-      // PostgreSQL's postfix cast, `expression::type`.
-      push({ kind: "operator", text: "::", start: index, end: index + 2 });
-      index += 2;
-      continue;
-    }
-    if (pair === "!~") {
-      const text = sql[index + 2] === "*" ? "!~*" : "!~";
-      push({ kind: "operator", text, start: index, end: index + text.length });
-      index += text.length;
-      continue;
-    }
-    if (character === "~") {
-      const text = sql[index + 1] === "*" ? "~*" : "~";
-      push({ kind: "operator", text, start: index, end: index + text.length });
-      index += text.length;
-      continue;
-    }
-    if (character === "^") {
-      push({ kind: "operator", text: "^", start: index, end: index + 1 });
-      index += 1;
-      continue;
-    }
-    if (["+", "-", "*", "/", "%", "=", ">", "<"].includes(character))
-      push({ kind: "operator", text: character, start: index, end: index + 1 });
-    else if (["(", ")", "[", "]", ",", "."].includes(character))
-      push({ kind: "punctuation", text: character, start: index, end: index + 1 });
-    else throw new SqlCompileError(`Unsupported SQL character: ${character}`, index, 1);
-    index += 1;
+    throw new SqlCompileError(`Unsupported SQL character: ${sql[index] ?? ""}`, index, 1);
   }
-  tokens.push({ kind: "eof", text: "", start: sql.length, end: sql.length });
-  return tokens.some((token) => token.unicode) ? decodeUnicodeStrings(tokens) : tokens;
+  tokens.push({ kind: "eof", text: "", start: len, end: len });
+  return hasUnicodeStrings ? decodeUnicodeStrings(tokens) : tokens;
 }
 
 /**

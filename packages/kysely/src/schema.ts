@@ -264,15 +264,26 @@ type MinnowExactNumericScalarFunction = "ROUND" | "ABS" | "FLOOR" | "CEIL" | "MO
 type MinnowArithmeticReady<DB, TB extends keyof DB, RE> =
   RE extends StringReference<DB, TB>
     ? [MinnowOperandType<DB, TB, RE>] extends [never]
-      ? [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number]
+      ? [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number | bigint]
         ? true
         : false
-      : [Exclude<MinnowOperandType<DB, TB, RE>, null>] extends [number]
+      : [Exclude<MinnowOperandType<DB, TB, RE>, null>] extends [number | bigint]
         ? true
         : false
-    : [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number]
+    : [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number | bigint]
       ? true
       : false;
+
+/**
+ * Whether any argument is a 64-bit integer (`bigint`): ABS and MOD keep the integer type, as in
+ * PostgreSQL, so their result is a `bigint`; ROUND, FLOOR, CEIL, POWER and SQRT compute in
+ * Float64 and return a number.
+ */
+type MinnowBigintArgument<DB, TB extends keyof DB, RE> =
+  bigint extends Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null> ? true : false;
+
+/** The arithmetic functions that keep an integer argument's type. */
+type MinnowIntegerPreservingScalarFunction = "ABS" | "MOD";
 
 /**
  * Whether one argument reference is a schema-derived exact NUMERIC column: its operand brand is
@@ -310,26 +321,26 @@ type MinnowFixedScalarBaseOutput<
           ? MinnowExactNumericOutput<DB>
           : KyselyTypeError<"This arithmetic function needs a float, integer, or exact NUMERIC column argument.">
         : KyselyTypeError<"POWER and SQRT need float or integer arguments; the engine computes them in Float64, so an exact NUMERIC column crossing the SQL boundary as a string is refused. CAST the column to double precision first, or aggregate it with fn.sum/fn.avg.">
-      : number
-    : Uppercase<TName> extends
-          | "LENGTH"
-          | "INSTR"
-          | "EXTRACT"
-          | "OCTET_LENGTH"
-          | "GROUPING"
-          | "NEXTVAL"
-          | "CURRVAL"
-          | "RANDOM"
-      ? number
-      : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
-        ? string
-        : Uppercase<TName> extends "JSON_EXISTS"
-          ? SqlBool
-          : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
-            ? DecodesJson<DB> extends true
-              ? MinnowJsonValue
-              : string
-            : string;
+      : Uppercase<TName> extends MinnowIntegerPreservingScalarFunction
+        ? true extends MinnowBigintArgument<DB, TB, RE>
+          ? bigint
+          : number
+        : number
+    : Uppercase<TName> extends "NEXTVAL" | "CURRVAL"
+      ? // Sequences are 64-bit: the engine returns every value as a `bigint`.
+        bigint
+      : Uppercase<TName> extends
+            "LENGTH" | "INSTR" | "EXTRACT" | "OCTET_LENGTH" | "GROUPING" | "RANDOM"
+        ? number
+        : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
+          ? string
+          : Uppercase<TName> extends "JSON_EXISTS"
+            ? SqlBool
+            : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
+              ? DecodesJson<DB> extends true
+                ? MinnowJsonValue
+                : string
+              : string;
 
 type MinnowAlwaysNonNullScalarFunction =
   | "CURRENT_DATE"
@@ -452,19 +463,22 @@ type MinnowCastDataType =
 
 type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType extends "boolean"
   ? boolean
-  : TDataType extends "integer" | "smallint" | "bigint" | "real" | "double precision"
-    ? number
-    : TDataType extends "date"
-      ? string
-      : TDataType extends
-            | "datetime"
-            | `datetime(${number})`
-            | "timestamp"
-            | `timestamp(${number})`
-            | "timestamptz"
-            | `timestamptz(${number})`
+  : TDataType extends "bigint"
+    ? // 64-bit integers cross the SQL boundary as `bigint`, never a lossy number.
+      bigint
+    : TDataType extends "integer" | "smallint" | "real" | "double precision"
+      ? number
+      : TDataType extends "date"
         ? string
-        : string;
+        : TDataType extends
+              | "datetime"
+              | `datetime(${number})`
+              | "timestamp"
+              | `timestamp(${number})`
+              | "timestamptz"
+              | `timestamptz(${number})`
+          ? string
+          : string;
 
 type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDataType extends
   "json" | "jsonb"

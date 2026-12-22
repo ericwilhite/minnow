@@ -56,7 +56,7 @@ import { currentRootWriterVersion } from "./root-slot.js";
  * Until 1.0 ships it tracks the development format, and the frozen fixtures in
  * `format-fixtures/next-v1/` are regenerated with it (`scripts/write-next-format-fixture.mts`).
  */
-export const FIRST_SUPPORTED_FORMAT_VERSION = 15;
+export const FIRST_SUPPORTED_FORMAT_VERSION = 16;
 
 /** The version this build writes: the target of every automatic upgrade. */
 export const CURRENT_FORMAT_VERSION = DURABLE_WRITER_VERSION;

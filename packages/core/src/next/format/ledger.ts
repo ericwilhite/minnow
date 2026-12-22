@@ -63,7 +63,8 @@
  * The owner ends every admitted request with `record` or `settle`, so nothing stays in flight.
  * The ledger remembers an ended generation for two windows: any request of it was sent before the
  * client saw that connection end (within the owner liveness timeout of `endSession`, far below a
- * window), so by then its retries are `expired`. A client's ended sessions go with the client.
+ * window), so by then its retries are `expired`. A client is kept while it holds an end marker,
+ * even one recorded before the client sent anything (its connection closed first).
  *
  * Final callback session IDs never recur. Their end markers carry the final request sequence
  * and are dropped once it is acknowledged: all old retries are then stale. Before the ACK,
@@ -78,9 +79,9 @@
  * - An outcome is kept until the client acknowledges it (`resolvedThrough`) or
  *   `CLIENT_RETRY_WINDOW_MS` after it was recorded, whichever is first. Any retry the receiver
  *   accepts was sent within the window before now, and its original was recorded after it was
- *   sent, so its outcome is still present. A client with no outcome and no request for a window
- *   is forgotten. So the ledger holds at most `MAX_OUTSTANDING_REQUESTS` outcomes per active
- *   client.
+ *   sent, so its outcome is still present. A client with no outcome, no end marker and no request
+ *   for a window is forgotten (`prune`, run on each hello and before each root checkpoint).
+ *   So the ledger holds at most `MAX_OUTSTANDING_REQUESTS` outcomes per active client.
  * - The clock is the device clock shared by the client's tab and the owner's worker. Setting the
  *   clock back by more than the window can make an expired retry look fresh: documented, not
  *   defended.
@@ -277,8 +278,13 @@ export class RequestLedger {
     nowMs: number,
     terminalSequence?: number,
   ): void {
-    const client = this.#clients.get(clientId);
-    if (client === undefined) return;
+    if (generation <= 0) return;
+    // The client may have no entry yet: its connection closed before any request was admitted,
+    // or an owner restart kept nothing for it. Its end marker is still needed: a delayed retry
+    // of that generation's `transaction`-scope request must be `sessionLost`, not `execute`.
+    const client = this.#client(clientId, nowMs);
+    // A session ending is client activity: the client (and the marker) outlive it by a window.
+    client.lastSeenMs = Math.max(client.lastSeenMs, nowMs);
     if (generation > (client.ended.get(sessionId)?.generation ?? 0))
       if (terminalSequence === undefined || terminalSequence > client.resolvedThrough)
         client.ended.set(sessionId, {
@@ -325,7 +331,11 @@ export class RequestLedger {
       if (sequence <= resolvedThrough) client.outcomes.delete(sequence);
   }
 
-  /** Drops outcomes older than the window and clients idle for it. */
+  /**
+   * Drops outcomes older than the window, end markers older than two, and clients idle for a
+   * window that hold neither: a client with an unexpired end marker stays, so the marker keeps
+   * answering its ended generation's retries `sessionLost` for its whole life ("Sessions").
+   */
   prune(nowMs: number): void {
     for (const [id, client] of this.#clients) {
       for (const [sequence, held] of client.outcomes)
@@ -336,6 +346,7 @@ export class RequestLedger {
       if (
         client.outcomes.size === 0 &&
         client.inFlight.size === 0 &&
+        client.ended.size === 0 &&
         nowMs - client.lastSeenMs > CLIENT_RETRY_WINDOW_MS
       )
         this.#clients.delete(id);

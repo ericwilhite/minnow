@@ -324,6 +324,22 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["catalogPage", "catalog"],
   },
+  "write/compact.ts:finishActiveGroup:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["groupRoot"],
+  },
+  "write/compact.ts:relocateTailGroup:writer.write -> ExtentWriter.write": {
+    count: 2,
+    kinds: ["groupRoot", "deletionBitmap"],
+  },
+  "write/engine.ts:WritePathImpl.#compactTablePass:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["tableStatistics"],
+  },
+  "write/engine.ts:WritePathImpl.#relocateTailMetadata:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["tableStatistics"],
+  },
   "write/engine.ts:WritePathImpl.#writeFlushBatch:writer.write -> ExtentWriter.write": {
     count: 2,
     kinds: ["groupRoot", "tableStatistics"],

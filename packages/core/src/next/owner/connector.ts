@@ -158,6 +158,10 @@ export interface OwnerHandle {
    * database opened). Without it, startup reports no progress: it must be ready within one bound.
    */
   progress?(listener: (phase: string) => void): void;
+  /** Sends a fresh broker port to the running owner worker (WebKit 26.6 SharedWorker replacement). */
+  reattachBroker?(brokerPort: MessagePort): void;
+  /** Calls `listener` when the owner worker asks for a fresh broker port for `instance`. */
+  onReattachBroker?(listener: (instance: string) => void): void;
   /** Stops it now, synchronously as far as the platform allows. */
   terminate(): void;
   /**
@@ -261,6 +265,8 @@ export class OwnerConnector {
   readonly #oldBrokers: MessagePort[] = [];
   /** The broker instance id last announced on any of our ports. */
   #brokerInstance: string | null = null;
+  /** The last broker instance id for which we pushed a fresh broker port to `#hosting`. */
+  #hostingBrokerInstance: string | null = null;
   #nonce = 0;
   readonly #brokerReplies = new Map<
     number,
@@ -351,6 +357,9 @@ export class OwnerConnector {
     this.#client.onDatabaseReplaced = () => {
       this.close();
     };
+    this.#client.onConnectionReset = () => {
+      this.#ownerLeft("closing");
+    };
     this.#client.onStepDown = (reason) => {
       this.#ownerLeft(reason);
     };
@@ -418,7 +427,10 @@ export class OwnerConnector {
         if (this.#hosting !== null && this.#hosting !== previousHosting) {
           const hosting = this.#hosting;
           this.#hosting = null;
+          this.#hostingBrokerInstance = null;
           this.#stepDown(hosting, "closing");
+        } else if (starting !== null && this.#hosting === null) {
+          this.#hostingBrokerInstance = null;
         }
         if (this.#status === "connecting") {
           if (isTerminalStartupError(error)) {
@@ -589,6 +601,7 @@ export class OwnerConnector {
         if (handle !== null && lock !== null) hosting = { handle, lock };
       }
       this.#hosting = null;
+      this.#hostingBrokerInstance = null;
       if (hosting !== null) this.#stepDown(hosting, event);
       else starting?.lock?.release();
       if (this.#status === "connected") {
@@ -670,10 +683,11 @@ export class OwnerConnector {
     for (const wake of this.#registered.splice(0)) wake();
     const hosting = this.#hosting;
     this.#hosting = null;
+    this.#hostingBrokerInstance = null;
     this.#client.close();
     if (hosting !== null) this.#stepDown(hosting, "closing");
     this.#broker?.close();
-    for (const port of this.#oldBrokers.splice(0)) port.close();
+    for (const port of this.#oldBrokers.splice(0)) port.onmessage = null;
     this.#notifyState();
     this.#stateListeners.clear();
   }
@@ -739,7 +753,7 @@ export class OwnerConnector {
               DEAD_OWNER_HANDSHAKE_MS,
             )
           : undefined;
-        if (await this.#attach(answer.port, handshakeMs)) return;
+        if (await this.#attach(answer.port, handshakeMs, dead)) return;
         // Same hung owner still holds the host lock and ignored a fresh-port handshake probe past
         // the unresponsive budget: fail promptly instead of spinning 3 x 5 s handshakes.
         if (dead && !this.#attachOwnerGone && this.#deadOwnerUnresponsive())
@@ -777,14 +791,24 @@ export class OwnerConnector {
   }
 
   /** Connects the client on `port`; false when it must try again (skew handled). */
-  async #attach(port: MessagePort, handshakeTimeoutMs?: number): Promise<boolean> {
+  async #attach(
+    port: MessagePort,
+    handshakeTimeoutMs?: number,
+    abortOnRegistration = false,
+  ): Promise<boolean> {
     // The owner holds the host lock: a grant to this watch means it died mid-handshake.
     const abandon = ownedController();
     const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
+    let registeredWake = false;
     const onGone = () => {
       abandon.abort();
     };
+    const onRegistered = () => {
+      registeredWake = true;
+      onGone();
+    };
     ownedSignal(watch.gone).addEventListener("abort", onGone, { once: true });
+    if (abortOnRegistration) this.#registered.push(onRegistered);
     const signal = this.#attempt?.signal;
     ownedOrNone(signal)?.addEventListener("abort", onGone, { once: true });
     if (signal?.aborted) onGone();
@@ -796,6 +820,9 @@ export class OwnerConnector {
       clearTimeout(timer);
       ownedSignal(watch.gone).removeEventListener("abort", onGone);
       ownedOrNone(signal)?.removeEventListener("abort", onGone);
+      if (abortOnRegistration) {
+        this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
+      }
       watch.stop();
     };
     try {
@@ -822,7 +849,7 @@ export class OwnerConnector {
       this.#activity();
       return true;
     } catch (error) {
-      this.#attachOwnerGone = watch.gone.aborted;
+      this.#attachOwnerGone = watch.gone.aborted || registeredWake;
       done();
       this.#throwIfClosed();
       // The owner died or never answered: start again (a successor is elected).
@@ -938,9 +965,17 @@ export class OwnerConnector {
       throw error; // start() releases the pending election and arms the waiting-SQL deadline.
     }
     starting.handle = handle;
+    this.#hostingBrokerInstance = null;
     // Only this startup's progress counts: a failed owner's late report must not renew the next.
     handle.progress?.((phase) => {
       if (this.#starting === starting) own.progressed(phase);
+    });
+    handle.onReattachBroker?.((nextInstance) => {
+      if (this.#status === "closed") return;
+      if (this.#hosting?.handle !== handle && this.#starting?.handle !== handle) return;
+      if (this.#hostingBrokerInstance === nextInstance) return;
+      this.#hostingBrokerInstance = nextInstance;
+      this.#pushFreshOwnerBroker(handle);
     });
     let readyAt: number;
     try {
@@ -956,6 +991,7 @@ export class OwnerConnector {
         this.#clearAttemptTimer();
         if (this.#starting === starting) {
           this.#starting = null;
+          this.#hostingBrokerInstance = null;
           this.#stepDown({ handle, lock }, "closing");
         }
         channel.port1.close();
@@ -969,6 +1005,7 @@ export class OwnerConnector {
       // close()/lifecycle() already took responsibility for release if they retired this start.
       if (this.#starting === starting) {
         this.#starting = null;
+        this.#hostingBrokerInstance = null;
         this.#stepDown({ handle, lock }, "closing");
       }
       channel.port1.close();
@@ -983,6 +1020,7 @@ export class OwnerConnector {
     void handle.stopped.then((reason) => {
       if (this.#hosting?.handle !== handle) return;
       this.#hosting = null;
+      this.#hostingBrokerInstance = null;
       lock.release();
       this.#ownerLeft(reason);
     });
@@ -1022,6 +1060,23 @@ export class OwnerConnector {
     return port;
   }
 
+  #pushFreshOwnerBroker(handle: OwnerHandle): void {
+    if (handle.reattachBroker === undefined) return;
+    const open = this.#options.openBroker;
+    if (open === null) return;
+    let fresh: MessagePort;
+    try {
+      fresh = open();
+    } catch {
+      return;
+    }
+    try {
+      handle.reattachBroker(fresh);
+    } catch {
+      fresh.close();
+    }
+  }
+
   #brokerMessage(port: MessagePort, message: BrokerMessage): void {
     if (this.#status === "closed") return;
     if (message.t === "versionMismatch") {
@@ -1042,14 +1097,39 @@ export class OwnerConnector {
         this.#brokerIncompatible(reason, port, null);
         return;
       }
+      const previous = this.#brokerInstance;
+      this.#brokerInstance = message.instance;
+      // In WebKit 26.6, when the SharedWorker's creator tab closes and the broker is replaced
+      // under existing ports, a surviving tab's reattached port can deliver this `instance`
+      // announcement yet silently drop subsequent outbound `postMessage` calls. Rotate to a fresh
+      // broker port immediately on replacement so unanswered asks do not stall 3 s waiting for
+      // attempt 3, and never call `.close()` on the retired reattached port (see `#ask` finish).
+      const replaced = previous !== null && previous !== message.instance && port === this.#broker;
+      let resendPort = port;
+      if (replaced) {
+        try {
+          resendPort = this.#freshBrokerPort();
+        } catch {
+          resendPort = port;
+        }
+        // Detach retired ports immediately when idle (no asks in flight), without calling `.close()`.
+        if (this.#brokerReplies.size === 0) {
+          for (const old of this.#oldBrokers.splice(0)) old.onmessage = null;
+        }
+      }
       // Every request still unanswered goes again to the instance that announced itself here: a
       // port opened while a broker was being replaced may have had its request dropped, and
       // its first announcement is the new instance's, so no id change would show it. The
       // broker answers a request id once, so the repeat costs one message.
-      for (const pending of this.#brokerReplies.values()) pending.resend(port);
-      const previous = this.#brokerInstance;
-      this.#brokerInstance = message.instance;
+      for (const pending of this.#brokerReplies.values()) pending.resend(resendPort);
       if (previous === null || previous === message.instance) return;
+      // Also refresh the hosted (or starting) owner worker's broker port on replacement if the page
+      // saw the new instance before (or even if) the owner worker's reattached port did (WebKit 26.6).
+      const ownerHandle = this.#hosting?.handle ?? this.#starting?.handle ?? null;
+      if (ownerHandle !== null && this.#hostingBrokerInstance !== message.instance) {
+        this.#hostingBrokerInstance = message.instance;
+        this.#pushFreshOwnerBroker(ownerHandle);
+      }
       // A replaced broker also lost every registration and everyone waiting for one.
       this.#registeredEpoch++;
       for (const wake of this.#registered.splice(0)) wake();
@@ -1092,8 +1172,9 @@ export class OwnerConnector {
     }
     if (nonce !== null) this.#brokerReplies.get(nonce)?.fail(error);
     else for (const pending of [...this.#brokerReplies.values()]) pending.fail(error);
-    // Nothing left to answer on retired ports (`#ask`'s finish closes them only on a reply).
-    if (this.#brokerReplies.size === 0) for (const old of this.#oldBrokers.splice(0)) old.close();
+    // Nothing left to answer on retired ports (detach without `.close()`, WebKit 26.6 quirk).
+    if (this.#brokerReplies.size === 0)
+      for (const old of this.#oldBrokers.splice(0)) old.onmessage = null;
   }
 
   /**
@@ -1134,8 +1215,11 @@ export class OwnerConnector {
         timer = null;
         this.#brokerReplies.delete(nonce);
         // Old ports may still carry an answer only while some request is unanswered.
+        // Detach without calling `old.close()`: in WebKit 26.6, closing a retired SharedWorker
+        // port while the same page holds a newer SharedWorker port corrupts WebKit's SharedWorker
+        // client state and freezes the page's main thread on the next SharedWorker replacement.
         if (this.#brokerReplies.size === 0)
-          for (const old of this.#oldBrokers.splice(0)) old.close();
+          for (const old of this.#oldBrokers.splice(0)) old.onmessage = null;
       };
       const attemptNow = () => {
         timer = null;
@@ -1253,7 +1337,11 @@ export class OwnerConnector {
           if (message.t === "owner")
             finish({ min: message.minProtocol ?? message.protocol, max: message.protocol });
         };
-        channel.postMessage({ t: "whoOwns", protocol: this.#client.protocol } satisfies SkewSignal);
+        channel.postMessage({
+          t: "whoOwns",
+          protocol: this.#client.protocol,
+          broker: this.#brokerInstance,
+        } satisfies SkewSignal);
       },
     );
     if (owner === null || signal.aborted || this.#status === "closed") return;
@@ -1460,6 +1548,7 @@ export class OwnerConnector {
         // This page hosts the hung worker: terminate it at once so hostLock + storage handles are
         // released and this page (or another tab) can elect a fresh owner immediately.
         this.#hosting = null;
+        this.#hostingBrokerInstance = null;
         this.#stopWatch();
         try {
           hosting.handle.terminate();
@@ -1533,6 +1622,7 @@ export class OwnerConnector {
           const hosting = this.#hosting;
           if (hosting !== null) {
             this.#hosting = null;
+            this.#hostingBrokerInstance = null;
             hosting.handle.terminate();
             hosting.lock.release();
           }
@@ -1655,6 +1745,7 @@ export function workerOwner(
     let finished = false;
     let stepping: Promise<void> | null = null;
     const progressListeners: Array<(phase: string) => void> = [];
+    const reattachListeners: Array<(instance: string) => void> = [];
     worker.onmessage = (event: MessageEvent) => {
       const status = event.data as OwnerHostStatus;
       switch (status.t) {
@@ -1664,6 +1755,9 @@ export function workerOwner(
           break;
         case "minnow:progress":
           for (const listener of progressListeners) listener(status.phase);
+          break;
+        case "minnow:reattachBroker":
+          for (const listener of reattachListeners) listener(status.instance);
           break;
         case "minnow:failed":
           if (!finished && !isReady) {
@@ -1721,6 +1815,22 @@ export function workerOwner(
       },
       progress: (listener) => {
         progressListeners.push(listener);
+      },
+      reattachBroker: (brokerPort) => {
+        if (finished) {
+          brokerPort.close();
+          return;
+        }
+        try {
+          worker.postMessage({ t: "minnow:broker", brokerPort } satisfies OwnerHostCommand, [
+            brokerPort,
+          ]);
+        } catch {
+          brokerPort.close();
+        }
+      },
+      onReattachBroker: (listener) => {
+        reattachListeners.push(listener);
       },
       terminate,
       stepDown: (reason) => {

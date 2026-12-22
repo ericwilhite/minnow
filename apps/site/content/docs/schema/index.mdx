@@ -116,7 +116,7 @@ await db.migrate(appSchema);
 
 ### Safe vs. destructive changes
 
-- **Applied automatically:** creating new tables (including mutually referencing tables with circular foreign keys in a single `migrate()` pass) and views; adding nullable columns or columns with a default/backfill; renaming columns via `.renamedFrom(...)`; widening nullability safely.
+- **Applied automatically:** creating new tables (including mutually referencing tables with circular foreign keys in a single `migrate()` pass) and views; adding nullable columns or `NOT NULL` columns with `.backfill(...)`; renaming columns via `.renamedFrom(...)`; widening nullability safely. (Note: `.default(...)` supplies a default for newly inserted rows; adding a `NOT NULL` column to an existing table still requires `.backfill(...)` for pre-existing rows.)
 - **Blocked by default:** dropping tables, dropping columns, or changing column types in ways that can lose data. Pass `{ allowDestructive: true }` (and `{ schemaOwnsDatabase: true }` if you want unlisted tables dropped) only when you intend destructive steps:
 
 ```ts

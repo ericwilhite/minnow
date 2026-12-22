@@ -19,10 +19,13 @@ export interface CsvStreamOptions extends ExportOptions {
   readonly nullValue?: string;
 }
 const encoder = new TextEncoder();
+/** Two lowercase hex digits per byte value, built once. */
+const HEX_BYTES: readonly string[] = Array.from({ length: 256 }, (_, n) =>
+  n.toString(16).padStart(2, "0"),
+);
 function bytes(value: Uint8Array): string {
-  const hex = "0123456789abcdef";
   let text = "\\x";
-  for (const n of value) text += (hex[n >> 4] ?? "") + (hex[n & 15] ?? "");
+  for (const byte of value) text += HEX_BYTES[byte] ?? "";
   return text;
 }
 /** JSON number tokens keep bigint's exact decimal text; no intermediate Number conversion. */
@@ -45,6 +48,14 @@ function json(value: Value, active: Set<readonly Value[]>): string {
     active.delete(value);
   }
 }
+/** One NDJSON value: scalars directly, the cycle guard's set only for an array. */
+function jsonCell(value: Value): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return json(value, new Set());
+  return json(value, EMPTY_ACTIVE);
+}
+/** Never read or written for a scalar, which has no items. */
+const EMPTY_ACTIVE = new Set<readonly Value[]>();
 function scalar(value: Value, nullValue: string): string {
   if (value === null) return nullValue;
   if (typeof value === "string") return value;
@@ -77,60 +88,73 @@ function cursor(source: QueryCursorSource, sql: string, options: ExportOptions):
     ...(options.prefetchBytes === undefined ? {} : { prefetchBytes: options.prefetchBytes }),
   });
 }
+/** A stream over a cursor opened on the first `pull`: one never read starts no query. */
 function stream(
-  iterator: Cursor,
+  open: () => Cursor,
   header: ((columns: readonly ResultColumn[]) => string) | null,
   encode: (result: Result) => string,
+  signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
   let ended = false,
     started = false,
+    iterator: Cursor | undefined,
     columns: readonly ResultColumn[] = [];
   const isEnded = (): boolean => ended;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (isEnded()) return;
-      try {
-        if (!started) {
-          started = true;
-          columns = await iterator.columns;
-          if (isEnded()) return;
-          if (header !== null) {
-            controller.enqueue(encoder.encode(header(columns)));
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (isEnded()) return;
+        try {
+          signal?.throwIfAborted();
+          iterator ??= open();
+          if (!started) {
+            started = true;
+            columns = await iterator.columns;
+            if (isEnded()) return;
+            signal?.throwIfAborted();
+            // No columns, no header: an empty header line would read as one empty record.
+            if (header !== null && columns.length > 0) {
+              controller.enqueue(encoder.encode(header(columns)));
+              return;
+            }
+          }
+          for (;;) {
+            signal?.throwIfAborted();
+            const next = await iterator.next();
+            if (isEnded()) return;
+            signal?.throwIfAborted();
+            if (next.done) {
+              ended = true;
+              controller.close();
+              return;
+            }
+            if (!matches(columns, next.value.columns))
+              throw new Error("Query cursor columns changed");
+            const text = encode(next.value);
+            if (text.length === 0) continue;
+            controller.enqueue(encoder.encode(text));
             return;
           }
-        }
-        for (;;) {
-          const next = await iterator.next();
+        } catch (error) {
           if (isEnded()) return;
-          if (next.done) {
-            ended = true;
-            controller.close();
-            return;
+          ended = true;
+          try {
+            await iterator?.close();
+          } catch {
+            /* preserve the original read/serialization error */
           }
-          if (!matches(columns, next.value.columns))
-            throw new Error("Query cursor columns changed");
-          const text = encode(next.value);
-          if (text.length === 0) continue;
-          controller.enqueue(encoder.encode(text));
-          return;
+          controller.error(error);
         }
-      } catch (error) {
+      },
+      async cancel() {
         if (isEnded()) return;
         ended = true;
-        try {
-          await iterator.close();
-        } catch {
-          /* preserve the original read/serialization error */
-        }
-        controller.error(error);
-      }
+        await iterator?.close();
+      },
     },
-    async cancel() {
-      if (isEnded()) return;
-      ended = true;
-      await iterator.close();
-    },
-  });
+    // No chunk is pulled ahead of a read: the first `pull`, and so the query, waits for the reader.
+    { highWaterMark: 0 },
+  );
 }
 export function streamCsv(
   source: QueryCursorSource,
@@ -159,18 +183,23 @@ export function streamCsv(
   if (typeof nullValue !== "string") throw new TypeError("CSV nullValue must be a string");
   if (options.header !== undefined && typeof options.header !== "boolean")
     throw new TypeError("CSV header must be a boolean");
-  const iterator = cursor(source, sql, options);
   return stream(
-    iterator,
+    () => cursor(source, sql, options),
     options.header === false
       ? null
       : (columns) => columns.map((c) => field(c.name, delimiter)).join(delimiter) + newline,
     (result) => {
-      const lines: string[] = [];
-      for (const row of result.tuples())
-        lines.push(row.map((value) => field(scalar(value, nullValue), delimiter)).join(delimiter));
-      return lines.length === 0 ? "" : lines.join(newline) + newline;
+      let text = "";
+      for (const row of result.tuples()) {
+        for (let i = 0; i < row.length; i++) {
+          if (i > 0) text += delimiter;
+          text += field(scalar(row[i] ?? null, nullValue), delimiter);
+        }
+        text += newline;
+      }
+      return text;
     },
+    options.signal,
   );
 }
 export function streamNdjson(
@@ -178,18 +207,28 @@ export function streamNdjson(
   sql: string,
   options: ExportOptions = {},
 ): ReadableStream<Uint8Array> {
-  let fields: ReadonlyArray<[string, number]> | null = null;
-  return stream(cursor(source, sql, options), null, (result) => {
-    if (fields === null) {
-      const last = new Map<string, number>();
-      result.columns.forEach((column, i) => last.set(column.name, i));
-      fields = [...last];
-    }
-    const lines: string[] = [];
-    for (const row of result.tuples())
-      lines.push(
-        `{${fields.map(([name, i]) => `${JSON.stringify(name)}:${json(row[i] ?? null, new Set())}`).join(",")}}`,
-      );
-    return lines.length === 0 ? "" : lines.join("\n") + "\n";
-  });
+  // `"name":` per output field (the last column of a repeated name wins), quoted once.
+  let fields: ReadonlyArray<readonly [string, number]> | null = null;
+  return stream(
+    () => cursor(source, sql, options),
+    null,
+    (result) => {
+      if (fields === null) {
+        const last = new Map<string, number>();
+        result.columns.forEach((column, i) => last.set(column.name, i));
+        fields = [...last].map(
+          ([name, i], position) =>
+            [`${position === 0 ? "" : ","}${JSON.stringify(name)}:`, i] as const,
+        );
+      }
+      let text = "";
+      for (const row of result.tuples()) {
+        text += "{";
+        for (const [prefix, i] of fields) text += prefix + jsonCell(row[i] ?? null);
+        text += "}\n";
+      }
+      return text;
+    },
+    options.signal,
+  );
 }

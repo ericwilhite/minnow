@@ -385,6 +385,124 @@ class TestNode implements Compiled {
   }
 }
 
+/**
+ * A constant IN list's non-NULL items, indexed for one probe per row: numbers sorted for a
+ * binary search (`floatOrder` equality: NaN equals NaN, -0 equals 0), or TEXT bytes by length.
+ * `sawNull` is whether an item is NULL (a row that matches nothing is then NULL, not false).
+ */
+type InLookup =
+  | {
+      readonly kind: "number";
+      readonly sorted: Float64Array;
+      readonly hasNaN: boolean;
+      readonly sawNull: boolean;
+    }
+  | {
+      readonly kind: "bytes";
+      readonly byLength: ReadonlyMap<number, readonly Uint8Array[]>;
+      readonly sawNull: boolean;
+    };
+
+/** Kinds whose equality `slotOrder` decides by number or by raw bytes. */
+const NUMBER_IN_KINDS: ReadonlySet<string> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "date",
+]);
+const INT64_SAFE = Number.MAX_SAFE_INTEGER;
+
+/** The lookup for constant `items` against values of `type`, or null for the generic path. */
+function inLookup(type: PhysicalType, items: readonly Vector[]): InLookup | null {
+  const numbers: number[] = [];
+  const strings: Uint8Array[] = [];
+  let hasNaN = false,
+    sawNull = false;
+  const bytesKind = type.kind === "text";
+  if (!bytesKind && !NUMBER_IN_KINDS.has(type.kind)) return null;
+  for (const item of items) {
+    if (item.form !== "constant" || item.type.kind !== type.kind) return null;
+    const value = item.value;
+    if (!validAt(value.validity, 0)) {
+      sawNull = true;
+      continue;
+    }
+    const data = value.data;
+    if (bytesKind) {
+      if (data.layout !== "varlen") return null;
+      strings.push(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0));
+      continue;
+    }
+    let x: number;
+    switch (data.layout) {
+      case "bool":
+      case "i32":
+      case "f32":
+      case "f64":
+        x = data.values[0] ?? 0;
+        break;
+      case "int64": {
+        if (data.values.repr === "safe") x = data.values.values[0] ?? 0;
+        else {
+          const big = data.values.values[0] ?? 0n;
+          if (big < -BigInt(INT64_SAFE) || big > BigInt(INT64_SAFE)) return null;
+          x = Number(big);
+        }
+        break;
+      }
+      default:
+        return null;
+    }
+    if (Number.isNaN(x)) hasNaN = true;
+    else numbers.push(x);
+  }
+  if (bytesKind) {
+    const byLength = new Map<number, Uint8Array[]>();
+    for (const bytes of strings) {
+      const group = byLength.get(bytes.length);
+      if (group === undefined) byLength.set(bytes.length, [bytes]);
+      else group.push(bytes);
+    }
+    return { kind: "bytes", byLength, sawNull };
+  }
+  return { kind: "number", sorted: Float64Array.from(numbers).sort(), hasNaN, sawNull };
+}
+
+/** Whether `sorted` holds `x` (not NaN): `===` equality, so -0 finds 0. */
+function sortedHas(sorted: Float64Array, x: number): boolean {
+  let lo = 0,
+    hi = sorted.length - 1;
+  if (hi < 8) {
+    for (let i = 0; i <= hi; i++) if (sorted[i] === x) return true;
+    return false;
+  }
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const y = sorted[mid] ?? 0;
+    if (y === x) return true;
+    if (y < x) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
+function bytesIn(
+  byLength: ReadonlyMap<number, readonly Uint8Array[]>,
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): boolean {
+  const group = byLength.get(end - start);
+  if (group === undefined) return false;
+  outer: for (const item of group) {
+    for (let i = 0; i < item.length; i++) if (item[i] !== bytes[start + i]) continue outer;
+    return true;
+  }
+  return false;
+}
+
 class InListNode implements Compiled {
   readonly type = BOOL;
   readonly #out: BoolOutput;
@@ -394,6 +512,10 @@ class InListNode implements Compiled {
   readonly #items: Vector[] = [];
   /** The constant values the cached entries were computed against. */
   readonly #itemValues: Array<FlatVector | null> = [];
+  /** The flat-argument lookup and the constant values it was built from. */
+  #lookup: InLookup | null = null;
+  #lookupBuilt = false;
+  readonly #lookupValues: Array<FlatVector | null> = [];
   constructor(
     readonly negated: boolean,
     readonly arg: Compiled,
@@ -449,6 +571,10 @@ class InListNode implements Compiled {
       }
       return out.publish(batch.length, anyNull);
     }
+    if (value.form === "flat" && this.constantList) {
+      const lookup = this.#lookupFor(items);
+      if (lookup !== null) return this.#probe(value, lookup, active, count, hit, batch.length);
+    }
     for (let k = 0; k < count; k++) {
       const i = active[k] ?? 0;
       const [flat, slot] = slotOf(value, i);
@@ -458,6 +584,86 @@ class InListNode implements Compiled {
       if (truth === NULL) anyNull = true;
     }
     return out.publish(batch.length, anyNull);
+  }
+  #lookupFor(items: readonly Vector[]): InLookup | null {
+    let same = this.#lookupBuilt;
+    for (let k = 0; same && k < items.length; k++) {
+      const item = items[k];
+      if (item === undefined) continue;
+      if (item.form !== "constant" || this.#lookupValues[k] !== item.value) same = false;
+    }
+    if (same) return this.#lookup;
+    this.#lookup = inLookup(this.arg.type, items);
+    this.#lookupBuilt = true;
+    for (let k = 0; k < items.length; k++) {
+      const item = items[k];
+      this.#lookupValues[k] = item?.form === "constant" ? item.value : null;
+    }
+    return this.#lookup;
+  }
+  /** IN over a flat argument with one lookup probe per row (same three-valued answers). */
+  #probe(
+    value: FlatVector,
+    lookup: InLookup,
+    active: Uint16Array,
+    count: number,
+    hit: number,
+    length: number,
+  ): Vector {
+    const out = this.#out;
+    const validity = value.validity;
+    const miss = lookup.sawNull ? NULL : FALSE;
+    let anyNull = false;
+    const data = value.data;
+    for (let k = 0; k < count; k++) {
+      const i = active[k] ?? 0;
+      if (!validAt(validity, i)) {
+        setValidity(out.validity, i, false);
+        anyNull = true;
+        continue;
+      }
+      let found: boolean;
+      if (lookup.kind === "bytes") {
+        if (data.layout !== "varlen") throw new TypeError("IN expects text bytes");
+        found = bytesIn(
+          lookup.byLength,
+          data.bytes,
+          data.offsets[i] ?? 0,
+          data.offsets[i + 1] ?? 0,
+        );
+      } else {
+        let x: number;
+        switch (data.layout) {
+          case "bool":
+          case "i32":
+          case "f32":
+          case "f64":
+            x = data.values[i] ?? 0;
+            break;
+          case "int64": {
+            if (data.values.repr === "safe") x = data.values.values[i] ?? 0;
+            else {
+              const big = data.values.values[i] ?? 0n;
+              // Every item is a safe integer: a value outside that range matches none.
+              x = big < -BigInt(INT64_SAFE) || big > BigInt(INT64_SAFE) ? NaN : Number(big);
+              if (Number.isNaN(x)) {
+                this.#write(i, miss, hit);
+                if (miss === NULL) anyNull = true;
+                continue;
+              }
+            }
+            break;
+          }
+          default:
+            throw new TypeError("IN expects a numeric layout");
+        }
+        found = Number.isNaN(x) ? lookup.hasNaN : sortedHas(lookup.sorted, x);
+      }
+      const truth = found ? TRUE : miss;
+      this.#write(i, truth, hit);
+      if (truth === NULL) anyNull = true;
+    }
+    return out.publish(length, anyNull);
   }
   #sameItems(items: readonly Vector[]): boolean {
     for (let k = 0; k < items.length; k++) {

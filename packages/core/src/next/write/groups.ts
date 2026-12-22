@@ -199,7 +199,7 @@ const NO_CHUNKS: readonly GroupChunk[] = [];
 
 /** An immutable directory over shared chunks (see the module comment). */
 export class GroupDirectory {
-  static readonly EMPTY = new GroupDirectory(NO_CHUNKS, 0, null, NO_CHUNKS);
+  static readonly EMPTY: GroupDirectory = new this(NO_CHUNKS, 0, null, NO_CHUNKS);
 
   readonly count: number;
   /** This object's own charge (0 for `EMPTY`), apart from its chunks'. */
@@ -397,23 +397,34 @@ export class GroupDirectory {
   }
 
   /**
-   * The next generation: groups at the indexes of `changes` replaced, then `appended` added at the
-   * end. Unchanged chunks are shared; each changed chunk is copied once and the tail chunk is
-   * copied (or a new one made) for appends. The caller owns the creation references of the new
-   * directory and the chunks it made (`releaseCreation`, see "Ownership"). Charges before
-   * allocating; on refusal nothing stays charged.
+   * The next generation: groups at the indexes of `changes` replaced (or removed when mapped to
+   * `null`), then `appended` added at the end. Unchanged prefix chunks are shared; changed chunks
+   * and any suffix after a removal are rebuilt densely so every non-tail chunk stays full. The
+   * caller owns the creation references of the new directory and the chunks it made
+   * (`releaseCreation`, see "Ownership"). Charges before allocating; on refusal nothing stays
+   * charged.
    */
   with(
-    changes: ReadonlyMap<number, GroupRef>,
+    changes: ReadonlyMap<number, GroupRef | null>,
     appended: readonly GroupRef[],
     budget: ByteBudget,
   ): GroupDirectory {
+    let firstDrop = this.count;
+    let dropCount = 0;
+    for (const [index, group] of changes) {
+      if (group === null) {
+        dropCount += 1;
+        if (index < firstDrop) firstDrop = index;
+      }
+    }
+    if (dropCount > 0) return this.#withDrops(changes, appended, firstDrop, dropCount, budget);
     const chunks = this.chunks.slice();
     const created: GroupChunk[] = [];
     let live = this.liveRowCount;
     try {
       const touched = new Map<number, GroupRef[]>();
       for (const [index, group] of changes) {
+        if (group === null) continue;
         const { k } = this.#locate(index);
         const c = Math.floor(index / CHUNK_GROUPS);
         let list = touched.get(c);
@@ -463,7 +474,101 @@ export class GroupDirectory {
       // The new directory's creation reference covers every chunk it lists: the shared ones too
       // (review B3-p2a-4 #3), so a pending publication keeps them charged while it awaits even
       // if every installed generation lets them go meanwhile.
-      const shared = chunks.filter((chunk) => !created.includes(chunk));
+      const createdSet = new Set(created);
+      const shared = chunks.filter((chunk) => !createdSet.has(chunk));
+      for (const chunk of shared) chunk.retain();
+      try {
+        return new GroupDirectory(chunks, live, budget, chunks.slice());
+      } catch (error) {
+        for (const chunk of shared) chunk.release();
+        throw error;
+      }
+    } catch (error) {
+      for (const chunk of created) chunk.release();
+      throw error;
+    }
+  }
+
+  #withDrops(
+    changes: ReadonlyMap<number, GroupRef | null>,
+    appended: readonly GroupRef[],
+    firstDrop: number,
+    dropCount: number,
+    budget: ByteBudget,
+  ): GroupDirectory {
+    const remainingTotal = this.count - dropCount + appended.length;
+    if (remainingTotal === 0) return GroupDirectory.EMPTY;
+    const prefixChunks = Math.floor(firstDrop / CHUNK_GROUPS);
+    const prefixCount = prefixChunks * CHUNK_GROUPS;
+    const chunks: GroupChunk[] = this.chunks.slice(0, prefixChunks);
+    const created: GroupChunk[] = [];
+    let live = 0;
+    try {
+      const touched = new Map<number, GroupRef[]>();
+      for (const [index, group] of changes) {
+        if (index >= prefixCount || group === null) continue;
+        const { k } = this.#locate(index);
+        const c = Math.floor(index / CHUNK_GROUPS);
+        let list = touched.get(c);
+        if (list === undefined) touched.set(c, (list = []));
+        list[k] = group;
+      }
+      for (let c = 0; c < prefixChunks; c++) {
+        const list = touched.get(c);
+        const source = need(chunks[c]);
+        if (list === undefined) {
+          for (let k = 0; k < source.count; k++) live += source.liveRowCount(k);
+          continue;
+        }
+        const copy = new GroupChunk(source.count, budget);
+        created.push(copy);
+        for (let k = 0; k < source.count; k++) {
+          const group = list[k];
+          if (group === undefined) {
+            copy.copy(k, source, k);
+            live += source.liveRowCount(k);
+          } else {
+            copy.set(k, group);
+            live += group.liveRowCount;
+          }
+        }
+        chunks[c] = copy;
+      }
+      let suffixRemaining = remainingTotal - prefixCount;
+      let current: GroupChunk | null = null;
+      let filled = 0;
+      const nextChunk = (): GroupChunk => {
+        if (current === null || filled === current.count) {
+          const size = Math.min(CHUNK_GROUPS, suffixRemaining);
+          current = new GroupChunk(size, budget);
+          created.push(current);
+          chunks.push(current);
+          filled = 0;
+          suffixRemaining -= size;
+        }
+        return current;
+      };
+      const pushRef = (group: GroupRef): void => {
+        nextChunk().set(filled++, group);
+        live += group.liveRowCount;
+      };
+      const pushCopy = (source: GroupChunk, k: number): void => {
+        nextChunk().copy(filled++, source, k);
+        live += source.liveRowCount(k);
+      };
+      for (let index = prefixCount; index < this.count; index++) {
+        if (changes.has(index)) {
+          const next = changes.get(index);
+          if (next === null || next === undefined) continue;
+          pushRef(next);
+        } else {
+          const { chunk, k } = this.#locate(index);
+          pushCopy(chunk, k);
+        }
+      }
+      for (const group of appended) pushRef(group);
+      const createdSet = new Set(created);
+      const shared = chunks.filter((chunk) => !createdSet.has(chunk));
       for (const chunk of shared) chunk.retain();
       try {
         return new GroupDirectory(chunks, live, budget, chunks.slice());

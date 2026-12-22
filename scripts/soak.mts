@@ -172,6 +172,10 @@ const SUITES: Suite[] = [
   { name: "record-json-properties", file: "packages/core/src/storage/toolkit/wire.test.ts" },
   { name: "temp-owner-lifecycle", file: "packages/core/src/storage/temp-owner-lifecycle.test.ts" },
   {
+    name: "next-compaction-generated",
+    file: "packages/core/src/next/testing/compaction-generated.test.ts",
+  },
+  {
     name: "next-write-extent-deltas",
     file: "packages/core/src/next/write/extent-deltas.test.ts",
   },

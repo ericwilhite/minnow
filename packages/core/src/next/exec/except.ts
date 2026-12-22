@@ -11,6 +11,7 @@ import {
   BATCH_TARGET_BYTES,
   newDictionaryId,
   type Batch,
+  type FlatVector,
   type Vector,
 } from "../vector/vector.js";
 import { int64At } from "../vector/int64.js";
@@ -19,7 +20,7 @@ import { ExecutionError, UnsupportedPlanError } from "./errors.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import { ExceptTape } from "./except-tape.js";
 import { KeyLayout, KeyScratch, KeyWork, equalJob, extractKeysJob } from "./join-keys.js";
-import { isValidSlot, slotOf } from "./kernels/vectors.js";
+import { isValidSlot, slotOf, validAt } from "./kernels/vectors.js";
 import {
   afterYield,
   yieldTask,
@@ -31,6 +32,17 @@ import { Slice, runSliced } from "./slices.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 
+/** Keys (dictionary codes, int32 values) whose entry the ingest fast path remembers. */
+const CACHED_KEYS = 4096;
+/** The caches' charge: a code slot is 8 bytes, a Map entry under 80. */
+const CACHE_BYTES = CACHED_KEYS * 88;
+/** Keys up to this size compare and copy in place on the ingest fast path. */
+const FAST_KEY_BYTES = 4096;
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 const PARTITIONS = 8,
   LAST_LEVEL = 11;
 const COUNT: PhysicalType = { kind: "int64" };
@@ -55,6 +67,19 @@ interface Entry {
   readonly next: Entry | null;
   left: bigint;
   right: bigint;
+  /** Input rows counted on the fast path, not yet in `left`/`right` (`foldPending`). */
+  pendingLeft: number;
+  pendingRight: number;
+}
+/** Moves an entry's pending fast-path counts into its exact counts. */
+function foldPending(entry: Entry): void {
+  if (entry.pendingLeft === 0 && entry.pendingRight === 0) return;
+  entry.left += BigInt(entry.pendingLeft);
+  entry.right += BigInt(entry.pendingRight);
+  entry.pendingLeft = 0;
+  entry.pendingRight = 0;
+  if (entry.left > MAX_COUNT || entry.right > MAX_COUNT)
+    throw new ExecutionError("EXCEPT count overflow", "MINNOW_EXCEPT_COUNT", "22003");
 }
 interface Children {
   tapes: ExceptTape[];
@@ -146,6 +171,18 @@ export class ExceptOperator {
   readonly #recordTypes: readonly PhysicalType[];
   readonly #table = new Map<number, Entry>();
   readonly #keep: number;
+  /** Equal values of these key types can print differently (-0, NUMERIC scale, intervals). */
+  readonly #presentational: boolean;
+  /** Entries by dictionary code of `#codeDictionary`, and by int32 value, for the input fast
+   * path: at most `CACHED_KEYS` each, charged `CACHE_BYTES` while held, dropped on reset. */
+  readonly #codeEntries: Entry[] = [];
+  #codeDictionary = -1;
+  #codeDictVec: FlatVector | null = null;
+  readonly #intEntries = new Map<number, Entry>();
+  #cacheCharged = false;
+  #cacheRefused = false;
+  /** The `words` key scratch as bytes, made again when the scratch is replaced. */
+  #wordsKey: Uint8Array | null = null;
   #store: ColumnStore;
   #entryBytes = 0;
   #rowCredit = 0;
@@ -174,6 +211,9 @@ export class ExceptOperator {
   ) {
     const layout = exceptKeyLayout(types);
     this.#keep = reserve(types);
+    this.#presentational = types.some((type) =>
+      ["decimal", "interval", "float32", "float64"].includes(type.kind),
+    );
     this.#charge = new Charge(context.grant);
     this.#pool = new Pool(this.#charge, exceptMinimumBytes(types));
     // Tag I/O suballocations so reserved I/O room is not counted twice once occupied.
@@ -357,7 +397,8 @@ export class ExceptOperator {
       this.#check();
       await checkpoint.records.read(this.#io, async (columns, rows) => {
         for (let row = 0; row < rows; row++) {
-          await this.#pace();
+          const pace = this.#pace();
+          if (pace !== null) await pace;
           await this.#add(
             columns,
             row,
@@ -381,17 +422,26 @@ export class ExceptOperator {
   }
   async #ingest(batch: Batch, right: boolean): Promise<void> {
     const count = batch.selection?.count ?? batch.length;
+    const width = this.types.length;
+    // The key columns once per batch, not a copy per row.
+    const keys = batch.columns.length === width ? batch.columns : batch.columns.slice(0, width);
+    const left = right ? 0n : 1n,
+      rightCount = right ? 1n : 0n;
     for (let k = 0; k < count; k++) {
-      await this.#pace();
+      // A fast row is a few hundred nanoseconds: read the clock every 16 rows (the general path
+      // paces its own steps).
+      if ((k & 15) === 0) {
+        const pace = this.#pace();
+        if (pace !== null) await pace;
+      }
       const row = batch.selection?.rows[k] ?? k;
-      await this.#add(
-        batch.columns,
-        row,
-        right ? 0n : 1n,
-        right ? 1n : 0n,
-        0,
-        right ? MAX_COUNT : ++this.#leftOrdinal,
-      );
+      const ordinal = right ? MAX_COUNT : ++this.#leftOrdinal;
+      // Most rows finish in this task without a wait; the rest take the general path.
+      const fast = this.#addFast(keys, row, left, ordinal);
+      if (fast !== true) {
+        if (fast !== false) await fast;
+        await this.#add(batch.columns, row, left, rightCount, 0, ordinal);
+      }
       if (this.#pool.owes) {
         this.#shrinkKeys();
         await this.#flush(0);
@@ -412,6 +462,153 @@ export class ExceptOperator {
     );
     this.#scratch = new KeyScratch(scratch.layout, 1, this.#io.pool);
     this.#pool.settle();
+  }
+  /**
+   * `#add` for an input row (level 0, no spill location, no peel) when it completes in this task:
+   * its key encodes within the slice, compares in place, and a new representative fits the pool.
+   * Returns true when the row is counted; false, having changed nothing, to run `#add` from the
+   * start; or a Promise that yields the task when the slice came due, after which `#add` runs
+   * without re-doing discarded work. Same entries, charges and first-LEFT representatives as `#add`.
+   */
+  #addFast(
+    keys: readonly Vector[],
+    row: number,
+    left: bigint,
+    ordinal: bigint,
+  ): boolean | Promise<void> {
+    // One dictionary-coded key column: rows with the same code are the same entry until the
+    // table is reset, so a repeated code skips encoding, hashing and the probe.
+    // One int32/date key column: likewise by value (equal values, equal keys).
+    const single = keys.length === 1 ? keys[0] : undefined;
+    let code = -1,
+      int: number | null = null;
+    if (
+      single !== undefined &&
+      single.form !== "constant" &&
+      (single.form === "dictionary" || single.data.layout === "i32") &&
+      validAt(single.validity, row) &&
+      this.#cacheReady()
+    ) {
+      if (single.form === "dictionary") {
+        code = single.codes[row] ?? 0;
+        if (
+          this.#codeDictionary !== single.dictionaryId ||
+          this.#codeDictVec !== single.dictionary
+        ) {
+          this.#codeEntries.length = 0;
+          this.#codeDictionary = single.dictionaryId;
+          this.#codeDictVec = single.dictionary;
+        }
+        const known = code < CACHED_KEYS ? this.#codeEntries[code] : undefined;
+        if (known !== undefined) return this.#count(known, left, ordinal);
+      } else if (single.data.layout === "i32") {
+        int = single.data.values[row] ?? 0;
+        const known = this.#intEntries.get(int);
+        if (known !== undefined) return this.#count(known, left, ordinal);
+      }
+    }
+    const scratch = this.#scratch;
+    const job = extractKeysJob(keys, null, row, 1, scratch, this.#work, this.#slice);
+    const step = job.next();
+    if (step.done !== true) {
+      job.return(0);
+      const pause = step.value ?? yieldTask();
+      return pause.then(() => {
+        afterYield(this.#slice.clock);
+        this.#check();
+      });
+    }
+    if (step.value !== 1) return false;
+    let key: Uint8Array;
+    if (scratch.layout.family === "words") {
+      const words = scratch.words.buffer;
+      let view = this.#wordsKey;
+      if (view?.buffer !== words) {
+        view = new Uint8Array(words, 0, 4 * scratch.layout.width);
+        this.#wordsKey = view;
+      }
+      key = view;
+    } else {
+      const encoded = scratch.encoded;
+      if (encoded === null) return false;
+      key = encoded.key(0);
+    }
+    // Longer keys compare and copy in paced steps.
+    if (key.length > FAST_KEY_BYTES) return false;
+    const mask = this.context.hashMask ?? 0xffff_ffff;
+    const hash = ((scratch.hashes[0] ?? 0) & mask) >>> 0,
+      second = ((scratch.hashes2[0] ?? 0) & mask) >>> 0;
+    let entry: Entry | null = this.#table.get(hash) ?? null;
+    while (entry !== null && (entry.second !== second || !sameBytes(key, entry.key)))
+      entry = entry.next;
+    if (entry === null) {
+      // Payload buffer capacity, key buffer header, entry, hash slot and bigint overlap.
+      const bytes = key.length + 6 * 64 + 128;
+      const rowNeed = this.#store.appendNeed(keys, row);
+      const need = bytes + rowNeed;
+      if (!this.#pool.allocate(need, this.#headroom())) return false;
+      this.#rowCredit = need - bytes;
+      const id = this.#store.rows;
+      if (this.#store.append(keys, null, row, 1) !== 1) {
+        this.#pool.free(bytes + this.#rowCredit);
+        this.#rowCredit = 0;
+        return false;
+      }
+      this.#pool.free(this.#rowCredit);
+      this.#rowCredit = 0;
+      entry = {
+        key: key.slice(),
+        hash,
+        second,
+        row: id,
+        ordinal,
+        rowBytes: Math.max(rowNeed, key.length + 64 * this.types.length + 256),
+        bytes,
+        next: this.#table.get(hash) ?? null,
+        left: 0n,
+        right: 0n,
+        pendingLeft: 0,
+        pendingRight: 0,
+      };
+      this.#entryBytes += bytes;
+      this.#table.set(hash, entry);
+    }
+    if (code >= 0 && code < CACHED_KEYS) this.#codeEntries[code] = entry;
+    else if (int !== null && this.#intEntries.size < CACHED_KEYS) this.#intEntries.set(int, entry);
+    return this.#count(entry, left, ordinal);
+  }
+  /** Whether the input caches may be used: their fixed charge is held (taken on first use and
+   * after each reset; refused room means no cache until the next reset). */
+  #cacheReady(): boolean {
+    if (this.#cacheCharged) return true;
+    if (this.#cacheRefused) return false;
+    if (this.#pool.allocate(CACHE_BYTES, this.#headroom())) this.#cacheCharged = true;
+    else this.#cacheRefused = true;
+    return this.#cacheCharged;
+  }
+  #dropCaches(): void {
+    this.#codeEntries.length = 0;
+    this.#codeDictionary = -1;
+    this.#codeDictVec = null;
+    this.#intEntries.clear();
+    if (this.#cacheCharged) this.#pool.free(CACHE_BYTES);
+    this.#cacheCharged = false;
+    this.#cacheRefused = false;
+  }
+  /** Counts an input row (one side only) on its entry; false when `#add` must replace the
+   * representative instead (nothing changed). */
+  #count(entry: Entry, left: bigint, ordinal: bigint): boolean {
+    if (left > 0n && ordinal < entry.ordinal) {
+      // An earlier LEFT row of a type whose equal values print differently replaces the
+      // representative: `#add` copies it.
+      if (this.#presentational) return false;
+      entry.ordinal = ordinal;
+    }
+    // Input rows count one at a time: a plain number, folded into the exact counts before any
+    // reader sees them (`#entries`). It stays exact far past any row count a query reaches.
+    if (left !== 0n) entry.pendingLeft++;
+    else entry.pendingRight++;
+    return true;
   }
   async #key(
     columns: readonly Vector[],
@@ -538,6 +735,8 @@ export class ExceptOperator {
         next: this.#table.get(hash) ?? null,
         left: 0n,
         right: 0n,
+        pendingLeft: 0,
+        pendingRight: 0,
       };
       this.#entryBytes += bytes;
       this.#table.set(hash, entry);
@@ -564,9 +763,7 @@ export class ExceptOperator {
         }
         entry.row = -1;
         entry.rowBytes = Math.max(location.ref.length, key.length + 64 * this.types.length + 256);
-      } else if (
-        this.types.some((type) => ["decimal", "interval", "float32", "float64"].includes(type.kind))
-      ) {
+      } else if (this.#presentational) {
         if (peel !== undefined) {
           this.#store.close();
           this.#store = this.#newStore();
@@ -592,6 +789,7 @@ export class ExceptOperator {
       }
       entry.ordinal = ordinal;
     }
+    foldPending(entry);
     entry.left += left;
     entry.right += right;
     if (entry.left > MAX_COUNT || entry.right > MAX_COUNT)
@@ -599,7 +797,10 @@ export class ExceptOperator {
   }
   *#entries(): Generator<Entry> {
     for (const head of this.#table.values())
-      for (let entry: Entry | null = head; entry !== null; entry = entry.next) yield entry;
+      for (let entry: Entry | null = head; entry !== null; entry = entry.next) {
+        foldPending(entry);
+        yield entry;
+      }
   }
   #columns(row: number): { columns: Vector[]; row: number } {
     const chunk = row >>> this.#store.chunkShift;
@@ -656,6 +857,7 @@ export class ExceptOperator {
   }
   #reset(): void {
     this.#table.clear();
+    this.#dropCaches();
     this.#pool.free(this.#entryBytes);
     this.#entryBytes = 0;
     this.#store.close();
@@ -829,6 +1031,7 @@ export class ExceptOperator {
         await this.#files.closeAll();
       } finally {
         this.#table.clear();
+        this.#dropCaches();
         for (const store of this.#children?.stores ?? []) store.close();
         this.#children = null;
         this.#store.close();

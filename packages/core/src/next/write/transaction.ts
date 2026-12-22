@@ -38,9 +38,12 @@ import {
   ConflictKind,
   ForeignKeyViolationError,
   NotNullViolationError,
+  RestrictViolationError,
   ClosedSetViolationError,
   MAX_WRITE_BATCH_ROWS,
   UniqueViolationError,
+  foreignKeyViolationNames,
+  uniqueViolationNames,
   type ConflictOutput,
   type PrefetchedRow,
   type Statement,
@@ -83,11 +86,13 @@ import {
   checkValueBytes,
   ColumnChunk,
   encodeColumn,
+  gatherExactColumn,
   isNullAt,
   sourceSlot,
   MEMORY_CHUNK_ROWS,
 } from "./columns.js";
-import type { KeyDelta } from "./key-hash.js";
+import { KEY_DELTA_INITIAL_BYTES, type KeyDelta } from "./key-hash.js";
+import { missingVector } from "./missing-value.js";
 import type { Memtable } from "./memtable.js";
 import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
@@ -198,7 +203,10 @@ export interface EngineHooks {
   }>;
   transactionSequences(owner: object): SequenceAccess;
   /** Adds an index's delta to the table's live memtable (createIndex). */
-  addIndexDelta(tableId: number, indexId: number): Memtable;
+  addIndexDelta(
+    tableId: number,
+    indexId: number,
+  ): { memtable: Memtable; created: boolean; frozen: Memtable | null };
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
   /** `rows`: the step's row count, for the rollback pins its freezes may reserve. `step`: the
    * caller's identity for this step, which `stepStored` names. */
@@ -732,7 +740,6 @@ export class TransactionImpl implements WriteTransaction {
     for (let k = 0; k < spans.length; k += 3)
       need(columnLists[spans[k] ?? 0]).push(scratch.bytes.subarray(spans[k + 1], spans[k + 2]));
     for (const mutation of ftsMutationScan(this)) if (mutation !== null) effects.push(mutation);
-    if (this.ftsEffect) effects.push(this.ftsEffect);
     for (const reset of this.hooks.txSequenceResets()) {
       effects.push({
         kind: "sequence",
@@ -740,6 +747,8 @@ export class TransactionImpl implements WriteTransaction {
         reservedThrough: reset.reservedThrough,
       });
     }
+    // FTS effect must remain strictly last so `#sealFtsClaim` patches `invalidated` at the final byte.
+    if (this.ftsEffect) effects.push(this.ftsEffect);
     return effects;
   }
 
@@ -798,12 +807,6 @@ export class TransactionImpl implements WriteTransaction {
 
   *loggedChanges(): Generator<LoggedChange> {
     for (const entry of this.undo) if (entry.kind === "catalog") yield* entry.logged;
-  }
-
-  /** A table's schema version in the transaction's catalog, or the committed one (dropped later). */
-  tableVersion(tableId: number): number | undefined {
-    return (this.catalog.table(tableId) ?? this.hooks.committedCatalog().table(tableId))
-      ?.schemaVersion;
   }
 
   /** Restamps every pending change with `lsn` (after the frame is appended). */
@@ -1660,36 +1663,93 @@ export class StatementImpl implements Statement {
     nextCatalog: Catalog,
     addedFks: readonly ForeignKeyDef[],
   ): Promise<void> {
-    const rowIds: number[] = [];
+    const needed = new Set<number>();
+    for (const fk of addedFks) for (const id of fk.columnIds) needed.add(id);
+    const oldMeta = tableDefMeta(table.def);
+    const wantedOld = new Set<number>();
+    for (const id of needed) if (oldMeta.indexById.has(id)) wantedOld.add(id);
+    const current = this.current();
+    const writer = new TableWriterImpl(this, nextTable, {});
+    const flush = async (ids: number[]): Promise<void> => {
+      this.#checkOpen();
+      const read = wantedOld.size > 0 ? await this.readRows(table, ids, wantedOld) : null;
+      const vectors: Vector[] = nextTable.columns.map((column) => {
+        if (!needed.has(column.id)) return missingVector(column, ids.length);
+        const oldIdx = oldMeta.indexById.get(column.id);
+        if (oldIdx !== undefined && read !== null) return need(read[oldIdx]);
+        return missingVector(column, ids.length);
+      });
+      await writer
+        .validateForeignKeys(addedFks, vectors, nextCatalog, current, nextTable.id)
+        .catch(this.#checkRefusal);
+    };
+    let batchIds: number[] = [];
     for (const segment of table.segments) {
       this.#checkOpen();
       if (segment.liveRowCount === 0) continue;
       const deletions = await this.readWithBudget(() => segment.deletions());
-      for (let position = 0; position < segment.rowCount; position++)
-        if (!deletions?.isDeleted(position))
-          rowIds.push(table.rowId(segment.index * 65_536 + position));
-    }
-    if (rowIds.length === 0) return;
-    const current = this.current();
-    const writer = new TableWriterImpl(this, table.def, {});
-    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
-      this.#checkOpen();
-      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
-      const vectors = await this.readRows(table, ids);
-      await writer.validateForeignKeys(addedFks, vectors, nextCatalog, current, nextTable.id);
+      for (let position = 0; position < segment.rowCount; position++) {
+        if (deletions?.isDeleted(position)) continue;
+        batchIds.push(table.rowId(segment.index * 65_536 + position));
+        if (batchIds.length === MEMORY_CHUNK_ROWS) {
+          await flush(batchIds);
+          batchIds = [];
+        }
+      }
+      if (batchIds.length > 0) {
+        await flush(batchIds);
+        batchIds = [];
+      }
     }
     this.#checkOpen();
   }
 
   /** Index entries for every live row of a table that gains an index in this statement. */
   #backfill(index: IndexDef): MaybePromise<void> {
-    const memtable = this.tx.hooks.addIndexDelta(index.tableId, index.id);
-    this.tx.undo.push({ kind: "indexDelta", statement: this.ordinal, memtable, indexId: index.id });
-    const current = this.current();
-    const table = current.internalTable(index.tableId);
-    const def = need(this.tx.catalog.table(index.tableId));
-    const wanted = new Set(index.columnIds);
     const work = async () => {
+      const def = need(this.tx.catalog.table(index.tableId));
+      const openStep = {};
+      const openBytes = () => {
+        const live = this.tx.hooks.state().tables.get(index.tableId)?.memtables.at(-1);
+        if (live !== undefined && stepCharges.memtableTakes(live, def.schemaVersion, 1))
+          return live.deltas.has(index.id) ? 0 : KEY_DELTA_INITIAL_BYTES + live.deltaObjects;
+        return stepCharges.emptyMemtableBytes({
+          def,
+          memtableRows: this.tx.hooks.memtableRows,
+        });
+      };
+      const admitOpen = this.tx.hooks.admit(0, openBytes, this.memoryWait(), 0, openStep);
+      if (admitOpen instanceof Promise) await admitOpen;
+      let memtable!: Memtable;
+      try {
+        const added = this.guard(() => {
+          this.tx.hooks.reserveRollback?.();
+          const result = this.tx.hooks.addIndexDelta(index.tableId, index.id);
+          memtable = result.memtable;
+          if (result.created) {
+            this.tx.undo.push({
+              kind: "freeze",
+              statement: this.ordinal,
+              tableId: index.tableId,
+              created: result.memtable,
+              frozen: result.frozen,
+            });
+            this.tx.hooks.assignRollback?.();
+          }
+          this.tx.undo.push({
+            kind: "indexDelta",
+            statement: this.ordinal,
+            memtable: result.memtable,
+            indexId: index.id,
+          });
+        });
+        if (added instanceof Promise) await added;
+      } finally {
+        this.tx.hooks.stepStored?.(openStep);
+      }
+      const current = this.current();
+      const table = current.internalTable(index.tableId);
+      const wanted = new Set(index.columnIds);
       const writer = new TableWriterImpl(this, def, {});
       await scanProjectedSegments(
         table,
@@ -1851,7 +1911,12 @@ export class StatementImpl implements Statement {
     };
     for (const suspect of this.suspects)
       if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
-        throw new UniqueViolationError(suspect.tableId, suspect.indexId, suspect.key);
+        throw new UniqueViolationError(
+          suspect.tableId,
+          suspect.indexId,
+          suspect.key,
+          uniqueViolationNames(this.catalog, suspect.tableId, suspect.indexId),
+        );
     for (const check of this.childChecks)
       if (
         this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
@@ -1862,6 +1927,7 @@ export class StatementImpl implements Statement {
           check.fkId,
           "missingParent",
           check.key,
+          foreignKeyViolationNames(this.catalog, check.childTableId, check.fkId),
         );
     // `current` belongs to the statement (released with it).
   }
@@ -1929,6 +1995,7 @@ export class StatementImpl implements Statement {
                 .catch(this.#checkRefusal));
             if (children.length === 0) continue;
             const parent = need(this.tx.catalog.table(check.parentTableId));
+            const parentMeta = tableDefMeta(parent);
             const key = need(parent.indexes.find((candidate) => candidate.id === check.indexId));
             let rows = plans.get(child.id);
             if (rows === undefined) plans.set(child.id, (rows = new Map<number, NewValues>()));
@@ -1938,12 +2005,10 @@ export class StatementImpl implements Statement {
               fk.columnIds.forEach((columnId, k) => {
                 if (columns.has(columnId)) return; // a shared column: the same original key
                 const parentColumn = key.columnIds[k];
+                const parentIdx =
+                  parentColumn === undefined ? -1 : (parentMeta.indexById.get(parentColumn) ?? -1);
                 columns.set(columnId, {
-                  vector: need(
-                    check.next?.vectors[
-                      parent.columns.findIndex((column) => column.id === parentColumn)
-                    ],
-                  ),
+                  vector: need(check.next?.vectors[parentIdx]),
                   row: check.next?.row ?? 0,
                 });
               });
@@ -1955,13 +2020,37 @@ export class StatementImpl implements Statement {
       }
     for (const [childId, rows] of plans) {
       const def = need(this.tx.catalog.table(childId));
-      for (const [rowId, columns] of rows)
-        await new TableWriterImpl(this, def, { onRepeat: "first" }).applyUpdate(
-          [rowId],
-          [...columns.keys()],
-          [...columns.values()],
-          true,
-        );
+      const writer = new TableWriterImpl(this, def, { onRepeat: "first" });
+      // Group rows that update the same set of columns so we batch updates per chunk instead of
+      // running one TableWriterImpl + readRows + admitStep per child row.
+      const groups = new Map<
+        string,
+        {
+          readonly columnIds: number[];
+          readonly rowIds: number[];
+          readonly cols: Array<Array<{ readonly vector: Vector; readonly row: number }>>;
+        }
+      >();
+      for (const [rowId, columns] of rows) {
+        const columnIds = [...columns.keys()].sort((a, b) => a - b);
+        const sig = columnIds.join(",");
+        let group = groups.get(sig);
+        if (group === undefined) {
+          group = {
+            columnIds,
+            rowIds: [],
+            cols: columnIds.map(() => []),
+          };
+          groups.set(sig, group);
+        }
+        group.rowIds.push(rowId);
+        for (let k = 0; k < columnIds.length; k++) {
+          need(group.cols[k]).push(need(columns.get(need(columnIds[k]))));
+        }
+      }
+      for (const group of groups.values()) {
+        await writer.applyFollowBatch(group.rowIds, group.columnIds, group.cols, true);
+      }
     }
   }
 
@@ -1969,14 +2058,16 @@ export class StatementImpl implements Statement {
   async #deleted(check: ParentCheck): Promise<void> {
     const parentDef = this.current().internalTable(check.parentTableId).def;
     const key = parentDef.indexes.find((index) => index.id === check.indexId);
-    // The key is live in the parent again (another row took it): nothing to do.
+    // Whether the key is live in the parent again (another row took it): NO ACTION / CASCADE /
+    // SET NULL skip when a replacement row holds the key, whereas explicit RESTRICT still refuses
+    // any child referencing the deleted parent (PostgreSQL 18: RESTRICT 23001, NO ACTION 23503).
+    let live = 0;
     if (key !== undefined)
       try {
-        const live = await new ViewIndex(
+        live = await new ViewIndex(
           nonUnique(key),
           this.current().internalTable(check.parentTableId),
         ).countRange(check.key, 0, check.key.length);
-        if (live > 0) return;
       } catch (error) {
         this.#checkRefusal(error);
       }
@@ -1984,6 +2075,7 @@ export class StatementImpl implements Statement {
       for (const fk of child.foreignKeys) {
         if (!fk.enforced || fk.parentIndexId !== check.indexId || fk.supportIndexId === null)
           continue;
+        if (live > 0 && fk.onDelete !== "restrict") continue;
         const support = need(child.indexes.find((index) => index.id === fk.supportIndexId));
         // A covering supporting index holds the reference as a key prefix (ruling 4). The view is
         // read now: an earlier action may have rewritten these children.
@@ -2013,8 +2105,18 @@ export class StatementImpl implements Statement {
               })),
               true,
             );
-          else
-            throw new ForeignKeyViolationError(check.parentTableId, fk.id, "referenced", check.key);
+          else {
+            const names = foreignKeyViolationNames(this.catalog, check.parentTableId, fk.id);
+            if (fk.onDelete === "restrict")
+              throw new RestrictViolationError(check.parentTableId, fk.id, check.key, names);
+            throw new ForeignKeyViolationError(
+              check.parentTableId,
+              fk.id,
+              "referenced",
+              check.key,
+              names,
+            );
+          }
         } finally {
           scanned?.release();
         }
@@ -2036,8 +2138,56 @@ export class StatementImpl implements Statement {
 
 const NULL_KEY = new Uint8Array(0);
 
+interface TableDefMeta {
+  readonly indexById: Map<number, number>;
+  readonly columnIds: readonly number[];
+}
+
+const TABLE_DEF_META = new WeakMap<TableDef, TableDefMeta>();
+
+function tableDefMeta(def: TableDef): TableDefMeta {
+  let meta = TABLE_DEF_META.get(def);
+  if (meta === undefined) {
+    const indexById = new Map<number, number>();
+    const columnIds: number[] = new Array<number>(def.columns.length);
+    for (let i = 0; i < def.columns.length; i++) {
+      const col = need(def.columns[i]);
+      indexById.set(col.id, i);
+      columnIds[i] = col.id;
+    }
+    meta = { indexById, columnIds };
+    TABLE_DEF_META.set(def, meta);
+  }
+  return meta;
+}
+
+function isIdentitySelection(rows: Uint16Array): boolean {
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i] !== i) return false;
+  }
+  return true;
+}
+
+/** Gathers `rows` from `vector` into an exact-sized `FlatVector` (avoiding 2,048-slot chunks). */
+function gatherExactFlatVector(
+  type: TableDef["columns"][number]["type"],
+  vector: Vector,
+  rows: Uint16Array,
+): FlatVector {
+  const n = rows.length;
+  if (layoutOf(type) === "decimal") {
+    const chunk = new ColumnChunk(type);
+    chunk.append(vector, rows, 0, n);
+    return chunk.view();
+  }
+  return gatherExactColumn(type, n, (slot, out) => {
+    sourceSlot(vector, rows[slot] ?? 0, out);
+  });
+}
+
 export class TableWriterImpl implements TableWriter {
   readonly tableId: number;
+  readonly #meta: TableDefMeta;
   readonly #keys: KeyBatch;
   readonly #assigned: readonly number[];
   readonly #onRepeat: "error" | "first";
@@ -2057,6 +2207,7 @@ export class TableWriterImpl implements TableWriter {
     options: TableWriteOptions,
   ) {
     this.tableId = def.id;
+    this.#meta = tableDefMeta(def);
     this.#keys = statement.tx.hooks.keys;
     this.#assigned = options.assigned ?? [];
     this.#inputView =
@@ -2078,8 +2229,9 @@ export class TableWriterImpl implements TableWriter {
   readonly #step: StepTable;
 
   #columnIndex(columnId: number): number {
-    const index = this.def.columns.findIndex((column) => column.id === columnId);
-    if (index < 0) throw new RangeError(`Table ${this.def.name} has no column ${String(columnId)}`);
+    const index = this.#meta.indexById.get(columnId);
+    if (index === undefined)
+      throw new RangeError(`Table ${this.def.name} has no column ${String(columnId)}`);
     return index;
   }
 
@@ -2427,7 +2579,11 @@ export class TableWriterImpl implements TableWriter {
       for (let k = from; k < from + count; k++) {
         const row = rows === null ? k : (rows[k] ?? 0);
         if (isNullAt(vector, row)) {
-          if (!column.nullable) throw new NotNullViolationError(this.tableId, column.id, row);
+          if (!column.nullable)
+            throw new NotNullViolationError(this.tableId, column.id, row, {
+              tableName: this.def.name,
+              columnName: column.name,
+            });
           continue;
         }
         if (column.allowedValues !== undefined) {
@@ -2437,7 +2593,10 @@ export class TableWriterImpl implements TableWriter {
           if (data.layout !== "varlen")
             throw new TypeError("A closed text set received a non-text vector");
           if (!column.allowedValues.some((label) => varlenMatchesString(data, slot.index, label)))
-            throw new ClosedSetViolationError(this.tableId, column.id, row);
+            throw new ClosedSetViolationError(this.tableId, column.id, row, {
+              tableName: this.def.name,
+              columnName: column.name,
+            });
         }
       }
     });
@@ -2454,7 +2613,13 @@ export class TableWriterImpl implements TableWriter {
     const failure = this.statement
       .rules(this.tableId)
       .check({ length, columns, selection }, changed);
-    if (failure !== null) throw new CheckViolationError(this.tableId, failure.checkId, failure.row);
+    if (failure !== null) {
+      const checkDef = this.def.checks.find((c) => c.id === failure.checkId);
+      throw new CheckViolationError(this.tableId, failure.checkId, failure.row, {
+        tableName: this.def.name,
+        ...(checkDef === undefined ? {} : { constraintName: checkDef.name }),
+      });
+    }
   }
 
   insert(batch: Batch, written: Selection | null): MaybePromise<number> {
@@ -2463,18 +2628,11 @@ export class TableWriterImpl implements TableWriter {
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
       this.statement.beginMutation();
-      this.#checkShape(
-        batch.columns,
-        0,
-        this.def.columns.map((column) => column.id),
-      );
-      // Only this already-contiguous, non-null physical input takes the range plan. Foreign-key
-      // input retains the selected-row path used by deferred child checks.
+      this.#checkShape(batch.columns, 0, this.#meta.columnIds);
       const contiguous =
         batch.selection === null &&
         batch.length <= MAX_WRITE_BATCH_ROWS &&
-        this.def.foreignKeys.length === 0 &&
-        batch.columns.every((vector) => vector.form === "flat" && vector.validity === null);
+        batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
       return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
@@ -2741,12 +2899,13 @@ export class TableWriterImpl implements TableWriter {
         // The next take is written after the probe's read: only while the statement is open.
         if (put instanceof Promise) return put.then(() => this.statement.guard(next));
       }
-      // Foreign-key insertions keep the materialized selection contract above.
       if (rowIds !== null)
         this.#childChecks(
           columns,
-          need(plan.rows).subarray(plan.from, plan.from + plan.count),
+          plan.rows === null ? null : plan.rows.subarray(plan.from, plan.from + plan.count),
           rowIds,
+          plan.rows === null ? plan.from : 0,
+          plan.count,
         );
     };
     return next();
@@ -2790,9 +2949,8 @@ export class TableWriterImpl implements TableWriter {
         cursor += result.encoded;
       }
     } finally {
-      // Back to its first 4 KiB once its keys are used: a grown writer held nothing's credit
-      // between statements, and a live step's charge sizes its growth from there
-      // (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`).
+      // Keep warm up to KEY_WRITER_WARM_BYTES (64 KiB) while shrinking oversized buffers back to
+      // 4 KiB once their keys are used (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`).
       keys.writer.reset();
     }
   }
@@ -2819,7 +2977,13 @@ export class TableWriterImpl implements TableWriter {
           if (this.#hasNullKey(index, columns, row)) continue;
           const key = keys.key(k);
           if ((await parentView.countRange(key, 0, key.length)) === 0) {
-            throw new ForeignKeyViolationError(childTableId, fk.id, "missingParent", key.slice());
+            throw new ForeignKeyViolationError(
+              childTableId,
+              fk.id,
+              "missingParent",
+              key.slice(),
+              foreignKeyViolationNames(this.statement.catalog, childTableId, fk.id),
+            );
           }
         }
       }
@@ -2865,50 +3029,73 @@ export class TableWriterImpl implements TableWriter {
     if (count === 0 || this.statement.catalog.index(index.id)?.invalid === true) return undefined;
     return this.statement.after(this.#prepareKeyLimits([index], columns, rows, 0, count), () => {
       if (this.statement.catalog.index(index.id)?.invalid === true) return;
-      const delta = memtable.deltas.get(index.id);
-      if (delta === undefined) return;
-      const tx = this.statement.tx;
-      const seq = this.statement.seq;
-      const noNulls = index.columnIds.every((id) => {
-        const vector = columns[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
-      });
-      const first = delta.entryCount;
-      try {
-        for (const { keys, offset, count: part } of this.#encode(
-          index,
-          columns,
-          rows,
-          columns[0]?.length ?? count,
-          0,
-          count,
-        )) {
-          delta.addUnorderedBatch(
-            keys.writer.bytes,
-            keys.offsets,
-            part,
-            rowIds,
-            offset,
-            seq,
-            noNulls
-              ? undefined
-              : (k) => {
-                  const row = rows === null ? offset + k : (rows[offset + k] ?? 0);
-                  return this.#hasNullKey(index, columns, row);
-                },
-          );
-        }
-      } finally {
-        const added = delta.entryCount - first;
-        if (added > 0)
-          tx.undo.push({
-            kind: "delta",
-            statement: this.statement.ordinal,
-            delta,
-            entry: first,
-            count: added,
-          });
-      }
+      const plan: RowPlan = { rows, from: 0, count };
+      const keyBytes = stepCharges.keyBytes(this.#step, columns, plan, index.columnIds);
+      const batchGrowth = stepCharges.keyBatchGrowth(this.#step, plan, keyBytes, [
+        { columns, columnIds: index.columnIds },
+      ]);
+      const step = {};
+      const admit = this.statement.tx.hooks.admit(
+        0,
+        () => {
+          const d = memtable.deltas.get(index.id);
+          return (d?.appendBytes(count, count, keyBytes) ?? 0) + batchGrowth;
+        },
+        this.statement.memoryWait(),
+        0,
+        step,
+      );
+      return settle(admit, () =>
+        this.#stored(step, () =>
+          this.statement.guard(() => {
+            if (this.statement.catalog.index(index.id)?.invalid === true) return;
+            const delta = memtable.deltas.get(index.id);
+            if (delta === undefined) return;
+            const tx = this.statement.tx;
+            const seq = this.statement.seq;
+            const noNulls = index.columnIds.every((id) => {
+              const vector = columns[this.#columnIndex(id)];
+              return vector?.form === "flat" && vector.validity === null;
+            });
+            const first = delta.entryCount;
+            try {
+              for (const { keys, offset, count: part } of this.#encode(
+                index,
+                columns,
+                rows,
+                columns[0]?.length ?? count,
+                0,
+                count,
+              )) {
+                delta.addUnorderedBatch(
+                  keys.writer.bytes,
+                  keys.offsets,
+                  part,
+                  rowIds,
+                  offset,
+                  seq,
+                  noNulls
+                    ? undefined
+                    : (k) => {
+                        const row = rows === null ? offset + k : (rows[offset + k] ?? 0);
+                        return this.#hasNullKey(index, columns, row);
+                      },
+                );
+              }
+            } finally {
+              const added = delta.entryCount - first;
+              if (added > 0)
+                tx.undo.push({
+                  kind: "delta",
+                  statement: this.statement.ordinal,
+                  delta,
+                  entry: first,
+                  count: added,
+                });
+            }
+          }),
+        ),
+      );
     });
   }
 
@@ -2917,12 +3104,29 @@ export class TableWriterImpl implements TableWriter {
     if (this.statement.catalog.index(index.id)?.invalid === true) return undefined;
     const delta = memtable.deltas.get(index.id);
     if (delta === undefined || delta.entryCount === 0) return undefined;
-    delta.buildBulkOrder();
-    // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
-    if (index.unique && delta.entryCount > delta.keyCount) {
-      return this.#suspect(index, delta, 0, delta.entryCount);
-    }
-    return undefined;
+    const step = {};
+    const admit = this.statement.tx.hooks.admit(
+      0,
+      () => delta.bulkOrderBytes(),
+      this.statement.memoryWait(),
+      0,
+      step,
+    );
+    return settle(admit, () =>
+      this.#stored(step, () =>
+        this.statement.guard(() => {
+          if (this.statement.catalog.index(index.id)?.invalid === true) return undefined;
+          const d = memtable.deltas.get(index.id);
+          if (d === undefined || d.entryCount === 0) return undefined;
+          d.buildBulkOrder();
+          // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
+          if (index.unique && d.entryCount > d.keyCount) {
+            return this.#suspect(index, d, 0, d.entryCount);
+          }
+          return undefined;
+        }),
+      ),
+    );
   }
 
   #prepareKeyLimits(
@@ -3110,8 +3314,10 @@ export class TableWriterImpl implements TableWriter {
     columns: readonly Vector[],
     rows: Uint16Array | null,
     rowIds: readonly number[],
+    from = 0,
+    take = rows === null ? rowIds.length : rows.length,
   ): void {
-    const count = rows === null ? (columns[0]?.length ?? 0) : rows.length;
+    const total = columns[0]?.length ?? from + take;
     for (const fk of this.def.foreignKeys) {
       if (!fk.enforced) continue;
       const parent = this.statement.catalog.table(fk.parentTableId);
@@ -3123,11 +3329,13 @@ export class TableWriterImpl implements TableWriter {
         index,
         columns,
         rows,
-        columns[0]?.length ?? count,
+        total,
+        from,
+        take,
       ))
         for (let k = 0; k < part; k++) {
           const at = offset + k,
-            row = rows === null ? at : (rows[at] ?? 0);
+            row = rows === null ? from + at : (rows[from + at] ?? 0);
           if (this.#hasNullKey(index, columns, row)) continue;
           this.statement.childChecks.push({
             childTableId: this.tableId,
@@ -3278,6 +3486,53 @@ export class TableWriterImpl implements TableWriter {
   }
 
   /**
+   * Batched update for `ON UPDATE CASCADE` (`#follow`): updates `rowIds` in chunks of
+   * `MEMORY_CHUNK_ROWS`, where `perColumn[c][r]` gives the new `{ vector, row }` for column
+   * `columnIds[c]` of `rowIds[r]`.
+   */
+  async applyFollowBatch(
+    rowIds: readonly number[],
+    columnIds: readonly number[],
+    perColumn: ReadonlyArray<ReadonlyArray<{ readonly vector: Vector; readonly row: number }>>,
+    generate: boolean,
+  ): Promise<void> {
+    this.statement.checkLegacyWrite();
+    for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
+      const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
+      const n = ids.length;
+      const identity = new Uint16Array(n);
+      for (let i = 0; i < n; i++) identity[i] = i;
+      const sources = columnIds.map((columnId, c) => {
+        const list = need(perColumn[c]);
+        const first = need(list[from]);
+        let sameVector = true;
+        for (let i = 1; i < n; i++) {
+          if (list[from + i]?.vector !== first.vector) {
+            sameVector = false;
+            break;
+          }
+        }
+        if (sameVector) {
+          const rows = new Uint16Array(n);
+          for (let i = 0; i < n; i++) rows[i] = list[from + i]?.row ?? 0;
+          return { vector: first.vector, rows };
+        }
+        const colDef = need(this.def.columns[this.#columnIndex(columnId)]);
+        const chunk = new ColumnChunk(colDef.type);
+        const one = new Uint16Array(1);
+        for (let i = 0; i < n; i++) {
+          const item = need(list[from + i]);
+          one[0] = item.row;
+          chunk.append(item.vector, one, 0, 1);
+        }
+        return { vector: chunk.view(), rows: identity };
+      });
+      const done = this.statement.guard(() => this.#update(ids, columnIds, sources, generate));
+      if (done instanceof Promise) await done;
+    }
+  }
+
+  /**
    * An update a foreign-key action writes: every row gets the same value per assigned column
    * (`row` of `vector`), and stored generated columns are recomputed (`TableRules.generate`).
    * Row ids are this table's current rows; more than a chunk is done chunk by chunk.
@@ -3336,7 +3591,6 @@ export class TableWriterImpl implements TableWriter {
       prefetched ?? this.statement.readRows(table, rowIds, unchangedIds),
       (old) => {
         const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
-        const one = new Uint16Array(1);
         const columns: FlatVector[] = this.def.columns.map((column, c) => {
           const k = assigned.get(c);
           // Generated outputs replace data in this wrapper. OLD must keep its own wrapper
@@ -3346,12 +3600,15 @@ export class TableWriterImpl implements TableWriter {
             return generate && column.generatedSql !== null ? { ...previous } : previous;
           }
           const source = need(sources[k]);
-          const chunk = new ColumnChunk(column.type);
-          for (const row of source.rows) {
-            one[0] = row;
-            chunk.append(source.vector, one, 0, 1);
+          if (
+            source.vector.form === "flat" &&
+            layoutOf(column.type) !== "decimal" &&
+            source.vector.length === source.rows.length &&
+            isIdentitySelection(source.rows)
+          ) {
+            return generate && column.generatedSql !== null ? { ...source.vector } : source.vector;
           }
-          return chunk.view();
+          return gatherExactFlatVector(column.type, source.vector, source.rows);
         });
         const all = Uint16Array.from({ length: rowIds.length }, (_, k) => k);
         const rules = this.statement.rules(this.tableId);

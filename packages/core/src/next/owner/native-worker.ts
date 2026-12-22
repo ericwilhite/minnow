@@ -127,7 +127,17 @@ export function installOwnerWorker(
     }
     if (message?.t === "minnow:stepDown")
       void starting.then((host) => host.stop(message.reason ?? "closing", true)).catch(failure);
-    else if (message?.t === "minnow:lifecycle")
+    else if (message?.t === "minnow:broker" && message.brokerPort !== undefined) {
+      const nextBroker = message.brokerPort;
+      void starting
+        .then((host) => {
+          if (host.attachBroker !== undefined) host.attachBroker(nextBroker);
+          else nextBroker.close();
+        })
+        .catch(() => {
+          nextBroker.close();
+        });
+    } else if (message?.t === "minnow:lifecycle")
       void starting
         .then((host) => {
           if (message.event !== undefined && message.platform !== undefined)

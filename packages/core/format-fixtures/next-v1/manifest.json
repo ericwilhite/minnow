@@ -2,9 +2,9 @@
   "description": "Frozen next/ 1.0 stored-format fixtures. Written by scripts/write-next-format-fixture.mts; opened by packages/core/src/next/testing/format-v1-compat.test.ts.",
   "writerPackageVersion": "1.0.0-beta.3",
   "databaseName": "fixture",
-  "durableReaderVersion": 15,
-  "durableWriterVersion": 15,
-  "manifestFormatVersion": 18,
+  "durableReaderVersion": 16,
+  "durableWriterVersion": 16,
+  "manifestFormatVersion": 19,
   "indexedDbSchemaVersion": 2,
   "snapshotFormatVersion": 1,
   "writer": {
@@ -19,12 +19,12 @@
   },
   "files": {
     "opfs-v1.json.gz": {
-      "bytes": 47979,
-      "sha256": "3a03017140dcfb0a0d5c45e3ed780d0ffb1dd076a9c59b78b888a2cdf966cccc"
+      "bytes": 47985,
+      "sha256": "1e0d68e50b5b46bb66e48bb6518d5d7cbb67188584a82d9b516059723fb9710d"
     },
     "indexeddb-v1.json.gz": {
-      "bytes": 47371,
-      "sha256": "28202c1ca2dc369fbec2733d1071a63bf504b445cee91c673954d50a86e84544"
+      "bytes": 47366,
+      "sha256": "82225ce8599282e37d0a37b1a56bca12d2f7f6e97eab23e25ad168284508594a"
     },
     "snapshot-v1.minnow.gz": {
       "bytes": 39766,

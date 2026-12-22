@@ -62,6 +62,7 @@ import {
   type Scope,
 } from "./expressions.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
+import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
 import {
   andOf,
   at,
@@ -228,6 +229,27 @@ function aggregateDraft(
       orderBy: [],
       type: INT8,
       nullable: false,
+      big: false,
+    };
+  }
+  if (name === "BOOL_AND" || name === "BOOL_OR") {
+    const fn = name === "BOOL_AND" ? "bool_and" : "bool_or";
+    if (first === undefined) throw new PlanningError(`${fn} needs an argument`, "42601");
+    const raw = lowerExpression(first, scope, state);
+    const arg =
+      raw.pending !== undefined
+        ? coerce(raw, { kind: "bool" }, "implicit", builder.parameters)
+        : raw;
+    const result = aggregateResult(fn, [arg.expr.type]);
+    if (result === null)
+      throw new PlanningError(`function ${fn}(${arg.expr.type.kind}) does not exist`, "42883");
+    return {
+      fn,
+      args: [arg],
+      distinct,
+      orderBy: [],
+      type: result,
+      nullable: true,
       big: false,
     };
   }
@@ -891,7 +913,10 @@ export function installSubqueries(builder: PlanBuilder): void {
     );
     if (request.kind === "quantified")
       throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
-    const inner = lowerBlock(request.block, builder, uncorrelated);
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog);
+    const inner = lowerBlock(block, builder, uncorrelated);
     const init =
       request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
     rememberOrderOrigin(init.expr, {

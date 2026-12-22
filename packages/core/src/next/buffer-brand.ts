@@ -44,13 +44,78 @@ function read<T>(getter: Getter<T> | null, value: unknown): T | undefined {
   }
 }
 
+/**
+ * The host's own internal-slot brand checks, where it has them (Node, Deno and Bun:
+ * `util.types`, reached through `process.getBuiltinModule`, so a browser bundle imports nothing).
+ * They read the same slots as the intrinsic accessors, for values of any realm, but answer "no"
+ * without throwing: an intrinsic accessor called on an ordinary object throws, and a throw costs
+ * more than copying a small protocol message. Captured once at module load, like the accessors, so
+ * a later change to `util.types` changes nothing here.
+ */
+interface HostBrandChecks {
+  readonly isArrayBuffer: (value: unknown) => boolean;
+  readonly isSharedArrayBuffer: (value: unknown) => boolean;
+  readonly isAnyArrayBuffer: (value: unknown) => boolean;
+}
+
+function hostBrandChecks(): HostBrandChecks | null {
+  try {
+    const host = (
+      globalThis as {
+        process?: { getBuiltinModule?: (id: string) => unknown };
+      }
+    ).process;
+    const getBuiltinModule = host?.getBuiltinModule;
+    if (typeof getBuiltinModule !== "function") return null;
+    const types = (getBuiltinModule.call(host, "node:util") as { types?: unknown } | undefined)
+      ?.types as Partial<Record<keyof HostBrandChecks, unknown>> | undefined;
+    const isArrayBuffer = types?.isArrayBuffer;
+    const isSharedArrayBuffer = types?.isSharedArrayBuffer;
+    const isAnyArrayBuffer = types?.isAnyArrayBuffer;
+    if (
+      typeof isArrayBuffer !== "function" ||
+      typeof isSharedArrayBuffer !== "function" ||
+      typeof isAnyArrayBuffer !== "function"
+    )
+      return null;
+    const checks: HostBrandChecks = {
+      isArrayBuffer: (value) => isArrayBuffer.call(types, value) === true,
+      isSharedArrayBuffer: (value) => isSharedArrayBuffer.call(types, value) === true,
+      isAnyArrayBuffer: (value) => isAnyArrayBuffer.call(types, value) === true,
+    };
+    // Trust them only if they agree with the intrinsic accessors on every kind of value they will
+    // be asked about: a shimmed or partial `util` falls back to the accessors.
+    const plain = new ArrayBuffer(1);
+    const shared = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(1) : null;
+    const disguised = Object.setPrototypeOf(new ArrayBuffer(1), Object.prototype) as object;
+    const agrees =
+      checks.isArrayBuffer(plain) &&
+      checks.isAnyArrayBuffer(plain) &&
+      !checks.isSharedArrayBuffer(plain) &&
+      checks.isArrayBuffer(disguised) &&
+      !checks.isArrayBuffer({}) &&
+      !checks.isAnyArrayBuffer({ length: 1 }) &&
+      !checks.isSharedArrayBuffer({}) &&
+      !checks.isAnyArrayBuffer(new Uint8Array(1)) &&
+      (shared === null ||
+        (checks.isSharedArrayBuffer(shared) &&
+          checks.isAnyArrayBuffer(shared) &&
+          !checks.isArrayBuffer(shared)));
+    return agrees ? checks : null;
+  } catch {
+    return null;
+  }
+}
+
+const host = hostBrandChecks();
+
 /** Whether `value` is a (non-shared) `ArrayBuffer` of any realm, by its internal slots. */
 export function isArrayBufferBrand(value: unknown): value is ArrayBuffer {
+  if (typeof value !== "object" || value === null) return false;
+  if (host !== null) return host.isArrayBuffer(value);
   // `ArrayBuffer.prototype.byteLength` throws on anything but a non-shared ArrayBuffer (a
   // SharedArrayBuffer included) and returns 0 for a detached one.
-  return (
-    typeof value === "object" && value !== null && read(arrayBufferByteLength, value) !== undefined
-  );
+  return read(arrayBufferByteLength, value) !== undefined;
 }
 
 /**
@@ -59,11 +124,25 @@ export function isArrayBufferBrand(value: unknown): value is ArrayBuffer {
  */
 export function isSharedArrayBufferBrand(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
+  if (host !== null) return host.isSharedArrayBuffer(value);
   if (sharedArrayBufferByteLength !== null)
     return read(sharedArrayBufferByteLength, value) !== undefined;
   // No `SharedArrayBuffer` constructor in this context (a page that is not cross-origin
   // isolated): fall back to the tag, which is all a value made elsewhere can be told by here.
   return Object.prototype.toString.call(value) === "[object SharedArrayBuffer]";
+}
+
+/**
+ * Whether the host answers the brand checks without throwing (`util.types`): then
+ * `isAnyArrayBufferBrand` costs no exception for an ordinary object.
+ */
+export const hostBrandChecksAvailable: boolean = host !== null;
+
+/** Whether `value` is an `ArrayBuffer` or a `SharedArrayBuffer` of any realm, by internal slots. */
+export function isAnyArrayBufferBrand(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (host !== null) return host.isAnyArrayBuffer(value);
+  return isArrayBufferBrand(value) || isSharedArrayBufferBrand(value);
 }
 
 /**

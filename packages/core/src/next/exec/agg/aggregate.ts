@@ -953,9 +953,6 @@ export class AggregateOperator implements Operator {
   get stateCalls(): readonly number[] {
     return this.#aggregates.flatMap((a, call) => (a.updates ? [call] : []));
   }
-  get distinctCalls(): readonly number[] {
-    return this.#aggregates.flatMap((a, call) => (a.distinct === null ? [] : [call]));
-  }
   saveCall(call: number, group: number, row: StateRow): void {
     const a = this.#aggregates[call];
     if (!a?.updates || !a.accumulator.save) throw new Error("Missing transition owner");

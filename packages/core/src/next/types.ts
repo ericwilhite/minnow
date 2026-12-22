@@ -226,9 +226,28 @@ export interface NumericValue {
   readonly scale: number;
 }
 
+/** 10^0 … 10^22: every one is exact in a double. */
+const EXACT_POW10: readonly number[] = Array.from({ length: 23 }, (_, k) => 10 ** k);
+const SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
 /** Finite decimal to a float, correctly rounded through its exact decimal text. */
 export function decimalToFloat(c: bigint, scale: number): number {
+  if (c >= -SAFE_BIG && c <= SAFE_BIG && scale >= 0 && scale <= 22)
+    return safeDecimalToFloat(Number(c), scale);
   return Number(scale === 0 ? c.toString() : `${c.toString()}e-${String(scale)}`);
+}
+
+/**
+ * `decimalToFloat` for a safe-integer coefficient. When `|c| ≤ 2^53 − 1` and `0 ≤ scale ≤ 22`,
+ * both `c` and `10^scale` are exact doubles, so one IEEE division is the correctly rounded
+ * quotient (Clinger's fast path) and equals the parse of the decimal text. A zero coefficient is
+ * +0, as the text "0" parses.
+ */
+export function safeDecimalToFloat(c: number, scale: number): number {
+  if (c === 0) return 0;
+  if (scale >= 0 && scale <= 22 && Math.abs(c) <= Number.MAX_SAFE_INTEGER)
+    return scale === 0 ? c : c / (EXACT_POW10[scale] ?? 1);
+  return Number(scale === 0 ? BigInt(c).toString() : `${BigInt(c).toString()}e-${String(scale)}`);
 }
 
 /** PostgreSQL float to NUMERIC: 15 digits for float8, 6 for float4, and exact ties to even. */

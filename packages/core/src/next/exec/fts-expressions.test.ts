@@ -21,7 +21,7 @@ const match: ScalarExpr = {
   type: { kind: "bool" },
   args: [query, { op: "column", index: 0, type: TEXT }],
 };
-it("defers inactive CASE errors and raises demanded document errors", async () => {
+it("defers inactive CASE errors and skips oversized document cells as NULL when demanded", async () => {
   const governor = new Governor(32 << 20);
   for (const demanded of [false, true]) {
     const grant = await governor.admit({
@@ -55,12 +55,9 @@ it("defers inactive CASE errors and raises demanded document errors", async () =
       const [batch] = [...batchesOf([TEXT], [["a".repeat(16385)]])];
       if (!batch) throw Error("missing CASE batch");
       op.push(batch);
-      if (demanded) await expect(op.ready()).rejects.toThrow("16384");
-      else {
-        await op.ready();
-        await op.finish();
-        expect(sink.rows).toEqual([[false]]);
-      }
+      await op.ready();
+      await op.finish();
+      expect(sink.rows).toEqual([[demanded ? null : false]]);
     } finally {
       op.abort(new Error("cleanup"));
       await op.closed;

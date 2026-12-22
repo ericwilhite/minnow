@@ -162,12 +162,17 @@ async function keysOf(view: Snapshot, table: number): Promise<number[]> {
  */
 function awaitPoints(h: Harness) {
   const points = { armed: null as ((kind: "read" | "row read" | "other") => void) | null };
-  /** A store read made by an update's or delete's read of its old rows (write/rows.ts). */
+  /**
+   * A store read made by an update's or delete's read of its old rows: write/rows.ts
+   * `readColumns`, whose durable segments' directory, page and value reads all run under its
+   * `runDurable` (it replaced `readGroupRows`; a rename leaves this door unreached, and the
+   * declared reach says so).
+   */
   const rowRead = () => {
     const limit = Error.stackTraceLimit;
     Error.stackTraceLimit = 64;
     try {
-      return new Error().stack?.includes("readGroupRows") === true;
+      return new Error().stack?.includes("runDurable") === true;
     } finally {
       Error.stackTraceLimit = limit;
     }

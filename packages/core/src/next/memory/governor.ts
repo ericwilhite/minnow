@@ -446,6 +446,17 @@ export interface MemoryGovernor {
      */
     unregister?(): void;
   };
+  /**
+   * Notifies `onBlocked` with a transient `MemoryAdmissionError` whenever a queued holder-growth
+   * request on `chain` (background owner work without `statementWaits`) cannot be served because
+   * outside events (parked cursors, pinned cache) hold memory it needs and would fit once they
+   * release. Checked immediately on registration and on each knot-check pass. Does not reject the
+   * queued background request itself. Returns an unsubscribe callback.
+   */
+  watchOutsideBlock?(
+    chain: HolderChain,
+    onBlocked: (error: MemoryAdmissionError) => void,
+  ): () => void;
 }
 
 /** What a statement keeps held while one of its requests waits (`servableNow`). */
@@ -1646,6 +1657,38 @@ export class Governor implements MemoryGovernor {
    * continues (review 10): unrelated grant activity cannot mask a stalled waiter indefinitely. */
   static stallDeadlineWindows = 6;
   readonly #grantObservers = new Set<(event: GrantEvent) => void>();
+  readonly #outsideBlockWatchers = new Map<
+    HolderChain,
+    Set<(error: MemoryAdmissionError) => void>
+  >();
+
+  watchOutsideBlock(
+    chain: HolderChain,
+    onBlocked: (error: MemoryAdmissionError) => void,
+  ): () => void {
+    const unsubscribe = (): void => {
+      const current = this.#outsideBlockWatchers.get(chain);
+      if (current === undefined) return;
+      current.delete(onBlocked);
+      if (current.size === 0) this.#outsideBlockWatchers.delete(chain);
+    };
+    let watchers = this.#outsideBlockWatchers.get(chain);
+    if (watchers === undefined) {
+      watchers = new Set();
+      this.#outsideBlockWatchers.set(chain, watchers);
+    }
+    watchers.add(onBlocked);
+    const immediate = this.#outsideBlockErrorFor(chain, this.#members());
+    if (immediate !== null) {
+      try {
+        onBlocked(immediate);
+      } catch (error) {
+        unsubscribe();
+        throw error;
+      }
+    }
+    return unsubscribe;
+  }
 
   /** Reports every grant synchronously, with the queues as they stand at that moment, so a
    * suite checks the serving order itself rather than promise resolution, which lags the grant
@@ -3092,6 +3135,7 @@ export class Governor implements MemoryGovernor {
         refused = true;
         continue;
       }
+      if (this.#outsideBlockWatchers.size > 0) this.#notifyOutsideBlockWatchers(members);
       if (members.length === 0) {
         this.#ledger.clear();
         this.#allFitOwners.clear();
@@ -3275,6 +3319,54 @@ export class Governor implements MemoryGovernor {
       return true;
     }
     return false;
+  }
+
+  #outsideBlockErrorFor(
+    chain: HolderChain,
+    members: readonly Member[],
+  ): MemoryAdmissionError | null {
+    const candidate = (request: Request) =>
+      request.chain === chain &&
+      request.holdings === null &&
+      request.pending.size === 0 &&
+      request.reclaimTried;
+    if (!this.#holders.some(candidate)) return null;
+    const outside = this.pinnedCacheBytes + this.callerHeldBytes;
+    if (outside <= 0) return null;
+    const progress = this.#progress;
+    const { state, left, without } = this.#bank(members, false);
+    if (this.#progress !== progress) return null;
+    let freed: RoomState | null = null;
+    for (const job of left) {
+      if (!candidate(job)) continue;
+      const rawRoom = roomMost(this, state, job.includesProgress);
+      freed ??= without();
+      if (job.bytes > roomMost(this, freed, job.includesProgress)) continue;
+      return this.#refusal(
+        job.label,
+        job.bytes,
+        job.includesProgress,
+        Math.max(0, rawRoom),
+        "external",
+      );
+    }
+    return null;
+  }
+
+  #notifyOutsideBlockWatchers(members: readonly Member[]): void {
+    const outside = this.pinnedCacheBytes + this.callerHeldBytes;
+    if (outside <= 0) return;
+    for (const [chain, watchers] of [...this.#outsideBlockWatchers]) {
+      const error = this.#outsideBlockErrorFor(chain, members);
+      if (error === null) continue;
+      for (const notify of [...watchers]) {
+        try {
+          notify(error);
+        } catch {
+          // Isolate watcher failures so knot breaking and ledger cleanup cannot be aborted.
+        }
+      }
+    }
   }
 
   /**

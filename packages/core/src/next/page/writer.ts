@@ -1231,7 +1231,7 @@ class BytesWriter extends ColumnWriter {
       // No nulls: one bulk copy and a rebase of the offsets.
       const first = data.offsets[from] ?? 0;
       const last = data.offsets[from + count] ?? 0;
-      if (cursor + last - first > this.bytes.length) this.#growBytes(cursor + last - first);
+      if (cursor + last - first > this.bytes.length) this.#growBytes(cursor + last - first, cursor);
       this.bytes.set(data.bytes.subarray(first, last), cursor);
       const shift = cursor - first;
       for (let k = 1; k <= count; k++) this.offsets[at + k] = (data.offsets[from + k] ?? 0) + shift;
@@ -1246,7 +1246,7 @@ class BytesWriter extends ColumnWriter {
         const start = data.offsets[row] ?? 0;
         const end = data.offsets[row + 1] ?? 0;
         const length = end - start;
-        if (cursor + length > this.bytes.length) this.#growBytes(cursor + length);
+        if (cursor + length > this.bytes.length) this.#growBytes(cursor + length, cursor);
         if (length > 32) this.bytes.set(data.bytes.subarray(start, end), cursor);
         else for (let b = 0; b < length; b++) this.bytes[cursor + b] = data.bytes[start + b] ?? 0;
         cursor += length;
@@ -1308,7 +1308,8 @@ class BytesWriter extends ColumnWriter {
     const slot = this.rows;
     this.setValidity(vector, index, 1);
     const cursor = this.offsets[slot] ?? 0;
-    if (cursor + pointer.length > this.bytes.length) this.#growBytes(cursor + pointer.length);
+    if (cursor + pointer.length > this.bytes.length)
+      this.#growBytes(cursor + pointer.length, cursor);
     this.bytes.set(pointer, cursor);
     this.offsets[slot + 1] = cursor + pointer.length;
     this.#large[slot >>> 5] = (this.#large[slot >>> 5] ?? 0) | (1 << (slot & 31));
@@ -1318,12 +1319,12 @@ class BytesWriter extends ColumnWriter {
     this.bytesWritten += length;
   }
 
-  #growBytes(needed: number): void {
+  #growBytes(needed: number, used = this.offsets[this.rows] ?? 0): void {
     let size = this.bytes.length * 2;
     while (size < needed) size *= 2;
     this.writer.memory.grow(size);
     const grown = new Uint8Array(size);
-    grown.set(this.bytes.subarray(0, this.offsets[this.rows] ?? 0));
+    grown.set(this.bytes.subarray(0, used));
     this.writer.memory.free(this.bytes.length);
     this.bytes = grown;
   }
@@ -1741,11 +1742,6 @@ export class GroupWriter {
   /** Bytes the writer holds now (all of it charged when a grant was given). */
   get retainedBytes(): number {
     return this.memory.bytes;
-  }
-
-  /** Bytes held now apart from dictionaries; and the most it held at once. */
-  get workingBytes(): number {
-    return this.memory.working;
   }
   get peakWorkingBytes(): number {
     return this.memory.peakWorking;

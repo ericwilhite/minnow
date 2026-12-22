@@ -5654,10 +5654,8 @@ acknowledgement is lost the slots are read before the reopen (memory/README.md "
 inventory"). Failed unpublished imports preserve the old data.
 
 When a cancelled reopen cannot fit at once, or native recovery cannot finish, the owner steps down
-unopened and releases its lease. The next call on that connection then fails with
-`OwnerUnreachableError` (code `MINNOW_OWNER_UNREACHABLE`); its `effect` says whether that request
-may have run, and its message says to reconnect. Reconnecting, or opening the database again,
-starts a new owner over whichever database is live: the old one when nothing was published.
+unopened and releases its lease. The client reconnects by itself: the next call on that connection
+starts a new owner over whichever database is live, the old one when nothing was published.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a
 new client, including after the importing client succeeds. Failed imports reset connections

@@ -262,9 +262,8 @@ it("bounds batches that double one arena several times in a step (the resize ove
 it("bounds one write-path batch that doubles a fresh arena several times", async () => {
   // The executor hands the write path byte-bounded batches; its `insert` takes any batch. 300
   // rows of 4,100 bytes in one: the fresh arena ends at 2 MiB with the 1 MiB one beside it, half
-  // again more than twice the input. One NULL keeps the batch on the value-by-value append, which
-  // doubles the arena as it goes (an all-non-null batch is copied at once, one resize:
-  // write/columns.ts `#appendDenseBytes`).
+  // again more than twice the input. A dictionary vector takes the value-by-value append, which
+  // doubles the arena as it goes (flat varlen batches, even with NULLs, pre-sum and resize once).
   const h = new Harness("strict", "memory", 1 << 16);
   Object.defineProperty(h, "governor", { value: new Governor(512 * MiB) });
   const path = await h.open();
@@ -281,14 +280,22 @@ it("bounds one write-path batch that doubles a fresh arena several times", async
         ).id ?? 0;
     });
     const ids = Array.from({ length: 300 }, (_, i) => i);
+    const dictValues = texts(["w".repeat(4100)]);
+    const codes = new Int32Array(300);
+    const validity = new Uint32Array(Math.ceil(300 / 32)).fill(0xffffffff);
+    validity[150 >>> 5] = (validity[150 >>> 5] ?? 0) & ~(1 << (150 & 31));
+    const dictVec = {
+      form: "dictionary" as const,
+      type: TEXT,
+      length: 300,
+      validity,
+      codes,
+      dictionary: dictValues,
+      dictionaryId: 1,
+    };
     watch.statement("write-path batch 300×4100");
     await autocommit(path, (s) =>
-      s
-        .table(t)
-        .insert(
-          batch(ints(ids), texts(ids.map((i) => (i === 150 ? null : "w".repeat(4100))))),
-          null,
-        ),
+      s.table(t).insert({ columns: [ints(ids), dictVec], length: 300, selection: null }, null),
     );
     watch.end();
     expect(watch.steps.length).toBe(1);

@@ -428,14 +428,16 @@ async function consumerAtCap(
 }
 
 it("keeps the late recipe over an outer sort only where admission can grant it", async () => {
-  // Late fetch needs about 82.0 MB here. At 80 MiB that is under the nominal cap but above what
-  // admission can grant once the owner's lifetime holdings are counted, so the ordinary recipe
-  // (about 69.8 MB) serves it. At 88 MiB admission can grant about 89.2 MB with the progress
-  // class (77.6 MB without it), so the late recipe runs.
+  // The late recipe peaks at about 80.7 MB of governed memory here (owner holdings included),
+  // the ordinary one at about 69.7 MB. At 76 MiB (79.7 MB) admission cannot grant the late recipe,
+  // so the ordinary one serves it; from 77 MiB it runs late. (Before c11261110/c3c89da4c sized
+  // against `servableNow` and held two copies of each value under tight headroom, late peaked at
+  // 85.1 MB and the switch was between 80 and 84 MiB.)
   const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
   for (const [mib, late] of [
     [72, false],
-    [80, false],
+    [76, false],
+    [80, true],
     [88, true],
     [96, true],
   ] as const)
@@ -479,8 +481,17 @@ it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
           const shape = { width, count, limit, inRange, descending };
           // Each cap starts from a fresh database: the same memory state at every cap and for
           // both recipes. Late sort is optional (memory/README.md, optional working sets): the
-          // statement must be served wherever the ordinary recipe is.
+          // statement must be served wherever the ordinary recipe is. Within about 3 MiB of the
+          // smallest cap that always serves, either recipe is served or refused by whether the
+          // writer's idle credit came back before the statement was sized; so two answers that
+          // disagree break the law only when each is that cap's constant answer.
           const caps = Array.from({ length: 9 }, (_, k) => 64 + offset + 8 * k);
+          const constantly = async (mib: number, ordinary: boolean, answer: boolean) => {
+            for (let again = 0; again < 4; again++)
+              if ((await consumerAtCap(mib * MiB, shape, consumer, ordinary)).served !== answer)
+                return false;
+            return true;
+          };
           const served: number[] = [];
           for (const mib of caps) {
             const run = await consumerAtCap(mib * MiB, shape, consumer);
@@ -489,16 +500,20 @@ it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
               reach.reach(run.late ? "late recipe" : "generic recipe");
             } else
               expect(
-                (await consumerAtCap(mib * MiB, shape, consumer, true)).served,
+                (await consumerAtCap(mib * MiB, shape, consumer, true)).served &&
+                  (await constantly(mib, true, true)) &&
+                  (await constantly(mib, false, false)),
                 `${String(mib)} MiB: refused where the ordinary recipe is served`,
               ).toBe(false);
           }
           const largest = caps.at(-1) ?? 0;
           expect(served.at(-1), "served at the largest cap").toBe(largest);
           const first = served[0] ?? largest;
-          expect(served, "served at every cap above the first that serves").toEqual(
-            caps.filter((mib) => mib >= first),
-          );
+          for (const mib of caps.filter((mib) => mib > first && !served.includes(mib)))
+            expect(
+              (await constantly(first, false, true)) && (await constantly(mib, false, false)),
+              `${String(mib)} MiB: refused above ${String(first)} MiB, which serves`,
+            ).toBe(false);
           reach.reach(inRange ? "in range" : "out of range");
           reach.reach(descending ? "descending" : "ascending");
           reach.reach(consumer);

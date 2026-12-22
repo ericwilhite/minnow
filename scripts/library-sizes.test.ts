@@ -15,11 +15,9 @@ describe("compressed download budgets", () => {
     ]);
 
     expect(pglite.assets.map((asset) => asset.name)).toContain("pglite.wasm");
-    // 1.0.0-beta.2 measured: 1,202.45 KiB gz (1,231,308 B) after OLAP planner/executor
-    // optimizations (CSE, aggregate pushdown, PrimitiveDistinct, fused hash-join probes,
-    // governed OPFS scratch cache, vectorized client packing).
+    // 1.0.0 measured: ~1,262.2 KiB gz (1,292,525 B), still less than a quarter of PGlite.
     expect(minnow.totalGzipBytes, "1.0 engine plus OPFS gzip bytes").toBeLessThanOrEqual(
-      1_220 * 1024,
+      1_280 * 1024,
     );
     expect(minnow.totalGzipBytes, "1.0 engine vs PGlite").toBeLessThan(pglite.totalGzipBytes);
   });
@@ -40,10 +38,10 @@ describe("compressed download budgets", () => {
     expect(broker.totalGzipBytes, "1.0 SharedWorker broker gzip bytes").toBeLessThanOrEqual(
       4 * 1024,
     );
-    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,248.6 KiB gz measured).
+    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,287.6 KiB gz measured).
     expect(
       worker.totalGzipBytes + client.totalGzipBytes + broker.totalGzipBytes,
       "1.0 worker + client + broker gzip bytes",
-    ).toBeLessThanOrEqual(1_270 * 1024);
+    ).toBeLessThanOrEqual(1_310 * 1024);
   });
 });

@@ -375,6 +375,18 @@ export class WriteCredits {
     return this.#mergeFloor !== 0 || this.#mergeActive !== null;
   }
 
+  /**
+   * The last running commit ended. One refused or cancelled between its funded wait and the
+   * recheck that takes the funding up (`prepareCommit`) leaves the funding behind: no reclaim
+   * could return the commit window from an idle writer, and the safety order, which counts an
+   * idle writer's credit as finite, let a statement wait for it without end.
+   */
+  dropCommitFunding(): void {
+    if (this.#commitFunding === 0 && this.#commitMetadataFunding === 0) return;
+    this.#commitFunding = this.#commitMetadataFunding = 0;
+    if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
+  }
+
   /** Commit encoding and visibility installation use one atomic prepayment. */
   prepareCommit(signal?: AbortSignal, holdings?: () => WaitingHoldings): MaybePromise<void> {
     if (this.commits.held >= this.minimum.commits) {
@@ -1350,6 +1362,7 @@ export class WriteCredits {
     signal: AbortSignal | undefined,
     complete: boolean,
     headroom = this.#metadataHeadroom,
+    statementWaits = false,
   ): MaybePromise<void> {
     const wanted = Math.max(0, bytes - (this.#mergeActive?.held ?? 0));
     const metadata = this.metadata.allocated + headroom;
@@ -1362,10 +1375,18 @@ export class WriteCredits {
           () => this.metadata.allocated + headroom,
           complete,
           complete ? "merge" : undefined,
+          false,
+          undefined,
+          statementWaits,
         );
   }
 
-  async acquireMerge(label: string, bytes: number): Promise<Grant> {
+  async acquireMerge(
+    label: string,
+    bytes: number,
+    signal?: AbortSignal,
+    statementWaits = false,
+  ): Promise<Grant> {
     if (this.#mergeActive || this.#mergeFloor !== 0)
       throw new Error("Merge credit is already in use");
     const headroom = this.#metadataHeadroom;
@@ -1376,9 +1397,10 @@ export class WriteCredits {
         guard.round(this.merge.held + this.metadata.held);
         // mergeRuns consumes a ByteBudget: its entire I/O/encoder workspace is
         // prepaid here and never borrows the shared legacy reserve (rules2/3/5).
-        const ready = this.#prepareMerge(bytes, undefined, true, headroom);
+        const ready = this.#prepareMerge(bytes, signal, true, headroom, statementWaits);
         if (ready instanceof Promise) await ready;
         this.#check();
+        signal?.throwIfAborted();
         // A foreign admission can reclaim idle forecasts while preparation awaits.
         // Pin only funded credit, synchronously with its last check.
         if (this.merge.held >= bytes && this.metadata.held >= this.metadata.allocated + headroom)

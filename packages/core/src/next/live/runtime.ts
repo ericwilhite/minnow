@@ -45,39 +45,155 @@ interface ResultFingerprint {
   readonly columns: number;
   readonly frames: number;
 }
-interface Entry {
-  readonly sql: string;
+/**
+ * The sums the governor and the commit path read over every open subscription, kept as running
+ * totals instead of scanned: the governor reads `evictableBytes` and `pinnedBytes` on every
+ * eviction decision, and every commit visited every subscription to find those whose
+ * dependencies are unknown. Only entries in the runtime's set count (`attach`/`detach`).
+ */
+class LiveTotals {
+  /** Results an eviction may drop: an entry's `bytes` unless a data delivery awaits its ack. */
+  evictable = 0;
+  /** What open subscriptions keep until closed: metadata, dependency index, pending failure. */
+  pinned = 0;
+  /** Open subscriptions whose dependencies are not known: every commit dirties them. */
+  readonly unknown = new Set<Entry>();
+}
+
+/**
+ * One subscription. The fields the totals sum are accessors: each assignment moves the totals by
+ * its own difference, so they never drift from what a scan would find.
+ */
+class Entry {
   params: readonly WireValue[];
-  readonly deliver: (result: LiveDelivery) => void;
-  readonly error: (error: WireError, version: number) => void;
-  readonly ended: () => void;
-  readonly metadata: number;
-  readonly abort: AbortController;
-  tables: readonly number[];
-  dependencyBytes: number;
-  dependenciesKnown: boolean;
-  retired: boolean;
-  ready: Promise<void> | null;
-  dirty: boolean;
-  closed: boolean;
-  running: boolean;
-  waiting: number | null;
-  waitingResult: boolean;
-  errored: boolean;
-  sentAt: number;
-  acknowledgedLsn: number | null;
-  retained: LiveDelivery | null;
-  fingerprint: ResultFingerprint | null;
-  bytes: number;
-  stage: LiveDelivery | null;
-  stageBytes: number;
-  cloneBytes: number;
-  failure: WireError | null;
-  failureBytes: number;
-  failed: boolean;
-  session: EngineSession | null;
-  plan: PlannedStatement | null;
-  estimatedBytes: number;
+  readonly abort: AbortController = ownedController();
+  tables: readonly number[] = [];
+  retired = false;
+  ready: Promise<void> | null = null;
+  dirty = true;
+  closed = false;
+  running = false;
+  errored = false;
+  planError = false;
+  sentAt = 0;
+  acknowledgedLsn: number | null = null;
+  retained: LiveDelivery | null = null;
+  fingerprint: ResultFingerprint | null = null;
+  stage: LiveDelivery | null = null;
+  stageBytes = 0;
+  cloneBytes = 0;
+  failure: WireError | null = null;
+  failed = false;
+  session: EngineSession | null = null;
+  plan: PlannedStatement | null = null;
+  estimatedBytes = 0;
+
+  #attached = false;
+  #bytes = 0;
+  #waiting: number | null = null;
+  #waitingResult = false;
+  #dependencyBytes = 0;
+  #failureBytes = 0;
+  #dependenciesKnown = false;
+
+  constructor(
+    readonly totals: LiveTotals,
+    readonly sql: string,
+    params: readonly WireValue[],
+    readonly deliver: (result: LiveDelivery) => void,
+    readonly error: (error: WireError, version: number) => void,
+    readonly ended: () => void,
+    readonly metadata: number,
+  ) {
+    this.params = params;
+  }
+
+  #evictable(): number {
+    return this.#waiting === null || !this.#waitingResult ? this.#bytes : 0;
+  }
+  #pinned(): number {
+    return this.metadata + this.#dependencyBytes + this.#failureBytes;
+  }
+  /** Runs `apply` with this entry's share of the totals taken out and put back after. */
+  #moving(apply: () => void): void {
+    if (!this.#attached) {
+      apply();
+      return;
+    }
+    const totals = this.totals;
+    totals.evictable -= this.#evictable();
+    totals.pinned -= this.#pinned();
+    apply();
+    totals.evictable += this.#evictable();
+    totals.pinned += this.#pinned();
+  }
+
+  /** Counts this entry in the totals: it joined the runtime's set. */
+  attach(): void {
+    if (this.#attached) return;
+    this.#attached = true;
+    this.totals.evictable += this.#evictable();
+    this.totals.pinned += this.#pinned();
+    if (!this.#dependenciesKnown) this.totals.unknown.add(this);
+  }
+  /** Stops counting this entry: it left the runtime's set. */
+  detach(): void {
+    if (!this.#attached) return;
+    this.totals.evictable -= this.#evictable();
+    this.totals.pinned -= this.#pinned();
+    this.totals.unknown.delete(this);
+    this.#attached = false;
+  }
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+  set bytes(value: number) {
+    this.#moving(() => {
+      this.#bytes = value;
+    });
+  }
+  get waiting(): number | null {
+    return this.#waiting;
+  }
+  set waiting(value: number | null) {
+    this.#moving(() => {
+      this.#waiting = value;
+    });
+  }
+  get waitingResult(): boolean {
+    return this.#waitingResult;
+  }
+  set waitingResult(value: boolean) {
+    this.#moving(() => {
+      this.#waitingResult = value;
+    });
+  }
+  get dependencyBytes(): number {
+    return this.#dependencyBytes;
+  }
+  set dependencyBytes(value: number) {
+    this.#moving(() => {
+      this.#dependencyBytes = value;
+    });
+  }
+  get failureBytes(): number {
+    return this.#failureBytes;
+  }
+  set failureBytes(value: number) {
+    this.#moving(() => {
+      this.#failureBytes = value;
+    });
+  }
+  get dependenciesKnown(): boolean {
+    return this.#dependenciesKnown;
+  }
+  set dependenciesKnown(value: boolean) {
+    this.#dependenciesKnown = value;
+    if (!this.#attached) return;
+    if (value) this.totals.unknown.delete(this);
+    else this.totals.unknown.add(this);
+  }
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
 /** The runtime's own base charge, held from construction until close. */
@@ -335,6 +451,7 @@ function scheduleTurnTask(callback: () => void): () => void {
 
 export class LiveRuntime {
   readonly #entries = new Set<Entry>();
+  readonly #totals = new LiveTotals();
   readonly #byTable = new Map<number, Set<Entry>>();
   readonly #cache;
   readonly #stop: () => void;
@@ -363,14 +480,11 @@ export class LiveRuntime {
     )
       throw new RangeError("Live poll interval must be a positive integer");
     this.#limit = Math.floor((governor.capBytes - governor.reserveBytes) / 4);
-    const entries = this.#entries;
+    const totals = this.#totals;
     this.#cache = governor.registerCache({
       label: "live query results",
       get evictableBytes() {
-        let bytes = 0;
-        for (const entry of entries)
-          if (entry.waiting === null || !entry.waitingResult) bytes += entry.bytes;
-        return bytes;
+        return totals.evictable;
       },
       // What each open subscription keeps until its client closes it, whatever runs here: its
       // record (SQL, parameters, scratch), its dependency index and a failure waiting to be
@@ -380,10 +494,7 @@ export class LiveRuntime {
       // released by its acknowledgement or the unacknowledged-delivery drop) nor a run's staged
       // result or copy (released when the run or delivery ends).
       get pinnedBytes() {
-        let bytes = 0;
-        for (const entry of entries)
-          bytes += entry.metadata + entry.dependencyBytes + entry.failureBytes;
-        return bytes;
+        return totals.pinned;
       },
       evict: (wanted) => {
         let freed = 0;
@@ -424,6 +535,7 @@ export class LiveRuntime {
         for (const entry of this.#entries) {
           entry.dirty = true;
           entry.dependenciesKnown = false;
+          entry.planError = false;
         }
       }
       const now = Date.now();
@@ -469,6 +581,26 @@ export class LiveRuntime {
   }
   get retainedBytes(): number {
     return this.#used;
+  }
+  /**
+   * The running totals beside a full scan of the open subscriptions, which must agree (tests: the
+   * scan is the definition the totals replace).
+   */
+  auditTotals(): {
+    readonly tracked: { evictable: number; pinned: number; unknown: number };
+    readonly scanned: { evictable: number; pinned: number; unknown: number };
+  } {
+    const scanned = { evictable: 0, pinned: 0, unknown: 0 };
+    for (const entry of this.#entries) {
+      if (entry.waiting === null || !entry.waitingResult) scanned.evictable += entry.bytes;
+      scanned.pinned += entry.metadata + entry.dependencyBytes + entry.failureBytes;
+      if (!entry.dependenciesKnown) scanned.unknown++;
+    }
+    const totals = this.#totals;
+    return {
+      tracked: { evictable: totals.evictable, pinned: totals.pinned, unknown: totals.unknown.size },
+      scanned,
+    };
   }
   get subscriptionCount(): number {
     return this.#entries.size;
@@ -530,44 +662,20 @@ export class LiveRuntime {
       // Admission can synchronously retire this owner through an eviction callback.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- admission may have reentered close.
       if (this.#closed) throw new Error("Live runtime is closed");
-      entry = {
+      entry = new Entry(
+        this.#totals,
         sql,
-        params: structuredClone(params),
+        structuredClone(params),
         deliver,
         error,
         ended,
         metadata,
-        abort: ownedController(),
-        tables: [],
-        dependencyBytes: 0,
-        dependenciesKnown: false,
-        retired: false,
-        ready: null,
-        dirty: true,
-        closed: false,
-        running: false,
-        waiting: null,
-        waitingResult: false,
-        errored: false,
-        sentAt: 0,
-        acknowledgedLsn: null,
-        retained: null,
-        fingerprint: null,
-        bytes: 0,
-        stage: null,
-        stageBytes: 0,
-        cloneBytes: 0,
-        failure: null,
-        failureBytes: 0,
-        failed: false,
-        session: null,
-        plan: null,
-        estimatedBytes: 0,
-      };
+      );
       // Parameter capture is consumer code too; it cannot publish after retirement.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- capture may have reentered close.
       if (this.#closed) throw new Error("Live runtime is closed");
       this.#entries.add(entry);
+      entry.attach();
     } catch (failure) {
       this.#free(metadata);
       throw failure;
@@ -608,11 +716,13 @@ export class LiveRuntime {
       for (const entry of this.#entries) {
         entry.dirty = true;
         entry.dependenciesKnown = false;
+        entry.planError = false;
       }
     } else {
-      for (const entry of this.#entries) if (!entry.dependenciesKnown) entry.dirty = true;
+      for (const entry of this.#totals.unknown) if (!entry.planError) entry.dirty = true;
       for (let i = 0; i < event.tableCount; i++) {
-        for (const entry of this.#byTable.get(event.tables[i] ?? -1) ?? []) entry.dirty = true;
+        for (const entry of this.#byTable.get(event.tables[i] ?? -1) ?? [])
+          if (!entry.planError) entry.dirty = true;
       }
     }
     this.#schedule(true);
@@ -694,6 +804,19 @@ export class LiveRuntime {
     this.#free(entry.dependencyBytes);
     entry.dependencyBytes = bytes;
     entry.dependenciesKnown = true;
+  }
+  #clearDependencies(entry: Entry): void {
+    for (const table of entry.tables) {
+      const bucket = this.#byTable.get(table);
+      bucket?.delete(entry);
+      if (bucket?.size === 0) this.#byTable.delete(table);
+    }
+    entry.tables = EMPTY_CAPTURE;
+    const depBytes = entry.dependencyBytes;
+    if (depBytes > 0) {
+      entry.dependencyBytes = 0;
+      this.#free(depBytes);
+    }
   }
   #prepareFailure(entry: Entry, error: unknown): void {
     if (entry.closed) return;
@@ -793,8 +916,12 @@ export class LiveRuntime {
           entry.dependenciesKnown = false;
           entry.plan = entry.session.plan(entry.sql);
           if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
+          entry.planError = false;
           this.#dependencies(entry, entry.plan, hadKnownDeps);
         } catch (error) {
+          const sqlState = (error as { sqlState?: unknown } | null)?.sqlState;
+          entry.planError = typeof sqlState === "string" && sqlState.startsWith("42");
+          if (entry.planError) this.#clearDependencies(entry);
           this.#prepareFailure(entry, error);
         }
       }
@@ -1162,6 +1289,7 @@ export class LiveRuntime {
     if (entry.closed) return;
     entry.closed = true;
     this.#entries.delete(entry);
+    entry.detach();
     for (const table of entry.tables) {
       const bucket = this.#byTable.get(table);
       bucket?.delete(entry);

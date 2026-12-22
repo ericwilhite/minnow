@@ -40,6 +40,8 @@
 import type { SnapshotApi } from "./snapshot-api.js";
 import type {
   CheckIntegrityOptions,
+  CompactOptions,
+  CompactReport,
   IntegrityReport,
   ReindexReport,
   WritePathStats,
@@ -364,6 +366,11 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
    * Primary-key, unique-constraint and foreign-key support indexes are refused (2BP01).
    */
   reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;
+  /**
+   * Compacts dead/sparse row groups, refreshes table planning statistics, merges index runs, and
+   * relocates high-offset extents into lower free space so backing files can physically shrink.
+   */
+  compact(options?: CompactOptions): Promise<CompactReport>;
   /** The owner's memory accounting: cap, use, peak, and waiting requests. */
   memoryStats(options?: CallOptions): Promise<MemoryStats>;
   /** The owner's write-path and storage accounting. */

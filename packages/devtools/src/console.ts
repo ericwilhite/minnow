@@ -1,7 +1,7 @@
 import type { ExecuteResult, QueryResult } from "./types.js";
 import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import { button, el, icon, icons } from "./dom.js";
-import { downloadText } from "./download.js";
+import { downloadBlob, downloadText } from "./download.js";
 import { createTextareaEditor, type EditorSchema, type SqlEditor } from "./editor/editor.js";
 import { isLocatedError, messageOf } from "./errors.js";
 import { formatBytes, formatCount } from "./format.js";
@@ -14,7 +14,12 @@ import { columnsOf } from "./results/columns.js";
 import { createGrid, type GridColumn } from "./results/grid.js";
 import { toCsv, toJson } from "./results/serialize.js";
 import { nextSort, sortRows, type RowSort } from "./results/sort.js";
-import { splitStatements, withAppendedClause, type ScriptStatement } from "./sql/split.js";
+import {
+  hasTopLevelLimit,
+  splitStatements,
+  withRowLimit,
+  type ScriptStatement,
+} from "./sql/split.js";
 import type { StatementIntent } from "./statements.js";
 import { readStored, writeStored } from "./storage.js";
 import {
@@ -81,12 +86,16 @@ function describeExecuteResult(result: ExecuteResult): string {
   const native = asNativeCommandResult(result);
   if (native !== undefined) {
     return native.result !== undefined
-      ? `${native.command}: ${formatCount(native.result.rows.length)} rows`
+      ? `${native.command}: ${native.result.rows.length === 1 ? "1 row" : `${formatCount(native.result.rows.length)} rows`}`
       : native.rowCount > 0
         ? `${native.command}: ${formatCount(native.rowCount)} ${native.rowCount === 1 ? "row" : "rows"}`
         : native.command;
   }
-  if (result.kind === "rows") return `${formatCount(result.result.rows.length)} rows`;
+  if (result.kind === "rows") {
+    return result.result.rows.length === 1
+      ? "1 row"
+      : `${formatCount(result.result.rows.length)} rows`;
+  }
   if (result.kind === "create-table") return `created table ${result.table}`;
   if (result.kind === "create-type") return `created type ${result.name}`;
   if (result.kind === "create-sequence") return `created sequence ${result.name}`;
@@ -152,7 +161,7 @@ function returnedResult(result: ExecuteResult): QueryResult | undefined {
 function fallbackNativeIntent(sql: string): StatementIntent {
   const stripped = sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/u, "").trimStart();
   const verb = /^([A-Za-z]+)/.exec(stripped)?.[1]?.toUpperCase() ?? "";
-  const hasLimit = /\bLIMIT\b/i.test(stripped);
+  const hasLimit = hasTopLevelLimit(stripped);
   if (verb === "SELECT" || verb === "VALUES" || verb === "TABLE") {
     return { kind: "select", limited: hasLimit };
   }
@@ -675,15 +684,21 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   }
 
   function describeRows(count: number, capped: boolean): string {
-    return capped ? `first ${formatCount(count)} rows` : `${formatCount(count)} rows`;
+    const unit = count === 1 ? "row" : "rows";
+    return capped ? `first ${formatCount(count)} ${unit}` : `${formatCount(count)} ${unit}`;
   }
 
   live.addEventListener("click", () => {
     liveOn = !liveOn;
     live.setAttribute("aria-pressed", String(liveOn));
     live.classList.toggle("on", liveOn);
-    if (liveOn) follow();
-    else stopFollowing();
+    if (liveOn) {
+      if (lastSelect === undefined) setStatus("live · run a SELECT query to follow");
+      else follow();
+    } else {
+      stopFollowing();
+      setStatus(shown === undefined ? "ready" : describeRows(shown.rows.length, shownCapped));
+    }
   });
 
   let controller: AbortController | undefined;
@@ -756,7 +771,7 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   ): Promise<Outcome> {
     if (intent.kind === "select") {
       const capped = !intent.limited && !all;
-      const sql = capped ? withAppendedClause(part.sql, `LIMIT ${String(rowCap + 1)}`) : part.sql;
+      const sql = capped ? withRowLimit(part.sql, rowCap + 1) : part.sql;
       const result = await deps.target.query(sql, {
         signal,
         onStats: (stats) => {
@@ -817,9 +832,11 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     }
     const request = confirmationFor(parts, intents, text, tools);
     if (request !== undefined && !(await deps.confirm.ask(request))) {
-      setStatus("cancelled");
+      if (!isDestroyed()) setStatus("cancelled");
       return;
     }
+    // The panel closed while the confirmation was open: nothing runs.
+    if (isDestroyed()) return;
 
     notice.hidden = true;
     stopFollowing();
@@ -851,12 +868,21 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
         }
         if (tools.changesCatalog(intent)) catalogChanged = true;
         if (intent.kind === "select" && index === parts.length - 1) {
-          lastSelect = withAppendedClause(part.sql, `LIMIT ${String(rowCap + 1)}`);
+          // What Live follows is what ran: a statement with its own LIMIT is followed as written
+          // (a second LIMIT would be a syntax error), any other with the cap added safely.
+          lastSelect = !intent.limited ? withRowLimit(part.sql, rowCap + 1) : part.sql;
         }
       }
     } finally {
       controller = undefined;
-      setRunning(false);
+      if (!isDestroyed()) setRunning(false);
+    }
+    // The panel closed while the statements ran (destroy aborts them): its grid, editor and
+    // follower are gone, so nothing is rendered, recorded or followed. A catalog change still
+    // reaches the host, whose schema it is.
+    if (isDestroyed()) {
+      if (catalogChanged) await deps.onCatalogChange();
+      return;
     }
     const ms = Math.round(performance.now() - started);
 
@@ -866,6 +892,8 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
     const lastPart = parts[outcomes.length - 1];
     if (last?.rows !== undefined) {
       renderRows(last.rows, lastPart?.sql, last.capped === true);
+    } else if (failed !== undefined) {
+      showMessage(isAbort(failed) ? "Query cancelled." : "Query failed.");
     } else if (outcomes.length > 0) {
       showMessage("Statement ran.");
     }
@@ -922,9 +950,9 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
   async function copy(text: string, what: string): Promise<void> {
     try {
       await navigator.clipboard.writeText(text);
-      setStatus(`copied ${what}`);
+      if (!isDestroyed()) setStatus(`copied ${what}`);
     } catch (error) {
-      setNotice("error", `Could not copy: ${messageOf(error)}`);
+      if (!isDestroyed()) setNotice("error", `Could not copy: ${messageOf(error)}`);
     }
   }
   copyCsv.addEventListener("click", () => {
@@ -946,8 +974,11 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
    * read again through the target's cursor, a batch at a time; a target without one, or an
    * uncapped result, is written from the rows in hand.
    */
+  /** A download reading every row is under way: a second click does not start another. */
+  let downloading = false;
+
   async function downloadShown(): Promise<void> {
-    if (shown === undefined) return;
+    if (shown === undefined || downloading) return;
     const fileName = `minnow-query-${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}.csv`;
     if (!shownCapped || shownSql === undefined || !isCursorTarget(deps.target)) {
       const rows = displayed ?? shown;
@@ -956,20 +987,26 @@ export function createConsole(deps: ConsoleDeps): ConsoleView {
       return;
     }
     setStatus("reading every row…");
+    downloading = true;
     try {
+      // Each batch's text goes to the file as it is: the header with the first batch only, never
+      // cut off a later batch's text (a quoted newline in its first field is not a header's end),
+      // and the parts handed to the Blob without first joining them into one more copy.
       const chunks: string[] = [];
       let count = 0;
-      let first = true;
       for await (const batch of deps.target.queryCursor(shownSql)) {
-        const text = toCsv(batch.columns, batch.rows);
-        chunks.push(first ? text : text.slice(text.indexOf("\n") + 1));
-        first = false;
+        // Leaving the loop closes the cursor: a closed panel reads no further.
+        if (isDestroyed()) return;
+        chunks.push(toCsv(batch.columns, batch.rows, ",", { includeHeader: chunks.length === 0 }));
         count += batch.rows.length;
       }
-      downloadText(chunks.join(""), fileName, "text/csv");
+      if (isDestroyed()) return;
+      downloadBlob(new Blob(chunks, { type: "text/csv" }), fileName);
       setStatus(`saved ${formatCount(count)} rows`);
     } catch (error) {
-      setNotice("error", `Could not read the rows: ${messageOf(error)}`);
+      if (!isDestroyed()) setNotice("error", `Could not read the rows: ${messageOf(error)}`);
+    } finally {
+      downloading = false;
     }
   }
 

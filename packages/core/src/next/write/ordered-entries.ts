@@ -524,6 +524,11 @@ export class OrderedEntries {
     }
     return this.#choose(a, b, direction);
   }
+  /** Whether `addLinearBatch(startEntry, ...)` can append without allocating leaves. */
+  canAddLinear(startEntry: number): boolean {
+    return this.#count === 0 && startEntry === this.#linear;
+  }
+
   /** afterLast is a caller's proof that this entry is greater than every retained entry. */
   /** Fast bulk linear append for a batch of strictly ascending entries `[startEntry, startEntry + count)`. */
   addLinearBatch(startEntry: number, count: number): boolean {

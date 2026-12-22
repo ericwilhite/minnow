@@ -33,32 +33,33 @@ devtools.destroy();
 - **SQL Console (Query):** Multi-statement editor with syntax diagnostics, `EXPLAIN` viewer, sortable result grid, CSV/JSON export, and query history (`Cmd/Ctrl + Enter` to run).
 - **Table Explorer (Data):** Browse tables, columns, indexes, views, triggers, and enums; filter, sort, paginate, and edit/insert/delete rows interactively.
 - **Storage:** Inspect live `storageStats()` reports on demand from the panel.
-- **Snapshots:** Download a portable `.minnow` backup or load a snapshot file to replace the current database (with confirmation).
+- **Snapshots:** Download a portable `.minnow` backup or load a snapshot file to replace the current database (with confirmation). Pass `onRestored` to reopen your client automatically after a restore replaces the active database.
 
 ## Mounting options
 
-| Option         | Default           | Description                                                                        |
-| -------------- | ----------------- | ---------------------------------------------------------------------------------- |
-| `mode`         | `"launcher"`      | `"launcher"` floating button + drawer, or `"inline"` in document flow.             |
-| `defaultOpen`  | `false`           | Start with the launcher drawer expanded (always `true` when `"inline"`).           |
-| `corner`       | `"bottom-right"`  | Launcher position: `"bottom-right"`, `"bottom-left"`, `"top-right"`, `"top-left"`. |
-| `hotkey`       | `"mod+shift+d"`   | Keyboard shortcut to toggle the panel (pass `""` to disable).                      |
-| `theme`        | `"system"`        | `"system"`, `"light"`, or `"dark"`.                                                |
-| `permissions`  | `{ write: true }` | Pass `{ write: false }` to block writes, edits, and snapshot imports.              |
-| `initialQuery` | `""`              | Starting SQL text in the editor.                                                   |
-| `height`       | —                 | CSS length or pixel number for `"inline"` panels.                                  |
-| `container`    | `document.body`   | Host element where the panel mounts.                                               |
+| Option         | Default           | Description                                                                                                                                                                           |
+| -------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`         | `"launcher"`      | `"launcher"` floating button + drawer, or `"inline"` in document flow.                                                                                                                |
+| `defaultOpen`  | `false`           | Start with the launcher drawer expanded (always `true` when `"inline"`).                                                                                                              |
+| `corner`       | `"bottom-right"`  | Launcher position: `"bottom-right"`, `"bottom-left"`, `"top-right"`, `"top-left"`.                                                                                                    |
+| `hotkey`       | `"mod+shift+d"`   | Keyboard shortcut to toggle the panel (pass `""` to disable).                                                                                                                         |
+| `theme`        | `"system"`        | `"system"`, `"light"`, or `"dark"`.                                                                                                                                                   |
+| `permissions`  | `{ write: true }` | Pass `{ write: false }` to block writes, edits, and snapshot imports.                                                                                                                 |
+| `initialQuery` | `""`              | Starting SQL text in the editor.                                                                                                                                                      |
+| `height`       | —                 | CSS length or pixel number for `"inline"` panels.                                                                                                                                     |
+| `container`    | `document.body`   | Host element where the panel mounts.                                                                                                                                                  |
+| `onRestored`   | —                 | Optional `() => void \| Promise<void>` callback invoked after a snapshot restore replaces the database, so your app can reopen its client cleanly instead of requiring a page reload. |
 
 ## Inline embedding & custom element
 
 Embed the panel directly inside an admin page or workspace layout by passing `mode: "inline"` and a `container`, or register and use the `<minnow-devtools>` custom element:
 
 ```ts
-import { defineMinnowDevtools } from "@minnowdb/devtools";
+import { defineMinnowDevtools, MinnowDevtoolsElement } from "@minnowdb/devtools";
 
 defineMinnowDevtools();
 
-const el = document.createElement("minnow-devtools");
+const el = new MinnowDevtoolsElement();
 el.target = db;
 el.setAttribute("mode", "inline");
 document.getElementById("sql-pane")!.append(el);

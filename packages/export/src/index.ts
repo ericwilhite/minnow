@@ -39,17 +39,26 @@ function isSingleCodePoint(value: string): boolean {
   return codePoints.next().done !== true && codePoints.next().done === true;
 }
 
-function sameColumns(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((name, index) => name === right[index]);
+/** Whether a frame's columns are the stream's, by name in order, without a per-frame name list. */
+function sameColumns(
+  names: readonly string[],
+  columns: ReadonlyArray<{ readonly name: string }>,
+): boolean {
+  if (names.length !== columns.length) return false;
+  for (let index = 0; index < names.length; index += 1) {
+    if (names[index] !== columns[index]?.name) return false;
+  }
+  return true;
 }
 
-const hexDigits = "0123456789abcdef";
+/** Two lowercase hex digits per byte value, built once. */
+const HEX_BYTES: readonly string[] = Array.from({ length: 256 }, (_, byte) =>
+  byte.toString(16).padStart(2, "0"),
+);
 
 function byteaHex(value: Uint8Array): string {
   let text = "\\x";
-  for (const byte of value) {
-    text += (hexDigits[byte >> 4] ?? "") + (hexDigits[byte & 15] ?? "");
-  }
+  for (const byte of value) text += HEX_BYTES[byte] ?? "";
   return text;
 }
 
@@ -75,8 +84,25 @@ function csvSpecials(delimiter: string): RegExp {
   return new RegExp(`[${delimiter.replace(/[\\\]^-]/gu, "\\$&")}"\r\n]`, "u");
 }
 
-function csvField(value: string, specials: RegExp): string {
+/** Fast CSV field quoting: avoids `/u` regex execution on plain values without delimiter/quote/CR/LF. */
+function csvField(value: string, delimiter: string, specials: RegExp): string {
+  if (value.length === 0) return value;
+  if (delimiter.length === 1) {
+    const d = delimiter.charCodeAt(0);
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c === d || c === 34 || c === 10 || c === 13) {
+        return `"${value.replaceAll('"', '""')}"`;
+      }
+    }
+    return value;
+  }
   return specials.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
+/** Whether a plain scalar (number/bigint/boolean/null) can never contain the delimiter/quote/CR/LF. */
+function safePlainDelimiter(delimiter: string): boolean {
+  return delimiter === "," || delimiter === ";" || delimiter === "\t" || delimiter === "|";
 }
 
 /** JSON number tokens keep bigint's exact decimal text; no intermediate Number conversion. */
@@ -114,12 +140,19 @@ function jsonValue(
   return JSON.stringify(value);
 }
 
+/** The cycle guard for a scalar: never read or written, because a scalar has no items. */
+const EMPTY_ACTIVE = new Set<readonly unknown[]>();
+
 function jsonScalar(value: Value | Date | undefined): string {
-  // The common scalars first: only arrays need the cycle guard's set.
+  // Every scalar answered here: only an array (or an object) needs the cycle guard's set.
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "number" && Number.isFinite(value)) {
     return Object.is(value, -0) ? "-0" : String(value);
   }
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
+  if (value instanceof Date || value instanceof Uint8Array) return jsonValue(value, EMPTY_ACTIVE);
   return jsonValue(value, new Set());
 }
 
@@ -168,55 +201,70 @@ type CursorWithColumns = AsyncIterableIterator<ExportCursorFrame> & {
   readonly columns?: Promise<ReadonlyArray<{ readonly name: string }>>;
 };
 
+/**
+ * The stream over a cursor opened on the first `pull`, not when the stream is made: a stream
+ * that is never read (or is cancelled first) starts no query.
+ */
 function textStream(
-  iterator: CursorWithColumns,
+  open: () => CursorWithColumns,
   encode: (batch: ExportCursorFrame) => string,
   onEmptyEnd?: (columns: readonly string[]) => string,
+  signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
   let finished = false;
   let sawBatch = false;
+  let iterator: CursorWithColumns | undefined;
   const isFinished = (): boolean => finished;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (isFinished()) return;
-      try {
-        for (;;) {
-          const next = await iterator.next();
-          if (isFinished()) return;
-          if (next.done) {
-            if (!sawBatch && onEmptyEnd !== undefined && iterator.columns !== undefined) {
-              const resolved = await iterator.columns;
-              if (isFinished()) return;
-              const trailing = onEmptyEnd(resolved.map((col) => col.name));
-              if (trailing.length > 0) controller.enqueue(encoder.encode(trailing));
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (isFinished()) return;
+        try {
+          signal?.throwIfAborted();
+          iterator ??= open();
+          for (;;) {
+            signal?.throwIfAborted();
+            const next = await iterator.next();
+            if (isFinished()) return;
+            signal?.throwIfAborted();
+            if (next.done) {
+              if (!sawBatch && onEmptyEnd !== undefined && iterator.columns !== undefined) {
+                const resolved = await iterator.columns;
+                if (isFinished()) return;
+                signal?.throwIfAborted();
+                const trailing = onEmptyEnd(resolved.map((col) => col.name));
+                if (trailing.length > 0) controller.enqueue(encoder.encode(trailing));
+              }
+              finished = true;
+              controller.close();
+              return;
             }
-            finished = true;
-            controller.close();
+            sawBatch = true;
+            const encoded = encode(next.value);
+            if (encoded.length === 0) continue;
+            controller.enqueue(encoder.encode(encoded));
             return;
           }
-          sawBatch = true;
-          const encoded = encode(next.value);
-          if (encoded.length === 0) continue;
-          controller.enqueue(encoder.encode(encoded));
-          return;
+        } catch (error) {
+          if (isFinished()) return;
+          finished = true;
+          try {
+            await iterator?.return?.();
+          } catch {
+            // Preserve the serialization/read error that made the stream fail.
+          }
+          controller.error(error);
         }
-      } catch (error) {
+      },
+      async cancel() {
         if (isFinished()) return;
         finished = true;
-        try {
-          await iterator.return?.();
-        } catch {
-          // Preserve the serialization/read error that made the stream fail.
-        }
-        controller.error(error);
-      }
+        await iterator?.return?.();
+      },
     },
-    async cancel() {
-      if (isFinished()) return;
-      finished = true;
-      await iterator.return?.();
-    },
-  });
+    // No chunk is pulled ahead of a read: the first `pull`, and so the query, waits for the reader.
+    { highWaterMark: 0 },
+  );
 }
 
 /** Stream one SQL query as CSV without accumulating the complete result or output text. */
@@ -250,37 +298,81 @@ export function streamCsv(
   }
   const includeHeader = options.header !== false;
   const specials = csvSpecials(delimiter);
-  const iterator = openExportCursor(source, sql, options);
+  const safeDelim = safePlainDelimiter(delimiter);
+  const quotedNull = csvField(nullValue, delimiter, specials);
+  const cellText = (raw: unknown): string => {
+    if (raw === null || raw === undefined) return quotedNull;
+    if (typeof raw === "number") {
+      const s = Object.is(raw, -0) ? "-0" : String(raw);
+      return safeDelim ? s : csvField(s, delimiter, specials);
+    }
+    if (typeof raw === "string") return csvField(raw, delimiter, specials);
+    if (typeof raw === "boolean") {
+      const s = raw ? "true" : "false";
+      return safeDelim ? s : csvField(s, delimiter, specials);
+    }
+    if (typeof raw === "bigint") {
+      const s = raw.toString();
+      return safeDelim ? s : csvField(s, delimiter, specials);
+    }
+    return csvField(csvScalar(raw as Value, nullValue), delimiter, specials);
+  };
   let columns: readonly string[] | undefined;
   let headerPending = includeHeader;
   return textStream(
-    iterator,
+    () => openExportCursor(source, sql, options),
     (batch) => {
-      const names = batch.columns.map((col) => col.name);
-      if (columns === undefined) columns = names;
-      else if (!sameColumns(columns, names)) throw new Error("Query cursor columns changed");
-      const records: string[] = [];
+      if (columns === undefined) columns = batch.columns.map((col) => col.name);
+      else if (!sameColumns(columns, batch.columns)) {
+        throw new Error("Query cursor columns changed");
+      }
+      let text = "";
+      const width = columns.length;
       if (headerPending) {
         headerPending = false;
-        records.push(columns.map((name) => csvField(name, specials)).join(delimiter));
-      }
-      const width = columns.length;
-      for (const tuple of batch.tuples()) {
-        let record = "";
-        for (let index = 0; index < width; index += 1) {
-          if (index > 0) record += delimiter;
-          record += csvField(csvScalar(tuple[index] ?? null, nullValue), specials);
+        // No columns, no header: an empty header line would read as one empty record.
+        if (width > 0) {
+          let first = true;
+          for (const column of columns) {
+            if (!first) text += delimiter;
+            first = false;
+            text += csvField(column, delimiter, specials);
+          }
+          text += newline;
         }
-        records.push(record);
       }
-      return records.length === 0 ? "" : `${records.join(newline)}${newline}`;
+      const fastBatch = batch as ExportCursorFrame & Partial<Pick<Result, "rowCount" | "values">>;
+      if (typeof fastBatch.values === "function" && typeof fastBatch.rowCount === "number") {
+        const valuesFn = fastBatch.values.bind(fastBatch);
+        const colValues: ReadonlyArray<readonly Value[]> = Array.from({ length: width }, (_, c) =>
+          valuesFn(c),
+        );
+        const rows = fastBatch.rowCount;
+        for (let r = 0; r < rows; r += 1) {
+          for (let index = 0; index < width; index += 1) {
+            if (index > 0) text += delimiter;
+            text += cellText(colValues[index]?.[r]);
+          }
+          text += newline;
+        }
+      } else {
+        for (const tuple of batch.tuples()) {
+          for (let index = 0; index < width; index += 1) {
+            if (index > 0) text += delimiter;
+            text += cellText(tuple[index]);
+          }
+          text += newline;
+        }
+      }
+      return text;
     },
     includeHeader
       ? (names) =>
           names.length === 0
             ? ""
-            : `${names.map((name) => csvField(name, specials)).join(delimiter)}${newline}`
+            : `${names.map((name) => csvField(name, delimiter, specials)).join(delimiter)}${newline}`
       : undefined,
+    options.signal,
   );
 }
 
@@ -290,19 +382,22 @@ export function streamNdjson(
   sql: string,
   options: NdjsonStreamOptions = {},
 ): ReadableStream<Uint8Array> {
-  const iterator = openExportCursor(source, sql, options);
   let columns: readonly string[] | undefined;
   let fields: readonly JsonField[] = [];
-  return textStream(iterator, (batch) => {
-    const names = batch.columns.map((col) => col.name);
-    if (columns === undefined) {
-      columns = names;
-      fields = jsonFields(names);
-    } else if (!sameColumns(columns, names)) {
-      throw new Error("Query cursor columns changed");
-    }
-    let text = "";
-    for (const tuple of batch.tuples()) text += `${jsonTuple(fields, tuple)}\n`;
-    return text;
-  });
+  return textStream(
+    () => openExportCursor(source, sql, options),
+    (batch) => {
+      if (columns === undefined) {
+        columns = batch.columns.map((col) => col.name);
+        fields = jsonFields(columns);
+      } else if (!sameColumns(columns, batch.columns)) {
+        throw new Error("Query cursor columns changed");
+      }
+      let text = "";
+      for (const tuple of batch.tuples()) text += `${jsonTuple(fields, tuple)}\n`;
+      return text;
+    },
+    undefined,
+    options.signal,
+  );
 }

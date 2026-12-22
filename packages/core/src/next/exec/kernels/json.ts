@@ -12,7 +12,9 @@ import {
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
+import { fillVarlenOffsetGap } from "./text.js";
 import {
+  ascendingSelection,
   countIn,
   flatOf,
   rowsIn,
@@ -65,7 +67,6 @@ export class JsonNode implements Compiled {
   readonly #output: FlatVector;
   readonly #data: { layout: "varlen"; bytes: Uint8Array; offsets: Int32Array };
   readonly #validity: Uint32Array;
-  readonly #active: Uint8Array;
   readonly #memory: JsonMemory;
   readonly #raw: Array<Uint8Array | undefined>;
   readonly #scratch: Uint8Array | null;
@@ -74,6 +75,8 @@ export class JsonNode implements Compiled {
   #dirtyWord = -1;
   #fastChecks = 0;
   #rawBytes = 0;
+  /** Whether any `#raw` slot may be set since the last reset. */
+  #rawUsed = false;
   #bytes = 0;
   #writing = false;
   constructor(
@@ -89,7 +92,6 @@ export class JsonNode implements Compiled {
       type.kind === "json" && type.binary && CONSTRUCTORS.has(fn) ? arena.capacity : 0;
     arena.take(1024 + args.length * 32 + arena.capacity + 8 * rawCapacity + 4096);
     this.#raw = new Array<Uint8Array | undefined>(rawCapacity);
-    this.#active = new Uint8Array(arena.capacity);
     const isGet = fn === "json_get" || fn === "json_get_text";
     this.#scratch = isGet ? new Uint8Array(FAST_JSON_BYTES) : null;
     this.#valStack = isGet ? new Uint8Array(64) : null;
@@ -247,7 +249,10 @@ export class JsonNode implements Compiled {
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);
     this.#bytes = 0;
     this.#rawBytes = 0;
-    this.#raw.fill(undefined);
+    if (this.#rawUsed) {
+      this.#raw.fill(undefined);
+      this.#rawUsed = false;
+    }
     this.#data.bytes = EMPTY_BYTES;
   }
   *#validated(bytes: Uint8Array): SlicedJob<JsonScan> {
@@ -390,6 +395,7 @@ export class JsonNode implements Compiled {
         this.#rawBytes += counter.position;
         const bytes = new Uint8Array(counter.position);
         this.#raw[row] = bytes;
+        this.#rawUsed = true;
         yield* this.#construct(vectors, row, new JsonOutput(bytes, this.host.slice));
       }
       const bytes = this.#raw[row];
@@ -555,17 +561,18 @@ export class JsonNode implements Compiled {
     this.#writing = false;
     // Child JSON kernels suspend before this node owns any variable bytes.
     const vectors = this.args.map((arg) => arg.evaluate(batch, rows));
-    this.#active.fill(0);
-    const indexes = rowsIn(rows),
-      count = countIn(rows, batch.length);
-    for (let k = 0; k < count; k++) this.#active[indexes[k] ?? 0] = 1;
+    // Only the selected rows (ascending, unique) cost work: the owner evaluates one row of a
+    // batch at a time, so a pass over the whole batch per call would be quadratic in its length.
+    const ascending = ascendingSelection(rows);
+    const indexes = rowsIn(ascending),
+      count = countIn(ascending, batch.length);
     this.#validity.fill(0);
     const counter = new JsonOutput(null, this.host.slice);
-    for (let row = 0; row < batch.length; row++)
-      if (this.#active[row] !== 0) {
-        if (yield* this.#row(vectors, row, counter))
-          this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
-      }
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      if (yield* this.#row(vectors, row, counter))
+        this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
     // Binary constructors have captured their arguments once into a raw row. Their
     // children can now retire before final canonical output, avoiding a third full copy.
     if (this.type.kind === "json" && this.type.binary && this.#rawBytes > 0)
@@ -579,11 +586,18 @@ export class JsonNode implements Compiled {
       writer = new JsonOutput(bytes, this.host.slice);
     const output = this.#data;
     output.bytes = bytes;
-    output.offsets[0] = 0;
-    for (let row = 0; row < batch.length; row++) {
-      if (this.#active[row] !== 0) yield* this.#row(vectors, row, writer);
-      output.offsets[row + 1] = writer.position;
+    const offsets = output.offsets;
+    // Unselected rows read as empty: each gap takes the position its next selected row starts at.
+    let filled = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, writer.position);
+      yield* this.#row(vectors, row, writer);
+      offsets[row + 1] = writer.position;
+      filled = row + 1;
     }
+    fillVarlenOffsetGap(offsets, filled, batch.length, writer.position);
     this.#output.length = batch.length;
     this.#output.validity = this.#validity;
     return this.#output;

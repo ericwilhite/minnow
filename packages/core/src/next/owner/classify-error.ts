@@ -29,6 +29,7 @@ import {
   LegacyDataError,
   LogCorruptionError,
   ManifestCorruptionError,
+  OriginPersistenceRequiredError,
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
@@ -250,6 +251,13 @@ const RECORDED_CODE_CLASSIFICATIONS: ReadonlyMap<string, ErrorClassification> = 
       sqlState: null,
     },
     MINNOW_PLANNING: {
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState: null,
+    },
+    MINNOW_SQL_COMPILE: {
       kind: "sql",
       retryable: false,
       mayHavePublished: false,
@@ -698,7 +706,26 @@ function classifyRecord(
     };
   }
 
-  // 6. Quota.
+  // 6. Quota, and the browser's refusal of the persistent origin storage the application
+  // required: the same request fails the same way until the user grants persistence, and no
+  // store was opened, so the connection is not usable.
+  if (
+    matchIdentity(
+      error,
+      record,
+      OriginPersistenceRequiredError,
+      "OriginPersistenceRequiredError",
+      "MINNOW_ORIGIN_PERSISTENCE_REQUIRED",
+    )
+  ) {
+    return {
+      kind: "quota",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: false,
+      sqlState,
+    };
+  }
   if (
     matchIdentity(error, record, StoreQuotaError, "StoreQuotaError", "MINNOW_STORE_QUOTA") ||
     matchIdentity(error, record, SpillQuotaError, "SpillQuotaError", "MINNOW_SPILL_QUOTA") ||
@@ -810,6 +837,19 @@ function classifyRecord(
       // PlanStaleError's own SQLSTATE (0A000), also for a recorded failure that keeps only the code.
       sqlState:
         sqlState ?? (name === "PlanStaleError" || code === "MINNOW_PLAN_STALE" ? "0A000" : null),
+    };
+  }
+
+  // The parser's `SqlCompileError` (engine/errors.ts): matched by name and code, never imported,
+  // so this module keeps the client bundle free of the SQL front end. The statement text is wrong;
+  // it fails the same way again, and nothing ran.
+  if (name === "SqlCompileError" || code === "MINNOW_SQL_COMPILE") {
+    return {
+      kind: "sql",
+      retryable: false,
+      mayHavePublished: false,
+      connectionUsable: true,
+      sqlState,
     };
   }
 

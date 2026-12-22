@@ -80,6 +80,129 @@ export function columnView(type: PhysicalType, flat: WireFlat): ColumnView {
       };
   }
 }
+export function concatFlatColumns(
+  type: PhysicalType,
+  totalLength: number,
+  flats: ReadonlyArray<{ readonly flat: WireFlat; readonly rows: number }>,
+): WireFlat | null {
+  if (flats.length === 0 || !Number.isInteger(totalLength) || totalLength < 0) return null;
+  const layout = layoutOf(type);
+  if (
+    layout !== "bool" &&
+    layout !== "i32" &&
+    layout !== "f32" &&
+    layout !== "f64" &&
+    layout !== "fixed16" &&
+    layout !== "varlen" &&
+    layout !== "int64"
+  )
+    return null;
+  let hasValidity = false;
+  let totalVarlenBytes = 0;
+  let totalRows = 0;
+  for (const part of flats) {
+    const n = part.rows;
+    if (!Number.isInteger(n) || n < 0 || n > part.flat.length) return null;
+    totalRows += n;
+    const src = part.flat.data;
+    if (src.layout !== layout) return null;
+    if (part.flat.validity !== null) {
+      if (n > 0 && (n - 1) >>> 5 >= part.flat.validity.length) return null;
+      hasValidity = true;
+    }
+    if (n === 0) {
+      if (src.layout === "int64" && src.values.repr !== "int64") return null;
+      continue;
+    }
+    if (
+      src.layout === "bool" ||
+      src.layout === "i32" ||
+      src.layout === "f32" ||
+      src.layout === "f64"
+    ) {
+      if (src.values.length < n) return null;
+    } else if (src.layout === "fixed16") {
+      if (src.bytes.length < n * 16) return null;
+    } else if (src.layout === "int64") {
+      if (src.values.repr !== "int64" || src.values.values.length < n) return null;
+    } else {
+      const { offsets, bytes } = src;
+      if (offsets.length <= n) return null;
+      const base = offsets[0];
+      const end = offsets[n];
+      if (base === undefined || end === undefined || base < 0 || end < base || end > bytes.length)
+        return null;
+      let prev = base;
+      for (let i = 1; i <= n; i++) {
+        const cur = offsets[i];
+        if (cur === undefined || cur < prev || cur > end) return null;
+        prev = cur;
+      }
+      totalVarlenBytes += end - base;
+    }
+  }
+  if (totalRows !== totalLength) return null;
+  let data: VectorData;
+  if (layout === "int64")
+    data = { layout, values: { repr: "int64", values: new BigInt64Array(totalLength) } };
+  else data = allocateData(type, totalLength, totalVarlenBytes);
+  const validity = hasValidity ? new Uint32Array(Math.ceil(totalLength / 32)) : null;
+  let allValid = true;
+  let rowOffset = 0;
+  let byteOffset = 0;
+  for (const part of flats) {
+    const n = part.rows;
+    if (n === 0) continue;
+    const src = part.flat.data;
+    if (validity !== null) {
+      const srcVal = part.flat.validity;
+      if (srcVal === null) {
+        for (let i = 0; i < n; i++) {
+          const dst = rowOffset + i;
+          validity[dst >>> 5] = (validity[dst >>> 5] ?? 0) | (1 << (dst & 31));
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if ((((srcVal[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0) {
+            const dst = rowOffset + i;
+            validity[dst >>> 5] = (validity[dst >>> 5] ?? 0) | (1 << (dst & 31));
+          } else {
+            allValid = false;
+          }
+        }
+      }
+    }
+    if (data.layout === "bool" && src.layout === "bool")
+      data.values.set(src.values.subarray(0, n), rowOffset);
+    else if (data.layout === "i32" && src.layout === "i32")
+      data.values.set(src.values.subarray(0, n), rowOffset);
+    else if (data.layout === "f32" && src.layout === "f32")
+      data.values.set(src.values.subarray(0, n), rowOffset);
+    else if (data.layout === "f64" && src.layout === "f64")
+      data.values.set(src.values.subarray(0, n), rowOffset);
+    else if (data.layout === "fixed16" && src.layout === "fixed16")
+      data.bytes.set(src.bytes.subarray(0, n * 16), rowOffset * 16);
+    else if (
+      data.layout === "int64" &&
+      src.layout === "int64" &&
+      data.values.repr === "int64" &&
+      src.values.repr === "int64"
+    )
+      data.values.values.set(src.values.values.subarray(0, n), rowOffset);
+    else if (data.layout === "varlen" && src.layout === "varlen") {
+      const base = src.offsets[0] ?? 0;
+      const end = src.offsets[n] ?? 0;
+      if (end > base) data.bytes.set(src.bytes.subarray(base, end), byteOffset);
+      const delta = byteOffset - base;
+      for (let i = 0; i < n; i++) data.offsets[rowOffset + i] = (src.offsets[i] ?? 0) + delta;
+      byteOffset += end - base;
+    }
+    rowOffset += n;
+  }
+  if (data.layout === "varlen") data.offsets[totalLength] = byteOffset;
+  return { form: "flat", length: totalLength, validity: allValid ? null : validity, data };
+}
+
 /** Materialization belongs to the consuming client, outside the owner's execution grant.
  * NULL storage is uninterpreted, including unsafe int64/decimal garbage. */
 export function materialize(

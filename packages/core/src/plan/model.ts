@@ -31,6 +31,8 @@ export type AggregateName =
   | "AVG"
   | "MIN"
   | "MAX"
+  | "BOOL_AND"
+  | "BOOL_OR"
   | "JSON_ARRAYAGG"
   | "STRING_AGG"
   /**

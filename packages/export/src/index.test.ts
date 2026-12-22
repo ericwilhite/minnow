@@ -331,4 +331,34 @@ describe("streaming exports", () => {
       "Query cursor columns changed",
     );
   });
+
+  it("stops immediately when AbortSignal aborts after the first chunk arrives", async () => {
+    let returned = false;
+    let yielded = 0;
+    const source: QueryCursorSource = {
+      cursor() {
+        return {
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+          async next() {
+            yielded += 1;
+            return { done: false, value: fakeFrame(["id"], [[yielded]]) };
+          },
+          async return() {
+            returned = true;
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
+    const aborter = new AbortController();
+    const reader = streamCsv(source, "SELECT", { signal: aborter.signal }).getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    aborter.abort(new DOMException("Cancelled", "AbortError"));
+    await expect(reader.read()).rejects.toThrow(/Cancelled|AbortError/i);
+    expect(yielded).toBe(1);
+    expect(returned).toBe(true);
+  });
 });

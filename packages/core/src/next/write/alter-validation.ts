@@ -29,7 +29,10 @@ export async function validateAlterNullability(
         if (segment.liveRowCount === 0) continue;
         const deletions = await segment.deletions();
         const fail = (row: number) => {
-          throw new NotNullViolationError(table.tableId, column.id, row);
+          throw new NotNullViolationError(table.tableId, column.id, row, {
+            tableName: next.name,
+            columnName: column.name,
+          });
         };
         const stored = async (chunk: ColumnChunk, first: number, length: number) => {
           if (chunk.statistics.nullCount === 0) return;

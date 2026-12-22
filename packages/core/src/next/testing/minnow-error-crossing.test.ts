@@ -159,6 +159,7 @@ const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
   "IndexCorruptionError",
   "IndexKeyTooLongError",
   "IndexUnavailableError",
+  "KeyDeltaInvariantError",
   "KnotCacheInvariantError",
   "LoanBackedReleaseError",
   "LogExhaustedError",

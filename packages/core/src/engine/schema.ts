@@ -1908,7 +1908,14 @@ export function planMigration(
       }
       const existingBackfill = existing.nativeBackfill ?? existing.backfill;
       const definedBackfill =
-        columnDefinition.nativeBackfillValue ?? columnDefinition.backfillValue;
+        columnDefinition.nativeBackfillValue ??
+        columnDefinition.backfillValue ??
+        (existing.nullable && columnDefinition.isNullable && existingBackfill !== undefined
+          ? (columnDefinition.nativeDefaultValue ??
+            (columnDefinition.defaultSpec?.kind === "literal"
+              ? columnDefinition.defaultSpec.value
+              : undefined))
+          : undefined);
       if (existingBackfill === undefined && definedBackfill !== undefined) {
         throw new TypeError(
           `Backfills cannot be added after a column exists: ${tableDefinition.name}.${columnName}`,

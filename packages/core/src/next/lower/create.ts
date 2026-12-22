@@ -12,12 +12,20 @@ import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import {
   compileWithDeclaredTypes,
   namedPlaceholders,
+  parsedNamedPlaceholders,
   type CompiledStatement,
   type TransactionMode,
 } from "../../engine/query.js";
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
-import { samePhysicalType } from "../types.js";
+import {
+  INT32_MAX,
+  INT32_MIN,
+  INT64_MAX,
+  INT64_MIN,
+  samePhysicalType,
+  type PhysicalType,
+} from "../types.js";
 import { withConstEvaluator } from "../../engine/optimizer.js";
 import {
   attachConstEval,
@@ -120,6 +128,20 @@ interface Planning {
   readonly placeholders: number;
 }
 
+function resolveNamedPlaceholders(
+  placeholders: number,
+  text?: string,
+  parsed?: object,
+): ReadonlySet<number> | null {
+  if (placeholders === 0) return null;
+  if (parsed !== undefined) {
+    const cached = parsedNamedPlaceholders(parsed);
+    if (cached !== undefined) return cached;
+  }
+  if (!text?.includes("$")) return null;
+  return compileWithDeclaredTypes(() => namedPlaceholders(text));
+}
+
 /** `text`: the statement's, whose `$n` decide which placeholders it names (42P18). */
 function planning(
   placeholders: number,
@@ -128,10 +150,7 @@ function planning(
   parameters = new ParameterTypes(
     placeholders,
     context.parameterTypes ?? [],
-    // Tokenized as next/ reads constants (`1_000.`), like the statement itself.
-    text === undefined || placeholders === 0
-      ? null
-      : compileWithDeclaredTypes(() => namedPlaceholders(text)),
+    resolveNamedPlaceholders(placeholders, text),
   ),
 ): Planning {
   let builder: PlanBuilder | null = null;
@@ -259,7 +278,17 @@ function bindCatalogDeclarations(
 }
 
 function lowerSelect(text: string, parsed: CompiledQuery, context: LoweringContext): LoweredQuery {
-  const plan = planning(placeholderCount(parsed), context, text);
+  const placeholders = placeholderCount(parsed);
+  const plan = planning(
+    placeholders,
+    context,
+    text,
+    new ParameterTypes(
+      placeholders,
+      context.parameterTypes ?? [],
+      resolveNamedPlaceholders(placeholders, text, parsed),
+    ),
+  );
   if (catalogDeclarations(parsed) !== undefined) bindCatalogDeclarations(plan, context);
   const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
   return {
@@ -278,7 +307,17 @@ function lowerModify(
   statement: Extract<CompiledStatement, { kind: "insert" | "update" | "delete" | "merge" }>,
   context: LoweringContext,
 ): LoweredModify {
-  const plan = planning(placeholderCount(statement), context, text);
+  const placeholders = placeholderCount(statement);
+  const plan = planning(
+    placeholders,
+    context,
+    text,
+    new ParameterTypes(
+      placeholders,
+      context.parameterTypes ?? [],
+      resolveNamedPlaceholders(placeholders, text, statement),
+    ),
+  );
   if (catalogDeclarations(statement) !== undefined) bindCatalogDeclarations(plan, context);
   const write =
     statement.kind === "insert"
@@ -475,7 +514,17 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         for (const nested of Object.values(entry)) visit(nested);
       };
       visit(parsed);
-      const plan = planning(placeholderCount(parsed), context, text);
+      const placeholders = placeholderCount(parsed);
+      const plan = planning(
+        placeholders,
+        context,
+        text,
+        new ParameterTypes(
+          placeholders,
+          context.parameterTypes ?? [],
+          resolveNamedPlaceholders(placeholders, text, parsed),
+        ),
+      );
       if (plan.placeholders > 0)
         throw new PlanningError("there is no parameter in a view definition", "42P02");
       const metadataPlans: Array<{
@@ -637,7 +686,17 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
     }
     case "create-table-as": {
       // PostgreSQL analyzes the SELECT even if the target relation already exists.
-      const plan = planning(placeholderCount(statement.query), context, text);
+      const placeholders = placeholderCount(statement.query);
+      const plan = planning(
+        placeholders,
+        context,
+        text,
+        new ParameterTypes(
+          placeholders,
+          context.parameterTypes ?? [],
+          resolveNamedPlaceholders(placeholders, text, statement),
+        ),
+      );
       if (catalogDeclarations(statement.query) !== undefined)
         bindCatalogDeclarations(plan, context);
       const block = lowerBlock(
@@ -761,17 +820,24 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
             kind: "notParameterizable",
             key: parameterized.key,
           };
-          // Each slot takes exactly the type lowering gives its literal, by the same front end and
-          // lowering rather than a parallel rule (`-2147483648` is int8, and past 2^53 whatever the
-          // front end makes of it); where that type is not the class's, the family is not lifted.
+          // Classify standard lifted literals (signed integers and plain single-quoted strings)
+          // directly using the exact same magnitude rules as `signedNumberLiteral` / `numberLiteral`,
+          // avoiding K redundant SQL parses + lowers per cold cache miss. Fall back to full lowering
+          // only for any unusual synthetic spelling.
           for (const [index, literal] of parameterized.literals.entries()) {
-            let alone: LoweredStatement;
-            try {
-              alone = lowerStatement(`SELECT ${literal} AS v`, { ...context, parameterTypes: [] });
-            } catch {
-              return refused;
+            let type = classifyLiftedLiteralType(literal);
+            if (type === undefined) {
+              let alone: LoweredStatement;
+              try {
+                alone = lowerStatement(`SELECT ${literal} AS v`, {
+                  ...context,
+                  parameterTypes: [],
+                });
+              } catch {
+                return refused;
+              }
+              type = alone.kind === "query" ? alone.plan.columns[0]?.type : undefined;
             }
-            const type = alone.kind === "query" ? alone.plan.columns[0]?.type : undefined;
             const slot = parameterized.types[index];
             if (type === undefined || slot === undefined || !samePhysicalType(type, slot))
               return refused;
@@ -815,4 +881,55 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
   };
   if (options?.evalConst !== undefined) attachConstEval(lowerer, options.evalConst);
   return lowerer;
+}
+
+const INT32_MIN_BIG = BigInt(INT32_MIN);
+const INT32_MAX_BIG = BigInt(INT32_MAX);
+const LIFTED_INT4: PhysicalType = { kind: "int32", bits: 32 };
+const LIFTED_INT8: PhysicalType = { kind: "int64" };
+const LIFTED_TEXT: PhysicalType = { kind: "text" };
+const LIFTED_DECIMAL: PhysicalType = { kind: "decimal", precision: null, scale: null };
+
+/**
+ * Classifies a lifted literal spelling directly using the same rules as `signedNumberLiteral` /
+ * `numberLiteral` and plain single-quoted strings, avoiding a full `SELECT <literal> AS v` parse
+ * and lower on every cold auto-parameterization miss. Returns `undefined` for non-standard
+ * spellings so the caller can fall back to full lowering.
+ */
+function classifyLiftedLiteralType(literal: string): PhysicalType | undefined {
+  if (literal.length === 0) return undefined;
+  const first = literal.charCodeAt(0);
+  if (first === 39) {
+    // Plain single-quoted string literal: `'...'` with `''` escapes, no NUL, no lone surrogates.
+    const len = literal.length;
+    if (len < 2 || literal.charCodeAt(len - 1) !== 39) return undefined;
+    for (let i = 1; i < len - 1; i += 1) {
+      const c = literal.charCodeAt(i);
+      if (c === 0) return undefined;
+      if (c === 39) {
+        if (i + 1 >= len - 1 || literal.charCodeAt(i + 1) !== 39) return undefined;
+        i += 1;
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        const next = literal.charCodeAt(i + 1);
+        if (i + 1 >= len - 1 || next < 0xdc00 || next > 0xdfff) return undefined;
+        i += 1;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return undefined;
+      }
+    }
+    return LIFTED_TEXT;
+  }
+  if (first === 45 || (first >= 48 && first <= 57)) {
+    const start = first === 45 ? 1 : 0;
+    if (start >= literal.length || literal.length > 30) return undefined;
+    for (let i = start; i < literal.length; i += 1) {
+      const c = literal.charCodeAt(i);
+      if (c < 48 || c > 57) return undefined;
+    }
+    const whole = BigInt(literal);
+    if (whole >= INT32_MIN_BIG && whole <= INT32_MAX_BIG) return LIFTED_INT4;
+    if (whole >= INT64_MIN && whole <= INT64_MAX) return LIFTED_INT8;
+    return LIFTED_DECIMAL;
+  }
+  return undefined;
 }

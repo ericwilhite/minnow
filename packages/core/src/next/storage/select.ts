@@ -8,6 +8,10 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  *    Only the refusals the private modes produce mean "no OPFS here" (`REFUSALS`: Firefox private
  *    browsing `SecurityError`, Safari private browsing `UnknownError`, `NotSupportedError`), as does
  *    a context without the API. Sync handles are required to select OPFS, not to inspect it.
+ *    WebKit also raises `UnknownError` for a transient backend failure, where falling back would
+ *    create an IndexedDB store that hides the OPFS one (and is a `StoreConflictError` once OPFS
+ *    answers again), so `UnknownError` is retried (`OPFS_PROBE_RETRY_DELAYS_MS`) and only one
+ *    that persists is taken as the private mode's refusal.
  *    Anything else (quota, an I/O error, a bug) propagates: falling back
  *    would open an empty IndexedDB store over a database that exists in OPFS.
  * 2. **Refuse pre-reset data** (PROPOSAL "Refuse old data cleanly"), before anything is created:
@@ -71,6 +75,12 @@ export const REFUSALS: ReadonlySet<string> = new Set([
   "UnknownError",
   "NotSupportedError",
 ]);
+/**
+ * Delays (ms) before each repeat of a `getDirectory()` that failed with `UnknownError`. Safari
+ * private browsing refuses every call at once; a transient WebKit failure clears within these.
+ */
+export const OPFS_PROBE_RETRY_DELAYS_MS: readonly number[] = [10, 40, 100];
+
 /** IndexedDB refusals that mean "this context has no IndexedDB" (private/sandboxed/disabled).
  * `UnknownError` is deliberately excluded: Chromium surfaces transient backing-store I/O errors
  * as `UnknownError`, and treating it as "no IndexedDB" would shadow an existing database. */
@@ -164,12 +174,19 @@ async function probeOpfsRoot(
   }
   const getDirectory = storage?.getDirectory;
   if (getDirectory === undefined) return { root: null, refused: "unsupported" };
-  try {
-    const root = (await getDirectory.call(storage)) as DirectoryHandleLike;
-    return { root, refused: null };
-  } catch (error) {
-    if (!REFUSALS.has(errorName(error))) throw error;
-    return { root: null, refused: errorName(error) };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const root = (await getDirectory.call(storage)) as DirectoryHandleLike;
+      return { root, refused: null };
+    } catch (error) {
+      const name = errorName(error);
+      if (!REFUSALS.has(name)) throw error;
+      const wait = name === "UnknownError" ? OPFS_PROBE_RETRY_DELAYS_MS[attempt] : undefined;
+      if (wait === undefined) return { root: null, refused: name };
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, wait);
+      });
+    }
   }
 }
 

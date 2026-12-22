@@ -39,6 +39,7 @@ import { createReach, WRITE_DIFFERENTIAL_CLOCK_STATES } from "../../testing/reac
 import { taskClock } from "../task.js";
 import {
   ForeignKeyViolationError,
+  RestrictViolationError,
   UniqueViolationError,
   type Statement,
 } from "../access/modify.js";
@@ -97,7 +98,8 @@ type Outcome = "ok" | "unique" | "foreignKey";
 
 function classifyNext(error: unknown): Outcome {
   if (error instanceof UniqueViolationError) return "unique";
-  if (error instanceof ForeignKeyViolationError) return "foreignKey";
+  if (error instanceof ForeignKeyViolationError || error instanceof RestrictViolationError)
+    return "foreignKey";
   throw error;
 }
 
@@ -122,7 +124,8 @@ async function postgres(): Promise<Oracle> {
     classify: (error) => {
       const code = (error as { code?: unknown }).code;
       if (code === "23505") return "unique";
-      if (code === "23503") return "foreignKey";
+      // The rebuild must match which of the two it is: write/fk-generated.test.ts.
+      if (code === "23503" || code === "23001") return "foreignKey";
       throw error;
     },
     close: () => pg.close(),
@@ -200,7 +203,7 @@ interface StepLog {
 
 /** The child tables: each references t(id) and follows a rekey; they differ ON DELETE. */
 const CHILDREN = [
-  { name: "c", onDelete: "restrict", sql: "" },
+  { name: "c", onDelete: "restrict", sql: " ON DELETE RESTRICT" },
   { name: "cc", onDelete: "cascade", sql: " ON DELETE CASCADE" },
   { name: "cn", onDelete: "setNull", sql: " ON DELETE SET NULL" },
 ] as const;

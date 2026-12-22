@@ -74,4 +74,26 @@ describe("running a snippet", () => {
   it("reports a syntax error the compiler let through", async () => {
     expect((await runSnippet("const = ;", scope)).failure).toMatch(/Unexpected token/);
   });
+
+  it("P3-13: rewrites dynamic import() to resolve against the page module registry", async () => {
+    expect(toRunnableBody('const mod = await import("kysely");')).toBe(
+      'const mod = await __import("kysely");',
+    );
+    const result = await runSnippet(
+      'const { sql } = await import("kysely");\nconsole.log(sql);',
+      scope,
+    );
+    expect(result.failure).toBeUndefined();
+    expect(result.output).toEqual([{ level: "log", values: ["tag"] }]);
+
+    // Unsupported dynamic import() must reject asynchronously instead of throwing synchronously.
+    const caught = await runSnippet(
+      'const msg = await import("react").catch((err) => err.message);\nconsole.log(msg);',
+      scope,
+    );
+    expect(caught.failure).toBeUndefined();
+    expect(caught.output).toEqual([
+      { level: "log", values: ['The console has no "react". It can import "kysely".'] },
+    ]);
+  });
 });

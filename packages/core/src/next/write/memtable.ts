@@ -264,7 +264,8 @@ export class Memtable {
   /** `charge` is the write path's grant: every array is charged before it is allocated. */
   constructor(
     readonly tableId: number,
-    readonly firstRowId: number,
+    /** Fixed once the memtable holds rows; `skipRowIds` moves an empty one. */
+    public firstRowId: number,
     readonly schemaVersion: number,
     columns: readonly ColumnDef[],
     indexIds: readonly number[],
@@ -404,6 +405,16 @@ export class Memtable {
     for (const chunks of this.#lent.values())
       for (const stored of chunks) total += stored.chargedBytes;
     return total;
+  }
+
+  /**
+   * Starts an empty live memtable past row ids given out elsewhere (row-group compaction). A
+   * rolled-back DELETE or UPDATE leaves one behind: it was opened for tombstones alone, so its
+   * first row id is the one compaction's rewritten rows start at.
+   */
+  skipRowIds(nextRowId: number): void {
+    if (this.state === "live" && this.rowCount === 0 && this.storedRows === 0)
+      this.firstRowId = Math.max(this.firstRowId, nextRowId);
   }
 
   /** One past the last row id this memtable holds or held (staged rows keep their ids). */

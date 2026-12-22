@@ -12,7 +12,7 @@ import {
   MetadataWorkspace,
   METADATA_WORKSPACE_BYTES,
 } from "../storage/metadata-journal.js";
-import { RetirementTickets } from "../storage/retirement-tickets.js";
+import { RECLAIM_BATCH_RANGES, RetirementTickets } from "../storage/retirement-tickets.js";
 import {
   saveExtentInput,
   saveNativeList,
@@ -25,7 +25,8 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { MAX_RUN_ARENA_BYTES, MIN_RUN_ARENA_BYTES } from "../storage/bounded-free-space.js";
 import { countingBudget, countingMemory } from "../storage/space-test-support.js";
 import { ScriptedMetadataPages } from "./metadata-test-support.js";
-import { METADATA_PAGE_BYTES } from "../storage/contract.js";
+import { METADATA_PAGE_BYTES, type DataRange } from "../storage/contract.js";
+import { SpaceFailedError } from "../storage-errors.js";
 import { encodeListPage, type ExtentListPage } from "../storage/extent-list.js";
 import { openPairs } from "../storage/metadata-extents.js";
 import { validateRetirements } from "../storage/publication-validation.js";
@@ -526,6 +527,92 @@ it("returns an admitted arena when cancellation arrives as copying resumes", asy
     ).rejects.toBe(reason);
     expect(f.budget.used).toBe(METADATA_WORKSPACE_BYTES);
     await disposeSnapshot(f.journal, root);
+  } finally {
+    await f.close();
+  }
+});
+
+it("refuses to reclaim a ticket again after a later release batch failed (TLA-ts tickets counterexample)", async () => {
+  const f = await construction(),
+    tickets = new RetirementTickets(f.journal);
+  try {
+    // Two batches: 256 ranges, then 44.
+    const count = RECLAIM_BATCH_RANGES + 44,
+      extents = Array.from({ length: count }, (_, index) => ({
+        offset: BASE + index * 8192,
+        length: 4096,
+      }));
+    const before = await saveExtentInput(f.journal, extents, true, Infinity),
+      after = await saveExtentInput(f.journal, [], true, Infinity);
+    await tickets.prepare(0, before, after, count * 4096);
+    tickets.commit();
+    await disposeSnapshot(f.journal, before);
+    await disposeSnapshot(f.journal, after);
+    const freed = new Map<number, number>();
+    let calls = 0;
+    const release = async (ranges: readonly DataRange[]) => {
+      calls++;
+      if (calls === 2) throw new Error("scripted second batch failure");
+      for (const range of ranges) freed.set(range.offset, (freed.get(range.offset) ?? 0) + 1);
+      await Promise.resolve();
+    };
+    await expect(tickets.reclaim(1, null, release)).rejects.toThrow(
+      "scripted second batch failure",
+    );
+    expect(freed.size).toBe(RECLAIM_BATCH_RANGES);
+    expect(tickets.waitingBytes).toBe(44 * 4096);
+    // The retry used to free the first batch again and count its bytes out twice (negative).
+    const retry = tickets.reclaim(1, null, release);
+    await expect(retry).rejects.toBeInstanceOf(SpaceFailedError);
+    await expect(tickets.reclaim(1, null, release)).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: "scripted second batch failure" }) as unknown,
+    });
+    expect(calls).toBe(2);
+    expect([...freed.values()].every((times) => times === 1)).toBe(true);
+    expect(tickets.waitingBytes).toBe(44 * 4096);
+    // Nothing new is queued behind the part-released ticket either.
+    await expect(tickets.prepare(2, after, after, 4096)).rejects.toBeInstanceOf(SpaceFailedError);
+    expect(() => {
+      tickets.commit();
+    }).toThrow("No prepared retirement ticket");
+  } finally {
+    await f.close();
+  }
+});
+
+it("retries a reclaim that failed before releasing anything", async () => {
+  const f = await construction(),
+    tickets = new RetirementTickets(f.journal);
+  try {
+    const count = RECLAIM_BATCH_RANGES + 44,
+      extents = Array.from({ length: count }, (_, index) => ({
+        offset: BASE + index * 8192,
+        length: 4096,
+      }));
+    const before = await saveExtentInput(f.journal, extents, true, Infinity),
+      after = await saveExtentInput(f.journal, [], true, Infinity);
+    await tickets.prepare(0, before, after, count * 4096);
+    tickets.commit();
+    await disposeSnapshot(f.journal, before);
+    await disposeSnapshot(f.journal, after);
+    const run = f.workspace.run.bind(f.workspace);
+    const phases = vi
+      .spyOn(f.workspace, "run")
+      .mockImplementationOnce(() => Promise.reject(new Error("scripted read failure")));
+    const freed = new Map<number, number>();
+    const release = async (ranges: readonly DataRange[]) => {
+      for (const range of ranges) freed.set(range.offset, (freed.get(range.offset) ?? 0) + 1);
+      await Promise.resolve();
+    };
+    await expect(tickets.reclaim(1, null, release)).rejects.toThrow("scripted read failure");
+    expect(freed.size).toBe(0);
+    expect(tickets.waitingBytes).toBe(count * 4096);
+    phases.mockImplementation(run);
+    await tickets.reclaim(1, null, release);
+    phases.mockRestore();
+    expect(freed.size).toBe(count);
+    expect([...freed.values()].every((times) => times === 1)).toBe(true);
+    expect(tickets.waitingBytes).toBe(0);
   } finally {
     await f.close();
   }

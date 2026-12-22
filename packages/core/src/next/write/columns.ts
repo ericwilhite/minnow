@@ -22,10 +22,18 @@ import { DURABLE_CODECS } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { UnsupportedPlanError } from "../errors.js";
+import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 import { INT128_MAX, INT128_MIN, int128At, setInt128 } from "../vector/int128.js";
 import { MAX_SAFE as SHARED_MAX_SAFE } from "../vector/int64.js";
-import type { FlatVector, Int64Values, Validity, Vector, VectorData } from "../vector/vector.js";
-import { DecimalSpecial } from "../vector/vector.js";
+import {
+  dataBytes,
+  DecimalSpecial,
+  type FlatVector,
+  type Int64Values,
+  type Validity,
+  type Vector,
+  type VectorData,
+} from "../vector/vector.js";
 import {
   ByteReader,
   ByteWriter,
@@ -40,7 +48,7 @@ import {
 export const MEMORY_CHUNK_ROWS = 2048;
 
 /** A borrowed source slot: flat exists only during append; index −1 denotes a null value. */
-interface SourceSlot {
+export interface SourceSlot {
   flat: FlatVector | null;
   index: number;
 }
@@ -292,6 +300,75 @@ export class ColumnChunk {
     this.validity = copy;
   }
 
+  /** Ensures bits `[at, at + count)` are valid (1), copying `this.validity` once only if any
+   * bit in the range was cleared by a prior rolled-back append. */
+  #ensureValidRange(at: number, count: number): void {
+    if (this.validity === null || count <= 0) return;
+    let copy: Uint32Array | null = null;
+    const end = at + count;
+    for (let slot = at; slot < end;) {
+      const word = slot >>> 5;
+      const bit = slot & 31;
+      const take = Math.min(32 - bit, end - slot);
+      const mask = take === 32 ? 0xffff_ffff : (((1 << take) - 1) << bit) >>> 0;
+      const current = (copy ?? this.validity)[word] ?? 0;
+      if ((current & mask) !== mask) {
+        copy ??= this.validity.slice();
+        copy[word] = (current | mask) >>> 0;
+      }
+      slot += take;
+    }
+    if (copy !== null) this.validity = copy;
+  }
+
+  /** Copies validity bits for `[from, to)` from `srcValidity` into `[at, at + count)` and updates
+   * `nullCount`. Allocates `this.validity` when `nulls > 0 && this.validity === null`; copies
+   * `this.validity` once if any existing 0-bit flips to 1. */
+  #applyValidity(
+    srcValidity: Uint32Array,
+    rows: Uint16Array | null,
+    from: number,
+    to: number,
+    at: number,
+    nulls: number,
+  ): void {
+    const count = to - from;
+    if (nulls === 0) {
+      this.#ensureValidRange(at, count);
+      return;
+    }
+    let words = this.validity;
+    let copied = false;
+    if (words === null) {
+      this.#take(MEMORY_CHUNK_ROWS / 8);
+      words = new Uint32Array(MEMORY_CHUNK_ROWS / 32);
+      words.fill(0xffff_ffff);
+      this.validity = words;
+      copied = true;
+    }
+    for (let k = 0; k < count; k++) {
+      const r = rows === null ? from + k : (rows[from + k] ?? 0);
+      const valid = bitValid(srcValidity, r);
+      const slot = at + k;
+      const word = slot >>> 5;
+      const bit = 1 << (slot & 31);
+      const cur = words[word] ?? 0;
+      if (valid) {
+        if ((cur & bit) === 0) {
+          if (!copied) {
+            words = words.slice();
+            this.validity = words;
+            copied = true;
+          }
+          words[word] = (cur | bit) >>> 0;
+        }
+      } else {
+        words[word] = (cur & ~bit) >>> 0;
+      }
+    }
+    this.nullCount += nulls;
+  }
+
   /**
    * Appends rows of `vector`: `rows[from … to)` when `rows` is given, else physical rows
    * `from … to`. The caller has checked the type. Returns nothing; throws `UnsupportedPlanError`
@@ -302,70 +379,212 @@ export class ColumnChunk {
     const count = to - from;
     if (
       count > 0 &&
-      this.validity === null &&
       vector.form === "flat" &&
-      vector.validity === null &&
       this.length + count <= MEMORY_CHUNK_ROWS &&
       (rows === null ? to <= vector.length : to <= rows.length)
     ) {
       const data = vector.data;
       const at = this.length;
-      switch (data.layout) {
-        case "f64": {
-          const dst = need(this.f64);
-          const src = data.values;
-          if (rows === null) dst.set(src.subarray(from, to), at);
-          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
-          this.length = at + count;
-          this.#pageBoundsValid = false;
-          return;
-        }
-        case "i32": {
-          const dst = need(this.i32);
-          const src = data.values;
-          if (rows === null) dst.set(src.subarray(from, to), at);
-          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
-          this.length = at + count;
-          this.#pageBoundsValid = false;
-          return;
-        }
-        case "f32": {
-          const dst = need(this.f32);
-          const src = data.values;
-          if (rows === null) dst.set(src.subarray(from, to), at);
-          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
-          this.length = at + count;
-          this.#pageBoundsValid = false;
-          return;
-        }
-        case "bool": {
-          const dst = need(this.bools);
-          const src = data.values;
-          if (rows === null) dst.set(src.subarray(from, to), at);
-          else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
-          this.length = at + count;
-          this.#pageBoundsValid = false;
-          return;
-        }
-        case "int64": {
-          if (data.values.repr === "safe" && this.big === null) {
-            const dst = need(this.safe);
-            const src = data.values.values;
+      const srcValidity = vector.validity;
+      if (srcValidity === null) {
+        switch (data.layout) {
+          case "f64": {
+            const dst = need(this.f64);
+            const src = data.values;
+            this.#ensureValidRange(at, count);
             if (rows === null) dst.set(src.subarray(from, to), at);
             else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
             this.length = at + count;
             this.#pageBoundsValid = false;
             return;
           }
-          break;
+          case "i32": {
+            const dst = need(this.i32);
+            const src = data.values;
+            this.#ensureValidRange(at, count);
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "f32": {
+            const dst = need(this.f32);
+            const src = data.values;
+            this.#ensureValidRange(at, count);
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "bool": {
+            const dst = need(this.bools);
+            const src = data.values;
+            this.#ensureValidRange(at, count);
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "int64": {
+            if (data.values.repr === "safe" && this.big === null) {
+              const dst = need(this.safe);
+              const src = data.values.values;
+              this.#ensureValidRange(at, count);
+              if (rows === null) dst.set(src.subarray(from, to), at);
+              else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+              this.length = at + count;
+              this.#pageBoundsValid = false;
+              return;
+            }
+            break;
+          }
+          case "varlen": {
+            if (rows === null) this.#appendDenseBytes(data.bytes, data.offsets, from, to);
+            else this.#appendSelectedBytes(data.bytes, data.offsets, rows, from, to);
+            this.#ensureValidRange(at, count);
+            this.#pageBoundsValid = false;
+            return;
+          }
+          default:
+            break;
         }
-        case "varlen": {
-          if (rows === null) this.#appendDenseBytes(data.bytes, data.offsets, from, to);
-          else this.#appendSelectedBytes(data.bytes, data.offsets, rows, from, to);
-          return;
+      } else {
+        // Flat vector with validity bitmap: fast bulk path for fixed-width and varlen layouts.
+        const countNulls = (): number => {
+          let nulls = 0;
+          for (let k = 0; k < count; k++) {
+            const r = rows === null ? from + k : (rows[from + k] ?? 0);
+            if (!bitValid(srcValidity, r)) nulls++;
+          }
+          return nulls;
+        };
+        switch (data.layout) {
+          case "f64": {
+            const nulls = countNulls();
+            this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+            const dst = need(this.f64);
+            const src = data.values;
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "i32": {
+            const nulls = countNulls();
+            this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+            const dst = need(this.i32);
+            const src = data.values;
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "f32": {
+            const nulls = countNulls();
+            this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+            const dst = need(this.f32);
+            const src = data.values;
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "bool": {
+            const nulls = countNulls();
+            this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+            const dst = need(this.bools);
+            const src = data.values;
+            if (rows === null) dst.set(src.subarray(from, to), at);
+            else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          case "int64": {
+            if (data.values.repr === "safe" && this.big === null) {
+              const nulls = countNulls();
+              this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+              const dst = need(this.safe);
+              const src = data.values.values;
+              if (rows === null) dst.set(src.subarray(from, to), at);
+              else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+              this.length = at + count;
+              this.#pageBoundsValid = false;
+              return;
+            }
+            break;
+          }
+          case "varlen": {
+            let nulls = 0;
+            let extra = 0;
+            const source = data.offsets;
+            for (let k = 0; k < count; k++) {
+              const r = rows === null ? from + k : (rows[from + k] ?? 0);
+              if (!bitValid(srcValidity, r)) {
+                nulls++;
+              } else {
+                const len = (source[r + 1] ?? 0) - (source[r] ?? 0);
+                if (len > MAX_VALUE_BYTES) throw valueTooLarge(len);
+                extra += len;
+              }
+            }
+            if (nulls === 0) {
+              if (rows === null) this.#appendDenseBytes(data.bytes, source, from, to);
+              else this.#appendSelectedBytes(data.bytes, source, rows, from, to);
+              this.#ensureValidRange(at, count);
+              this.#pageBoundsValid = false;
+              return;
+            }
+            const offsets = need(this.offsets);
+            const used = offsets[at] ?? 0;
+            const total = used + extra;
+            let arena = need(this.arena);
+            if (total > arena.length) {
+              let size = arena.length * 2;
+              while (size < total) size *= 2;
+              let grown = this.#charge.reuseBytes?.(size);
+              if (grown === undefined) {
+                this.#take(size);
+                grown = new Uint8Array(size);
+              } else this.chargedBytes += grown.byteLength;
+              grown.set(arena.subarray(0, used));
+              this.#give(arena.byteLength);
+              arena = grown;
+              this.arena = grown;
+            }
+            this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+            const bytes = data.bytes;
+            let dst = used;
+            for (let k = 0; k < count; k++) {
+              const r = rows === null ? from + k : (rows[from + k] ?? 0);
+              if (bitValid(srcValidity, r)) {
+                const s = source[r] ?? 0;
+                const e = source[r + 1] ?? 0;
+                const len = e - s;
+                if (len > 0) {
+                  if (len <= 32) {
+                    for (let j = 0; j < len; j++) arena[dst + j] = bytes[s + j] ?? 0;
+                  } else {
+                    arena.set(bytes.subarray(s, e), dst);
+                  }
+                  dst += len;
+                }
+              }
+              offsets[at + 1 + k] = dst;
+            }
+            this.length = at + count;
+            this.#pageBoundsValid = false;
+            return;
+          }
+          default:
+            break;
         }
-        default:
-          break;
       }
     }
     const slot = this.#slot;
@@ -880,6 +1099,247 @@ export function decodeColumn(
   shareValues = false,
 ): FlatVector {
   return decodeColumnBytes(bytes, type, ByteReader, StoreCorruptionError, shareValues);
+}
+
+const MAX_SAFE_BI = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Gathers `count` slots into an exact-sized `FlatVector` (avoiding 2,048-slot chunks), validating
+ * that every non-null source slot matches `layoutOf(type)` rather than silently writing zeroes.
+ * When `beforeAllocate` is provided, it is invoked with the exact byte footprint before any
+ * output buffer is allocated.
+ */
+export function gatherExactColumn(
+  type: PhysicalType,
+  count: number,
+  sourceAt: (slot: number, out: SourceSlot) => void,
+  beforeAllocate?: (bytes: number) => void,
+): FlatVector {
+  const layout = layoutOf(type);
+  if (layout === "decimal") {
+    throw new TypeError("gatherExactColumn does not handle decimal layout directly");
+  }
+  const resolved: SourceSlot = { flat: null, index: -1 };
+  let hasNull = false;
+  let needsBig = false;
+  let totalVarlen = 0;
+  try {
+    for (let slot = 0; slot < count; slot++) {
+      sourceAt(slot, resolved);
+      if (resolved.index < 0) {
+        hasNull = true;
+        continue;
+      }
+      const sd = need(resolved.flat).data;
+      if (sd.layout !== layout) {
+        throw new TypeError(`Column layout mismatch: expected ${layout}, got ${sd.layout}`);
+      }
+      if (sd.layout === "varlen") {
+        totalVarlen += (sd.offsets[resolved.index + 1] ?? 0) - (sd.offsets[resolved.index] ?? 0);
+      } else if ((sd.layout === "int64" || sd.layout === "interval") && !needsBig) {
+        const iv = sd.layout === "int64" ? sd.values : sd.micros;
+        if (iv.repr === "int64") {
+          const v = iv.values[resolved.index] ?? 0n;
+          if (v < -MAX_SAFE_BI || v > MAX_SAFE_BI) needsBig = true;
+        }
+      }
+    }
+    const validityBytes = hasNull ? Math.ceil(count / 32) * 4 : 0;
+    if (beforeAllocate !== undefined) {
+      beforeAllocate(
+        dataBytes(type, count, totalVarlen) + validityBytes + 2 * OBJECT_OVERHEAD_BYTES,
+      );
+    }
+    const validity = hasNull ? new Uint32Array(Math.ceil(count / 32)) : null;
+    const markValid = (slot: number): void => {
+      if (validity !== null)
+        validity[slot >>> 5] = (validity[slot >>> 5] ?? 0) | (1 << (slot & 31));
+    };
+    const expectData = (): VectorData => {
+      const sd = need(resolved.flat).data;
+      if (sd.layout !== layout)
+        throw new TypeError(`Column layout mismatch: expected ${layout}, got ${sd.layout}`);
+      return sd;
+    };
+    let data: VectorData;
+    switch (layout) {
+      case "bool": {
+        const values = new Uint8Array(count);
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "bool") throw new TypeError(`Expected bool layout, got ${sd.layout}`);
+            values[slot] = sd.values[resolved.index] ?? 0;
+          }
+        }
+        data = { layout: "bool", values };
+        break;
+      }
+      case "i32": {
+        const values = new Int32Array(count);
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "i32") throw new TypeError(`Expected i32 layout, got ${sd.layout}`);
+            values[slot] = sd.values[resolved.index] ?? 0;
+          }
+        }
+        data = { layout: "i32", values };
+        break;
+      }
+      case "f32": {
+        const values = new Float32Array(count);
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "f32") throw new TypeError(`Expected f32 layout, got ${sd.layout}`);
+            values[slot] = sd.values[resolved.index] ?? 0;
+          }
+        }
+        data = { layout: "f32", values };
+        break;
+      }
+      case "f64": {
+        const values = new Float64Array(count);
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "f64") throw new TypeError(`Expected f64 layout, got ${sd.layout}`);
+            values[slot] = sd.values[resolved.index] ?? 0;
+          }
+        }
+        data = { layout: "f64", values };
+        break;
+      }
+      case "int64": {
+        if (needsBig) {
+          const values = new BigInt64Array(count);
+          for (let slot = 0; slot < count; slot++) {
+            sourceAt(slot, resolved);
+            if (resolved.index >= 0) {
+              markValid(slot);
+              const sd = expectData();
+              if (sd.layout !== "int64")
+                throw new TypeError(`Expected int64 layout, got ${sd.layout}`);
+              values[slot] =
+                sd.values.repr === "int64"
+                  ? (sd.values.values[resolved.index] ?? 0n)
+                  : BigInt(sd.values.values[resolved.index] ?? 0);
+            }
+          }
+          data = { layout: "int64", values: { repr: "int64", values } };
+        } else {
+          const values = new Float64Array(count);
+          for (let slot = 0; slot < count; slot++) {
+            sourceAt(slot, resolved);
+            if (resolved.index >= 0) {
+              markValid(slot);
+              const sd = expectData();
+              if (sd.layout !== "int64")
+                throw new TypeError(`Expected int64 layout, got ${sd.layout}`);
+              values[slot] =
+                sd.values.repr === "safe"
+                  ? (sd.values.values[resolved.index] ?? 0)
+                  : Number(sd.values.values[resolved.index] ?? 0n);
+            }
+          }
+          data = { layout: "int64", values: { repr: "safe", values } };
+        }
+        break;
+      }
+      case "varlen": {
+        const offsets = new Int32Array(count + 1);
+        const bytes = new Uint8Array(totalVarlen);
+        let pos = 0;
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "varlen")
+              throw new TypeError(`Expected varlen layout, got ${sd.layout}`);
+            const s = sd.offsets[resolved.index] ?? 0;
+            const e = sd.offsets[resolved.index + 1] ?? 0;
+            if (e > s) {
+              bytes.set(sd.bytes.subarray(s, e), pos);
+              pos += e - s;
+            }
+          }
+          offsets[slot + 1] = pos;
+        }
+        data = { layout: "varlen", offsets, bytes };
+        break;
+      }
+      case "fixed16": {
+        const bytes = new Uint8Array(count * 16);
+        for (let slot = 0; slot < count; slot++) {
+          sourceAt(slot, resolved);
+          if (resolved.index >= 0) {
+            markValid(slot);
+            const sd = expectData();
+            if (sd.layout !== "fixed16")
+              throw new TypeError(`Expected fixed16 layout, got ${sd.layout}`);
+            bytes.set(sd.bytes.subarray(resolved.index * 16, resolved.index * 16 + 16), slot * 16);
+          }
+        }
+        data = { layout: "fixed16", bytes };
+        break;
+      }
+      case "interval": {
+        const months = new Int32Array(count);
+        const days = new Int32Array(count);
+        if (needsBig) {
+          const micros = new BigInt64Array(count);
+          for (let slot = 0; slot < count; slot++) {
+            sourceAt(slot, resolved);
+            if (resolved.index >= 0) {
+              markValid(slot);
+              const sd = expectData();
+              if (sd.layout !== "interval")
+                throw new TypeError(`Expected interval layout, got ${sd.layout}`);
+              months[slot] = sd.months[resolved.index] ?? 0;
+              days[slot] = sd.days[resolved.index] ?? 0;
+              micros[slot] =
+                sd.micros.repr === "int64"
+                  ? (sd.micros.values[resolved.index] ?? 0n)
+                  : BigInt(sd.micros.values[resolved.index] ?? 0);
+            }
+          }
+          data = { layout: "interval", months, days, micros: { repr: "int64", values: micros } };
+        } else {
+          const micros = new Float64Array(count);
+          for (let slot = 0; slot < count; slot++) {
+            sourceAt(slot, resolved);
+            if (resolved.index >= 0) {
+              markValid(slot);
+              const sd = expectData();
+              if (sd.layout !== "interval")
+                throw new TypeError(`Expected interval layout, got ${sd.layout}`);
+              months[slot] = sd.months[resolved.index] ?? 0;
+              days[slot] = sd.days[resolved.index] ?? 0;
+              micros[slot] =
+                sd.micros.repr === "safe"
+                  ? (sd.micros.values[resolved.index] ?? 0)
+                  : Number(sd.micros.values[resolved.index] ?? 0n);
+            }
+          }
+          data = { layout: "interval", months, days, micros: { repr: "safe", values: micros } };
+        }
+        break;
+      }
+    }
+    return { form: "flat", type, length: count, validity, data };
+  } finally {
+    resolved.flat = null;
+  }
 }
 
 /** A NUMERIC whose digits, read as one integer, pass 128 bits (2^127 − 1: 39 digits) has no stored

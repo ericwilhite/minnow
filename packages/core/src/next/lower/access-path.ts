@@ -24,9 +24,20 @@ import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
+import {
+  civilFromDays,
+  DATE_MAX,
+  DATE_MIN,
+  daysFromCivil,
+  MICROS_PER_DAY_BIG,
+  TIMESTAMP_END,
+  TIMESTAMP_MIN,
+  TIMESTAMP_NEG_INFINITY,
+  TIMESTAMP_POS_INFINITY,
+} from "../temporal.js";
 import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
-import { integerLiteralValue, textLiteral } from "./literals.js";
+import { dateLiteral, integerLiteralValue, textLiteral, timestampLiteral } from "./literals.js";
 import {
   andOf,
   columnsIn,
@@ -320,6 +331,243 @@ function likePrefixBounds(expr: Extract<ScalarExpr, { op: "like" }>): {
   };
 }
 
+const CALENDAR_DATE_TRUNC_UNITS: ReadonlySet<string> = new Set([
+  "year",
+  "quarter",
+  "month",
+  "week",
+  "day",
+  "hour",
+  "minute",
+  "second",
+]);
+
+function textLiteralValue(expr: ScalarExpr): string | null {
+  if (
+    expr.op !== "literal" ||
+    expr.type.kind !== "text" ||
+    expr.value.validity !== null ||
+    expr.value.data.layout !== "varlen"
+  ) {
+    return null;
+  }
+  const data = expr.value.data;
+  try {
+    return textDecoder.decode(data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0));
+  } catch {
+    return null;
+  }
+}
+
+function exactIntegerLiteral(expr: ScalarExpr): number | null {
+  let cur = expr;
+  while (cur.op === "cast" && cur.assignment !== true) cur = cur.input;
+  if (cur.op !== "literal" || cur.value.validity !== null) return null;
+  const intVal = integerLiteralValue(cur);
+  if (intVal !== null) {
+    const n = Number(intVal);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  const data = cur.value.data;
+  if (data.layout === "f64" || data.layout === "f32") {
+    const v = data.values[0];
+    return v !== undefined && Number.isInteger(v) && Number.isSafeInteger(v) ? v : null;
+  }
+  if (data.layout === "decimal") {
+    if (data.specials !== null && (data.specials[0] ?? 0) !== 0) return null;
+    const scale = data.scale ?? data.scales?.[0] ?? 0;
+    if (data.coefficients.repr === "int128") return null;
+    const coeff =
+      data.coefficients.repr === "wide"
+        ? (data.coefficients.values[0] ?? 0n)
+        : data.coefficients.repr === "safe"
+          ? BigInt(data.coefficients.values[0] ?? 0)
+          : (data.coefficients.values[0] ?? 0n);
+    if (scale === 0) {
+      const n = Number(coeff);
+      return Number.isSafeInteger(n) ? n : null;
+    }
+    const factor = 10n ** BigInt(scale);
+    if (coeff % factor !== 0n) return null;
+    const whole = coeff / factor;
+    const n = Number(whole);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+function finiteTimestampLiteralMicros(expr: ScalarExpr): { micros: bigint; zoned: boolean } | null {
+  if (expr.op !== "literal" || expr.type.kind !== "timestamp" || expr.value.validity !== null) {
+    return null;
+  }
+  if (expr.value.data.layout !== "int64") return null;
+  const micros =
+    expr.value.data.values.repr === "safe"
+      ? BigInt(expr.value.data.values.values[0] ?? 0)
+      : (expr.value.data.values.values[0] ?? 0n);
+  if (
+    micros === TIMESTAMP_NEG_INFINITY ||
+    micros === TIMESTAMP_POS_INFINITY ||
+    micros < TIMESTAMP_MIN ||
+    micros >= TIMESTAMP_END
+  ) {
+    return null;
+  }
+  return { micros, zoned: expr.type.zoned };
+}
+
+function floorDivBig(a: bigint, b: bigint): bigint {
+  let q = a / b;
+  if (a % b !== 0n && a < 0n !== b < 0n) q -= 1n;
+  return q;
+}
+
+function calendarTruncBoundsMicros(
+  unit: string,
+  micros: bigint,
+): { start: bigint; end: bigint } | null {
+  const days = Number(floorDivBig(micros, MICROS_PER_DAY_BIG));
+  const timeOfDay = micros - BigInt(days) * MICROS_PER_DAY_BIG;
+  const [year, month] = civilFromDays(days);
+  if (unit === "year") {
+    const start = BigInt(daysFromCivil(year, 1, 1)) * MICROS_PER_DAY_BIG;
+    if (start !== micros) return null;
+    const end = BigInt(daysFromCivil(year + 1, 1, 1)) * MICROS_PER_DAY_BIG;
+    return { start, end };
+  }
+  if (unit === "quarter") {
+    const qMonth = Math.floor((month - 1) / 3) * 3 + 1;
+    const start = BigInt(daysFromCivil(year, qMonth, 1)) * MICROS_PER_DAY_BIG;
+    if (start !== micros) return null;
+    const nextMonth = qMonth + 3;
+    const end =
+      BigInt(daysFromCivil(nextMonth > 12 ? year + 1 : year, nextMonth > 12 ? 1 : nextMonth, 1)) *
+      MICROS_PER_DAY_BIG;
+    return { start, end };
+  }
+  if (unit === "month") {
+    const start = BigInt(daysFromCivil(year, month, 1)) * MICROS_PER_DAY_BIG;
+    if (start !== micros) return null;
+    const end =
+      BigInt(daysFromCivil(month === 12 ? year + 1 : year, month === 12 ? 1 : month + 1, 1)) *
+      MICROS_PER_DAY_BIG;
+    return { start, end };
+  }
+  if (unit === "week") {
+    // PostgreSQL epoch 2000-01-01 was Saturday (ISO weekday 6 -> offset 5 from Monday).
+    const isoOffset = (((days + 5) % 7) + 7) % 7;
+    const mondayDays = days - isoOffset;
+    const start = BigInt(mondayDays) * MICROS_PER_DAY_BIG;
+    if (start !== micros) return null;
+    return { start, end: start + 7n * MICROS_PER_DAY_BIG };
+  }
+  if (unit === "day") {
+    if (timeOfDay !== 0n) return null;
+    return { start: micros, end: micros + MICROS_PER_DAY_BIG };
+  }
+  const step =
+    unit === "hour"
+      ? 3_600_000_000n
+      : unit === "minute"
+        ? 60_000_000n
+        : unit === "second"
+          ? 1_000_000n
+          : null;
+  if (step === null || timeOfDay % step !== 0n) return null;
+  return { start: micros, end: micros + step };
+}
+
+/**
+ * Typed calendar range bounds for `EXTRACT(YEAR FROM col) = N` and `DATE_TRUNC(unit, col) = lit`.
+ * Only fires when the column's physical type is `date`, `timestamp`, or `timestamptz` (never
+ * `interval`), uses proleptic Gregorian arithmetic (`temporal.ts`, no JS `Date.UTC` 2-digit year
+ * bug), and returns conservative bounds (`conjunct: null`) so the original predicate stays as a
+ * residual filter.
+ *
+ * NOTE: `timestamptz` (`zoned: true`) bounds assume Minnow's fixed UTC session timezone so
+ * calendar year / `DATE_TRUNC` boundaries align with UTC midnight. If non-UTC session timezones
+ * are ever introduced, `zoned` columns must either convert bounds via the session timezone or
+ * skip this rewrite.
+ */
+function calendarEqualityBounds(
+  expr: Extract<ScalarExpr, { op: "compare" }>,
+): { readonly position: number; readonly lower: ScalarExpr; readonly upper: ScalarExpr } | null {
+  if (expr.cmp !== "=") return null;
+  let call: Extract<ScalarExpr, { op: "call" }> | null = null;
+  let other: ScalarExpr | null = null;
+  if (expr.left.op === "call") {
+    call = expr.left;
+    other = expr.right;
+  } else if (expr.right.op === "call") {
+    call = expr.right;
+    other = expr.left;
+  }
+  if (call === null || other === null || call.args.length !== 2) return null;
+  const [unitExpr, targetExpr] = call.args;
+  if (unitExpr === undefined || targetExpr === undefined) return null;
+  const unitText = textLiteralValue(unitExpr)?.toLowerCase();
+  if (unitText === undefined) return null;
+  if ((call.fn === "extract" || call.fn === "date_part") && unitText === "year") {
+    if (targetExpr.op !== "column") return null;
+    const year = exactIntegerLiteral(other);
+    if (year === null || year < 1 || year > 9999) return null;
+    const startDays = daysFromCivil(year, 1, 1);
+    const endDays = daysFromCivil(year + 1, 1, 1);
+    if (targetExpr.type.kind === "date") {
+      if (startDays < DATE_MIN || endDays > DATE_MAX) return null;
+      return {
+        position: targetExpr.index,
+        lower: dateLiteral(startDays),
+        upper: dateLiteral(endDays),
+      };
+    }
+    if (targetExpr.type.kind === "timestamp") {
+      const startUs = BigInt(startDays) * MICROS_PER_DAY_BIG;
+      const endUs = BigInt(endDays) * MICROS_PER_DAY_BIG;
+      if (startUs < TIMESTAMP_MIN || endUs >= TIMESTAMP_END) return null;
+      return {
+        position: targetExpr.index,
+        lower: timestampLiteral(startUs, targetExpr.type.zoned),
+        upper: timestampLiteral(endUs, targetExpr.type.zoned),
+      };
+    }
+    return null;
+  }
+  if (call.fn === "date_trunc" && CALENDAR_DATE_TRUNC_UNITS.has(unitText)) {
+    const lit = finiteTimestampLiteralMicros(other);
+    if (lit === null) return null;
+    const bounds = calendarTruncBoundsMicros(unitText, lit.micros);
+    if (bounds === null || bounds.start < TIMESTAMP_MIN || bounds.end >= TIMESTAMP_END) return null;
+    if (targetExpr.op === "column" && targetExpr.type.kind === "timestamp") {
+      if (targetExpr.type.zoned !== lit.zoned) return null;
+      return {
+        position: targetExpr.index,
+        lower: timestampLiteral(bounds.start, targetExpr.type.zoned),
+        upper: timestampLiteral(bounds.end, targetExpr.type.zoned),
+      };
+    }
+    if (
+      targetExpr.op === "cast" &&
+      targetExpr.type.kind === "timestamp" &&
+      targetExpr.type.zoned === lit.zoned &&
+      targetExpr.input.op === "column" &&
+      targetExpr.input.type.kind === "date" &&
+      bounds.start % MICROS_PER_DAY_BIG === 0n &&
+      bounds.end % MICROS_PER_DAY_BIG === 0n
+    ) {
+      const startDays = Number(bounds.start / MICROS_PER_DAY_BIG);
+      const endDays = Number(bounds.end / MICROS_PER_DAY_BIG);
+      if (startDays < DATE_MIN || endDays > DATE_MAX) return null;
+      return {
+        position: targetExpr.input.index,
+        lower: dateLiteral(startDays),
+        upper: dateLiteral(endDays),
+      };
+    }
+  }
+  return null;
+}
+
 function factsOf(conjuncts: readonly Typed[]): Facts {
   const facts: Facts = {
     nonNull: new Set(),
@@ -384,6 +632,25 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
       continue;
     }
     if (expr.op !== "compare") continue;
+    const calendar = calendarEqualityBounds(expr);
+    if (calendar !== null) {
+      facts.nonNull.add(calendar.position);
+      if (!facts.lower.has(calendar.position)) {
+        facts.lower.set(calendar.position, {
+          key: calendar.lower,
+          inclusive: true,
+          conjunct: null,
+        });
+      }
+      if (!facts.upper.has(calendar.position)) {
+        facts.upper.set(calendar.position, {
+          key: calendar.upper,
+          inclusive: false,
+          conjunct: null,
+        });
+      }
+      continue;
+    }
     if (expr.left.op === "column") facts.nonNull.add(expr.left.index);
     if (expr.right.op === "column") facts.nonNull.add(expr.right.index);
     const flip = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "<>": "<>" } as const;
@@ -524,11 +791,19 @@ export function accessPath(
         fixed.map((position) => required(facts.equal.get(position)?.key, "an equality key")),
       ];
       used = new Set(fixed.map((position) => facts.equal.get(position)?.conjunct ?? -1));
-    } else if (fixed.length === 1 && facts.lists.has(fixed[0] ?? -1)) {
-      const list = facts.lists.get(fixed[0] ?? -1);
-      if (list !== undefined) {
-        tuples = list.keys.map((key) => [key]);
-        used = new Set([list.conjunct]);
+    } else if (fixed.length >= 1) {
+      const last = fixed[fixed.length - 1];
+      const prefixPositions = fixed.slice(0, -1);
+      const list = last === undefined ? undefined : facts.lists.get(last);
+      if (list !== undefined && prefixPositions.every((position) => facts.equal.has(position))) {
+        const prefix = prefixPositions.map((position) =>
+          required(facts.equal.get(position)?.key, "an equality key"),
+        );
+        tuples = list.keys.map((key) => [...prefix, key]);
+        used = new Set([
+          ...prefixPositions.map((position) => facts.equal.get(position)?.conjunct ?? -1),
+          list.conjunct,
+        ]);
       }
     }
     if (tuples === null) continue;
@@ -799,18 +1074,232 @@ export function accessPath(
       };
     }
   }
-  if (bestArray !== null && (best === null || bestArray.matchedCols > best.matchedCols))
-    return {
-      rel: withFilter(bestArray.rel, bestArray.used),
-      pointRead: false,
+  // 2c. Non-unique / composite-prefix `IN (...)` lists and non-unique `equality`-kind indexes
+  // (e.g. ENUM indexes) via `keyLookup`, cost-gated against a vectorized table scan.
+  interface LookupCandidate {
+    readonly index: IndexDef;
+    readonly full: boolean;
+    readonly matchedCols: number;
+    readonly fraction: number;
+    readonly estimatedRows: number;
+    readonly rel: Rel;
+    readonly used: Set<number>;
+  }
+  let bestLookup: LookupCandidate | null = null;
+  const trailingColumnsSafe = (index: IndexDef, matchedCols: number): boolean => {
+    for (let k = matchedCols; k < index.columnIds.length; k += 1) {
+      const id = index.columnIds[k];
+      const column = table.columns.find((candidate) => candidate.id === id);
+      const position = id === undefined ? undefined : positionOf(id);
+      if (column?.nullable !== false && (position === undefined || !facts.nonNull.has(position))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const pickBetterLookup = (
+    current: LookupCandidate | null,
+    candidate: LookupCandidate,
+  ): LookupCandidate => {
+    if (
+      current === null ||
+      candidate.fraction < current.fraction ||
+      (candidate.fraction === current.fraction && Number(candidate.full) > Number(current.full)) ||
+      (candidate.fraction === current.fraction &&
+        candidate.full === current.full &&
+        candidate.matchedCols > current.matchedCols) ||
+      (candidate.fraction === current.fraction &&
+        candidate.full === current.full &&
+        candidate.matchedCols === current.matchedCols &&
+        Number(candidate.index.unique) > Number(current.index.unique))
+    ) {
+      return candidate;
+    }
+    return current;
+  };
+  if (facts.lists.size > 0) {
+    for (const index of table.indexes) {
+      if (index.invalid === true) continue;
+      const prefix: ScalarExpr[] = [];
+      const used = new Set<number>();
+      let listFact: { readonly keys: readonly ScalarExpr[]; readonly conjunct: number } | undefined;
+      let matchedCols = 0;
+      let singleKeyFraction = 1;
+      let hasKnownDistinct = false;
+      for (const columnId of index.columnIds) {
+        const position = positionOf(columnId);
+        if (position === undefined) break;
+        const equal = facts.equal.get(position);
+        if (equal !== undefined) {
+          prefix.push(equal.key);
+          used.add(equal.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
+          matchedCols += 1;
+          continue;
+        }
+        const candidate = facts.lists.get(position);
+        if (candidate !== undefined) {
+          listFact = candidate;
+          used.add(candidate.conjunct);
+          const distinct = estimatedDistinct(table, columnId, builder);
+          if (distinct !== null && distinct > 0) {
+            singleKeyFraction *= 1 / distinct;
+            hasKnownDistinct = true;
+          } else {
+            singleKeyFraction *= DEFAULT_EQ_SEL;
+          }
+          matchedCols += 1;
+        }
+        break;
+      }
+      if (listFact === undefined) continue;
+      if (!trailingColumnsSafe(index, matchedCols)) continue;
+      const keys = dedupe(listFact.keys.map((key) => [...prefix, key]));
+      if (keys.length === 0) continue;
+      builder.dependsOnStatistics();
+      const full = matchedCols === index.columnIds.length;
+      const uniqueFull = full && index.unique;
+      const fraction = Math.min(1, singleKeyFraction * keys.length);
+      if (
+        fraction > INDEX_RANGE_MAX_FRACTION ||
+        !arrayLookupCostOk(
+          keys.length,
+          hasKnownDistinct ? singleKeyFraction : null,
+          knownTableRows,
+          uniqueFull,
+        )
+      ) {
+        continue;
+      }
+      const rel: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys,
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      bestLookup = pickBetterLookup(bestLookup, {
+        index,
+        full,
+        matchedCols,
+        fraction,
+        estimatedRows: Math.max(1, Math.min(tableRows, tableRows * fraction)),
+        rel,
+        used,
+      });
+    }
+  }
+  if (facts.equal.size > 0) {
+    for (const index of table.indexes) {
+      if (index.kind !== "equality" || index.invalid === true) continue;
+      const prefix: ScalarExpr[] = [];
+      const used = new Set<number>();
+      let matchedCols = 0;
+      let fraction = 1;
+      for (const columnId of index.columnIds) {
+        const position = positionOf(columnId);
+        if (position === undefined) break;
+        const equal = facts.equal.get(position);
+        if (equal === undefined) break;
+        prefix.push(equal.key);
+        used.add(equal.conjunct);
+        const distinct = estimatedDistinct(table, columnId, builder);
+        fraction *= distinct !== null && distinct > 0 ? 1 / distinct : DEFAULT_EQ_SEL;
+        matchedCols += 1;
+      }
+      if (matchedCols === 0) continue;
+      if (!trailingColumnsSafe(index, matchedCols)) continue;
+      builder.dependsOnStatistics();
+      if (fraction > INDEX_RANGE_MAX_FRACTION) continue;
+      const full = matchedCols === index.columnIds.length;
+      const rel: Rel = {
+        op: "keyLookup",
+        id: builder.id(),
+        tableId: table.id,
+        indexId: index.id,
+        keys: [prefix],
+        columns: [...read.columns],
+        ...(locator ? { emitLocator: true } : {}),
+        output,
+      };
+      bestLookup = pickBetterLookup(bestLookup, {
+        index,
+        full,
+        matchedCols,
+        fraction,
+        estimatedRows: Math.max(1, Math.min(tableRows, tableRows * fraction)),
+        rel,
+        used,
+      });
+    }
+  }
+
+  let bestNonUnique: {
+    readonly rel: Rel;
+    readonly used: ReadonlySet<number>;
+    readonly matchedCols: number;
+    readonly fraction: number;
+    readonly rows: number;
+    readonly pointRead: boolean;
+  } | null =
+    best === null
+      ? null
+      : {
+          rel: best.rel,
+          used: best.used,
+          matchedCols: best.matchedCols,
+          fraction: best.fraction,
+          rows: Math.max(1, tableRows * best.fraction),
+          pointRead: residual(best.used) === null,
+        };
+  if (
+    bestArray !== null &&
+    (bestNonUnique === null ||
+      bestArray.matchedCols > bestNonUnique.matchedCols ||
+      (bestArray.matchedCols === bestNonUnique.matchedCols &&
+        bestArray.fraction < bestNonUnique.fraction))
+  ) {
+    bestNonUnique = {
+      rel: bestArray.rel,
+      used: bestArray.used,
+      matchedCols: bestArray.matchedCols,
+      fraction: bestArray.fraction,
       rows: bestArray.estimatedRows,
+      pointRead: false,
     };
-  if (best !== null)
+  }
+  if (
+    bestLookup !== null &&
+    (bestNonUnique === null ||
+      bestLookup.matchedCols > bestNonUnique.matchedCols ||
+      (bestLookup.matchedCols === bestNonUnique.matchedCols &&
+        bestLookup.fraction < bestNonUnique.fraction))
+  ) {
+    bestNonUnique = {
+      rel: bestLookup.rel,
+      used: bestLookup.used,
+      matchedCols: bestLookup.matchedCols,
+      fraction: bestLookup.fraction,
+      rows: bestLookup.estimatedRows,
+      pointRead: false,
+    };
+  }
+  if (bestNonUnique !== null) {
     return {
-      rel: withFilter(best.rel, best.used),
-      pointRead: residual(best.used) === null,
-      rows: Math.max(1, tableRows * best.fraction),
+      rel: withFilter(bestNonUnique.rel, bestNonUnique.used),
+      pointRead: bestNonUnique.pointRead,
+      rows: bestNonUnique.rows,
     };
+  }
 
   // 3. Synchronous scan predicates cannot own resumable JSON workspaces. Keep the full
   // conjunction in one filter frame, preserving its short-circuit order and IR profiles.

@@ -10,6 +10,7 @@ import {
   MIN_BROKER_PROTOCOL,
   brokerMismatchReason,
   brokerVersionSupported,
+  hostLockName,
   type BrokerMessage,
 } from "./election.js";
 
@@ -144,5 +145,235 @@ describe("broker version rules", () => {
     expect(brokerMismatchReason(BROKER_PROTOCOL + 1, BROKER_PROTOCOL + 2)).toMatch(/broker/u);
     expect(brokerMismatchReason(3, 2)).not.toBeNull();
     expect(brokerMismatchReason(undefined, BROKER_PROTOCOL)).not.toBeNull();
+  });
+});
+
+/**
+ * A broker whose host lock for `db` is held, with one registered owner, and client ports to it.
+ * Every `client` connection the owner is handed is recorded, with what arrives on it.
+ */
+async function withOwner(gate: () => Promise<void> = () => Promise.resolve()) {
+  const broker = new Broker({
+    query: async () => {
+      await gate();
+      return { held: [{ name: hostLockName("db"), clientId: "holder" }] };
+    },
+  });
+  const owner = new MessageChannel();
+  const clients: Array<{ readonly clientId: string; readonly seen: unknown[] }> = [];
+  let registered!: () => void;
+  const acknowledged = new Promise<void>((resolve) => {
+    registered = resolve;
+  });
+  owner.port2.onmessage = (event: MessageEvent) => {
+    const message = event.data as BrokerMessage;
+    if (message.t === "registrationAck") registered();
+    if (message.t !== "client") return;
+    const connection = { clientId: message.clientId, seen: [] as unknown[] };
+    clients.push(connection);
+    message.port.onmessage = (inner: MessageEvent) => {
+      connection.seen.push(inner.data);
+    };
+    cleanups.push(() => {
+      message.port.close();
+    });
+  };
+  cleanups.push(() => {
+    owner.port1.close();
+    owner.port2.close();
+  });
+  broker.accept(owner.port1);
+  owner.port2.postMessage({
+    t: "register",
+    v: BROKER_PROTOCOL,
+    instance: broker.instance,
+    db: "db",
+    ownerId: "owner-1",
+    protocol: 1,
+    build: "test",
+    lockHolder: "holder",
+  } satisfies BrokerMessage);
+  await acknowledged;
+
+  /** A real client port to the broker, recording what it is sent. */
+  const client = () => {
+    const { port1, port2 } = new MessageChannel();
+    const seen: BrokerMessage[] = [];
+    port2.onmessage = (event: MessageEvent) => {
+      seen.push(event.data as BrokerMessage);
+    };
+    cleanups.push(() => {
+      for (const message of seen) if (message.t === "port") message.port.close();
+      port1.close();
+      port2.close();
+    });
+    broker.accept(port1);
+    return { port: port2, seen };
+  };
+
+  /**
+   * A client port the broker cannot answer on: posting a `port` throws (`throws`, a closed tab),
+   * or the answer is lost (`drops`). The test delivers its messages to the broker directly.
+   */
+  const brokenClient = (mode: "throws" | "drops") => {
+    const answers: BrokerMessage[] = [];
+    const port = {
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      postMessage(message: BrokerMessage, transfer?: Transferable[]) {
+        if (message.t !== "port") return;
+        if (mode === "throws") throw new DOMException("detached", "DataCloneError");
+        answers.push(message);
+        // Lost in transit: the transferred end is never delivered.
+        for (const end of transfer ?? []) (end as MessagePort).close();
+      },
+    };
+    broker.accept(port as unknown as MessagePort);
+    const send = (message: BrokerMessage) => {
+      port.onmessage?.({ data: message } as MessageEvent);
+    };
+    return { send, answers };
+  };
+
+  return { broker, clients, client, brokenClient };
+}
+
+const connect = (nonce: number) =>
+  ({ t: "connect", v: BROKER_PROTOCOL, db: "db", clientId: "c", nonce }) satisfies BrokerMessage;
+
+/** Polls until `condition()` holds or throws after `timeoutMs` (avoids fixed-sleep flakes). */
+const waitFor = async (condition: () => boolean, timeoutMs = 1_000) => {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() >= deadline) throw new Error("Condition did not settle in time");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
+
+/** Lets any unexpected duplicate message arrive before asserting absence. */
+const settle = async (ms = 30) => {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+};
+
+describe("broker connect retries (TLA-ts broker counterexample)", () => {
+  it("does not remember a port it failed to send, and serves the retry on a fresh port", async () => {
+    const { broker, clients, client, brokenClient } = await withOwner();
+    const dead = brokenClient("throws");
+    dead.send(connect(1));
+    await waitFor(() => clients[0]?.seen.length === 1);
+    // The owner was handed one end; the other could not reach the client and was closed with a
+    // `bye`, so the owner ends that connection instead of waiting for a hello forever.
+    expect(clients).toHaveLength(1);
+    expect(clients[0]?.seen).toEqual([{ t: "bye" }]);
+    // The client's retry of the same request, on a fresh port, gets a port.
+    const fresh = client();
+    fresh.port.postMessage(connect(1));
+    await waitFor(() => fresh.seen.some((message) => message.t === "port"));
+    expect(fresh.seen.filter((message) => message.t === "port")).toHaveLength(1);
+    expect(clients).toHaveLength(2);
+    expect(clients[1]?.seen).toEqual([]);
+    expect(broker.duplicates).toBe(0);
+  });
+
+  it("serves a fresh-port retry whose first port answer was lost", async () => {
+    const { broker, clients, client, brokenClient } = await withOwner();
+    const first = brokenClient("drops");
+    first.send(connect(1));
+    await waitFor(() => first.answers.length === 1);
+    expect(first.answers.map((message) => message.t)).toEqual(["port"]);
+    expect(clients).toHaveLength(1);
+    // Attempt 3+: the connector asks again on a fresh port with the same nonce.
+    const fresh = client();
+    fresh.port.postMessage(connect(1));
+    await waitFor(() => fresh.seen.some((message) => message.t === "port"));
+    expect(fresh.seen.filter((message) => message.t === "port")).toHaveLength(1);
+    expect(clients).toHaveLength(2);
+    expect(broker.duplicates).toBe(1);
+    // A duplicate on the port that got the answer is still dropped: no third connection.
+    fresh.port.postMessage(connect(1));
+    first.send(connect(1));
+    await waitFor(() => broker.duplicates === 3);
+    await settle();
+    expect(fresh.seen.filter((message) => message.t === "port")).toHaveLength(1);
+    expect(first.answers).toHaveLength(1);
+    expect(clients).toHaveLength(2);
+    expect(broker.duplicates).toBe(3);
+  });
+
+  it("drops a same-port duplicate without a second connection", async () => {
+    const { broker, clients, client } = await withOwner();
+    const c = client();
+    c.port.postMessage(connect(1));
+    c.port.postMessage(connect(1)); // while the first is pending
+    await waitFor(() => c.seen.some((message) => message.t === "port") && broker.duplicates === 1);
+    c.port.postMessage(connect(1)); // after it got a port
+    await waitFor(() => broker.duplicates === 2);
+    await settle();
+    expect(c.seen.filter((message) => message.t === "port")).toHaveLength(1);
+    expect(clients).toHaveLength(1);
+    expect(broker.duplicates).toBe(2);
+  });
+
+  it("drops a fresh-port duplicate while the first is still being answered", async () => {
+    let held = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Hold the lock query, so the first request is pending when the retry arrives.
+    const { broker, clients, client } = await withOwner(() => (held ? gate : Promise.resolve()));
+    held = true;
+    const first = client();
+    const fresh = client();
+    first.port.postMessage(connect(1));
+    await waitFor(() => broker.heldPorts === 1);
+    fresh.port.postMessage(connect(1));
+    await waitFor(() => broker.duplicates === 1);
+    expect(broker.duplicates).toBe(1);
+    release();
+    await waitFor(() => [...first.seen, ...fresh.seen].some((message) => message.t === "port"));
+    await settle();
+    expect([...first.seen, ...fresh.seen].filter((message) => message.t === "port")).toHaveLength(
+      1,
+    );
+    expect(clients).toHaveLength(1);
+    expect(broker.duplicates).toBe(1);
+  });
+
+  it("releases client ports once a port is delivered", async () => {
+    const { broker, clients, client } = await withOwner();
+    const ports = Array.from({ length: 300 }, () => client());
+    for (const [i, c] of ports.entries()) c.port.postMessage(connect(100 + i));
+    await waitFor(() => clients.length === ports.length);
+    await settle();
+    for (const c of ports) expect(c.seen.filter((message) => message.t === "port")).toHaveLength(1);
+    expect(broker.heldPorts).toBe(0);
+  });
+
+  it("bounds held waiter ports per database when no owner is available", async () => {
+    const broker = new Broker({ query: () => Promise.resolve({ held: [] }) });
+    const ports = Array.from({ length: 300 }, () => {
+      const { port1, port2 } = new MessageChannel();
+      const seen: BrokerMessage[] = [];
+      port2.onmessage = (event: MessageEvent) => {
+        seen.push(event.data as BrokerMessage);
+      };
+      cleanups.push(() => {
+        port1.close();
+        port2.close();
+      });
+      broker.accept(port1);
+      return { port: port2, seen };
+    });
+    for (const [i, c] of ports.entries()) {
+      c.port.postMessage({
+        t: "connect",
+        v: BROKER_PROTOCOL,
+        db: "db",
+        clientId: `waiter-${String(i)}`,
+        nonce: 1,
+      } satisfies BrokerMessage);
+    }
+    await waitFor(() => ports.every((c) => c.seen.some((message) => message.t === "noOwner")));
+    expect(broker.heldPorts).toBe(256);
   });
 });

@@ -160,8 +160,6 @@ function columnTypesOf(plan: PhysicalPlan): readonly PhysicalType[] {
   return types;
 }
 
-const EMPTY_INIT_PLANS: ReadonlyMap<number, InitPlanSlot> = new Map();
-
 /** Whether a modification input tree contains only pure batch `input` or single-row `values`
  * sources and projections (no table/index/CTE scans, joins, subqueries, or stateful breakers).
  * Multi-row `values` emits one row per batch, so it keeps `ModifySpool` to batch rows before
@@ -380,9 +378,6 @@ export class QueryRuntime {
     }
     this.params.pendingInitSlots = pendingSet;
   }
-  initPlanRel(slot: number): Rel | undefined {
-    return this.initPlanRelEntry(slot)?.rel;
-  }
   initPlanRelEntry(slot: number): { readonly rel: Rel; readonly owner: QueryRuntime } | undefined {
     const local = this.#initPlanRels?.get(slot);
     if (local !== undefined) return { rel: local, owner: this };
@@ -426,9 +421,6 @@ export class QueryRuntime {
     (this.#initPlanInFlight ??= new Map()).set(slot, work);
     return work;
   }
-  initPlanValues(): ReadonlyMap<number, InitPlanSlot> {
-    return this.#initPlanSlots ?? EMPTY_INIT_PLANS;
-  }
   setInitPlanValue(slot: number, value: InitPlanSlot, grant?: Grant, cleanup?: () => void): void {
     (this.#initPlanSlots ??= new Map()).set(slot, value);
     this.#pendingInitPlans?.delete(slot);
@@ -439,11 +431,6 @@ export class QueryRuntime {
       this.#grants.push(grant);
     }
     if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
-  }
-  copyInitPlanValues(source: ReadonlyMap<number, InitPlanSlot>): void {
-    if (source.size === 0) return;
-    const target = (this.#initPlanSlots ??= new Map());
-    for (const [slot, value] of source) target.set(slot, value);
   }
   #getFtsSlotSet(): ReadonlySet<number> | null {
     if (this.#ftsSlotSet === undefined) {

@@ -5,15 +5,16 @@
  *   Only statements PostgreSQL accepts are compared (it checks uniqueness row by row, so the rows
  *   are inserted in the order that makes the shift valid there).
  * - **Two paths.** A child with two foreign keys to one parent, each with its own ON DELETE action
- *   (every pair of RESTRICT, CASCADE, SET NULL), parents deleted in one statement, with 1-3-row
- *   memtables so an action freezes a memtable between two others.
- * Rows (or the refusal) must equal PostgreSQL's.
+ *   (every pair of RESTRICT, NO ACTION, CASCADE, SET NULL), parents deleted in one statement, with
+ *   1-3-row memtables so an action freezes a memtable between two others.
+ * Rows, or the refusal and its SQLSTATE (23001 for RESTRICT, 23503 for NO ACTION), must equal
+ * PostgreSQL's.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, describe, expect, it } from "vitest";
 import type { TableInput } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
-import { ForeignKeyViolationError } from "../access/modify.js";
+import { ForeignKeyViolationError, RestrictViolationError } from "../access/modify.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -32,10 +33,11 @@ import {
 } from "./test-support.js";
 
 const FREE = { allocate: () => true, free: () => undefined };
-type Action = "restrict" | "cascade" | "setNull";
-const ACTIONS: readonly Action[] = ["restrict", "cascade", "setNull"];
+type Action = "restrict" | "noAction" | "cascade" | "setNull";
+const ACTIONS: readonly Action[] = ["restrict", "noAction", "cascade", "setNull"];
 const SQL_ACTION: Record<Action, string> = {
   restrict: "RESTRICT",
+  noAction: "NO ACTION",
   cascade: "CASCADE",
   setNull: "SET NULL",
 };
@@ -46,7 +48,8 @@ const REACH = [
   "follow-shared-column",
   "follow-two-columns",
   "two-paths-mixed",
-  "two-paths-refused",
+  "two-paths-refused-23001",
+  "two-paths-refused-23503",
   "two-paths-freeze",
 ] as const;
 const reach = createReach("next-write-fk-generated", REACH);
@@ -242,8 +245,8 @@ describe("foreign-key actions vs PostgreSQL (generated)", () => {
       const int = (n: number) => Math.floor(random() * n);
       reach.beginHistory();
       for (let round = 0; round < 6; round++) {
-        const first = ACTIONS[int(3)] ?? "cascade";
-        const second = ACTIONS[int(3)] ?? "setNull";
+        const first = ACTIONS[int(4)] ?? "cascade";
+        const second = ACTIONS[int(4)] ?? "setNull";
         const parents = [1, 2, 3, 4];
         const children = Array.from({ length: 2 + int(5) }, (_, k) => [
           k + 10,
@@ -254,7 +257,7 @@ describe("foreign-key actions vs PostgreSQL (generated)", () => {
         if (doomed.length === 0) continue;
         const sql = (value: number | null | undefined) => (value == null ? "NULL" : String(value));
         const pg = await postgres();
-        let refused = false;
+        let refused: string | null = null;
         let expected: unknown[][];
         try {
           await pg.exec(
@@ -267,8 +270,9 @@ describe("foreign-key actions vs PostgreSQL (generated)", () => {
             await pg.exec(`DELETE FROM p WHERE id IN (${doomed.join(",")})`);
           } catch (error) {
             // 23503 (NO ACTION) or 23001 (RESTRICT): both are refusals by a foreign key.
-            expect(["23503", "23001"]).toContain((error as { code?: string }).code);
-            refused = true;
+            const { code } = error as { code?: string };
+            if (code !== "23503" && code !== "23001") throw error;
+            refused = code;
           }
           expected = await pgRows(pg, "SELECT id, r1, r2 FROM c ORDER BY id");
         } finally {
@@ -298,21 +302,26 @@ describe("foreign-key actions vs PostgreSQL (generated)", () => {
                 null,
               ),
           );
-          let actual: "ok" | "refused" = "ok";
+          let actual: string | null = null;
           try {
             await autocommit(path, async (s) =>
               s.table(p).delete(batch(locators(await locate(s, p, doomed), p)), null),
             );
           } catch (error) {
-            expect(error).toBeInstanceOf(ForeignKeyViolationError);
-            actual = "refused";
+            if (!(
+              error instanceof ForeignKeyViolationError || error instanceof RestrictViolationError
+            ))
+              throw error;
+            actual = error.sqlState;
           }
           const label = `seed ${String(seed)} round ${String(round)}: ${first}/${second}, delete ${doomed.join(",")}`;
-          expect(actual, label).toBe(refused ? "refused" : "ok");
+          expect(actual, label).toBe(refused);
           expect(await sorted(path, c), label).toEqual(expected);
           if (first !== second) reach.reach("two-paths-mixed");
-          if (refused) reach.reach("two-paths-refused");
-          if (!refused && rows === 1 && first !== "restrict" && second !== "restrict")
+          if (refused === "23001") reach.reach("two-paths-refused-23001");
+          if (refused === "23503") reach.reach("two-paths-refused-23503");
+          const follows = (action: Action) => action === "cascade" || action === "setNull";
+          if (refused === null && rows === 1 && follows(first) && follows(second))
             reach.reach("two-paths-freeze");
         } finally {
           await harness.close();

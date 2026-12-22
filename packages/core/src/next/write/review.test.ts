@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITE_MEMTABLE_OWNERSHIP_ORACLE_REACH } from "../../testing/reach.js";
-import { ForeignKeyViolationError } from "../access/modify.js";
+import { RestrictViolationError } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { Governor } from "../memory/governor.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
@@ -191,7 +191,7 @@ describe("review B3-p2a-1", () => {
     await autocommit(path, (s) => s.table(child).insert(batch(ints([0]), ints([7])), null));
     await expect(
       autocommit(path, (s) => s.table(t).delete(batch(locators([0], t)), null)),
-    ).rejects.toThrow(ForeignKeyViolationError);
+    ).rejects.toThrow(RestrictViolationError);
     await harness.close();
   });
 

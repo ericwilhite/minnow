@@ -104,7 +104,12 @@ export interface StepTable {
 }
 
 export function inputBytes(vector: Vector, plan: RowPlan): number {
-  if (vector.form === "flat" && vector.data.layout === "varlen" && plan.rows === null)
+  if (
+    vector.form === "flat" &&
+    vector.validity === null &&
+    vector.data.layout === "varlen" &&
+    plan.rows === null
+  )
     return (
       (vector.data.offsets[plan.from + plan.count] ?? 0) - (vector.data.offsets[plan.from] ?? 0)
     );
@@ -170,20 +175,12 @@ export function oneRowArenaBytes(data: number): number {
 }
 
 /**
- * Whether the step's rows of `vector` reach a chunk in one copy (`ColumnChunk.append`'s dense
- * path: no row selection, a flat varlen vector with no nulls, and a chunk with no nulls; the
- * memtable splits a step at chunk boundaries). The chunk's arena then resizes once, to the size
- * it needs, with no replaced half beside it (#70 round 11 review, P1: two 4 MiB text rows were
- * quoted 25.2 MB for a step that peaks at 16.8 MB, refusing caps up to 40 MiB).
+ * Whether the step's rows of `vector` reach a chunk in one resize (`ColumnChunk.append`'s bulk
+ * flat varlen paths — dense, selected, and validity-bitmap — all pre-sum exact byte length and
+ * resize the arena once, with no replaced intermediate half beside it).
  */
-function denseAppend(vector: Vector, plan: RowPlan, chunkHasNulls: boolean): boolean {
-  return (
-    plan.rows === null &&
-    !chunkHasNulls &&
-    vector.form === "flat" &&
-    vector.validity === null &&
-    vector.data.layout === "varlen"
-  );
+function denseAppend(vector: Vector): boolean {
+  return vector.form === "flat" && vector.data.layout === "varlen";
 }
 
 /**
@@ -332,7 +329,7 @@ function openingParts(
     if (data > 256 && vector !== undefined) {
       let size = 512;
       while (size < data) size *= 2;
-      const half = fresh.count > 1 && !denseAppend(vector, fresh, false) ? size / 2 : 0;
+      const half = fresh.count > 1 && !denseAppend(vector) ? size / 2 : 0;
       arena =
         t.replay === true
           ? plan.count > 1
@@ -1612,7 +1609,7 @@ function arenaGrowth(
     while (size < wanted) size *= 2;
     // One row resizes an arena once (`ColumnChunk.#putBytes` jumps to the size it needs), and
     // so does a dense append of several (`denseAppend`).
-    const once = plan.count === 1 || denseAppend(vector, plan, chunk.validity !== null);
+    const once = plan.count === 1 || denseAppend(vector);
     // Replay's exact charge follows the values as they arrive (`arenaGrowthPeak`): a replaced
     // half exists only where an earlier value resized the arena first.
     const peak =

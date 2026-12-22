@@ -213,6 +213,19 @@ export class PageCache implements EvictableCacheLike {
   readonly #poolLimit: number;
   /** Entries pinned only by one-pass reads, still listed where they were (review B2-p2h #1). */
   readonly #listedPinned = new Set<Entry>();
+  /**
+   * Running sums over `#listedPinned`, by the list each entry is in: bytes (`length` plus
+   * `parsedBytes`, as the lists count them) and entries, and their blob lengths. Kept exact on
+   * every membership, segment and descriptor change, so the governor's `evictableBytes` and a
+   * miss's probation check cost O(1), not a walk of every one-pass pinned entry.
+   */
+  readonly #held = {
+    probationBytes: 0,
+    probationCount: 0,
+    protectedBytes: 0,
+    protectedCount: 0,
+    length: 0,
+  };
   #hits = 0;
   #misses = 0;
   #platformReads = 0;
@@ -292,12 +305,8 @@ export class PageCache implements EvictableCacheLike {
   }
 
   get stats(): CacheStats {
-    let listedPinned = 0;
-    let protectedPinned = 0;
-    for (const entry of this.#listedPinned) {
-      listedPinned += entry.length;
-      if (entry.segment === "protected") protectedPinned += entry.length + entry.parsedBytes;
-    }
+    const listedPinned = this.#held.length;
+    const protectedPinned = this.#held.protectedBytes;
     return {
       residentBytes: this.#probation.bytes + this.#protected.bytes + this.#pinnedBytes,
       poolBytes: this.#poolIdle,
@@ -313,8 +322,11 @@ export class PageCache implements EvictableCacheLike {
   // ── Governor side ──────────────────────────────────────────────────────────────────────────
 
   get evictableBytes(): number {
-    let pinned = 0;
-    for (const entry of this.#listedPinned) pinned += charge(entry);
+    const held = this.#held;
+    const pinned =
+      held.probationBytes +
+      held.protectedBytes +
+      ENTRY_OVERHEAD * (held.probationCount + held.protectedCount);
     return (
       this.#poolIdle +
       this.#probation.bytes +
@@ -373,8 +385,11 @@ export class PageCache implements EvictableCacheLike {
     // Listed: its list's bytes include the descriptor from now on.
     if (entry.segment === "probation") this.#probation.bytes += bytes;
     else if (entry.segment === "protected") this.#protected.bytes += bytes;
+    const listedPinned = this.#listedPinned.has(entry);
+    if (listedPinned) this.#count(entry, -1);
     entry.parsed = parsed;
     entry.parsedBytes = bytes;
+    if (listedPinned) this.#count(entry, 1);
     return true;
   }
 
@@ -435,7 +450,7 @@ export class PageCache implements EvictableCacheLike {
         if (entry.pins === 0) {
           uncharge += pinned(entry); // its header and descriptor stay charged here
           // A one-pass pin leaves the entry where it is, recency and segment untouched.
-          if (once) this.#listedPinned.add(entry);
+          if (once) this.#holdListed(entry);
           else this.#unlistPinned(entry);
         } else if (!once && entry.segment !== "pinned") this.#unlistPinned(entry);
         entry.pins += 1;
@@ -503,7 +518,7 @@ export class PageCache implements EvictableCacheLike {
       length: ref.length,
     }));
     const slabs = planSlabs(ranges);
-    await this.withReadSlab(async (buffer) => {
+    const work = async (buffer: Uint8Array): Promise<void> => {
       for (const slab of slabs) {
         // Keep exact export continuations cooperative even on synchronous OPFS handles.
         if (owned) {
@@ -540,7 +555,8 @@ export class PageCache implements EvictableCacheLike {
           }
         }
       }
-    });
+    };
+    await this.withReadSlab(work);
   }
 
   /**
@@ -752,13 +768,13 @@ export class PageCache implements EvictableCacheLike {
         if (!once && !listed && entry.pins === entry.oncePins && !entry.dropped && !this.#closed) {
           this.#pinnedBytes -= entry.length;
           this.#place(entry);
-          this.#listedPinned.add(entry);
+          this.#holdListed(entry);
         }
         continue;
       }
       if (listed) {
         // Only one-pass pins since it was last placed: charged again where it is.
-        this.#listedPinned.delete(entry);
+        this.#releaseListed(entry);
         if (!this.#chargeBase(entry)) {
           this.#unlist(entry);
           entry.segment = "probation";
@@ -780,7 +796,7 @@ export class PageCache implements EvictableCacheLike {
   /** A pinned entry leaves its list (an ordinary use pins it, or it is dropped while pinned). */
   #unlistPinned(entry: Entry): void {
     this.#unlist(entry);
-    this.#listedPinned.delete(entry);
+    this.#releaseListed(entry);
     entry.segment = "pinned";
     this.#pinnedBytes += entry.length;
   }
@@ -839,11 +855,13 @@ export class PageCache implements EvictableCacheLike {
     if (entry.hot) this.#touch(entry);
   }
 
-  /** What evicting probation could free, apart from pinned entries and `except`. */
+  /**
+   * What evicting probation could free, apart from pinned entries and `except`. Only probation
+   * entries come off `#probation.bytes`, each once: a listed pinned one in the loop, an unpinned
+   * `except` after it. An `except` in protected is not in probation, so nothing comes off for it.
+   */
   #probationCharge(except: Entry | null): number {
-    let pinned = 0;
-    for (const entry of this.#listedPinned)
-      if (entry.segment === "probation" || entry === except) pinned += charge(entry);
+    let pinned = this.#held.probationBytes + ENTRY_OVERHEAD * this.#held.probationCount;
     if (except?.segment === "probation" && !this.#listedPinned.has(except))
       pinned += charge(except);
     return this.#probation.bytes + ENTRY_OVERHEAD * this.#probation.count - pinned;
@@ -902,8 +920,11 @@ export class PageCache implements EvictableCacheLike {
 
   #find(ref: BlobRef): Entry | null {
     const entry = this.#byAddress.get(ref.extent.offset + ref.offset);
+    // The same address in another extent is another blob: `dropExtent` drops by extent offset,
+    // so an entry found through a different extent would outlive its own extent's free.
     return entry !== undefined &&
       !entry.dropped &&
+      entry.extent === ref.extent.offset &&
       entry.length === ref.length &&
       entry.checksum === ref.checksum
       ? entry
@@ -919,16 +940,52 @@ export class PageCache implements EvictableCacheLike {
   #touch(entry: Entry): void {
     if (entry.segment === "pinned") return;
     this.#unlist(entry);
-    entry.segment = "protected";
+    this.#move(entry, "protected");
     this.#protected.pushFront(entry);
     const limit = PROTECTED_SHARE * (this.#protected.bytes + this.#probation.bytes);
     while (this.#protected.bytes > limit && this.#protected.tail !== entry) {
       const demoted = this.#protected.tail;
       if (demoted === null) break;
       this.#protected.remove(demoted);
-      demoted.segment = "probation";
+      this.#move(demoted, "probation");
       this.#probation.pushFront(demoted);
     }
+  }
+
+  // ── One-pass pinned, still listed ──────────────────────────────────────────────────────────
+
+  /** Adds (`sign` 1) or removes (-1) a listed pinned entry's share of `#held`, by its list. */
+  #count(entry: Entry, sign: 1 | -1): void {
+    const held = this.#held;
+    const bytes = sign * (entry.length + entry.parsedBytes);
+    held.length += sign * entry.length;
+    if (entry.segment === "probation") {
+      held.probationBytes += bytes;
+      held.probationCount += sign;
+    } else if (entry.segment === "protected") {
+      held.protectedBytes += bytes;
+      held.protectedCount += sign;
+    }
+  }
+
+  /** A listed entry becomes pinned by one-pass reads only: it stays where it is. */
+  #holdListed(entry: Entry): void {
+    if (this.#listedPinned.has(entry)) return;
+    this.#listedPinned.add(entry);
+    this.#count(entry, 1);
+  }
+
+  /** An entry leaves the listed pinned set (its last pin went, or an ordinary use pinned it). */
+  #releaseListed(entry: Entry): void {
+    if (this.#listedPinned.delete(entry)) this.#count(entry, -1);
+  }
+
+  /** Changes a listed entry's list, keeping `#held` exact when it is listed pinned. */
+  #move(entry: Entry, segment: "probation" | "protected"): void {
+    const listedPinned = this.#listedPinned.has(entry);
+    if (listedPinned) this.#count(entry, -1);
+    entry.segment = segment;
+    if (listedPinned) this.#count(entry, 1);
   }
 
   #live(): void {

@@ -419,6 +419,7 @@ export function encodeGroupRoot(root: GroupRoot): Uint8Array {
   const out = new RefWriter();
   const body = out.body;
   body.uint(root.rowCount);
+  body.uint(root.decodedBytes ?? 0);
   if (root.rowIds.kind === "dense") body.u8(0);
   else {
     body.u8(1);
@@ -458,6 +459,7 @@ function readGroupRoot(reader: ByteReader, capture?: RootView): GroupRoot {
   const refs = new RefReader(reader, MAGIC.group, "group root");
   const rowCount = reader.uint();
   valid(rowCount >= 1 && rowCount <= MAX_GROUP_ROWS, "Bad group row count");
+  const decodedBytes = reader.uint();
   const rowIdKind = reader.u8();
   valid(rowIdKind <= 1, "Bad row-id kind");
   const rowIds: GroupRoot["rowIds"] =
@@ -507,7 +509,12 @@ function readGroupRoot(reader: ByteReader, capture?: RootView): GroupRoot {
   }
   valid(nextType === types.length, "A type table entry is never used");
   refs.end();
-  return { rowCount, rowIds, columns };
+  return {
+    rowCount,
+    ...(decodedBytes > 0 ? { decodedBytes } : {}),
+    rowIds,
+    columns,
+  };
 }
 
 /** Optional probes must not increase a sizing pass's mandatory admission requirement. */
@@ -634,6 +641,7 @@ class RootView {
     }
     const root: GroupRoot = Object.freeze({
       rowCount: header.rowCount,
+      ...(header.decodedBytes === undefined ? {} : { decodedBytes: header.decodedBytes }),
       rowIds: Object.freeze(header.rowIds),
       get columns() {
         return (complete ??= materialize());

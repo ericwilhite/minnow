@@ -15,7 +15,9 @@ import {
 } from "../../temporal.js";
 import { formatSqlTimestamp, formatSqlInterval } from "../../temporal-text.js";
 import { DatetimeOverflowError, UnsupportedPlanError } from "../errors.js";
+import { writeSelectedVarlenOffsets } from "./text.js";
 import {
+  ascendingSelection,
   countIn,
   flatOf,
   isValidSlot,
@@ -27,7 +29,6 @@ import {
 class TemporalText implements Compiled {
   readonly #out: FlatVector;
   readonly #validity: Uint32Array;
-  readonly #active: Uint8Array;
   constructor(
     readonly type: PhysicalType,
     readonly input: Compiled,
@@ -40,24 +41,20 @@ class TemporalText implements Compiled {
     this.#out = out.vector;
     this.#validity = out.validity;
     arena.take(arena.capacity + 4096);
-    this.#active = new Uint8Array(arena.capacity);
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
     const input = this.input.evaluate(batch, selection),
       data = flatOf(input).data;
     const output = this.#out.data;
     if (output.layout !== "varlen") throw new TypeError("Expected text output");
-    this.#active.fill(0);
-    const rows = rowsIn(selection),
-      count = countIn(selection, batch.length);
-    for (let k = 0; k < count; k++) this.#active[rows[k] ?? 0] = 1;
+    const ascending = ascendingSelection(selection);
+    const rows = rowsIn(ascending),
+      count = countIn(ascending, batch.length);
     this.#validity.fill(0);
-    output.offsets[0] = 0;
-    let at = 0;
-    // Offsets stay monotone even for a sparse or nonascending selection; inactive garbage is
-    // never read. The existing output is reused on every evaluation.
-    for (let row = 0; row < batch.length; row++) {
-      if (this.#active[row] !== 0 && isValidSlot(input, row)) {
+    // Only selected rows cost work. Offsets stay monotone even for a sparse or nonascending
+    // selection: a gap reads as empty. The existing output is reused on every evaluation.
+    writeSelectedVarlenOffsets(output.offsets, batch.length, rows, count, (row, at) => {
+      if (isValidSlot(input, row)) {
         const slot = slotIndex(input, row);
         let text: string;
         if (data.layout === "i32" && this.input.type.kind === "date") {
@@ -89,8 +86,8 @@ class TemporalText implements Compiled {
         for (let i = 0; i < text.length; i++) output.bytes[at++] = text.charCodeAt(i);
         this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
       }
-      output.offsets[row + 1] = at;
-    }
+      return at;
+    });
     this.#out.length = batch.length;
     this.#out.validity = this.#validity;
     return this.#out;

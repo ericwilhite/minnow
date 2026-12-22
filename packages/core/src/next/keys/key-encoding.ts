@@ -177,10 +177,17 @@ class KeyWriterStop extends Error {
 }
 
 /**
+ * Maximum buffer size `KeyWriter.reset()` retains warm between batches (buffers grown past this
+ * shrink back to `initialBytes` and release their excess bytes to the charge).
+ */
+export const KEY_WRITER_WARM_BYTES = 64 * 1024;
+
+/**
  * A reusable key buffer. With a `charge` (a grant's suballocator, memory/governor.ts rule 4), every
  * byte of capacity is allocated before it exists, a resize allocates the new buffer before freeing
- * the old (growth overlap), and `reset` shrinks a buffer an oversized key grew back to its initial
- * size. Without one (tuple helpers for constants and tests) it is uncharged.
+ * the old (growth overlap), and `reset` keeps buffers up to `warmBytes` warm while shrinking
+ * oversized buffers back to `initialBytes`. Without one (tuple helpers for constants and tests)
+ * it is uncharged.
  */
 export class KeyWriter {
   bytes: Uint8Array;
@@ -191,23 +198,39 @@ export class KeyWriter {
   target = Infinity;
   readonly #charge: ByteCharge | null;
   readonly #initialBytes: number;
+  readonly #warmBytes: number;
 
-  constructor(initialBytes = 256, charge: ByteCharge | null = null) {
+  constructor(
+    initialBytes = 256,
+    charge: ByteCharge | null = null,
+    warmBytes = Math.max(initialBytes, KEY_WRITER_WARM_BYTES),
+  ) {
     this.#charge = charge;
     this.#initialBytes = initialBytes;
+    this.#warmBytes = Math.max(initialBytes, warmBytes);
     if (charge !== null && !charge.allocate(initialBytes))
       throw new RangeError("A key writer's minimum must be admitted before it is built");
     this.bytes = new Uint8Array(initialBytes);
   }
 
-  /** The size `reset` shrinks the buffer back to. */
+  /** The size `reset` shrinks oversized buffers back to. */
   get initialBytes(): number {
     return this.#initialBytes;
   }
 
+  /** The largest buffer size `reset` keeps warm without shrinking. */
+  get warmBytes(): number {
+    return this.#warmBytes;
+  }
+
+  /** Bytes this writer keeps across `reset()`. */
+  get residentBytes(): number {
+    return this.bytes.length <= this.#warmBytes ? this.bytes.length : this.#initialBytes;
+  }
+
   reset(): void {
     this.length = 0;
-    if (this.bytes.length > this.#initialBytes) {
+    if (this.bytes.length > this.#warmBytes) {
       this.#charge?.free(this.bytes.length - this.#initialBytes);
       this.bytes = new Uint8Array(this.#initialBytes);
     }
@@ -489,6 +512,86 @@ export function encodeEqualityKey(parts: readonly EqualityKeyPart[]): Uint8Array
   return tupleWriter.view().slice();
 }
 
+/**
+ * Exact structural check that `key` contains all `types.length` complete, non-null equality-key
+ * components (never a partial composite prefix, empty probe, or truncated key).
+ */
+export function isCompleteEqualityKey(key: Uint8Array, types: readonly PhysicalType[]): boolean {
+  if (key.length === 0 || types.length === 0) return false;
+  let at = 0;
+  for (const type of types) {
+    if (at >= key.length) return false;
+    const header = key[at++];
+    if (header !== 0x01) return false;
+    switch (type.kind) {
+      case "bool":
+        at += 1;
+        break;
+      case "int32":
+      case "date":
+        at += 4;
+        break;
+      case "int64":
+      case "time":
+      case "timestamp":
+      case "float64":
+      case "float32":
+        at += 8;
+        break;
+      case "uuid":
+      case "interval":
+        at += 16;
+        break;
+      case "text":
+      case "bytes":
+      case "enum": {
+        let terminated = false;
+        while (at < key.length) {
+          if (key[at] === 0x00) {
+            const next = key[at + 1];
+            if (next === 0xff) {
+              at += 2;
+              continue;
+            }
+            if (next === 0x01) {
+              at += 2;
+              terminated = true;
+              break;
+            }
+            return false;
+          }
+          at += 1;
+        }
+        if (!terminated) return false;
+        break;
+      }
+      case "decimal": {
+        if (at >= key.length) return false;
+        const cls = key[at++];
+        if (cls === 0x01 || cls === 0x03 || cls === 0x05 || cls === 0x06) break;
+        if (cls === 0x04 || cls === 0x02) {
+          at += 4; // 4-byte exponent
+          const term = cls === 0x04 ? 0x00 : 0xff;
+          let terminated = false;
+          while (at < key.length) {
+            if (key[at++] === term) {
+              terminated = true;
+              break;
+            }
+          }
+          if (!terminated) return false;
+          break;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+    if (at > key.length) return false;
+  }
+  return at === key.length;
+}
+
 export interface KeyColumn {
   readonly vector: Vector;
   readonly direction: "asc" | "desc";
@@ -505,13 +608,11 @@ export class KeyBatch {
   readonly writer: KeyWriter;
   readonly targetBytes: number;
   readonly #charge: ByteCharge;
-  readonly #initialBytes: number;
   offsets: Int32Array;
   count = 0;
 
   constructor(charge: ByteCharge, targetBytes = BATCH_TARGET_BYTES, initialBytes = 4096) {
     this.#charge = charge;
-    this.#initialBytes = initialBytes;
     this.targetBytes = targetBytes;
     this.writer = new KeyWriter(initialBytes, charge);
     this.writer.target = targetBytes;
@@ -534,10 +635,10 @@ export class KeyBatch {
     return true;
   }
 
-  /** Bytes kept between batches: the key writer shrinks back to its initial buffer on reset;
-   * the offsets never shrink. */
+  /** Bytes kept between batches: the key writer stays warm up to `warmBytes` (shrinking oversized
+   * buffers back to `initialBytes` on reset); the offsets never shrink. */
   get residentBytes(): number {
-    return this.#initialBytes + this.offsets.byteLength;
+    return this.writer.residentBytes + this.offsets.byteLength;
   }
 
   /** Bytes allocated from the charge. */

@@ -91,13 +91,24 @@ function emitRun(tokens: string[], run: string): void {
   }
 }
 
+/**
+ * Raised when a single FTS document cell exceeds `MAX_INDEXED_STRING_CHARACTERS`.
+ * Extends `RangeError` so direct `tokenize()` / `ftsValue()` callers checking `instanceof RangeError`
+ * remain unaffected, while query executors catch only this error so genuine `RangeError`s
+ * (stack overflows, `ExpressionMemoryError`, out-of-range typed-array bugs) are never swallowed.
+ */
+export class FtsValueTooLargeError extends RangeError {
+  constructor(maxCharacters = MAX_INDEXED_STRING_CHARACTERS) {
+    super(`Full-text values cannot exceed ${String(maxCharacters)} characters`);
+    this.name = "FtsValueTooLargeError";
+  }
+}
+
 /** Tokenizes one cell's text: NFKC, locale-independent lowercase, letter/number runs. */
 export function tokenize(text: string): string[] {
   const len = text.length;
   if (len > MAX_INDEXED_STRING_CHARACTERS) {
-    throw new RangeError(
-      `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
-    );
+    throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   }
   // Pure-ASCII fast path: ASCII (< 0x80) is always well-formed UTF-16, invariant under NFKC,
   // never CJK, and its [\p{L}\p{N}] class is exact [0-9A-Za-z]. Any code unit >= 0x80 falls
@@ -208,9 +219,7 @@ export function scanAsciiUtf8Cell(
     for (let p = start; p < end; p++) {
       if ((bytes[p] as number) >= 0x80) return -1;
     }
-    throw new RangeError(
-      `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
-    );
+    throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   }
   const firstByteMask = query.firstByteMask;
   const termBytes = query.terms;

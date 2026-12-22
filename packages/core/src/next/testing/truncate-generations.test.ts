@@ -514,14 +514,9 @@ it("no root carries a truncate before its commit is durable", async () => {
 });
 
 // The original method, restored after each test; it is always called with its budget as `this`.
-const allocate = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "allocate")?.value as (
-  this: MetadataBudget,
-  bytes: number,
-) => boolean;
 const retry = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "retry")
   ?.value as MetadataBudget["retry"];
 afterEach(() => {
-  MetadataBudget.prototype.allocate = allocate;
   MetadataBudget.prototype.retry = retry;
 });
 
@@ -543,30 +538,28 @@ function watchMemtables(path: WritePathImpl, t: number) {
 }
 
 /**
- * Refuses, once, the next metadata charge a TRUNCATE's finalize makes while `armed` (its state's
- * pin): at the budget's own refusal point, as pressure would. Unhandled rejections are collected.
+ * Refuses, once, the publication a TRUNCATE's finalize asks for while `armed`, as metadata
+ * pressure would (`tuning.beforeDropPublish`). The refusal is made there and not in the metadata
+ * budget: a state over a manifest root the engine pins already charges no pin, so this publication
+ * is refused only when the root changed too. Unhandled rejections are collected.
  */
 function refuseFinalize() {
   const refusal = { armed: false, refused: 0, unhandled: [] as string[] };
-  MetadataBudget.prototype.allocate = function (bytes: number) {
-    if (refusal.armed && bytes > 0) {
-      const limit = Error.stackTraceLimit;
-      Error.stackTraceLimit = 40;
-      const stack = new Error().stack ?? "";
-      Error.stackTraceLimit = limit;
-      if (stack.includes("finalizeTruncate")) {
-        refusal.armed = false;
-        refusal.refused += 1;
-        throw new MetadataPressure(bytes, this.grant.allocated + bytes);
-      }
-    }
-    return allocate.call(this, bytes);
+  const beforeDropPublish = () => {
+    if (!refusal.armed) return false;
+    refusal.armed = false;
+    refusal.refused += 1;
+    return true;
   };
   const onUnhandled = (reason: unknown) => {
     refusal.unhandled.push(String((reason as { name?: string } | null)?.name ?? reason));
   };
   process.on("unhandledRejection", onUnhandled);
-  return { refusal, stop: () => process.off("unhandledRejection", onUnhandled) };
+  return {
+    refusal,
+    beforeDropPublish,
+    stop: () => process.off("unhandledRejection", onUnhandled),
+  };
 }
 
 const macrotask = () => new Promise((resolve) => setImmediate(resolve));
@@ -579,8 +572,11 @@ const macrotask = () => new Promise((resolve) => setImmediate(resolve));
  */
 for (const refused of [false, true])
   it(`a ${refused ? "refused" : "funded"} finalize publication is retried, never an unhandled rejection`, async () => {
-    const { refusal, stop } = refuseFinalize();
-    const h = new Harness("strict", "sim", 64, undefined, { merges: { mode: "off" } });
+    const { refusal, beforeDropPublish, stop } = refuseFinalize();
+    const h = new Harness("strict", "sim", 64, undefined, {
+      merges: { mode: "off" },
+      beforeDropPublish,
+    });
     try {
       let path = await h.open();
       const t = await create(path, "items", true);
@@ -645,10 +641,11 @@ for (const refused of [false, true])
  * refusal (about 20 commits).
  */
 it("a refused finalize leaves no truncate pending to hold another table's flushes", async () => {
-  const { refusal, stop } = refuseFinalize();
+  const { refusal, beforeDropPublish, stop } = refuseFinalize();
   const h = new Harness("strict", "sim", 64, undefined, {
     merges: { mode: "off" },
     logRecycleBytes: 256 * 1024,
+    beforeDropPublish,
   });
   const gate = gatedLog(h);
   try {
@@ -736,25 +733,11 @@ it("a close while the finalize's publication is deferred releases the replaced g
   };
   process.on("unhandledRejection", onUnhandled);
   const deferral = { armed: false, refused: 0 };
-  const stack = () => {
-    const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 60;
-    const trace = new Error().stack ?? "";
-    Error.stackTraceLimit = limit;
-    return trace;
-  };
-  MetadataBudget.prototype.allocate = function (bytes: number) {
-    if (deferral.armed && bytes > 0) {
-      const trace = stack();
-      if (
-        trace.includes("pinState") &&
-        (trace.includes("publishDeferred") || trace.includes("MetadataBudget.retry"))
-      ) {
-        deferral.refused += 1;
-        throw new MetadataPressure(bytes, this.grant.allocated + bytes);
-      }
-    }
-    return allocate.call(this, bytes);
+  // Every publication the finalize asks for is refused (`refuseFinalize` says why it is refused
+  // here), and so is the metadata growth its retry asks for.
+  const beforeDropPublish = () => {
+    if (deferral.armed) deferral.refused += 1;
+    return deferral.armed;
   };
   const refusingRetry: MetadataBudget["retry"] = function (
     this: MetadataBudget,
@@ -763,11 +746,18 @@ it("a close while the finalize's publication is deferred releases the replaced g
     grow,
     ...rest
   ) {
-    const refuse = deferral.armed && stack().includes("publishDeferred");
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 60;
+    const refuse = deferral.armed && (new Error().stack ?? "").includes("publishDeferred");
+    Error.stackTraceLimit = limit;
     // The original, for this work (its own result type).
     return retry.call(
       this,
-      work,
+      refuse
+        ? () => {
+            throw new MetadataPressure(1, this.grant.allocated + 1);
+          }
+        : work,
       check,
       refuse
         ? () => Promise.reject(Object.assign(new Error("growth refused"), { sqlState: "53200" }))
@@ -776,7 +766,10 @@ it("a close while the finalize's publication is deferred releases the replaced g
     ) as ReturnType<typeof work>;
   };
   MetadataBudget.prototype.retry = refusingRetry;
-  const h = new Harness("strict", "sim", 64, undefined, { merges: { mode: "off" } });
+  const h = new Harness("strict", "sim", 64, undefined, {
+    merges: { mode: "off" },
+    beforeDropPublish,
+  });
   try {
     const path = await h.open();
     const t = await create(path, "items", true);

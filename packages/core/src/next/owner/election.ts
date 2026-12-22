@@ -312,7 +312,16 @@ export type BrokerMessage =
 
 /** Messages on the BroadcastChannel `skewChannelName(db)`. */
 export type SkewSignal =
-  | { readonly t: "whoOwns"; readonly protocol: number }
+  | {
+      readonly t: "whoOwns";
+      readonly protocol: number;
+      /**
+       * The broker instance that just told this client the owner is not registered with it. A
+       * broker that died without a word (a crashed or terminated SharedWorker) never announces its
+       * successor on the owner's old port, so this is how a live owner learns of the new one.
+       */
+      readonly broker?: string | null;
+    }
   | {
       readonly t: "owner";
       /** The newest protocol the owner speaks. */

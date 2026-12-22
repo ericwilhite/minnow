@@ -131,11 +131,14 @@ interface DedupeEntry {
   closing: Promise<void> | null;
 }
 
+/** Two lowercase hex digits per byte value, built once. */
+const HEX_BYTES: readonly string[] = Array.from({ length: 256 }, (_, byte) =>
+  byte.toString(16).padStart(2, "0"),
+);
+
 function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
-  for (const byte of bytes) {
-    hex += byte.toString(16).padStart(2, "0");
-  }
+  for (const byte of bytes) hex += HEX_BYTES[byte] ?? "";
   return hex;
 }
 
@@ -413,7 +416,11 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       ) {
         throw new RangeError("Live query window offset must be a non-negative whole number");
       }
-      const root = query.compile().query;
+      // Compiled once, with its window: LIMIT and OFFSET leave the ORDER BY it must have as it was.
+      let windowed = query.limit(options.limit);
+      if (options.offset !== undefined) windowed = windowed.offset(options.offset);
+      const compiled = windowed.compile();
+      const root = compiled.query;
       if (
         root.kind !== "SelectQueryNode" ||
         root.orderBy === undefined ||
@@ -421,9 +428,6 @@ export function createKyselyLiveQueries(config: CreateKyselyLiveQueriesConfig): 
       ) {
         throw new TypeError("Windowed live queries require a top-level ORDER BY");
       }
-      let windowed = query.limit(options.limit);
-      if (options.offset !== undefined) windowed = windowed.offset(options.offset);
-      const compiled = windowed.compile();
       const params = kyselyQueryValues(compiled.parameters);
       const key = dedupe
         ? JSON.stringify([

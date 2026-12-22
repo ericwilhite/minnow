@@ -7,6 +7,8 @@ import {
   ForeignKeyViolationError,
   UniqueViolationError,
   RestrictViolationError,
+  foreignKeyViolationNames,
+  uniqueViolationNames,
 } from "../access/modify.js";
 import {
   ROW_IMAGE_UNREAD,
@@ -658,8 +660,9 @@ export class NativeCommandChecks {
         key = await this.#key(row, index, index.columnIds, stop, "old");
       if (!key) return;
       if (!restrict && (await this.#matches(table.id, index, key, 1, stop)) !== 0) return;
-      if (restrict) throw new RestrictViolationError(table.id, foreignKeyId, key.slice());
-      throw new ForeignKeyViolationError(table.id, foreignKeyId, "referenced", key.slice());
+      const names = foreignKeyViolationNames(this.scope.statement.catalog, table.id, foreignKeyId);
+      if (restrict) throw new RestrictViolationError(table.id, foreignKeyId, key.slice(), names);
+      throw new ForeignKeyViolationError(table.id, foreignKeyId, "referenced", key.slice(), names);
     });
   }
   verifyUnique(row: AcceptedCommandRow, signal: AbortSignal): Promise<void> {
@@ -670,7 +673,12 @@ export class NativeCommandChecks {
         if (!index.unique || index.invalid === true) continue;
         const key = await this.#key(row, index, index.columnIds, stop);
         if (key && (await this.#matches(table.id, index, key, 2, stop)) > 1)
-          throw new UniqueViolationError(table.id, index.id, key.slice());
+          throw new UniqueViolationError(
+            table.id,
+            index.id,
+            key.slice(),
+            uniqueViolationNames(this.scope.statement.catalog, table.id, index.id),
+          );
       }
     });
   }
@@ -684,7 +692,10 @@ export class NativeCommandChecks {
         index = parent.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
         key = await this.#key(row, index, fk.columnIds, stop);
       if (key && (await this.#matches(parent.id, index, key, 1, stop)) === 0)
-        throw new ForeignKeyViolationError(table.id, fk.id, "missingParent", key.slice());
+        throw new ForeignKeyViolationError(table.id, fk.id, "missingParent", key.slice(), {
+          tableName: table.name,
+          constraintName: fk.name,
+        });
     });
   }
   close(): Promise<void> {

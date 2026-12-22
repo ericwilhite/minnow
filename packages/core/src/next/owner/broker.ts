@@ -22,10 +22,14 @@
  *   with no registrations, so owners register again and clients ask again.
  * - Register is acknowledged per instance; duplicate registrations re-send the acknowledgement.
  * - A request id (`connect`'s `nonce`, per client) is deduplicated within this instance's bounded
- *   1,024-entry cache. A duplicate (a client's retry
- *   of a request this instance already saw) makes no second connection: while the first is being
- *   answered, or after it got a port, it is dropped (the client keeps the port it asked on until
- *   it is answered); after `noOwner` or `unreachable` the same answer is sent again.
+ *   1,024-entry cache. A duplicate (a client's retry of a request this instance already saw) on
+ *   a port it was answered on makes no second connection: while the first is being answered, or
+ *   after it got a port, it is dropped (the client keeps the port it asked on until it is
+ *   answered); after `noOwner` or `unreachable` the same answer is sent again. A retry on a port
+ *   no `port` answer went to is served again: the client opens a fresh port only when the answer
+ *   did not reach it, and it says `bye` to a second port it did not need (connector.ts).
+ * - A port the client could not be sent is not an answer: the request is forgotten, so its retry
+ *   is served.
  */
 import {
   BROKER_PROTOCOL,
@@ -39,6 +43,14 @@ import {
 /** Request ids remembered per instance (oldest forgotten first). */
 const ANSWERED_LIMIT = 1_024;
 type Answer = "pending" | "port" | "noOwner" | "unreachable";
+/**
+ * A request's answer, and the ids of the client ports a `port` answer was sent on (ids, not
+ * ports: the cache must not keep a closed tab's port alive).
+ */
+interface Answered {
+  readonly answer: Answer;
+  readonly portsAnswered: ReadonlySet<number>;
+}
 
 /** The slice of `navigator.locks` the broker uses. */
 export interface LockQuery {
@@ -63,7 +75,10 @@ export class Broker {
   /** This instance's id. */
   readonly instance = randomId();
   /** The outcome per `clientId:nonce` this instance saw, in arrival order. */
-  readonly #answered = new Map<string, Answer>();
+  readonly #answered = new Map<string, Answered>();
+  /** A small id per client port, for `#answered`. */
+  readonly #portIds = new WeakMap<MessagePort, number>();
+  #nextPortId = 0;
   #duplicates = 0;
 
   constructor(locks: LockQuery) {
@@ -100,6 +115,15 @@ export class Broker {
       });
   }
 
+  #portId(port: MessagePort): number {
+    let id = this.#portIds.get(port);
+    if (id === undefined) {
+      id = ++this.#nextPortId;
+      this.#portIds.set(port, id);
+    }
+    return id;
+  }
+
   #post(port: MessagePort, message: BrokerMessage, transfer?: Transferable[]): boolean {
     try {
       if (transfer === undefined) port.postMessage(message);
@@ -116,6 +140,23 @@ export class Broker {
     let count = 0;
     for (const ports of this.#waiters.values()) count += ports.size;
     return count;
+  }
+
+  /** Bounded cap on waiter ports held per database so closed tabs without `close` events cannot leak unboundedly. */
+  static readonly #maxWaitersPerDb = 256;
+
+  /** Holds `port` for the next `registered` announcement of `db`. */
+  #wait(db: string, port: MessagePort): void {
+    let waiting = this.#waiters.get(db);
+    if (waiting === undefined) {
+      waiting = new Set();
+      this.#waiters.set(db, waiting);
+    }
+    if (!waiting.has(port) && waiting.size >= Broker.#maxWaitersPerDb) {
+      const oldest = waiting.values().next().value;
+      if (oldest !== undefined) waiting.delete(oldest);
+    }
+    waiting.add(port);
   }
 
   #forget(port: MessagePort): void {
@@ -150,7 +191,7 @@ export class Broker {
     }
     switch (message.t) {
       case "ping":
-        port.postMessage({ t: "pong", nonce: message.nonce } satisfies BrokerMessage);
+        this.#post(port, { t: "pong", nonce: message.nonce });
         return;
       case "register":
         if (message.instance !== undefined && message.instance !== this.instance) return;
@@ -184,32 +225,38 @@ export class Broker {
         return;
       case "connect": {
         const key = `${message.clientId}:${String(message.nonce)}`;
+        const portId = this.#portId(port);
         const seen = this.#answered.get(key);
         if (seen !== undefined) {
           this.#duplicates++;
-          if (seen === "noOwner" || seen === "unreachable")
-            port.postMessage({ t: seen, nonce: message.nonce } satisfies BrokerMessage);
-          return;
+          if (seen.answer === "noOwner" || seen.answer === "unreachable") {
+            this.#post(port, { t: seen.answer, nonce: message.nonce });
+            return;
+          }
+          // Its port went out on other ports, and the client asks again on a fresh one: that
+          // answer never reached it. Served again below; any other duplicate is dropped.
+          if (seen.answer !== "port" || seen.portsAnswered.has(portId)) return;
+          this.#answered.delete(key);
         }
-        this.#answered.set(key, "pending");
+        const portsAnswered = seen?.portsAnswered ?? new Set<number>();
+        const pending: Answered = { answer: "pending", portsAnswered };
+        this.#answered.set(key, pending);
         if (this.#answered.size > ANSWERED_LIMIT) {
           const oldest = this.#answered.keys().next();
           if (oldest.done !== true) this.#answered.delete(oldest.value);
         }
-        // Whatever the answer, the asker may wait for the next owner (none yet, a successor
-        // starting, a version refusal to settle): it is told once, then forgotten.
-        let waiting = this.#waiters.get(message.db);
-        if (waiting === undefined) {
-          waiting = new Set();
-          this.#waiters.set(message.db, waiting);
-        }
-        waiting.add(port);
+        // While it is answered, and after any answer but a port, the asker may wait for the next
+        // owner (none yet, a successor starting, a version refusal to settle): it is told once,
+        // then forgotten. An asker that got a port waits for nothing (connector.ts asks again if
+        // that connection fails), so it is not held: a long-lived tab's port is not kept for an
+        // announcement it never needs.
+        this.#wait(message.db, port);
         const owner = this.#owners.get(message.db);
         let holder: string | null;
         try {
           holder = await this.#hostHolder(message.db);
         } catch {
-          if (this.#answered.get(key) === "pending") this.#answered.delete(key);
+          if (this.#answered.get(key) === pending) this.#answered.delete(key);
           return;
         }
         const held = holder !== null;
@@ -233,17 +280,43 @@ export class Broker {
               [channel.port1],
             )
           ) {
-            this.#post(
-              port,
-              {
-                t: "port",
-                nonce: message.nonce,
-                ownerId: current.ownerId,
-                port: channel.port2,
-              },
-              [channel.port2],
-            );
-            this.#answered.set(key, "port");
+            if (
+              this.#post(
+                port,
+                {
+                  t: "port",
+                  nonce: message.nonce,
+                  ownerId: current.ownerId,
+                  port: channel.port2,
+                },
+                [channel.port2],
+              )
+            ) {
+              const waiting = this.#waiters.get(message.db);
+              if (waiting !== undefined) {
+                waiting.delete(port);
+                if (waiting.size === 0) this.#waiters.delete(message.db);
+              }
+              this.#answered.set(key, {
+                answer: "port",
+                portsAnswered: new Set([...portsAnswered, portId]),
+              });
+              return;
+            }
+            // The client's port is gone: no answer reached it, so its retry (on a fresh port)
+            // must be served. The owner's end is told `bye`, as a client says to a port it does
+            // not need (connector.ts), so it ends the connection.
+            try {
+              channel.port2.postMessage({ t: "bye" });
+            } catch {
+              // Ignore if the port is already detached/closed.
+            }
+            channel.port2.close();
+            if (this.#answered.get(key) === pending) {
+              if (portsAnswered.size > 0)
+                this.#answered.set(key, { answer: "port", portsAnswered });
+              else this.#answered.delete(key);
+            }
             return;
           }
           channel.port1.close();
@@ -253,7 +326,9 @@ export class Broker {
           this.#owners.delete(message.db);
         }
         const answer = held ? "unreachable" : "noOwner";
-        this.#answered.set(key, answer);
+        this.#answered.set(key, { answer, portsAnswered });
+        // Held again: another request on this port may have been answered with a port meanwhile.
+        this.#wait(message.db, port);
         this.#post(port, { t: answer, nonce: message.nonce });
         return;
       }

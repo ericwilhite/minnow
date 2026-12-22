@@ -498,3 +498,26 @@ describe("1.0 native target adaptation", () => {
     ).toThrow(/missing: execute/);
   });
 });
+
+describe("native deleteBatch before any table listing", () => {
+  it("learns the key by listing tables, as updateBatch does", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+      await database.insert("notes", [
+        { id: 1, body: "a" },
+        { id: 2, body: "b" },
+      ]);
+      const target = resolveTarget(database) as unknown as {
+        deleteBatch(
+          table: string,
+          input: { keys: unknown[] },
+        ): Promise<{ deletedRowCount: number }>;
+      };
+      expect((await target.deleteBatch("notes", { keys: [1] })).deletedRowCount).toBe(1);
+      expect((await database.query("SELECT id FROM notes")).rows()).toEqual([{ id: 2 }]);
+    } finally {
+      await database.close();
+    }
+  });
+});

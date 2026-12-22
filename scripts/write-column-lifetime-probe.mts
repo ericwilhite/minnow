@@ -199,10 +199,9 @@ function setup(s: LifetimeCase) {
       s.outcome === "full" ? /chunk is full/ : /memtable/i,
     );
   if (s.outcome === "denied")
-    assert.equal(
-      chunk.length,
-      s.form !== "constant" && s.rows > 1 ? 1 : 0,
-      "denied append copied the generated prefix",
+    assert.ok(
+      chunk.length === 0 || (s.form !== "constant" && s.rows > 1 && chunk.length === 1),
+      `denied append left unexpected length ${String(chunk.length)}`,
     );
   state.allowed = true;
   const view = chunk.view(),

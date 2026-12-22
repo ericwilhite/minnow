@@ -1,5 +1,14 @@
 // @vitest-environment happy-dom
-import { Component, act, createElement, StrictMode, Suspense, type ReactNode } from "react";
+import {
+  Component,
+  act,
+  createElement,
+  StrictMode,
+  Suspense,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
@@ -444,6 +453,145 @@ it("recovers after a single transient refresh() rejection when ErrorBoundary res
   }
 });
 
+it("waits for an in-flight background retry when the ErrorBoundary resets, starting no refresh during render", async () => {
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  let attempts = 0;
+  let rendering = false;
+  let refreshedDuringRender = 0;
+  let releaseRetry: () => void = () => undefined;
+  let snapshot: Snapshot = { status: "loading", rows: [] };
+  const store: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => undefined,
+    refresh: () => {
+      attempts += 1;
+      if (rendering && attempts > 1) refreshedDuringRender += 1;
+      if (attempts === 1) return Promise.reject(new Error("transient network error"));
+      // The background retry stays in flight until the test releases it.
+      return new Promise<void>((resolve) => {
+        releaseRetry = () => {
+          snapshot = { status: "ready", rows: [{ id: 321 }] };
+          resolve();
+        };
+      });
+    },
+  };
+
+  let renders = 0;
+  function View(): ReactNode {
+    renders += 1;
+    if (renders > 25) throw new Error("infinite render loop");
+    rendering = true;
+    try {
+      const current = useSuspenseLiveQuery(store);
+      return createElement("span", null, `recovered:${String(current.rows[0]?.id)}`);
+    } finally {
+      rendering = false;
+    }
+  }
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const attempt = (key: string): ReactNode =>
+    createElement(
+      ErrorBoundary,
+      { key, children: null },
+      createElement(Suspense, { fallback: "loading" }, createElement(View)),
+    );
+  try {
+    await act(async () => {
+      root.render(attempt("attempt-1"));
+      await wait(30);
+    });
+    expect(container.textContent).toBe("caught:transient network error");
+    // The background retry has started (after render) and is still running.
+    expect(attempts).toBe(2);
+    expect(refreshedDuringRender).toBe(0);
+
+    // Reset while the retry is in flight: wait for it instead of rethrowing the stale error.
+    await act(async () => {
+      root.render(attempt("attempt-2"));
+      await wait(30);
+    });
+    expect(container.textContent).toBe("loading");
+    expect(attempts).toBe(2);
+
+    await act(async () => {
+      releaseRetry();
+      await wait(30);
+    });
+    expect(container.textContent).toBe("recovered:321");
+    expect(attempts).toBe(2);
+    expect(refreshedDuringRender).toBe(0);
+    expect(renders).toBeLessThanOrEqual(12);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("caches a rejected in-flight retry and throws it to the reset ErrorBoundary", async () => {
+  const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  let attempts = 0;
+  let rejectRetry: () => void = () => undefined;
+  const store: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => ({ status: "loading", rows: [] }),
+    subscribe: () => () => undefined,
+    refresh: () => {
+      attempts += 1;
+      if (attempts === 1) return Promise.reject(new Error("first failure"));
+      return new Promise<void>((_resolve, reject) => {
+        rejectRetry = () => reject(new Error(`failure ${String(attempts)}`));
+      });
+    },
+  };
+
+  let renders = 0;
+  function View(): ReactNode {
+    renders += 1;
+    if (renders > 25) throw new Error("infinite render loop");
+    useSuspenseLiveQuery(store);
+    return createElement("span", null, "ready");
+  }
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const attempt = (key: string): ReactNode =>
+    createElement(
+      ErrorBoundary,
+      { key, children: null },
+      createElement(Suspense, { fallback: "loading" }, createElement(View)),
+    );
+  try {
+    await act(async () => {
+      root.render(attempt("attempt-1"));
+      await wait(30);
+    });
+    expect(container.textContent).toBe("caught:first failure");
+    expect(attempts).toBe(2);
+
+    await act(async () => {
+      root.render(attempt("attempt-2"));
+      await wait(30);
+    });
+    expect(container.textContent).toBe("loading");
+
+    await act(async () => {
+      rejectRetry();
+      await wait(30);
+    });
+    // The retry's rejection reaches the boundary; its own background retry is now running.
+    expect(container.textContent).toBe("caught:failure 2");
+    expect(attempts).toBe(3);
+    expect(renders).toBeLessThanOrEqual(15);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it("supports class-based LiveExternalStore instances with prototype methods", async () => {
   class PrototypeStore
     implements LiveExternalStore<Snapshot>, RefreshableLiveExternalStore<Snapshot>
@@ -628,6 +776,121 @@ it("kicks mounted useSuspenseLiveQuery refresh from commit without render-phase 
     expect(errorSpy).not.toHaveBeenCalled();
   } finally {
     errorSpy.mockRestore();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("does not trip ErrorBoundary when a replaced store closes before Suspense child subscribes (R2 P1-3)", async () => {
+  const closedError = Object.assign(new Error("Live store is closed"), {
+    name: "ClientClosedError",
+    code: "MINNOW_CLIENT_CLOSED",
+  });
+  let closedA = false;
+  let subscribeCallsA = 0;
+  const loadingSnap: Snapshot = { status: "loading", rows: [] };
+  const readySnapA: Snapshot = { status: "ready", rows: [{ id: 1 }] };
+  const readySnapB: Snapshot = { status: "ready", rows: [{ id: 2 }] };
+  const storeA: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => (closedA ? loadingSnap : readySnapA),
+    subscribe: () => {
+      subscribeCallsA += 1;
+      if (closedA) throw closedError;
+      return () => undefined;
+    },
+    refresh: () => (closedA ? Promise.reject(closedError) : Promise.resolve()),
+  };
+  const storeB: RefreshableLiveExternalStore<Snapshot> = {
+    getSnapshot: () => readySnapB,
+    subscribe: () => () => undefined,
+    refresh: () => Promise.resolve(),
+  };
+
+  // (a) Sibling passive effect closes storeA and schedules switching to storeB BEFORE the
+  // Suspense child's `useSyncExternalStore` passive mount effect flushes, so `storeA.subscribe()`
+  // actually throws `MINNOW_CLIENT_CLOSED` during the handoff without tripping the ErrorBoundary.
+  const caughtSuspense: unknown[] = [];
+  function Closer({ onSwitch }: { onSwitch: () => void }): ReactNode {
+    useEffect(() => {
+      closedA = true;
+      onSwitch();
+    }, [onSwitch]);
+    return null;
+  }
+  function View({ store }: { store: RefreshableLiveExternalStore<Snapshot> }): ReactNode {
+    const snap = useSuspenseLiveQuery(store);
+    return createElement("span", null, `id:${String(snap.rows[0]?.id)}`);
+  }
+  function Harness(): ReactNode {
+    const [active, setActive] = useState<RefreshableLiveExternalStore<Snapshot>>(storeA);
+    return createElement(
+      ErrorBoundary,
+      { onError: (error) => caughtSuspense.push(error), children: null },
+      createElement(Closer, { onSwitch: () => setActive(storeB) }),
+      createElement(
+        Suspense,
+        { fallback: createElement("span", null, "loading") },
+        createElement(View, { store: active }),
+      ),
+    );
+  }
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+    });
+    expect(subscribeCallsA).toBe(1);
+    expect(caughtSuspense).toEqual([]);
+    expect(container.textContent).toBe("id:2");
+
+    // (b) Non-Suspense `useLiveQuery(closedStore)` and `useLiveSelector(closedStore, ...)` must
+    // still throw `ClientClosedError` instead of silently swallowing it.
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const caughtPlain: unknown[] = [];
+      function PlainView({ store }: { store: RefreshableLiveExternalStore<Snapshot> }): ReactNode {
+        const snap = useLiveQuery(store);
+        return createElement("span", null, snap.status);
+      }
+      await act(async () => {
+        root.render(
+          createElement(
+            ErrorBoundary,
+            { key: "plain", onError: (error) => caughtPlain.push(error), children: null },
+            createElement(PlainView, { store: storeA }),
+          ),
+        );
+      });
+      expect(container.textContent).toBe("caught:Live store is closed");
+      expect(caughtPlain).toEqual([closedError]);
+
+      const caughtSelector: unknown[] = [];
+      function SelectorView({
+        store,
+      }: {
+        store: RefreshableLiveExternalStore<Snapshot>;
+      }): ReactNode {
+        const status = useLiveSelector(store, { select: (s) => s.status });
+        return createElement("span", null, status);
+      }
+      await act(async () => {
+        root.render(
+          createElement(
+            ErrorBoundary,
+            { key: "selector", onError: (error) => caughtSelector.push(error), children: null },
+            createElement(SelectorView, { store: storeA }),
+          ),
+        );
+      });
+      expect(container.textContent).toBe("caught:Live store is closed");
+      expect(caughtSelector).toEqual([closedError]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  } finally {
     await act(async () => root.unmount());
     container.remove();
   }

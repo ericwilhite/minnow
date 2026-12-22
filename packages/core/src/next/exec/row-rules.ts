@@ -260,6 +260,16 @@ class Evaluator implements BoundTableRules {
       this.#arena.retireVarlen();
     }
   }
+  #checkViolation(failure: {
+    readonly row: number;
+    readonly checkId: number;
+  }): CheckViolationError {
+    const checkDef = this.program.table.checks.find((c) => c.id === failure.checkId);
+    return new CheckViolationError(this.program.table.id, failure.checkId, failure.row, {
+      tableName: this.program.table.name,
+      ...(checkDef === undefined ? {} : { constraintName: checkDef.name }),
+    });
+  }
   validate(batch: Batch, changed: readonly number[] | null): void {
     this.#validate(batch);
     const prefix = this.#prefix;
@@ -272,7 +282,7 @@ class Evaluator implements BoundTableRules {
       prefix.rows[prefix.count++] = row;
     }
     const failure = this.check(columnFailure ? { ...batch, selection: prefix } : batch, changed);
-    if (failure) throw new CheckViolationError(this.program.table.id, failure.checkId, failure.row);
+    if (failure) throw this.#checkViolation(failure);
     if (columnFailure) throw columnFailure;
   }
   #columnFailure(
@@ -284,7 +294,10 @@ class Evaluator implements BoundTableRules {
       if (!value) throw new TypeError("Missing complete-row column");
       if (!isValidSlot(value, row)) {
         if (!column.nullable)
-          return new NotNullViolationError(this.program.table.id, column.id, row);
+          return new NotNullViolationError(this.program.table.id, column.id, row, {
+            tableName: this.program.table.name,
+            columnName: column.name,
+          });
         continue;
       }
       if (column.allowedValues !== undefined) {
@@ -296,7 +309,10 @@ class Evaluator implements BoundTableRules {
             varlenMatchesString(data, slotIndex(value, row), label),
           )
         )
-          return new ClosedSetViolationError(this.program.table.id, column.id, row);
+          return new ClosedSetViolationError(this.program.table.id, column.id, row, {
+            tableName: this.program.table.name,
+            columnName: column.name,
+          });
       }
     }
     return null;
@@ -463,7 +479,7 @@ class Evaluator implements BoundTableRules {
       columnFailure ? { ...batch, selection: prefix } : batch,
       changed,
     );
-    if (failure) throw new CheckViolationError(this.program.table.id, failure.checkId, failure.row);
+    if (failure) throw this.#checkViolation(failure);
     if (columnFailure) throw columnFailure;
   }
   async #preciseAsync(batch: Batch, changed: readonly number[]): Promise<void> {

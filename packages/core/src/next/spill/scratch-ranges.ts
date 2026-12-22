@@ -34,6 +34,12 @@ export class ScratchRanges {
   #dirty = false;
   #next = 1;
   #free = 0;
+  /**
+   * An upper bound on the longest free run (0 when the list is empty). `take` skips the scan when
+   * no run can be long enough, and a scan that finds nothing makes the bound exact again, so a
+   * fragmented free list costs one scan per change rather than one per allocation.
+   */
+  #largest = 0;
   #closed = false;
   readonly free: RangeChain;
   get frame(): Uint8Array {
@@ -241,15 +247,18 @@ export class ScratchRanges {
    * tail) at or above `minOffset` may be reused without splitting a free-list entry.
    */
   async take(bytes: number, at: number | null, minOffset = 0): Promise<number | null> {
+    if (this.free.head === 0 || bytes > this.#largest) return null;
     let id = this.free.head,
       previous = 0,
-      visited = 0;
+      visited = 0,
+      largest = 0;
     while (id !== 0) {
       if (++visited >= this.#next) throw fail();
       await this.load(id, 0);
       for (let i = 0; i < this.count; i++) {
         const offset = this.offset(i),
           length = this.length(i);
+        if (length > largest) largest = length;
         if (at !== null) {
           if (at === offset && length >= bytes) {
             if (length === bytes) await this.#remove(this.free, id, previous, i);
@@ -273,6 +282,8 @@ export class ScratchRanges {
       previous = id;
       id = this.next;
     }
+    // Every run was seen and none was taken: the bound is now exact.
+    this.#largest = largest;
     return null;
   }
   async #insert(id: number, index: number, offset: number, length: number): Promise<void> {
@@ -309,6 +320,20 @@ export class ScratchRanges {
     this.count++;
     chain.count++;
   }
+  /**
+   * The first run of the loaded page, at or after `index`, that ends at or past `offset`; `count`
+   * when every run ends before it. Runs are sorted and disjoint, so their ends are sorted too.
+   */
+  #seek(index: number, offset: number): number {
+    let low = index,
+      high = this.count;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.offset(middle) + this.length(middle) < offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
   /** Canonical sorted/coalesced free ranges, paged rather than a resident FreeSpaceMap. */
   async add(offset: number, length: number): Promise<void> {
     const chain = this.free;
@@ -318,6 +343,8 @@ export class ScratchRanges {
         lastEnd = this.offset(i) + this.length(i);
       if (offset >= lastEnd) {
         await this.append(chain, offset, length);
+        // `append` may have coalesced into the last run: the cached page holds its final length.
+        this.#largest = Math.max(this.#largest, this.length(this.count - 1));
         return;
       }
     }
@@ -328,6 +355,8 @@ export class ScratchRanges {
     while (id !== 0) {
       if (++visited >= this.#next * (PAIRS + 1)) throw fail();
       await this.load(id, 0);
+      // One step per page, not per run: a fragmented list has hundreds of runs in each page.
+      index = this.#seek(index, offset);
       if (index === this.count) {
         previous = id;
         id = this.next;
@@ -337,10 +366,6 @@ export class ScratchRanges {
       const a = this.offset(index),
         n = this.length(index),
         end = offset + length;
-      if (a + n < offset) {
-        index++;
-        continue;
-      }
       if (a > end) break;
       if (a < end && a + n > offset) throw new SpillCorruptionError("Scratch range released twice");
       const mergedStart = Math.min(a, offset),
@@ -355,6 +380,7 @@ export class ScratchRanges {
       if (index > this.count) index = 0;
     }
     await this.#insert(id, index, offset, length);
+    this.#largest = Math.max(this.#largest, length);
   }
   async dropTail(end: number): Promise<number> {
     const chain = this.free;
@@ -363,6 +389,12 @@ export class ScratchRanges {
     const i = this.count - 1;
     if (this.offset(i) + this.length(i) !== end) return end;
     const trimmed = this.offset(i);
+    if (this.count > 1) {
+      // The tail page keeps other runs, so it is not unlinked and its predecessor is not needed.
+      this.count--;
+      chain.count--;
+      return trimmed;
+    }
     let previous = 0,
       id = chain.head,
       visited = 0;
@@ -381,6 +413,7 @@ export class ScratchRanges {
     this.#dirty = false;
     this.#next = 1;
     this.#free = 0;
+    this.#largest = 0;
     this.free.head = 0;
     this.free.tail = 0;
     this.free.count = 0;

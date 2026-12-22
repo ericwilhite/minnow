@@ -600,7 +600,7 @@
       "id": "cte.recursive",
       "status": "supported",
       "example": "WITH RECURSIVE n AS (SELECT MIN(amount) AS v FROM rows UNION ALL SELECT v + 1 FROM n WHERE v < 6) SELECT v FROM n",
-      "notes": "Linear delta recursion with UNION or UNION ALL, capped at 10,000 iterations and 1,000,000 rows. Plain WITH still rejects self-references."
+      "notes": "UNION ALL recursion whose step filters and computes from the previous step's rows, over fixed-width columns. UNION without ALL, a join in the step, and TEXT or NUMERIC columns are refused with 0A000. Plain WITH still rejects self-references."
     },
     {
       "id": "mutation.with-cte",

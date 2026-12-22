@@ -4,7 +4,6 @@ import { parseJson } from "@minnowdb/core/json";
 import {
   IdentifierNode,
   RawNode,
-  SelectQueryNode,
   createQueryId,
   type AbortableOperationOptions,
   type CompiledQuery,
@@ -14,6 +13,7 @@ import {
   type QueryResult,
   type TransactionSettings,
 } from "kysely";
+import { streamsThroughCursor } from "../../dist/driver.js";
 
 export type { MinnowSqlDriver as NativeSqlDriver } from "../../../core/dist/next/owner/sql-driver.js";
 import type { MinnowSqlDriver as NativeSqlDriver } from "../../../core/dist/next/owner/sql-driver.js";
@@ -46,6 +46,17 @@ function parameters(values: readonly unknown[]): Param[] {
 }
 function rows<R>(result: Result<R>, options: NativeResultDecoding): R[] {
   if (options.numeric === undefined && options.json === undefined) return result.rows();
+  let decoding = false;
+  for (const column of result.columns)
+    if (
+      (column.type.kind === "decimal" && options.numeric === "number") ||
+      (column.type.kind === "json" && options.json === "parse")
+    ) {
+      decoding = true;
+      break;
+    }
+  // No column needs decoding: the client's own rows, without rebuilding each one.
+  if (!decoding) return result.rows();
   const decoders = result.columns.map((column) => {
     if (column.type.kind === "decimal" && options.numeric === "number")
       return (value: Value): unknown => {
@@ -61,20 +72,33 @@ function rows<R>(result: Result<R>, options: NativeResultDecoding): R[] {
       return (value: Value): unknown => (value === null ? null : parseJson(String(value)));
     return undefined;
   });
-  return result.tuples().map((tuple) => {
+  const names = result.columns.map((column) => column.name);
+  // Checked once per result, not per cell: only a `__proto__` column needs a defined property
+  // (assignment would set the prototype instead).
+  const plainNames = !names.includes("__proto__");
+  const tuples = result.tuples();
+  const out = new Array<R>(tuples.length);
+  for (let r = 0; r < tuples.length; r++) {
+    const tuple = tuples[r] as ReadonlyArray<Value | undefined>;
     const row: Record<string, unknown> = {};
-    for (const [i, column] of result.columns.entries()) {
+    let i = 0;
+    for (const name of names) {
       const value = tuple[i] ?? null,
         decode = decoders[i];
-      Object.defineProperty(row, column.name, {
-        value: decode === undefined ? value : decode(value),
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
+      i++;
+      const decoded = decode === undefined ? value : decode(value);
+      if (plainNames) row[name] = decoded;
+      else
+        Object.defineProperty(row, name, {
+          value: decoded,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
     }
-    return row as R;
-  });
+    out[r] = row as R;
+  }
+  return out;
 }
 export { parameters as nativeParameters, rows as nativeRows };
 interface Deferred<T> {
@@ -91,10 +115,20 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 const rollback = new Error("native Kysely rollback");
+/**
+ * A transaction a connection began: `ended` once `finish` (or `release`) ended it, which may be
+ * before its BEGIN completed; it is then never handed out.
+ */
+interface ActiveTransaction {
+  readonly end: Deferred<"commit" | "rollback">;
+  settled: Promise<void>;
+  ended: boolean;
+}
 
 class Connection implements DatabaseConnection {
   #executor: NativeSqlDriver | SqlExecutor;
-  #transaction: { end: Deferred<"commit" | "rollback">; settled: Promise<void> } | null = null;
+  #transaction: ActiveTransaction | null = null;
+  #settling: Promise<void> | null = null;
   #release: (() => void) | null;
   constructor(
     readonly driver: NativeSqlDriver,
@@ -104,10 +138,14 @@ class Connection implements DatabaseConnection {
     this.#executor = driver;
     this.#release = release;
   }
+  #checkOpen(): void {
+    if (this.#release === null) throw new TypeError("Native Kysely connection already released");
+  }
   async executeQuery<R>(
     query: CompiledQuery,
     options?: AbortableOperationOptions,
   ): Promise<QueryResult<R>> {
+    this.#checkOpen();
     const result = await this.#executor.execute<R>(
       query.sql,
       parameters(query.parameters),
@@ -123,9 +161,10 @@ class Connection implements DatabaseConnection {
     chunkSize: number,
     options?: AbortableOperationOptions,
   ): AsyncIterableIterator<QueryResult<R>> {
+    this.#checkOpen();
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0)
       throw new RangeError("Query batch rows must be a positive whole number");
-    if (!SelectQueryNode.is(query.query)) {
+    if (!streamsThroughCursor(query)) {
       const result = await this.executeQuery<R>(query, options);
       for (let i = 0; i < result.rows.length; i += chunkSize)
         yield { rows: result.rows.slice(i, i + chunkSize) };
@@ -137,7 +176,15 @@ class Connection implements DatabaseConnection {
     }))
       yield { rows: rows(batch, this.decoding) };
   }
+  /** A transaction was begun here and has not been ended (it may still be starting). */
+  get inTransaction(): boolean {
+    return this.#transaction !== null;
+  }
   async begin(settings: TransactionSettings): Promise<void> {
+    this.#checkOpen();
+    // A second BEGIN would orphan the first transaction, whose end nobody could then resolve.
+    if (this.#transaction !== null || this.#settling !== null)
+      throw new TypeError("Native Kysely connection already has an active transaction");
     const levels = new Set([
       "read uncommitted",
       "read committed",
@@ -150,10 +197,13 @@ class Connection implements DatabaseConnection {
       throw new TypeError("Unsupported native Kysely access mode");
     const ready = deferred<undefined>(),
       end = deferred<"commit" | "rollback">();
+    const transaction: ActiveTransaction = { end, settled: Promise.resolve(), ended: false };
     const task = this.driver.transaction(
       async (tx) => {
         if (settings.isolationLevel !== undefined)
           await tx.execute(`SET TRANSACTION ISOLATION LEVEL ${settings.isolationLevel}`);
+        // Released or finished while BEGIN ran: roll back without ever becoming the executor.
+        if (transaction.ended) throw rollback;
         this.#executor = tx;
         ready.resolve(undefined);
         if ((await end.promise) === "rollback") throw rollback;
@@ -168,7 +218,8 @@ class Connection implements DatabaseConnection {
     );
     // Observe both paths before awaiting BEGIN. A rejected BEGIN must release the FIFO hold.
     void settled.catch(() => undefined);
-    this.#transaction = { end, settled };
+    transaction.settled = settled;
+    this.#transaction = transaction;
     try {
       await Promise.race([
         ready.promise,
@@ -176,28 +227,49 @@ class Connection implements DatabaseConnection {
           throw new TypeError("Native transaction ended before BEGIN");
         }),
       ]);
+      // Ready, but ended before this BEGIN could report it: it is not a transaction to use.
+      if (transaction.ended) throw new TypeError("Native transaction ended before BEGIN");
     } catch (error) {
-      this.#transaction = null;
-      this.#executor = this.driver;
+      if (this.#transaction === transaction) {
+        this.#transaction = null;
+        this.#executor = this.driver;
+      }
       throw error;
     }
   }
   async finish(action: "commit" | "rollback"): Promise<void> {
     const tx = this.#transaction;
-    if (tx === null) return;
+    if (tx === null) {
+      if (this.#settling !== null) await this.#settling;
+      return;
+    }
     this.#transaction = null;
+    tx.ended = true;
     tx.end.resolve(action);
+    const settling = (async () => {
+      try {
+        await tx.settled;
+      } finally {
+        this.#executor = this.driver;
+      }
+    })();
+    void settling.catch(() => undefined);
+    this.#settling = settling;
     try {
-      await tx.settled;
+      await settling;
     } finally {
-      this.#executor = this.driver;
+      if (this.#settling === settling) this.#settling = null;
     }
   }
   async release(): Promise<void> {
     const release = this.#release;
     this.#release = null;
     try {
-      await this.finish("rollback");
+      if (this.#transaction !== null) {
+        await this.finish("rollback");
+      } else if (this.#settling !== null) {
+        await this.#settling.catch(() => undefined);
+      }
     } finally {
       release?.();
     }
@@ -231,6 +303,9 @@ export class NativeKyselyDriver implements Driver {
   ): Promise<void> {
     if (!(connection instanceof Connection))
       throw new TypeError("Foreign native Kysely connection");
+    // Refused without releasing: the open transaction (and the connection) is still its owner's.
+    if (connection.inTransaction)
+      throw new TypeError("Native Kysely connection already has an active transaction");
     try {
       await connection.begin(settings);
     } catch (error) {

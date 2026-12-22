@@ -37,6 +37,8 @@ export interface HarnessOptions {
   readonly protocol?: number;
   readonly minProtocol?: number;
   readonly capabilities?: readonly string[];
+  /** The owner's device clock (`Date.now` when absent). */
+  readonly now?: () => number;
 }
 
 export function harness(options: HarnessOptions = {}) {
@@ -69,6 +71,7 @@ export function harness(options: HarnessOptions = {}) {
     ...(options.protocol === undefined ? {} : { protocol: options.protocol }),
     ...(options.minProtocol === undefined ? {} : { minProtocol: options.minProtocol }),
     ...(options.capabilities === undefined ? {} : { capabilities: options.capabilities }),
+    ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.aliveIntervalMs === undefined ? {} : { aliveIntervalMs: options.aliveIntervalMs }),
     ...(options.idleMs === undefined ? {} : { transactionIdleTimeoutMs: options.idleMs }),
     ...(options.abandonedStreamMs === undefined

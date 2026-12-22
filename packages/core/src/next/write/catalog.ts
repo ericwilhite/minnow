@@ -505,7 +505,10 @@ export class Catalog implements CatalogView {
       view.dependencies?.some((dep) => dep.kind === kind && dep.objectId === objectId),
     );
     if (view !== undefined)
-      throw new CatalogChangeError(`${kind} ${String(objectId)} is used by view ${view.name}`);
+      throw new CatalogChangeError(
+        `${kind} ${String(objectId)} is used by view ${view.name}`,
+        "2BP01",
+      );
   }
 
   #indexDef(
@@ -557,6 +560,7 @@ export class Catalog implements CatalogView {
         )
           throw new CatalogChangeError(
             "Cannot rename a column used by a stored expression or view",
+            "2BP01",
           );
         if (!samePhysicalType(prior.type, column.type))
           throw new CatalogChangeError("ALTER column type requires a rewrite");
@@ -614,7 +618,7 @@ export class Catalog implements CatalogView {
             ),
           )
         )
-          throw new CatalogChangeError(`Column ${column.name} is used by another object`);
+          throw new CatalogChangeError(`Column ${column.name} is used by another object`, "2BP01");
       }
     // Existing constraints are stable; adding/changing row constraints needs data validation.
     if (

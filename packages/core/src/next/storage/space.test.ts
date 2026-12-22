@@ -5,7 +5,7 @@
  * testing/storage-space.test.ts.
  */
 import { RETAINED_BASE_BYTES } from "./retained-memory.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { storeConformanceCases } from "./conformance.js";
 import { DATA_ALIGN, StoreCorruptionError, type StoreSession } from "./contract.js";
 import {
@@ -18,7 +18,7 @@ import {
   type ExtentSpace,
 } from "./extents.js";
 import { MemoryBackend } from "./memory-store.js";
-import { ENTRY_OVERHEAD, FIXED_CACHE_BYTES } from "./page-cache.js";
+import { ENTRY_OVERHEAD, FIXED_CACHE_BYTES, PageCache } from "./page-cache.js";
 import { BUILDER_BUFFER_BYTES, openExtentSpace } from "./space.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
@@ -404,14 +404,54 @@ describe("extent space: two-generation reclaim (ruling R8)", () => {
     const pin = space.pin("slow reader");
     const b = await publishOne(space, [a.extent], 2);
     await publishOne(space, [b.extent], 3);
-    await (space as unknown as { settled(): Promise<void> }).settled();
+    await space.settled?.();
     expect(space.stats.oldestPin?.label).toBe("slow reader");
     expect(space.stats.waitingBytes).toBe(2 * DATA_ALIGN);
     pin.release();
-    await (space as unknown as { settled(): Promise<void> }).settled();
+    await space.settled?.();
     // A (retired by 2) is free now; B (retired by 3) waits for the next publish.
     expect(space.stats.waitingBytes).toBe(DATA_ALIGN);
     await space.audit();
+  });
+
+  it("decides from memory that a pin release frees nothing while the head ticket waits", async () => {
+    const borrowed = vi.spyOn(PageCache.prototype, "withReadSlab");
+    try {
+      const { space } = await openOver(new MemoryBackend());
+      const settled = () => space.settled?.();
+      const a = await publishOne(space, [], 1);
+      const oldest = space.pin("slow reader");
+      const b = await publishOne(space, [a.extent], 2);
+      const c = await publishOne(space, [b.extent], 3);
+      await settled();
+      expect(space.stats.waitingBytes).toBe(2 * DATA_ALIGN);
+      // Newer pins come and go while the oldest holds the head ticket: no reclaim runs, so no
+      // metadata lock, shared read slab or ticket read per release.
+      borrowed.mockClear();
+      for (let round = 0; round < 50; round++) space.pin(`query ${String(round)}`).release();
+      await settled();
+      expect(borrowed).not.toHaveBeenCalled();
+      expect(space.stats.waitingBytes).toBe(2 * DATA_ALIGN);
+      // The oldest pin's release makes the head eligible: reclaim runs and frees A.
+      oldest.release();
+      await settled();
+      expect(borrowed).toHaveBeenCalled();
+      expect(space.stats.waitingBytes).toBe(DATA_ALIGN);
+      // B (retired by 3) is the head now, ineligible until the next publish, which frees it.
+      borrowed.mockClear();
+      for (let round = 0; round < 50; round++) space.pin(`later ${String(round)}`).release();
+      await settled();
+      expect(borrowed).not.toHaveBeenCalled();
+      expect(space.stats.waitingBytes).toBe(DATA_ALIGN);
+      // The next publish makes B eligible and frees it; C, retired by it, waits in its turn
+      // (B still waiting would leave 2 * DATA_ALIGN).
+      await publishOne(space, [c.extent], 4);
+      await settled();
+      expect(space.stats.waitingBytes).toBe(DATA_ALIGN);
+      await space.audit();
+    } finally {
+      borrowed.mockRestore();
+    }
   });
 });
 

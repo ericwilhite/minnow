@@ -29,16 +29,41 @@ Every published entry point is checked against a committed declaration snapshot 
   a database name containing 0.x data, 1.0 refuses immediately with `LegacyDataError`
   (`MINNOW_LEGACY_DATA`) without mutating a single byte of the 0.x store.
 - **During the 1.0 beta (`1.0.0-beta.x`).** The on-disk stored format may still change between beta
-  builds as we finalize 1.0. Use portable snapshots (`exportSnapshot()` / `importSnapshot()`) if you
-  want to carry test data across beta builds.
+  builds as we finalize 1.0. A database written by a beta with a different format is **not** upgraded.
+  Opening it fails with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) and leaves its data
+  unchanged. See [Moving data from a beta](#moving-data-from-a-beta).
 - **Automatic upgrades from `1.0.0` GA onward.** Starting with the final `1.0.0` release, every
-  future stored-format change upgrades existing 1.0+ databases automatically on open — you never
-  need a manual export/import to upgrade between supported releases.
+  future stored-format change upgrades databases written by `1.0.0` or later automatically on open —
+  you never need a manual export/import to upgrade between supported releases. This guarantee does
+  not cover databases written by a beta.
 - **Forward protection.** If an older build opens a database written by a newer incompatible format,
   it refuses cleanly with `DurableFormatError` (`MINNOW_FORMAT_UNSUPPORTED`) without mutating the
   store, even when the newer build added files the older one does not know. A snapshot archive from
   a newer Minnow is refused with `SnapshotVersionError` (`MINNOW_SNAPSHOT_VERSION`), and the
   existing database stays untouched.
+
+## Moving data from a beta
+
+A build with a different stored format cannot read a beta database, so export the data while your
+app still runs the beta that wrote it:
+
+1. With the old beta, call `exportSnapshot()` and keep the bytes somewhere safe, such as a
+   downloaded file or your server.
+2. Install the new build. Delete the old database with `deleteDatabase()`, or pick a new database
+   name.
+3. Open the database and call `importSnapshot()` with the saved bytes.
+4. Close that client and open a new one. The import replaces the database, so the client that ran
+   it can no longer be used.
+
+```ts
+import { deleteDatabase } from "@minnowdb/core/storage/auto";
+
+// Only after the snapshot is saved: this removes the old database for good.
+await deleteDatabase("shop");
+```
+
+Snapshots exported by `1.0.0-beta.1`, `1.0.0-beta.2`, and `1.0.0-beta.3` can all be imported. See
+[Portable snapshots](/docs/storage/snapshots) for the full API.
 
 ## Browser support
 

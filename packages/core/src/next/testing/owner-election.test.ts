@@ -160,6 +160,7 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       resolveStopped = resolve;
     });
     const entry: World["owners"][number] = { host: null, context, kill: () => undefined };
+    const reattach: Array<(instance: string) => void> = [];
     const started = startOwnerHost({ ...init, t: "minnow:host" }, engines, {
       locks: context,
       ...(typeof init.settings.registrationTimeoutMs === "number"
@@ -170,6 +171,8 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
         : {}),
       post: (status) => {
         if (status.t === "minnow:stopped") resolveStopped(status.reason);
+        else if (status.t === "minnow:reattachBroker")
+          for (const listener of reattach) listener(status.instance);
       },
     }).then((host) => {
       entry.host = host;
@@ -212,6 +215,12 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
         void started.then((host) => host.stop("pagehide", false));
         entry.kill();
       },
+      reattachBroker: (port) => {
+        void started.then((host) => host.attachBroker?.(port));
+      },
+      onReattachBroker: (listener) => {
+        reattach.push(listener);
+      },
       // Graceful (DECISIONS.md "Step-down"): the owner drains, closes and releases, then dies.
       stepDown: async (reason) => {
         const host = await started.catch(() => null);
@@ -244,6 +253,7 @@ function tab(
     readonly brokerTimeoutMs?: number;
     readonly brokerBoundMs?: number;
     readonly retryMs?: number;
+    readonly canHost?: boolean;
   } = {},
 ): Tab {
   const locks = world.registry.context();
@@ -273,7 +283,7 @@ function tab(
       });
       return port2;
     },
-    startOwner: inProcessOwner(world),
+    startOwner: options.canHost === false ? null : inProcessOwner(world),
     context: (): HostContext => ({
       kind: "page",
       visible: state.visible,
@@ -2254,6 +2264,27 @@ describe("a broker replaced under its ports (WebKit 26.6, owner/webkit-sharedwor
     expect(await value(c.client)).toBe(0);
   });
 
+  it("a broker that died without a word: a new tab still reaches the live owner", async () => {
+    const w = world();
+    const { a, owner } = await hosted(w);
+    await until(() => w.broker.current?.registrations.get("db") === owner.ownerId, 1_000);
+    // No port is reattached and nothing is announced: the owner cannot see that it is unknown.
+    w.broker.crash();
+    const c = tab(w);
+    expect(await within(c.connector.start(), 2_000)).toBeUndefined();
+    // The same owner, registered with the new instance: nobody's connection was given up for it.
+    expect(c.client.ownerId).toBe(owner.ownerId);
+    expect(w.broker.current?.registrations.get("db")).toBe(owner.ownerId);
+    expect(w.owners).toHaveLength(1);
+    expect(await value(c.client)).toBe(0);
+    expect(await value(a.client)).toBe(0);
+    // And again: the second death is a new instance, not a repeat of the first.
+    w.broker.crash();
+    const d = tab(w);
+    expect(await within(d.connector.start(), 2_000)).toBeUndefined();
+    expect(d.client.ownerId).toBe(owner.ownerId);
+  });
+
   it("a stale owner (its host lock stolen) never registers again", async () => {
     const w = world();
     const { owner } = await hosted(w);
@@ -2537,6 +2568,10 @@ describe("generated: a broker restart at any point never strands a tab", () => {
     dropMs: fc.integer({ min: 0, max: 200 }),
     duplicate: fc.constantFrom("none", "connect", "register"),
     newTab: fc.boolean(),
+    /** Start a non-hosting tab while no owner exists so the broker restarts with a real waiter. */
+    waitingClient: fc.boolean(),
+    /** After the switch the broker dies without a word (no port is told), then a tab opens. */
+    crash: fc.boolean(),
   });
 
   const SEEDS = seedsFor("next-owner-broker-restart", [0xb0b5]);
@@ -2548,68 +2583,94 @@ describe("generated: a broker restart at any point never strands a tab", () => {
         minimum: 3,
       });
       await fc.assert(
-        fc.asyncProperty(scenario, async ({ killOwner, restartAt, dropMs, duplicate, newTab }) => {
-          const entered = new Set<string>();
-          const w = world();
-          const { a } = await hosted(w, { brokerTimeoutMs: 30 });
-          const b = tab(w, { brokerTimeoutMs: 30 });
-          await b.connector.start();
-          if (duplicate !== "none") w.broker.duplicateNext(duplicate);
-          // b's write, in flight when the owner's tab closes (if it does).
-          const write = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
-          const spin = b.client.query("SELECT spin($1)", [60]);
-          const events: Array<[number, () => void]> = [
-            [restartAt, () => void w.broker.restart({ dropMs })],
-          ];
-          if (killOwner) events.push([0, () => killTab(w, a, 0)]);
-          // A tab opened during the switch (set from a scheduled event, so held in an object).
-          const opened: { c: Tab | null } = { c: null };
-          if (newTab)
-            events.push([
-              restartAt + Math.floor(dropMs / 2),
-              () => {
-                const c = tab(w, { brokerTimeoutMs: 30 });
-                opened.c = c;
-                void c.connector.start().catch(() => undefined);
-              },
-            ]);
-          events.sort((x, y) => x[0] - y[0]);
-          let now = Math.min(0, ...events.map(([at]) => at));
-          for (const [at, run] of events) {
-            await sleep(at - now);
-            now = at;
-            run();
-          }
-          // Laws, within a bound: every live tab connected, all to one owner, registered with
-          // the broker instance of the moment; the write applied exactly once.
-          const live = [...(killOwner ? [] : [a]), b, ...(opened.c === null ? [] : [opened.c])];
-          await until(
-            () =>
-              w.broker.current !== null && live.every((t) => t.connector.status === "connected"),
-            3_000,
-          );
-          await Promise.all([write, spin]);
-          const ownerIds = new Set(live.map((t) => t.client.ownerId));
-          expect(ownerIds.size).toBe(1);
-          const ownerId = [...ownerIds][0] ?? null;
-          await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
-          expect(await value(b.client)).toBe(1);
-          // No second session from a duplicate: once unused handshakes ended, one connection per
-          // live tab.
-          const owner = w.owners.find((entry) => entry.host?.ownerId === ownerId)?.host;
-          await until(() => owner?.server.stats.connections === live.length, 2_000);
+        fc.asyncProperty(
+          scenario,
+          async ({ killOwner, restartAt, dropMs, duplicate, newTab, waitingClient, crash }) => {
+            const entered = new Set<string>();
+            const w = world();
+            let waiter: Tab | null = null;
+            if (waitingClient) {
+              waiter = tab(w, { canHost: false, brokerTimeoutMs: 30, retryMs: 25 });
+              void waiter.connector.start().catch(() => undefined);
+              await until(() => (w.broker.current?.heldPorts ?? 0) > 0, 1_000);
+              // Restart the broker while `waiter` is genuinely waiting in `#waiters`.
+              await w.broker.restart({ dropMs });
+            }
+            const { a } = await hosted(w, { brokerTimeoutMs: 30 });
+            const b = tab(w, { brokerTimeoutMs: 30 });
+            await b.connector.start();
+            if (duplicate !== "none") w.broker.duplicateNext(duplicate);
+            // b's write, in flight when the owner's tab closes (if it does).
+            const write = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
+            const spin = b.client.query("SELECT spin($1)", [60]);
+            const events: Array<[number, () => void]> = [];
+            if (!waitingClient) events.push([restartAt, () => void w.broker.restart({ dropMs })]);
+            if (killOwner) events.push([0, () => killTab(w, a, 0)]);
+            // A tab opened during the switch (set from a scheduled event, so held in an object).
+            const opened: { c: Tab | null } = { c: null };
+            if (newTab)
+              events.push([
+                restartAt + Math.floor(dropMs / 2),
+                () => {
+                  const c = tab(w, { brokerTimeoutMs: 30 });
+                  opened.c = c;
+                  void c.connector.start().catch(() => undefined);
+                },
+              ]);
+            events.sort((x, y) => x[0] - y[0]);
+            let now = Math.min(0, ...events.map(([at]) => at));
+            for (const [at, run] of events) {
+              await sleep(at - now);
+              now = at;
+              run();
+            }
+            // Laws, within a bound: every live tab connected, all to one owner, registered with
+            // the broker instance of the moment; the write applied exactly once.
+            const live = [
+              ...(killOwner ? [] : [a]),
+              b,
+              ...(waiter === null ? [] : [waiter]),
+              ...(opened.c === null ? [] : [opened.c]),
+            ];
+            await until(
+              () =>
+                w.broker.current !== null && live.every((t) => t.connector.status === "connected"),
+              3_000,
+            );
+            await Promise.all([write, spin]);
+            const ownerIds = new Set(live.map((t) => t.client.ownerId));
+            expect(ownerIds.size).toBe(1);
+            const ownerId = [...ownerIds][0] ?? null;
+            await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
+            expect(await value(b.client)).toBe(1);
+            if (crash) {
+              // Every connection is up; only the broker is gone. The next tab must still find the
+              // same owner, which must be registered with the broker that answered it.
+              w.broker.crash();
+              const late = tab(w, { brokerTimeoutMs: 30 });
+              live.push(late);
+              await late.connector.start();
+              expect(late.client.ownerId).toBe(ownerId);
+              expect(w.broker.current?.registrations.get("db")).toBe(ownerId);
+              entered.add("broker died without a word");
+            }
+            // No second session from a duplicate: once unused handshakes ended, one connection per
+            // live tab.
+            const owner = w.owners.find((entry) => entry.host?.ownerId === ownerId)?.host;
+            await until(() => owner?.server.stats.connections === live.length, 2_000);
 
-          const restart = w.broker.restarts[0];
-          if ((w.broker.dropped.get("connect") ?? 0) > 0 || w.broker.lostReplies > 0)
-            entered.add("restart during connect");
-          if (restart !== undefined && restart.registered > 0)
-            entered.add("restart while the owner is registered");
-          if (restart !== undefined && restart.waiting > 0)
-            entered.add("restart with a client waiting");
-          if (w.broker.duplicates > 0) entered.add("duplicate request delivered");
-          reach.recordHistory(entered);
-          for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-        }),
+            const restart = w.broker.restarts[0];
+            if ((w.broker.dropped.get("connect") ?? 0) > 0 || w.broker.lostReplies > 0)
+              entered.add("restart during connect");
+            if (restart !== undefined && restart.registered > 0)
+              entered.add("restart while the owner is registered");
+            if (restart !== undefined && restart.waiting > 0)
+              entered.add("restart with a client waiting");
+            if (w.broker.duplicates > 0) entered.add("duplicate request delivered");
+            reach.recordHistory(entered);
+            for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+          },
+        ),
         { seed, numRuns: 40 },
       );
       reach.assertReached();

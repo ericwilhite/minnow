@@ -2,7 +2,7 @@
  * retired only after downstream readiness. Projection's ordinary denial path
  * supplies row splitting/checkpointing; no kernel waits while input is pinned. */
 import { samePhysicalType, type PhysicalType } from "../../types.js";
-import type { Vector } from "../../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
   ArrayElementBytes,
@@ -15,8 +15,18 @@ import {
 } from "../array-data.js";
 import { MAX_ARRAY_DIMENSIONS, arrayElementTag } from "../../vector/array-value.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
-import { isValidSlot, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  ascendingSelection,
+  countIn,
+  flatOf,
+  isValidSlot,
+  rowsIn,
+  slotIndex,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
 import { compileJson, type ByteRowWriter } from "./json.js";
+import { writeSelectedVarlenOffsets } from "./text.js";
 interface Part {
   readonly count: number;
   readonly nulls: Uint8Array | null;
@@ -196,4 +206,112 @@ export function compileConcat(
     }
   };
   return compileJson(type, fn, args, arena, write);
+}
+
+const EMPTY = new Uint8Array(0);
+
+/**
+ * `a || b` over TEXT operands whose rows the plan bounds (ir/json-expression.ts
+ * `boundedTextcat`): one synchronous pass per batch that measures the selected rows, charges the
+ * output buffer to the arena before allocating it, and copies the operand bytes. NULL in either
+ * operand is NULL. The bound keeps every batch far below the text output limit, so no value
+ * PostgreSQL produces is refused.
+ */
+class BoundedTextcat implements Compiled {
+  readonly #arena: OutputArena;
+  readonly #out: FlatVector;
+  readonly #data: { layout: "varlen"; bytes: Uint8Array; offsets: Int32Array };
+  readonly #validity: Uint32Array;
+  #bytes: Uint8Array = EMPTY;
+  constructor(
+    readonly type: PhysicalType,
+    readonly left: Compiled,
+    readonly right: Compiled,
+    arena: OutputArena,
+  ) {
+    this.#arena = arena;
+    const capacity = arena.capacity;
+    this.#validity = arena.validity();
+    arena.take(4 * (capacity + 1));
+    this.#data = { layout: "varlen", bytes: EMPTY, offsets: new Int32Array(capacity + 1) };
+    this.#out = { form: "flat", type, length: 0, validity: this.#validity, data: this.#data };
+    arena.onVarlenRetire(() => {
+      const size = this.#bytes.length;
+      this.#bytes = EMPTY;
+      this.#data.bytes = EMPTY;
+      if (size > 0) arena.give(size);
+    });
+  }
+  evaluate(batch: Batch, selection: Selection | null): Vector {
+    const a = this.left.evaluate(batch, selection),
+      b = this.right.evaluate(batch, selection);
+    const ad = flatOf(a).data,
+      bd = flatOf(b).data;
+    if (ad.layout !== "varlen" || bd.layout !== "varlen")
+      throw new TypeError("Concatenation expects TEXT operands");
+    const ascending = ascendingSelection(selection);
+    const rows = rowsIn(ascending),
+      count = countIn(ascending, batch.length);
+    const validity = this.#validity;
+    validity.fill(0);
+    let total = 0;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      if (!isValidSlot(a, row) || !isValidSlot(b, row)) continue;
+      const as = slotIndex(a, row),
+        bs = slotIndex(b, row);
+      total +=
+        (ad.offsets[as + 1] ?? 0) -
+        (ad.offsets[as] ?? 0) +
+        (bd.offsets[bs + 1] ?? 0) -
+        (bd.offsets[bs] ?? 0);
+      validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    if (this.#bytes.length < total) {
+      const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
+      this.#arena.take(size);
+      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+      this.#bytes = new Uint8Array(size);
+      this.#data.bytes = this.#bytes;
+    }
+    const out = this.#bytes;
+    writeSelectedVarlenOffsets(this.#data.offsets, batch.length, rows, count, (row, at) => {
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+        at = copyRange(ad.bytes, ad.offsets, slotIndex(a, row), out, at);
+        at = copyRange(bd.bytes, bd.offsets, slotIndex(b, row), out, at);
+      }
+      return at;
+    });
+    this.#out.length = batch.length;
+    this.#out.validity = validity;
+    return this.#out;
+  }
+}
+
+/** Copies varlen slot `slot` to `out` at `at`; returns the position after it. */
+function copyRange(
+  bytes: Uint8Array,
+  offsets: Int32Array,
+  slot: number,
+  out: Uint8Array,
+  at: number,
+): number {
+  const start = offsets[slot] ?? 0,
+    end = offsets[slot + 1] ?? 0,
+    n = end - start;
+  if (n <= 32) for (let i = 0; i < n; i++) out[at + i] = bytes[start + i] ?? 0;
+  else out.set(bytes.subarray(start, end), at);
+  return at + n;
+}
+
+/** `textcat` the plan bounds (`boundedTextcat`): no resumable frame needed. */
+export function compileBoundedTextcat(
+  type: PhysicalType,
+  args: readonly Compiled[],
+  arena: OutputArena,
+): Compiled {
+  const [left, right] = args;
+  if (args.length !== 2 || left === undefined || right === undefined)
+    throw new TypeError("Concatenation takes two arguments");
+  return new BoundedTextcat(type, left, right, arena);
 }

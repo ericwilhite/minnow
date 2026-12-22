@@ -1,12 +1,11 @@
 /**
  * A cancelled import that cannot reopen before publication steps the owner down: the
- * application's next call gets a typed error that says to reconnect, and reconnecting opens the
- * old database (#71 r8 lead condition, #71 r8 review P3).
+ * application's next call reconnects to a new owner over the old database (#71 r8 lead condition,
+ * #71 r8 review P3).
  *
- * Law (lead ruling 2026-11-30, next/README.md "Portable snapshots through the owner"): the step-down
- * is kept, on one condition: the next call on that connection fails with `OwnerUnreachableError`
- * (`MINNOW_OWNER_UNREACHABLE`), and a reconnect starts a new owner over whichever database is live
- * (here the old one, since nothing was published).
+ * Law (next/README.md "Portable snapshots through the owner"): the owner steps down and releases its
+ * lease; the client reconnects by itself, so its next call starts a new owner over whichever
+ * database is live (here the old one, since nothing was published).
  *
  * Real host, connector and lease over the OPFS backend; a finite grant fills the governor at the
  * reopen so it cannot fit at once.
@@ -26,7 +25,7 @@ import { createLowerer } from "../lower/create.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 
-it("a cancelled unpublished import steps down: the next call says to reconnect, and reconnecting opens the old database", async () => {
+it("a cancelled unpublished import steps down, and the next call reconnects to the old database", async () => {
   const source = await snapshotOwner("OPFS", "source");
   const from = await source.current.connect();
   await from.query("create table t(v int)");
@@ -134,24 +133,17 @@ it("a cancelled unpublished import steps down: the next call says to reconnect, 
     const outcome = await client
       .importSnapshot(bytes, { signal: control.signal })
       .catch((error: unknown) => error);
-    const next = await client.query("select v from t").then(
-      (result) => result.rows(),
-      (error: unknown) => error as { code?: string; effect?: string; message?: string },
-    );
-    armed = false;
     // The caller's own reason: nothing was published.
     expect(outcome).toBe(reason);
-    // The next call is typed and says to reconnect.
-    expect((next as { code?: string }).code).toBe("MINNOW_OWNER_UNREACHABLE");
-    expect((next as { message?: string }).message).toMatch(/reconnect/);
+    // The next call reconnects by itself and reads the old database.
+    expect((await client.query("select v from t")).rows()).toEqual([[-1]]);
+    armed = false;
     // The owner stepped down and released its lease, with no manual close.
     await vi.waitFor(() => expect(released).toBeGreaterThanOrEqual(1), { timeout: 5000 });
     expect(filler?.held ?? 0).toBeGreaterThan(0);
     filler?.close();
-    // Reconnecting starts a new owner over the old database, which takes writes.
-    await connector.start();
+    // A new owner, which takes writes.
     expect(hosts.length).toBeGreaterThan(1);
-    expect((await client.query("select v from t")).rows()).toEqual([[-1]]);
     await client.query("insert into t values(-2)");
     expect((await client.query("select v from t order by v")).rows()).toEqual([[-2], [-1]]);
   } finally {

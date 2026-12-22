@@ -11,28 +11,23 @@ npm install @minnowdb/core@beta @minnowdb/react@beta
 
 ## `useLiveQuery`
 
-Read the latest snapshot (`status`, `rows`, `error`) and re-render automatically when underlying tables change:
+Read the latest snapshot (`status`, `rows`, `error`) and re-render automatically when underlying tables change. For static queries, create the store once at module or context scope — `useLiveQuery` automatically subscribes on mount and unsubscribes on unmount, and works seamlessly with `<React.StrictMode>`:
 
 ```tsx
-import { useMemo } from "react";
 import { useLiveQuery } from "@minnowdb/react";
 import { db } from "./db";
 
-export function PendingOrders() {
-  const store = useMemo(
-    () =>
-      db.liveQuery<{ order_id: number; total: string }>(
-        `SELECT order_id, total FROM orders WHERE status = 'pending' ORDER BY placed_at DESC LIMIT 50`,
-        [],
-        { key: "order_id" },
-      ),
-    [],
-  );
+const pendingOrders = db.liveQuery<{ order_id: number; total: string }>(
+  `SELECT order_id, total FROM orders WHERE status = 'pending' ORDER BY placed_at DESC LIMIT 50`,
+  [],
+  { key: "order_id" },
+);
 
-  const snap = useLiveQuery(store);
+export function PendingOrders() {
+  const snap = useLiveQuery(pendingOrders);
 
   if (snap.status === "loading") return <p>Loading orders…</p>;
-  if (snap.status === "error") return <p>Error: {snap.error.message}</p>;
+  if (snap.status === "error") return <p>Error: {String(snap.error)}</p>;
 
   return (
     <ul>
@@ -46,9 +41,58 @@ export function PendingOrders() {
 }
 ```
 
-<Callout title="Close stores when parameters change">
-  If a component creates a live store dynamically per prop (like `customerId`), close the previous
-  store in a `useEffect` cleanup so its subscription is freed on the worker.
+For queries parameterized by props (like `customerId`), create and close the store inside `useEffect` (not `useMemo` + `useEffect` cleanup):
+
+```tsx
+import { useEffect, useState } from "react";
+import type { LiveStore, LiveStoreSnapshot } from "@minnowdb/core/live";
+import { useLiveQuery, type LiveExternalStore } from "@minnowdb/react";
+import { db } from "./db";
+
+type OrderRow = { order_id: number; total: string };
+
+const IDLE_SNAPSHOT: LiveStoreSnapshot<OrderRow> = { status: "loading", rows: [] };
+const IDLE_STORE: LiveExternalStore<LiveStoreSnapshot<OrderRow>> = {
+  getSnapshot: () => IDLE_SNAPSHOT,
+  subscribe: () => () => undefined,
+};
+
+export function CustomerOrders({ customerId }: { customerId: number }) {
+  const [store, setStore] = useState<LiveStore<OrderRow> | null>(null);
+
+  useEffect(() => {
+    const next = db.liveQuery<OrderRow>(
+      `SELECT order_id, total FROM orders WHERE customer_id = $1 ORDER BY placed_at DESC LIMIT 50`,
+      [customerId],
+      { key: "order_id" },
+    );
+    setStore(next);
+    return () => {
+      void next.close();
+    };
+  }, [customerId]);
+
+  const snap = useLiveQuery(store ?? IDLE_STORE);
+  if (snap.status === "loading") return <p>Loading orders…</p>;
+  if (snap.status === "error") return <p>Error: {String(snap.error)}</p>;
+
+  return (
+    <ul>
+      {snap.rows.map((order) => (
+        <li key={order.order_id}>
+          Order #{order.order_id}: ${order.total}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+<Callout title="Avoid closing a useMemo store in useEffect cleanup">
+  In React `<StrictMode>`, development runs `useEffect` cleanup once and immediately remounts with
+  the same `useMemo` value. Calling `store.close()` in that cleanup closes the memoized store before
+  the remount subscribes to it, throwing `ClientClosedError`. Create dynamic stores inside
+  `useEffect` (as above) or share long-lived stores at module/context scope instead.
 </Callout>
 
 ## Keeping previous rows while parameters change

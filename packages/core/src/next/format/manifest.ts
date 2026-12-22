@@ -236,6 +236,12 @@ export interface GroupRef {
 export interface GroupRoot {
   readonly rowCount: number;
   /**
+   * Decoded (uncompressed) row-slice byte size recorded by the writer (`#writeGroup` /
+   * `compactGroupBatch`). Persisted so compaction planning agrees with the writer's group byte
+   * cap across sessions and reopens regardless of dictionary or gzip compression.
+   */
+  readonly decodedBytes?: number;
+  /**
    * How a row position maps to its row id: dense (`firstRowId + position`) for a flushed group;
    * an ascending row-id column for a merged group with gaps.
    */

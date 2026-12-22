@@ -531,6 +531,7 @@ export type AdminOp =
   | "memoryStats"
   | "checkIntegrity"
   | "reindex"
+  | "compact"
   | "migrate"
   | "exportSnapshot"
   | "importSnapshot";
@@ -1033,14 +1034,19 @@ export function parseClientMessage(value: unknown): ClientMessage {
     )
       throw new ProtocolError("Request releases must be { target, through } pairs");
   }
-  if (kind === "statement" && "queryOnly" in value && typeof value.queryOnly !== "boolean")
-    throw new ProtocolError("Statement queryOnly must be a boolean");
-  if (
-    kind === "statement" &&
-    "scopedTransaction" in value &&
-    typeof value.scopedTransaction !== "boolean"
-  )
-    throw new ProtocolError("Statement scopedTransaction must be a boolean");
+  if (kind === "statement") {
+    const stmt = value as { text?: unknown; queryOnly?: unknown; scopedTransaction?: unknown };
+    if (stmt.text !== null && typeof stmt.text !== "string")
+      throw new ProtocolError("Statement text must be a string or null");
+    if ("queryOnly" in value && typeof stmt.queryOnly !== "boolean")
+      throw new ProtocolError("Statement queryOnly must be a boolean");
+    if ("scopedTransaction" in value && typeof stmt.scopedTransaction !== "boolean")
+      throw new ProtocolError("Statement scopedTransaction must be a boolean");
+  }
+  if (kind === "prepare" && typeof (value as { text?: unknown }).text !== "string")
+    throw new ProtocolError("Prepare text must be a string");
+  if (kind === "subscribe" && typeof (value as { text?: unknown }).text !== "string")
+    throw new ProtocolError("Subscribe text must be a string");
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {

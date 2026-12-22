@@ -410,9 +410,18 @@ export interface ScanCharge {
 }
 
 /**
- * Recovery's view of a log of any size. Memory: `RECOVERY_SCAN_BYTES` (one frame header and one
- * frame of at most `MAX_FRAME_BYTES`), allocated from `charge` before the first read; recovery
- * admits that minimum first (`RangeError` otherwise). No frame is kept after its delivery.
+ * Recovery's view of a log of any size. Memory: `RECOVERY_SCAN_BYTES` (one window of at most
+ * that many bytes, which always holds a whole frame of at most `MAX_FRAME_BYTES`), allocated from
+ * `charge` before the first read; recovery admits that minimum first (`RangeError` otherwise). No
+ * frame is kept after its delivery.
+ *
+ * Reads: the scan reads the log in windows of up to `RECOVERY_SCAN_BYTES`, clamped to the log's
+ * end, and parses every frame the window holds before reading the next one from the first frame
+ * it did not hold, so a log of small frames costs one read per window, not two per frame (on
+ * IndexedDB, a transaction each). The window is dropped before the next is read, so at most one
+ * is alive. A window read that fails falls back to the exact per-frame reads (a header, then
+ * its frame) for the rest of the scan, so a reader that cannot serve bytes past the valid frames
+ * fails, or not, exactly where those reads would.
  *
  * Failure: if the reader, the sink or validation throws, the sink's `abandon` is called for the
  * parts delivered since the last `commit` (so it can drop staged parts), the charge is freed, and
@@ -430,12 +439,42 @@ export async function scanLogIncremental(
   let delivered = 0;
   try {
     const state = new LogScanState(slots, incarnation);
+    /** The bytes `[windowStart, windowStart + window.length)` of the log, or null. */
+    let window: Uint8Array | null = null;
+    let windowStart = 0;
+    let windowed = true;
+    /** The log's `[offset, offset + length)`: from the window, refilled at `offset` when short. */
+    const bytesAt = async (offset: number, length: number): Promise<Uint8Array> => {
+      if (
+        window === null ||
+        offset < windowStart ||
+        offset + length > windowStart + window.length
+      ) {
+        window = null; // Never two windows alive at once.
+        if (!windowed) return reader.read(offset, length);
+        let loaded: Uint8Array | null;
+        try {
+          loaded = await reader.read(offset, Math.min(RECOVERY_SCAN_BYTES, reader.length - offset));
+        } catch {
+          loaded = null;
+        }
+        if (loaded === null || loaded.length < length) {
+          // Read exactly what the frame-by-frame scan would, and let it fail where that would.
+          windowed = false;
+          return reader.read(offset, length);
+        }
+        window = loaded;
+        windowStart = offset;
+      }
+      const at = offset - windowStart;
+      return window.subarray(at, at + length);
+    };
     for (;;) {
       if (state.offset + FRAME_HEADER_BYTES + 4 > reader.length) break;
-      const length = state.frameLength(await reader.read(state.offset, FRAME_HEADER_BYTES));
+      const length = state.frameLength(await bytesAt(state.offset, FRAME_HEADER_BYTES));
       if (length === null || length > MAX_FRAME_BYTES || state.offset + length > reader.length)
         break;
-      const accepted = state.accept(await reader.read(state.offset, length));
+      const accepted = state.accept(await bytesAt(state.offset, length));
       if (accepted === null) break;
       delivered += 1;
       // Replay reads frame after frame without yielding: each frame is progress (task.ts).

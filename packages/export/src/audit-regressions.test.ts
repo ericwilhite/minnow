@@ -97,3 +97,77 @@ describe("export P1 audit regressions", () => {
     expect(returned).toBe(true);
   });
 });
+
+describe("export stream opening and encoding", () => {
+  it("opens the cursor on the first read, and never for a stream cancelled unread", async () => {
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+      await db.execute("INSERT INTO t VALUES (1), (2)");
+      let opened = 0;
+      const source = {
+        cursor: (...args: Parameters<typeof db.cursor>) => {
+          opened += 1;
+          return db.cursor(...args);
+        },
+      };
+      for (const make of [streamCsv, streamNdjson]) {
+        opened = 0;
+        const unread = make(source, "SELECT id FROM t");
+        await Promise.resolve();
+        expect(opened).toBe(0);
+        await unread.cancel();
+        expect(opened).toBe(0);
+        const read = make(source, "SELECT id FROM t ORDER BY id");
+        expect(opened).toBe(0);
+        const text = await collectText(read);
+        expect(opened).toBe(1);
+        expect(text).toBe(make === streamCsv ? "id\r\n1\r\n2\r\n" : '{"id":1}\n{"id":2}\n');
+      }
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("writes no blank header line for a result with no columns", async () => {
+    const frame = {
+      columns: [],
+      tuples: () => [[], []],
+    };
+    const source = {
+      cursor: () =>
+        (async function* () {
+          yield frame;
+        })() as never,
+    };
+    // Two zero-width records, and no header line before them.
+    expect(await collectText(streamCsv(source, "SELECT"))).toBe("\r\n\r\n");
+  });
+
+  it("encodes every scalar in NDJSON exactly, arrays included", async () => {
+    const frame = {
+      columns: ["n", "b", "big", "d", "bytes", "arr", "s"].map((name) => ({ name })),
+      tuples: () => [
+        [
+          null,
+          true,
+          12345678901234567890n,
+          new Date(Date.UTC(2024, 0, 2, 3, 4, 5)),
+          Uint8Array.of(0, 15, 16, 255),
+          [1, [2, null]],
+          'q"',
+        ],
+      ],
+    };
+    const source = {
+      cursor: () =>
+        (async function* () {
+          yield frame;
+        })() as never,
+    };
+    expect(await collectText(streamNdjson(source, "SELECT"))).toBe(
+      '{"n":null,"b":true,"big":12345678901234567890,"d":"2024-01-02T03:04:05.000Z",' +
+        '"bytes":"\\\\x000f10ff","arr":[1,[2,null]],"s":"q\\""}\n',
+    );
+  });
+});

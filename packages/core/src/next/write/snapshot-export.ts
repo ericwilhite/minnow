@@ -35,9 +35,8 @@ import {
 function take(budget: ByteBudget, bytes: number): void {
   if (!budget.allocate(bytes)) throw new SnapshotBudgetError(bytes);
 }
-async function pace(work: SnapshotWork): Promise<void> {
-  const pending = pauseIfDue(work);
-  if (pending !== undefined) await pending;
+function pace(work: SnapshotWork): Promise<void> | undefined {
+  return pauseIfDue(work);
 }
 /** Fixed128-byte scratch credit covers every strongest stored scalar layout and its wrappers. */
 function scalar(type: PhysicalType): FlatVector {
@@ -302,43 +301,58 @@ export async function exportPinnedSnapshot(
                     used = 0;
                   }
                 };
-                const append = async (bytes: Uint8Array) => {
-                  for (let at = 0; at < bytes.length;) {
-                    const take = Math.min(window.length - used, bytes.length - at);
-                    window.set(bytes.subarray(at, at + take), used);
-                    used += take;
-                    at += take;
-                    if (used === window.length) await flush();
+                const append = (bytes: Uint8Array): Promise<void> | undefined => {
+                  if (used + bytes.length < window.length) {
+                    window.set(bytes, used);
+                    used += bytes.length;
+                    return undefined;
                   }
+                  return (async () => {
+                    for (let at = 0; at < bytes.length;) {
+                      const take = Math.min(window.length - used, bytes.length - at);
+                      window.set(bytes.subarray(at, at + take), used);
+                      used += take;
+                      at += take;
+                      if (used === window.length) await flush();
+                    }
+                  })();
+                };
+                const appendAsync = async (bytes: Uint8Array): Promise<void> => {
+                  const p = append(bytes);
+                  if (p !== undefined) await p;
                 };
                 encodeSnapshotColumnHeader(column.type, count, record.subarray(0, 16));
-                await append(record.subarray(0, 16));
+                await appendAsync(record.subarray(0, 16));
                 for (let i = 0; i < count; i++) {
-                  await pace(work);
+                  if ((i & 63) === 0) {
+                    const paused = pace(work);
+                    if (paused !== undefined) await paused;
+                  }
                   const position = rows[i] ?? 0,
                     length = lengths[i] ?? 0;
                   if (!varlen) {
                     if (length === 0) {
                       record[0] = 0;
-                      await append(record.subarray(0, 1));
+                      await appendAsync(record.subarray(0, 1));
                     } else {
                       const slot = await source.fixed(position);
                       const size = snapshotFixedValue(slot.flat, slot.index, record);
-                      await append(record.subarray(0, size));
+                      await appendAsync(record.subarray(0, size));
                     }
                   } else if (length === 0xffffffff) {
                     record[0] = 0;
-                    await append(record.subarray(0, 1));
+                    await appendAsync(record.subarray(0, 1));
                   } else {
                     record[0] = DURABLE_CODECS.snapshotValue.define;
                     new DataView(record.buffer).setUint32(1, length, true);
-                    await append(record.subarray(0, 5));
+                    await appendAsync(record.subarray(0, 5));
                     if (column.type.kind === "bytes") {
                       let copied = 0;
                       for await (const bytes of source.parts(position)) {
-                        await pace(work);
+                        const paused = pace(work);
+                        if (paused !== undefined) await paused;
                         copied += bytes.length;
-                        await append(bytes);
+                        await appendAsync(bytes);
                       }
                       if (copied !== length)
                         throw new PageCorruptionError("Pinned value changed its byte length");
@@ -354,9 +368,12 @@ export async function exportPinnedSnapshot(
                           {
                             take: (bytes) => take(budget, bytes),
                             free: (bytes) => budget.free(bytes),
-                            pace: () => pace(work),
+                            pace: async () => {
+                              const paused = pace(work);
+                              if (paused !== undefined) await paused;
+                            },
                           },
-                          append,
+                          appendAsync,
                         );
                       } catch (error) {
                         if (error instanceof StructuredValueCorruptionError)
@@ -366,7 +383,7 @@ export async function exportPinnedSnapshot(
                     }
                     record.fill(0, 0, 5);
                     record[0] = DURABLE_CODECS.snapshotValue.reference;
-                    await append(record.subarray(0, 5));
+                    await appendAsync(record.subarray(0, 5));
                   }
                 }
                 await flush();

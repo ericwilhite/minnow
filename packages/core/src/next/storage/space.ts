@@ -615,7 +615,14 @@ class Space implements ExtentSpace {
     this.#fileLength = dataLength;
     this.#ledger = new RootPins(
       options.registerCache({ label: "root pins", evictableBytes: 0, evict: () => 0 }),
-      () => this.#scheduleReclaim(),
+      () => {
+        // A pin release while the head ticket is still protected (by a pin or by the generation)
+        // has nothing to free: decide that from memory, without the metadata lock, the read slab,
+        // the mutation barrier or a ticket read. Whatever makes it eligible later (a publication,
+        // or the oldest pin's release) schedules again.
+        if (this.#tickets.reclaimIdle(this.generation, this.#ledger.oldestPinned)) return;
+        this.#scheduleReclaim();
+      },
     );
     this.#tickets = new RetirementTickets(journal);
     this.#currentSnapshot = currentSnapshot;
@@ -1309,6 +1316,12 @@ class Space implements ExtentSpace {
   /** Settles every release in flight (tests and close). */
   async settled(): Promise<void> {
     while (this.#background.size > 0) await Promise.all([...this.#background]);
+  }
+
+  /** Total and largest contiguous tracked free run strictly below `maxOffset`. */
+  freeSpaceBelow(maxOffset: number): { readonly total: number; readonly largest: number } {
+    if (this.#closed || this.#failed !== null) return { total: 0, largest: 0 };
+    return this.#map.freeSummaryBelow(maxOffset);
   }
 
   /** No input/observer wait owns the metadata workspace: captureAudit yields it cooperatively. */

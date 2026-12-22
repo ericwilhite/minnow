@@ -531,6 +531,71 @@ describe("backend choice", () => {
   });
 });
 
+describe("a transient OPFS UnknownError never hides a database", () => {
+  /** A platform whose `getDirectory` fails with `failures` in turn, then answers `root`. */
+  const flaky = (
+    root: FakeDirectory,
+    failures: string[],
+    databases = new Map<string, string[]>(),
+  ) => {
+    const calls = { count: 0 };
+    const platform: StoragePlatform = {
+      navigator: {
+        storage: {
+          getDirectory: () => {
+            const failure = failures[calls.count++];
+            return failure === undefined ? Promise.resolve(root) : Promise.reject(named(failure));
+          },
+        },
+      },
+      FileSystemFileHandle: SyncCapableHandle,
+      indexedDB: factory(databases),
+    };
+    return { platform, calls, databases };
+  };
+
+  it("retries getDirectory and opens the existing OPFS store, creating no IndexedDB store", async () => {
+    const root = directory();
+    const store = await (
+      await root.getDirectoryHandle("minnow-core", { create: true })
+    ).getDirectoryHandle(encodeStoreName("app"), { create: true });
+    store.files.add("log");
+    store.fileSizes.set("log", 4096);
+    const { platform, calls, databases } = flaky(root, ["UnknownError", "UnknownError"]);
+    const chosen = await chooseBackend("app", platform, new SimLocks());
+    expect(chosen).toMatchObject({ kind: "opfs", opfsRefused: null });
+    expect(calls.count).toBe(3);
+    expect([...databases.keys()]).toEqual([]);
+    // The next open, with OPFS answering at once, is not a StoreConflictError.
+    expect((await chooseBackend("app", withOpfs(root, databases), new SimLocks())).kind).toBe(
+      "opfs",
+    );
+  });
+
+  it("takes only a persistent UnknownError as the private mode's refusal, and retries no other", async () => {
+    const persistent = flaky(directory(), Array<string>(10).fill("UnknownError"));
+    expect(await chooseBackend("db", persistent.platform, new SimLocks())).toMatchObject({
+      kind: "indexeddb",
+      opfsRefused: "UnknownError",
+    });
+    expect(persistent.calls.count).toBe(4);
+    for (const refusal of ["SecurityError", "NotSupportedError"]) {
+      const once = flaky(directory(), [refusal, refusal]);
+      expect((await chooseBackend("db", once.platform, new SimLocks())).opfsRefused).toBe(refusal);
+      expect(once.calls.count, refusal).toBe(1);
+    }
+  });
+
+  it("deleteDatabase removes the OPFS store through a transient UnknownError", async () => {
+    const root = directory();
+    const namespace = await root.getDirectoryHandle("minnow-core", { create: true });
+    await namespace.getDirectoryHandle(encodeStoreName("orders"), { create: true });
+    const { platform } = flaky(root, ["UnknownError"]);
+    await deleteDatabase("orders", platform);
+    expect(namespace.children.has(encodeStoreName("orders"))).toBe(false);
+  });
+});
+
 async function createFakeIdb(
   idbFactory: IDBFactory,
   name: string,

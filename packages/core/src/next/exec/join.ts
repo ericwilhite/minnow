@@ -128,6 +128,7 @@ import {
   levelHash,
 } from "./join-keys.js";
 import { PageWriter, SpillFiles, SpilledRun, type DecodedPage } from "./spill-pages.js";
+import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { ColumnStore, columnStoreFixedBytes, nullConstant } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { JoinTable, chunkKeys } from "./join-table.js";
@@ -680,7 +681,11 @@ class Shared {
       Math.max(64 * 1024, Math.floor(poolSize / 3)),
     );
     this.pool = new Pool(this.charge, poolSize);
-    this.files = new SpillFiles(context.spill, context.queryId, this.charge);
+    this.files = new SpillFiles(
+      context.spill,
+      context.queryId,
+      loanGuardedSpillCharge(context.grant, this.charge),
+    );
     this.pages = new PageWriter(this.pool, 16 * 1024);
     this.io = new SpillIo(
       this.pool,
@@ -1081,18 +1086,6 @@ class Level {
       this.#dictCaptureFailed = new Uint8Array(n);
       this.#dictExclusive = new Uint8Array(n);
     }
-  }
-
-  /** Returns true when at least one gathered build column lives exclusively in `buildDicts`. */
-  get hasExclusiveDict(): boolean {
-    const ex = this.#dictExclusive;
-    if (ex === null) return false;
-    for (const v of ex) if (v === 1) return true;
-    return false;
-  }
-
-  isExclusiveDict(gIdx: number): boolean {
-    return this.#dictExclusive?.[gIdx] === 1;
   }
 
   /** Chunk `k` of build column `c`, reading from an active capture or exclusive dict when present. */
@@ -2134,21 +2127,44 @@ class Prober {
   #identity = false;
   #directMatched = -1;
   /**
-   * The current batch's dictionary entries, hashed and looked up once each (charged for the
-   * dictionary's size, released when the next batch starts or the join ends).
+   * Dictionary entries of the probe key, hashed and looked up once each (charged for the
+   * dictionary's size). A dictionary key's memo outlives its batch while the next batch carries
+   * the same `dictionaryId` (an immutable prefix: a grown dictionary mints a new id) over the
+   * same dictionary object, so a steady-state text probe is one memo hit per row; head entries
+   * are further tied to the table they were looked up in. A constant key's memo lasts one batch.
+   * Released when the key's dictionary changes or the join ends.
    */
   #hashMemo: Map<number, readonly [number, number]> | null = null;
   #headMemo: Map<number, number> | null = null;
   #memoBytes = 0;
+  /** The dictionary the memo describes (null: a constant key's one-batch memo). */
+  #memoDictionary: FlatVector | null = null;
+  #memoDictionaryId = -1;
+  /** The table `#headMemo`'s heads came from. */
+  #headTable: JoinTable | null = null;
+  /** See `#codeHeadsFor`. */
+  #codeHeads: Int32Array | null = null;
+  #codeHeadsBytes = 0;
+  #codeHeadsTable: JoinTable | null = null;
+  #codeHeadsDictionary: FlatVector | null = null;
+  #codeHeadsDictionaryId = -1;
 
   constructor(readonly shared: Shared) {}
 
-  /** Frees the batch's dictionary memo. */
+  /** Frees the dictionary memos and the code-indexed head cache. */
   release(): void {
+    this.#releaseMemo();
+    this.#dropCodeHeads();
+  }
+
+  #releaseMemo(): void {
     if (this.#memoBytes > 0) this.shared.charge.free(this.#memoBytes);
     this.#memoBytes = 0;
     this.#hashMemo = null;
     this.#headMemo = null;
+    this.#memoDictionary = null;
+    this.#memoDictionaryId = -1;
+    this.#headTable = null;
     this.#job = null;
   }
 
@@ -2156,14 +2172,38 @@ class Prober {
   #memo(vector: Vector | undefined): Map<number, readonly [number, number]> | null {
     if (this.shared.layout.family !== "raw" || vector === undefined || vector.form === "flat")
       return null;
-    if (this.#hashMemo !== null) return this.#hashMemo;
+    if (this.#hashMemo !== null) {
+      const same =
+        vector.form === "constant"
+          ? this.#memoDictionary === null
+          : vector.dictionary === this.#memoDictionary &&
+            vector.dictionaryId === this.#memoDictionaryId;
+      if (same) return this.#hashMemo;
+      const job = this.#job;
+      this.#releaseMemo();
+      this.#job = job;
+    }
     const entries = vector.form === "constant" ? 1 : vector.dictionary.length;
     const bytes = 64 * entries;
     if (!this.shared.charge.allocate(bytes)) return null;
     this.#memoBytes = bytes;
     this.#hashMemo = new Map();
     this.#headMemo = new Map();
+    if (vector.form === "dictionary") {
+      this.#memoDictionary = vector.dictionary;
+      this.#memoDictionaryId = vector.dictionaryId;
+    }
     return this.#hashMemo;
+  }
+
+  /** `#headMemo`, emptied first when its heads came from another table. */
+  #headMemoFor(table: JoinTable): Map<number, number> | null {
+    const memo = this.#headMemo;
+    if (memo !== null && this.#headTable !== table) {
+      memo.clear();
+      this.#headTable = table;
+    }
+    return memo;
   }
 
   #yieldStep(): Promise<void> {
@@ -2172,7 +2212,9 @@ class Prober {
   }
 
   start(batch: Batch, level: Level, chunk: ChunkState | null): void {
-    this.release();
+    // A dictionary memo survives into the next batch (`#memo` drops it on a new dictionary).
+    if (this.#memoDictionary === null) this.#releaseMemo();
+    this.#job = null;
     this.#routeHashed = false;
     this.#identity = false;
     this.batch = batch;
@@ -2811,7 +2853,7 @@ class Prober {
         shared.heads,
         shared.work,
         shared.slice,
-        this.#headMemo,
+        this.#headMemoFor(table),
       );
     return count;
   }
@@ -2824,6 +2866,14 @@ class Prober {
     table: JoinTable | null,
   ): SlicedJob<number> {
     const shared = this.shared;
+    const codeHeads = table === null ? null : this.#codeHeadsFor(keys, table);
+    if (codeHeads !== null) {
+      const matched = this.#codeLookup(keys[0] as DictionaryKey, rows, count, codeHeads);
+      if (matched >= 0) {
+        if (shared.work.spend(count, shared.slice)) yield;
+        return count;
+      }
+    }
     const memo = this.#memo(keys[0]);
     const done = yield* extractKeysJob(
       keys,
@@ -2837,16 +2887,98 @@ class Prober {
     );
     if (done < count) return -1;
     if (table === null) shared.heads.fill(0, 0, count);
-    else
+    else {
       yield* table.lookupJob(
         shared.scratch,
         count,
         shared.heads,
         shared.work,
         shared.slice,
-        this.#headMemo,
+        this.#headMemoFor(table),
       );
+      // Remember each looked-up dictionary entry's head for the batches that follow.
+      if (codeHeads !== null && this.#codeHeads === codeHeads) {
+        const key = keys[0] as DictionaryKey;
+        const validity = key.validity;
+        const codes = key.codes;
+        const heads = shared.heads;
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] ?? 0;
+          if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+          const code = codes[row] ?? 0;
+          if (code < codeHeads.length) codeHeads[code] = (heads[k] ?? 0) + 1;
+        }
+      }
+    }
     return count;
+  }
+
+  /**
+   * The code-indexed head cache for a single raw dictionary probe key over `table`: entry `c`
+   * is 1 + the first match of dictionary entry `c` (1: none), or 0 when not looked up yet. Valid
+   * while the key carries the same `dictionaryId` over the same dictionary object (an immutable
+   * prefix) and the table is the same; charged for the dictionary's size. Null when the shape
+   * does not apply (null-safe keys, mark joins — those read the key scratch after the lookup —
+   * a dictionary over `MAX_CODE_HEADS` entries, or a refused charge).
+   */
+  #codeHeadsFor(keys: readonly Vector[], table: JoinTable): Int32Array | null {
+    const shared = this.shared;
+    const key = keys[0];
+    if (
+      keys.length !== 1 ||
+      key?.form !== "dictionary" ||
+      shared.layout.family !== "raw" ||
+      shared.layout.nullSafeMask !== 0 ||
+      shared.kind === "mark"
+    )
+      return null;
+    if (
+      this.#codeHeads !== null &&
+      this.#codeHeadsTable === table &&
+      this.#codeHeadsDictionary === key.dictionary &&
+      this.#codeHeadsDictionaryId === key.dictionaryId
+    )
+      return this.#codeHeads;
+    this.#dropCodeHeads();
+    const entries = key.dictionary.length;
+    if (entries === 0 || entries > MAX_CODE_HEADS || !shared.charge.allocate(4 * entries))
+      return null;
+    const heads = new Int32Array(entries);
+    this.#codeHeads = heads;
+    this.#codeHeadsBytes = 4 * entries;
+    this.#codeHeadsTable = table;
+    this.#codeHeadsDictionary = key.dictionary;
+    this.#codeHeadsDictionaryId = key.dictionaryId;
+    return heads;
+  }
+
+  /** Heads of rows `rows[0 … count)` from `codeHeads`; −1 when an entry is not known yet. */
+  #codeLookup(key: DictionaryKey, rows: Uint16Array, count: number, codeHeads: Int32Array): number {
+    const heads = this.shared.heads;
+    const validity = key.validity;
+    const codes = key.codes;
+    let matched = 0;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+        heads[k] = 0;
+        continue;
+      }
+      const head = (codeHeads[codes[row] ?? 0] ?? 0) - 1;
+      if (head < 0) return -1;
+      heads[k] = head;
+      if (head !== 0) matched++;
+    }
+    return matched;
+  }
+
+  #dropCodeHeads(): void {
+    if (this.#codeHeadsBytes > 0) this.shared.charge.free(this.#codeHeadsBytes);
+    this.#codeHeadsBytes = 0;
+    this.#codeHeads = null;
+    this.#codeHeadsTable = null;
+    this.#codeHeadsDictionary = null;
+    this.#codeHeadsDictionaryId = -1;
   }
 
   /** Phase 2: zero-copy output over the probe batch (no residual; unique keys or existence). */
@@ -5089,6 +5221,12 @@ class Prober {
     });
   }
 }
+
+/** A dictionary-form probe key vector. */
+type DictionaryKey = Extract<Vector, { form: "dictionary" }>;
+
+/** The largest probe dictionary given a code-indexed head cache (256 KiB of heads). */
+const MAX_CODE_HEADS = 1 << 16;
 
 /** Shared read-only identity row index vector (`0 .. BATCH_ROWS - 1`) for unpartitioned dense probes. */
 const IDENTITY_ROWS = Uint16Array.from({ length: BATCH_ROWS }, (_, i) => i);

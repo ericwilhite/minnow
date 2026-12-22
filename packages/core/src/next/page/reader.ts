@@ -52,6 +52,7 @@ import {
   type ExtentReader,
   type ReadLease,
   type ReadOptions,
+  ReadDeniedError,
 } from "../storage/extents.js";
 import type { FlatVector, Validity } from "../vector/vector.js";
 import { provenSafe } from "../vector/int64.js";
@@ -2133,7 +2134,16 @@ export class ChunkReader {
         group.push(at(jobs, k++));
       }
       if (group.length > 0) {
-        await this.#readGroup(group);
+        try {
+          await this.#readGroup(group);
+        } catch (error) {
+          // A scan's read step is admitted for its widest row, not for a whole batch of
+          // out-of-line values: read them one at a time, each moving to the consumer's budget
+          // before the next. A refused read installed nothing.
+          if (!(error instanceof ReadDeniedError) || group.length === 1) throw error;
+          for (const job of group)
+            if (this.#values?.has(job.row) !== true) await this.#readGroup([job]);
+        }
         continue;
       }
       await this.#readSplit(at(jobs, k++));

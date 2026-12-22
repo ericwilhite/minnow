@@ -49,6 +49,22 @@ export function countIn(rows: Selection | null, length: number): number {
   return rows === null ? length : rows.count;
 }
 
+/**
+ * The selection in ascending order. A selection is documented ascending and unique; one that is
+ * not becomes a sorted, unique copy, so a kernel that writes only selected rows and fills the
+ * gaps between them still produces monotone offsets.
+ */
+export function ascendingSelection(rows: Selection | null): Selection | null {
+  if (rows === null) return null;
+  const indexes = rows.rows;
+  for (let k = 1; k < rows.count; k++)
+    if ((indexes[k] ?? 0) <= (indexes[k - 1] ?? 0)) {
+      const sorted = Uint16Array.from(new Set(indexes.subarray(0, rows.count))).sort();
+      return { rows: sorted, count: sorted.length };
+    }
+  return rows;
+}
+
 export function validAt(validity: Validity | null, row: number): boolean {
   return validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
 }

@@ -40,6 +40,13 @@ END
 - **Body statements:** one or more semicolon-separated `INSERT ... VALUES`, `UPDATE`, or `DELETE` statements inside `BEGIN ... END` (no `$1` query parameters, `ON CONFLICT`, `RETURNING`, `FROM`/`USING`, or `SAVEPOINT`).
 - **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). Trigger `INSERT ... VALUES` targets a keyless table (such as an append-only audit log); trigger `UPDATE` and `DELETE` target keyed tables (tables with a `PRIMARY KEY`).
 
+### Writing to a table that has a trigger
+
+Plain `INSERT`, `UPDATE`, and `DELETE` statements and `db.insert()` fire the table's triggers. A few forms are not supported yet and fail with SQLSTATE `0A000`:
+
+- `RETURNING` on a statement whose event has a trigger. Read the rows back with a `SELECT` in the same transaction.
+- `INSERT ... ON CONFLICT` and `db.upsert()` on a table with an `INSERT` trigger, and `ON CONFLICT DO UPDATE` and `db.upsert()` on a table with an `UPDATE` trigger. Use `MERGE`, or look for the row first in the same transaction.
+
 ## Execution order & foreign-key actions
 
 Minnow follows PostgreSQL's trigger and referential-action ordering:
@@ -51,7 +58,7 @@ Minnow follows PostgreSQL's trigger and referential-action ordering:
 
 ## Nesting depth & safety
 
-Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), up to a bounded depth so runaway recursion stops cleanly with SQLSTATE `54001`.
+Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), but only one level deep: a trigger's write can fire one more trigger. A longer chain fails with SQLSTATE `54001`, so runaway recursion stops cleanly.
 
 If a trigger statement fails any constraint or raises an error, the entire enclosing DML statement rolls back atomically.
 

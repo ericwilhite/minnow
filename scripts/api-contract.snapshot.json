@@ -89,7 +89,7 @@
               "name": "CardinalityViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class CardinalityViolationError extends ConstraintError {\n    readonly row: number;\n    readonly code = \"MINNOW_CARDINALITY_VIOLATION\";\n    readonly sqlState = \"21000\";\n    constructor(tableId: number, row: number, command?: \"ON CONFLICT DO UPDATE\" | \"MERGE\");\n}"
+                "export declare class CardinalityViolationError extends ConstraintError {\n    readonly row: number;\n    readonly code = \"MINNOW_CARDINALITY_VIOLATION\";\n    readonly sqlState = \"21000\";\n    constructor(tableId: number, row: number, command?: \"ON CONFLICT DO UPDATE\" | \"MERGE\", tableName?: string);\n}"
               ]
             },
             {
@@ -131,7 +131,7 @@
               "name": "CheckViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class CheckViolationError extends ConstraintError {\n    readonly checkId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CHECK_VIOLATION\";\n    readonly sqlState = \"23514\";\n    constructor(tableId: number, checkId: number, row: number);\n}"
+                "export declare class CheckViolationError extends ConstraintError {\n    readonly checkId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CHECK_VIOLATION\";\n    readonly sqlState = \"23514\";\n    readonly constraintName?: string;\n    constructor(tableId: number, checkId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n    });\n}"
               ]
             },
             {
@@ -173,7 +173,7 @@
               "name": "ClosedSetViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ClosedSetViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CLOSED_SET_VIOLATION\";\n    readonly sqlState = \"23514\";\n    constructor(tableId: number, columnId: number, row: number);\n}"
+                "export declare class ClosedSetViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CLOSED_SET_VIOLATION\";\n    readonly sqlState = \"23514\";\n    readonly columnName?: string;\n    constructor(tableId: number, columnId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -216,6 +216,20 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class CommittedWithoutResultError extends MinnowError {\n    readonly code = \"MINNOW_COMMITTED_WITHOUT_RESULT\";\n    readonly name = \"CommittedWithoutResultError\";\n    readonly counts: Readonly<Record<string, number>>;\n    constructor(counts: Readonly<Record<string, number>>);\n}"
+              ]
+            },
+            {
+              "name": "CompactOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface CompactOptions {\n    readonly tableName?: string;\n    readonly signal?: AbortSignal;\n}"
+              ]
+            },
+            {
+              "name": "CompactReport",
+              "kind": "type",
+              "declarations": [
+                "export interface CompactReport {\n    readonly tablesCompacted: number;\n    readonly groupsDropped: number;\n    readonly groupsRewritten: number;\n    readonly groupsCreated: number;\n    readonly groupsRelocated: number;\n    readonly indexRunsMerged: number;\n    readonly statisticsRefreshed: number;\n    readonly bytesBefore: number;\n    readonly bytesAfter: number;\n}"
               ]
             },
             {
@@ -348,7 +362,7 @@
               "name": "ForeignKeyViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ForeignKeyViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly problem: \"missingParent\" | \"referenced\";\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_FOREIGN_KEY_VIOLATION\";\n    readonly sqlState = \"23503\";\n    constructor(tableId: number, foreignKeyId: number, problem: \"missingParent\" | \"referenced\", key: Uint8Array);\n}"
+                "export declare class ForeignKeyViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly problem: \"missingParent\" | \"referenced\";\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_FOREIGN_KEY_VIOLATION\";\n    readonly sqlState = \"23503\";\n    readonly constraintName?: string;\n    readonly childTableName?: string;\n    constructor(tableId: number, foreignKeyId: number, problem: \"missingParent\" | \"referenced\", key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n        readonly childTableName?: string;\n    });\n}"
               ]
             },
             {
@@ -544,7 +558,7 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -558,7 +572,7 @@
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -593,7 +607,7 @@
               "name": "NotNullViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class NotNullViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_NOT_NULL_VIOLATION\";\n    readonly sqlState = \"23502\";\n    constructor(tableId: number, columnId: number, row: number);\n}"
+                "export declare class NotNullViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_NOT_NULL_VIOLATION\";\n    readonly sqlState = \"23502\";\n    readonly columnName?: string;\n    constructor(tableId: number, columnId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -608,6 +622,13 @@
               "kind": "value",
               "declarations": [
                 "export declare function openOwner(input: OwnerBootOptions): Promise<Owner>;"
+              ]
+            },
+            {
+              "name": "OriginPersistenceRequiredError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class OriginPersistenceRequiredError extends MinnowError {\n    readonly code = \"MINNOW_ORIGIN_PERSISTENCE_REQUIRED\";\n    readonly name = \"OriginPersistenceRequiredError\";\n}"
               ]
             },
             {
@@ -768,7 +789,7 @@
               "name": "RestrictViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class RestrictViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_RESTRICT_VIOLATION\";\n    readonly sqlState = \"23001\";\n    constructor(tableId: number, foreignKeyId: number, key: Uint8Array);\n}"
+                "export declare class RestrictViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_RESTRICT_VIOLATION\";\n    readonly sqlState = \"23001\";\n    readonly constraintName?: string;\n    readonly childTableName?: string;\n    constructor(tableId: number, foreignKeyId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n        readonly childTableName?: string;\n    });\n}"
               ]
             },
             {
@@ -1196,7 +1217,7 @@
               "name": "UniqueViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    constructor(tableId: number, indexId: number, key: Uint8Array);\n}"
+                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -1204,6 +1225,20 @@
               "kind": "value",
               "declarations": [
                 "export declare function unixMillisFromTimestamp(micros: bigint): number;"
+              ]
+            },
+            {
+              "name": "UnsupportedCatalogError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class UnsupportedCatalogError extends DurableFormatError {\n    readonly feature: string;\n    readonly code: string;\n    constructor(feature: string);\n}"
+              ]
+            },
+            {
+              "name": "UnsupportedEncodingError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class UnsupportedEncodingError extends DurableFormatError {\n    readonly format: string;\n    readonly version: number;\n    readonly supported: readonly number[];\n    readonly code: string;\n    constructor(format: string, version: number, supported: readonly number[]);\n}"
               ]
             },
             {
@@ -1383,7 +1418,7 @@
               "name": "CardinalityViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class CardinalityViolationError extends ConstraintError {\n    readonly row: number;\n    readonly code = \"MINNOW_CARDINALITY_VIOLATION\";\n    readonly sqlState = \"21000\";\n    constructor(tableId: number, row: number, command?: \"ON CONFLICT DO UPDATE\" | \"MERGE\");\n}"
+                "export declare class CardinalityViolationError extends ConstraintError {\n    readonly row: number;\n    readonly code = \"MINNOW_CARDINALITY_VIOLATION\";\n    readonly sqlState = \"21000\";\n    constructor(tableId: number, row: number, command?: \"ON CONFLICT DO UPDATE\" | \"MERGE\", tableName?: string);\n}"
               ]
             },
             {
@@ -1425,7 +1460,7 @@
               "name": "CheckViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class CheckViolationError extends ConstraintError {\n    readonly checkId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CHECK_VIOLATION\";\n    readonly sqlState = \"23514\";\n    constructor(tableId: number, checkId: number, row: number);\n}"
+                "export declare class CheckViolationError extends ConstraintError {\n    readonly checkId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CHECK_VIOLATION\";\n    readonly sqlState = \"23514\";\n    readonly constraintName?: string;\n    constructor(tableId: number, checkId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n    });\n}"
               ]
             },
             {
@@ -1467,7 +1502,7 @@
               "name": "ClosedSetViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ClosedSetViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CLOSED_SET_VIOLATION\";\n    readonly sqlState = \"23514\";\n    constructor(tableId: number, columnId: number, row: number);\n}"
+                "export declare class ClosedSetViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_CLOSED_SET_VIOLATION\";\n    readonly sqlState = \"23514\";\n    readonly columnName?: string;\n    constructor(tableId: number, columnId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -1489,6 +1524,20 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class CommittedWithoutResultError extends MinnowError {\n    readonly code = \"MINNOW_COMMITTED_WITHOUT_RESULT\";\n    readonly name = \"CommittedWithoutResultError\";\n    readonly counts: Readonly<Record<string, number>>;\n    constructor(counts: Readonly<Record<string, number>>);\n}"
+              ]
+            },
+            {
+              "name": "CompactOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface CompactOptions {\n    readonly tableName?: string;\n    readonly signal?: AbortSignal;\n}"
+              ]
+            },
+            {
+              "name": "CompactReport",
+              "kind": "type",
+              "declarations": [
+                "export interface CompactReport {\n    readonly tablesCompacted: number;\n    readonly groupsDropped: number;\n    readonly groupsRewritten: number;\n    readonly groupsCreated: number;\n    readonly groupsRelocated: number;\n    readonly indexRunsMerged: number;\n    readonly statisticsRefreshed: number;\n    readonly bytesBefore: number;\n    readonly bytesAfter: number;\n}"
               ]
             },
             {
@@ -1614,7 +1663,7 @@
               "name": "ForeignKeyViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class ForeignKeyViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly problem: \"missingParent\" | \"referenced\";\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_FOREIGN_KEY_VIOLATION\";\n    readonly sqlState = \"23503\";\n    constructor(tableId: number, foreignKeyId: number, problem: \"missingParent\" | \"referenced\", key: Uint8Array);\n}"
+                "export declare class ForeignKeyViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly problem: \"missingParent\" | \"referenced\";\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_FOREIGN_KEY_VIOLATION\";\n    readonly sqlState = \"23503\";\n    readonly constraintName?: string;\n    readonly childTableName?: string;\n    constructor(tableId: number, foreignKeyId: number, problem: \"missingParent\" | \"referenced\", key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n        readonly childTableName?: string;\n    });\n}"
               ]
             },
             {
@@ -1775,14 +1824,14 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -1817,7 +1866,7 @@
               "name": "NotNullViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class NotNullViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_NOT_NULL_VIOLATION\";\n    readonly sqlState = \"23502\";\n    constructor(tableId: number, columnId: number, row: number);\n}"
+                "export declare class NotNullViolationError extends ConstraintError {\n    readonly columnId: number;\n    readonly row: number;\n    readonly code = \"MINNOW_NOT_NULL_VIOLATION\";\n    readonly sqlState = \"23502\";\n    readonly columnName?: string;\n    constructor(tableId: number, columnId: number, row: number, names?: {\n        readonly tableName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -1825,6 +1874,13 @@
               "kind": "type-and-value",
               "declarations": [
                 "export declare class NumericOutOfRangeError extends ExecutionError {\n    constructor(message: string);\n}"
+              ]
+            },
+            {
+              "name": "OriginPersistenceRequiredError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class OriginPersistenceRequiredError extends MinnowError {\n    readonly code = \"MINNOW_ORIGIN_PERSISTENCE_REQUIRED\";\n    readonly name = \"OriginPersistenceRequiredError\";\n}"
               ]
             },
             {
@@ -1936,7 +1992,7 @@
               "name": "RestrictViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class RestrictViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_RESTRICT_VIOLATION\";\n    readonly sqlState = \"23001\";\n    constructor(tableId: number, foreignKeyId: number, key: Uint8Array);\n}"
+                "export declare class RestrictViolationError extends ConstraintError {\n    readonly foreignKeyId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_RESTRICT_VIOLATION\";\n    readonly sqlState = \"23001\";\n    readonly constraintName?: string;\n    readonly childTableName?: string;\n    constructor(tableId: number, foreignKeyId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly constraintName?: string;\n        readonly childTableName?: string;\n    });\n}"
               ]
             },
             {
@@ -2195,7 +2251,7 @@
               "name": "UniqueViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    constructor(tableId: number, indexId: number, key: Uint8Array);\n}"
+                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    });\n}"
               ]
             },
             {
@@ -2203,6 +2259,20 @@
               "kind": "value",
               "declarations": [
                 "export declare function unixMillisFromTimestamp(micros: bigint): number;"
+              ]
+            },
+            {
+              "name": "UnsupportedCatalogError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class UnsupportedCatalogError extends DurableFormatError {\n    readonly feature: string;\n    readonly code: string;\n    constructor(feature: string);\n}"
+              ]
+            },
+            {
+              "name": "UnsupportedEncodingError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class UnsupportedEncodingError extends DurableFormatError {\n    readonly format: string;\n    readonly version: number;\n    readonly supported: readonly number[];\n    readonly code: string;\n    constructor(format: string, version: number, supported: readonly number[]);\n}"
               ]
             },
             {
@@ -3801,7 +3871,7 @@
               "name": "DevtoolsOptions",
               "kind": "type",
               "declarations": [
-                "export interface DevtoolsOptions {\n    mode?: DevtoolsMode;\n    corner?: DevtoolsCorner;\n    hotkey?: string;\n    defaultOpen?: boolean;\n    zIndex?: number;\n    permissions?: DevtoolsPermissions;\n    initialQuery?: string;\n    storageKey?: string;\n    theme?: DevtoolsTheme;\n    height?: number | string;\n}"
+                "export interface DevtoolsOptions {\n    mode?: DevtoolsMode;\n    corner?: DevtoolsCorner;\n    hotkey?: string;\n    defaultOpen?: boolean;\n    zIndex?: number;\n    permissions?: DevtoolsPermissions;\n    initialQuery?: string;\n    storageKey?: string;\n    theme?: DevtoolsTheme;\n    height?: number | string;\n    onRestored?: () => void | Promise<void>;\n}"
               ]
             },
             {

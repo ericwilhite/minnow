@@ -342,6 +342,7 @@ export type Interaction =
     }
   | { readonly kind: "reopen"; readonly connection: number }
   | { readonly kind: "maintenance"; readonly connection: number; readonly table: string }
+  | { readonly kind: "compact"; readonly connection: number; readonly table: string | null }
   | { readonly kind: "checkpoint" };
 
 export type SchemaChange =
@@ -417,6 +418,11 @@ export interface InteractionPlanOptions {
    * through automatic folds; every plan with this set holds at least one burst.
    */
   readonly burstCommits?: number;
+  /**
+   * Adds explicit whole-database and per-table compaction steps (`compact`), drawing from its own
+   * random stream so plans without it stay unchanged.
+   */
+  readonly compaction?: boolean;
 }
 
 // --- Driver ----------------------------------------------------------------------------------------
@@ -441,6 +447,11 @@ export interface SimulatedConnection {
    * store's integrity where it can.
    */
   maintain?(table: string): Promise<void>;
+  /**
+   * Runs explicit compaction on the whole database (`table === null`) or a single table, then
+   * checks storage integrity where supported.
+   */
+  compact?(table: string | null): Promise<void>;
   /** The engine's plan text for a SELECT; used to count the reads a secondary index served. */
   explain?(sql: string): Promise<string>;
   /** Visible segments of one table now: what automatic folding keeps bounded. */
@@ -529,6 +540,10 @@ export const INTERACTION_REACH_STATES = [
   "index-lookup-rows",
   /** A read on a connection answered while that connection's own write still waited for the turn. */
   "read-bypassed-queued-write",
+  /** An explicit whole-database compaction that completed and matched the shadow model. */
+  "compact-database",
+  /** An explicit per-table compaction that completed and matched the shadow model. */
+  "compact-table",
 ] as const;
 
 export type InteractionReachState = (typeof INTERACTION_REACH_STATES)[number];
@@ -695,6 +710,8 @@ export function generateInteractionPlan(
   if (burstCommits !== undefined) checkRange("burstCommits", burstCommits, 1, 100_000);
   const burstRandom =
     burstCommits === undefined ? undefined : createRandom((seed ^ 0x42525354) >>> 0);
+  const compactRandom =
+    options.compaction === true ? createRandom((seed ^ 0x434d5054) >>> 0) : undefined;
   const interactions: Interaction[] = [];
   // The generator keeps its own shadow of the schema so predicates name real columns and keyed
   // rounds target keys that can commute. Values are not tracked: the runner's model does that.
@@ -712,6 +729,8 @@ export function generateInteractionPlan(
   let logSerial = 0;
   let logRowSerial = 0;
   let bursts = 0;
+  let compactedDatabase = 0;
+  let compactedTable = 0;
   let tableSerial = 0;
   const connection = (): number => random.int(connections);
   const anyTable = (): PlanTable | undefined => {
@@ -1377,6 +1396,16 @@ export function generateInteractionPlan(
     if (burstRandom !== undefined && live.size > 0 && burstRandom.chance(0.004)) {
       burst(burstRandom, burstRandom.pick([...live.values()]));
     }
+    if (compactRandom !== undefined && live.size > 0 && compactRandom.chance(0.04)) {
+      const wholeDatabase = compactRandom.chance(0.5);
+      interactions.push({
+        kind: "compact",
+        connection: compactRandom.int(connections),
+        table: wholeDatabase ? null : compactRandom.pick([...live.values()]).name,
+      });
+      if (wholeDatabase) compactedDatabase++;
+      else compactedTable++;
+    }
     if (step % 25 === 24) interactions.push({ kind: "checkpoint" });
   }
   // Random fault steps deliberately retain mutation diversity, including duplicates and
@@ -1386,6 +1415,14 @@ export function generateInteractionPlan(
   const faultTable = live.values().next().value;
   if (faultTable === undefined) throw new Error("Plan generation ended without a live table");
   if (burstRandom !== undefined && bursts === 0) burst(burstRandom, faultTable);
+  if (compactRandom !== undefined) {
+    if (compactedTable === 0) {
+      interactions.push({ kind: "compact", connection: 0, table: faultTable.name });
+    }
+    if (compactedDatabase === 0) {
+      interactions.push({ kind: "compact", connection: 0, table: null });
+    }
+  }
   // With two or more connections, one transaction holds the writer turn while another
   // connection's write queues behind it; the keys sit past every fault probe's.
   if (connections >= 2) {
@@ -2111,6 +2148,11 @@ function validateInteraction(value: unknown, connections: number, index: number)
     case "maintenance": {
       checkConnection("connection");
       checkTableName();
+      return;
+    }
+    case "compact": {
+      checkConnection("connection");
+      if (value.table !== null) checkTableName();
       return;
     }
     case "checkpoint":
@@ -3423,6 +3465,8 @@ class PlanRunner {
         return this.#reopen(interaction.connection);
       case "maintenance":
         return this.#maintenance(interaction);
+      case "compact":
+        return this.#compact(interaction);
       case "checkpoint":
         return this.#checkpoint();
       case "dropIndex":
@@ -4674,6 +4718,42 @@ class PlanRunner {
     );
   }
 
+  async #compact(interaction: Extract<Interaction, { kind: "compact" }>): Promise<void> {
+    const connection = this.#connection(interaction.connection);
+    if (connection.compact === undefined) return;
+    const table = interaction.table;
+    if (table === null) {
+      this.#record(`[${String(interaction.connection)}] -- compact (database)`);
+      await connection
+        .compact(null)
+        .catch((error: unknown) => this.#fail(`compact failed: ${describeError(error)}`, error));
+      this.#reach("compact-database");
+      for (const name of this.#model.tables.keys()) {
+        await this.#expectRows(
+          interaction.connection,
+          name,
+          this.#model.sorted(name),
+          "after compact",
+        );
+      }
+      return;
+    }
+    if (!this.#model.tables.has(table)) return;
+    this.#record(`[${String(interaction.connection)}] -- compact ${table}`);
+    await connection
+      .compact(table)
+      .catch((error: unknown) =>
+        this.#fail(`compact(${table}) failed: ${describeError(error)}`, error),
+      );
+    this.#reach("compact-table");
+    await this.#expectRows(
+      interaction.connection,
+      table,
+      this.#model.sorted(table),
+      "after compact",
+    );
+  }
+
   async #checkpoint(): Promise<void> {
     this.#checkpoints++;
     for (let connection = 0; connection < this.#plan.connections; connection++) {
@@ -5134,6 +5214,20 @@ export function createDatabaseDriver(
           const report = await store?.checkIntegrity?.({ mode: "full" });
           if (report !== undefined && !report.ok) {
             throw new Error(`integrity after maintenance: ${JSON.stringify(report.issues)}`);
+          }
+        },
+        compact: async (table) => {
+          if (table !== null) {
+            await database.compactTable(table);
+          } else {
+            for (const entry of await database.listTables()) {
+              await database.compactTable(entry.name);
+            }
+          }
+          await database.collectGarbage();
+          const report = await store?.checkIntegrity?.({ mode: "full" });
+          if (report !== undefined && !report.ok) {
+            throw new Error(`integrity after compact: ${JSON.stringify(report.issues)}`);
           }
         },
         explain: (sql) => database.explain(sql),

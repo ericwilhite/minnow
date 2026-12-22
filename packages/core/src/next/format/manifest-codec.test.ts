@@ -200,6 +200,7 @@ const groupRoot: fc.Arbitrary<GroupRoot> = extents
       rowCount: fc
         .integer({ min: 65_536, max: 65_536 })
         .chain(() => fc.integer({ min: 1, max: 65_536 })),
+      decodedBytes: fc.option(fc.integer({ min: 1, max: 1 << 30 }), { nil: undefined }),
       rowIds: fc.oneof(
         fc.constant({ kind: "dense" as const }),
         blobIn(pool).map((ref) => ({ kind: "column" as const, ref })),
@@ -224,8 +225,9 @@ const groupRoot: fc.Arbitrary<GroupRoot> = extents
         .map((columns): ColumnChunk[] => columns),
     }),
   )
-  .map((root) => ({
+  .map(({ decodedBytes, ...root }): GroupRoot => ({
     ...root,
+    ...(decodedBytes === undefined ? {} : { decodedBytes }),
     columns: root.columns.map((chunk) => ({
       ...chunk,
       statistics: {

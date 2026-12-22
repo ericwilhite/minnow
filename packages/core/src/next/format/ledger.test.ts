@@ -187,7 +187,10 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     expect(ledger.admit(inTransaction(1), T0).kind).toBe("execute");
     ledger.endSession("c1", "s1", 1, T0);
     expect(ledger.inFlight).toBe(0);
+    // The end marker lives two windows ("Sessions"); the client goes with it, not before.
     ledger.prune(T0 + 2 * CLIENT_RETRY_WINDOW_MS);
+    expect(ledger.checkpoint()).toHaveLength(1);
+    ledger.prune(T0 + 2 * CLIENT_RETRY_WINDOW_MS + 1);
     expect(ledger.checkpoint()).toEqual([]);
     // The probe's reconnect: the old statement, retried, is refused while the window allows it.
     const ledger2 = new RequestLedger();
@@ -259,5 +262,94 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     expect(ledger.admit(inTransaction(1), T0 + 2 * CLIENT_RETRY_WINDOW_MS + 1).kind).toBe(
       "expired",
     );
+  });
+});
+
+describe("end markers outlive pruning (TLA-ts ledger counterexamples)", () => {
+  const inTransaction = (sequence: number, extra: Partial<RequestIdentity> = {}) =>
+    request(sequence, { scope: "transaction", ...extra });
+
+  it("keeps an idle client's end marker when its session ends after a quiet window (1A)", () => {
+    const ledger = new RequestLedger();
+    expect(ledger.admit(inTransaction(1), T0).kind).toBe("execute");
+    ledger.record("c1", 1, {
+      kind: "statement",
+      status: "ok",
+      counts: {},
+      returning: false,
+      command: "INSERT",
+      recordedAtMs: T0,
+    });
+    // Idle for more than a window, then the connection drops: endSession and a prune at once.
+    const end = T0 + CLIENT_RETRY_WINDOW_MS + 1;
+    ledger.endSession("c1", "s1", 1, end);
+    ledger.prune(end);
+    expect(ledger.endedSessionCount).toBe(1);
+    // A delayed retry of a later statement of that transaction, sent just before the end.
+    const retry = inTransaction(2, { sentAtMs: end - 1 });
+    expect(ledger.admit(retry, end + 1).kind).toBe("sessionLost");
+  });
+
+  it("keeps an active client's end marker past one window after the end (1A)", () => {
+    const ledger = new RequestLedger();
+    expect(ledger.admit(inTransaction(1), T0).kind).toBe("execute");
+    const end = T0 + 5 * 60 * 1000;
+    ledger.endSession("c1", "s1", 1, end);
+    const later = end + CLIENT_RETRY_WINDOW_MS + 1;
+    ledger.prune(later);
+    expect(ledger.endedSessionCount).toBe(1);
+    // Sent at the end, still inside the window at arrival.
+    const retry = inTransaction(2, { sentAtMs: end });
+    expect(ledger.admit(retry, end + CLIENT_RETRY_WINDOW_MS).kind).toBe("sessionLost");
+    // The marker and its client go only once two windows have passed.
+    ledger.prune(end + 2 * CLIENT_RETRY_WINDOW_MS + 1);
+    expect(ledger.endedSessionCount).toBe(0);
+    ledger.prune(end + 3 * CLIENT_RETRY_WINDOW_MS + 2);
+    expect(ledger.checkpoint()).toEqual([]);
+  });
+
+  it("records an end marker for a client the ledger has never seen (1B)", () => {
+    const ledger = new RequestLedger();
+    // The connection closed before any request reached admission (or after an owner restart).
+    ledger.endSession("c1", "s1", 1, T0);
+    expect(ledger.endedSessionCount).toBe(1);
+    expect(ledger.admit(inTransaction(1, { sentAtMs: T0 - 1 }), T0 + 5).kind).toBe("sessionLost");
+    // The next generation runs; standalone requests are untouched.
+    expect(ledger.admit(inTransaction(2, { generation: 2 }), T0 + 5).kind).toBe("execute");
+    expect(ledger.admit(request(3), T0 + 5).kind).toBe("execute");
+  });
+
+  it("records an end marker after a restore that kept nothing for the client (1B)", () => {
+    const ledger = RequestLedger.restore([], T0);
+    ledger.endSession("c1", "s1", 1, T0);
+    ledger.prune(T0 + CLIENT_RETRY_WINDOW_MS + 1);
+    expect(ledger.admit(inTransaction(1), T0 + CLIENT_RETRY_WINDOW_MS).kind).toBe("sessionLost");
+  });
+
+  it("creates nothing for generation 0 and forgets a marker-only client once it expires", () => {
+    const ledger = new RequestLedger();
+    ledger.endSession("c1", "s1", 0, T0);
+    expect(ledger.checkpoint()).toEqual([]);
+    ledger.endSession("c1", "s1", 1, T0);
+    expect(ledger.checkpoint()).toHaveLength(1);
+    ledger.prune(T0 + 2 * CLIENT_RETRY_WINDOW_MS + 1);
+    expect(ledger.endedSessionCount).toBe(0);
+    expect(ledger.checkpoint()).toEqual([]);
+  });
+
+  it("bounds a stream of one-shot clients by pruning (production prune wiring)", () => {
+    const ledger = new RequestLedger();
+    for (let page = 0; page < 1_000; page += 1) {
+      const now = T0 + page * 60_000; // one page load a minute
+      const id = `page-${String(page)}`;
+      expect(ledger.admit(request(1, { clientId: id, sentAtMs: now }), now).kind).toBe("execute");
+      ledger.settle(id, 1);
+      ledger.endSession(id, "s1", 1, now);
+      ledger.prune(now);
+      // Two windows of markers at most, plus the client in the newest minute.
+      expect(ledger.checkpoint().length).toBeLessThanOrEqual(
+        (2 * CLIENT_RETRY_WINDOW_MS) / 60_000 + 2,
+      );
+    }
   });
 });

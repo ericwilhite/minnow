@@ -304,6 +304,23 @@ export class BoundedFreeSpaceMap {
       return "free";
     return this.#untracked === 0 ? "allocated" : "unknown";
   }
+  /** Total and largest contiguous tracked free run strictly below `maxOffset`. */
+  freeSummaryBelow(maxOffset: number): { readonly total: number; readonly largest: number } {
+    this.#usable();
+    let total = 0;
+    let largest = 0;
+    for (let i = 0; i < this.#count; i++) {
+      const start = this.#first(i);
+      if (start >= maxOffset) break;
+      const end = Math.min(this.#last(i), maxOffset);
+      const len = end - start;
+      if (len > 0) {
+        total += len;
+        if (len > largest) largest = len;
+      }
+    }
+    return { total, largest };
+  }
   /** Copies for diagnostics only; core iteration uses scalar pairs. */
   runs(): Array<{ offset: number; length: number }> {
     return Array.from({ length: this.#count }, (_, i) => ({

@@ -1,4 +1,8 @@
-import { identifierSource, rememberIdentifierSource } from "./identifier-sources.js";
+import {
+  copyIdentifierSource,
+  identifierSource,
+  rememberIdentifierSource,
+} from "./identifier-sources.js";
 import {
   copyJsonCall,
   jsonCallSource,
@@ -1264,7 +1268,7 @@ function optimizeBlock(
   extractJoinKeys(block, nextCorrelationAlias.resolvedNames);
   normalizeBooleanPredicates(block);
   coalesceOrEqualityLists(block);
-  rewriteCalendarEqualities(block);
+  if (!declaredTypesActive()) rewriteCalendarEqualities(block);
   propagateJoinKeyConstants(block);
   if (declaredTypesActive() && block.predicates.length > 1) {
     block.predicates = promoteConstantErrorPredicates(block.predicates);
@@ -2221,6 +2225,13 @@ function rewriteCalendarEqualities(block: CompiledQuery): void {
   block.predicates = rewritten;
 }
 
+/** Constructs a UTC midnight Date without JS `Date.UTC`'s 0..99 -> 1900..1999 year mapping. */
+function utcDate(year: number, month: number, day: number): Date {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, day);
+  return date;
+}
+
 function calendarRange(
   call: Extract<Expression, { kind: "call" }>,
   literal: Extract<Expression, { kind: "literal" }>,
@@ -2257,8 +2268,8 @@ function calendarRange(
     if (!Number.isInteger(year) || year < 1 || year > 9999) return "never";
     return {
       column,
-      start: new Date(Date.UTC(year, 0, 1)),
-      end: new Date(Date.UTC(year + 1, 0, 1)),
+      start: utcDate(year, 0, 1),
+      end: utcDate(year + 1, 0, 1),
     };
   }
   return undefined;
@@ -2282,15 +2293,15 @@ function addCalendarUnit(start: Date, unit: string): Date {
   const day = start.getUTCDate();
   switch (unit) {
     case "year":
-      return new Date(Date.UTC(year + 1, 0, 1));
+      return utcDate(year + 1, 0, 1);
     case "quarter":
-      return new Date(Date.UTC(year, month + 3, 1));
+      return utcDate(year, month + 3, 1);
     case "month":
-      return new Date(Date.UTC(year, month + 1, 1));
+      return utcDate(year, month + 1, 1);
     case "week":
       return new Date(start.getTime() + 7 * 86_400_000);
     case "day":
-      return new Date(Date.UTC(year, month, day + 1));
+      return utcDate(year, month, day + 1);
     case "hour":
       return new Date(start.getTime() + 3_600_000);
     case "minute":
@@ -2298,6 +2309,41 @@ function addCalendarUnit(start: Date, unit: string): Date {
     default:
       return new Date(start.getTime() + 1000);
   }
+}
+
+function columnPartsOf(column: Extract<Expression, { kind: "column" }>): {
+  readonly parts: readonly string[];
+  readonly quoted: readonly boolean[];
+} {
+  const src = identifierSource(column);
+  if (src !== undefined) return src;
+  const parts = column.reference.split(".");
+  return { parts, quoted: parts.map(() => false) };
+}
+
+function sameColumnRef(
+  a: Extract<Expression, { kind: "column" }>,
+  b: Extract<Expression, { kind: "column" }>,
+): boolean {
+  if (a.reference !== b.reference) return false;
+  const pa = columnPartsOf(a);
+  const pb = columnPartsOf(b);
+  if (pa.parts.length !== pb.parts.length) return false;
+  for (let i = 0; i < pa.parts.length; i += 1) {
+    if (pa.parts[i] !== pb.parts[i] || pa.quoted[i] !== pb.quoted[i]) return false;
+  }
+  return true;
+}
+
+function cloneColumnWithSource(
+  column: Extract<Expression, { kind: "column" }>,
+): Extract<Expression, { kind: "column" }> {
+  const copy: Extract<Expression, { kind: "column" }> = {
+    kind: "column",
+    reference: column.reference,
+  };
+  copyIdentifierSource(column, copy);
+  return copy;
 }
 
 /**
@@ -2311,49 +2357,58 @@ function addCalendarUnit(start: Date, unit: string): Date {
  */
 function propagateJoinKeyConstants(block: CompiledQuery): void {
   const earlier = new Set([block.base.alias]);
-  const pairs: Array<{ inner: string; outer: string; toInner: boolean; toOuter: boolean }> = [];
+  const pairs: Array<{
+    inner: Extract<Expression, { kind: "column" }>;
+    outer: Extract<Expression, { kind: "column" }>;
+    toInner: boolean;
+    toOuter: boolean;
+  }> = [];
   // A LEFT join's key equal to a constant-pinned preserved key: a pruning hint, not a predicate.
-  const hinted: Array<{ inner: string; outer: string; join: JoinPlan }> = [];
+  const hinted: Array<{
+    inner: Extract<Expression, { kind: "column" }>;
+    outer: Extract<Expression, { kind: "column" }>;
+    join: JoinPlan;
+  }> = [];
   for (const join of block.joins) {
     const ownAlias = join.alias;
     if (
       join.on === undefined &&
-      join.kind === "left" &&
-      join.full !== true &&
-      join.left.kind === "column" &&
-      join.right.kind === "column"
-    ) {
-      const leftOwn = join.left.reference.startsWith(`${ownAlias}.`);
-      const rightOwn = join.right.reference.startsWith(`${ownAlias}.`);
-      if (leftOwn !== rightOwn) {
-        const inner = leftOwn ? join.left.reference : join.right.reference;
-        const outer = leftOwn ? join.right.reference : join.left.reference;
-        if (earlier.has(outer.slice(0, outer.indexOf(".")))) hinted.push({ inner, outer, join });
-      }
-    }
-    // Only joins that drop an unmatched outer row qualify: a mirrored predicate is applied to
-    // the join's output, where a LEFT or anti join's null-extended row would fail it.
-    if (
-      join.on === undefined &&
       join.left.kind === "column" &&
       join.right.kind === "column" &&
-      (join.kind === "inner" || join.kind === "semi")
+      ((join.kind === "left" && join.full !== true) ||
+        join.kind === "inner" ||
+        join.kind === "semi")
     ) {
-      const leftOwn = join.left.reference.startsWith(`${ownAlias}.`);
-      const rightOwn = join.right.reference.startsWith(`${ownAlias}.`);
+      const leftParts = columnPartsOf(join.left).parts;
+      const rightParts = columnPartsOf(join.right).parts;
+      const leftOwn = leftParts.length === 2 && leftParts[0] === ownAlias;
+      const rightOwn = rightParts.length === 2 && rightParts[0] === ownAlias;
       if (leftOwn !== rightOwn) {
-        const inner = leftOwn ? join.left.reference : join.right.reference;
-        const outer = leftOwn ? join.right.reference : join.left.reference;
-        const outerAlias = outer.slice(0, outer.indexOf("."));
-        // Both directions hold: the key values are equal on every surviving row, and a row
-        // without a match on either side is dropped anyway.
-        if (earlier.has(outerAlias)) pairs.push({ inner, outer, toInner: true, toOuter: true });
+        const inner = leftOwn ? join.left : join.right;
+        const outer = leftOwn ? join.right : join.left;
+        const outerParts = leftOwn ? rightParts : leftParts;
+        const outerAlias = outerParts.length === 2 ? outerParts[0] : undefined;
+        if (outerAlias !== undefined && earlier.has(outerAlias)) {
+          if (join.kind === "left") {
+            hinted.push({ inner, outer, join });
+          } else {
+            // Both directions hold: the key values are equal on every surviving row, and a row
+            // without a match on either side is dropped anyway.
+            pairs.push({ inner, outer, toInner: true, toOuter: true });
+          }
+        }
       }
     }
     earlier.add(ownAlias);
   }
   if (pairs.length === 0 && hinted.length === 0) return;
-  const signature = (predicate: Predicate): string => encodeQueryIdentity(predicate);
+  const columnKey = (expr: Expression): string => {
+    if (expr.kind !== "column") return "";
+    const { parts, quoted } = columnPartsOf(expr);
+    return JSON.stringify([parts, quoted]);
+  };
+  const signature = (predicate: Predicate): string =>
+    `${encodeQueryIdentity(predicate)}\u0001${columnKey(predicate.left)}\u0001${columnKey(predicate.right)}`;
   const present = new Set(block.predicates.map(signature));
   const implied: Predicate[] = [];
   const constantSide = (predicate: Predicate): "left" | "right" | undefined => {
@@ -2376,13 +2431,13 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
     if (column.kind !== "column") continue;
     for (const pair of pairs) {
       const target =
-        column.reference === pair.outer && pair.toInner
+        sameColumnRef(column, pair.outer) && pair.toInner
           ? pair.inner
-          : column.reference === pair.inner && pair.toOuter
+          : sameColumnRef(column, pair.inner) && pair.toOuter
             ? pair.outer
             : undefined;
       if (target === undefined) continue;
-      const replacement: Expression = { kind: "column", reference: target };
+      const replacement: Expression = cloneColumnWithSource(target);
       const mirrored: Predicate =
         side === "right"
           ? { ...predicate, left: replacement, right: clonePlanTree(predicate.right) }
@@ -2393,8 +2448,8 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
       implied.push(mirrored);
     }
     for (const hint of hinted) {
-      if (column.reference !== hint.outer) continue;
-      const replacement: Expression = { kind: "column", reference: hint.inner };
+      if (!sameColumnRef(column, hint.outer)) continue;
+      const replacement: Expression = cloneColumnWithSource(hint.inner);
       (hint.join.inputHints ??= []).push(
         side === "right"
           ? { ...predicate, left: replacement, right: clonePlanTree(predicate.right) }
@@ -2753,7 +2808,9 @@ function normalizeBooleanPredicates(block: CompiledQuery): void {
 /** The column reference an `=` leaf tests, with the value it is compared against. */
 function orEqualityLeaf(
   expression: Expression,
-): { reference: string; value: Expression; reversed: boolean } | undefined {
+):
+  | { column: Extract<Expression, { kind: "column" }>; value: Expression; reversed: boolean }
+  | undefined {
   if (expression.kind !== "condition" || expression.operator !== "=") return undefined;
   // Only literals and placeholders become list members: they are side-effect free and stay
   // valid when the list binds later. Anything else keeps its own evaluation order.
@@ -2761,10 +2818,10 @@ function orEqualityLeaf(
     candidate.kind === "literal" || candidate.kind === "parameter";
   const { left, right } = expression;
   if (left.kind === "column" && isValue(right)) {
-    return { reference: left.reference, value: right, reversed: false };
+    return { column: left, value: right, reversed: false };
   }
   if (right.kind === "column" && isValue(left)) {
-    return { reference: right.reference, value: left, reversed: true };
+    return { column: right, value: left, reversed: true };
   }
   return undefined;
 }
@@ -2774,11 +2831,15 @@ function orEqualityLeaf(
  * branch is something else -- a mixed disjunction keeps its original shape rather than being
  * split into a partial rewrite that would still leave an OR behind.
  */
-function sameColumnOrEqualities(
-  expression: Expression,
-): { reference: string; values: Expression[]; mixedOrientation: boolean } | undefined {
+function sameColumnOrEqualities(expression: Expression):
+  | {
+      column: Extract<Expression, { kind: "column" }>;
+      values: Expression[];
+      mixedOrientation: boolean;
+    }
+  | undefined {
   const values: Expression[] = [];
-  let reference: string | undefined;
+  let column: Extract<Expression, { kind: "column" }> | undefined;
   const orientations = new Set<boolean>();
   const visit = (node: Expression): boolean => {
     if (node.kind === "logical" && node.operator === "or") {
@@ -2786,15 +2847,15 @@ function sameColumnOrEqualities(
     }
     const leaf = orEqualityLeaf(node);
     if (leaf === undefined) return false;
-    reference ??= leaf.reference;
-    if (leaf.reference !== reference) return false;
+    column ??= leaf.column;
+    if (!sameColumnRef(leaf.column, column)) return false;
     if (!isConstantNull(leaf.value)) orientations.add(leaf.reversed);
     values.push(leaf.value);
     return true;
   };
   if (!visit(expression)) return undefined;
-  if (reference === undefined || values.length < 2) return undefined;
-  return { reference, values, mixedOrientation: orientations.size > 1 };
+  if (column === undefined || values.length < 2) return undefined;
+  return { column, values, mixedOrientation: orientations.size > 1 };
 }
 
 function coalesceOrEqualityLists(block: CompiledQuery): void {
@@ -2807,7 +2868,7 @@ function coalesceOrEqualityLists(block: CompiledQuery): void {
     const list: Expression = { kind: "list", items: coalesced.values };
     rememberRewrite(coalesced.mixedOrientation ? 8 : 6, list);
     return {
-      left: { kind: "column", reference: coalesced.reference },
+      left: cloneColumnWithSource(coalesced.column),
       operator: "IN",
       right: list,
     } satisfies Predicate;
@@ -2871,12 +2932,19 @@ function splitAndConditionToPredicates(expression: Expression): Predicate[] {
   return [{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: true } }];
 }
 
+const EXTRA_VOLATILE_OR_SEQUENCE_NAMES: ReadonlySet<string> = new Set([
+  "NEXTVAL",
+  "CURRVAL",
+  "SETVAL",
+  "LASTVAL",
+  "CLOCK_TIMESTAMP",
+]);
+
 function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
   if (
     expression.kind === "call" &&
     (volatileScalarFunctionNames.has(expression.name) ||
-      expression.name === "NEXTVAL" ||
-      expression.name === "CURRVAL")
+      EXTRA_VOLATILE_OR_SEQUENCE_NAMES.has(expression.name))
   ) {
     return true;
   }
@@ -10019,9 +10087,18 @@ function truncateCalendarDate(unit: string, value: Date): Date {
 // --- Predicate pushdown into derived sources ----------------------------------------------------
 
 function pushPredicatesIntoDerived(block: CompiledQuery): void {
-  // A left join's null-extended rows must still meet the outer WHERE, so only the base source
-  // and inner-join sources accept pushed predicates.
-  const sources = [block.base, ...block.joins.filter((join) => join.kind === "inner")];
+  // A left join's null-extended rows must still meet the outer WHERE, and a FULL OUTER JOIN
+  // null-extends BOTH sides, so nothing before or at the last FULL OUTER JOIN may accept pushed
+  // predicates. Only base (when there is no FULL join) and inner joins strictly after `lastFull`
+  // qualify.
+  const lastFull = block.joins.reduce(
+    (last, join, index) => (join.full === true ? index : last),
+    -1,
+  );
+  const sources: TableSource[] = [
+    ...(lastFull === -1 ? [block.base] : []),
+    ...block.joins.filter((join, index) => join.kind === "inner" && index > lastFull),
+  ];
   const singleSource = block.joins.length === 0;
   const remaining: Predicate[] = [];
   const pushMemo = declaredTypesActive() ? createConstEvalMemo() : undefined;
@@ -10056,11 +10133,24 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
   block.predicates = remaining;
 }
 
+function expressionHasWindow(expression: Expression): boolean {
+  if (expression.kind === "window") return true;
+  return someChildExpression(expression, expressionHasWindow);
+}
+
 function pushdownTarget(
   predicate: Predicate,
   sources: readonly TableSource[],
   singleSource: boolean,
 ): { derived: CompiledQuery; rewritten: Predicate } | undefined {
+  // Never push predicates containing volatile or sequence calls (they would evaluate per inner
+  // row or before outer filters/joins rather than once per surviving derived output row).
+  if (
+    expressionHasVolatileOrSequenceCall(predicate.left) ||
+    expressionHasVolatileOrSequenceCall(predicate.right)
+  ) {
+    return undefined;
+  }
   for (const source of sources) {
     const derived = source.derived;
     // A filter pushed below LIMIT or OFFSET — literal or placeholder — would change which rows
@@ -10076,6 +10166,26 @@ function pushdownTarget(
       derivedKind === "correlation-probe-filter"
     )
       continue;
+    // Never push into a block with window functions: filtering input rows changes partitions and
+    // window frames.
+    if (
+      derived.base.windowed !== undefined ||
+      derived.joins.some((join) => join.windowed !== undefined) ||
+      derived.select.some((item) => expressionHasWindow(item.expression)) ||
+      derived.orderBy.some((item) => expressionHasWindow(item.expression))
+    ) {
+      continue;
+    }
+    // An ungrouped aggregate / HAVING block always emits 0 or 1 summary row; filtering its input
+    // rows before aggregation changes the aggregate value rather than filtering the summary row.
+    if (
+      derived.groupBy.length === 0 &&
+      (derived.having.length > 0 ||
+        derived.select.some((item) => containsAggregateOrWindow(item.expression)) ||
+        derived.orderBy.some((item) => containsAggregateOrWindow(item.expression)))
+    ) {
+      continue;
+    }
     const left = rewriteForInner(predicate.left, source, derived, singleSource);
     if (left === undefined) continue;
     const right = rewriteForInner(predicate.right, source, derived, singleSource);
@@ -10100,6 +10210,7 @@ function rewriteForInner(
   derived: CompiledQuery,
   singleSource: boolean,
 ): Expression | undefined {
+  if (expressionHasVolatileOrSequenceCall(expression)) return undefined;
   if (expression.kind === "literal") return expression;
   if (expression.kind === "subquery") {
     return blockNeedsCatalogDeferral(expression.block) || blockReferencesOutside(expression.block)
@@ -10120,6 +10231,9 @@ function rewriteForInner(
     const item = matches.length === 1 ? matches[0] : undefined;
     if (item === undefined || item.expression.kind === "wildcard") return undefined;
     if (containsAggregateOrWindow(item.expression)) return undefined;
+    // Substituting a volatile/sequence select item into WHERE would evaluate it twice (once in
+    // WHERE and once in SELECT) and advance sequences or produce inconsistent values.
+    if (expressionHasVolatileOrSequenceCall(item.expression)) return undefined;
     if (derived.groupBy.length > 0) {
       const signature = encodeQueryIdentity(item.expression);
       if (!derived.groupBy.some((group) => encodeQueryIdentity(group) === signature)) {
@@ -10232,13 +10346,18 @@ function containsAggregateOrWindow(expression: Expression): boolean {
 
 // --- Projection pruning into derived sources ----------------------------------------------------
 
-function pruneDerivedProjections(block: CompiledQuery): void {
+function pruneDerivedProjections(block: CompiledQuery, columnRefsOnly = false): void {
   const sources = [block.base, ...block.joins];
   const singleSource = sources.length === 1;
   if (block.select.some((item) => item.expression.kind === "wildcard")) return;
+  // NATURAL JOIN resolves shared column names across participating sources at bind time; pruning
+  // unreferenced outputs from any derived source can drop join keys and silently change results.
+  if (block.joins.some((join) => join.natural === true)) return;
   for (const source of sources) {
     const derived = source.derived;
     if (derived === undefined) continue;
+    // Positional column aliases map 1:1 with derived.select before alias expansion; never shift them.
+    if (source.columnAliases !== undefined) continue;
     // Grouped or aggregate-bearing blocks define semantics through their select list (DISTINCT
     // desugars into grouping), so only plain projection/filter blocks prune.
     if (derived.groupBy.length > 0) continue;
@@ -10267,8 +10386,11 @@ function pruneDerivedProjections(block: CompiledQuery): void {
     }
     // An ORDER BY column can name either a select alias or the projected source column
     // itself (`SELECT b AS y ... ORDER BY b`), so both spellings pin the item.
+    // Never prune items with volatile or sequence calls (they have observable side effects).
     const kept = derived.select.filter(
       (item) =>
+        (columnRefsOnly && item.expression.kind !== "column") ||
+        expressionHasVolatileOrSequenceCall(item.expression) ||
         referenced.has(item.alias) ||
         referenced.has(derivedOutputLabel(item.alias)) ||
         orderReferences.has(item.alias) ||
@@ -10311,9 +10433,9 @@ function referencedOutputAliases(
       }
       const field = rowFieldSource(expression);
       if (field?.qualifier === source.alias) {
-        const name = source.derived?.select[field.ordinal]?.alias;
-        if (name === undefined) state.provable = false;
-        else referenced.add(name);
+        // Ordinal-indexed view/row wrappers reference derived.select by position, so pruning
+        // earlier items would shift ordinals.
+        state.provable = false;
         return;
       }
       const idSrc = identifierSource(expression);
@@ -10368,9 +10490,19 @@ function referencedOutputAliases(
     visit(predicate.right);
   }
   for (const join of block.joins) {
+    if (join.natural === true) return undefined;
     visit(join.left);
     visit(join.right);
     if (join.on !== undefined) visit(join.on);
+    if (join.using !== undefined) {
+      for (const name of join.using) referenced.add(name);
+    }
+    if (join.inputHints !== undefined) {
+      for (const hint of join.inputHints) {
+        visit(hint.left);
+        visit(hint.right);
+      }
+    }
   }
   for (const order of block.orderBy) {
     // An ORDER BY reference may name an output alias of the outer block rather than a source
@@ -10393,6 +10525,9 @@ function combineDerivedLimit(block: CompiledQuery): void {
     block.having.length > 0 ||
     block.orderBy.length > 0 ||
     block.limit === undefined ||
+    block.distinctWildcard === true ||
+    block.pendingSelectShape?.distinct === true ||
+    block.select.some((item) => containsAggregateOrWindow(item.expression)) ||
     // An OFFSET at either level changes which rows survive, so the limits cannot merge; a
     // placeholder limit or offset is unknown until binding, so those blocks keep their own.
     block.offset !== undefined ||
@@ -10404,6 +10539,28 @@ function combineDerivedLimit(block: CompiledQuery): void {
     return;
   }
   derived.limit = Math.min(derived.limit ?? Number.MAX_SAFE_INTEGER, block.limit);
+}
+
+/**
+ * Re-runs derived-table predicate pushdown, projection pruning, LIMIT combining, and join-key
+ * constant propagation after view expansion and wildcard binding have materialized derived
+ * sources and explicit select lists. Walks top-down so outer predicates, pruned projections,
+ * and limits cascade through nested views and subqueries.
+ */
+export function optimizeDerivedAfterBinding(block: CompiledQuery): void {
+  propagateJoinKeyConstants(block);
+  pushPredicatesIntoDerived(block);
+  pruneDerivedProjections(block, true);
+  combineDerivedLimit(block);
+  forEachNestedBlock(block, optimizeDerivedAfterBinding);
+  const visit = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      optimizeDerivedAfterBinding(expression.block);
+      return;
+    }
+    forEachChildExpression(expression, visit);
+  };
+  forEachBlockExpression(block, visit);
 }
 
 // --- Plan rendering -----------------------------------------------------------------------------

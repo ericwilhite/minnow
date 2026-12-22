@@ -60,7 +60,7 @@ export async function validateSnapshotValue(
       {
         take: (bytes) => account.take(bytes),
         free: (bytes) => account.free(bytes),
-        pace: () => snapshotPace(column.work),
+        pace: () => snapshotPace(column.work) ?? Promise.resolve(),
       },
       (part) => {
         if (decoder !== null) consumeText(decoder.decode(part, { stream: true }));

@@ -7,6 +7,7 @@ import type { RowLocking, CompiledQuery } from "../../plan/model.js";
 import { mint } from "../../engine/minted-names.js";
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
+import { columnsRead } from "../ir/columns-read.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -488,10 +489,7 @@ function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarE
 
 /** Every column index `expr` reads, added to `into`. */
 export function columnsIn(expr: ScalarExpr, into = new Set<number>()): Set<number> {
-  mapColumns(expr, (index) => {
-    into.add(index);
-    return index;
-  });
+  columnsRead([expr], into);
   return into;
 }
 

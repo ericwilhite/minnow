@@ -303,3 +303,123 @@ it("closes canonical streams on non-finite JSON encoding errors", async () => {
     expect(closed).toBe(1);
   }
 });
+it("opens the cursor on the first read, never for an unread stream", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await db.execute("CREATE TABLE lazy_t (id INT PRIMARY KEY)");
+    await db.execute("INSERT INTO lazy_t VALUES (1)");
+    let opened = 0;
+    const source: QueryCursorSource = {
+      cursor: (...args: Parameters<typeof db.cursor>) => {
+        opened++;
+        return db.cursor(...args);
+      },
+    };
+    const unread = streamCsv(source, "SELECT id FROM lazy_t");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(opened).toBe(0);
+    await unread.cancel();
+    expect(opened).toBe(0);
+    expect(await text(streamNdjson(source, "SELECT id FROM lazy_t"))).toBe('{"id":1}\n');
+    expect(opened).toBe(1);
+  } finally {
+    await db.close();
+  }
+});
+
+it("enforces AbortSignal before opening a cursor and mid-stream without delivering buffered frames", async () => {
+  const preAborted = new AbortController();
+  const preReason = new Error("pre-aborted export");
+  preAborted.abort(preReason);
+  const unopenedSource: QueryCursorSource = {
+    cursor: vi.fn(() => {
+      throw new Error("cursor must not open when signal is already aborted");
+    }),
+  };
+  await expect(
+    text(streamCsv(unopenedSource, "SELECT 1", { signal: preAborted.signal })),
+  ).rejects.toBe(preReason);
+  await expect(
+    text(streamNdjson(unopenedSource, "SELECT 1", { signal: preAborted.signal })),
+  ).rejects.toBe(preReason);
+  expect(unopenedSource.cursor).not.toHaveBeenCalled();
+
+  const makeFrame = <TRow>(id: number) =>
+    decodeResult<TRow>({
+      columns: [
+        {
+          name: "id",
+          type: { kind: "int32", bits: 32 },
+          sqlType: "integer",
+          nullable: false,
+          render: null,
+        },
+      ],
+      frames: [
+        {
+          sequence: 0,
+          rowCount: 1,
+          dictionaries: [],
+          columns: [
+            {
+              form: "flat",
+              length: 1,
+              validity: null,
+              data: { layout: "i32", values: Int32Array.of(id) },
+            },
+          ],
+        },
+      ],
+      summary: {
+        command: "SELECT",
+        rowCount: null,
+        counts: null,
+        lsn: null,
+        replayed: false,
+        closedEarly: false,
+        transaction: "idle",
+        catalogVersion: 1,
+      },
+    });
+
+  // Mid-stream abort must stop immediately and close the cursor even when buffered frames remain.
+  for (const mode of ["csv", "ndjson"] as const) {
+    const controller = new AbortController();
+    const stopReason = new Error(`stop ${mode} mid-stream`);
+    let closed = 0;
+    let nextCalls = 0;
+    const bufferedSource: QueryCursorSource = {
+      cursor<TRow>() {
+        const firstFrame = makeFrame<TRow>(1);
+        const frames = [firstFrame, makeFrame<TRow>(2), makeFrame<TRow>(3)];
+        let index = 0;
+        return {
+          columns: Promise.resolve(firstFrame.columns),
+          async next() {
+            nextCalls += 1;
+            const frame = frames[index++];
+            if (frame === undefined) return { done: true as const, value: undefined };
+            return { done: false as const, value: frame };
+          },
+          async close() {
+            closed += 1;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      },
+    };
+    const readable =
+      mode === "csv"
+        ? streamCsv(bufferedSource, "SELECT id", { signal: controller.signal })
+        : streamNdjson(bufferedSource, "SELECT id", { signal: controller.signal });
+    const reader = readable.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    controller.abort(stopReason);
+    await expect(reader.read()).rejects.toBe(stopReason);
+    expect(closed).toBe(1);
+    expect(nextCalls).toBe(mode === "csv" ? 0 : 1);
+  }
+});

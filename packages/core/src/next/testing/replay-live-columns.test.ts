@@ -72,8 +72,8 @@ it("charges a replayed step's live text columns one after another", async () => 
     watch.opened();
     const steps = watch.steps.filter((s) => !s.read && s.exact > 1 << 20);
     // The commit's decoded columns' hold, then its rows' step into the live chunk (four text
-    // arenas of 8 MiB, the last value by value).
-    expect(steps.at(-1)?.used).toBeGreaterThan(32 * 2 ** 20);
+    // arenas of 8 MiB = 32 MiB; bulk flat validity append avoids the extra replaced-half peak).
+    expect(steps.at(-1)?.used).toBeGreaterThanOrEqual(32 * 2 ** 20);
     for (const s of steps) {
       expect(s.used, "within its exact charge").toBeLessThanOrEqual(s.exact);
       expect(s.exact, "the step law on crash replay").toBeLessThanOrEqual(s.used + 64 * 1024);

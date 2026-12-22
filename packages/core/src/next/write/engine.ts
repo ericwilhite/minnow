@@ -92,6 +92,10 @@ export type EngineInput = OpenWritePathInput & {
       /** Level-0 runs of one index at which writers wait for merges (default 3 × fan-in). */
       readonly stallRuns?: number;
     };
+    /**
+     * Row-group compaction policy (compact.ts): defaults to `merges.mode ?? "auto"`.
+     */
+    readonly compaction?: Partial<CompactionPolicy>;
     /** Tests: awaited by a flush after it wrote its groups, before it takes the publish lock. */
     readonly beforeFlushPublish?: () => Promise<void>;
     /** Tests: pause around root catalog-cut selection at an existing asynchronous boundary. */
@@ -156,6 +160,8 @@ import {
   type ColumnSummary,
   type CommitReceipt,
   type CommitRequest,
+  type CompactOptions,
+  type CompactReport,
   type CorruptIndexReport,
   type Durability,
   type ExtentDeltaResult,
@@ -343,6 +349,20 @@ import {
   type MergePlan,
   type MergePolicy,
 } from "./merge.js";
+import {
+  compactGroupBatch,
+  DEFAULT_COMPACTION_POLICY,
+  groupMaxExtentEnd,
+  groupMaxExtentLength,
+  groupStoredBytes,
+  MAX_DEAD_DROPS_PER_PASS,
+  measureSliceBytes,
+  planGroupCompaction,
+  relocateFtsCheckpoint,
+  relocateTailGroup,
+  type CompactionPolicy,
+  type GroupCompactionPlan,
+} from "./compact.js";
 import { taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
@@ -351,6 +371,7 @@ import { MarkTable } from "./mark-table.js";
 import {
   GroupDeletes,
   groupDeletions,
+  groupHasDeletesAfter,
   ReaderRegistry,
   StalePinFigureError,
   ViewPinSpace,
@@ -570,8 +591,9 @@ function hasDeltaEntries(memtable: Memtable): boolean {
 function maxSeq(memtable: Memtable, rows: number): number {
   // The smallest bound that shows every row, from the marks (at most MAX_LSN: committed rows).
   let max = Math.min(memtable.seqCovering(rows), MAX_LSN);
-  for (const delta of memtable.deltas.values())
-    for (let entry = 0; entry < delta.entryCount; entry++) max = Math.max(max, delta.seq(entry));
+  for (const delta of memtable.deltas.values()) {
+    if (delta.entryCount > 0) max = Math.max(max, delta.maxSeq());
+  }
   return max;
 }
 
@@ -631,8 +653,9 @@ function minSeq(memtable: Memtable): number {
   // The bound that shows its first row, from the marks (a pending seq when it holds only
   // pending rows; Infinity when none is marked).
   let min = memtable.rowCount > 0 ? memtable.seqCovering(1) : Infinity;
-  for (const delta of memtable.deltas.values())
-    for (let entry = 0; entry < delta.entryCount; entry++) min = Math.min(min, delta.seq(entry));
+  for (const delta of memtable.deltas.values()) {
+    if (delta.entryCount > 0) min = Math.min(min, delta.minSeq());
+  }
   return min;
 }
 
@@ -949,6 +972,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #mergePolicy: MergePolicy;
   readonly #mergeMode: "auto" | "manual" | "off";
   readonly #stallRuns: number;
+  readonly #compactionPolicy: CompactionPolicy;
+  #compacting = false;
+  #compactionRunning: Promise<void> | null = null;
+  #compactionTimer: ReturnType<typeof setTimeout> | null = null;
+  #compactionConsecutiveFailures = 0;
+  readonly #compactionNoOpGroups = new WeakSet<GroupDirectory>();
+  readonly #compactionNoOpFtsGroups = new WeakSet<GroupDirectory>();
+  readonly #fullCompactionNoOpGroups = new WeakSet<GroupDirectory>();
+  #tailRelocateNoOp: {
+    readonly root: ManifestRoot;
+    readonly freeBytes: number;
+    readonly tableName: string | undefined;
+  } | null = null;
   readonly #beforeFlushPublish: (() => Promise<void>) | null;
   readonly #rootSelectionBoundary:
     ((phase: "before" | "after", kind: PublicationKind) => Promise<void>) | null;
@@ -1074,6 +1110,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
     rowlessRuns: 0,
     /** No-change roots published on an idle database to free waiting space (R10). */
     idlePublishes: 0,
+    /** Dead row groups (`liveRowCount === 0`) dropped and retired automatically. */
+    groupsDropped: 0,
+    /** Row-group compaction passes completed. */
+    compactions: 0,
+    /** Old groups rewritten by row-group compaction. */
+    groupsCompacted: 0,
+    /** Dense groups written by row-group compaction. */
+    groupsCreatedByCompaction: 0,
+    /** Total bytes written by row-group compaction and tail relocation. */
+    compactionBytes: 0,
+    /** High-offset extents relocated to low free holes (OPFS file shrinking). */
+    tailRelocations: 0,
+    /** Background compaction failures that did not fail the write path, and the last error. */
+    compactionFailures: 0,
+    lastCompactionFailure: null as string | null,
     mergeMs: 0,
     mergesByLevel: [] as number[],
   };
@@ -1181,6 +1232,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#mergePolicy = { ...DEFAULT_MERGE_POLICY, ...merges };
     this.#mergeMode = merges?.mode ?? "auto";
     this.#stallRuns = merges?.stallRuns ?? 3 * this.#mergePolicy.fanIn;
+    const compaction = input.tuning?.compaction;
+    this.#compactionPolicy = {
+      ...DEFAULT_COMPACTION_POLICY,
+      mode: merges?.mode ?? "auto",
+      ...compaction,
+    };
     this.#beforeFlushPublish = input.tuning?.beforeFlushPublish ?? null;
     this.#rootSelectionBoundary = input.tuning?.rootSelectionBoundary ?? null;
     this.#logRecycleBytes = input.tuning?.logRecycleBytes ?? LOG_RECYCLE_BYTES;
@@ -2249,7 +2306,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // The index's key delta, and its memtable when one opens; publishing it pins the state. A
     // step charged both (#70 round 7: charged 0, beside a queued admission the new memtable's
     // key delta was refused untyped, MemtableMemoryError).
-    const memtable = await this.#replayStep(this.#indexDeltaBytes(tableId, indexId), () =>
+    const { memtable } = await this.#replayStep(this.#indexDeltaBytes(tableId, indexId), () =>
       this.addIndexDelta(tableId, indexId),
     );
     const def = this.#catalog.table(tableId);
@@ -4840,10 +4897,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** The flush writing each table now, if any (a drop releases the table's memory after it). */
   readonly #flushing = new Map<TableState, Promise<void>>();
 
-  addIndexDelta(tableId: number, indexId: number): Memtable {
-    const { memtable } = this.liveMemtable(tableId);
-    if (!memtable.deltas.has(indexId)) memtable.addDelta(indexId);
-    return memtable;
+  addIndexDelta(
+    tableId: number,
+    indexId: number,
+  ): { memtable: Memtable; created: boolean; frozen: Memtable | null } {
+    const result = this.liveMemtable(tableId);
+    if (!result.memtable.deltas.has(indexId)) result.memtable.addDelta(indexId);
+    return result;
   }
 
   /**
@@ -4936,10 +4996,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       seen.add(object);
       bytes += charge;
     };
+    const currentRootPin = this.#rootPins.get(current.root)?.pin;
     for (const state of pinned) {
       const held = this.#statePins.get(state);
       if (held === undefined) continue;
-      count(held.pin, held.pin.bytes ?? 0);
+      const rootPin = this.#rootPins.get(state.root)?.pin;
+      if (rootPin !== undefined && rootPin !== currentRootPin) count(rootPin, rootPin.bytes ?? 0);
       const root = this.#roots.get(state.root);
       if (root !== undefined && state.root !== current.root) count(root, root.bytes);
       // A TRUNCATE's replaced views stay reachable through `replaced` (`linkedViews`).
@@ -5921,8 +5983,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#queue.length;
   }
 
+  #checkNotClosing(): void {
+    if (this.#drainingClose || this.#closed) throw new WritePathClosedError();
+  }
+
   async begin(options: BeginOptions = {}): Promise<TransactionImpl> {
-    if (this.#drainingClose) throw new WritePathClosedError();
+    this.#checkNotClosing();
     this.#check();
     // A new transaction holds nothing yet: past continuous writers, a waiting new admission may
     // close the turnstile (bounded fairness, GOVERNOR-WAIT-POLICY).
@@ -5933,9 +5999,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (gate !== null && gate !== undefined) await gate;
     await this.#takeSlot("writer", options.signal);
     try {
+      this.#checkNotClosing();
       this.#check();
       await this.#prepareMinimum(this.#catalog, options.signal, false, undefined, true);
       options.signal?.throwIfAborted();
+      this.#checkNotClosing();
       this.#check();
       // Backpressure: frozen memtables awaiting publication past their cap, or memtables across
       // every table past theirs, make writers wait (ruling 6). None of it needs the slot.
@@ -5943,15 +6011,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
       while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES) {
-        if (this.#nextFlushReady() === null && !this.#freezeBlockingTails()) {
-          // A freeze's state pin waits for its metadata (#freezeBuilds).
-          const froze = this.#metadataRetry(() => this.#freezeBuilds(), options.signal, true);
+        if (this.#nextFlushReady() === null) {
+          // A freeze's state pin waits for its metadata (#freezeBlockingTails / #freezeBuilds).
+          const froze = this.#metadataRetry(
+            () => this.#freezeBlockingTails() || this.#freezeBuilds(),
+            options.signal,
+            true,
+          );
           if (!(froze instanceof Promise ? await froze : froze)) break;
         }
         const before = this.#flushProgress();
         this.#scheduleFlush();
         await this.#flushes;
         await yieldTask();
+        this.#checkNotClosing();
         this.#check();
         if (this.#flushProgress() === before) break;
       }
@@ -5965,8 +6038,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#scheduleMerge();
         await this.#merges;
         await yieldTask();
+        this.#checkNotClosing();
         this.#check();
       }
+      this.#checkNotClosing();
+      this.#check();
     } catch (error) {
       this.#claimed = false;
       this.#reclaimable();
@@ -6047,6 +6123,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const idle = this.#queue.length === 0;
     this.#passSlot();
     this.shared.governor.writerTurnEnded?.(idle);
+    if (idle) this.#scheduleGroupCompaction();
   }
 
   /** Frees the slot and hands it to the next waiter, claimed for it in the same step. */
@@ -6111,31 +6188,72 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * Whether `state`'s committed live memtable shares an LSN boundary with its preceding frozen
+   * memtables, preventing `#nextFlush()` from flushing those frozen memtables on their own.
+   */
+  #isBlockingTail(state: TableState): boolean {
+    if (this.#catalog.table(state.tableId) === undefined || state.pendingTruncate !== null)
+      return false;
+    const memtables = state.view.memtables;
+    const last = memtables[memtables.length - 1];
+    if (
+      last?.state !== "live" ||
+      (last.rowCount === 0 && !hasDeltaEntries(last)) ||
+      last.visibleRows(MAX_LSN) < last.rowCount ||
+      maxSeq(last, last.rowCount) > MAX_LSN
+    )
+      return false;
+    let frozenMax = 0;
+    let sawFrozen = false;
+    for (let k = 0; k < memtables.length - 1; k++) {
+      const m = need(memtables[k]);
+      if (!awaitsFlush(m)) return false;
+      if (m.visibleRows(MAX_LSN) < m.rowCount) return false;
+      const mMax = maxSeq(m, m.rowCount);
+      if (mMax > MAX_LSN) return false;
+      frozenMax = Math.max(frozenMax, mMax);
+      sawFrozen = true;
+    }
+    return sawFrozen && minSeq(last) <= frozenMax;
+  }
+
+  /** Whether any table has frozen memtables blocked solely by a committed straddling live tail. */
+  #hasBlockedFrozenTail(): boolean {
+    if (this.#holder !== null) return false;
+    for (const state of this.#tables.values()) {
+      if (this.#isBlockingTail(state)) return true;
+    }
+    return false;
+  }
+
+  /**
    * Freezes the live memtable of every table whose frozen memtables cannot flush because their
    * last commit continues into it (its rows are all committed). True when it froze one.
    */
   #freezeBlockingTails(): boolean {
-    let froze = false;
+    const targets: Array<{ readonly state: TableState; readonly last: Memtable }> = [];
     for (const state of this.#tables.values()) {
-      if (state.pendingTruncate !== null) continue; // flushes once its truncate is durable
-      const memtables = state.view.memtables;
-      const last = memtables[memtables.length - 1];
-      const previous = memtables[memtables.length - 2];
-      if (
-        last?.state !== "live" ||
-        previous === undefined ||
-        !awaitsFlush(previous) ||
-        last.rowCount === 0 ||
-        last.visibleRows(MAX_LSN) < last.rowCount ||
-        minSeq(last) > maxSeq(previous, previous.rowCount)
-      )
-        continue;
+      if (!this.#isBlockingTail(state)) continue;
+      targets.push({ state, last: need(state.view.memtables[state.view.memtables.length - 1]) });
+    }
+    if (targets.length === 0) return false;
+    const saved = targets.map(({ state }) => state.view);
+    for (const { state, last } of targets) {
       last.state = "frozen";
       last.measure();
-      this.#setView(state, { ...state.view });
-      froze = true;
+      this.#putView(state, { ...state.view });
     }
-    return froze;
+    try {
+      this.#publishState();
+    } catch (error) {
+      for (let i = 0; i < targets.length; i++) {
+        const entry = need(targets[i]);
+        entry.last.state = "live";
+        this.#putView(entry.state, need(saved[i]));
+      }
+      throw error;
+    }
+    return true;
   }
 
   #hasFrozen(): boolean {
@@ -6991,6 +7109,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .finally(() => {
         this.#commitRuns.delete(settled);
         this.#statementCommits.delete(settled);
+        if (this.#commitRuns.size === 0) this.#credits.dropCommitFunding();
         this.#nativeProgress();
         this.#reclaimable();
         this.#credits.notifyReclaimable();
@@ -7291,17 +7410,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
       rowCount += memtable.rowCount - memtable.deletions.size;
     const totals = this.#summaries.get(tableId);
     const columns = new Map(def.columns.map((column) => [column.id, column]));
+    const liveRows = Math.max(0, rowCount);
     return {
-      rowCount: Math.max(0, rowCount),
+      rowCount: liveRows,
       column: (columnId): ColumnSummary | null => {
         const column = columns.get(columnId);
         const total = totals?.get(columnId);
         if (column === undefined) return null;
         const fixed = fixedWidth(column.type);
-        if (total === undefined)
+        if (total === undefined || liveRows === 0)
           return { nullCount: 0, distinct: null, min: null, max: null, averageWidth: fixed ?? 16 };
         return {
-          nullCount: total.nullCount,
+          nullCount: Math.min(total.nullCount, liveRows),
           distinct: null,
           min: total.unbounded ? null : total.min,
           max: total.unbounded ? null : total.max,
@@ -7324,6 +7444,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
     this.#scheduleFlush();
     this.#scheduleMerge();
+    this.#scheduleGroupCompaction();
     if (this.#appender.end >= this.#logRecycleBytes) this.#maybeRecycle();
     if (this.#hasUnclaimedStaging()) this.#armIdlePublish();
   }
@@ -8310,7 +8431,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // the same multi-table recycle on top of queries. Read-only opens skip this so opening and
     // closing over a crash tail neither stalls close nor mutates the unrecycled log.
     const isHealthy = (): boolean => this.failure === null;
-    if (this.#wroteInSession && this.#holder === null && isHealthy() && this.#queue.length === 0) {
+    if (
+      this.#wroteInSession &&
+      this.#holder === null &&
+      !this.#claimed &&
+      isHealthy() &&
+      this.#queue.length === 0
+    ) {
       this.#drainingClose = true;
       if (this.#commitRuns.size > 0) await Promise.allSettled(this.#commitRuns);
       if (
@@ -8338,6 +8465,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ownedOrNone(this.#signal)?.removeEventListener("abort", this.#abortCommit);
     if (this.#idleTimer !== null) clearTimeout(this.#idleTimer);
     this.#idleTimer = null;
+    if (this.#compactionTimer !== null) clearTimeout(this.#compactionTimer);
+    this.#compactionTimer = null;
     // A sliced admission calculation retains its input state until cancellation settles.
     await Promise.allSettled(this.#minimumRuns);
     // Staging owns memtables until its writer has settled. Rollback may release them.
@@ -8347,6 +8476,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#holder?.rollback();
     for (const waiter of this.#queue.splice(0)) waiter.reject(new WritePathClosedError());
     await this.#recycling;
+    await this.#compactionRunning;
     await this.#flushes;
     await this.#stagingDrops;
     // A running merge stops at its next slice and aborts its writer.
@@ -8455,12 +8585,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   // ── Shared caches ────────────────────────────────────────────────────────────────────────
 
+  /**
+   * One space pin per live `ManifestRoot`, shared by every `WriteState` that references that root.
+   * Inside `space.publish()`, `RootPins.advance()` moves `space.generation` from `G` to `G + 1`
+   * before `publish()` returns; any concurrent `#publishState()` during that window still sees
+   * `this.#root === R_G` and MUST reuse `R_G`'s pin at generation `G` instead of pinning `G + 1`
+   * and letting ticket `G + 1` reclaim `R_G`'s retired extents (e.g. deletion bitmaps) while
+   * readers holding that `WriteState` are still scanning them.
+   */
+  readonly #rootPins = new Map<ManifestRoot, { pin: SpacePin; count: number }>();
   readonly #statePins = new Map<WriteState, { pin: SpacePin; count: number }>();
+
+  #pinRoot(root: ManifestRoot, label: string, budget: ByteBudget): SpacePin {
+    let held = this.#rootPins.get(root);
+    if (held === undefined) {
+      held = { pin: this.#space.pin(label, budget), count: 0 };
+      this.#rootPins.set(root, held);
+    }
+    held.count += 1;
+    let released = false;
+    const pinBytesValue = held.pin.bytes;
+    return {
+      label,
+      get generation() {
+        return held.pin.generation;
+      },
+      ...(pinBytesValue === undefined ? {} : { bytes: pinBytesValue }),
+      get released() {
+        return released;
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        held.count -= 1;
+        if (held.count > 0) return;
+        held.pin.release();
+        this.#rootPins.delete(root);
+      },
+    };
+  }
 
   #pinState(state: WriteState, label: string, budget: ByteBudget = this.#pinBudget): SpacePin {
     let held = this.#statePins.get(state);
     if (held === undefined) {
-      held = { pin: this.#space.pin(label, budget), count: 0 };
+      held = { pin: this.#pinRoot(state.root, label, budget), count: 0 };
       this.#statePins.set(state, held);
       this.#stateBytesVersion++;
       this.#retainState(state);
@@ -9053,6 +9221,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         readonly statistics: BlobRef | null;
         readonly statisticsCharge: number;
         readonly nextGroupId: number;
+        readonly droppedGroups: number;
       }> = [];
 
       for (const plan of plans) {
@@ -9179,17 +9348,35 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         // Fold deletions (≤ through) of older groups into their bitmaps: only groups with pending
         // deletions are visited (review B3-p2a-2 #5), and the first changed one bounds page reuse.
+        // In auto compaction mode, any durable group whose liveRowCount reaches 0 (with no
+        // deletions past `through`) is dropped from the directory and its extents retired at once.
         const before = view.groups;
-        const changes = new Map<number, GroupRef>();
+        const changes = new Map<number, GroupRef | null>();
         let firstChanged = before.count + newGroups.length;
+        let droppedGroups = 0;
+        const autoDropDead = this.#compactionPolicy.mode === "auto";
         const candidates = new Set<number>(view.groupDeletes.byGroup.keys());
         for (const groupId of view.groupSources.keys()) candidates.add(groupId);
+        if (autoDropDead) {
+          for (let at = 0; at < before.count; at++) {
+            if (before.liveRows(at) === 0) candidates.add(before.groupId(at));
+          }
+        }
         for (const groupId of [...candidates].sort((x, y) => x - y)) {
           const at = before.indexOfGroupId(groupId);
           if (at < 0) continue;
           const folded = groupDeletions(view, groupId, through);
-          if (folded.length === 0) continue;
           const group = before.get(at);
+          if (folded.length === 0 && group.liveRowCount > 0) continue;
+          const nextLive = group.liveRowCount - folded.length;
+          if (autoDropDead && nextLive <= 0 && !groupHasDeletesAfter(view, groupId, through)) {
+            await this.#collectGroupExtents(group, retired);
+            changes.set(at, null);
+            droppedGroups += 1;
+            firstChanged = Math.min(firstChanged, at);
+            continue;
+          }
+          if (folded.length === 0) continue;
           const old =
             group.deletions === null
               ? null
@@ -9206,7 +9393,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           changes.set(at, {
             ...group,
             deletions,
-            liveRowCount: group.liveRowCount - folded.length,
+            liveRowCount: nextLive,
           });
           firstChanged = Math.min(firstChanged, at);
         }
@@ -9225,19 +9412,31 @@ export class WritePathImpl implements WritePath, EngineHooks {
           retired,
         );
         // The table's planning totals with the new groups, stored with the root (`statistics`), so
-        // an open never reads group roots for them. Folded deletions do not change them (they
-        // cover stored rows).
-        const totals = cloneTotals(this.#summaries.get(state.tableId));
-        for (const entry of published.values()) addGroup(totals, entry.root);
+        // an open never reads group roots for them. When dead groups were dropped, recompute totals
+        // across surviving groups so dropped data no longer skews min/max/nullCount/averageWidth.
+        let totals: Map<number, Totals>;
+        if (groups.count === 0) {
+          totals = new Map();
+        } else if (droppedGroups > 0) {
+          const knownRoots = new Map<number, GroupRoot>();
+          for (const entry of published.values()) knownRoots.set(entry.group.groupId, entry.root);
+          totals = await this.#recomputeTableTotals(groups, knownRoots);
+        } else {
+          totals = cloneTotals(this.#summaries.get(state.tableId));
+          for (const entry of published.values()) addGroup(totals, entry.root);
+        }
         let statistics: BlobRef | null = state.root?.statistics ?? null;
         let statisticsCharge = 0;
-        if (newGroups.length > 0 || (statistics === null && groups.count > 0)) {
+        if (groups.count === 0) {
+          if (statistics !== null) retireOnce(retired, [statistics.extent]);
+          statistics = null;
+        } else if (newGroups.length > 0 || droppedGroups > 0 || statistics === null) {
           const bytes = encodeTableStatistics(tableStatistics(groups.count, totals));
           statisticsCharge = parseCharge(bytes.length);
           const old = statistics;
           statistics = need((await writer.write([bytes])).blobs[0]);
-          if (old !== null) retired.push(old.extent);
-        } else if (statistics !== null && state.root !== null)
+          if (old !== null) retireOnce(retired, [old.extent]);
+        } else if (state.root !== null)
           statisticsCharge = state.metadataBytes - pageIndexBytes(state.pages.length);
 
         encodedPlans.push({
@@ -9254,6 +9453,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           statistics,
           statisticsCharge,
           nextGroupId,
+          droppedGroups,
         });
       }
       // From here to the install, the root is built from the current state: a merge that
@@ -9431,6 +9631,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.flushes += 1;
       this.maintenance.flushBytes += writer.bytes;
       for (const { item } of builtItems) {
+        this.maintenance.groupsDropped += item.droppedGroups;
         for (const runs of [
           ...[...item.published.values()].map((entry) => entry.runs),
           ...item.rowless.values(),
@@ -9502,13 +9703,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         );
         for (const memtable of set) {
           const entry = item.published.get(memtable);
-          if (entry !== undefined)
+          if (entry !== undefined) {
             memtable.published = {
               group: entry.group,
               groupRoot: entry.root,
               runs: entry.runs,
               pin,
             };
+          }
           memtable.state = "published";
           memtable.release();
         }
@@ -9589,7 +9791,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (switchedRoot) this.#publicationSwitch?.("settled", "flush");
       }
     }
+    this.#compactionConsecutiveFailures = 0;
     this.#scheduleMerge();
+    this.#scheduleGroupCompaction();
   }
 
   // ── Staged large transactions (format/replay.ts "Large transactions") ─────────────────────
@@ -9819,6 +10023,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const outputs: RunSummary[] = [];
     let installed = false;
     let madeRoot: ManifestRoot | null = null;
+    let funding: PinFunding | null = null;
     try {
       for (const state of tables) {
         if (this.#tables.get(state.tableId) !== state) continue;
@@ -9980,12 +10185,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#chargeMetadata(charge);
       this.#roots.set(root, { refs: 1, bytes: charge });
       madeRoot = root;
+      funding = this.#fundPins("stage", [STATE_PIN]);
       await delta.publish(this.#space, bytes, writer, retired);
       this.#root = root;
       this.#pruneCatalogs(root.globalLsn);
       this.#adoptTableRoots(root);
       for (const install of installs) install();
       installed = true; // the memtables own the pins and residual deltas now
+      this.#publishState(funding.budget);
       for (const state of tables) {
         const staging = state.stagings.get(id);
         if (staging !== undefined) staging.rootSequence = root.sequence;
@@ -10007,6 +10214,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       throw error;
     } finally {
       try {
+        funding?.release();
         await delta.settle();
         if (madeRoot !== null) this.#releaseRoot(madeRoot);
         for (const output of outputs) output.release();
@@ -10399,16 +10607,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Arms one idle check `IDLE_FLUSH_MS` from now when retired space waits past its bound or
-   * unclaimed staging from recovery awaits cleanup; called when maintenance runs out of work
-   * and on idle reopen. Nothing is armed otherwise, so an idle database has no timer at all.
+   * Arms one idle check `IDLE_FLUSH_MS` from now when retired space waits past its bound,
+   * unclaimed staging from recovery awaits cleanup, or LSN-straddling frozen memtables wait on a
+   * committed live tail; called when maintenance runs out of work and on idle reopen. Nothing is
+   * armed otherwise, so an idle database has no timer at all.
    */
   #armIdlePublish(): void {
     if (this.#idleTimer !== null || this.#closed || this.failure !== null || this.#recovering)
       return;
-    if (!this.#needsIdlePublish()) return;
+    if (!this.#needsIdlePublish() && !this.#hasBlockedFrozenTail()) return;
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
+      // Decided before any metadata step: ending one retires the prepaid headroom, which is a
+      // waiting statement's while it holds the turn (`WriteCredits.retainedWhileOpen` counts it).
+      try {
+        if (!this.#idleDue()) return;
+      } catch (error) {
+        this.#failure ??= typedFailure(error);
+        return;
+      }
       // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
       const run = this.#metadataAsync(() => this.#idlePublish())
         .catch((error: unknown) => {
@@ -10430,6 +10647,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#slotBusy &&
       this.#queue.length === 0 &&
       this.#recycling === null &&
+      this.#compactionRunning === null &&
       !this.#merging &&
       this.#flushesWriting === 0 &&
       this.#nextFlushReady() === null &&
@@ -10438,18 +10656,34 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
   }
 
-  /** Publishes one no-change root when idle and garbage is over bound or unclaimed staging awaits cleanup (R10). */
-  async #idlePublish(): Promise<void> {
-    if (this.#closed || this.failure !== null || !this.#needsIdlePublish()) return;
-    // Busy (a writer, maintenance, unflushed commits, or a commit within the interval): look
-    // again after the interval. Once the publish is made, nothing is armed until garbage returns.
+  /**
+   * Whether an idle check has work it may do now. Busy (a writer, maintenance, unflushed commits,
+   * or a commit within the interval), it looks again after the interval. Once settled, nothing
+   * stays armed until new work arrives.
+   */
+  #idleDue(): boolean {
+    if (this.#closed || this.failure !== null) return false;
+    if (!this.#needsIdlePublish() && !this.#hasBlockedFrozenTail()) return false;
     if (
-      !this.#idle() ||
-      (this.#lastCommitAt > 0 && performance.now() - this.#lastCommitAt < IDLE_FLUSH_MS)
-    ) {
-      this.#armIdlePublish();
+      this.#idle() &&
+      (this.#lastCommitAt === 0 || performance.now() - this.#lastCommitAt >= IDLE_FLUSH_MS)
+    )
+      return true;
+    this.#armIdlePublish();
+    return false;
+  }
+
+  /**
+   * Freezes committed LSN-straddling tails blocking frozen memtables on idle, or publishes one
+   * no-change root when idle and garbage is over bound or unclaimed staging awaits cleanup (R10).
+   */
+  async #idlePublish(): Promise<void> {
+    if (!this.#idleDue()) return;
+    if (this.#hasBlockedFrozenTail() && this.#freezeBlockingTails()) {
+      this.#scheduleFlush();
       return;
     }
+    if (!this.#needsIdlePublish()) return;
     const hadUnclaimed = this.#hasUnclaimedStaging();
     // The lock may wait: closed, or garbage reclaimed by a publish meanwhile.
     if (
@@ -10457,7 +10691,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ) {
       this.maintenance.idlePublishes += 1;
       if (hadUnclaimed && this.#space.stats.waitingBytes > 0) this.#unclaimedReclaimPending = true;
-      if (this.#needsIdlePublish()) this.#armIdlePublish();
+      if (this.#needsIdlePublish() || this.#hasBlockedFrozenTail()) this.#armIdlePublish();
     }
   }
 
@@ -10855,7 +11089,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #scheduleMerge(): void {
-    if (this.#mergeMode === "auto") this.#runMerges();
+    if (this.#mergeMode === "auto" && !this.#compacting) this.#runMerges();
   }
 
   /** Runs merges until no level is in debt (any mode but `off`); resolves when they stop. */
@@ -11176,6 +11410,1777 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  // ── Row-group compaction & OPFS tail-extent relocation (compact.ts) ───────────────────────
+
+  async #waitBackgroundForCompact(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.#credits.governor.watchOutsideBlock === undefined) {
+      if (signal !== undefined) await waitCommandMaintenance(work, signal);
+      else await work;
+      return;
+    }
+    const stopWatch: { fn: (() => void) | null } = { fn: null };
+    const blocked = new Promise<never>((_, reject) => {
+      stopWatch.fn =
+        this.#credits.governor.watchOutsideBlock?.(this.#credits.holderChain, (error) => {
+          reject(error);
+        }) ?? null;
+    });
+    blocked.catch(() => undefined);
+    try {
+      const raced = Promise.race([work, blocked]);
+      if (signal !== undefined) await waitCommandMaintenance(raced, signal);
+      else await raced;
+    } finally {
+      stopWatch.fn?.();
+    }
+  }
+
+  /**
+   * Explicitly compacts the database (or a single table): flushes pending writes/deletes, drops
+   * 100%-dead row groups, rewrites sparse/fragmented groups into dense groups with fresh
+   * monotonic `rowId`s, refreshes table planning statistics, merges index runs, and relocates
+   * high-offset tail extents into lower free space so OPFS/disk data files physically shrink.
+   */
+  async compact(options: CompactOptions = {}): Promise<CompactReport> {
+    this.#check();
+    const signal = options.signal;
+    signal?.throwIfAborted();
+    const bytesBefore = this.#space.stats.dataBytes;
+    const touchedTables = new Set<number>();
+    let groupsDropped = 0;
+    let groupsRewritten = 0;
+    let groupsCreated = 0;
+    let groupsRelocated = 0;
+    let indexRunsMerged = 0;
+    let statisticsRefreshed = 0;
+
+    await this.#takeSlot("maintenance", signal);
+    let holdingSlot = true;
+    this.#compacting = true;
+    try {
+      this.#check();
+      signal?.throwIfAborted();
+
+      // Drain in-flight background maintenance before taking exclusive control.
+      // `#compacting = true` prevents Phase 0 flushes from scheduling new background merges
+      // that would contend for the single merge credit.
+      // Respect caller cancellation and fail fast with transient `MemoryAdmissionError` if
+      // background flushes/merges are parked waiting on memory held by parked cursors.
+      await this.#waitBackgroundForCompact(this.#flushes, signal);
+      await this.#waitBackgroundForCompact(this.#merges, signal);
+      if (this.#compactionRunning !== null)
+        await this.#waitBackgroundForCompact(this.#compactionRunning, signal);
+      this.#check();
+      signal?.throwIfAborted();
+
+      await this.#appender.flushEncoded();
+      this.#finalizeDurableTruncates();
+
+      // Resolve target table(s) against the current committed catalog.
+      const targets: number[] = [];
+      if (options.tableName !== undefined) {
+        const def = this.#catalog.tableByName(options.tableName);
+        if (def === undefined)
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+        targets.push(def.id);
+      } else {
+        for (const def of this.#catalog.tables) targets.push(def.id);
+      }
+
+      // Phase 0: Flush dirty tables (pending-index tables first) and sync catalog changes so
+      // dropped tables/indexes and dead groups retire their extents cleanly.
+      const building = new Set(
+        [...this.#pendingIndexes.values()].map((pending) => pending.tableId),
+      );
+      const flushOrder = [...this.#tables.values()]
+        .filter((state) => options.tableName === undefined || targets.includes(state.tableId))
+        .sort((a, b) => Number(building.has(b.tableId)) - Number(building.has(a.tableId)));
+      for (const state of flushOrder) {
+        this.#check();
+        signal?.throwIfAborted();
+        if (this.#catalog.table(state.tableId) === undefined || state.pendingTruncate !== null)
+          continue;
+        if (quietTable(state)) continue;
+        const last = state.view.memtables[state.view.memtables.length - 1];
+        if (last?.state === "live") {
+          last.state = "frozen";
+          last.measure();
+          this.#setView(state, { ...state.view });
+        }
+        const set = state.view.memtables.filter(awaitsFlush);
+        const through = Math.max(state.flushedThroughLsn, this.durableLsn);
+        if (set.length > 0 || !quietTable(state)) {
+          const tableDroppedBefore = this.maintenance.groupsDropped;
+          await this.#metadataAsync(
+            () => this.#writeFlushBatch([{ state, set, through }]),
+            signal,
+            true,
+          );
+          const tableDrops = this.maintenance.groupsDropped - tableDroppedBefore;
+          if (tableDrops > 0) {
+            groupsDropped += tableDrops;
+            touchedTables.add(state.tableId);
+            statisticsRefreshed += 1;
+          }
+        }
+      }
+
+      // Publish catalog/staging updates if the root lags behind committed DDL (e.g. DROP TABLE).
+      if (this.#root.catalogVersion !== this.#catalog.version || this.#hasUnclaimedStaging()) {
+        await this.#metadataAsync(
+          () => this.#publishUnchanged("compact sync", () => !this.#closed),
+          signal,
+          true,
+        );
+      }
+
+      // Release waiting extents from Phase 0 / prior drops into FreeSpaceMap before compacting.
+      await this.#reclaimWaitingOnce(signal);
+
+      const maxGroupBytes = this.#effectiveMaxGroupBytes();
+      const maxPassBytes = this.#effectiveMaxPassBytes(true);
+
+      // Phase 0b: Pre-collapse multi-run indexes & reclaim before rewriting row groups so old
+      // interleaved level-0 index runs do not fragment the lower free holes freed in Phase 1.
+      let preMerged = false;
+      for (const tableId of targets) {
+        this.#check();
+        signal?.throwIfAborted();
+        const state = this.#tables.get(tableId);
+        const def = this.#catalog.table(tableId);
+        if (state === undefined || def === undefined || state.root === null) continue;
+        for (const index of def.indexes) {
+          const maxPrePasses = Math.max(8, (state.view.runs.get(index.id)?.length ?? 0) + 2);
+          for (let pass = 0; pass < maxPrePasses; pass++) {
+            this.#check();
+            signal?.throwIfAborted();
+            const runs = state.view.runs.get(index.id) ?? [];
+            if (runs.length <= 1) break;
+            const take = Math.min(runs.length, 16);
+            const from = runs.length - take;
+            const merged = await this.#metadataAsync(
+              () => this.#compactMergeIndexRuns(state, index.id, from, runs.length, true, signal),
+              signal,
+              true,
+            );
+            if (!merged) break;
+            touchedTables.add(tableId);
+            indexRunsMerged += 1;
+            preMerged = true;
+            if (this.#space.stats.waitingBytes >= maxGroupBytes) {
+              await this.#reclaimWaitingOnce(signal);
+            }
+          }
+        }
+      }
+      if (preMerged) await this.#reclaimWaitingOnce(signal);
+
+      // Phase 1: Drop dead groups & rewrite sparse/fragmented groups in byte-bounded passes,
+      // reclaiming between passes so subsequent passes reuse freed space instead of growing peak size.
+      // Termination is guaranteed without leaving uncoalesced remainders for a second call:
+      // - Stage 1a strictly decreases dead + tombstone groups (new groups have 0 tombstones).
+      // - Stage 1b (`requireGroupReduction`) strictly decreases `groups.count`, and any
+      //   non-reducing selection is excluded (`no-reduction`) and cached as a directory no-op.
+      const settledPhase1 = new Set<number>();
+      for (const tableId of targets) {
+        this.#check();
+        signal?.throwIfAborted();
+        const state = this.#tables.get(tableId);
+        const def = this.#catalog.table(tableId);
+        if (
+          state === undefined ||
+          def === undefined ||
+          state.root === null ||
+          state.pendingTruncate !== null ||
+          state.stagings.size > 0 ||
+          !quietTable(state)
+        )
+          continue;
+        const hasFts = this.#catalog.fts.some((f) => f.tableId === tableId);
+        if (!hasFts && this.#fullCompactionNoOpGroups.has(state.view.groups)) {
+          settledPhase1.add(tableId);
+          continue;
+        }
+        const excluded = new Set<number>();
+        let tableStatsRefreshed = false;
+        let settledCleanly = false;
+        for (;;) {
+          this.#check();
+          signal?.throwIfAborted();
+          let plan: GroupCompactionPlan | null;
+          if (hasFts) {
+            plan = this.#deadOnlyPlan(state.view.groups);
+          } else {
+            const groupBytes = await this.#metadataAsync(
+              () => this.#measureGroupBytes(state.view.groups, signal),
+              signal,
+              true,
+            );
+            plan = planGroupCompaction(
+              state.view.groups,
+              this.#compactionPolicy,
+              true,
+              this.#memtableRows,
+              excluded.size > 0 ? excluded : undefined,
+              { groupBytes, maxGroupBytes, maxPassBytes },
+            );
+          }
+          if (plan === null) {
+            settledCleanly = true;
+            break;
+          }
+          const pass = await this.#metadataAsync(
+            () => this.#compactTablePass(state, def, plan, signal),
+            signal,
+            true,
+          );
+          if (pass.kind === "stale") break;
+          if (pass.kind === "no-reduction") {
+            for (const id of pass.groupIds) excluded.add(id);
+            continue;
+          }
+          touchedTables.add(tableId);
+          groupsDropped += pass.dropped;
+          groupsRewritten += pass.rewritten;
+          groupsCreated += pass.created;
+          tableStatsRefreshed = true;
+          if (this.#space.stats.waitingBytes > 0) {
+            await this.#reclaimWaitingOnce(signal);
+          }
+        }
+        if (settledCleanly && !hasFts) {
+          this.#fullCompactionNoOpGroups.add(state.view.groups);
+          settledPhase1.add(tableId);
+        }
+        if (tableStatsRefreshed) statisticsRefreshed += 1;
+      }
+
+      // Phase 2: Collapse multi-run indexes (and single-run indexes on empty tables) to bottom runs.
+      for (const tableId of targets) {
+        this.#check();
+        signal?.throwIfAborted();
+        const state = this.#tables.get(tableId);
+        const def = this.#catalog.table(tableId);
+        if (state === undefined || def === undefined || state.root === null) continue;
+        for (const index of def.indexes) {
+          const maxMergePasses = Math.max(8, (state.view.runs.get(index.id)?.length ?? 0) + 2);
+          for (let pass = 0; pass < maxMergePasses; pass++) {
+            this.#check();
+            signal?.throwIfAborted();
+            const runs = state.view.runs.get(index.id) ?? [];
+            const emptyTableHasRun =
+              runs.length === 1 &&
+              state.view.groups.liveRowCount === 0 &&
+              need(runs[0]).entryCount > 0;
+            if (runs.length <= 1 && !emptyTableHasRun) break;
+            const take = Math.min(runs.length, 16);
+            const from = runs.length - take;
+            const merged = await this.#metadataAsync(
+              () => this.#compactMergeIndexRuns(state, index.id, from, runs.length, true, signal),
+              signal,
+              true,
+            );
+            if (!merged) break;
+            touchedTables.add(tableId);
+            indexRunsMerged += 1;
+            if (this.#space.stats.waitingBytes >= maxGroupBytes) {
+              await this.#reclaimWaitingOnce(signal);
+            }
+          }
+        }
+      }
+
+      // Release Phase 1 & Phase 2 retired extents into FreeSpaceMap before tail relocation.
+      await this.#reclaimWaitingOnce(signal);
+
+      // Phase 3: OPFS tail-extent relocation into strictly lower free holes so data file truncates
+      // monotonically and converges idempotently without ping-ponging.
+      // Memoize settled `(root, freeBytes, tableName)` so repeated idle calls do 0 I/O instead of
+      // retrying copy-then-abort relocations against unchanged holes.
+      const tailMemo = this.#tailRelocateNoOp;
+      const skipTailRelocate =
+        tailMemo !== null &&
+        tailMemo.root === this.#root &&
+        tailMemo.freeBytes === this.#space.stats.freeBytes &&
+        tailMemo.tableName === options.tableName &&
+        this.#space.stats.waitingBytes === 0;
+      if (!skipTailRelocate) {
+        let stalledRounds = 0;
+        for (let round = 0; round < 8; round++) {
+          this.#check();
+          signal?.throwIfAborted();
+          const beforeStats = this.#space.stats;
+          if (beforeStats.freeBytes < 16 * 1024) break;
+          const liveBytes = Math.max(
+            0,
+            beforeStats.dataBytes -
+              beforeStats.freeBytes -
+              beforeStats.waitingBytes -
+              beforeStats.releasingBytes -
+              beforeStats.writerBytes,
+          );
+          const worthRelocating =
+            beforeStats.freeBytes >=
+              Math.max(64 * 1024, Math.floor(beforeStats.dataBytes * 0.05)) ||
+            (beforeStats.freeBytes >= 16 * 1024 && liveBytes < beforeStats.dataBytes * 0.5);
+          if (!worthRelocating) break;
+          const cutoff = Math.max(liveBytes, beforeStats.dataBytes - beforeStats.freeBytes);
+          const holes = this.#space.freeSpaceBelow?.(beforeStats.dataBytes) ?? {
+            total: beforeStats.freeBytes,
+            largest: beforeStats.freeBytes,
+          };
+          if (holes.total < 16 * 1024 || holes.largest < 4096) break;
+          const moved = await this.#relocateTailPass(
+            targets,
+            cutoff,
+            beforeStats.dataBytes,
+            options.tableName === undefined,
+            signal,
+          );
+          if (moved.groups === 0 && moved.runs === 0 && !moved.metadata) break;
+          groupsRelocated += moved.groups;
+          indexRunsMerged += moved.runs;
+          for (const id of moved.tables) touchedTables.add(id);
+          await this.#reclaimWaitingOnce(signal);
+          if (beforeStats.dataBytes - this.#space.stats.dataBytes >= 16 * 1024) {
+            stalledRounds = 0;
+          } else if (moved.metadata && stalledRounds === 0) {
+            // One round of packing tiny mid-file metadata blobs into the low zone may coalesce
+            // surrounding free holes so the next round can move tail groups and truncate EOF.
+            stalledRounds = 1;
+          } else {
+            break;
+          }
+        }
+        // Tail relocation preserves group counts, tombstones, and decoded byte sizes verbatim, so
+        // re-mark Phase-1-settled tables' new GroupDirectory instances to keep Call 2 truly O(1).
+        for (const tableId of settledPhase1) {
+          const state = this.#tables.get(tableId);
+          if (state !== undefined && quietTable(state)) {
+            this.#fullCompactionNoOpGroups.add(state.view.groups);
+          }
+        }
+        this.#tailRelocateNoOp = {
+          root: this.#root,
+          freeBytes: this.#space.stats.freeBytes,
+          tableName: options.tableName,
+        };
+      }
+
+      const shouldRecycleWal =
+        options.tableName === undefined &&
+        this.#appender.end > 0 &&
+        this.#pendingIndexes.size === 0 &&
+        !this.#closed &&
+        this.failure === null &&
+        signal?.aborted !== true;
+      const report = {
+        tablesCompacted: touchedTables.size,
+        groupsDropped,
+        groupsRewritten,
+        groupsCreated,
+        groupsRelocated,
+        indexRunsMerged,
+        statisticsRefreshed,
+        bytesBefore,
+        bytesAfter: this.#space.stats.dataBytes,
+      };
+      if (!shouldRecycleWal) return report;
+      // Release the maintenance slot so `#recycleLog()` can acquire it cleanly, truncate the
+      // already-checkpointed WAL back to header-only (`1024 B`), and refresh the tail-relocate
+      // no-op memo against the recycled root only if no concurrent writes intervened.
+      // Tracked through `this.#recycling` so `close()` awaits it and `#maybeRecycle()` cannot
+      // overlap. Uses `statementWaits = true` so exhausted parked-cursor memory refuses promptly.
+      const preRecycleRoot = this.#root;
+      const preRecycleLastLsn = this.#appender.lastLsn;
+      holdingSlot = false;
+      this.#compacting = false;
+      this.#maintenanceHolds = false;
+      this.#reclaimable();
+      this.#endTurn();
+      let recycleCompleted = false;
+      if (this.#recycling === null && !this.#recovering && !this.#compactionStopped()) {
+        const run = this.#metadataAsync(() => this.#recycleLog(), signal, true);
+        const tracked = run
+          .catch(() => undefined)
+          .finally(() => {
+            if (this.#recycling === tracked) this.#recycling = null;
+            this.#reclaimable();
+            this.#credits.notifyReclaimable();
+            this.#armIdlePublish();
+          });
+        this.#recycling = tracked;
+        try {
+          await run;
+          recycleCompleted = true;
+        } catch (error) {
+          if (error instanceof MemoryAdmissionError) return report;
+          throw error;
+        }
+      }
+      if (
+        recycleCompleted &&
+        this.#appender.lastLsn === preRecycleLastLsn &&
+        this.#root.sequence === preRecycleRoot.sequence + 1 &&
+        this.#root.catalogVersion === preRecycleRoot.catalogVersion
+      ) {
+        this.#tailRelocateNoOp = {
+          root: this.#root,
+          freeBytes: this.#space.stats.freeBytes,
+          tableName: options.tableName,
+        };
+      }
+      return {
+        ...report,
+        bytesAfter: this.#space.stats.dataBytes,
+      };
+    } finally {
+      if (holdingSlot) {
+        this.#compacting = false;
+        this.#maintenanceHolds = false;
+        this.#reclaimable();
+        this.#endTurn();
+      }
+      this.#scheduleMerge();
+      this.#scheduleGroupCompaction();
+    }
+  }
+
+  /** Effective byte cap per compacted output group, bounded by governorCap / 16 so scans fit on tight caps. */
+  #effectiveMaxGroupBytes(): number {
+    return Math.min(
+      this.#compactionPolicy.maxGroupBytes,
+      Math.max(1024 * 1024, Math.floor(this.#governorCap / 16)),
+    );
+  }
+
+  /** Effective live-byte budget per compaction publication pass. */
+  #effectiveMaxPassBytes(full: boolean): number {
+    const groupCap = this.#effectiveMaxGroupBytes();
+    return full ? Math.min(this.#compactionPolicy.maxFullBytesPerPass, groupCap) : groupCap;
+  }
+
+  /** Measures durable stored bytes for each group in `groups` (identical across sessions and reopen). */
+  async #measureGroupBytes(
+    groups: GroupDirectory,
+    signal?: AbortSignal,
+  ): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    for (let at = 0; at < groups.count; at++) {
+      this.#check();
+      signal?.throwIfAborted();
+      if (taskClock.due()) {
+        await yieldTask();
+        this.#check();
+        signal?.throwIfAborted();
+      }
+      const group = groups.get(at);
+      const held = await this.#metadata.groupRoot(group.root, this.#metadataBudget);
+      try {
+        const stored = groupStoredBytes(group, held.value);
+        const decoded = held.value.decodedBytes ?? 0;
+        out.set(at, Math.max(stored, decoded));
+      } finally {
+        held.release();
+      }
+    }
+    return out;
+  }
+
+  /** Publishes one reclaim root (if space has waitingBytes) and settles background reclaim. */
+  async #reclaimWaitingOnce(signal?: AbortSignal): Promise<void> {
+    if (this.#space.stats.waitingBytes > 0 && !this.#closed && this.failure === null) {
+      await this.#metadataAsync(
+        () =>
+          this.#publishUnchanged(
+            "compact reclaim",
+            () => !this.#closed && this.#space.stats.waitingBytes > 0,
+          ),
+        signal,
+      );
+    }
+    if (this.#space.settled !== undefined && !this.#closed && this.failure === null) {
+      await this.#space.settled();
+    }
+  }
+
+  #deadOnlyPlan(groups: GroupDirectory): GroupCompactionPlan | null {
+    const indices: number[] = [];
+    for (let at = 0; at < groups.count && indices.length < MAX_DEAD_DROPS_PER_PASS; at++) {
+      if (groups.liveRows(at) === 0) indices.push(at);
+    }
+    return indices.length > 0 ? { indices, liveRows: 0 } : null;
+  }
+
+  /** Schedules one cooperative background compaction pass when auto compaction finds debt. */
+  #scheduleGroupCompaction(): void {
+    if (
+      this.#compactionPolicy.mode !== "auto" ||
+      this.#compacting ||
+      this.#closed ||
+      this.#recovering ||
+      this.failure !== null ||
+      this.#compactionRunning !== null ||
+      this.#compactionConsecutiveFailures >= 5
+    )
+      return;
+    if (this.#nextBackgroundCompaction() === null) return;
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      let failed = false;
+      let progressed = false;
+      try {
+        progressed = await this.#runBackgroundCompaction();
+      } catch (error) {
+        if (this.#closed || error instanceof MergeAbortedError) return;
+        if (error instanceof RetrySpinError || error instanceof ExtentSinkError) {
+          this.#failure ??= error;
+          return;
+        }
+        if (this.#space.failed !== null || this.#hasFailed()) {
+          this.#failure ??= typedFailure(error);
+          return;
+        }
+        this.maintenance.compactionFailures += 1;
+        this.maintenance.lastCompactionFailure =
+          error instanceof Error ? error.message : String(error);
+        this.#compactionConsecutiveFailures += 1;
+        failed = true;
+      } finally {
+        if (this.#compactionRunning === run) this.#compactionRunning = null;
+        this.#reclaimable();
+        this.#credits.notifyReclaimable();
+      }
+      // Continue immediately only when this pass actually made progress; back off exponentially
+      // after failures; stop cleanly when no progress was made so we never spin a 0 ms timer
+      // (a subsequent flush/write/turn will re-schedule compaction).
+      if (
+        (progressed || failed) &&
+        !this.#closed &&
+        this.failure === null &&
+        !this.#compacting &&
+        !this.#slotBusy &&
+        this.#compactionPolicy.mode === "auto" &&
+        this.#queue.length === 0 &&
+        this.#compactionConsecutiveFailures < 5 &&
+        this.#nextBackgroundCompaction() !== null &&
+        this.#compactionTimer === null
+      ) {
+        const delayMs = failed
+          ? Math.min(60_000, 250 * 2 ** (this.#compactionConsecutiveFailures - 1))
+          : 0;
+        this.#compactionTimer = setTimeout(() => {
+          this.#compactionTimer = null;
+          this.#scheduleGroupCompaction();
+        }, delayMs);
+        (this.#compactionTimer as { unref?: () => void }).unref?.();
+      }
+    })();
+    this.#compactionRunning = run;
+  }
+
+  #nextBackgroundCompaction(): {
+    readonly state: TableState;
+    readonly def: TableDef;
+    readonly plan: GroupCompactionPlan;
+  } | null {
+    for (const state of this.#tables.values()) {
+      const def = this.#catalog.table(state.tableId);
+      if (
+        def === undefined ||
+        state.root === null ||
+        state.pendingTruncate !== null ||
+        state.stagings.size > 0
+      )
+        continue;
+      const hasFts = this.#catalog.fts.some((f) => f.tableId === state.tableId);
+      const noOpCache = hasFts ? this.#compactionNoOpFtsGroups : this.#compactionNoOpGroups;
+      if (noOpCache.has(state.view.groups)) continue;
+      const excluded = new Set<number>(state.view.groupDeletes.byGroup.keys());
+      for (const gid of state.view.groupSources.keys()) excluded.add(gid);
+      const plan = hasFts
+        ? this.#deadOnlyPlan(state.view.groups)
+        : planGroupCompaction(
+            state.view.groups,
+            this.#compactionPolicy,
+            false,
+            this.#memtableRows,
+            excluded.size > 0 ? excluded : undefined,
+          );
+      if (plan !== null) return { state, def, plan };
+      if (excluded.size === 0) noOpCache.add(state.view.groups);
+    }
+    return null;
+  }
+
+  /** Whether background compaction should stop (a method call so TS never narrows across awaits). */
+  #compactionStopped(): boolean {
+    return this.#closed || this.failure !== null;
+  }
+
+  async #runBackgroundCompaction(): Promise<boolean> {
+    if (this.#compactionStopped() || this.#recovering) return false;
+    // Never preempt an active or queued writer; wait for a quiet slot.
+    if (this.#slotBusy || this.#queue.length > 0) return false;
+    const initial = this.#nextBackgroundCompaction();
+    if (initial === null) return false;
+
+    await this.#takeSlot("maintenance");
+    try {
+      if (this.#compactionStopped()) return false;
+      await this.#flushes;
+      if (this.#compactionStopped()) return false;
+      await this.#appender.flushEncoded();
+      this.#finalizeDurableTruncates();
+
+      const candidate = this.#nextBackgroundCompaction();
+      if (candidate === null) return false;
+      const { state, def } = candidate;
+      // Flush any live/frozen memtable or pending deletes on this table so GroupDirectory
+      // rowId ordering and WAL replay checkpoints remain strictly monotonic.
+      if (!quietTable(state)) {
+        const last = state.view.memtables[state.view.memtables.length - 1];
+        if (last?.state === "live") {
+          last.state = "frozen";
+          last.measure();
+          this.#setView(state, { ...state.view });
+        }
+        const set = state.view.memtables.filter(awaitsFlush);
+        const through = Math.max(state.flushedThroughLsn, this.durableLsn);
+        await this.#metadataAsync(() => this.#writeFlushBatch([{ state, set, through }]));
+      }
+      if (
+        this.#compactionStopped() ||
+        this.#tables.get(state.tableId) !== state ||
+        !quietTable(state)
+      )
+        return false;
+      const freshDef = this.#catalog.table(state.tableId);
+      if (freshDef?.schemaVersion !== def.schemaVersion) return false;
+      const hasFts = this.#catalog.fts.some((f) => f.tableId === state.tableId);
+      const noOpCache = hasFts ? this.#compactionNoOpFtsGroups : this.#compactionNoOpGroups;
+      let freshPlan: GroupCompactionPlan | null;
+      if (hasFts) {
+        freshPlan = this.#deadOnlyPlan(state.view.groups);
+      } else {
+        const groupBytes = await this.#metadataAsync(() =>
+          this.#measureGroupBytes(state.view.groups),
+        );
+        freshPlan = planGroupCompaction(
+          state.view.groups,
+          this.#compactionPolicy,
+          false,
+          this.#memtableRows,
+          undefined,
+          {
+            groupBytes,
+            maxGroupBytes: this.#effectiveMaxGroupBytes(),
+            maxPassBytes: this.#effectiveMaxPassBytes(false),
+          },
+        );
+      }
+      if (freshPlan === null) {
+        noOpCache.add(state.view.groups);
+        return false;
+      }
+      const pass = await this.#metadataAsync(() =>
+        this.#compactTablePass(state, freshDef, freshPlan),
+      );
+      if (pass.kind !== "published") {
+        if (pass.kind === "no-reduction") noOpCache.add(state.view.groups);
+        return false;
+      }
+      this.#compactionConsecutiveFailures = 0;
+      this.#scheduleMerge();
+      this.#armIdlePublish();
+      return true;
+    } finally {
+      this.#maintenanceHolds = false;
+      this.#reclaimable();
+      this.#endTurn();
+    }
+  }
+
+  /**
+   * Shared maintenance publication lifecycle for compaction, compact-merges, and tail relocation:
+   * opens an `ExtentWriter` and `DeltaPublication`, coordinates publication lock + root listing +
+   * metadata/pin funding + switch notifications, aborts on error, and settles cleanup deterministically.
+   */
+  async #publishMaintenance<T>(input: {
+    readonly label: string;
+    readonly budget?: ByteBudget;
+    readonly run: (ctx: {
+      readonly writer: ExtentWriter;
+      readonly delta: DeltaPublication;
+      readonly retired: ExtentRef[];
+      readonly lock: () => Promise<void>;
+      readonly commit: (options: {
+        readonly selected: ManifestRoot;
+        readonly positiveMetadataGrowth?: number;
+        readonly install: (root: ManifestRoot, funding: PinFunding) => void;
+      }) => Promise<void>;
+    }) => Promise<T>;
+    readonly cleanup?: () => void;
+  }): Promise<T> {
+    this.#publicationSwitch?.("started", "compact");
+    const pub: {
+      funding: PinFunding | null;
+      switchedRoot: boolean;
+      madeRoot: ManifestRoot | null;
+      unlock: (() => void) | null;
+    } = {
+      funding: null,
+      switchedRoot: false,
+      madeRoot: null,
+      unlock: null,
+    };
+    const writer = this.#space.beginWrite(input.label, {
+      ownershipBudget: this.#metadataBudget,
+      ...(input.budget === undefined ? {} : { budget: input.budget }),
+    });
+    this.#metadataWriters++;
+    const retired: ExtentRef[] = [];
+    const delta = new DeltaPublication(
+      "compact",
+      this.#extentDeltas,
+      this.#lists,
+      this.#nextAttempt,
+      this.#afterDeltaPrepared,
+      this.#sinkFailed,
+      this.#pinBudget,
+    );
+    try {
+      return await input.run({
+        writer,
+        delta,
+        retired,
+        lock: async () => {
+          pub.unlock = await this.#lock();
+        },
+        commit: async ({ selected, positiveMetadataGrowth = 0, install }) => {
+          const root = await this.#listed(
+            selected,
+            (sequence) => delta.prepare(sequence, writer, retired),
+            delta,
+          );
+          const rootBytes = encodeManifestRoot(root);
+          const rootCharge = parseCharge(rootBytes.length);
+          const funding = this.#fundPins("compact", [STATE_PIN]);
+          pub.funding = funding;
+          if (positiveMetadataGrowth > 0) this.#chargeMetadata(positiveMetadataGrowth);
+          try {
+            this.#chargeMetadata(rootCharge);
+          } catch (error) {
+            if (positiveMetadataGrowth > 0) this.#chargeMetadata(-positiveMetadataGrowth);
+            throw error;
+          }
+          this.#roots.set(root, { refs: 1, bytes: rootCharge });
+          pub.madeRoot = root;
+          try {
+            await delta.publish(this.#space, rootBytes, writer, retired);
+            pub.switchedRoot = true;
+            this.#publicationSwitch?.("switched", "compact");
+          } catch (error) {
+            if (positiveMetadataGrowth > 0) this.#chargeMetadata(-positiveMetadataGrowth);
+            throw error;
+          }
+          this.#root = root;
+          this.#pruneCatalogs(root.globalLsn);
+          this.#adoptTableRoots(root);
+          install(root, funding);
+        },
+      });
+    } catch (error) {
+      if (writer.state === "open") await writer.abort().catch(() => undefined);
+      throw error;
+    } finally {
+      try {
+        pub.funding?.release();
+        await delta.settle();
+        if (pub.madeRoot !== null) this.#releaseRoot(pub.madeRoot);
+        pub.unlock?.();
+        input.cleanup?.();
+      } finally {
+        this.#metadataWriters--;
+        this.#reclaimable();
+        this.#credits.retireMetadataHeadroom(0);
+        if (pub.switchedRoot) this.#publicationSwitch?.("settled", "compact");
+      }
+    }
+  }
+
+  async #compactTablePass(
+    state: TableState,
+    def: TableDef,
+    plan: GroupCompactionPlan,
+    signal?: AbortSignal,
+  ): Promise<
+    | {
+        readonly kind: "published";
+        readonly dropped: number;
+        readonly rewritten: number;
+        readonly created: number;
+      }
+    | { readonly kind: "no-reduction"; readonly groupIds: readonly number[] }
+    | { readonly kind: "stale" }
+  > {
+    if (
+      this.#tables.get(state.tableId) !== state ||
+      state.root === null ||
+      state.pendingTruncate !== null ||
+      !quietTable(state) ||
+      plan.indices.length === 0
+    )
+      return { kind: "stale" };
+
+    const before = state.view.groups;
+    before.retain();
+    const outputs: RunSummary[] = [];
+    const createdRef: { dir: GroupDirectory | null } = { dir: null };
+    try {
+      return await this.#publishMaintenance({
+        label: `compact t${String(state.tableId)}`,
+        run: async ({ writer, delta, retired, lock, commit }) => {
+          const selectedGroups: GroupRef[] = [];
+          let droppedCount = 0;
+          let rewrittenCount = 0;
+          let selectedTombstones = 0;
+          for (const at of plan.indices) {
+            const group = before.get(at);
+            selectedGroups.push(group);
+            if (group.liveRowCount === 0) droppedCount += 1;
+            else rewrittenCount += 1;
+            selectedTombstones += Math.max(0, group.rowCount - group.liveRowCount);
+            await this.#collectGroupExtents(group, retired);
+          }
+
+          const requireGroupReduction = droppedCount === 0 && selectedTombstones === 0;
+          let newGroups: readonly GroupRef[] = [];
+          let newRoots: ReadonlyMap<number, GroupRoot> = new Map();
+          let runsByIndex: ReadonlyMap<number, readonly RunRef[]> = new Map();
+          let nextGroupId = state.nextGroupId;
+          let nextRowId = Math.max(state.nextRowId, need(state.root).nextRowId);
+
+          if (plan.liveRows > 0) {
+            const batch = await compactGroupBatch({
+              space: this.#space,
+              metadata: this.#metadata,
+              writer,
+              budget: this.#metadataBudget,
+              def,
+              selectedGroups,
+              startGroupId: nextGroupId,
+              startRowId: nextRowId,
+              estimatedTotalLiveRows: plan.liveRows,
+              targetGroupRows: this.#compactionPolicy.targetGroupRows,
+              maxGroupBytes: this.#effectiveMaxGroupBytes(),
+              requireGroupReduction,
+              gzip: this.#compactionPolicy.gzip,
+              encodeDelta: (keyDelta, chk, ws, w, out) =>
+                encodeDelta(keyDelta, Infinity, null, chk, ws, w, out),
+              outputs,
+              check: () => this.#check(),
+              ...(signal === undefined ? {} : { signal }),
+            });
+            if (
+              batch.abortedNoReduction ||
+              (requireGroupReduction && batch.newGroups.length >= selectedGroups.length)
+            ) {
+              await writer.abort();
+              return { kind: "no-reduction", groupIds: selectedGroups.map((g) => g.groupId) };
+            }
+            newGroups = batch.newGroups;
+            newRoots = batch.newRoots;
+            runsByIndex = batch.runsByIndex;
+            nextGroupId = batch.nextGroupId;
+            nextRowId = batch.nextRowId;
+          }
+
+          const changes = new Map<number, GroupRef | null>();
+          for (const at of plan.indices) changes.set(at, null);
+          const firstChanged = Math.min(need(plan.indices[0]), before.count);
+          const groups = before.with(changes, newGroups, this.#metadataBudget);
+          createdRef.dir = groups;
+          const liveRowCount = groups.liveRowCount;
+          const { directory, pages } = await this.#writeDirectory(
+            writer,
+            state,
+            groups,
+            firstChanged,
+            retired,
+          );
+
+          let totals: Map<number, Totals>;
+          let statistics: BlobRef | null = need(state.root).statistics;
+          let statisticsCharge = 0;
+          if (groups.count === 0) {
+            totals = new Map();
+            if (statistics !== null) retireOnce(retired, [statistics.extent]);
+            statistics = null;
+          } else {
+            totals = await this.#recomputeTableTotals(groups, newRoots);
+            const statBytes = encodeTableStatistics(tableStatistics(groups.count, totals));
+            statisticsCharge = parseCharge(statBytes.length);
+            const old = statistics;
+            statistics = need((await writer.write([statBytes])).blobs[0]);
+            if (old !== null) retireOnce(retired, [old.extent]);
+          }
+
+          await lock();
+          const currentDef = this.#catalog.table(state.tableId);
+          if (
+            this.#tables.get(state.tableId) !== state ||
+            state.root === null ||
+            currentDef?.schemaVersion !== def.schemaVersion ||
+            currentDef.indexes.length !== def.indexes.length ||
+            currentDef.indexes.some((idx, k) => idx.id !== def.indexes[k]?.id) ||
+            state.view.groups !== before ||
+            !quietTable(state)
+          ) {
+            await writer.abort();
+            return { kind: "stale" };
+          }
+
+          const runs = new Map<number, readonly RunRef[]>();
+          for (const index of def.indexes) {
+            const fresh = runsByIndex.get(index.id) ?? [];
+            const existing = state.view.runs.get(index.id) ?? [];
+            runs.set(index.id, fresh.length > 0 ? [...newestFirst(fresh), ...existing] : existing);
+          }
+
+          const tableRoot: TableRoot = {
+            tableId: state.tableId,
+            schemaVersion: def.schemaVersion,
+            nextRowId,
+            flushedThroughLsn: state.flushedThroughLsn,
+            truncatedThroughLsn: state.truncatedLsn ?? 0,
+            liveRowCount,
+            groups: directory,
+            groupCount: groups.count,
+            staged: state.root.staged,
+            keyIndex: indexRoot(def, def.primaryKey, runs),
+            secondaryIndexes: def.indexes
+              .filter((index) => index.id !== def.primaryKey)
+              .map((index) => indexRoot(def, index.id, runs))
+              .filter((index): index is IndexRoot => index !== null),
+            statistics,
+          };
+
+          const selected = await this.#nextRootIf(
+            writer,
+            retired,
+            new Map([[state.tableId, this.#madeFrom(state, tableRoot)]]),
+            delta,
+            null,
+            null,
+          );
+          if (typeof selected === "string") {
+            await writer.abort();
+            return { kind: "stale" };
+          }
+          const metadataBytes = pageIndexBytes(pages.length) + statisticsCharge;
+          const growth = metadataBytes - state.metadataBytes;
+          await commit({
+            selected,
+            positiveMetadataGrowth: Math.max(0, growth),
+            install: (_root, funding) => {
+              if (growth < 0) this.#chargeMetadata(growth);
+              state.metadataBytes = metadataBytes;
+              state.pages = pages;
+              state.nextGroupId = nextGroupId;
+              state.nextRowId = nextRowId;
+              // The next insert appends to it, after the ids the rewritten rows took.
+              for (const memtable of state.view.memtables) memtable.skipRowIds(nextRowId);
+              residentChanged();
+              this.#summaries.set(state.tableId, totals);
+              this.#setView(state, { ...state.view, groups, runs }, funding.budget);
+              this.maintenance.compactions += 1;
+              this.maintenance.groupsDropped += droppedCount;
+              this.maintenance.groupsCompacted += rewrittenCount;
+              this.maintenance.groupsCreatedByCompaction += newGroups.length;
+              this.maintenance.compactionBytes += writer.bytes;
+            },
+          });
+
+          return {
+            kind: "published",
+            dropped: droppedCount,
+            rewritten: rewrittenCount,
+            created: newGroups.length,
+          };
+        },
+        cleanup: () => {
+          for (const output of outputs) output.release();
+          createdRef.dir?.releaseCreation();
+          createdRef.dir = null;
+        },
+      });
+    } finally {
+      for (const output of outputs) output.release();
+      createdRef.dir?.releaseCreation();
+      before.release();
+    }
+  }
+
+  /** Merges `runs[from, to)` of `indexId` (used by explicit `compact()` and tail relocation). */
+  async #compactMergeIndexRuns(
+    state: TableState,
+    indexId: number,
+    from: number,
+    to: number,
+    bottom: boolean,
+    signal?: AbortSignal,
+    mustLandBelow?: number,
+  ): Promise<boolean> {
+    const current = state.view.runs.get(indexId) ?? [];
+    if (from < 0 || to > current.length || from >= to) return false;
+    const inputs = current.slice(from, to);
+    // Ensure no background merge still holds the single merge credit before acquiring it.
+    await this.#merges;
+    await this.#prepareMinimum(undefined, signal, false, undefined, true);
+    const readers: RunReader[] = [];
+    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    const grant = await this.#credits.acquireMerge(
+      `compact-merge t${String(state.tableId)} i${String(indexId)}`,
+      mergeWorkingBytes(inputs),
+      signal,
+      true,
+    );
+    let output: Awaited<ReturnType<typeof mergeRuns>> | null = null;
+    let mergeCreditReleased = false;
+    const releaseMergeResources = () => {
+      output?.release();
+      output = null;
+      if (!mergeCreditReleased) {
+        mergeCreditReleased = true;
+        this.#credits.releaseMerge(grant);
+      }
+    };
+    const mergeSignal =
+      signal === undefined
+        ? this.#commitAbort.signal
+        : sharedSignal([this.#commitAbort.signal, signal]);
+    try {
+      return await this.#publishMaintenance({
+        label: `compact-merge t${String(state.tableId)} i${String(indexId)}`,
+        budget: grant,
+        run: async ({ writer, delta, retired, lock, commit }) => {
+          let maxInputLevel = 0;
+          for (const r of inputs) if (r.level > maxInputLevel) maxInputLevel = r.level;
+          const targetLevel =
+            from === 0 && to === current.length ? 1 : Math.min(255, maxInputLevel + 1);
+          output = await mergeRuns({
+            space: this.#space,
+            writer,
+            grant,
+            outputBudget: this.#metadataBudget,
+            readers,
+            level: targetLevel,
+            bottom,
+            policy: this.#mergePolicy,
+            stopped: () => this.#closed || this.failure !== null || signal?.aborted === true,
+            signal: mergeSignal,
+          });
+          if (mustLandBelow !== undefined) {
+            let newMaxEnd = 0;
+            for (const run of output.runs) {
+              const ext = runExtent(run);
+              const end = ext.offset + ext.length;
+              if (end > newMaxEnd) newMaxEnd = end;
+            }
+            if (newMaxEnd >= mustLandBelow) {
+              await writer.abort();
+              return false;
+            }
+          }
+          await lock();
+          const latest = state.view.runs.get(indexId) ?? [];
+          const at = latest.indexOf(need(inputs[0]));
+          const root = state.root;
+          const holds =
+            root !== null &&
+            (root.keyIndex?.indexId === indexId ||
+              root.secondaryIndexes.some((idx) => idx.indexId === indexId));
+          if (
+            this.#tables.get(state.tableId) !== state ||
+            !holds ||
+            at < 0 ||
+            inputs.some((run, k) => latest[at + k] !== run)
+          ) {
+            await writer.abort();
+            return false;
+          }
+          const runs = [
+            ...latest.slice(0, at),
+            ...output.runs,
+            ...latest.slice(at + inputs.length),
+          ];
+          const withRuns = (idx: IndexRoot): IndexRoot =>
+            idx.indexId === indexId ? { ...idx, runs } : idx;
+          const tableRoot: TableRoot = {
+            ...root,
+            keyIndex: root.keyIndex === null ? null : withRuns(root.keyIndex),
+            secondaryIndexes: root.secondaryIndexes.map(withRuns),
+          };
+          for (const run of inputs) retired.push(runExtent(run));
+          const selected = await this.#nextRootIf(
+            writer,
+            retired,
+            new Map([[state.tableId, this.#madeFrom(state, tableRoot)]]),
+            delta,
+            null,
+            null,
+          );
+          if (typeof selected === "string") {
+            await writer.abort();
+            return false;
+          }
+          const mergedOutput = output;
+          await commit({
+            selected,
+            install: (_next, funding) => {
+              const viewRuns = new Map(state.view.runs);
+              viewRuns.set(indexId, runs);
+              this.#setView(state, { ...state.view, runs: viewRuns }, funding.budget);
+              this.#holdRelease(
+                () => {
+                  this.#dropRunReaders(inputs);
+                },
+                () => this.#runReaderBytes(inputs),
+                "resident",
+              );
+              releaseMergeResources();
+              this.maintenance.merges += 1;
+              if (bottom) this.maintenance.bottomMerges += 1;
+              this.maintenance.mergeBytes += mergedOutput.bytesWritten;
+            },
+          });
+          return true;
+        },
+        cleanup: releaseMergeResources,
+      });
+    } finally {
+      releaseMergeResources();
+    }
+  }
+
+  /**
+   * Relocates any live row group, index run, directory, statistics blob, catalog blob, or FTS
+   * checkpoint whose extent end exceeds `cutoff` ONLY when it fits into tracked free space
+   * strictly below its current offset, guaranteeing monotonic shrinkage and idempotent convergence.
+   */
+  async #relocateTailPass(
+    targetTableIds: readonly number[],
+    cutoff: number,
+    dataBytes: number,
+    allowCatalogRelocate: boolean,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly groups: number;
+    readonly runs: number;
+    readonly metadata: boolean;
+    readonly tables: ReadonlySet<number>;
+  }> {
+    let groupsMoved = 0;
+    let runsMoved = 0;
+    const touched = new Set<number>();
+
+    // 1. Relocate tail-resident index runs only when they fit inside lower free space.
+    for (const tableId of targetTableIds) {
+      this.#check();
+      signal?.throwIfAborted();
+      const state = this.#tables.get(tableId);
+      const def = this.#catalog.table(tableId);
+      if (state === undefined || def === undefined || state.root === null) continue;
+      for (const index of def.indexes) {
+        const runs = state.view.runs.get(index.id) ?? [];
+        if (runs.length === 0) continue;
+        let maxRunEnd = 0;
+        let totalRunBytes = 0;
+        let maxRunExtent = 0;
+        for (const run of runs) {
+          const ext = runExtent(run);
+          if (ext.offset + ext.length > maxRunEnd) maxRunEnd = ext.offset + ext.length;
+          totalRunBytes += ext.length;
+          if (ext.length > maxRunExtent) maxRunExtent = ext.length;
+        }
+        if (maxRunEnd <= cutoff) continue;
+        const avail = this.#space.freeSpaceBelow?.(maxRunEnd);
+        if (avail !== undefined && (avail.largest < maxRunExtent || avail.total < totalRunBytes))
+          continue;
+        const merged = await this.#metadataAsync(
+          () =>
+            this.#compactMergeIndexRuns(state, index.id, 0, runs.length, true, signal, maxRunEnd),
+          signal,
+          true,
+        );
+        if (merged) {
+          runsMoved += 1;
+          touched.add(tableId);
+          this.maintenance.tailRelocations += 1;
+        }
+      }
+    }
+
+    // 2. Relocate tail-resident row groups one writer at a time (highest tail offset first).
+    //    Each group uses its own writer so a group that cannot land strictly lower aborts cleanly
+    //    without ever leaving unreachable extents in a published extent list.
+    const tailCandidates: Array<{
+      readonly tableId: number;
+      readonly at: number;
+      readonly group: GroupRef;
+      readonly maxEnd: number;
+      readonly maxExtent: number;
+      readonly storedBytes: number;
+    }> = [];
+    for (const tableId of targetTableIds) {
+      this.#check();
+      signal?.throwIfAborted();
+      const state = this.#tables.get(tableId);
+      const def = this.#catalog.table(tableId);
+      if (
+        state === undefined ||
+        def === undefined ||
+        state.root === null ||
+        state.pendingTruncate !== null ||
+        state.stagings.size > 0
+      )
+        continue;
+      const before = state.view.groups;
+      before.retain();
+      try {
+        for (let at = 0; at < before.count; at++) {
+          this.#check();
+          signal?.throwIfAborted();
+          const group = before.get(at);
+          const held = await this.#metadata.groupRoot(group.root, this.#metadataBudget);
+          let maxEnd: number;
+          let maxExtent: number;
+          let storedBytes: number;
+          try {
+            maxEnd = groupMaxExtentEnd(group, held.value);
+            maxExtent = groupMaxExtentLength(group, held.value);
+            storedBytes = groupStoredBytes(group, held.value);
+          } finally {
+            held.release();
+          }
+          if (maxEnd > cutoff) {
+            tailCandidates.push({ tableId, at, group, maxEnd, maxExtent, storedBytes });
+          }
+        }
+      } finally {
+        before.release();
+      }
+    }
+    tailCandidates.sort((a, b) => b.maxEnd - a.maxEnd);
+
+    for (const candidate of tailCandidates) {
+      this.#check();
+      signal?.throwIfAborted();
+      const avail = this.#space.freeSpaceBelow?.(candidate.maxEnd);
+      if (
+        avail !== undefined &&
+        (avail.largest < candidate.maxExtent || avail.total < candidate.storedBytes)
+      )
+        continue;
+      const moved = await this.#metadataAsync(
+        () =>
+          this.#relocateSingleTailGroup(
+            candidate.tableId,
+            candidate.at,
+            candidate.group,
+            candidate.maxEnd,
+            signal,
+          ),
+        signal,
+        true,
+      );
+      if (moved) {
+        groupsMoved += 1;
+        touched.add(candidate.tableId);
+      }
+    }
+
+    // 3. Relocate tail-resident FTS checkpoint in its own writer (aborts cleanly unless strictly lower).
+    let ftsMoved = false;
+    if (
+      allowCatalogRelocate &&
+      this.#root.fts.checkpoint !== null &&
+      this.#root.fts.staged === null
+    ) {
+      ftsMoved = await this.#metadataAsync(
+        () => this.#relocateTailFtsCheckpoint(cutoff, signal),
+        signal,
+        true,
+      );
+    }
+
+    // 4. Relocate tail-resident directories, statistics, and catalog blobs when lower free space
+    //    holds them strictly below their prior offsets.
+    const remainingHoles = this.#space.freeSpaceBelow?.(dataBytes) ?? {
+      total: this.#space.stats.freeBytes,
+      largest: this.#space.stats.freeBytes,
+    };
+    const movedResult =
+      remainingHoles.total >= 4096 && remainingHoles.largest >= 4096
+        ? await this.#metadataAsync(
+            () =>
+              this.#relocateTailMetadata(
+                targetTableIds,
+                cutoff,
+                remainingHoles,
+                allowCatalogRelocate,
+                signal,
+              ),
+            signal,
+            true,
+          )
+        : { metadata: false, tables: new Set<number>() };
+    const metadataMoved = ftsMoved || movedResult.metadata;
+    for (const id of movedResult.tables) touched.add(id);
+
+    return { groups: groupsMoved, runs: runsMoved, metadata: metadataMoved, tables: touched };
+  }
+
+  /** Relocates a tail-resident FTS checkpoint chain in its own writer, aborting unless strictly lower. */
+  async #relocateTailFtsCheckpoint(cutoff: number, signal?: AbortSignal): Promise<boolean> {
+    const startingFtsCheckpoint = this.#root.fts.checkpoint;
+    if (startingFtsCheckpoint === null || this.#root.fts.staged !== null) return false;
+
+    return this.#publishMaintenance({
+      label: "compact tail fts",
+      run: async ({ writer, delta, retired, lock, commit }) => {
+        const movedFts = await relocateFtsCheckpoint({
+          space: this.#space,
+          writer,
+          budget: this.#metadataBudget,
+          checkpoint: startingFtsCheckpoint,
+          cutoff,
+          check: () => this.#check(),
+          ...(signal === undefined ? {} : { signal }),
+        });
+        if (movedFts === null || movedFts.newMaxEnd >= movedFts.oldMaxEnd) {
+          await writer.abort();
+          return false;
+        }
+        retireOnce(retired, movedFts.retired);
+
+        await lock();
+        const latestFts: ManifestRoot["fts"] = this.#root.fts;
+        if (latestFts.staged !== null || latestFts.checkpoint !== startingFtsCheckpoint) {
+          await writer.abort();
+          return false;
+        }
+        const selected = await this.#nextRootIf(
+          writer,
+          retired,
+          new Map(),
+          delta,
+          null,
+          null,
+          false,
+          movedFts.checkpoint,
+        );
+        if (typeof selected === "string") {
+          await writer.abort();
+          return false;
+        }
+        await commit({
+          selected,
+          install: (_root, funding) => {
+            residentChanged();
+            this.#publishState(funding.budget);
+            this.maintenance.tailRelocations += 1;
+            this.maintenance.compactionBytes += writer.bytes;
+          },
+        });
+        return true;
+      },
+    });
+  }
+
+  /** Relocates a single tail-resident row group in its own writer, aborting cleanly if it cannot land strictly lower. */
+  async #relocateSingleTailGroup(
+    tableId: number,
+    at: number,
+    expectedGroup: GroupRef,
+    oldMaxEnd: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const state = this.#tables.get(tableId);
+    const def = this.#catalog.table(tableId);
+    if (
+      state === undefined ||
+      def === undefined ||
+      state.root === null ||
+      state.pendingTruncate !== null ||
+      state.stagings.size > 0
+    )
+      return false;
+
+    const before = state.view.groups;
+    if (at >= before.count || before.get(at).groupId !== expectedGroup.groupId) return false;
+    before.retain();
+    const createdRef: { dir: GroupDirectory | null } = { dir: null };
+    try {
+      return await this.#publishMaintenance({
+        label: `compact tail g${String(expectedGroup.groupId)}`,
+        run: async ({ writer, delta, retired, lock, commit }) => {
+          const relocated = await relocateTailGroup({
+            space: this.#space,
+            metadata: this.#metadata,
+            writer,
+            budget: this.#metadataBudget,
+            def,
+            group: expectedGroup,
+            gzip: this.#compactionPolicy.gzip,
+            check: () => this.#check(),
+            ...(signal === undefined ? {} : { signal }),
+          });
+          if (relocated === null) {
+            await writer.abort();
+            return false;
+          }
+          const newMaxEnd = groupMaxExtentEnd(relocated.group, relocated.root);
+          if (newMaxEnd >= oldMaxEnd) {
+            await writer.abort();
+            return false;
+          }
+          await this.#collectGroupExtents(expectedGroup, retired);
+          const changes = new Map<number, GroupRef | null>([[at, relocated.group]]);
+          const groups = before.with(changes, [], this.#metadataBudget);
+          createdRef.dir = groups;
+          const rewritten = await this.#writeDirectory(writer, state, groups, at, retired);
+
+          await lock();
+          const latest = this.#tables.get(tableId);
+          if (latest !== state || latest.root === null || latest.view.groups !== before) {
+            await writer.abort();
+            return false;
+          }
+          const tableRoot: TableRoot = {
+            ...latest.root,
+            groups: rewritten.directory,
+            groupCount: groups.count,
+            liveRowCount: groups.liveRowCount,
+          };
+          const selected = await this.#nextRootIf(
+            writer,
+            retired,
+            new Map([[tableId, this.#madeFrom(state, tableRoot)]]),
+            delta,
+            null,
+            null,
+          );
+          if (typeof selected === "string") {
+            await writer.abort();
+            return false;
+          }
+          const statisticsCharge = state.metadataBytes - pageIndexBytes(state.pages.length);
+          const metadataBytes = pageIndexBytes(rewritten.pages.length) + statisticsCharge;
+          const growth = metadataBytes - state.metadataBytes;
+          await commit({
+            selected,
+            positiveMetadataGrowth: Math.max(0, growth),
+            install: (_root, funding) => {
+              if (growth < 0) this.#chargeMetadata(growth);
+              state.metadataBytes = metadataBytes;
+              state.pages = rewritten.pages;
+              this.#putView(state, { ...state.view, groups });
+              residentChanged();
+              this.#publishState(funding.budget);
+              this.maintenance.tailRelocations += 1;
+              this.maintenance.compactionBytes += writer.bytes;
+            },
+          });
+          return true;
+        },
+        cleanup: () => {
+          createdRef.dir?.releaseCreation();
+          createdRef.dir = null;
+        },
+      });
+    } finally {
+      createdRef.dir?.releaseCreation();
+      before.release();
+    }
+  }
+
+  /** Relocates tail-resident directories, statistics, and catalog blobs into strictly lower holes. */
+  async #relocateTailMetadata(
+    targetTableIds: readonly number[],
+    cutoff: number,
+    holes: { readonly total: number; readonly largest: number },
+    allowCatalogRelocate: boolean,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly metadata: boolean;
+    readonly tables: ReadonlySet<number>;
+  }> {
+    const pinnedList: GroupDirectory[] = [];
+    try {
+      return await this.#publishMaintenance({
+        label: "compact tail relocate",
+        run: async ({ writer, delta, retired, lock, commit }) => {
+          let holeBudget = holes.total;
+          const largestHole = holes.largest;
+          // Pack tiny mid-file metadata blobs (catalog/dir/stats) into the low 256 KiB zone only
+          // when significant free space (>= 512 KiB) exists to coalesce around them.
+          const lowMetaZone = 256 * 1024;
+          const packMidFile = holes.total >= 512 * 1024;
+          const lowHoles = packMidFile ? this.#space.freeSpaceBelow?.(lowMetaZone) : undefined;
+          let lowBudget = lowHoles?.total ?? 0;
+          const lowLargest = lowHoles?.largest ?? 0;
+          let oldMetaMaxEnd = 0;
+          let rewriteCatalog = false;
+          if (allowCatalogRelocate) {
+            let catalogPastCutoff = false;
+            let catalogMaxEnd = 0;
+            let catalogBytes = 0;
+            let maxCatalogExtent = 0;
+            for await (const event of catalogStorageEvents(
+              this.#root.catalog,
+              this.#space,
+              this.#metadataBudget,
+              signal ?? this.#signal,
+            )) {
+              const ext = event.ref.extent;
+              const end = ext.offset + ext.length;
+              if (end > cutoff) catalogPastCutoff = true;
+              if (end > catalogMaxEnd) catalogMaxEnd = end;
+              catalogBytes += ext.length;
+              if (ext.length > maxCatalogExtent) maxCatalogExtent = ext.length;
+            }
+            const catalogInMidFile =
+              packMidFile &&
+              catalogMaxEnd > lowMetaZone &&
+              maxCatalogExtent <= lowLargest &&
+              catalogBytes <= lowBudget;
+            const catalogAvail = this.#space.freeSpaceBelow?.(catalogMaxEnd);
+            const catalogFitsLower =
+              catalogAvail === undefined ||
+              (catalogAvail.largest >= maxCatalogExtent && catalogAvail.total >= catalogBytes);
+            if (
+              (catalogPastCutoff || catalogInMidFile) &&
+              catalogFitsLower &&
+              maxCatalogExtent <= largestHole &&
+              catalogBytes <= holeBudget
+            ) {
+              rewriteCatalog = true;
+              if (catalogMaxEnd > oldMetaMaxEnd) oldMetaMaxEnd = catalogMaxEnd;
+              holeBudget -= catalogBytes;
+              if (catalogInMidFile) lowBudget -= catalogBytes;
+            }
+          }
+
+          const tableUpdates: Array<{
+            readonly state: TableState;
+            readonly before: GroupDirectory;
+            readonly directory: TableRoot["groups"];
+            readonly pages: readonly GroupPageEntry[];
+            readonly statistics: BlobRef | null;
+            readonly statisticsCharge: number;
+          }> = [];
+
+          for (const tableId of targetTableIds) {
+            this.#check();
+            signal?.throwIfAborted();
+            const state = this.#tables.get(tableId);
+            const def = this.#catalog.table(tableId);
+            if (
+              state === undefined ||
+              def === undefined ||
+              state.root === null ||
+              state.pendingTruncate !== null ||
+              state.stagings.size > 0
+            )
+              continue;
+
+            const before = state.view.groups;
+            before.retain();
+            pinnedList.push(before);
+
+            // Check whether directory index/pages or statistics blob sit past cutoff or mid-file.
+            const dirRoot = state.root.groups;
+            let dirPastCutoff =
+              !isEmptyDirectory(dirRoot) && dirRoot.extent.offset + dirRoot.extent.length > cutoff;
+            let dirMaxEnd = isEmptyDirectory(dirRoot)
+              ? 0
+              : dirRoot.extent.offset + dirRoot.extent.length;
+            let dirBytes = isEmptyDirectory(dirRoot) ? 0 : dirRoot.extent.length;
+            let maxDirExtent = dirBytes;
+            for (const page of state.pages) {
+              const ext = page.ref.extent;
+              const end = ext.offset + ext.length;
+              if (end > cutoff) dirPastCutoff = true;
+              if (end > dirMaxEnd) dirMaxEnd = end;
+              dirBytes += ext.length;
+              if (ext.length > maxDirExtent) maxDirExtent = ext.length;
+            }
+            const dirInMidFile =
+              packMidFile &&
+              dirMaxEnd > lowMetaZone &&
+              maxDirExtent <= lowLargest &&
+              dirBytes <= lowBudget;
+            if (dirInMidFile) dirPastCutoff = true;
+            const dirAvail = dirPastCutoff ? this.#space.freeSpaceBelow?.(dirMaxEnd) : undefined;
+            if (
+              dirPastCutoff &&
+              (maxDirExtent > largestHole ||
+                dirBytes > holeBudget ||
+                (dirAvail !== undefined &&
+                  (dirAvail.largest < maxDirExtent || dirAvail.total < dirBytes)))
+            ) {
+              dirPastCutoff = false;
+            }
+
+            const statRef = state.root.statistics;
+            const statEnd = statRef === null ? 0 : statRef.extent.offset + statRef.extent.length;
+            let statPastCutoff = statRef !== null && statEnd > cutoff;
+            const statInMidFile =
+              packMidFile &&
+              statRef !== null &&
+              statEnd > lowMetaZone &&
+              statRef.extent.length <= lowLargest &&
+              statRef.extent.length <= lowBudget;
+            if (statInMidFile) statPastCutoff = true;
+            const statAvail = statPastCutoff ? this.#space.freeSpaceBelow?.(statEnd) : undefined;
+            if (
+              statPastCutoff &&
+              statRef !== null &&
+              (statRef.extent.length > largestHole ||
+                statRef.extent.length > holeBudget ||
+                (statAvail !== undefined &&
+                  (statAvail.largest < statRef.extent.length ||
+                    statAvail.total < statRef.extent.length)))
+            ) {
+              statPastCutoff = false;
+            }
+
+            if (!dirPastCutoff && !statPastCutoff) continue;
+
+            let directory = state.root.groups;
+            let pages = state.pages;
+            if (dirPastCutoff) {
+              if (dirMaxEnd > oldMetaMaxEnd) oldMetaMaxEnd = dirMaxEnd;
+              const rewritten = await this.#writeDirectory(writer, state, before, 0, retired);
+              directory = rewritten.directory;
+              pages = rewritten.pages;
+              holeBudget -= dirBytes;
+              if (dirInMidFile) lowBudget -= dirBytes;
+            }
+
+            let statistics = statRef;
+            let statisticsCharge = state.metadataBytes - pageIndexBytes(state.pages.length);
+            if (statPastCutoff) {
+              if (statEnd > oldMetaMaxEnd) oldMetaMaxEnd = statEnd;
+              const oldStat = need(statRef);
+              const raw = await readBlob(this.#space, oldStat, this.#metadataBudget);
+              statisticsCharge = parseCharge(raw.length);
+              statistics = need((await writer.write([raw])).blobs[0]);
+              retireOnce(retired, [oldStat.extent]);
+              holeBudget -= oldStat.extent.length;
+              if (statInMidFile) lowBudget -= oldStat.extent.length;
+            }
+
+            tableUpdates.push({
+              state,
+              before,
+              directory,
+              pages,
+              statistics,
+              statisticsCharge,
+            });
+          }
+
+          if (tableUpdates.length === 0 && !rewriteCatalog) {
+            await writer.abort();
+            return { metadata: false, tables: new Set() };
+          }
+
+          await lock();
+          const changedRoots = new Map<number, TableRoot>();
+          for (const item of tableUpdates) {
+            if (
+              this.#tables.get(item.state.tableId) !== item.state ||
+              item.state.root === null ||
+              item.state.view.groups !== item.before
+            ) {
+              await writer.abort();
+              return { metadata: false, tables: new Set() };
+            }
+            const tableRoot: TableRoot = {
+              ...item.state.root,
+              groups: item.directory,
+              groupCount: item.before.count,
+              liveRowCount: item.before.liveRowCount,
+              statistics: item.statistics,
+            };
+            changedRoots.set(item.state.tableId, this.#madeFrom(item.state, tableRoot));
+          }
+
+          const selected = await this.#nextRootIf(
+            writer,
+            retired,
+            changedRoots,
+            delta,
+            null,
+            null,
+            rewriteCatalog,
+            null,
+          );
+          if (typeof selected === "string") {
+            await writer.abort();
+            return { metadata: false, tables: new Set() };
+          }
+          // Enforce strict lower landing across every extent written by this metadata relocation.
+          let newMetaMaxEnd = 0;
+          for (const ext of writer.extents) {
+            const end = ext.offset + ext.length;
+            if (end > newMetaMaxEnd) newMetaMaxEnd = end;
+          }
+          if (newMetaMaxEnd >= oldMetaMaxEnd) {
+            await writer.abort();
+            return { metadata: false, tables: new Set() };
+          }
+          const growths = tableUpdates.map((item) => {
+            const metadataBytes = pageIndexBytes(item.pages.length) + item.statisticsCharge;
+            const growth = metadataBytes - item.state.metadataBytes;
+            return { metadataBytes, growth, positiveGrowth: Math.max(0, growth) };
+          });
+          const totalPositiveGrowth = growths.reduce((sum, entry) => sum + entry.positiveGrowth, 0);
+          const touched = new Set<number>();
+          await commit({
+            selected,
+            positiveMetadataGrowth: totalPositiveGrowth,
+            install: (_root, funding) => {
+              for (let i = 0; i < tableUpdates.length; i++) {
+                const item = need(tableUpdates[i]);
+                const { metadataBytes, growth } = need(growths[i]);
+                if (growth < 0) this.#chargeMetadata(growth);
+                item.state.metadataBytes = metadataBytes;
+                item.state.pages = item.pages;
+                touched.add(item.state.tableId);
+              }
+              residentChanged();
+              this.#publishState(funding.budget);
+              if (rewriteCatalog) this.maintenance.tailRelocations += 1;
+              this.maintenance.compactionBytes += writer.bytes;
+            },
+          });
+
+          return {
+            metadata: rewriteCatalog || tableUpdates.length > 0,
+            tables: touched,
+          };
+        },
+      });
+    } finally {
+      for (const p of pinnedList) p.release();
+    }
+  }
+
   /** Forgets the resident parts of runs no view can reach any more, returning their charge. */
   /** The resident bytes of `runs`' open readers (what `#dropRunReaders` returns). */
   #runReaderBytes(runs: readonly RunRef[]): number {
@@ -11248,6 +13253,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  /** Collects every extent owned exclusively by `group` into `retired` (deduplicated). */
+  async #collectGroupExtents(group: GroupRef, retired: ExtentRef[]): Promise<void> {
+    const held = await this.#metadata.groupRoot(group.root, this.#metadataBudget);
+    const extents: ExtentRef[] = [group.root.extent];
+    try {
+      const root = held.value;
+      if (group.deletions !== null) extents.push(group.deletions.extent);
+      if (root.rowIds.kind === "column") extents.push(root.rowIds.ref.extent);
+      for (const column of root.columns) {
+        extents.push(column.data.extent, column.directory.extent);
+        if (column.distinctSketch !== null) extents.push(column.distinctSketch.extent);
+        if (column.aggregateSummary !== null) extents.push(column.aggregateSummary.extent);
+      }
+    } finally {
+      held.release();
+    }
+    retireOnce(retired, extents);
+  }
+
+  /** Recomputes table planning totals across all surviving groups in `groups`. */
+  async #recomputeTableTotals(
+    groups: GroupDirectory,
+    knownRoots?: ReadonlyMap<number, GroupRoot>,
+  ): Promise<Map<number, Totals>> {
+    const totals = new Map<number, Totals>();
+    for (let at = 0; at < groups.count; at++) {
+      this.#check();
+      if (taskClock.due()) await yieldTask();
+      const groupId = groups.groupId(at);
+      const known = knownRoots?.get(groupId);
+      if (known !== undefined) {
+        addGroup(totals, known);
+        continue;
+      }
+      const held = await this.#metadata.groupRoot(groups.root(at), this.#metadataBudget);
+      try {
+        addGroup(totals, held.value);
+      } finally {
+        held.release();
+      }
+    }
+    return totals;
+  }
+
   async #writeGroup(writer: ExtentWriter, memtable: Memtable): Promise<GroupRoot> {
     const dimensions = nativeGroupOptions(memtable);
     let next = dimensions.next();
@@ -11265,6 +13314,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       charge: this.#metadataBudget,
     });
     const chunks = Math.ceil(memtable.rowCount / MEMORY_CHUNK_ROWS);
+    let decodedBytes = 0;
     for (let chunk = 0; chunk < chunks; chunk++) {
       const length = Math.min(MEMORY_CHUNK_ROWS, memtable.rowCount - chunk * MEMORY_CHUNK_ROWS);
       const vectors = memtable.chunks.map((list) => {
@@ -11272,10 +13322,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (stored === undefined) throw new RangeError("A memtable chunk is missing");
         return stored.view(length);
       });
+      decodedBytes += measureSliceBytes(vectors, length);
       await group.append(vectors, length, 0);
     }
     const written = await group.finish();
-    return { rowCount: written.rowCount, rowIds: { kind: "dense" }, columns: written.columns };
+    return {
+      rowCount: written.rowCount,
+      ...(decodedBytes > 0 ? { decodedBytes } : {}),
+      rowIds: { kind: "dense" },
+      columns: written.columns,
+    };
   }
 
   async #writeBitmap(
@@ -11593,6 +13649,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
      * observation as the cut). False: no root, and null (the caller abandons and retries).
      */
     admits: ((globalLsn: number) => boolean) | null,
+    /** Force rewriting the catalog storage blob into `writer` (used by tail relocation). */
+    rewriteCatalog = false,
+    /** Relocated replacement for `this.#root.fts.checkpoint` (used by tail relocation). */
+    relocatedFtsCheckpoint: BlobRef | null = null,
   ): Promise<ManifestRoot | "cut" | "dropped"> {
     await this.#stagePendingRetirements(publication);
     if (this.#rootSelectionBoundary !== null)
@@ -11633,7 +13693,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     if (this.#rootSelectionBoundary !== null)
       await this.#rootSelectionBoundary("after", publication.kind);
-    let fts = this.#root.fts;
+    let fts =
+      relocatedFtsCheckpoint !== null
+        ? { ...this.#root.fts, checkpoint: relocatedFtsCheckpoint }
+        : this.#root.fts;
     let ftsThrough = this.#ftsCoveredLsn;
     const pending = this.#ftsPending;
     if (
@@ -11721,7 +13784,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (this.#catalog.table(tableId) !== undefined && catalog.table(tableId) === undefined)
         throw new TypeError("A root must carry every table root it publishes (see #flushable)");
     let catalogRef = this.#root.catalog;
-    if (catalog.version !== this.#root.catalogVersion) {
+    if (catalog.version !== this.#root.catalogVersion || rewriteCatalog) {
       catalogRef = await writeCatalogStorage(writer, catalog, this.#metadataBudget, this.#signal);
       const oldCatalog: ExtentRef[] = [];
       for await (const event of catalogStorageEvents(
@@ -11863,10 +13926,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     for (const previous of this.#root.tables)
       if (!tables.some((table) => table.tableId === previous.tableId))
         retireOnce(retired, await this.#tableExtents(previous, publication));
-    const clients = this.ledger.checkpoint().map((entry) => ({
-      ...entry,
-      outcomes: entry.outcomes.filter((outcome) => outcome.lsn <= globalLsn),
-    }));
+    // What no retry can need stays out of the root (format/ledger.ts "Durability and bounds").
+    this.ledger.prune(this.#now());
+    const clients = this.ledger.checkpoint().flatMap((entry) => {
+      const outcomes = entry.outcomes.filter((outcome) => outcome.lsn <= globalLsn);
+      // Clients kept in memory only for transient end markers carry no durable state.
+      if (entry.resolvedThrough === 0 && outcomes.length === 0) return [];
+      return [{ ...entry, outcomes }];
+    });
     const next: ManifestRoot = {
       formatVersion: MANIFEST_FORMAT_VERSION,
       databaseId: this.#root.databaseId,
@@ -12273,7 +14340,8 @@ async function readBlob(
 }
 
 /** What a publication is (tests and diagnostics). */
-export type PublicationKind = "initial" | "flush" | "merge" | "recycle" | "idle" | "stage" | "fts";
+export type PublicationKind =
+  "initial" | "flush" | "merge" | "recycle" | "idle" | "stage" | "fts" | "compact";
 
 /**
  * A memtable whose flush is due once its rows are committed: frozen, or staged (its flush folds

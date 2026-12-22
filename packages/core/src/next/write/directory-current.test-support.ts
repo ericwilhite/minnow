@@ -1,6 +1,7 @@
 import { Catalog } from "./catalog.js";
 import { decodeJson, need } from "./bytes.js";
 import type { CatalogStreamData } from "./catalog-stream.js";
+import { ByteReader } from "../format/bytes.js";
 import { encodeCatalogPage, encodeCatalogRoot } from "../format/catalog-pages.js";
 import { decodeListPage, encodeListPage, LIST_PAGE_EXTENTS } from "../storage/extent-list.js";
 import type { BlobRef } from "../storage/extents.js";
@@ -378,8 +379,19 @@ export function currentDirectoryRawFixture(
             const values = decodeGroupPage(raw(entry.ref), free).value;
             for (const group of values) {
               const old = raw(group.root);
-              const expanded = new Uint8Array(old.length + 1);
-              expanded.set(old);
+              // The archived root has neither `decodedBytes` (after the row count) nor the last
+              // column's aggregate flag: both absent, a zero byte each.
+              const reader = new ByteReader(old);
+              reader.u32();
+              reader.u8();
+              for (let extents = reader.uint(); extents > 0; extents--) {
+                reader.uint();
+                reader.uint();
+              }
+              reader.uint();
+              const expanded = new Uint8Array(old.length + 2);
+              expanded.set(old.subarray(0, reader.at));
+              expanded.set(old.subarray(reader.at), reader.at + 1);
               const current = decodeGroupRoot(expanded, free).value;
               if (
                 current.rowCount !== 1 ||

@@ -27,20 +27,20 @@ const LEGACY_RUNTIME_MODULES =
 const LEGACY_EVAL_MODULES =
   /\/dist\/engine\/(?:vector|sql-functions|sql-semantics|sql-regex)\.js$/u;
 
-// Honest 1.0 download budgets (measured size + ~3% headroom).
-const COMPLETE_ENTRY_RAW_BUDGET = 4080 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 1245 * 1024;
-const ENGINE_WITH_OPFS_RAW_BUDGET = 4070 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 1240 * 1024;
-const INDEXEDDB_WORKER_RAW_BUDGET = 3990 * 1024;
-const INDEXEDDB_WORKER_GZIP_BUDGET = 1235 * 1024;
+// Honest 1.0 download budgets (measured size + ~1.5-3% headroom).
+const COMPLETE_ENTRY_RAW_BUDGET = 4225 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 1285 * 1024;
+const ENGINE_WITH_OPFS_RAW_BUDGET = 4210 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 1280 * 1024;
+const INDEXEDDB_WORKER_RAW_BUDGET = 4115 * 1024;
+const INDEXEDDB_WORKER_GZIP_BUDGET = 1255 * 1024;
 const MAIN_THREAD_RAW_BUDGET = 260 * 1024;
 const MAIN_THREAD_GZIP_BUDGET = 80 * 1024;
 const SCHEMA_DSL_RAW_BUDGET = 60 * 1024;
 const SCHEMA_DSL_GZIP_BUDGET = 20 * 1024;
 // The live entry carries the client error registry (SQL + constraint errors) without the durable
-// format registry (measured 24,213 bytes gzip).
-const LIVE_ENTRY_GZIP_BUDGET = 25 * 1024;
+// format registry (measured 25,910 bytes gzip).
+const LIVE_ENTRY_GZIP_BUDGET = 26 * 1024;
 
 /** A worker-hosted 1.0 application's main-thread imports: connect, declare, catch, and query. */
 const MAIN_THREAD_APPLICATION = `

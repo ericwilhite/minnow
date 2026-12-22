@@ -997,15 +997,7 @@ describe("trigger-indexed-domain-preflight parity", () => {
           const pgDelState = await sqlStateOf(() =>
             pg.query("DELETE FROM p WHERE code = $1", [liveKey]),
           );
-          if (!withTrigger && action === "RESTRICT") {
-            // Non-trigger DELETE runs the legacy write path, which surfaces 23503 for RESTRICT
-            // (see write/fk-generated.test.ts); trigger DELETE and all UPDATE paths return exact 23001.
-            expect(["23503", "23001"], `DELETE ${action} trigger=false`).toContain(nextDelState);
-          } else {
-            expect(nextDelState, `DELETE ${action} trigger=${String(withTrigger)}`).toBe(
-              pgDelState,
-            );
-          }
+          expect(nextDelState, `DELETE ${action} trigger=${String(withTrigger)}`).toBe(pgDelState);
 
           for (const q of [
             "SELECT code FROM p ORDER BY code",
