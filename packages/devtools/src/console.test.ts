@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import { createConsole, rowCap } from "./console.js";
 import { el } from "./dom.js";
+import { classifyStatement } from "./statements.js";
 
 function result(count: number): QueryResult {
   return {
@@ -172,6 +173,35 @@ describe("scripts", () => {
     expect(h.query).not.toHaveBeenCalled();
     expect(h.notice()).toBeDefined();
     expect(h.editor.selectionStart).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe("statements only the 1.0 engine reads", () => {
+  const native = { extra: { describeCatalog: async () => ({}) } };
+
+  it.each([
+    "DROP TYPE mood",
+    "DROP SEQUENCE order_number",
+    "ALTER TABLE people ALTER COLUMN score SET NOT NULL",
+    "-- widen it\nALTER TABLE people ALTER COLUMN score DROP DEFAULT",
+    "CREATE SEQUENCE invoice_number START WITH 1000",
+  ])("rereads the catalog after %s", async (sql) => {
+    // The 0.x compiler cannot name the change, so the console goes by the verb.
+    expect(() => classifyStatement(sql)).toThrow();
+    const h = harness(native);
+    await h.view.runQuery(sql);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.onCatalogChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the catalog alone after a write", async () => {
+    const sql =
+      "MERGE INTO people USING changes ON people.id = changes.id WHEN MATCHED THEN DO NOTHING";
+    expect(() => classifyStatement(sql)).toThrow();
+    const h = harness(native);
+    await h.view.runQuery(sql);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.onCatalogChange).not.toHaveBeenCalled();
   });
 });
 

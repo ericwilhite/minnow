@@ -239,8 +239,9 @@ for the semver and stored-format compatibility policy.
   a `LIMIT`, `OFFSET`, `FOR UPDATE`, or a trailing comment, also in Live mode. Running a script no longer
   joins two statements when a column is named `begin`. A row stays visible in
   the explorer after you edit its primary key. CSV exports with line breaks in a column name are
-  correct. Downloading or restoring a snapshot shows the bytes copied so far instead of `0%`.
-  Restoring a snapshot warns that it replaces the database, and says when a file was written
+  correct. The console refreshes the sidebar after every `CREATE`, `ALTER`, and `DROP`, such as
+  `DROP TYPE` or `ALTER COLUMN`. Downloading or restoring a snapshot shows the bytes copied so far
+  instead of `0%`. Restoring a snapshot warns that it replaces the database, and says when a file was written
   by a newer Minnow. A failed query clears the old rows, `isOpen` is `false` after `destroy()`, and
   mounting twice in one container removes the first panel.
 

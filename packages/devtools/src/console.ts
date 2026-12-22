@@ -194,10 +194,11 @@ function fallbackNativeIntent(sql: string): StatementIntent {
       confirm: false,
     };
   }
+  const schemaChange = verb === "CREATE" || verb === "ALTER" || verb === "DROP";
   const destructive = verb === "DROP" || verb === "DELETE" || verb === "TRUNCATE";
   return {
     kind: "execute",
-    operation: verb === "MERGE" ? "merge" : "native-statement",
+    operation: verb === "MERGE" ? "merge" : schemaChange ? "schema-change" : "native-statement",
     summary: {
       title: `Run ${verb.length > 0 ? verb : "statement"}`,
       facts: [["statement", verb.length > 0 ? verb : "SQL"]],

@@ -22,7 +22,9 @@ export type StatementIntent =
             CompiledStatement["kind"],
             "select" | "insert" | "update" | "delete" | "set" | "show"
           >
-        | "native-statement";
+        | "native-statement"
+        /** CREATE, ALTER or DROP in a form only the 1.0 engine reads. */
+        | "schema-change";
       summary: StatementSummary;
       /**
        * Whether the statement is described and confirmed before it runs. Off only for `BEGIN` and
@@ -264,6 +266,7 @@ const catalogOperations: ReadonlySet<string> = new Set([
   "drop-view",
   "create-trigger",
   "drop-trigger",
+  "schema-change",
 ]);
 
 /** Whether a successful run changes what the catalog says, so the rail and completion reread it. */
