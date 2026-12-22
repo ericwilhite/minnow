@@ -1,5 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+// The panel loads these on first use. Loaded here, so the waits below time the panel and not the
+// module transform, which alone passed their second on a busy CI runner.
+import "@minnowdb/core/snapshots";
+import "./statements.js";
 import { createDevtools } from "./devtools.js";
 import { messageOf } from "./errors.js";
 import { createSnapshotActions } from "./panel/snapshot.js";

@@ -1,5 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+// Loaded on first use by the panel, and here first: the waits below time the panel, not the module
+// transform (see ../../src/devtools-ux.dom.test.ts).
+import "@minnowdb/core/snapshots";
+import "../../dist/statements.js";
 import { MinnowDatabase } from "../../../core/dist/next/owner/database.js";
 import { MemoryBackend } from "../../../core/dist/next/storage/memory-store.js";
 import { SimLocks } from "../../../core/dist/next/storage/sim-disk.js";
