@@ -17,9 +17,10 @@ function collect(port: { onmessage: ((event: MessageEvent) => void) | null }): u
   return seen;
 }
 
-/** Lets every queued local delivery run (one real task is more than enough once idle). */
-function settle(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+/** Lets every queued local delivery run. Each may need a real task of its own: on a slow machine one
+ * delivery can use up its burst (`LOCAL_BURST_MS`), and the next then waits for a task. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 afterEach(() => {
