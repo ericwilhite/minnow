@@ -90,13 +90,13 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
       }
       // Acknowledge every pending delivery so retained baselines are evictable, then apply
       // governor pressure so live-cache eviction actually runs and is audited.
-      for (const sub of open) {
-        for (const version of sub.pending.splice(0)) sub.handle.ack(version, true);
-      }
-      await until(() => runtime.stats.running === 0 && runtime.stats.dirty === 0);
-      for (const sub of open) {
-        for (const version of sub.pending.splice(0)) sub.handle.ack(version, true);
-      }
+      // Keep acknowledging: a subscription has one unacknowledged result at most, so one that
+      // arrives after the others were acknowledged holds back the run its table's change asked for.
+      await until(() => {
+        for (const sub of open)
+          for (const version of sub.pending.splice(0)) sub.handle.ack(version, true);
+        return runtime.stats.running === 0 && runtime.stats.dirty === 0;
+      });
       if (runtime.auditTotals().tracked.evictable === 0) {
         const sub = {
           handle: null as unknown as LiveHandle,
