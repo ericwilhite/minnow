@@ -43,6 +43,9 @@ ORDER BY r.return_id
 LIMIT 5
 ```
 
+Adding an `INTERVAL` to a `TIME`, or subtracting one, gives a `TIME` that wraps at midnight, so
+`TIME '23:00' + INTERVAL '90 minutes'` is `00:30:00`. Subtracting two `TIME` values gives an `INTERVAL`.
+
 `TIMESTAMP` and `TIMESTAMPTZ` values preserve full microsecond precision and return as ISO 8601 strings in JavaScript.
 
 ## Joins

@@ -1461,7 +1461,7 @@
       "status": "unsupported",
       "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total",
       "error": "The executor does not support add(interval, interval)",
-      "notes": "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates and timestamps, but an interval + interval result is refused."
+      "notes": "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused."
     },
     {
       "id": "ddl.enum",
@@ -1709,8 +1709,8 @@
     {
       "id": "type.time",
       "status": "supported",
-      "example": "SELECT TIME '12:00:00' AS at, CAST(TIME '12:00:00.500' AS TEXT) AS half",
-      "notes": "A time of day without a time zone, returned as PostgreSQL's text: HH:MM:SS, with fractional seconds only when nonzero and without trailing zeros."
+      "example": "SELECT TIME '12:00:00' AS at, CAST(TIME '12:00:00.500' AS TEXT) AS half, TIME '23:00' + INTERVAL '90 minutes' AS later, TIME '12:00' - TIME '09:30' AS worked",
+      "notes": "A time of day without a time zone, returned as PostgreSQL's text: HH:MM:SS, with fractional seconds only when nonzero and without trailing zeros. A time plus or minus an INTERVAL is a time that wraps at midnight and ignores the interval's months and days; time - time is an INTERVAL."
     },
     {
       "id": "type.timestamp-text",
@@ -1827,7 +1827,7 @@
       "status": "unsupported",
       "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total FROM rows",
       "error": "The executor does not support add(interval, interval)",
-      "notes": "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, date ± integer, and a date or timestamp ± an interval are; see expression.timestamp-minus-timestamp."
+      "notes": "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp."
     },
     {
       "id": "expression.date-minus-date",

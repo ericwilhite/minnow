@@ -157,6 +157,8 @@ for the semver and stored-format compatibility policy.
     aggregates can now share a `SELECT` with `ARRAY_AGG`, `STRING_AGG`, and the JSON aggregates.
     Before, the query was refused, with a message about JSON aggregation. `COUNT(DISTINCT ...)` over a
     `JSON` column fails with `42883`, as in PostgreSQL.
+  - `TIME` plus or minus an `INTERVAL` gives a `TIME` that wraps at midnight, and `TIME - TIME` gives an
+    `INTERVAL`. Before, these were refused.
   - `ESCAPE` after `LIKE`, `ILIKE`, and `SIMILAR TO` takes any text expression, such as a column or a
     parameter, not only a string constant. `ESCAPE NULL` gives `NULL`, and more than one character
     fails with `22025` when the row is read, as in PostgreSQL.

@@ -165,10 +165,10 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // Operators: `+ - * / %`, unary `-`, and `||`.
   json_get: sig("j,t>j|j,i4>j|jb,t>jb|jb,i4>jb"),
   json_get_text: sig("j,t>t|j,i4>t|jb,t>t|jb,i4>t"),
-  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,iv>iv")],
+  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv")],
   sub: [
     ...arithBase,
-    ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,tm>iv|iv,iv>iv"),
+    ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,iv>tm|tm,tm>iv|iv,iv>iv"),
   ],
   mul: [...arithBase, ...sig("iv,f8>iv|f8,iv>iv")],
   /** Integer division truncates toward zero (PostgreSQL's int `/`). */

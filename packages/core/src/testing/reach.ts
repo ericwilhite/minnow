@@ -5262,6 +5262,26 @@ export const DISTINCT_SIBLING_REACH = [
   "no rows",
 ] as const;
 
+export const TIME_ARITHMETIC_FORMS = [
+  "time + interval",
+  "interval + time",
+  "time - interval",
+  "time - time",
+] as const;
+/** TIME arithmetic: each operator over columns, constants and parameters, and where it wraps. */
+export const TIME_ARITHMETIC_REACH = [
+  ...TIME_ARITHMETIC_FORMS.flatMap((form) =>
+    (["columns", "constants", "parameters"] as const).map((from) => `${form}, ${from}` as const),
+  ),
+  "wraps past midnight",
+  "wraps before midnight",
+  "ignores months and days",
+  "24:00:00",
+  "negative difference",
+  "NULL",
+  "22008",
+] as const;
+
 export const LIKE_ESCAPE_OPERATORS = [
   "LIKE",
   "ILIKE",

@@ -128,7 +128,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "expression.interval-values",
     error: "The executor does not support add(interval, interval)",
     notes:
-      "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, date ± integer, and a date or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
+      "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
   },
   {
     id: "expression.row-constructor-value",
@@ -309,7 +309,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "type.interval-arithmetic",
     error: "The executor does not support add(interval, interval)",
     notes:
-      "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates and timestamps, but an interval + interval result is refused.",
+      "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused.",
   },
   {
     id: "window.distinct-aggregate",

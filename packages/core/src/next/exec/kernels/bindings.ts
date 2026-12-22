@@ -30,6 +30,7 @@ export type CallKernel =
   | "extremum"
   | "dateTrunc"
   | "temporalSub"
+  | "timeArith"
   | "calendarAdd"
   | "intervalExtract"
   | "temporalExtract"
@@ -76,8 +77,8 @@ const ARITH: Binding = { kernel: "arith" };
 /** float48pl and float84pl (ir/functions.ts `crossFloat`): the float kernel reads a real operand as
  * its exact double and answers in double precision. */
 const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
-const DATETIME = refuse("date, time and interval arithmetic (temporal kernels come later)");
-const INTERVAL = refuse("interval arithmetic (temporal kernels come later)");
+const TIME: Binding = { kernel: "timeArith" };
+const INTERVAL = refuse("interval arithmetic");
 
 /** Kinds `compare`, `distinctFrom`, `inList` and `nullif` take. */
 export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
@@ -149,7 +150,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
-    "time,interval": DATETIME,
+    "time,interval": TIME,
+    "interval,time": TIME,
     "interval,interval": INTERVAL,
   }),
   sub: per({
@@ -162,7 +164,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "timestamptz,timestamptz": { kernel: "temporalSub" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
-    "time,time": DATETIME,
+    "time,interval": TIME,
+    "time,time": TIME,
     "interval,interval": INTERVAL,
   }),
   mul: per({
