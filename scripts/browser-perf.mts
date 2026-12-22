@@ -23,6 +23,8 @@
  *   --reload                        ignore cached databases and load again
  *   --update [--provisional|--final] write this profile's calibration to the baseline
  *   --measure-margin                check next/ before calibration, without thresholds or writes
+ *   --limits                        judge next/ by the recorded cold and warm time limits instead
+ *                                   of ratios; the limits are set for the hosted runners
  *   --out=<dir>                     where to write cells.jsonl and summary.txt
  *   --no-confirm                    do not re-run flagged cells
  *
@@ -70,6 +72,7 @@ import {
   calibrationProvenance,
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
+import { evaluateLimit, isPending } from "./lib/browser-perf-limits.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
 import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
@@ -117,6 +120,9 @@ const {
   selected,
 } = laneOptions(process.argv.slice(2));
 const measureMargin = flag("measure-margin");
+const useLimits = flag("limits");
+/** The ratio baseline judges this run; the two flags above replace it for the 1.0 lanes. */
+const useRatios = !measureMargin && !useLimits;
 
 const checkedSamples = (record: CellRecord): boolean =>
   record.referenceDigests?.length === warm + 1 &&
@@ -162,6 +168,8 @@ const emit = (record: LaneRecord | Record<string, unknown>): void => {
 const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
   ? parseBrowserPerfBaseline(JSON.parse(readFileSync(BASELINE_PATH, "utf8")))
   : undefined;
+
+const limits = useLimits ? baseline?.limits[minnowVariant] : undefined;
 
 const versions: Record<EngineId, string> = {
   // A next/ variant's version is its owner-worker bundle's hash, set once the page is built.
@@ -336,7 +344,7 @@ function judge(
     const budget = analytics?.budget?.bytes;
     const exceededCap =
       ref.engine === "duckdb" &&
-      (minnowVariant === "legacy" || measureMargin) &&
+      (minnowVariant === "legacy" || !useRatios) &&
       budget !== undefined &&
       typeof cap === "number" &&
       cap === (minnowVariant === "legacy" ? (budget / 2 ** 20) * 1_000_000 : budget) &&
@@ -389,8 +397,10 @@ function judge(
       ? []
       : evaluate(
           observation,
-          measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
-        ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
+          useRatios ? baseline?.profiles[profile]?.cells[cell] : undefined,
+        ).filter((verdict) => useRatios || verdict.kind !== "uncalibrated");
+    if (useLimits && minnow.ok && !verdicts.some((verdict) => verdict.fatal))
+      verdicts.push(...evaluateLimit(observation, minnow.coldMs, limits?.cells[cell]));
     const known =
       !update && minnowVariant !== "legacy" ? knownReferenceFailures.get(cell) : undefined;
     if (known !== undefined && reference?.ok === true && checkedSamples(reference)) {
@@ -422,6 +432,12 @@ function judge(
 // ------------------------------------------------------------------------------------------------
 // Reporting
 
+const limitSummary = (cell: string): string => {
+  const limit = limits?.cells[cell];
+  if (limit === undefined) return "—";
+  return isPending(limit) ? "pending" : `${formatMs(limit.warmMs)} · ${formatMs(limit.coldMs)}`;
+};
+
 const cellSummary = (record: CellRecord | undefined): string => {
   if (record === undefined) return "—";
   if (!record.ok) return `FAIL ${String(record.failure?.class)}`;
@@ -448,7 +464,7 @@ function summaryTables(
     "cpu/run",
     "reference",
     "ratio",
-    "thr",
+    useLimits ? "limits" : "thr",
     "result",
     "verdict",
     "target",
@@ -459,9 +475,7 @@ function summaryTables(
       `\n${group === "point" ? "Point suite (unit: ms per operation)" : `${group} (unit: ms per query)`} — reference ${reference}, profile ${profile}`,
     );
     const rows = entries.map((j) => {
-      const recorded = measureMargin
-        ? undefined
-        : baseline?.profiles[profile]?.cells[j.minnow.cell];
+      const recorded = useRatios ? baseline?.profiles[profile]?.cells[j.minnow.cell] : undefined;
       // Calibration may measure changed SQL; never display its obsolete threshold beside it.
       const base = recorded?.workload === j.observation.workload ? recorded : undefined;
       const ratio =
@@ -497,11 +511,13 @@ function summaryTables(
         j.minnow.cpuMs === null ? "n/a" : formatMs(j.minnow.cpuMs),
         cellSummary(j.reference),
         formatRatio(ratio),
-        base?.threshold === undefined
-          ? base?.status === "fails"
-            ? `fails:${String(base.failure)}`
-            : "—"
-          : String(base.threshold),
+        useLimits
+          ? limitSummary(j.minnow.cell)
+          : base?.threshold === undefined
+            ? base?.status === "fails"
+              ? `fails:${String(base.failure)}`
+              : "—"
+            : String(base.threshold),
         j.observation.minnow.check ??
           (!j.minnow.ok
             ? "—"
@@ -594,12 +610,21 @@ async function main(): Promise<number> {
       type: "run",
       run,
       profile,
-      mode: update ? "calibration" : measureMargin ? "margin only" : "regression",
+      mode: update
+        ? "calibration"
+        : measureMargin
+          ? "margin only"
+          : useLimits
+            ? "time limits"
+            : "regression",
       browser: browser.browserVersion,
       versions,
       suite,
       datasets: datasets.map((d) => d.id),
       only,
+      workloads: Object.fromEntries(
+        selected.map((cell) => [cell, browserWorkload(cell, minnowVariant)]),
+      ),
       warm,
       timeoutMs,
       host: {
@@ -615,12 +640,12 @@ async function main(): Promise<number> {
     log(
       `profile ${profile} · Chromium ${browser.browserVersion} · Minnow ${versions.minnow} · DuckDB-Wasm ${versions.duckdb} · SQLite-Wasm ${versions.sqlite}`,
     );
-    if (!update && !measureMargin && baseline?.profiles[profile] === undefined) {
+    if (!update && useRatios && baseline?.profiles[profile] === undefined) {
       throw new Error(
         `No browser baseline for ${profile}; run npm run benchmark:browser -- --update on that runtime`,
       );
     }
-    if (!update && !measureMargin) {
+    if (!update && useRatios) {
       for (const cell of selected) {
         const entry = baseline?.profiles[profile]?.cells[cell];
         if (entry !== undefined && entry.workload !== browserWorkload(cell, minnowVariant))
@@ -657,6 +682,11 @@ async function main(): Promise<number> {
     ...(measureMargin
       ? [
           "Margin only: not a Gate A–D measurement. No baseline or target verdicts; correctness and reopen checks still apply.",
+        ]
+      : []),
+    ...(useLimits
+      ? [
+          `Time limits: warm median · cold run, recorded ${limits?.recorded ?? "never"}. Ratios are shown and not judged; correctness and reopen checks still apply.`,
         ]
       : []),
     `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,

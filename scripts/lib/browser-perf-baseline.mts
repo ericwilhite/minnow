@@ -17,9 +17,12 @@
  * The file also holds the design targets from the 1.0 plan (Gates A–D and the point targets).
  * They are progress markers: the lane prints how far each cell is from its target and never
  * fails on one. `--update` rewrites a profile's calibration and leaves the targets alone.
+ *
+ * `limits` holds the 1.0 lanes' absolute time limits, which `browser-perf-limits.mts` judges.
  */
 import type { EngineId } from "../browser-perf/catalogue.ts";
 import { isMismatch, type ResultCheck } from "./browser-perf-comparison.mts";
+import type { CellLimit, VariantLimits } from "./browser-perf-limits.mts";
 import type { FailureClass, TimingSummary } from "./browser-perf-results.mts";
 
 export interface CellBaseline {
@@ -62,6 +65,8 @@ export interface BrowserPerfBaseline {
   readonly schemaVersion: 2;
   readonly targets: Record<string, CellTarget>;
   readonly profiles: Record<string, BaselineProfile>;
+  /** Absolute time limits for the hosted 1.0 lanes, by Minnow variant. */
+  readonly limits: Record<string, VariantLimits>;
 }
 
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -75,6 +80,25 @@ const positive = (value: unknown, label: string): number => {
     throw new Error(`${label} must be a positive finite number`);
   return value;
 };
+
+function parseLimit(value: unknown, label: string): CellLimit {
+  const entry = object(value, label);
+  if (entry.pending !== undefined) {
+    if (typeof entry.pending !== "string" || entry.pending.trim() === "")
+      throw new Error(`${label}: a pending limit must say what it waits for`);
+    if (entry.coldMs !== undefined || entry.warmMs !== undefined)
+      throw new Error(`${label}: a pending limit has no times`);
+    return { pending: entry.pending };
+  }
+  if (typeof entry.workload !== "string" || !/^[a-f0-9]{64}$/.test(entry.workload))
+    throw new Error(`${label}: missing or invalid workload identity`);
+  return {
+    workload: entry.workload,
+    coldMs: positive(entry.coldMs, `${label}.coldMs`),
+    warmMs: positive(entry.warmMs, `${label}.warmMs`),
+    ...(typeof entry.note === "string" ? { note: entry.note } : {}),
+  };
+}
 
 /** Parses the checked-in file field by field rather than trusting a type assertion. */
 export function parseBrowserPerfBaseline(value: unknown): BrowserPerfBaseline {
@@ -149,7 +173,20 @@ export function parseBrowserPerfBaseline(value: unknown): BrowserPerfBaseline {
       cells,
     };
   }
-  return { schemaVersion: 2, targets, profiles };
+  const limits: Record<string, VariantLimits> = {};
+  for (const [variant, raw] of Object.entries(object(root.limits ?? {}, "limits"))) {
+    const entry = object(raw, `limits ${variant}`);
+    limits[variant] = {
+      recorded: typeof entry.recorded === "string" ? entry.recorded : "",
+      cells: Object.fromEntries(
+        Object.entries(object(entry.cells, `limits ${variant} cells`)).map(([cell, limit]) => [
+          cell,
+          parseLimit(limit, `limits ${variant}/${cell}`),
+        ]),
+      ),
+    };
+  }
+  return { schemaVersion: 2, targets, profiles, limits };
 }
 
 /**
@@ -206,6 +243,8 @@ export type VerdictKind =
   | "wrong-result"
   | "newly-failing"
   | "ratio-regression"
+  | "time-limit"
+  | "limit-pending"
   | "uncalibrated"
   | "changed-workload"
   | "newly-completing"
@@ -436,6 +475,7 @@ export function updatedBaseline(
     schemaVersion: 2,
     targets: baseline?.targets ?? {},
     profiles: { ...baseline?.profiles, [profile]: { ...meta, cells: sorted } },
+    limits: baseline?.limits ?? {},
   };
 }
 

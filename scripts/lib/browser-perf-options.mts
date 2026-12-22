@@ -24,6 +24,7 @@ const FLAGS = new Set([
   "reload",
   "update",
   "measure-margin",
+  "limits",
   "provisional",
   "final",
   "no-confirm",
@@ -89,6 +90,10 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   if (flag("measure-margin") && (update || minnowVariant === "legacy"))
     throw new Error(
       "--measure-margin requires next-opfs or next-idb and cannot be used with --update",
+    );
+  if (flag("limits") && (update || flag("measure-margin") || minnowVariant === "legacy"))
+    throw new Error(
+      "--limits requires next-opfs or next-idb and cannot be used with --update or --measure-margin",
     );
   if (!update && (flag("provisional") || flag("final")))
     throw new Error("--provisional and --final cannot be used without --update");

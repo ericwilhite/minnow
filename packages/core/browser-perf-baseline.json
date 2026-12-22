@@ -2037,5 +2037,541 @@
         }
       }
     }
+  },
+  "limits": {
+    "next-opfs": {
+      "recorded": "2026-12-22 from 13 hosted runs",
+      "cells": {
+        "S01/S_anti": {
+          "workload": "52a856b7c7b8c66a793a3d0c28010bdbad2cea65bea7a5c6d234caf67de28dca",
+          "coldMs": 338,
+          "warmMs": 29.2
+        },
+        "S01/S_fact_fact": {
+          "workload": "3523531d8a95046614bbe81d0e7bbed269d50b409e4a421255ed44a506c5a756",
+          "coldMs": 364,
+          "warmMs": 44
+        },
+        "S01/S_m2m": {
+          "workload": "855bedc3dcd1f985f494d63c388952aad13eb5580e137e8d9ebc6797facada13",
+          "coldMs": 345,
+          "warmMs": 38.8
+        },
+        "S01/S_q10": {
+          "workload": "290ab4a1868f1e3cc100885c4b0552c32ecf03327b53e2e51ff9c53f65082d00",
+          "coldMs": 389,
+          "warmMs": 44.4
+        },
+        "S01/S_q11": {
+          "workload": "3117d5a8b430dfde600384dab3c8022e9525b9856d2892749e24a7bfd51d6a96",
+          "coldMs": 350,
+          "warmMs": 37.2
+        },
+        "S01/S_q14": {
+          "workload": "dd5c4503f2b7ec408e21ddd12b67ea993a929112a106ae1dd1c0596fd099eab1",
+          "coldMs": 329,
+          "warmMs": 30.8
+        },
+        "S01/S_q15": {
+          "workload": "82fe16b61d8fa7ace3db7ed785d83daebfeca3abb44a921554c787987157b937",
+          "coldMs": 419,
+          "warmMs": 48
+        },
+        "S01/S_q2": {
+          "workload": "ea5e2b3f8260729e311cb99cb00f3440dc1dd58344063bbe97b767389daa2648",
+          "coldMs": 277,
+          "warmMs": 22.8
+        },
+        "S01/S_q3": {
+          "workload": "22e5d351d478d9945204af64fbdb3657228e246be99c2ff2ce262274358c640e",
+          "coldMs": 288,
+          "warmMs": 20
+        },
+        "S01/S_q4": {
+          "workload": "8143fa7804db3d3a6b01aedf8da24bda5c4702a658ca39b5b59cc7e5f8f1132e",
+          "coldMs": 442,
+          "warmMs": 41.6
+        },
+        "S01/S_q5": {
+          "workload": "0d0359c070170d65d4f81147dc3296dda1c16f02a31fa8af06ad53265351af48",
+          "coldMs": 364,
+          "warmMs": 40
+        },
+        "S01/S_q6": {
+          "workload": "cda0cf5806b1de7bf29b4e3d16d1227ea6b63710d90732a1f571d26976fc6d24",
+          "coldMs": 376,
+          "warmMs": 36.8
+        },
+        "S01/S_q7": {
+          "workload": "65d8bf87b61e34fc7bed6788a085d391526484c7cea08d67ba18d90048779840",
+          "coldMs": 474,
+          "warmMs": 50
+        },
+        "S01/S_q8": {
+          "workload": "f230640def338cd4d1a9a3869d58e7261cc8c7cc54d1e6a57c5fbbeea322691c",
+          "coldMs": 468,
+          "warmMs": 46
+        },
+        "S01/S_q9": {
+          "workload": "cba2fd4ca2c85c9e30cdcb3833ae6e7ea71b21fa79942f4c2faf223460f50ad8",
+          "coldMs": 511,
+          "warmMs": 58.8
+        },
+        "S01/S_semi": {
+          "workload": "e6ddc8c3f19a0fd08302b5d0b89c8e84c3b8652877b0022aaefdea7c996963a3",
+          "coldMs": 326,
+          "warmMs": 32.8
+        },
+        "W50K/agg_3dims_20aggs": {
+          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+        },
+        "W50K/agg_count_distinct": {
+          "workload": "4e97447695936c2d64a5f5c23cb49e4c20ef5156d93f62482dada1cc10bb3849",
+          "coldMs": 458,
+          "warmMs": 62.4
+        },
+        "W50K/agg_count_distinct_grouped": {
+          "workload": "306fdc1c21cec1ca1ee9f521070030267196d3bf2fd52a168fc520e434e66d79",
+          "coldMs": 378,
+          "warmMs": 41.2
+        },
+        "W50K/agg_highcard_int": {
+          "workload": "e5114fc9e0ca8ccb67006a1969decfc5d46c89fa0a04f8b297c136ec2fe5c847",
+          "coldMs": 417,
+          "warmMs": 52.4
+        },
+        "W50K/agg_highcard_text": {
+          "workload": "68972abf4f4453d6aace4ee5f043b25f73d8a88830fb208372fbb24df1dbff6a",
+          "coldMs": 513,
+          "warmMs": 84.8
+        },
+        "W50K/agg_numeric_grouped": {
+          "workload": "32f91c0792756afe29940bb845b05bc079559a4612ff24d4c05b77ce7651cb2f",
+          "coldMs": 468,
+          "warmMs": 46.1,
+          "note": "Estimated: hosted runs had no time for this cell while it was listed under #87. A local run took 66.1 ms cold and 5.1 ms warm, and the hosted runner takes 1.77 and 2.26 times as long as that machine on the other aggregates. Record it from hosted runs."
+        },
+        "W50K/agg_numeric_sum": {
+          "workload": "80b862a2c5e816a6c7b291c0ca866072c36749ab169d783607f457653177234e",
+          "coldMs": 342,
+          "warmMs": 23.6
+        },
+        "W50K/join_anti_not_exists": {
+          "workload": "88a90b432e13aa0d8d7f1e2bb3b9bdc05d6b93a615bd33de49aa7595fd24cef5",
+          "coldMs": 466,
+          "warmMs": 52
+        },
+        "W50K/join_fact_fact_int": {
+          "workload": "a3af081323c8591a3559fb2062f6d58c3a99fc2826fabb89e73d632499bd0ac3",
+          "coldMs": 450,
+          "warmMs": 46.8
+        },
+        "W50K/join_fact_fact_text": {
+          "workload": "b1cef6f6877eb275e515bd75f7486f21379b64f4aa0f830c9062e10641d6dcbc",
+          "coldMs": 555,
+          "warmMs": 102
+        },
+        "W50K/join_semi_exists": {
+          "workload": "1360e6cf7bf24de25065688fbcdd37e491106f484d25d23824e529acca8e2495",
+          "coldMs": 447,
+          "warmMs": 53.2
+        },
+        "W50K/join_star_3dims": {
+          "workload": "f0827ce4561f189bbaf8221d45faae69e4a7f2cf0826847355c4a30e49fa225f",
+          "coldMs": 647,
+          "warmMs": 96
+        },
+        "W50K/lookup_point_pk": {
+          "workload": "4e5ab038581b2b4901da7df62150ceb3e0527e9e8b17945766973658623306c9",
+          "coldMs": 435,
+          "warmMs": 34.4
+        },
+        "W50K/lookup_range_pk": {
+          "workload": "57f123babb814eb3ded5fe75d94c700b7b3c2529db715608a6b80d2eb3d1f13c",
+          "coldMs": 271,
+          "warmMs": 18.8
+        },
+        "W50K/scan_export_all": {
+          "workload": "7a067380b5c12eda7a0708dc7d8ec858c7347034852193d81300b3057b98d2e2",
+          "coldMs": 2660,
+          "warmMs": 1120
+        },
+        "W50K/scan_first_page": {
+          "workload": "3034345059d2010fda21214a630fdf2b39ffedf1deccde75131ca56028d5d8e2",
+          "coldMs": 403,
+          "warmMs": 40.8
+        },
+        "W50K/scan_first_page_ordered": {
+          "workload": "6b6b4742ef1bbf5f51bae7e0b544c412f8f4e29261a60f877e988ce3d4277696",
+          "coldMs": 434,
+          "warmMs": 72.8
+        },
+        "W50K/scan_proj3_agg": {
+          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+        },
+        "W50K/scan_selective_30col": {
+          "workload": "6cbab463fe04560a5a3107c21bb0fb47cf2e993da862d7be45c7fc1190c30282",
+          "coldMs": 608,
+          "warmMs": 43.6
+        },
+        "W50K/sort_deep_offset": {
+          "workload": "533fc40b1d7f52613e0e404df83b690099d5ab04010271cb5ac20e90ebfcc0d9",
+          "coldMs": 423,
+          "warmMs": 66.4
+        },
+        "W50K/sort_deep_offset_pk": {
+          "workload": "9a0a091bf0f48752e5cb3c33e76c72f66fde0465f8d1c78081d01b67bb9c5547",
+          "coldMs": 219,
+          "warmMs": 16
+        },
+        "W50K/sort_full_numeric": {
+          "workload": "86ce50596f849aa8c0fa2fc04a1447f134777914bf749e962b2dc3e5521b41f8",
+          "coldMs": 433,
+          "warmMs": 96.4
+        },
+        "W50K/sort_full_text": {
+          "workload": "8207b7227bdd57b6ee91bad4230ada4f7be03f78096a75fe90e0a2a000b8976c",
+          "coldMs": 500,
+          "warmMs": 126
+        },
+        "W50K/sort_topn": {
+          "workload": "7de50207ac34c33f86653382823086790188975a112f358f1c3d0e451b4d2bfa",
+          "coldMs": 371,
+          "warmMs": 42.8
+        },
+        "W50K/sort_topn_wide": {
+          "workload": "3ba7d6a26dc4eabc2f8cc78fb3007c88afc39df75318161983c86cc36ab2742b",
+          "coldMs": 1550,
+          "warmMs": 239
+        },
+        "W50K/spill_group_1m@256MiB": {
+          "workload": "68972abf4f4453d6aace4ee5f043b25f73d8a88830fb208372fbb24df1dbff6a",
+          "coldMs": 502,
+          "warmMs": 90.8
+        },
+        "W50K/spill_group_1m@64MiB": {
+          "workload": "1ccd78e09b28f0b18929d5720d9dd74c749fa1771c6d2d20348279641b1fc9d3",
+          "coldMs": 505,
+          "warmMs": 86.4
+        },
+        "W50K/spill_hash_join_text@256MiB": {
+          "workload": "b1cef6f6877eb275e515bd75f7486f21379b64f4aa0f830c9062e10641d6dcbc",
+          "coldMs": 574,
+          "warmMs": 102
+        },
+        "W50K/spill_hash_join_text@64MiB": {
+          "workload": "53168a738f72cfd7cac19398b07327c0779d8b58098b39c8e77da6936d2efe42",
+          "coldMs": 580,
+          "warmMs": 107
+        },
+        "W50K/spill_sort_wide_text@256MiB": {
+          "workload": "cb3c89649776102111241163cd173d7fdd85abc4de8340b7824de1eba19914f0",
+          "coldMs": 541,
+          "warmMs": 100
+        },
+        "W50K/spill_sort_wide_text@64MiB": {
+          "workload": "0736b79050e31e9ad390ce894b0457c6412632e67c22d5712c5d4ca6e649d59e",
+          "coldMs": 500,
+          "warmMs": 94.8
+        },
+        "W50K/win_lag_lead": {
+          "workload": "602ba4adb15a4c0a3158da7a9a39da11329e8ddd39bd964d452c52d887536bde",
+          "coldMs": 488,
+          "warmMs": 79.6
+        },
+        "W50K/win_median_pct": {
+          "workload": "e062343e3bcaeb834eb9aa7a9ef5cae97e6b68cef9a29840da9cb110b629b5eb",
+          "coldMs": 388,
+          "warmMs": 44
+        },
+        "W50K/win_moving_avg": {
+          "workload": "c82d054733bbc10e77c04c6fedd02a69e59a22164656163238f804f40ace5a69",
+          "coldMs": 497,
+          "warmMs": 77.6
+        },
+        "W50K/win_rank": {
+          "workload": "80cd053837aa6e019ff5d2ff61ff56688940246fe5d42c15745cb6e58f0d7587",
+          "coldMs": 510,
+          "warmMs": 88.4
+        },
+        "W50K/win_running_sum": {
+          "workload": "31e032d30ed9024b456f62fd361f50e6f5a2e05825e3829c054b0e2ade8f4c99",
+          "coldMs": 464,
+          "warmMs": 66
+        },
+        "W50K/win_topk_row_number": {
+          "workload": "23c5a429030f5d29fbaadbb46b98e787cd1fce1b27195d589765e405733bb919",
+          "coldMs": 453,
+          "warmMs": 50
+        }
+      }
+    },
+    "next-idb": {
+      "recorded": "2026-12-22 from 13 hosted runs",
+      "cells": {
+        "S01/S_anti": {
+          "workload": "52a856b7c7b8c66a793a3d0c28010bdbad2cea65bea7a5c6d234caf67de28dca",
+          "coldMs": 362,
+          "warmMs": 28.4
+        },
+        "S01/S_fact_fact": {
+          "workload": "3523531d8a95046614bbe81d0e7bbed269d50b409e4a421255ed44a506c5a756",
+          "coldMs": 410,
+          "warmMs": 36.4
+        },
+        "S01/S_m2m": {
+          "workload": "855bedc3dcd1f985f494d63c388952aad13eb5580e137e8d9ebc6797facada13",
+          "coldMs": 360,
+          "warmMs": 36
+        },
+        "S01/S_q10": {
+          "workload": "290ab4a1868f1e3cc100885c4b0552c32ecf03327b53e2e51ff9c53f65082d00",
+          "coldMs": 451,
+          "warmMs": 47.6
+        },
+        "S01/S_q11": {
+          "workload": "3117d5a8b430dfde600384dab3c8022e9525b9856d2892749e24a7bfd51d6a96",
+          "coldMs": 388,
+          "warmMs": 40.4
+        },
+        "S01/S_q14": {
+          "workload": "dd5c4503f2b7ec408e21ddd12b67ea993a929112a106ae1dd1c0596fd099eab1",
+          "coldMs": 339,
+          "warmMs": 34
+        },
+        "S01/S_q15": {
+          "workload": "82fe16b61d8fa7ace3db7ed785d83daebfeca3abb44a921554c787987157b937",
+          "coldMs": 478,
+          "warmMs": 48.8
+        },
+        "S01/S_q2": {
+          "workload": "ea5e2b3f8260729e311cb99cb00f3440dc1dd58344063bbe97b767389daa2648",
+          "coldMs": 304,
+          "warmMs": 23.2
+        },
+        "S01/S_q3": {
+          "workload": "22e5d351d478d9945204af64fbdb3657228e246be99c2ff2ce262274358c640e",
+          "coldMs": 310,
+          "warmMs": 20.4
+        },
+        "S01/S_q4": {
+          "workload": "8143fa7804db3d3a6b01aedf8da24bda5c4702a658ca39b5b59cc7e5f8f1132e",
+          "coldMs": 463,
+          "warmMs": 46
+        },
+        "S01/S_q5": {
+          "workload": "0d0359c070170d65d4f81147dc3296dda1c16f02a31fa8af06ad53265351af48",
+          "coldMs": 397,
+          "warmMs": 41.6
+        },
+        "S01/S_q6": {
+          "workload": "cda0cf5806b1de7bf29b4e3d16d1227ea6b63710d90732a1f571d26976fc6d24",
+          "coldMs": 393,
+          "warmMs": 38.8
+        },
+        "S01/S_q7": {
+          "workload": "65d8bf87b61e34fc7bed6788a085d391526484c7cea08d67ba18d90048779840",
+          "coldMs": 523,
+          "warmMs": 52
+        },
+        "S01/S_q8": {
+          "workload": "f230640def338cd4d1a9a3869d58e7261cc8c7cc54d1e6a57c5fbbeea322691c",
+          "coldMs": 506,
+          "warmMs": 40.4
+        },
+        "S01/S_q9": {
+          "workload": "cba2fd4ca2c85c9e30cdcb3833ae6e7ea71b21fa79942f4c2faf223460f50ad8",
+          "coldMs": 521,
+          "warmMs": 50.4
+        },
+        "S01/S_semi": {
+          "workload": "e6ddc8c3f19a0fd08302b5d0b89c8e84c3b8652877b0022aaefdea7c996963a3",
+          "coldMs": 358,
+          "warmMs": 33.6
+        },
+        "W50K/agg_3dims_20aggs": {
+          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+        },
+        "W50K/agg_count_distinct": {
+          "workload": "4e97447695936c2d64a5f5c23cb49e4c20ef5156d93f62482dada1cc10bb3849",
+          "coldMs": 836,
+          "warmMs": 67.6
+        },
+        "W50K/agg_count_distinct_grouped": {
+          "workload": "306fdc1c21cec1ca1ee9f521070030267196d3bf2fd52a168fc520e434e66d79",
+          "coldMs": 966,
+          "warmMs": 36.4
+        },
+        "W50K/agg_highcard_int": {
+          "workload": "e5114fc9e0ca8ccb67006a1969decfc5d46c89fa0a04f8b297c136ec2fe5c847",
+          "coldMs": 676,
+          "warmMs": 54
+        },
+        "W50K/agg_highcard_text": {
+          "workload": "68972abf4f4453d6aace4ee5f043b25f73d8a88830fb208372fbb24df1dbff6a",
+          "coldMs": 992,
+          "warmMs": 86.8
+        },
+        "W50K/agg_numeric_grouped": {
+          "workload": "32f91c0792756afe29940bb845b05bc079559a4612ff24d4c05b77ce7651cb2f",
+          "coldMs": 1150,
+          "warmMs": 33.1,
+          "note": "Estimated: hosted runs had no time for this cell while it was listed under #87. A local run took 161.9 ms cold and 4.2 ms warm, and the hosted runner takes 1.78 and 1.97 times as long as that machine on the other aggregates. Record it from hosted runs."
+        },
+        "W50K/agg_numeric_sum": {
+          "workload": "80b862a2c5e816a6c7b291c0ca866072c36749ab169d783607f457653177234e",
+          "coldMs": 608,
+          "warmMs": 19.2
+        },
+        "W50K/join_anti_not_exists": {
+          "workload": "88a90b432e13aa0d8d7f1e2bb3b9bdc05d6b93a615bd33de49aa7595fd24cef5",
+          "coldMs": 1060,
+          "warmMs": 49.6
+        },
+        "W50K/join_fact_fact_int": {
+          "workload": "a3af081323c8591a3559fb2062f6d58c3a99fc2826fabb89e73d632499bd0ac3",
+          "coldMs": 1300,
+          "warmMs": 47.6
+        },
+        "W50K/join_fact_fact_text": {
+          "workload": "b1cef6f6877eb275e515bd75f7486f21379b64f4aa0f830c9062e10641d6dcbc",
+          "coldMs": 1120,
+          "warmMs": 110
+        },
+        "W50K/join_semi_exists": {
+          "workload": "1360e6cf7bf24de25065688fbcdd37e491106f484d25d23824e529acca8e2495",
+          "coldMs": 1080,
+          "warmMs": 55.6
+        },
+        "W50K/join_star_3dims": {
+          "workload": "f0827ce4561f189bbaf8221d45faae69e4a7f2cf0826847355c4a30e49fa225f",
+          "coldMs": 1760,
+          "warmMs": 104
+        },
+        "W50K/lookup_point_pk": {
+          "workload": "4e5ab038581b2b4901da7df62150ceb3e0527e9e8b17945766973658623306c9",
+          "coldMs": 2570,
+          "warmMs": 32.4
+        },
+        "W50K/lookup_range_pk": {
+          "workload": "57f123babb814eb3ded5fe75d94c700b7b3c2529db715608a6b80d2eb3d1f13c",
+          "coldMs": 338,
+          "warmMs": 19.6
+        },
+        "W50K/scan_export_all": {
+          "workload": "7a067380b5c12eda7a0708dc7d8ec858c7347034852193d81300b3057b98d2e2",
+          "coldMs": 32800,
+          "warmMs": 1070
+        },
+        "W50K/scan_first_page": {
+          "workload": "3034345059d2010fda21214a630fdf2b39ffedf1deccde75131ca56028d5d8e2",
+          "coldMs": 2580,
+          "warmMs": 43.2
+        },
+        "W50K/scan_first_page_ordered": {
+          "workload": "6b6b4742ef1bbf5f51bae7e0b544c412f8f4e29261a60f877e988ce3d4277696",
+          "coldMs": 2620,
+          "warmMs": 964
+        },
+        "W50K/scan_proj3_agg": {
+          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+        },
+        "W50K/scan_selective_30col": {
+          "workload": "6cbab463fe04560a5a3107c21bb0fb47cf2e993da862d7be45c7fc1190c30282",
+          "coldMs": 5630,
+          "warmMs": 49.6
+        },
+        "W50K/sort_deep_offset": {
+          "workload": "533fc40b1d7f52613e0e404df83b690099d5ab04010271cb5ac20e90ebfcc0d9",
+          "coldMs": 1250,
+          "warmMs": 64
+        },
+        "W50K/sort_deep_offset_pk": {
+          "workload": "9a0a091bf0f48752e5cb3c33e76c72f66fde0465f8d1c78081d01b67bb9c5547",
+          "coldMs": 308,
+          "warmMs": 36.4
+        },
+        "W50K/sort_full_numeric": {
+          "workload": "86ce50596f849aa8c0fa2fc04a1447f134777914bf749e962b2dc3e5521b41f8",
+          "coldMs": 1110,
+          "warmMs": 84
+        },
+        "W50K/sort_full_text": {
+          "workload": "8207b7227bdd57b6ee91bad4230ada4f7be03f78096a75fe90e0a2a000b8976c",
+          "coldMs": 1150,
+          "warmMs": 119
+        },
+        "W50K/sort_topn": {
+          "workload": "7de50207ac34c33f86653382823086790188975a112f358f1c3d0e451b4d2bfa",
+          "coldMs": 1130,
+          "warmMs": 38
+        },
+        "W50K/sort_topn_wide": {
+          "workload": "3ba7d6a26dc4eabc2f8cc78fb3007c88afc39df75318161983c86cc36ab2742b",
+          "coldMs": 19100,
+          "warmMs": 2690
+        },
+        "W50K/spill_group_1m@256MiB": {
+          "workload": "68972abf4f4453d6aace4ee5f043b25f73d8a88830fb208372fbb24df1dbff6a",
+          "coldMs": 988,
+          "warmMs": 80
+        },
+        "W50K/spill_group_1m@64MiB": {
+          "workload": "1ccd78e09b28f0b18929d5720d9dd74c749fa1771c6d2d20348279641b1fc9d3",
+          "coldMs": 1010,
+          "warmMs": 92.4
+        },
+        "W50K/spill_hash_join_text@256MiB": {
+          "workload": "b1cef6f6877eb275e515bd75f7486f21379b64f4aa0f830c9062e10641d6dcbc",
+          "coldMs": 1140,
+          "warmMs": 116
+        },
+        "W50K/spill_hash_join_text@64MiB": {
+          "workload": "53168a738f72cfd7cac19398b07327c0779d8b58098b39c8e77da6936d2efe42",
+          "coldMs": 1170,
+          "warmMs": 116
+        },
+        "W50K/spill_sort_wide_text@256MiB": {
+          "workload": "cb3c89649776102111241163cd173d7fdd85abc4de8340b7824de1eba19914f0",
+          "coldMs": 2400,
+          "warmMs": 96.8
+        },
+        "W50K/spill_sort_wide_text@64MiB": {
+          "workload": "0736b79050e31e9ad390ce894b0457c6412632e67c22d5712c5d4ca6e649d59e",
+          "coldMs": 2400,
+          "warmMs": 94
+        },
+        "W50K/win_lag_lead": {
+          "workload": "602ba4adb15a4c0a3158da7a9a39da11329e8ddd39bd964d452c52d887536bde",
+          "coldMs": 1410,
+          "warmMs": 67.6
+        },
+        "W50K/win_median_pct": {
+          "workload": "e062343e3bcaeb834eb9aa7a9ef5cae97e6b68cef9a29840da9cb110b629b5eb",
+          "coldMs": 1030,
+          "warmMs": 46
+        },
+        "W50K/win_moving_avg": {
+          "workload": "c82d054733bbc10e77c04c6fedd02a69e59a22164656163238f804f40ace5a69",
+          "coldMs": 1350,
+          "warmMs": 75.2
+        },
+        "W50K/win_rank": {
+          "workload": "80cd053837aa6e019ff5d2ff61ff56688940246fe5d42c15745cb6e58f0d7587",
+          "coldMs": 1160,
+          "warmMs": 87.2
+        },
+        "W50K/win_running_sum": {
+          "workload": "31e032d30ed9024b456f62fd361f50e6f5a2e05825e3829c054b0e2ade8f4c99",
+          "coldMs": 1360,
+          "warmMs": 63.6
+        },
+        "W50K/win_topk_row_number": {
+          "workload": "23c5a429030f5d29fbaadbb46b98e787cd1fce1b27195d589765e405733bb919",
+          "coldMs": 1370,
+          "warmMs": 46.8
+        }
+      }
+    }
   }
 }

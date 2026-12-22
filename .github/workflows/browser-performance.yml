@@ -1,11 +1,21 @@
 # The browser performance lane, nightly and off the merge path.
 #
 # Minnow against SQLite-Wasm (point suite) and single-thread DuckDB-Wasm (analytics suite) in real
-# Chromium, with the browser profile -- and so OPFS -- on the runner's disk. Like the Node gate it
-# judges ratios against a competitor measured in the same run, confirms a flagged cell in a fresh
-# browser before failing, and never blocks a merge: a shared runner measures itself as much as the
-# code. Unlike the Node gate it also fails at once when a Minnow store will not reopen after a
-# failed cell, or when an answer fails the suite's correctness check.
+# Chromium, with the browser profile -- and so OPFS -- on the runner's disk. Like the Node gate the
+# legacy lane judges ratios against a competitor measured in the same run, confirms a flagged cell
+# in a fresh browser before failing, and never blocks a merge: a shared runner measures itself as
+# much as the code. Unlike the Node gate it also fails at once when a Minnow store will not reopen
+# after a failed cell, or when an answer fails the suite's correctness check.
+#
+# The 1.0 lanes (next-opfs, next-idb) judge absolute time limits instead: each cell's cold run and
+# warm median, in milliseconds, from `limits` in packages/core/browser-perf-baseline.json. A limit is
+# 4 times the median of recorded hosted runs. Over the 13 nightly runs it was set from, the ratio to
+# DuckDB moved as much from night to night as the time did (one cell in ten had a night 2.3 times
+# above its usual ratio), and a ratio needs recalibrating for every Chromium major and does not see
+# the cold run. So these lanes do not try to see a 50% slowdown; they fail when a cell becomes
+# several times slower, twice, in two browsers. A cell marked `pending` there runs and has its
+# answer checked, and its time is not judged. To record limits: dispatch this workflow with
+# scale=smoke five times, download each run's cells.jsonl, and run scripts/browser-perf-limits.mts.
 #
 # Shared ubuntu workers observe R6 and enforce structural invariants, not absolute latency.
 # R6 acceptance remains NOT ACCEPTED (release-blocking for 1.0) until a qualified quiet runner
@@ -39,7 +49,7 @@ on:
         default: ""
         type: string
       measure_margin:
-        description: "Measure next/ elapsed time and disk before calibration; no baseline comparisons or writes"
+        description: "Measure next/ elapsed time and disk only; no baseline ratios, time limits or writes"
         default: false
         type: boolean
 
@@ -113,7 +123,7 @@ jobs:
       matrix: >-
         ${{ fromJSON(
           github.event_name == 'schedule' &&
-            '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke","margin":true},{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
+            '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke"},{"minnow":"next-idb","scale":"smoke"}]}' ||
           format('{{"minnow":{0},"scale":["{1}"]}}',
             (inputs.minnow || 'all') == 'all' &&
               (inputs.scale == 'smoke' && '["next-opfs","next-idb"]' || '["legacy","next-opfs","next-idb"]') ||
@@ -161,12 +171,16 @@ jobs:
           MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
-          MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && (matrix.margin || inputs.measure_margin) || false }}
+          MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && inputs.measure_margin || false }}
         run: |
-          if [[ "$SCALE" == smoke ]]; then SCALE=W50K,S01; fi
+          SMOKE=false
+          if [[ "$SCALE" == smoke ]]; then SMOKE=true SCALE=W50K,S01; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
           if [[ "$MEASURE_MARGIN" == true ]]; then
             args+=(--measure-margin)
+          elif [[ "$MINNOW" != legacy && "$SMOKE" == true && "$RECALIBRATE" == none ]]; then
+            # The time limits cover the smoke scale, on this runner size.
+            args+=(--limits)
           fi
           if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
             echo "cells is read only with recalibrate=cells" >&2

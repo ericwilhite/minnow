@@ -14,6 +14,7 @@ const replies = vi.hoisted(() => ({
   sample: 0,
   value: "1" as string | number,
   knownMismatchSeen: false,
+  browsers: 0,
   trace: [] as string[],
 }));
 const s01: Record<string, number> = {
@@ -37,6 +38,7 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
   const session = await original<typeof import("./lib/browser-perf-session.mts")>();
   class Browser extends session.LaneBrowser {
     override async start() {
+      replies.browsers++;
       this.browserVersion = "151.0.7922.34";
     }
     override async stop() {
@@ -142,6 +144,11 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
               replies.value = "2";
             }
             if (input.sql?.includes("FROM payments") && replies.engine === "minnow") {
+              if (
+                replies.fault === (warm ? "slow-warm" : "slow-cold") ||
+                (replies.fault === "slow-once" && replies.browsers === 1)
+              )
+                time = 1_000;
               if (replies.fault === "lost-page") {
                 replies.injected = true;
                 throw new Error("candidate page closed before dispatch");
@@ -253,19 +260,13 @@ it("keeps #100's cold digest, warm timings and single close for each legacy cell
 });
 
 it.each([
-  ["known-reproduced", "schedule", "--measure-margin", 0, /expected-failure/],
-  ["known-pass", "schedule", "--measure-margin", 1, /unexpected-pass/],
-  ["known-masked-value", "schedule", "--measure-margin", 1, /scan_proj3_agg: wrong-result/],
-  ["known-different", "schedule", "--measure-margin", 1, /wrong-result/],
-  ["known-neighbor", "schedule", "--measure-margin", 1, /scan_selective_30col: wrong-result/],
-  ["known-reopen", "schedule", "--measure-margin", 1, /reopen-failure/],
-  [
-    "known-duckdb",
-    "schedule",
-    "--measure-margin",
-    1,
-    /duckdb failed the PostgreSQL reference check/,
-  ],
+  ["known-reproduced", "schedule", "--limits", 0, /expected-failure/],
+  ["known-pass", "schedule", "--limits", 1, /unexpected-pass/],
+  ["known-masked-value", "schedule", "--limits", 1, /scan_proj3_agg: wrong-result/],
+  ["known-different", "schedule", "--limits", 1, /wrong-result/],
+  ["known-neighbor", "schedule", "--limits", 1, /scan_selective_30col: wrong-result/],
+  ["known-reopen", "schedule", "--limits", 1, /reopen-failure/],
+  ["known-duckdb", "schedule", "--limits", 1, /duckdb failed the PostgreSQL reference check/],
   ["known-reproduced", "workflow_dispatch", "--measure-margin", 0, /expected-failure/],
   ["known-pass", "workflow_dispatch", "--measure-margin", 1, /unexpected-pass/],
   ["known-reproduced", "schedule", "--update", 1, /must be fixed, not calibrated/],
@@ -279,7 +280,18 @@ it.each([
     mkdirSync(root, { recursive: true });
     const scratch = mkdtempSync(path.join(root, "expected-failure-"));
     const baseline = path.join(scratch, "baseline.json");
-    const before = '{"schemaVersion":2,"targets":{},"profiles":{}}\n';
+    const pending = { pending: "this test judges answers, not time" };
+    const before = JSON.stringify({
+      schemaVersion: 2,
+      targets: {},
+      profiles: {},
+      limits: {
+        "next-idb": {
+          recorded: "",
+          cells: { "W50K/scan_proj3_agg": pending, "W50K/scan_selective_30col": pending },
+        },
+      },
+    });
     writeFileSync(baseline, before);
     const db = new DatabaseSync(path.join(scratch, "W50K.sqlite"));
     try {
@@ -351,6 +363,7 @@ it.each([
   ["lost-page", "--update"],
   ["lost-reply", "--update"],
   ["lost-reply", "--measure-margin"],
+  ["lost-reply", "--limits"],
   ["missing-answer", "--update"],
   ["shared-warm-drift", "--update"],
   ["short-load", "--update"],
@@ -436,6 +449,66 @@ it.each([
       expect(readFileSync(baseline, "utf8")).toBe(before);
       expect(process.exitCode).toBe(1);
     }
+  } finally {
+    process.argv = oldArgs;
+    process.exitCode = oldExit;
+    rmSync(scratch, { force: true, recursive: true });
+  }
+});
+
+// The limits are the checked-in ones: a cell that usually takes a few milliseconds takes a second.
+it.each([
+  ["ok", 0, /No browser performance regressions/],
+  ["slow-cold", 1, /S01\/S_anti: time-limit — cold run 1000\.0 ms exceeds [\d.]+ ms$/m],
+  ["slow-warm", 1, /S01\/S_anti: time-limit — warm median 1000\.0 ms exceeds [\d.]+ ms$/m],
+  ["slow-once", 0, /Did not repeat \(treated as noise\): S01\/S_anti/],
+])("judges the 1.0 lane by its time limits: %s", async (fault, status, diagnosis) => {
+  vi.resetModules();
+  replies.fault = fault;
+  replies.browsers = 0;
+  const root = path.resolve(".amp/in/orb-backup");
+  mkdirSync(root, { recursive: true });
+  const scratch = mkdtempSync(path.join(root, "time-limits-"));
+  const db = new DatabaseSync(path.join(scratch, "S01.sqlite"));
+  try {
+    db.exec(referenceSchema);
+    for (const query of ["S_semi", "S_anti"]) {
+      db.prepare("INSERT INTO queries VALUES (?, ?)").run(
+        query,
+        JSON.stringify({
+          fields: [{ name: "n", type: "bigint", oid: 20 }],
+          rows: 1,
+          storedRows: 1,
+          order: [],
+          identity: [0],
+        }),
+      );
+      db.prepare("INSERT INTO answers VALUES (?, 0, ?, ?)").run(query, '["1"]', '{"values":["1"]}');
+    }
+  } finally {
+    db.close();
+  }
+  writeFileSync(path.join(scratch, "S01.json"), JSON.stringify(referenceManifest(scratch, "S01")));
+  vi.stubEnv("MINNOW_BROWSER_PERF_DIR", scratch);
+  vi.stubEnv("MINNOW_BROWSER_PERF_REFERENCE", scratch);
+  vi.stubEnv("GITHUB_ACTIONS", "false");
+  const oldArgs = process.argv;
+  const oldExit = process.exitCode;
+  process.argv = [
+    ...oldArgs.slice(0, 2),
+    "--minnow=next-idb",
+    "--scale=S01",
+    "--only=S_semi,S_anti",
+    "--limits",
+    `--out=${scratch}`,
+  ];
+  try {
+    await import("./browser-perf.mts");
+    const log = readFileSync(path.join(scratch, "lane.log"), "utf8");
+    expect(log).toMatch(diagnosis);
+    expect(log).not.toContain("S01/S_semi: time-limit");
+    expect(replies.browsers).toBe(fault === "ok" ? 1 : 2);
+    expect(process.exitCode).toBe(status);
   } finally {
     process.argv = oldArgs;
     process.exitCode = oldExit;

@@ -378,6 +378,8 @@ describe("browser lane result checks", () => {
     ["--update", "--measure-margin"],
     ["--measure-margin", "--provisional"],
     ["--measure-margin", "--final"],
+    ["--limits", "--update"],
+    ["--limits", "--measure-margin"],
   ])("rejects contradictory CLI flags %j %j", (...args) => {
     expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(/cannot/);
   });
@@ -597,6 +599,12 @@ describe("browser lane baseline", () => {
     const parsed = parseBrowserPerfBaseline({
       schemaVersion: 2,
       targets: { "W1M/q": { gate: "B", ratio: 1 } },
+      limits: {
+        "next-opfs": {
+          recorded: "x",
+          cells: { "W50K/q": { workload, coldMs: 10, warmMs: 5 }, "W50K/r": { pending: "why" } },
+        },
+      },
       profiles: {
         other: {
           provisional: false,
@@ -614,6 +622,8 @@ describe("browser lane baseline", () => {
       { provisional: true, recorded: "y" },
     );
     expect(next.targets).toEqual(parsed.targets);
+    expect(next.limits).toEqual(parsed.limits);
+    expect(next.limits["next-opfs"]?.cells["W50K/q"]).toEqual({ workload, coldMs: 10, warmMs: 5 });
     expect(next.profiles.other).toEqual(parsed.profiles.other);
     expect(next.profiles.mine?.cells["W1M/q"]?.status).toBe("fails");
     expect(() =>
@@ -699,6 +709,7 @@ describe("lane options", () => {
     expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(
       "only with --minnow=legacy",
     );
+    expect(() => laneOptions(["--limits"])).toThrow("--limits requires next-opfs or next-idb");
     expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
     expect(() => laneOptions(["--minnow=legacy", "--with-competitors"])).toThrow(
       "only with --minnow=next-opfs or next-idb",
