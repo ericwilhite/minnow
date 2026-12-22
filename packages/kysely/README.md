@@ -34,6 +34,9 @@ const db = createKysely({
   `Uint8Array`, arrays → JS arrays.
 - **Helpers included:** `jsonBuildObject`, `jsonArrayFrom`, `jsonObjectFrom`, `search.match()`,
   `search.rank()`, cursor `.stream()`, transactions/savepoints, and `createKyselyLiveQueries()`.
+  Kysely's own `fn.jsonAgg()`, `fn.toJson()`, and `kysely/helpers/postgres` JSON helpers work too.
+- **Clear refusals:** a form Minnow does not run, such as `replaceInto()` or a partial index, throws
+  a `TypeError` that names it and says what to use instead.
 
 Full guide: [minnowdb.com/docs/adapters/kysely](https://minnowdb.com/docs/adapters/kysely/).
 

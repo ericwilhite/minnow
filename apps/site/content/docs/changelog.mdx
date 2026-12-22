@@ -230,6 +230,11 @@ for the semver and stored-format compatibility policy.
   ready now fails instead of reporting success. Using a released connection throws `TypeError`. Raw
   SQL `SELECT`s with `.stream()` now stream instead of loading every row. `bigint` casts, `nextval()`,
   `currval()`, `ABS`, and `MOD` are typed as `bigint`, which matches the values they return.
+- **Kysely forms that were refused (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`,
+  `json_build_object`, and the JSON helpers in `kysely/helpers/postgres` now run, as do
+  `alterColumn()` for defaults and `NOT NULL`, `dropType()`, `createView().temporary()`, and
+  `thenDoNothing()` in a merge. The adapter still refused them after the engine learned them. Two or
+  more changes in one `alterTable()` are now refused by name instead of failing to parse.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

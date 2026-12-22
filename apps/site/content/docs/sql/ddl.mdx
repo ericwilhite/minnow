@@ -117,6 +117,11 @@ ALTER TABLE customers RENAME COLUMN phone TO mobile_phone
 ALTER TABLE customers DROP COLUMN mobile_phone
 ```
 
+```sql
+ALTER TABLE customers ALTER COLUMN country SET DEFAULT 'US'
+```
+
+- `ALTER COLUMN` accepts `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL`, and `DROP NOT NULL`. `SET NOT NULL` fails with SQLSTATE `23502` when the column holds a `NULL`. A new default applies to later inserts only. Changing a column's type is not supported. Each `ALTER TABLE` makes one change.
 - `ALTER TABLE … ADD COLUMN` accepts `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, and `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` on tables with no live rows (creating the owned sequence and a `NOT NULL` column). Adding a serial or identity column to a table that already contains rows is refused with SQLSTATE `0A000` because Minnow does not rewrite existing rows in place.
 - Unquoted SQL identifiers fold to lowercase across DDL and DML (`CREATE TABLE`, `ALTER TABLE`, `DROP`, `TRUNCATE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`), matching PostgreSQL. Double-quote mixed-case identifiers (such as camelCase columns declared through the [Schema DSL](/docs/schema)) when writing raw SQL DML or DDL. `SELECT` retains a case-insensitive fallback when no exact name matches.
 

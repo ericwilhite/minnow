@@ -1,6 +1,7 @@
 import { MinnowDatabase, column, schema, table, type MinnowSqlDriver } from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { Kysely, sql, type ColumnType, type Generated } from "kysely";
+import * as postgresJson from "kysely/helpers/postgres";
 import { beforeEach, afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { createKysely } from "./create-kysely.js";
 import { MinnowDialect } from "./dialect.js";
@@ -906,6 +907,167 @@ describe("mutations", () => {
       { userId: 99, name: "Fresh" },
     ]);
   });
+
+  it("skips merge rows with THEN DO NOTHING", async () => {
+    await db
+      .insertInto("user_changes")
+      .values([
+        { userId: 1, newName: "Ada Lovelace", dropped: false },
+        { userId: 3, newName: "unused", dropped: true },
+        { userId: 99, newName: "Fresh", dropped: false },
+      ])
+      .execute();
+    const result = await db
+      .mergeInto("users")
+      .using("user_changes", "user_changes.userId", "users.userId")
+      .whenMatchedAnd("user_changes.dropped", "=", true)
+      .thenDoNothing()
+      .whenMatched()
+      .thenUpdateSet((eb) => ({ name: eb.ref("user_changes.newName") }))
+      .whenNotMatched()
+      .thenDoNothing()
+      .executeTakeFirstOrThrow();
+    expect(result.numChangedRows).toBe(1n);
+    expect(
+      await db.selectFrom("users").select(["userId", "name"]).orderBy("userId").execute(),
+    ).toEqual([
+      { userId: 1, name: "Ada Lovelace" },
+      { userId: 2, name: "Grace" },
+      { userId: 3, name: "Katherine" },
+      { userId: 4, name: "Solo" },
+    ]);
+  });
+});
+
+describe("PostgreSQL JSON functions", () => {
+  const parsedJson = () =>
+    createKysely({
+      driver: database,
+      schema: conformanceSchema,
+      resultDecoding: { json: "parse" },
+    });
+
+  it("aggregates and converts whole rows and columns with jsonAgg() and toJson()", async () => {
+    const db = parsedJson();
+    const perTeam = db
+      .selectFrom("teams")
+      .innerJoin("users", "users.teamId", "teams.teamId")
+      .select((eb) => [
+        "teams.teamName",
+        eb.fn.jsonAgg("users.name").orderBy("users.userId").as("names"),
+        eb.fn.jsonAgg("users").orderBy("users.userId", "desc").as("members"),
+      ])
+      .groupBy("teams.teamName")
+      .orderBy("teams.teamName");
+    expect(await perTeam.execute()).toEqual([
+      {
+        teamName: "Blue",
+        names: ["Katherine"],
+        members: [{ userId: 3, name: "Katherine", age: 55, teamId: 2 }],
+      },
+      {
+        teamName: "Red",
+        names: ["Ada", "Grace"],
+        members: [
+          { userId: 2, name: "Grace", age: null, teamId: 1 },
+          { userId: 1, name: "Ada", age: 36, teamId: 1 },
+        ],
+      },
+    ]);
+    expect(
+      await db
+        .selectFrom("teams")
+        .select((eb) => [
+          eb.fn.toJson("teams").as("team"),
+          eb.fn.toJson(eb.ref("teamName")).as("name"),
+        ])
+        .where("teamId", "=", 1)
+        .execute(),
+    ).toEqual([{ team: { teamId: 1, teamName: "Red" }, name: "Red" }]);
+  });
+
+  it("runs the function names Kysely has no method for", async () => {
+    const db = parsedJson();
+    expect(
+      await db
+        .selectFrom("teams")
+        .select((eb) => [
+          eb.fn.agg<string[]>("jsonb_agg", ["teamName"]).as("names"),
+          eb
+            .selectFrom("teams as t")
+            .select((one) => one.fn<unknown>("to_jsonb", ["t.teamName"]).as("name"))
+            .where("t.teamId", "=", 2)
+            .as("second"),
+        ])
+        .where("teamId", "<=", 1)
+        .execute(),
+    ).toEqual([{ names: ["Red"], second: "Blue" }]);
+    expect(
+      await db
+        .selectFrom("teams")
+        .select((eb) => [
+          eb.fn<unknown>("json_build_object", [eb.val("id"), "teamId"]).as("json"),
+          eb.fn<unknown>("jsonb_build_object", [eb.val("name"), "teamName"]).as("jsonb"),
+        ])
+        .where("teamId", "=", 1)
+        .execute(),
+    ).toEqual([{ json: { id: 1 }, jsonb: { name: "Red" } }]);
+  });
+
+  it("runs Kysely's own PostgreSQL JSON helpers", async () => {
+    const db = parsedJson();
+    const rows = await db
+      .selectFrom("users")
+      .select((eb) => [
+        "users.name",
+        postgresJson
+          .jsonArrayFrom(
+            eb
+              .selectFrom("scores")
+              .select(["scores.scoreId", "scores.points"])
+              .whereRef("scores.userId", "=", "users.userId")
+              .orderBy("scores.scoreId", "desc"),
+          )
+          .as("scores"),
+        postgresJson
+          .jsonObjectFrom(
+            eb.selectFrom("teams").selectAll().whereRef("teams.teamId", "=", "users.teamId"),
+          )
+          .as("team"),
+        postgresJson.jsonBuildObject({ years: eb.ref("users.age") }).as("facts"),
+      ])
+      .where("users.userId", "in", [1, 4])
+      .orderBy("users.userId")
+      .execute();
+    expect(rows).toEqual([
+      {
+        name: "Ada",
+        scores: [
+          { scoreId: 2, points: 20 },
+          { scoreId: 1, points: 10 },
+        ],
+        team: { teamId: 1, teamName: "Red" },
+        facts: { years: 36 },
+      },
+      { name: "Solo", scores: [], team: null, facts: { years: 20 } },
+    ]);
+    // Not correlated with the outer row: the engine runs these once, before the query.
+    expect(
+      await db
+        .selectNoFrom((eb) => [
+          postgresJson.jsonArrayFrom(eb.selectFrom("teams").select("teamName")).as("teams"),
+          postgresJson
+            .jsonObjectFrom(eb.selectFrom("teams").selectAll().where("teamId", "=", 3))
+            .as("empty"),
+        ])
+        .execute(),
+    ).toEqual([
+      {
+        teams: [{ teamName: "Red" }, { teamName: "Blue" }, { teamName: "Empty" }],
+        empty: { teamId: 3, teamName: "Empty" },
+      },
+    ]);
+  });
 });
 
 describe("compile-time refusals for engine-unsupported forms", () => {
@@ -999,44 +1161,6 @@ describe("compile-time refusals for engine-unsupported forms", () => {
     );
   });
 
-  it("refuses MERGE ... THEN DO NOTHING with the WHEN-narrowing alternative", () => {
-    expect(() =>
-      db
-        .mergeInto("users")
-        .using("user_changes", "user_changes.userId", "users.userId")
-        .whenMatched()
-        .thenDoNothing()
-        .compile(),
-    ).toThrow("Minnow does not support MERGE ... THEN DO NOTHING");
-  });
-
-  it("refuses PostgreSQL-only JSON functions with the Minnow helper named", () => {
-    expect(() =>
-      db
-        .selectFrom("users")
-        .select((eb) => eb.fn.jsonAgg("users").as("all"))
-        .compile(),
-    ).toThrow("Import jsonArrayFrom from @minnowdb/kysely/helpers");
-    expect(() =>
-      db
-        .selectFrom("users")
-        .select((eb) => eb.fn.toJson("users").as("row"))
-        .compile(),
-    ).toThrow("Import jsonBuildObject or jsonObjectFrom from @minnowdb/kysely/helpers");
-    expect(() =>
-      db
-        .selectFrom("users")
-        .select((eb) => eb.fn<string>("json_build_object", [eb.val("id"), "userId"]).as("object"))
-        .compile(),
-    ).toThrow("Import jsonBuildObject from @minnowdb/kysely/helpers");
-    expect(() =>
-      db
-        .selectFrom("users")
-        .select((eb) => eb.fn.agg<string>("jsonb_agg", ["name"]).as("names"))
-        .compile(),
-    ).toThrow("Import jsonArrayFrom from @minnowdb/kysely/helpers");
-  });
-
   it("refuses data-modifying CTEs with the run-first alternative", () => {
     expect(() =>
       db
@@ -1050,7 +1174,12 @@ describe("compile-time refusals for engine-unsupported forms", () => {
   it("refuses schema, type, and materialized-view management the engine lacks", () => {
     expect(() => db.schema.createSchema("app").compile()).toThrow("Minnow has no schemas");
     expect(() => db.schema.dropSchema("app").compile()).toThrow("Minnow has no schemas");
-    expect(() => db.schema.dropType("mood").compile()).toThrow("Minnow does not support DROP TYPE");
+    expect(() => db.schema.dropType(["mood", "size"]).compile()).toThrow(
+      "Minnow drops one type per DROP TYPE statement",
+    );
+    expect(() => db.schema.dropType("mood").cascade().compile()).toThrow(
+      "Minnow does not support DROP TYPE ... CASCADE",
+    );
     expect(() => db.schema.alterType("mood").addValue("meh").compile()).toThrow(
       "Minnow does not support ALTER TYPE",
     );
@@ -1063,9 +1192,6 @@ describe("compile-time refusals for engine-unsupported forms", () => {
     const body = db.selectFrom("users").select("userId");
     expect(() => db.schema.createView("v").materialized().as(body).compile()).toThrow(
       "Minnow does not support materialized views",
-    );
-    expect(() => db.schema.createView("v").temporary().as(body).compile()).toThrow(
-      "Minnow does not support temporary views",
     );
     expect(() => db.schema.createView("v").ifNotExists().as(body).compile()).toThrow(
       "Minnow does not support CREATE VIEW IF NOT EXISTS",
@@ -1167,16 +1293,16 @@ describe("compile-time refusals for engine-unsupported forms", () => {
     expect(() => alter.setSchema("app").compile()).toThrow("Minnow has no schemas");
     expect(() =>
       alter.alterColumn("name", (col) => col.setDataType("varchar(10)")).compile(),
-    ).toThrow("Minnow does not support altering a column's type, default, or nullability");
-    expect(() => alter.alterColumn("name", (col) => col.setDefault("x")).compile()).toThrow(
-      "Minnow does not support altering a column's type, default, or nullability",
-    );
-    expect(() => alter.alterColumn("age", (col) => col.dropNotNull()).compile()).toThrow(
-      "Minnow does not support altering a column's type, default, or nullability",
-    );
+    ).toThrow("Minnow does not support changing a column's type");
     expect(() => alter.modifyColumn("name", "text", (col) => col.notNull()).compile()).toThrow(
-      "Minnow does not support altering a column's type, default, or nullability",
+      "Minnow does not support changing a column's type",
     );
+    expect(() =>
+      alter
+        .alterColumn("age", (col) => col.setDefault(1))
+        .alterColumn("age", (col) => col.setNotNull())
+        .compile(),
+    ).toThrow("Minnow runs one change per ALTER TABLE");
     expect(() => alter.addUniqueConstraint("u", ["name"]).compile()).toThrow(
       "Minnow does not support altering table constraints after creation",
     );
@@ -1417,6 +1543,53 @@ describe("supported DDL executes end to end", () => {
     ]);
   });
 
+  it("changes a column's default and nullability in place", async () => {
+    const alter = () => db.schema.alterTable("users");
+    const add = (userId: number) =>
+      sql`INSERT INTO users ("userId", name) VALUES (${userId}, 'new')`.execute(db);
+    const age = async (userId: number) =>
+      (
+        await db
+          .selectFrom("users")
+          .select("age")
+          .where("userId", "=", userId)
+          .executeTakeFirstOrThrow()
+      ).age;
+
+    await alter()
+      .alterColumn("age", (col) => col.setDefault(18))
+      .execute();
+    await add(10);
+    expect(await age(10)).toBe(18);
+    await alter()
+      .alterColumn("age", (col) => col.setDefault(sql`20 + 1`))
+      .execute();
+    await add(11);
+    expect(await age(11)).toBe(21);
+    await alter()
+      .alterColumn("age", (col) => col.dropDefault())
+      .execute();
+    await add(12);
+    expect(await age(12)).toBeNull();
+
+    // The stored NULLs refuse the constraint, and nothing changes.
+    await expect(
+      alter()
+        .alterColumn("age", (col) => col.setNotNull())
+        .execute(),
+    ).rejects.toMatchObject({ sqlState: "23502" });
+    await db.updateTable("users").set({ age: 0 }).where("age", "is", null).execute();
+    await alter()
+      .alterColumn("age", (col) => col.setNotNull())
+      .execute();
+    await expect(add(13)).rejects.toMatchObject({ sqlState: "23502" });
+    await alter()
+      .alterColumn("age", (col) => col.dropNotNull())
+      .execute();
+    await add(13);
+    expect(await age(13)).toBeNull();
+  });
+
   it("creates and drops indexes, views, and enum types", async () => {
     await db.schema.createIndex("users_name").on("users").columns(["name"]).unique().execute();
     await db.schema
@@ -1465,7 +1638,24 @@ describe("supported DDL executes end to end", () => {
         .execute(),
     ).rejects.toThrow(/enum|mood/i);
 
+    // A type that a column still uses stays, as in PostgreSQL.
+    await expect(db.schema.dropType("mood").execute()).rejects.toMatchObject({ sqlState: "2BP01" });
     await db.schema.dropTable("moods").execute();
+    await db.schema.dropType("mood").execute();
+    await db.schema.dropType("mood").ifExists().execute();
+    await expect(db.schema.dropType("mood").execute()).rejects.toMatchObject({ sqlState: "42704" });
+    await db.schema.createType("mood").asEnum(["calm"]).execute();
+
+    // TEMPORARY changes nothing, as for a table: the view is an ordinary one.
+    await db.schema
+      .createView("minors")
+      .temporary()
+      .as(db.selectFrom("users").select(["userId", "name"]).where("age", "<", 21))
+      .execute();
+    const minors = db as unknown as Kysely<{ minors: { userId: number; name: string } }>;
+    expect(await minors.selectFrom("minors").selectAll().execute()).toEqual([
+      { userId: 4, name: "Solo" },
+    ]);
     await db.schema.dropTable("missing").ifExists().execute();
   });
 

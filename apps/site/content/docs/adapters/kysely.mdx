@@ -134,4 +134,7 @@ Call `live(query)` for an unkeyed live store, `live.changes(query, { key })` for
 ## Good to know
 
 - Batch `db.upsert()`, `db.update()`, and `db.delete()` require a `PRIMARY KEY`, while SQL `UPDATE` and `DELETE` (including Kysely `updateTable` / `deleteFrom`) also work on keyless tables.
-- Kysely's PostgreSQL dialect features that Minnow does not implement (such as `RETURNING` on unsupported DDL or Postgres-specific `LISTEN`/`NOTIFY`) fail cleanly at compile or execution time with a descriptive error.
+- **JSON functions:** Kysely's own `fn.jsonAgg()`, `fn.toJson()`, and the helpers in `kysely/helpers/postgres` run on Minnow too. Set `resultDecoding: { json: "parse" }` to read their results as objects.
+- **Schema changes:** `alterColumn()` can set or drop a default and `NOT NULL`. It cannot change a column's type. Minnow runs one change per `ALTER TABLE`, so call `alterTable()` once for each change. `dropType()` drops one enum type that no column uses. A temporary table or view is an ordinary one.
+- **Merge:** `mergeInto()` supports `thenDoNothing()`, but not `returning()` or `whenNotMatchedBySource()`.
+- Kysely can also build SQL that Minnow does not run: forms from other databases (such as `top()`, `replaceInto()`, or `orderBy()` on an update), schema-qualified names, materialized views, partial indexes, and deferrable constraints. These throw a `TypeError` when the query compiles. The error names the form and says what to use instead.

@@ -118,6 +118,11 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 10,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, mobile_phone TEXT)"],
   },
+  {
+    file: "sql/ddl.mdx",
+    block: 11,
+    setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
+  },
   // sql/dml.mdx (10 blocks)
   {
     file: "sql/dml.mdx",
@@ -249,10 +254,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(27);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(28);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(27);
+    ).toBe(28);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {
