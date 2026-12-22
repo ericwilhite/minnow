@@ -8896,32 +8896,34 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * A table whose unflushed index build holds the root of a flush of `changed` at `globalLsn`, and
+   * so must flush in the same root; null when no other table does.
+   */
+  #blockingBuild(
+    changed: ReadonlyMap<number, { readonly flushedThroughLsn: number }>,
+    globalLsn: number,
+  ): { readonly state: TableState; readonly lsn: number } | null {
+    for (const pending of this.#pendingIndexes.values()) {
+      if (changed.has(pending.tableId)) continue;
+      if (pending.droppedAt !== null && globalLsn >= pending.droppedAt) continue;
+      const state = this.#committedTable(pending.tableId);
+      if (state === undefined || state.flushedThroughLsn >= pending.lsn || quietTable(state))
+        continue;
+      return { state, lsn: pending.lsn };
+    }
+    return null;
+  }
+
+  /**
    * Builds a co-flush batch when two or more tables share a circular `#pendingIndexes` dependency
    * (for example, `createIndex` on multiple tables in one `migrate()` commit) so none can publish
    * a root alone.
    */
   #coFlushBatch(
-    seed: {
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    },
+    seed: FlushBatchEntry,
     requireDurable: boolean,
-  ):
-    | {
-        readonly entries: ReadonlyArray<{
-          readonly state: TableState;
-          readonly set: readonly Memtable[];
-          readonly through: number;
-        }>;
-      }
-    | { readonly wait: Promise<void> }
-    | null {
-    const entries: Array<{
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    }> = [seed];
+  ): { readonly entries: readonly FlushBatchEntry[] } | { readonly wait: Promise<void> } | null {
+    const entries: FlushBatchEntry[] = [seed];
     const changed = new Map<number, { readonly flushedThroughLsn: number }>([
       [seed.state.tableId, { flushedThroughLsn: seed.through }],
     ]);
@@ -8929,52 +8931,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const globalLsn = this.#rootLsn(changed);
       if (entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn)))
         return entries.length > 1 ? { entries } : null;
-      let added = false;
-      for (const pending of this.#pendingIndexes.values()) {
-        if (changed.has(pending.tableId)) continue;
-        if (pending.droppedAt !== null && globalLsn >= pending.droppedAt) continue;
-        const blocker = this.#committedTable(pending.tableId);
+      const blocking = this.#blockingBuild(changed, globalLsn);
+      if (blocking === null) return null;
+      const { state: blocker, lsn } = blocking;
+      const prefix = this.#frozenFlushPrefix(blocker);
+      let targetThrough: number;
+      if (prefix === null) {
         if (
-          blocker === undefined ||
-          blocker.flushedThroughLsn >= pending.lsn ||
-          quietTable(blocker)
+          blocker.pendingTruncate !== null ||
+          blocker.view.memtables.length > 0 ||
+          this.#holder !== null
         )
-          continue;
-        const prefix = this.#frozenFlushPrefix(blocker);
-        if (prefix === null) {
-          if (
-            blocker.pendingTruncate !== null ||
-            blocker.view.memtables.length > 0 ||
-            this.#holder !== null
-          )
-            return null;
-          const targetThrough = Math.max(blocker.flushedThroughLsn, pending.lsn);
-          if (requireDurable && targetThrough > this.durableLsn) {
-            const wait = this.#appender.durable(targetThrough);
-            if (wait !== null) return { wait };
-            return null;
-          }
-          entries.push({ state: blocker, set: [], through: targetThrough });
-          changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
-          added = true;
-          break;
-        }
-        let targetThrough = Math.max(prefix.through, blocker.flushedThroughLsn);
-        if (targetThrough < pending.lsn) {
-          if (prefix.complete && this.#holder === null) targetThrough = pending.lsn;
+          return null;
+        targetThrough = Math.max(blocker.flushedThroughLsn, lsn);
+      } else {
+        targetThrough = Math.max(prefix.through, blocker.flushedThroughLsn);
+        if (targetThrough < lsn) {
+          if (prefix.complete && this.#holder === null) targetThrough = lsn;
           else return null;
         }
-        if (requireDurable && targetThrough > this.durableLsn) {
-          const wait = this.#appender.durable(targetThrough);
-          if (wait !== null) return { wait };
-          return null;
-        }
-        entries.push({ state: blocker, set: prefix.set, through: targetThrough });
-        changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
-        added = true;
-        break;
       }
-      if (!added) return null;
+      if (requireDurable && targetThrough > this.durableLsn) {
+        const wait = this.#appender.durable(targetThrough);
+        return wait === null ? null : { wait };
+      }
+      entries.push({ state: blocker, set: prefix?.set ?? [], through: targetThrough });
+      changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
     }
   }
 
@@ -9078,17 +9060,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Flushes one table for compaction, whose caller holds the writer slot and has frozen its live
-   * memtable. On the flush chain, after `earlier` (which the caller waits for in its own way): an
-   * idle reclaim, a finalized TRUNCATE or a rollback schedules a flush at any time, and two flushes
-   * of one table would both fold its frozen memtables and retire its directory and statistics.
-   * What the earlier flushes left is chosen when it runs; nothing runs once the caller gave up.
+   * Flushes one table for compaction, whose caller holds the writer slot, with every table whose
+   * index build holds it back (`#compactionFlushEntries`). On the flush chain, after `earlier`
+   * (which the caller waits for in its own way): an idle reclaim, a finalized TRUNCATE or a
+   * rollback schedules a flush at any time, and two flushes of one table would both fold its frozen
+   * memtables and retire its directory and statistics. What the earlier flushes left is chosen when
+   * it runs; nothing runs once the caller gave up. `dropped` receives the dead groups each table
+   * lost.
    */
   async #flushForCompaction(
     state: TableState,
     wait: (earlier: Promise<void>) => Promise<void>,
     signal?: AbortSignal,
     statementWaits = false,
+    dropped?: Map<number, number>,
   ): Promise<void> {
     const earlier = this.#flushes;
     let waiting = true;
@@ -9101,10 +9086,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         quietTable(state)
       )
         return;
-      const set = state.view.memtables.filter(awaitsFlush);
-      const through = Math.max(state.flushedThroughLsn, this.durableLsn);
       await this.#metadataAsync(
-        () => this.#writeFlushBatch([{ state, set, through }]),
+        async () => {
+          const entries = this.#compactionFlushEntries(state);
+          if (entries === null) return;
+          await this.#writeFlushBatch(entries, { switched: false, dropped });
+        },
         signal,
         statementWaits,
       );
@@ -9117,6 +9104,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
       throw error;
     }
     await flush;
+  }
+
+  /**
+   * What compaction flushes to empty `state`, through the durable log: its memtables, and those of
+   * every table whose unflushed index build holds that flush's root back (one transaction that
+   * indexed several tables leaves no table able to flush alone). No transaction is open, so each
+   * live memtable is committed and is frozen here; a refused pin leaves nothing half done and the
+   * caller's metadata retry chooses again. Null when a pending TRUNCATE holds it back.
+   */
+  #compactionFlushEntries(state: TableState): FlushBatchEntry[] | null {
+    const entries: FlushBatchEntry[] = [];
+    const changed = new Map<number, { readonly flushedThroughLsn: number }>();
+    for (let next: TableState | undefined = state; ;) {
+      if (next?.pendingTruncate !== null) return null;
+      this.#freezeLive(next);
+      const through = Math.max(next.flushedThroughLsn, this.durableLsn);
+      entries.push({ state: next, set: next.view.memtables.filter(awaitsFlush), through });
+      changed.set(next.tableId, { flushedThroughLsn: through });
+      const globalLsn = this.#rootLsn(changed);
+      if (entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn)))
+        return entries;
+      next = this.#blockingBuild(changed, globalLsn)?.state;
+    }
   }
 
   async #writeFlushBatchWithFallback(entries: readonly FlushBatchEntry[]): Promise<void> {
@@ -9151,12 +9161,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async #writeFlushBatch(
-    entries: ReadonlyArray<{
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    }>,
-    publishState?: { switched: boolean },
+    entries: readonly FlushBatchEntry[],
+    publishState?: { switched: boolean; readonly dropped?: Map<number, number> | undefined },
   ): Promise<void> {
     if (entries.length === 0) return;
     this.#publicationSwitch?.("started", "flush");
@@ -9694,6 +9700,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.flushBytes += writer.bytes;
       for (const { item } of builtItems) {
         this.maintenance.groupsDropped += item.droppedGroups;
+        if (item.droppedGroups > 0)
+          publishState?.dropped?.set(item.plan.state.tableId, item.droppedGroups);
         for (const runs of [
           ...[...item.published.values()].map((entry) => entry.runs),
           ...item.rowless.values(),
@@ -10924,7 +10932,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const state of states) {
         const def = this.#catalog.table(state.tableId);
         if (def === undefined) continue;
-        const last = state.view.memtables[state.view.memtables.length - 1];
         if (quietTable(state)) {
           this.maintenance.recycleQuietTables += 1;
           // This checkpoint belongs to the provisional recycle root. Other flushes
@@ -10942,11 +10949,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             );
           continue;
         }
-        if (last?.state === "live") {
-          last.state = "frozen";
-          last.measure();
-          this.#setView(state, { ...state.view });
-        }
+        this.#freezeLive(state);
         toFlush.push(state);
       }
       const byteCap = this.#flushBatchByteCap();
@@ -11564,23 +11567,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (this.#catalog.table(state.tableId) === undefined || state.pendingTruncate !== null)
           continue;
         if (quietTable(state)) continue;
-        const last = state.view.memtables[state.view.memtables.length - 1];
-        if (last?.state === "live") {
-          last.state = "frozen";
-          last.measure();
-          this.#setView(state, { ...state.view });
-        }
-        const tableDroppedBefore = this.maintenance.groupsDropped;
+        const dropped = new Map<number, number>();
         await this.#flushForCompaction(
           state,
           (earlier) => this.#waitBackgroundForCompact(earlier, signal),
           signal,
           true,
+          dropped,
         );
-        const tableDrops = this.maintenance.groupsDropped - tableDroppedBefore;
-        if (tableDrops > 0) {
-          groupsDropped += tableDrops;
-          touchedTables.add(state.tableId);
+        for (const [tableId, groups] of dropped) {
+          groupsDropped += groups;
+          touchedTables.add(tableId);
           statisticsRefreshed += 1;
         }
       }
@@ -11899,6 +11896,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#reclaimable();
         this.#endTurn();
       }
+      // A compaction refused or cancelled after it froze a memtable leaves its flush to the loop.
+      if (this.#hasFrozen()) this.#scheduleFlush();
       this.#scheduleMerge();
       this.#scheduleGroupCompaction();
     }
@@ -12096,15 +12095,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const { state, def } = candidate;
       // Flush any live/frozen memtable or pending deletes on this table so GroupDirectory
       // rowId ordering and WAL replay checkpoints remain strictly monotonic.
-      if (!quietTable(state)) {
-        const last = state.view.memtables[state.view.memtables.length - 1];
-        if (last?.state === "live") {
-          last.state = "frozen";
-          last.measure();
-          this.#setView(state, { ...state.view });
-        }
-        await this.#flushForCompaction(state, (earlier) => earlier);
-      }
+      if (!quietTable(state)) await this.#flushForCompaction(state, (earlier) => earlier);
       if (
         this.#compactionStopped() ||
         this.#tables.get(state.tableId) !== state ||
@@ -13568,10 +13559,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * Freezes `state`'s live memtable, if it has one; its rows are committed. The freeze publishes a
+   * state, whose pin is metadata: it is checked before the memtable changes, so a refusal
+   * (MetadataPressure) leaves nothing half-done.
+   */
+  #freezeLive(state: TableState): void {
+    const last = state.view.memtables[state.view.memtables.length - 1];
+    if (last?.state !== "live") return;
+    this.#metadataBudget.preflightAllocation(REPLAY_PIN_BYTES);
+    last.state = "frozen";
+    last.measure();
+    this.#setView(state, { ...state.view });
+  }
+
+  /**
    * Freezes the committed live memtable of each table whose index build holds the root's LSN back,
-   * so its flush (which settles the build) can run; true when it froze any. Each freeze publishes
-   * a state, whose pin is metadata: it is checked before the memtable changes, so a refusal
-   * (MetadataPressure) leaves nothing half-done and the caller's metadata retry repeats it.
+   * so its flush (which settles the build) can run; true when it froze any. A refused freeze is
+   * repeated by the caller's metadata retry.
    */
   #freezeBuilds(): boolean {
     let froze = false;
@@ -13586,10 +13590,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         last.visibleRows(MAX_LSN) < last.rowCount
       )
         continue;
-      this.#metadataBudget.preflightAllocation(REPLAY_PIN_BYTES);
-      last.state = "frozen";
-      last.measure();
-      this.#setView(state, { ...state.view });
+      this.#freezeLive(state);
       froze = true;
     }
     return froze;

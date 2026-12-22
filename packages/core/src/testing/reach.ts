@@ -29,6 +29,7 @@ export const COMPACTION_UNDO_REACH = [
   "rows rewritten after a refused update",
   "inserted right after the rewrite",
   "reopened after the rewrite",
+  "compacted with tables only able to flush together",
 ] as const;
 
 export const B9_DECIMAL_SUFFIX_REACH = [

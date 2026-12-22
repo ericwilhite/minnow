@@ -105,7 +105,7 @@ Minnow maintains long-lived databases automatically in the background as rows ar
 
 - **Dead row-group reclamation:** when every row in a stored row group is deleted, the next flush drops the group, frees its space, and refreshes the table's planning statistics.
 - **Background row-group compaction:** sparse row groups (≥ 50% deleted) and runs of many tiny groups are automatically compacted into dense, memory-bounded groups (with optional gzip compression) while refreshing planning statistics and keeping concurrent readers online.
-- **On-demand full compaction & file shrinking (`db.compact()`):** after a large bulk delete or `DROP TABLE`, call `db.compact()` to run bounded compaction passes across all tables (or one table), collapse index runs, and relocate high-offset tail extents into contiguous lower free holes so OPFS `data` files physically truncate back toward live data size when contiguous free space below them fits:
+- **On-demand full compaction & file shrinking (`db.compact()`):** after a large bulk delete or `DROP TABLE`, call `db.compact()` to write rows that are still only in the log to their tables, run bounded compaction passes across all tables (or one table), collapse index runs, empty the log, and relocate high-offset tail extents into contiguous lower free holes so OPFS `data` files physically truncate back toward live data size when contiguous free space below them fits:
 
 ```ts
 // Compact the whole database and shrink tail space:

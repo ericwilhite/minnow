@@ -61,6 +61,8 @@ for the semver and stored-format compatibility policy.
 
 - **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
   deleted rows, merges index data, and shrinks the OPFS files after a large delete or `DROP TABLE`.
+  It also writes rows that are still only in the log to their tables and empties the log, including
+  when one transaction (such as a `db.migrate()`) indexed several tables.
   Tables with a full-text index only get back row groups in which every row was deleted. Do not
   await it inside an open write transaction on the same client. See
   [Automatic maintenance](/docs/storage#automatic-maintenance--compacting-storage-compact).

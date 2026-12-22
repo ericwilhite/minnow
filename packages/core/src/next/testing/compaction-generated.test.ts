@@ -5,6 +5,10 @@
  * holds exactly what was committed, by scan and by key, and `checkIntegrity()` finds nothing.
  * Compaction gives rewritten rows new row ids from the table's counter while an undone write has
  * left its live memtable behind, empty: a write after it must take ids of its own.
+ *
+ * Some compactions follow a transaction that indexed two or three tables at once, whose tables can
+ * only flush together. Every `compact()` flushes what is in memory and recycles the log (docs,
+ * storage, "Automatic maintenance & compacting storage").
  */
 import { expect, it } from "vitest";
 import { COMPACTION_UNDO_REACH, createReach } from "../../testing/reach.js";
@@ -30,6 +34,32 @@ for (const seed of SEEDS)
     let version = 0;
     let undone: string | null = null;
     let rewritten = false;
+    // A stream of its own, so the histories of recorded seeds stay what they were.
+    const beside = mulberry32(seed ^ 0x5eed);
+    const others = new Map<string, number>([
+      ["u", 0],
+      ["w", 0],
+    ]);
+
+    /**
+     * Rows for one or both other tables, then an index on each of them and on `t`, at once. True
+     * when that leaves two tables with rows in memory (`t` may have none).
+     */
+    const indexTogether = async (): Promise<boolean> => {
+      const tables = beside() < 0.5 ? ["u"] : ["u", "w"];
+      for (const table of tables) {
+        const next = others.get(table) ?? 0;
+        await db.insert(table, [{ id: next, k: next % 7 }]);
+        others.set(table, next + 1);
+      }
+      await db.transaction(async (tx) => {
+        for (const table of ["t", ...tables]) {
+          await tx.execute(`DROP INDEX IF EXISTS ${table}_together`);
+          await tx.execute(`CREATE INDEX ${table}_together ON ${table} (k, id)`);
+        }
+      });
+      return tables.length > 1;
+    };
 
     const absent = (from: number, count: number) =>
       Array.from({ length: count }, (_, i) => from + i).filter((id) => !rows.has(id));
@@ -117,8 +147,14 @@ for (const seed of SEEDS)
         // Flushed first or not: an undone write may be the only thing in memory, or beside rows.
         if (random() < 0.7) await owner.core.harness.path.recycleLog();
         if (random() < 0.7) await steps[["delete", "update", "insert"][int(3)] ?? "delete"]?.();
+        if (beside() < 0.4 && (await indexTogether()))
+          reach.reach("compacted with tables only able to flush together");
         const before = maintenance.groupsCreatedByCompaction;
         await db.compact();
+        expect(await db.storageStats(), trace.join(", ")).toMatchObject({
+          frozenMemtables: 0,
+          logBytes: 0,
+        });
         if (maintenance.groupsCreatedByCompaction === before) return;
         rewritten = true;
         if (undone === "savepoint") reach.reach("rows rewritten after a savepoint rollback");
@@ -155,11 +191,17 @@ for (const seed of SEEDS)
           v === undefined ? [] : [{ v }],
         );
       }
+      for (const [table, count] of others)
+        expect((await db.query(`SELECT id FROM ${table} ORDER BY id`)).rows(), at).toEqual(
+          Array.from({ length: count }, (_, id) => ({ id })),
+        );
       expect(await db.checkIntegrity(), at).toMatchObject({ ok: true, issues: [] });
     };
     try {
       await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)");
       await db.execute("CREATE INDEX t_k ON t (k)");
+      for (const table of others.keys())
+        await db.execute(`CREATE TABLE ${table} (id INTEGER PRIMARY KEY, k INTEGER)`);
       for (let step = 0; step < STEPS; step++) {
         const name = weighted[int(weighted.length)] ?? "insert";
         trace.push(name);
@@ -173,6 +215,6 @@ for (const seed of SEEDS)
     }
   }, 60_000);
 
-it("reached every undone write before a compaction that rewrote rows", () => {
+it("reached every declared state", () => {
   reach.assertReached();
 });
