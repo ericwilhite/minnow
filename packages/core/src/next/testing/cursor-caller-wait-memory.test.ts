@@ -52,7 +52,6 @@ import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import {
-  COVERAGE,
   MiB,
   QUICK_MS,
   LOOP_MS,
@@ -256,8 +255,10 @@ it("a full rewrite in every frame of an open cursor settles at once each time, a
 /**
  * Fable P3: a slow reader on a second client and a writer rewriting the table it reads. Each
  * rewrite settles at once, applied or refused (transient); the reader reads its whole snapshot.
- * The reader takes its first frame, then reads nothing while the writer rewrites the table
- * `PAUSE_REWRITES` times (at most `PAUSE_MS`), then reads on slowly. Every rewrite keeps the old
+ * The reader takes its first frame, then reads nothing until the writer has rewritten the table
+ * `PAUSE_REWRITES` times, however long this machine needs for that, then reads on slowly. The pause
+ * ends early only once one rewrite is over its bound: the law is broken then, and a rewrite that
+ * waits for the reader must still settle, to fail on it. Every rewrite keeps the old
  * rows the reader's snapshot needs, so within that pause the writer reaches the cap beside a cursor
  * waiting for its caller: before the fix it waited for the reader (the stall detector's 5 s, or
  * until the pause ended). The writer starts only once the reader has its first frame: before that
@@ -267,17 +268,17 @@ it("a full rewrite in every frame of an open cursor settles at once each time, a
 it("a writer beside a slow second-client reader never waits for that reader", async () => {
   Governor.stallAfterMs = 5_000;
   const PAUSE_REWRITES = 30;
-  const PAUSE_MS = COVERAGE ? 60_000 : 10_000;
   const opened = await productionOwner();
   try {
     await fillNarrow(opened.db);
     const second = await opened.connect();
     const other = second.db;
-    // Under coverage the rewrites take longer than the abandoned-stream sweep's 30 s; a client that
-    // holds its liveness lock is exempt from it (a rewrite that waited for the reader still fails).
-    if (COVERAGE) second.port.postMessage({ t: "liveness", held: true });
+    // On a slow machine the rewrites take longer than the abandoned-stream sweep's 30 s; a client
+    // that holds its liveness lock, as a browser tab does, is exempt from it.
+    second.port.postMessage({ t: "liveness", held: true });
     let read = 0,
-      rewrites = 0;
+      rewrites = 0,
+      rewriteStarted = Infinity;
     let first: () => void = () => undefined;
     const firstFrame = new Promise<void>((resolve) => (first = resolve));
     const reader = (async () => {
@@ -291,8 +292,7 @@ it("a writer beside a slow second-client reader never waits for that reader", as
         read += frame.rows().length;
         first();
         if (firstOne) {
-          const until = performance.now() + PAUSE_MS;
-          while (rewrites < PAUSE_REWRITES && performance.now() < until)
+          while (rewrites < PAUSE_REWRITES && performance.now() - rewriteStarted < QUICK_MS)
             await new Promise((resolve) => setTimeout(resolve, 20));
         } else await new Promise((resolve) => setTimeout(resolve, 50));
       }
@@ -306,6 +306,7 @@ it("a writer beside a slow second-client reader never waits for that reader", as
     });
     await firstFrame;
     while (!done.reader) {
+      rewriteStarted = performance.now();
       const { error, ms } = await timed("rewrite", opened.db.execute("UPDATE u SET v = v + 1"));
       rewrites++;
       slowest = Math.max(slowest, ms);
