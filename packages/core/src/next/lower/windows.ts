@@ -3,7 +3,7 @@ import {
   expressionSignatureWithIdentifiers,
   hasExplicitOrderDirection,
 } from "../../engine/query.js";
-import { NUL } from "../../engine/minted-names.js";
+import { mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
@@ -20,7 +20,7 @@ import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
  * floats double precision). A frame is null when SQL names none: PostgreSQL's default (RANGE UNBOUNDED
  * PRECEDING to CURRENT ROW with ORDER BY, the whole partition without).
  */
-import type { ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
+import type { ScalarExpr, SortKey, VarianceFn, WindowCall, WindowFrameBound } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import type {
@@ -41,9 +41,9 @@ import {
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
+import { exactVariance, exactVarianceInput, square, varianceOf } from "./variance.js";
 import { floatLiteral, integerLiteral, nullLiteral } from "./literals.js";
 import {
-  at,
   column,
   outputColumns,
   type LoweredRel,
@@ -51,6 +51,7 @@ import {
   type RelColumn,
 } from "./plan.js";
 
+const NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const INT8: PhysicalType = { kind: "int64" };
 const INT4: PhysicalType = { kind: "int32", bits: 32 };
 const FLOAT8: PhysicalType = { kind: "float64" };
@@ -70,6 +71,10 @@ const RANKING: Readonly<Record<string, string>> = {
   COUNT: "count",
   SUM: "sum",
   AVG: "avg",
+  VAR_POP: "var_pop",
+  VAR_SAMP: "var_samp",
+  STDDEV_POP: "stddev_pop",
+  STDDEV_SAMP: "stddev_samp",
   MIN: "min",
   MAX: "max",
 };
@@ -121,6 +126,13 @@ function signature(
   if (name === "avg") {
     const type = aggregateResult("avg", [arg]);
     if (type === null) throw new PlanningError(`function avg(${arg.kind}) does not exist`, "42883");
+    return { fn: name, type, nullable: true, big: false };
+  }
+  if (varianceOf(spec.name) !== undefined) {
+    if (exactVarianceInput(arg)) return { fn: name, type: NUMERIC, nullable: true, big: false };
+    const type = aggregateResult(name as VarianceFn, [arg]);
+    if (type === null)
+      throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
     return { fn: name, type, nullable: true, big: false };
   }
   if (name === "min" || name === "max") {
@@ -309,7 +321,8 @@ export function lowerWindowed(
   }
   let rel = inner.rel;
   let columns: RelColumn[] = [...inner.columns];
-  const results = new Map<WindowSpec, number>();
+  /** Each spec's value over the window operators' columns, and the column it becomes. */
+  const results = new Map<WindowSpec, { readonly expr: ScalarExpr; readonly column: RelColumn }>();
   for (const specs of groups.values()) {
     const [first] = specs;
     if (first === undefined) continue;
@@ -420,13 +433,13 @@ export function lowerWindowed(
         "cume_dist",
         "ntile",
       ].includes(result.fn);
-      functions.push({
-        fn: result.fn,
-        args,
-        frame: independent ? null : frame,
-        type: result.type,
-      });
-      results.set(spec, columns.length + added.length);
+      const variance = varianceOf(spec.name);
+      const place = (fn: string, args: readonly ScalarExpr[], output: RelColumn): ScalarExpr => {
+        const index = columns.length + added.length;
+        functions.push({ fn, args, frame: independent ? null : frame, type: output.type });
+        added.push(output);
+        return column(index, output.type);
+      };
       const innerSelectByAlias = new Map(
         windowed.block.select.map((item) => [item.alias, item.expression]),
       );
@@ -466,13 +479,29 @@ export function lowerWindowed(
         extraArgs: args.slice(argument === null ? 0 : 1),
         frame: spec.frame,
       };
-      added.push({
+      const output: RelColumn = {
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
         ...(result.varchar ? { varchar: true as const } : {}),
         orderOrigin,
+      };
+      const [x] = args;
+      if (variance === undefined || x === undefined || !exactVarianceInput(x.type)) {
+        results.set(spec, { expr: place(result.fn, args, output), column: output });
+        continue;
+      }
+      // PostgreSQL's exact variance: its final runs over three windowed aggregates.
+      const part = (fn: "count" | "sum", input: ScalarExpr): ScalarExpr => {
+        const type = aggregateResult(fn, [input.type]);
+        if (type === null) throw new PlanningError(`${fn}(${input.type.kind}) vanished`, "XX000");
+        const name = mint("aggregate", columns.length + added.length);
+        return place(fn, [input], { name, type, nullable: fn === "sum", big: false });
+      };
+      results.set(spec, {
+        expr: exactVariance(variance, part("count", x), part("sum", x), part("sum", square(x))),
+        column: output,
       });
     }
     columns = [...columns, ...added];
@@ -486,19 +515,21 @@ export function lowerWindowed(
       output: outputColumns(columns),
     };
   }
+  const placed = windowed.windows.map((spec) => {
+    const result = results.get(spec);
+    if (result === undefined) throw new PlanningError(`window "${spec.alias}" vanished`, "XX000");
+    return result;
+  });
   const visible: RelColumn[] = [
     ...inner.columns.map((col, index) => {
       const origin = inner.orderExprs?.[index];
       return origin === undefined ? col : { ...col, orderOrigin: origin };
     }),
-    ...windowed.windows.map((spec) => at(columns, results.get(spec) ?? -1)),
+    ...placed.map(({ column: output }) => output),
   ];
   const exprs = [
     ...inner.columns.map((col, index) => column(index, col.type)),
-    ...windowed.windows.map((spec) => {
-      const index = results.get(spec) ?? -1;
-      return column(index, columns[index]?.type ?? { kind: "text" });
-    }),
+    ...placed.map(({ expr }) => expr),
   ];
   const topRel = {
     op: "project" as const,
@@ -507,9 +538,7 @@ export function lowerWindowed(
     exprs,
     output: outputColumns(visible),
   };
-  const windowOrigins = windowed.windows.map(
-    (spec) => at(columns, results.get(spec) ?? -1).orderOrigin,
-  );
+  const windowOrigins = placed.map(({ column: output }) => output.orderOrigin);
   rememberWindowWrapperInfo(
     topRel,
     inner.rel.op === "project" ? inner.rel.input : inner.rel,

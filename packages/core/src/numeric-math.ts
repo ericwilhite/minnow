@@ -117,7 +117,7 @@ function roundDecimalCoefficientLocal(c: bigint, from: number, to: number): bigi
 }
 
 /** Exact integer square root `floor(sqrt(n))` for `n >= 0`. */
-function bigISqrt(n: bigint): bigint {
+export function bigISqrt(n: bigint): bigint {
   if (n < 2n) return n;
   const bits = n.toString(2).length;
   let x = 1n << BigInt((bits + 1) >> 1);

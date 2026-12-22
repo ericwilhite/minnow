@@ -6,6 +6,7 @@
  * - sqrt, exp, ln, log (1-arg & 2-arg), log10, power (float8, numeric)
  * - pi, cbrt, div, width_bucket, degrees, radians, sin, cos, tan, asin, acos, atan, atan2
  * - gcd, lcm (int4, int8, numeric)
+ * - numeric_var_pop … numeric_stddev_samp: the finals of the exact variance aggregates
  */
 import type { PhysicalType } from "../../types.js";
 import {
@@ -30,6 +31,8 @@ import { MAX_SAFE } from "../../vector/int64.js";
 import type { Batch, FlatVector, Int64Values, Selection, Vector } from "../../vector/vector.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { DivisionByZeroError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
+import type { VarianceFn } from "../../ir/ir.js";
+import { numericVariance } from "./decimal-div.js";
 import {
   bigAt,
   checkNumericRange,
@@ -352,9 +355,11 @@ class NumericMathNode implements Compiled {
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const a = this.args[0]?.evaluate(batch, rows);
     const b = this.args[1]?.evaluate(batch, rows);
+    const c = this.args[2]?.evaluate(batch, rows);
     if (a === undefined) throw new TypeError("Missing numeric math operand");
     const ad = flatOf(a).data as DecimalData;
     const bd = b === undefined ? null : (flatOf(b).data as DecimalData);
+    const cd = c === undefined ? null : (flatOf(c).data as DecimalData);
     if (this.#wideDirty) {
       this.#wide.fill(0n);
       this.#wideSlots.fill(0);
@@ -372,6 +377,7 @@ class NumericMathNode implements Compiled {
       this.#scales[row] = 0;
       this.#specials[row] = 0;
       if (!isValidSlot(a, row) || (b !== undefined && !isValidSlot(b, row))) continue;
+      if (c !== undefined && !isValidSlot(c, row)) continue;
       const ai = slotIndex(a, row);
       const asp = specialAt(ad, ai);
       const as = asp === 0 ? scaleAt(ad, ai) : 0;
@@ -382,7 +388,21 @@ class NumericMathNode implements Compiled {
         const bsp = specialAt(bd, bi);
         const bs = bsp === 0 ? scaleAt(bd, bi) : 0;
         const bc = bsp === 0 ? coefficientAt(bd, bi) : 0n;
-        res = this.#evalBinary(ac, as, asp, bc, bs, bsp);
+        if (c !== undefined && cd !== null) {
+          const ci = slotIndex(c, row);
+          const csp = specialAt(cd, ci);
+          res = numericVariance(
+            this.fn.slice("numeric_".length) as VarianceFn,
+            ac,
+            { special: bsp, coefficient: bc, scale: bs },
+            {
+              special: csp,
+              coefficient: csp === 0 ? coefficientAt(cd, ci) : 0n,
+              scale: csp === 0 ? scaleAt(cd, ci) : 0,
+            },
+          );
+          checkNumericRange(res.coefficient, res.scale);
+        } else res = this.#evalBinary(ac, as, asp, bc, bs, bsp);
       } else {
         res = this.#evalUnary(ac, as, asp);
       }

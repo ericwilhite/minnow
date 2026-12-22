@@ -95,6 +95,8 @@ const cases: ReadonlyArray<{
   { fn: "count", input: DBL, output: BIG, kind: "count" },
   { fn: "sum", input: DBL, output: DBL, kind: "float sum" },
   { fn: "avg", input: DBL, output: DBL, kind: "float AVG Sxx" },
+  { fn: "var_pop", input: DBL, output: DBL, kind: "float VAR_POP" },
+  { fn: "stddev_samp", input: DBL, output: DBL, kind: "float STDDEV_SAMP" },
   { fn: "min", input: DBL, output: DBL, kind: "float extrema" },
   { fn: "sum", input: BIG, output: ANYNUM, kind: "integer carry" },
   { fn: "avg", input: INT, output: ANYNUM, kind: "integer AVG" },
@@ -212,7 +214,8 @@ it.each(seedsFor("aggregate-state-eviction-bits", [0xb4b7, 0xb4b8]))(
             }
             if (
               scenario.input.kind === "float64" &&
-              (scenario.fn === "sum" || scenario.fn === "avg")
+              scenario.fn !== "min" &&
+              scenario.fn !== "count"
             ) {
               for (let g = 0; g < 3; g++) {
                 const selected = values.filter((_, i) => i % 3 === g);

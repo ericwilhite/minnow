@@ -149,7 +149,10 @@ for the semver and stored-format compatibility policy.
     unless the table had a trigger. `NO ACTION` still reports `23503`.
   - `VARIANCE`, `STDDEV`, and their `_SAMP` and `_POP` forms match PostgreSQL. A group with a single
     value gives `NULL` for the sample forms, large integers no longer overflow, and equal floating
-    point values give `0`; before, each of these could fail the query.
+    point values give `0`; before, each of these could fail the query. Floating point values that
+    are close together but far from zero, such as 1000000001 and 1000000002, no longer lose their
+    spread to rounding, integer and `NUMERIC` results have PostgreSQL's display scale, and the
+    functions accept `DISTINCT`, `FILTER`, and `OVER`.
   - `SUM` over `BIGINT` with a moving window frame no longer loses a unit when the running total is
     close to 9,007,199,254,740,991.
   - `SELECT *` over a `NATURAL JOIN` lists the shared columns in the first table's order, so

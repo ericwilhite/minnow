@@ -27,7 +27,7 @@
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
-import { WindowFloat } from "./window-float.js";
+import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
 import { bigintBytes } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
 import {
@@ -328,13 +328,13 @@ export class PartitionStream {
         call.fn === "last_value" && call.arg !== null && frame.end.kind === "unbounded-following";
       const decimal = isDecimalWindow(call.fn, type?.kind) ? call.fn : null;
       const floating =
-        (call.fn === "sum" || call.fn === "avg") && !integral(type) && decimal === null;
+        (call.fn === "sum" || isFloat8Final(call.fn)) && !integral(type) && decimal === null;
       return {
         call,
         decimal,
         frame,
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
-        sums: call.fn === "sum" || call.fn === "avg",
+        sums: call.fn === "sum" || isFloat8Final(call.fn),
         extremes: call.fn === "min" || call.fn === "max",
         vBig: null,
         extremeBig: null,
@@ -348,17 +348,17 @@ export class PartitionStream {
         big: null,
         runSum: floating && call.fn === "sum" ? -0 : 0,
         runFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         totalFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         scanFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         runError: -1,
         totalError: -1,
-        squares: floating && call.fn === "avg" ? new Float64Array(0) : null,
+        squares: floating && call.fn !== "sum" ? new Float64Array(0) : null,
         runBig: null,
         runCount: 0,
         runExtreme: Number.NaN,
@@ -1598,7 +1598,7 @@ export class PartitionStream {
       valid[at] = 0;
       return;
     }
-    if (fn === "sum" || fn === "avg") {
+    if (fn === "sum" || isFloat8Final(fn)) {
       if (s.exact) {
         // AVG divides when the batch is emitted (window.ts); only its exact sum is made here.
         if (divisors !== null) divisors[at] = count;
@@ -1640,7 +1640,7 @@ export class PartitionStream {
         return this.#longFrame(s, f, at, values, valid, bigs, ranges, r, k, {
           kind: "sum",
           state,
-          count,
+          fn,
         });
       for (; r < k; r++) {
         const end = ranges[2 * r + 1] ?? -1;
@@ -1651,7 +1651,7 @@ export class PartitionStream {
           }
       }
       state.check();
-      values[at] = fn === "avg" ? state.sum / count : state.sum;
+      this.#finishFloat(state, fn, at, values, valid);
       return;
     }
     // MIN / MAX: a head-anchored prefix from the running extreme, the rest scanned.
@@ -1721,6 +1721,18 @@ export class PartitionStream {
     if (out !== null && out !== undefined) out[at] = seen ? BigInt(best) : 0n;
   }
 
+  #finishFloat(
+    state: WindowFloat,
+    fn: Float8Final | "sum",
+    at: number,
+    values: Float64Array,
+    valid: Uint8Array,
+  ): void {
+    const value = state.finish(fn);
+    values[at] = value ?? 0;
+    if (value === null) valid[at] = 0;
+  }
+
   /** Long moving-frame scans suspend inside a frame; short frames keep the synchronous path. */
   *#longFrame(
     s: CallState,
@@ -1733,7 +1745,7 @@ export class PartitionStream {
     from: number,
     k: number,
     state:
-      | { kind: "sum"; state: WindowFloat; count: number }
+      | { kind: "sum"; state: WindowFloat; fn: Float8Final | "sum" }
       | { kind: "float"; value: number; seen: boolean }
       | { kind: "big"; value: bigint | null },
   ): SlicedJob<void> {
@@ -1759,8 +1771,7 @@ export class PartitionStream {
         if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && this.host.slice.due()) yield;
       }
     }
-    if (state.kind === "sum")
-      values[at] = s.call.fn === "avg" ? state.state.sum / state.count : state.state.sum;
+    if (state.kind === "sum") this.#finishFloat(state.state, state.fn, at, values, valid);
     else if (state.kind === "big") {
       values[at] = state.value === null ? 0 : Number(state.value);
       valid[at] = state.value === null ? 0 : 1;

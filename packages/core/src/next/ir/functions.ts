@@ -214,6 +214,12 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   gcd: fnSame(["int4", "int8", "numeric"], 2),
   lcm: fnSame(["int4", "int8", "numeric"], 2),
 
+  /** Internal: a variance aggregate's final over count(x), sum(x) and sum(x²), all numeric. */
+  numeric_var_pop: sig("n,n,n>n"),
+  numeric_var_samp: sig("n,n,n>n"),
+  numeric_stddev_pop: sig("n,n,n>n"),
+  numeric_stddev_samp: sig("n,n,n>n"),
+
   // String functions.
   lower: text1,
   upper: text1,
@@ -495,6 +501,11 @@ const MIN_MAX_TYPES: readonly SqlType[] = [
   "bytea",
 ];
 
+const FLOAT_VARIANCE: readonly AggregateOverload[] = [
+  { args: ["float4"], result: "float8" },
+  { args: ["float8"], result: "float8" },
+];
+
 /**
  * Every aggregate the IR names, with its overloads (ruling R19: the one authority, read by
  * lowering's typing and by the plan checker). As in PostgreSQL, `avg` of integers is numeric,
@@ -523,6 +534,11 @@ export const AGGREGATES: Readonly<Record<AggregateFn, readonly AggregateOverload
     { args: ["numeric"], result: "numeric" },
     { args: ["interval"], result: "interval" },
   ],
+  // Over floats only: lowering builds the integer and numeric forms from exact sums.
+  var_pop: FLOAT_VARIANCE,
+  var_samp: FLOAT_VARIANCE,
+  stddev_pop: FLOAT_VARIANCE,
+  stddev_samp: FLOAT_VARIANCE,
   min: [
     ...MIN_MAX_TYPES.map((type) => ({ args: [type], result: type })),
     { args: ["anyenum"], result: "T" },

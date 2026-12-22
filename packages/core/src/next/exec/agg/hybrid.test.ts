@@ -46,6 +46,7 @@ const rel: Extract<Rel, { op: "aggregate" }> = {
     { fn: "count_star", args: [], type: I64, filter: null, distinct: false, orderBy: [] },
     { fn: "sum", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
     { fn: "avg", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
+    { fn: "var_samp", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
   ],
 };
 it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
@@ -172,14 +173,14 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
               ),
               operator,
             );
-            const sql = `SELECT k,count(*)::text n,sum(v)::text s,avg(v)::text a FROM (VALUES ${rows.map((r) => `('${String(r[0])}',${sqlLiteral("float8", Number(r[1]))})`).join(",")}) t(k,v) GROUP BY k`;
-            const expected = await pg.query<{ k: string; n: string; s: string; a: string }>(sql);
+            const sql = `SELECT k,count(*)::text n,sum(v)::text s,avg(v)::text a,var_samp(v)::text d FROM (VALUES ${rows.map((r) => `('${String(r[0])}',${sqlLiteral("float8", Number(r[1]))})`).join(",")}) t(k,v) GROUP BY k`;
+            const expected = await pg.query<Record<"k" | "n" | "s" | "a" | "d", string>>(sql);
             expect(new Map(sink.rows.map((r) => [r[0], Number(r[2])]))).toEqual(
               new Map(expected.rows.map((r) => [r.k, Number(r.s)])),
             );
             expect(sink.rows).toHaveLength(expected.rows.length);
             expect(new Map(sink.rows.map((r) => [r[0], r.slice(1).map(Number)]))).toEqual(
-              new Map(expected.rows.map((r) => [r.k, [Number(r.n), Number(r.s), Number(r.a)]])),
+              new Map(expected.rows.map((r) => [r.k, [r.n, r.s, r.a, r.d].map(Number)])),
             );
             expect(operator.profile.spilledRows).toBeGreaterThan(0);
             expect(operator.profile.passes).toBeGreaterThan(0);

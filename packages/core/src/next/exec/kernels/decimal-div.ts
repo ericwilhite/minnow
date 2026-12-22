@@ -13,8 +13,10 @@
  * - Specials: NaN absorbs; ∞ / ∞ is NaN; ∞ / finite is ±∞; finite / ∞ is 0; ∞ % y is NaN;
  *   x % ∞ is x.
  */
+import type { VarianceFn } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { FlatVector } from "../../vector/vector.js";
+import { bigISqrt } from "../../../numeric-math.js";
 import { DivisionByZeroError } from "../errors.js";
 
 export const NUMERIC_MIN_SIG_DIGITS = 16;
@@ -273,6 +275,34 @@ export function integerAverages(
       specials: null,
     },
   };
+}
+
+/**
+ * NUMERIC variance or deviation as PostgreSQL's numeric_stddev_internal computes it: with
+ * S = N·sum(x²) − sum(x)², S / (N·N) for the population form and S / (N·(N − 1)) for the sample
+ * form, at `select_div_scale`'s scale, which the deviation's square root keeps. S ≤ 0 is `0`
+ * with no fraction digits, and a NaN or infinite value among the inputs makes the result NaN.
+ * The caller answers NULL for too few values: N ≥ 1, and N ≥ 2 for the sample form.
+ */
+export function numericVariance(
+  fn: VarianceFn,
+  n: bigint,
+  sum: DecimalResult,
+  squares: DecimalResult,
+): DecimalResult {
+  if (sum.special !== 0 || squares.special !== 0) return result(NAN);
+  const scale = Math.max(2 * sum.scale, squares.scale);
+  const spread =
+    n * squares.coefficient * 10n ** BigInt(scale - squares.scale) -
+    sum.coefficient * sum.coefficient * 10n ** BigInt(scale - 2 * sum.scale);
+  if (spread <= 0n) return result(0);
+  const divisor = n * (fn === "var_samp" || fn === "stddev_samp" ? n - 1n : n);
+  const rscale = divisionScale(spread, scale, divisor, 0);
+  const variance = divideRounded(spread, scale, divisor, 0, rscale);
+  if (fn === "var_pop" || fn === "var_samp") return result(0, variance, rscale);
+  // One digit past the scale decides the rounding, as sqrt_var's does.
+  const root = bigISqrt(variance * 10n ** BigInt(rscale + 2));
+  return result(0, (root + 5n) / 10n, rscale);
 }
 
 /** `x % y` over (special, coefficient, scale) triples. */

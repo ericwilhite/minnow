@@ -29,6 +29,11 @@ export type AggregateName =
   | "COUNT"
   | "SUM"
   | "AVG"
+  /** 1.0 only: the 0.x front end builds these from COUNT and SUM. */
+  | "VAR_POP"
+  | "VAR_SAMP"
+  | "STDDEV_POP"
+  | "STDDEV_SAMP"
   | "MIN"
   | "MAX"
   | "BOOL_AND"

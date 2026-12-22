@@ -1405,6 +1405,10 @@ const bareLabelStopWords = new Set([
   "WITHOUT",
 ]);
 const aggregateNames = new Set<AggregateName>([
+  "VAR_POP",
+  "VAR_SAMP",
+  "STDDEV_POP",
+  "STDDEV_SAMP",
   "COUNT",
   "SUM",
   "AVG",
@@ -1419,14 +1423,18 @@ const aggregateNames = new Set<AggregateName>([
   "MODE",
   "MINNOW_SINGLE_VALUE",
 ]);
-/** Set functions the parser builds from COUNT/SUM rather than from their own accumulator. */
-const statisticalAggregates = new Set([
-  "VAR_POP",
-  "VAR_SAMP",
-  "VARIANCE",
-  "STDDEV_POP",
-  "STDDEV_SAMP",
-  "STDDEV",
+/**
+ * VARIANCE and STDDEV and their explicit forms, by name. Bare VARIANCE and STDDEV are the sample
+ * forms, as in PostgreSQL. next/ lowers them as aggregates of their own; the 0.x executors have
+ * no accumulator for them, so there the parser builds them from COUNT and SUM.
+ */
+const statisticalAggregates = new Map<string, AggregateName>([
+  ["VAR_POP", "VAR_POP"],
+  ["VAR_SAMP", "VAR_SAMP"],
+  ["VARIANCE", "VAR_SAMP"],
+  ["STDDEV_POP", "STDDEV_POP"],
+  ["STDDEV_SAMP", "STDDEV_SAMP"],
+  ["STDDEV", "STDDEV_SAMP"],
 ]);
 
 interface CompileQueryOptions {
@@ -15905,7 +15913,9 @@ class Parser {
       if (upper === "PERCENTILE_CONT" || upper === "PERCENTILE_DISC" || upper === "MODE") {
         return this.#orderedSetAggregate(upper);
       }
-      if (statisticalAggregates.has(upper)) return this.#statisticalAggregate(upper);
+      const statistical = statisticalAggregates.get(upper);
+      if (statistical !== undefined && !recordDeclaredTypes)
+        return this.#statisticalAggregate(statistical);
       if (
         !recordDeclaredTypes &&
         (upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR")
@@ -15927,7 +15937,7 @@ class Parser {
             ? "MIN"
             : upper === "EVERY"
               ? "BOOL_AND"
-              : (functionSpellings.get(upper) ?? upper)
+              : (statistical ?? functionSpellings.get(upper) ?? upper)
       ) as AggregateName | ScalarFunctionName;
       if (
         name === "MINNOW_TUPLE_KEY" ||
@@ -16227,13 +16237,6 @@ class Parser {
   }
 
   /**
-   * VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP, built from the aggregates the executors already
-   * have: the variance is E(x²) − E(x)², so one pass over SUM(x), SUM(x·x) and COUNT(x) gives
-   * every form. Both executors and the vectorized group state stay untouched, and the NULL
-   * rules fall out — COUNT skips NULLs, and a sample variance of one row divides by zero,
-   * which this engine reads as NULL.
-   */
-  /**
    * PERCENTILE_CONT(f), PERCENTILE_DISC(f), and MODE(), each followed by
    * `WITHIN GROUP (ORDER BY x [ASC | DESC])`. The fraction is evaluated once per group.
    */
@@ -16357,7 +16360,14 @@ class Parser {
     return { kind: "literal", value: null };
   }
 
-  #statisticalAggregate(name: string): Expression {
+  /**
+   * VAR_POP/VAR_SAMP/STDDEV_POP/STDDEV_SAMP, for 0.x, built from the aggregates the executors already
+   * have: the variance is E(x²) − E(x)², so one pass over SUM(x), SUM(x·x) and COUNT(x) gives
+   * every form. Both executors and the vectorized group state stay untouched, and the NULL
+   * rules fall out — COUNT skips NULLs, and a sample variance of one row divides by zero,
+   * which this engine reads as NULL.
+   */
+  #statisticalAggregate(name: AggregateName): Expression {
     // The opening parenthesis is already consumed by the call dispatch.
     const argument = this.#expression();
     this.#expectPunctuation(")");
@@ -16370,10 +16380,6 @@ class Parser {
       arguments: [copyLowered(operand)],
     });
     const sampleForm = name !== "VAR_POP" && name !== "STDDEV_POP";
-    if (recordDeclaredTypes) {
-      const spread = this.#nativeVariance(argument, aggregate, sampleForm);
-      return name.startsWith("VAR") ? spread : { kind: "call", name: "SQRT", arguments: [spread] };
-    }
     const squares = aggregate("SUM", {
       kind: "binary",
       operator: "*",
@@ -16407,7 +16413,6 @@ class Parser {
         right: copyLowered(count),
       },
     };
-    // Bare VARIANCE and STDDEV are the sample forms, as in PostgreSQL.
     const divisor: Expression = sampleForm
       ? {
           kind: "binary",
@@ -16419,70 +16424,6 @@ class Parser {
     const variance: Expression = { kind: "binary", operator: "/", left: spread, right: divisor };
     if (name.startsWith("VAR")) return variance;
     return { kind: "call", name: "SQRT", arguments: [variance] };
-  }
-
-  /**
-   * next/'s variance, as PostgreSQL's numeric_stddev_internal computes it:
-   * (n·sum(x²) − sum(x)²) / (n·(n − 1)), or n² for the population form. Too few values (one for
-   * the sample form) are NULL, not a division by zero, and a spread that rounds to zero or below
-   * is 0, so SQRT never meets a negative. Every product goes through a NUMERIC factor: integer
-   * arguments multiply without int4/int8 overflow, and float arguments stay double precision.
-   */
-  #nativeVariance(
-    argument: Expression,
-    aggregate: (fn: AggregateName, operand: Expression) => Expression,
-    sample: boolean,
-  ): Expression {
-    const binary = (
-      operator: "*" | "-" | "/",
-      left: Expression,
-      right: Expression,
-    ): Expression => ({
-      kind: "binary",
-      operator,
-      left: copyLowered(left),
-      right: copyLowered(right),
-    });
-    const numeric = (operand: Expression): Expression =>
-      binary("*", operand, { kind: "literal", value: 1, decimal: true });
-    const integer = (value: number): Expression => ({ kind: "literal", value });
-    const count = aggregate("COUNT", argument);
-    const total = aggregate("SUM", argument);
-    const squares = aggregate("SUM", binary("*", numeric(argument), argument));
-    const spread = binary(
-      "-",
-      binary("*", numeric(count), squares),
-      binary("*", numeric(total), total),
-    );
-    const divisor = binary("*", numeric(count), sample ? binary("-", count, integer(1)) : count);
-    return {
-      kind: "case",
-      branches: [
-        {
-          when: {
-            kind: "condition",
-            operator: ">",
-            left: copyLowered(count),
-            right: integer(sample ? 1 : 0),
-          },
-          then: {
-            kind: "case",
-            branches: [
-              {
-                when: {
-                  kind: "condition",
-                  operator: ">",
-                  left: copyLowered(spread),
-                  right: integer(0),
-                },
-                then: binary("/", spread, divisor),
-              },
-            ],
-            otherwise: integer(0),
-          },
-        },
-      ],
-    };
   }
 
   /**

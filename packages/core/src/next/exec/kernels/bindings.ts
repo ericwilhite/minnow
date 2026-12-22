@@ -184,7 +184,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   round: ROUND_TRUNC,
   trunc: ROUND_TRUNC,
   ...bindAll(
-    "abs ceil floor sign sqrt exp ln log log10 power pi cbrt int_div width_bucket degrees radians sin cos tan asin acos atan atan2 gcd lcm",
+    "abs ceil floor sign sqrt exp ln log log10 power pi cbrt int_div width_bucket degrees radians sin cos tan asin acos atan atan2 gcd lcm numeric_var_pop numeric_var_samp numeric_stddev_pop numeric_stddev_samp",
     { kernel: "math" },
   ),
   ...bindAll(

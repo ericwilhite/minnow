@@ -5164,6 +5164,42 @@ export const INTEGER_AVG_REACH = [
   "all NULL",
 ] as const;
 
+export const VARIANCE_TYPES = [
+  "smallint",
+  "integer",
+  "bigint",
+  "numeric",
+  "real",
+  "double precision",
+] as const;
+/** The inputs that separate a running mean from E(x²) − E(x)², and the transition's rules. */
+export const VARIANCE_FLOATS = [
+  "small",
+  "near a large offset",
+  "wide magnitudes",
+  "NaN and infinity",
+  "overflow",
+] as const;
+
+/** VAR_* and STDDEV_* in every grouped shape and window route, over every argument type. */
+export const VARIANCE_REACH = [
+  ...VARIANCE_TYPES.flatMap((type) =>
+    (["grouped", "distinct", "filter", "rollup", "beside JSON"] as const).map(
+      (shape) => `${shape} ${type}` as const,
+    ),
+  ),
+  ...VARIANCE_TYPES.flatMap((type) =>
+    (["resident", "streamed"] as const).flatMap((route) =>
+      INTEGER_AVG_WINDOW_FRAMES.map((frame) => `${route} ${type} ${frame}` as const),
+    ),
+  ),
+  ...(["grouped", "resident", "streamed"] as const).flatMap((route) =>
+    VARIANCE_FLOATS.map((data) => `${route} ${data}` as const),
+  ),
+  "NULL for one value",
+  "22003",
+] as const;
+
 export const INTEGER_QUOTIENT_REACH = [
   "power-of-10000 divisor",
   "wide signed numerator",

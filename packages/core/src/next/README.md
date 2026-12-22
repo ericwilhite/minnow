@@ -3173,7 +3173,9 @@ the target dataset and the separate 1M-row component runs.
 - Functions:
   - ranking: row_number, rank, dense_rank, percent_rank, cume_dist, ntile;
   - values: lag, lead, first_value, last_value, nth_value, over any type;
-  - aggregates: count, and sum, avg, min, max of integers, floats and NUMERIC.
+  - aggregates: count, and sum, avg, min, max of integers, floats and NUMERIC, and the variances
+    (var_pop, var_samp, stddev_pop, stddev_samp) of floats. Lowering builds the integer and
+    NUMERIC variances from count(x), sum(x) and sum(x²) (`lower/variance.ts`).
     NUMERIC results are exact on both routes, with PostgreSQL's display scales and no typmod.
 - Frames follow PostgreSQL:
   - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC ordering key with an offset is not yet supported, independently of the aggregate argument;
@@ -3182,7 +3184,8 @@ the target dataset and the separate 1M-row component runs.
     above every value (NULLS LAST).
 - Float SUM preserves a first negative zero; SUM(real) rounds each transition to binary32.
   SUM and AVG reject finite-transition overflow with SQLSTATE 22003, including AVG's hidden
-  `float8_accum` variance-state overflow. NaN and infinite inputs follow PostgreSQL's transition
+  `float8_accum` variance-state overflow. The variances finish the same state
+  (`float8Variance`); PostgreSQL's float8_combine has no use here, as no state is ever merged. NaN and infinite inputs follow PostgreSQL's transition
   rules. Moving and excluded frames recompute their ordered members; head-anchored frames
   read cumulative state directly, without subtracting zero. Prefetching defers an error until
   an emitted frame consumes that prefix, so unused cumulative overflow cannot reject a valid

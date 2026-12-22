@@ -40,6 +40,7 @@ import { viewSources } from "./view-sources.js";
  */
 import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
+import { isAggregateCall } from "../../engine/query.js";
 import { seriesArgumentCount } from "../../engine/series-sources.js";
 import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
@@ -1744,11 +1745,7 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
       case "window":
         return true;
       case "call":
-        return (
-          ["COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "BOOL_AND", "BOOL_OR"].includes(
-            expression.name,
-          ) || expression.arguments.some(walk)
-        );
+        return isAggregateCall(expression) || expression.arguments.some(walk);
       case "binary":
       case "condition":
       case "logical":

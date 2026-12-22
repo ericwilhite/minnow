@@ -12,6 +12,19 @@ type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 const isBytes = (type: PhysicalType) => ["text", "bytes", "enum", "uuid"].includes(type.kind);
 const fixedNumber = (type: PhysicalType) =>
   ["bool", "i32", "int64", "f32", "f64"].includes(layoutOf(type));
+/** Aggregates whose state over a fixed-width number is at most AVG's three numbers. */
+const FIXED_STATES: ReadonlySet<string> = new Set([
+  "sum",
+  "avg",
+  "var_pop",
+  "var_samp",
+  "stddev_pop",
+  "stddev_samp",
+  "min",
+  "max",
+  "bool_and",
+  "bool_or",
+]);
 const plain = (rel: AggregateRel, input: readonly PhysicalType[]): boolean =>
   rel.aggregates.every((call) => {
     if (call.distinct || call.filter !== null || call.orderBy.length !== 0) return false;
@@ -21,8 +34,7 @@ const plain = (rel: AggregateRel, input: readonly PhysicalType[]): boolean =>
     if (call.args.length !== 1 || !type) return false;
     return (
       (call.fn === "count" && (fixedNumber(type) || isBytes(type))) ||
-      (["sum", "avg", "min", "max", "bool_and", "bool_or"].includes(call.fn) &&
-        fixedNumber(type)) ||
+      (FIXED_STATES.has(call.fn) && fixedNumber(type)) ||
       (["min", "max"].includes(call.fn) && isBytes(type))
     );
   });
@@ -37,8 +49,7 @@ function scalarCallBytes(
     type = arg?.op === "column" ? input[arg.index] : undefined;
   if (call.args.length !== 1 || !type) return null;
   if (call.fn === "count" && (fixedNumber(type) || isBytes(type))) return 8192;
-  if (["sum", "avg", "min", "max", "bool_and", "bool_or"].includes(call.fn) && fixedNumber(type))
-    return 8192;
+  if (FIXED_STATES.has(call.fn) && fixedNumber(type)) return 8192;
   if ((call.fn === "sum" || call.fn === "avg") && type.kind === "decimal") {
     // Bounded-precision NUMERIC (effective precision <= 20) fits 128-bit exact carry with no wide
     // BigInt offset and a tiny AVG quotient; unbounded NUMERIC is capped by PG's 131072+16383

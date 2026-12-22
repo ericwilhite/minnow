@@ -15,7 +15,15 @@ import {
   rewriteSource,
 } from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
-import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type {
+  AggregateCall,
+  AggregateFn,
+  Bound,
+  Rel,
+  ScalarExpr,
+  SortKey,
+  VarianceFn,
+} from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -57,6 +65,14 @@ import {
   type Collated,
   type Scope,
 } from "./expressions.js";
+import {
+  addSums,
+  exactVariance,
+  exactVarianceInput,
+  signed,
+  square,
+  varianceOf,
+} from "./variance.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
 import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
 import {
@@ -97,6 +113,8 @@ interface AggregateDraft {
   readonly varchar?: true;
   readonly filter?: Typed;
   readonly json?: AggregateCall["json"];
+  /** sum(x²) for a variance over the argument x: all rows, or one sign's (DISTINCT). */
+  readonly squares?: "all" | "negative" | "other";
 }
 
 const INT8: PhysicalType = { kind: "int64" };
@@ -619,6 +637,72 @@ class Grouping {
     };
   }
 
+  #add(identity: string, draft: AggregateDraft): void {
+    rejectOuterOnlyAggregate(draft, this.builder);
+    this.#aggregateIdentities.set(identity, this.aggregates.length);
+    this.aggregates.push(draft);
+  }
+
+  /** A variance: one aggregate over floats, or PostgreSQL's NUMERIC final over exact sums. */
+  #variance(fn: VarianceFn, expression: Extract<Expression, { kind: "call" }>): Typed {
+    const [first] = expression.arguments;
+    if (first === undefined || first.kind === "wildcard" || expression.arguments.length !== 1)
+      throw new PlanningError(`function ${fn} takes one argument`, "42883");
+    const distinct = expression.distinct === true;
+    // One key for every form of the same argument: their sums are shared.
+    const key = `variance ${String(distinct)} ${encodeQueryIdentity(first)}`;
+    const place = (part: string): Typed | undefined => {
+      const position = this.#aggregateIdentities.get(`${key} ${part}`);
+      return position === undefined ? undefined : this.#aggregateColumn(position);
+    };
+    const own = place(fn);
+    if (own !== undefined) return own;
+    if (place("count") === undefined) {
+      const raw = lowerExpression(first, this.source, this.builder.state);
+      // An untyped literal or parameter takes float8, the preferred overload.
+      const arg =
+        raw.pending === undefined
+          ? raw
+          : coerce(raw, { kind: "float64" }, "implicit", this.builder.parameters);
+      const type = arg.expr.type;
+      const draft = { args: [arg], distinct, orderBy: [], big: false };
+      if (!exactVarianceInput(type)) {
+        const result = aggregateResult(fn, [type]);
+        if (result === null)
+          throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
+        this.#add(`${key} ${fn}`, { ...draft, fn, type: result, nullable: true });
+        return this.#variance(fn, expression);
+      }
+      this.#add(`${key} count`, { ...draft, fn: "count", type: INT8, nullable: false });
+      const total = aggregateResult("sum", [type]);
+      if (total === null) throw new PlanningError(`function sum(${type.kind}) vanished`, "XX000");
+      this.#add(`${key} sum`, { ...draft, fn: "sum", type: total, nullable: true });
+      for (const squares of distinct ? (["negative", "other"] as const) : (["all"] as const))
+        this.#add(`${key} ${squares}`, {
+          ...draft,
+          fn: "sum",
+          type: { kind: "decimal", precision: null, scale: null },
+          nullable: true,
+          squares,
+        });
+    }
+    const part = (name: string): ScalarExpr => {
+      const typed = place(name);
+      if (typed === undefined) throw new PlanningError("variance sum vanished", "XX000");
+      return typed.expr;
+    };
+    return {
+      expr: exactVariance(
+        fn,
+        part("count"),
+        part("sum"),
+        distinct ? addSums(part("negative"), part("other")) : part("all"),
+      ),
+      nullable: true,
+      big: false,
+    };
+  }
+
   #keyColumn(position: number): Typed {
     const key = this.keys[position];
     if (key === undefined) throw new PlanningError("group key vanished", "XX000");
@@ -636,6 +720,9 @@ class Grouping {
       const identity = encodeQueryIdentity(expression);
       const key = this.#keyIdentities.get(identity);
       if (key !== undefined) return this.#keyColumn(key);
+      const variance = expression.kind === "call" ? varianceOf(expression.name) : undefined;
+      if (variance !== undefined && expression.kind === "call")
+        return this.#variance(variance, expression);
       const array = arrayAggregate(expression);
       if (!isAggregateCall(expression) && array === null) return undefined;
       let position = this.#aggregateIdentities.get(identity);
@@ -648,9 +735,7 @@ class Grouping {
               this.source,
               this.builder,
             );
-        rejectOuterOnlyAggregate(draft, this.builder);
-        this.aggregates.push(draft);
-        this.#aggregateIdentities.set(identity, position);
+        this.#add(identity, draft);
       }
       return this.#aggregateColumn(position);
     };
@@ -755,7 +840,11 @@ class Grouping {
       nullable: key.nullable,
       big: key.big,
     }));
+    // One slot for an argument several aggregates share, so a volatile one is evaluated once.
+    const slots = new Map<ScalarExpr, ScalarExpr>();
     const argumentColumn = (typed: Typed): ScalarExpr => {
+      const shared = slots.get(typed.expr);
+      if (shared !== undefined) return shared;
       const index = exprs.length;
       exprs.push(remap(typed.expr));
       projected.push({
@@ -764,9 +853,11 @@ class Grouping {
         nullable: typed.nullable,
         big: typed.big,
       });
-      return column(index, typed.expr.type);
+      const slot = column(index, typed.expr.type);
+      slots.set(typed.expr, slot);
+      return slot;
     };
-    const calls: AggregateCall[] = this.aggregates.map((draft) => {
+    const drafted: AggregateCall[] = this.aggregates.map((draft) => {
       const args = draft.args.map((arg) =>
         draft.fn === "percentile_cont" || draft.fn === "percentile_disc" || draft.fn === "mode"
           ? arg.expr
@@ -807,13 +898,43 @@ class Grouping {
         type: draft.type,
       };
     });
-    const pre: Rel = {
+    let pre: Rel = {
       op: "project",
       id: this.builder.id(),
       input,
       exprs,
       output: outputColumns(projected),
     };
+    // A variance's squares read the argument's slot, in a projection of their own.
+    const squared: ScalarExpr[] = [];
+    const derive = (expr: ScalarExpr): ScalarExpr =>
+      column(exprs.length + squared.push(expr) - 1, expr.type);
+    const calls = drafted.map((call, index): AggregateCall => {
+      const squares = this.aggregates[index]?.squares;
+      const [value] = call.args;
+      if (squares === undefined || value === undefined) return call;
+      return {
+        ...call,
+        args: [derive(square(value))],
+        filter: squares === "all" ? null : derive(signed(value, squares === "negative")),
+      };
+    });
+    if (squared.length > 0)
+      pre = {
+        op: "project",
+        id: this.builder.id(),
+        input: pre,
+        exprs: [...exprs.map((expr, index) => column(index, expr.type)), ...squared],
+        output: outputColumns([
+          ...projected,
+          ...squared.map((expr, index) => ({
+            name: mint("argument", exprs.length + index + 1),
+            type: expr.type,
+            nullable: true,
+            big: false,
+          })),
+        ]),
+      };
     const columns: RelColumn[] = [
       ...projected.slice(0, this.keys.length),
       ...this.aggregates.map((draft, index) => ({

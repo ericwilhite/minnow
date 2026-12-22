@@ -1305,7 +1305,7 @@
       "id": "aggregate.variance",
       "status": "supported",
       "example": "SELECT VAR_POP(amount) AS spread FROM rows",
-      "notes": "Built from COUNT and SUM rather than a dedicated accumulator: the variance is E(x2) - E(x)2. Bare VARIANCE and STDDEV are the sample forms, as in PostgreSQL."
+      "notes": "Over REAL and DOUBLE PRECISION the result is DOUBLE PRECISION, from PostgreSQL's running mean and sum of squared deviations; over integers and NUMERIC it is NUMERIC, from exact sums. DISTINCT, FILTER, and OVER are accepted. Bare VARIANCE and STDDEV are the sample forms, as in PostgreSQL."
     },
     {
       "id": "aggregate.stddev",

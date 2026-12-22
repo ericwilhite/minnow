@@ -22,7 +22,8 @@
  * Errors are PostgreSQL's: a NULL frame offset 22004, a negative one 22013, ntile ≤ 0 22014,
  * nth_value ≤ 0 22016.
  */
-import { WindowFloat } from "./window-float.js";
+import type { VarianceFn } from "../ir/ir.js";
+import { isVariance, WindowFloat, type Float8Final } from "./window-float.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
 /** Fixed-cost prefix/frame work between task-clock checks. */
@@ -339,7 +340,7 @@ export function membersOf(
   return k >>> 1;
 }
 
-export type AggregateKind = "count_star" | "count" | "sum" | "avg" | "min" | "max";
+export type AggregateKind = "count_star" | "count" | "sum" | "min" | "max" | Float8Final;
 
 /** Past this total a difference of two safe prefix sums need not be a safe integer itself. */
 export const SAFE_PREFIX = 2 ** 52;
@@ -362,6 +363,11 @@ export function* aggregate(
   work: AggregateScratch | null = null,
   narrow = false,
 ): SlicedJob<void> {
+  if (isVariance(kind)) {
+    if (exact || arg === null) throw new TypeError(`${kind} over a non-float argument`);
+    yield* floatVariance(kind, arg, peers, exclude, starts, ends, out, slice);
+    return;
+  }
   if (!exact && (kind === "sum" || kind === "avg") && arg !== null) {
     yield* floatAggregate(kind, arg, peers, exclude, starts, ends, out, slice, work, narrow);
     return;
@@ -1052,6 +1058,56 @@ function* floatAggregate(
     out.valid[i] = state.count > 0 ? 1 : 0;
     if (out.errors !== undefined) out.errors[i] = state.bad ? 1 : 0;
     out.values[i] = state.count === 0 ? 0 : isAvg ? state.sum / state.count : state.sum;
+    if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+  }
+}
+
+/**
+ * VAR_* / STDDEV_* of floats: float8_accum's state per frame. PostgreSQL has no inverse
+ * transition for it, so only a frame that extends the previous one continues its state; any other
+ * frame starts again.
+ */
+function* floatVariance(
+  fn: VarianceFn,
+  arg: NumberArg,
+  peers: Peers,
+  exclude: Frame["exclude"],
+  starts: Int32Array,
+  ends: Int32Array,
+  out: NumberResult,
+  slice: Slice,
+): SlicedJob<void> {
+  const state = new WindowFloat(true);
+  const ranges = new Int32Array(6);
+  /** The rows [from, to] that `state` holds, when they are one range. */
+  let from = 0;
+  let to = -1;
+  for (let i = 0; i < peers.n; i++) {
+    const k = membersOf(
+      exclude,
+      i,
+      starts[i] ?? 0,
+      ends[i] ?? -1,
+      peers.start[i] ?? i,
+      peers.end[i] ?? i,
+      ranges,
+    );
+    const extend = k === 1 && to >= from && ranges[0] === from && (ranges[1] ?? -1) >= to;
+    if (!extend) state.reset();
+    for (let r = 0; r < k; r++) {
+      const end = ranges[2 * r + 1] ?? -1;
+      for (let j = extend ? to + 1 : (ranges[2 * r] ?? 0); j <= end; j++) {
+        if (arg.valid[j] === 1) state.add(arg.values[j] ?? 0);
+        if (out.errors === undefined) state.check();
+        if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+      }
+    }
+    from = k === 1 ? (ranges[0] ?? 0) : 0;
+    to = k === 1 ? (ranges[1] ?? -1) : -1;
+    const value = state.finish(fn);
+    out.valid[i] = value === null ? 0 : 1;
+    out.values[i] = value ?? 0;
+    if (out.errors !== undefined) out.errors[i] = state.bad ? 1 : 0;
     if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
   }
 }

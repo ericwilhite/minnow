@@ -31,7 +31,7 @@ import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
-import { WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
+import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { bigintBytes } from "../memory/governor.js";
 import { integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
@@ -177,7 +177,18 @@ const VALUE: ReadonlySet<string> = new Set([
   "last_value",
   "nth_value",
 ]);
-const AGGREGATE: ReadonlySet<string> = new Set(["count", "count_star", "sum", "avg", "min", "max"]);
+const AGGREGATE: ReadonlySet<string> = new Set([
+  "count",
+  "count_star",
+  "sum",
+  "avg",
+  "var_pop",
+  "var_samp",
+  "stddev_pop",
+  "stddev_samp",
+  "min",
+  "max",
+]);
 
 /** Bytes a window operator needs admitted before it runs (the sort's, then its own). */
 export function windowMinimumBytes(types: readonly PhysicalType[], functions = 1): number {
@@ -237,7 +248,8 @@ export function validateWindowSpec(spec: WindowSpec): void {
       const ok =
         arg !== undefined &&
         arg !== null &&
-        (numeric(arg) ||
+        // Lowering builds the exact variances from COUNT and SUM.
+        ((numeric(arg) && !(isVariance(call.fn) && integral(arg))) ||
           isDecimalWindow(call.fn, arg.kind) ||
           ((call.fn === "min" || call.fn === "max") &&
             (arg.kind === "date" || arg.kind === "timestamp" || arg.kind === "time")));
@@ -2463,7 +2475,7 @@ class Evaluator implements Operator {
         continue;
       }
       const exact = type !== null && type !== undefined && integral(type);
-      const mayOverflow = !exact && (call.fn === "sum" || call.fn === "avg");
+      const mayOverflow = !exact && (call.fn === "sum" || isFloat8Final(call.fn));
       if (mayOverflow) {
         out.errors?.fill(0);
         scratch.hasErrors = true;

@@ -48,6 +48,7 @@ import {
   type Vector,
 } from "../../vector/vector.js";
 import { CardinalityError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
+import type { VarianceFn } from "../../ir/ir.js";
 import { integerAverages, numericDivide } from "../kernels/decimal-div.js";
 import {
   SCRATCH,
@@ -71,6 +72,7 @@ import {
   type DecimalData,
 } from "../kernels/numeric.js";
 import { IDENTITY as IMPORTED_IDENTITY, flatOf } from "../kernels/vectors.js";
+import { float8Variance } from "../window-float.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
@@ -2482,8 +2484,49 @@ class FloatSumAccumulator implements Accumulator {
     if (this.average || this.type.kind !== "float64") return null;
     return { kind: "f64", values: this.#sums, has: this.#has };
   }
+  /** float8_accum's final for a variance or deviation of `group`, or null for too few values. */
+  protected variance(group: number, fn: VarianceFn): number | null {
+    return float8Variance(fn, this.#counts[group] ?? 0, this.#squares[group] ?? 0);
+  }
   close(): void {
     this.#memory.close();
+  }
+}
+
+/**
+ * VAR_* and STDDEV_* of REAL and DOUBLE PRECISION: AVG's float8_accum state (Youngs–Cramer),
+ * with PostgreSQL's finals over its sum of squared deviations.
+ */
+class FloatVarianceAccumulator extends FloatSumAccumulator {
+  constructor(
+    type: PhysicalType,
+    charge: ByteCharge,
+    readonly fn: VarianceFn,
+  ) {
+    super(type, charge, true);
+  }
+  override emit(from: number, count: number): FlatVector {
+    return this.#finals(count, (k) => from + k);
+  }
+  override emitAt(ids: Int32Array): FlatVector {
+    return this.#finals(ids.length, (k) => ids[k] ?? 0);
+  }
+  #finals(count: number, group: (row: number) => number): FlatVector {
+    const present = new Uint8Array(count);
+    const values = new Float64Array(count);
+    for (let k = 0; k < count; k++) {
+      const value = this.variance(group(k), this.fn);
+      if (value === null) continue;
+      present[k] = 1;
+      values[k] = value;
+    }
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity: validityFrom(present, 0, count),
+      data: { layout: "f64", values },
+    };
   }
 }
 
@@ -4249,6 +4292,11 @@ export function accumulatorFor(
       if (kind === "decimal") return new DecimalSumAccumulator(type, input, charge, average);
       throw new UnsupportedPlanError(`${fn} over ${String(kind)}`, { construct: "aggregate" });
     }
+    case "var_pop":
+    case "var_samp":
+    case "stddev_pop":
+    case "stddev_samp":
+      return new FloatVarianceAccumulator(type, charge, fn);
     case "min":
     case "max":
       return layoutOf(type) === "i32" || layoutOf(type) === "f32" || layoutOf(type) === "f64"

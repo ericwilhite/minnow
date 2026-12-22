@@ -144,6 +144,10 @@ export type AggregateFn =
   | "count"
   | "sum"
   | "avg"
+  | "var_pop"
+  | "var_samp"
+  | "stddev_pop"
+  | "stddev_samp"
   | "min"
   | "max"
   | "bool_and"
@@ -159,6 +163,12 @@ export type AggregateFn =
   | "mode"
   /** Enforces scalar-subquery cardinality (front end's MINNOW_SINGLE_VALUE). */
   | "single_value";
+
+/** The variance finals, over N, sum(x) and sum(x²). */
+export type VarianceFn = Extract<
+  AggregateFn,
+  "var_pop" | "var_samp" | "stddev_pop" | "stddev_samp"
+>;
 
 export interface AggregateCall {
   readonly fn: AggregateFn;
