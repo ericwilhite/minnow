@@ -157,6 +157,9 @@ for the semver and stored-format compatibility policy.
     aggregates can now share a `SELECT` with `ARRAY_AGG`, `STRING_AGG`, and the JSON aggregates.
     Before, the query was refused, with a message about JSON aggregation. `COUNT(DISTINCT ...)` over a
     `JSON` column fails with `42883`, as in PostgreSQL.
+  - `ESCAPE` after `LIKE`, `ILIKE`, and `SIMILAR TO` takes any text expression, such as a column or a
+    parameter, not only a string constant. `ESCAPE NULL` gives `NULL`, and more than one character
+    fails with `22025` when the row is read, as in PostgreSQL.
   - A `MERGE` source can rename its columns: `USING (VALUES (1, 2)) AS s(a, b)`. This also works for a
     query, a table, and a view.
   - A cast can name an array type: `ARRAY[]::INT[]`, `'{1,2}'::INT[]`, or

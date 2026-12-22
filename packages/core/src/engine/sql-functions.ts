@@ -6,6 +6,7 @@ import { checkedInteger } from "./integer-exactness.js";
  * inference, constant folding, and both executors read one definition. Anything with its own
  * syntax (EXTRACT, CAST, TRIM ... FROM, JSON constructors) stays in the parser's own tables.
  */
+import { likeEscape } from "../like-escape.js";
 import { minimallyQuoteSqlIdentifier } from "./sql-quote.js";
 import {
   dateMilliseconds,
@@ -1151,6 +1152,19 @@ export const simpleScalarFunctions: ReadonlyMap<string, SimpleScalarFunction> = 
       evaluate: (values) => {
         const name = text("QUOTE_IDENT", values[0]);
         return bounded(minimallyQuoteSqlIdentifier(name), "QUOTE_IDENT");
+      },
+    },
+  ],
+  [
+    "MINNOW_LIKE_ESCAPE",
+    {
+      minArgs: 2,
+      maxArgs: 2,
+      returns: "string",
+      evaluate: (values) => {
+        const pattern = likeEscape(text("LIKE", values[0]), text("ESCAPE", values[1]));
+        if (pattern === null) throw new TypeError("ESCAPE takes at most one character");
+        return bounded(pattern, "ESCAPE");
       },
     },
   ],

@@ -353,9 +353,17 @@ describe("LIKE ESCAPE", () => {
     expect(() =>
       executeRowQuery(compileQuery("SELECT v FROM t WHERE v LIKE 'x!' ESCAPE '!'"), percents),
     ).toThrow("dangling escape");
-    expect(() => compileQuery("SELECT v FROM t WHERE v LIKE 'x' ESCAPE '!!'")).toThrow(
-      "at most one character",
-    );
+    // PostgreSQL's like_escape raises 22025 where it runs, not where the statement is parsed.
+    expect(() =>
+      executeRowQuery(compileQuery("SELECT v FROM t WHERE v LIKE 'x' ESCAPE '!!'"), percents),
+    ).toThrow("at most one character");
+    for (const escape of ["NULL", "CASE WHEN v = 'none' THEN '!' END"])
+      expect(
+        executeRowQuery(compileQuery(`SELECT v FROM t WHERE v LIKE v ESCAPE ${escape}`), percents)
+          .rows,
+      ).toEqual([]);
+    const computed = compileQuery("SELECT v FROM t WHERE v LIKE '100!%' ESCAPE lower('!')");
+    expect(executeRowQuery(computed, percents).rows).toEqual([{ v: "100%" }]);
   });
 });
 

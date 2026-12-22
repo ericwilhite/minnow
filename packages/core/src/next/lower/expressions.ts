@@ -229,6 +229,7 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   QUOTE_IDENT: "quote_ident",
   NUM_NONNULLS: "num_nonnulls",
   NUM_NULLS: "num_nulls",
+  MINNOW_LIKE_ESCAPE: "like_escape",
   MINNOW_REGEX_MATCH: "regex_match",
   REGEXP_SUBSTR: "regexp_substr",
   REGEXP_REPLACE: "regexp_replace",

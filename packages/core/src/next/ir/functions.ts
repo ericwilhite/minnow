@@ -250,6 +250,7 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   ascii: sig("t>i4"),
   chr: sig("i4>t"),
   to_hex: sig("i4>t|i8>t"),
+  like_escape: sig("t,t>t"),
   quote_literal: text1,
   quote_ident: text1,
   num_nonnulls: sig("a>i4", { variadic: true }),

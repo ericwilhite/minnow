@@ -1,6 +1,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { it, expect } from "vitest";
+import {
+  createReach,
+  LIKE_ESCAPE_OPERATORS,
+  LIKE_ESCAPE_REACH,
+  LIKE_ESCAPES,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -64,6 +70,82 @@ it.each(seedsFor("next-like-sql", [0xb783, 0xb784]))(
         expect(oracleRows(result)).toEqual([]);
         await expect(pg.query(sql)).rejects.toMatchObject({ code: state });
       }
+    } finally {
+      await core.close();
+      await pg.close();
+    }
+  },
+  60000,
+);
+
+const quoted = (value: string | null): string =>
+  value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`;
+
+it.each(seedsFor("next-like-escape", [0xb785, 0xb786]))(
+  "ESCAPE takes any operand, as PostgreSQL's like_escape does seed%i",
+  async (seed) => {
+    const core = await new StorageCore().open(),
+      pg = await PGlite.create();
+    const reach = createReach("LIKE ESCAPE", LIKE_ESCAPE_REACH);
+    const part = fc.constantFrom("a", "B", "!", "!%", "!_", "\\", "%", "_", "é", "😀");
+    const text = fc.array(part, { maxLength: 4 }).map((parts) => parts.join(""));
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.tuple(
+              fc.option(text, { freq: 8 }),
+              fc.option(text, { freq: 8 }),
+              fc.constantFrom("!", "\\", "é", "😀", "%", "", "!!", null),
+            ),
+            { minLength: 1, maxLength: 6 },
+          ),
+          fc.constantFrom("!", "a", "é", "😀", "%", "_"),
+          async (rows, mark) => {
+            reach.beginHistory();
+            const operands: Record<(typeof LIKE_ESCAPES)[number], string> = {
+              "a character": quoted(mark),
+              "a computed character": `lower(${quoted(mark)}) || ''`,
+              "a parameter": "$1::text",
+              "a column": "e",
+              "a backslash": quoted("\\"),
+              nothing: "''",
+              "two characters": quoted(`${mark}!`),
+              NULL: "NULL",
+            };
+            // Every row on its own, so one row's 22025 does not hide the others' answers.
+            for (const [value, pattern, escape] of rows)
+              for (const operator of LIKE_ESCAPE_OPERATORS)
+                for (const kind of LIKE_ESCAPES) {
+                  const sql = `SELECT v ${operator} p ESCAPE ${operands[kind]} AS x
+                    FROM (VALUES (${quoted(value)}::text, ${quoted(pattern)}::text, ${quoted(escape)}::text)) AS t(v, p, e)`;
+                  const args = kind === "a parameter" ? [mark] : [];
+                  const [actual, expected] = await Promise.all([
+                    core.execute(sql, args).then(
+                      (result) => {
+                        if (!("batches" in result)) throw new Error("missing rows");
+                        return oracleRows(result);
+                      },
+                      (error: unknown) => (error as { sqlState?: unknown }).sqlState,
+                    ),
+                    pg.query(sql, args).then(
+                      (result) => result.rows,
+                      (error: unknown) => (error as { code?: unknown }).code,
+                    ),
+                  ]);
+                  expect(actual, sql).toEqual(expected);
+                  reach.reach(`${operator}, ${kind}`);
+                  if (expected === "22025") reach.reach("22025");
+                  else if (kind === "a character" && operator === "LIKE" && pattern !== null) {
+                    if (pattern.includes(`${mark}%`)) reach.reach("an escaped wildcard");
+                    if (pattern.endsWith(mark)) reach.reach("a trailing escape");
+                  }
+                }
+          },
+        ),
+        { seed, numRuns: 24, endOnFailure: true },
+      );
+      reach.assertReached();
     } finally {
       await core.close();
       await pg.close();

@@ -5262,6 +5262,34 @@ export const DISTINCT_SIBLING_REACH = [
   "no rows",
 ] as const;
 
+export const LIKE_ESCAPE_OPERATORS = [
+  "LIKE",
+  "ILIKE",
+  "NOT LIKE",
+  "NOT ILIKE",
+  "SIMILAR TO",
+  "NOT SIMILAR TO",
+] as const;
+export const LIKE_ESCAPES = [
+  "a character",
+  "a computed character",
+  "a parameter",
+  "a column",
+  "a backslash",
+  "nothing",
+  "two characters",
+  "NULL",
+] as const;
+/** What stands after ESCAPE, under each pattern operator. */
+export const LIKE_ESCAPE_REACH = [
+  ...LIKE_ESCAPE_OPERATORS.flatMap((operator) =>
+    LIKE_ESCAPES.map((escape) => `${operator}, ${escape}` as const),
+  ),
+  "an escaped wildcard",
+  "a trailing escape",
+  "22025",
+] as const;
+
 export const MERGE_SOURCES = ["VALUES", "query", "table", "view"] as const;
 /** What a MERGE reads from, with its columns renamed by the alias and not, by what it does. */
 export const MERGE_SOURCE_REACH = [

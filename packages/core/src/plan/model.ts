@@ -146,6 +146,8 @@ export type ScalarFunctionName =
   | "FORMAT"
   | "REGEXP_REPLACE"
   | "MINNOW_REGEX_MATCH"
+  /** Parser-produced: `[pattern, escape]`, the pattern rewritten to escape with a backslash. */
+  | "MINNOW_LIKE_ESCAPE"
   | "EXP"
   | "LN"
   | "LOG"

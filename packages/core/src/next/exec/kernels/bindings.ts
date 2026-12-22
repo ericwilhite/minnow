@@ -188,7 +188,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     { kernel: "math" },
   ),
   ...bindAll(
-    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap split_part translate ascii chr to_hex quote_literal quote_ident num_nonnulls num_nulls",
+    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap split_part translate ascii chr to_hex like_escape quote_literal quote_ident num_nonnulls num_nulls",
     { kernel: "text" },
   ),
   ...bindAll("regex_match regexp_substr regexp_replace", { kernel: "regex" }),

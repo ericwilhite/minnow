@@ -59,6 +59,7 @@ export const simpleScalarFunctionMeta: ReadonlyMap<string, SimpleScalarFunctionM
   ["TO_HEX", { minArgs: 1, maxArgs: 1, returns: "string" }],
   ["QUOTE_LITERAL", { minArgs: 1, maxArgs: 1, returns: "string" }],
   ["QUOTE_IDENT", { minArgs: 1, maxArgs: 1, returns: "string" }],
+  ["MINNOW_LIKE_ESCAPE", { minArgs: 2, maxArgs: 2, returns: "string" }],
   ["MINNOW_REGEX_MATCH", { minArgs: 3, maxArgs: 3, returns: "boolean" }],
   ["EXP", { minArgs: 1, maxArgs: 1, returns: "number" }],
   ["LN", { minArgs: 1, maxArgs: 1, returns: "number" }],

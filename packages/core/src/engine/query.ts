@@ -15046,42 +15046,16 @@ class Parser {
         : negated
           ? "NOT LIKE"
           : "LIKE";
-      const pattern = this.#additive();
-      let escape: string | undefined;
-      if (this.#isKeyword("ESCAPE")) {
-        this.#keyword("ESCAPE");
-        const token = this.#take("string");
-        if (Array.from(token.text).length > 1) {
-          throw new TypeError("LIKE ESCAPE takes at most one character");
-        }
-        escape = token.text;
-      }
-      return {
-        kind: "condition",
-        operator,
-        left,
-        right: pattern,
-        ...(escape === undefined ? {} : { escape }),
-      };
+      return { kind: "condition", operator, left, ...this.#escapedPattern(0) };
     }
     if (this.#isKeyword("SIMILAR")) {
       this.#keyword("SIMILAR");
       this.#keyword("TO");
-      const pattern = this.#additive();
-      let escape: string | undefined;
-      if (this.#isKeyword("ESCAPE")) {
-        this.#keyword("ESCAPE");
-        escape = this.#take("string").text;
-        if (Array.from(escape).length !== 1) {
-          throw new TypeError("SIMILAR TO ESCAPE takes a single character");
-        }
-      }
       return {
         kind: "condition",
         operator: negated ? "NOT SIMILAR TO" : "SIMILAR TO",
         left,
-        right: pattern,
-        ...(escape === undefined ? {} : { escape }),
+        ...this.#escapedPattern(1),
       };
     }
     const token = this.#peek();
@@ -15995,6 +15969,7 @@ class Parser {
         name === "MINNOW_JSON_GET" ||
         name === "MINNOW_JSON_GET_TEXT" ||
         name === "MINNOW_REGEX_MATCH" ||
+        name === "MINNOW_LIKE_ESCAPE" ||
         name === "MINNOW_TIMESTAMP_TEXT" ||
         name === "MINNOW_TO_CHAR_LOCAL"
       ) {
@@ -16753,6 +16728,26 @@ class Parser {
     }
     this.#keyword("FOLLOWING");
     return rememberFrameOffset<WindowFrame["start"]>({ kind: "following", offset }, metadata);
+  }
+
+  /**
+   * A pattern and its `ESCAPE`. A constant of one character (or none, where `shortest` is 0) stays a
+   * property of the match; for any other operand the pattern is rewritten to escape with a
+   * backslash, as PostgreSQL's like_escape does, and a NULL operand makes the match NULL.
+   */
+  #escapedPattern(shortest: 0 | 1): { right: Expression; escape?: string } {
+    const right = this.#additive();
+    if (!this.#isKeyword("ESCAPE")) return { right };
+    this.#keyword("ESCAPE");
+    const escape = this.#additive();
+    if (escape.kind === "literal" && typeof escape.value === "string") {
+      const { length } = Array.from(escape.value);
+      if (length === 1 || length === shortest) return { right, escape: escape.value };
+    }
+    return {
+      right: { kind: "call", name: "MINNOW_LIKE_ESCAPE", arguments: [right, escape] },
+      escape: "\\",
+    };
   }
 
   #comparison(): ComparisonOperator {

@@ -18,6 +18,7 @@ import type {
   Vector,
   VectorData,
 } from "../../vector/vector.js";
+import { likeEscape } from "../../../like-escape.js";
 import { encodeUtf8Into } from "../../utf8.js";
 import { sqlScalarText } from "../sql-array-text.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
@@ -717,6 +718,7 @@ const PER_VALUE = new Set([
   "initcap",
   "split_part",
   "translate",
+  "like_escape",
   "quote_literal",
   "quote_ident",
 ]);
@@ -867,6 +869,14 @@ function strictTextCompute(fn: string): TextCompute {
             }
             const v = (flat.data as { values: Int32Array }).values[slot] ?? 0;
             return (v >>> 0).toString(16);
+          }
+          case "like_escape": {
+            if (!a1) throw new TypeError("like_escape requires two arguments");
+            const pattern = likeEscape(readText(a0, row), readText(a1, row));
+            if (pattern === null)
+              throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
+            checkTextLimit(utf8ByteLength(pattern), fn);
+            return pattern;
           }
           case "quote_literal":
             return quoteLiteralPg(readText(a0, row));

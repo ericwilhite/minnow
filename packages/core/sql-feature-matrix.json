@@ -427,7 +427,7 @@
       "id": "predicate.like-escape",
       "status": "supported",
       "example": "SELECT region FROM rows WHERE region LIKE 'we!%st' ESCAPE '!' OR region LIKE 'we%'",
-      "notes": "ESCAPE makes the next pattern character literal, wildcards included."
+      "notes": "ESCAPE makes the next pattern character literal, wildcards included. It takes any text expression; a NULL one makes the result NULL, an empty one turns escaping off, and more than one character is an error (22025)."
     },
     {
       "id": "predicate.quantified",

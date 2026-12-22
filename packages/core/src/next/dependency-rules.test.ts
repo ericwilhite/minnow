@@ -81,6 +81,8 @@ const SHARED_LEAVES = new Set([
   join(SRC, "display-names.js"),
   join(SRC, "numeric-input.js"),
   join(SRC, "numeric-math.js"),
+  // The pattern of LIKE and SIMILAR TO with a computed ESCAPE, the same in both engines.
+  join(SRC, "like-escape.js"),
   // The one seam for engine-made names (#109): it imports only display-names, so next/'s storage
   // catalog mints the name of a foreign key's support index without loading the SQL front end
   // (#111).

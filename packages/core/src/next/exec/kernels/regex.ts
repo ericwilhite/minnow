@@ -730,6 +730,8 @@ export class PosixRegex {
             return { cp: 0x07 };
           case "b":
             return { cp: 0x08 };
+          case "B":
+            return { cp: 0x5c };
           case "e":
             return { cp: 0x1b };
           case "f":
