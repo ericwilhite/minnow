@@ -9925,6 +9925,7 @@ export const SNAPSHOT_INDEX_REACH = [
   "inline keys",
   "overflow keys",
   "multi block merge",
+  "one run and group of all blocks",
   "native probes",
   "continue reopen",
   "null FK",
@@ -9961,10 +9962,18 @@ export const SNAPSHOT_LONG_FK_REACH = [
   "continued FK enforcement",
 ] as const;
 
+export const SNAPSHOT_IMPORT_BLOCKS_REACH = [
+  "blocks gathered into one group",
+  "a group ended by its bytes",
+  "a block too large to gather",
+  "small blocks after a large one",
+  "deleted rows before the export",
+] as const;
+
 export const SNAPSHOT_INDEX_LEASE_REACH = [
   "real grant pressure",
-  "drop and retry",
-  "four lease bound",
+  "unwind and replay",
+  "one lease however wide",
   "zero after close",
 ] as const;
 

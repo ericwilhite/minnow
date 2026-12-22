@@ -1,10 +1,9 @@
-/** Portable load shares the native export grammar. Storage leases remain charged through
- * parser close; quota/replay/cancellation errors keep the loader's original retry policy. */
+/** Portable load shares the native export grammar. The staged part's lease is the
+ * caller's; quota/replay/cancellation errors keep the loader's original retry policy. */
 import { SnapshotFormatError } from "../format/snapshot.js";
-import type { ExtentReader } from "../storage/extents.js";
 import {
   SnapshotAccount,
-  SnapshotColumnBytes,
+  type SnapshotColumnBytes,
   snapshotCheck,
   snapshotPace,
   type SnapshotStagedColumn,
@@ -13,7 +12,8 @@ import { StructuredValueCorruptionError, validateStructuredParts } from "./struc
 
 export async function validateSnapshotValue(
   column: SnapshotStagedColumn,
-  space: ExtentReader,
+  /** The caller's, and closed by it: consecutive values share the staged part they lie in. */
+  source: SnapshotColumnBytes,
   offset: number,
   length: number,
 ): Promise<void> {
@@ -43,16 +43,8 @@ export async function validateSnapshotValue(
           candidates[i] = 0;
       position += decoded.length;
     };
-    // The helper prepays its original131072-byte parser workspace BEFORE entering
-    // this producer. Its iterator close runs this finally BEFORE parser credit returns.
-    const parts = async function* () {
-      const source = new SnapshotColumnBytes(column, space);
-      try {
-        yield* source.parts(offset, length);
-      } finally {
-        source.close();
-      }
-    };
+    // The helper prepays its original131072-byte parser workspace BEFORE entering this producer.
+    const parts = () => source.parts(offset, length);
     await validateStructuredParts(
       type,
       parts,

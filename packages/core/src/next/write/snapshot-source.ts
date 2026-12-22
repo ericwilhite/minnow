@@ -112,7 +112,10 @@ export function snapshotBlob(blob: Blob): ReplayableSnapshotInput {
     },
   };
 }
-/** Frame-aware bounded pulling preserves backpressure at the footer/publication boundary. */
+/** One read of the source: many small frames cost one, whatever a read costs there. */
+const WINDOW_BYTES = 65536;
+/** Reads the source a window at a time and hands out one frame's prefix or body at a time, which
+ * preserves backpressure at the footer/publication boundary. */
 export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
   readonly controller = ownedController();
   #offset = 0;
@@ -120,6 +123,8 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
   #remaining = 64;
   #prefix = false;
   #held = 0;
+  /** Source bytes read and not yet handed out (`#offset` is where they start). */
+  #window = new Uint8Array(0);
   #pending: Promise<IteratorResult<Uint8Array>> | undefined;
   #closed = false;
   readonly #abort: () => void;
@@ -151,7 +156,6 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     });
   }
   async #next(): Promise<IteratorResult<Uint8Array>> {
-    this.#free();
     if (this.#closed) return { done: true, value: undefined };
     this.controller.signal.throwIfAborted();
     if (this.#offset === this.source.byteLength) return { done: true, value: undefined };
@@ -159,11 +163,34 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
       this.#remaining = 40;
       this.#prefix = true;
     }
+    // A frame's prefix is decoded here, so it is never split between two windows.
+    const whole = this.#prefix ? this.#remaining : 1;
+    if (this.#window.length < Math.min(whole, this.source.byteLength - this.#offset))
+      await this.#fill();
     const boundary =
       this.prefix !== undefined && this.#offset < this.prefix.offset
         ? this.prefix.offset - this.#offset
-        : 65536;
-    const count = Math.min(65536, boundary, this.#remaining, this.source.byteLength - this.#offset);
+        : Infinity;
+    const count = Math.min(boundary, this.#remaining, this.#window.length);
+    const bytes = this.#window.subarray(0, count);
+    this.#window = this.#window.subarray(count);
+    this.#digest.add(bytes);
+    this.#offset += count;
+    if (this.prefix !== undefined) {
+      if (this.#offset === this.prefix.offset) this.prefix.check(this.#digest);
+      this.prefix.extend(this.#offset, this.#digest);
+    }
+    this.#remaining -= count;
+    if (this.#prefix && this.#remaining === 0) {
+      this.#remaining = snapshotFrameBytes(decodeSnapshotFrameHeader(bytes).payloadBytes) - 40;
+      this.#prefix = false;
+    }
+    return { done: false, value: bytes };
+  }
+  /** Reads the window at `#offset`. The bytes last handed out were borrowed until this call. */
+  async #fill(): Promise<void> {
+    this.#free();
+    const count = Math.min(WINDOW_BYTES, this.source.byteLength - this.#offset);
     // Destination and optional Blob/file adapter scratch coexist through read completion.
     snapshotTake(this.budget, count * 2 + 128);
     this.#held = count * 2 + 128;
@@ -177,24 +204,16 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
       io.release();
     }
     this.controller.signal.throwIfAborted();
-    this.#digest.add(bytes);
-    this.#offset += count;
-    if (this.prefix !== undefined) {
-      if (this.#offset === this.prefix.offset) this.prefix.check(this.#digest);
-      this.prefix.extend(this.#offset, this.#digest);
-    }
-    this.#remaining -= count;
-    if (this.#prefix && count === 40) {
-      this.#remaining = snapshotFrameBytes(decodeSnapshotFrameHeader(bytes).payloadBytes) - 40;
-      this.#prefix = false;
-    }
-    return { done: false, value: bytes };
+    this.budget.free(count);
+    this.#held -= count;
+    this.#window = bytes;
   }
   async return(): Promise<IteratorResult<Uint8Array>> {
     this.#closed = true;
     this.controller.abort(new DOMException("Snapshot read closed", "AbortError"));
     // Started reads own the destination until they settle. The loader also awaits close().
     await this.#pending?.catch(() => undefined);
+    this.#window = new Uint8Array(0);
     this.#free();
     ownedOrNone(this.signal)?.removeEventListener("abort", this.#abort);
     return { done: true, value: undefined };

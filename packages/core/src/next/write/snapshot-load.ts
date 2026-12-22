@@ -7,7 +7,9 @@ import type { ChangeFeed } from "../access/changes.js";
 import { freshDatabaseIdentity, nextDatabaseIdentity } from "../format/database-identity.js";
 import { indexKeyKind } from "../keys/key-encoding.js";
 import { MemtableMemoryError } from "./bytes.js";
-import { SnapshotIndexes } from "./snapshot-index.js";
+import { SNAPSHOT_DELTA_BYTES, SnapshotIndexes } from "./snapshot-index.js";
+import { DEFAULT_MAX_GROUP_BYTES } from "./compact.js";
+import { SnapshotTable } from "./snapshot-table.js";
 import {
   holderChain,
   MemoryAdmissionError,
@@ -42,22 +44,11 @@ import { decodeUtf8 } from "../vector/varlen.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
 import { FTS_PREPARE_DESCRIPTOR_BYTES } from "./fts-prepare.js";
 import { compatibleFtsRenderer } from "./fts-renderer.js";
-import {
-  MANIFEST_FORMAT_VERSION,
-  type ColumnTotals,
-  type ColumnChunk,
-  type GroupRef,
-  type ManifestRoot,
-  type TableRoot,
-} from "../format/manifest.js";
+import { MANIFEST_FORMAT_VERSION, type ManifestRoot, type TableRoot } from "../format/manifest.js";
 import {
   decodeManifestRoot,
-  encodeGroupIndex,
-  encodeGroupPage,
   encodeManifestRoot,
-  encodeTableStatistics,
   ParseBudgetError,
-  type GroupPageEntry,
 } from "../format/manifest-codec.js";
 import {
   SnapshotBudgetError,
@@ -83,15 +74,11 @@ import { StoreCorruptionError } from "../storage/contract.js";
 import { DurableFormatError } from "../durable-format.js";
 import type { Catalog } from "./catalog.js";
 import { SnapshotScopeError } from "./snapshot-export.js";
-import {
-  fillSnapshotFlat,
-  SnapshotNativeBuilder,
-  snapshotBlockEnd,
-  snapshotFlat,
-} from "./snapshot-native.js";
+import { fillSnapshotFlat, SnapshotNativeBuilder, snapshotFlat } from "./snapshot-native.js";
 import {
   SnapshotAccount,
   SnapshotColumnBytes,
+  INLINE_COLUMN_BYTES,
   SnapshotStagedColumn,
   snapshotCheck,
   snapshotPace,
@@ -156,6 +143,8 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   readonly ftsRenderer?: FtsWriteRenderer;
   /** Keep small (<= 256 KiB) staged column blocks in governor-charged memory instead of scratch extents. Defaults to true. */
   readonly inlineStaging?: boolean;
+  /** Smaller groups and index runs than the cap allows, so that tests reach many of both. */
+  readonly room?: Partial<Pick<SnapshotRoom, "deltas" | "groupBytes">>;
 }
 
 const CHECK_BATCH_VARLEN_BYTES = 1 << 20;
@@ -310,8 +299,23 @@ async function checkStagedBlock(
   }
 }
 
+/** A delta ends after this many documents, or at one document's most tokens. */
+const FTS_DELTA_DOCUMENTS = 1024;
+/** One index's documents not written yet; `account` holds `FTS_DELTA_SCRATCH_BYTES` for them. */
+interface OpenFtsDelta {
+  readonly account: SnapshotAccount;
+  readonly identity: Pick<
+    FtsJournalEntry,
+    "tableId" | "schemaVersion" | "ftsId" | "columnId" | "generation" | "mutationEpoch"
+  >;
+  readonly docs: FtsInsertDocument[];
+  readonly postings: FtsInsertPosting[];
+  tokens: number;
+}
 /** Bounded offline FTS postings & journal builder for portable snapshot loads. */
 class SnapshotFtsBuilder {
+  /** Deltas filling across blocks, by index id. */
+  readonly #open = new Map<number, OpenFtsDelta>();
   readonly #account: SnapshotAccount;
   readonly #entries: FtsJournalEntry[] = [];
   readonly #invalidated = new Set<number>();
@@ -326,6 +330,8 @@ class SnapshotFtsBuilder {
     readonly budget: ByteBudget,
     readonly work: SnapshotWork,
     renderer: FtsWriteRenderer | null,
+    /** What deltas may hold between blocks: a table with more of them writes each block's. */
+    readonly deltaBytes: number,
   ) {
     this.#renderer = compatibleFtsRenderer(renderer);
     this.#account = new SnapshotAccount(budget);
@@ -357,6 +363,69 @@ class SnapshotFtsBuilder {
     this.#entries.push(entry);
     if (this.#entries.length === FTS_JOURNAL_ENTRIES) await this.#flushEntries();
   }
+  async #writeDelta(open: OpenFtsDelta): Promise<void> {
+    const { docs, postings } = open;
+    if (docs.length === 0) return;
+    postings.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : a.id - b.id));
+    const delta = await writeFtsInsertDelta(
+      (async function* () {
+        for (const doc of docs) yield doc;
+      })(),
+      (async function* () {
+        for (const post of postings) yield post;
+      })(),
+      this.budget,
+      this.writer,
+      this.work.signal,
+    );
+    try {
+      await this.#putEntry({
+        ...open.identity,
+        kind: "insert",
+        documents: delta.documents,
+        terms: delta.terms,
+      });
+    } finally {
+      delta.release();
+    }
+    docs.length = 0;
+    postings.length = 0;
+    open.tokens = 0;
+  }
+  #openDelta(def: Catalog["fts"][number], table: TableDef): OpenFtsDelta {
+    let open = this.#open.get(def.id);
+    if (open === undefined) {
+      const account = new SnapshotAccount(this.budget);
+      account.take(FTS_DELTA_SCRATCH_BYTES);
+      open = {
+        account,
+        identity: {
+          tableId: def.tableId,
+          schemaVersion: table.schemaVersion,
+          ftsId: def.id,
+          columnId: def.columnId,
+          generation: 1,
+          mutationEpoch: 0,
+        },
+        docs: [],
+        postings: [],
+        tokens: 0,
+      };
+      this.#open.set(def.id, open);
+    }
+    return open;
+  }
+  #closeDelta(id: number): void {
+    this.#open.get(id)?.account.close();
+    this.#open.delete(id);
+  }
+  /** Writes what the table's last blocks left open. */
+  async finishTable(): Promise<void> {
+    for (const [id, open] of this.#open) {
+      await this.#writeDelta(open);
+      this.#closeDelta(id);
+    }
+  }
   async append(
     table: TableDef,
     staged: readonly SnapshotStagedColumn[],
@@ -372,17 +441,8 @@ class SnapshotFtsBuilder {
       await snapshotPace(this.work);
       const stagedCol = staged.find((col) => col.column.id === def.columnId);
       snapshotCheck(stagedCol !== undefined, "Missing staged FTS column");
-      const identity = {
-        tableId: def.tableId,
-        schemaVersion: table.schemaVersion,
-        ftsId: def.id,
-        columnId: def.columnId,
-        generation: 1,
-        mutationEpoch: 0,
-      };
-      const blockAccount = new SnapshotAccount(this.budget);
-      const docs: FtsInsertDocument[] = [];
-      const postings: FtsInsertPosting[] = [];
+      const open = this.#openDelta(def, table);
+      const { docs, postings } = open;
       const termUnits = new Uint16Array(128);
       const detachTerm = (term: string): string => {
         // Copy raw UTF-16 code units into a fresh flat string (matching format/fts-append.ts) so
@@ -397,44 +457,18 @@ class SnapshotFtsBuilder {
         for (let i = 0; i < length; i++) copy += String.fromCharCode(term.charCodeAt(i));
         return copy;
       };
-      let batchTokens = 0;
       let invalid = false;
-      const flushDelta = async () => {
-        if (docs.length === 0) return;
-        postings.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : a.id - b.id));
-        const delta = await writeFtsInsertDelta(
-          (async function* () {
-            for (const doc of docs) yield doc;
-          })(),
-          (async function* () {
-            for (const post of postings) yield post;
-          })(),
-          this.budget,
-          this.writer,
-          this.work.signal,
-        );
-        try {
-          await this.#putEntry({
-            ...identity,
-            kind: "insert",
-            documents: delta.documents,
-            terms: delta.terms,
-          });
-        } finally {
-          delta.release();
-        }
-        docs.length = 0;
-        postings.length = 0;
-        batchTokens = 0;
-      };
       try {
-        blockAccount.take(FTS_DELTA_SCRATCH_BYTES);
         const type = stagedCol.column.type;
         const isVarlen = layoutOf(type) === "varlen";
         const source = new SnapshotColumnBytes(stagedCol, this.space);
         try {
           for (let row = 0; row < blockRows; row++) {
             await snapshotPace(this.work);
+            if (docs.length === FTS_DELTA_DOCUMENTS) {
+              source.close();
+              await this.#writeDelta(open);
+            }
             const id = firstRowId + row;
             const length = stagedCol.lengths[row] ?? 0xffffffff;
             if (length === 0xffffffff || type.kind === "bool") {
@@ -488,31 +522,28 @@ class SnapshotFtsBuilder {
             } finally {
               rowAccount.close();
             }
-            if (batchTokens > 0 && batchTokens + tokenCount > MAX_FTS_TOKENS_PER_DOCUMENT) {
+            if (open.tokens > 0 && open.tokens + tokenCount > MAX_FTS_TOKENS_PER_DOCUMENT) {
               source.close();
-              await flushDelta();
+              await this.#writeDelta(open);
             }
             docs.push({ id, length: tokenCount, renderable });
             for (const entry of rowPostings)
               postings.push({ term: entry.term, id, frequency: entry.frequency });
-            batchTokens += tokenCount;
+            open.tokens += tokenCount;
           }
         } finally {
           source.close();
         }
         if (invalid) {
-          docs.length = 0;
-          postings.length = 0;
-          batchTokens = 0;
           this.#invalidated.add(def.id);
-          await this.#putEntry({ ...identity, kind: "invalidate" });
-        } else {
-          await flushDelta();
-        }
-      } finally {
-        docs.length = 0;
-        postings.length = 0;
-        blockAccount.close();
+          await this.#putEntry({ ...open.identity, kind: "invalidate" });
+        } else if (defs.length * FTS_DELTA_SCRATCH_BYTES > this.deltaBytes)
+          await this.#writeDelta(open);
+        else continue;
+        this.#closeDelta(def.id);
+      } catch (error) {
+        this.#closeDelta(def.id);
+        throw error;
       }
     }
   }
@@ -533,124 +564,42 @@ class SnapshotFtsBuilder {
     );
   }
   close(): void {
+    for (const id of [...this.#open.keys()]) this.#closeDelta(id);
     this.#entries.length = 0;
     this.#entryCharge = 0;
     this.#account.close();
   }
 }
-class NativeTable {
-  readonly account: SnapshotAccount;
-  readonly pending: GroupRef[] = [];
-  readonly pages: GroupPageEntry[] = [];
-  readonly totals: Array<{ columnId: number; nullCount: number; values: number; bytes: number }>;
-  rows = 0;
-  groups = 0;
-  constructor(
-    readonly def: TableDef,
-    readonly writer: ExtentWriter,
-    readonly budget: ByteBudget,
-    readonly work: SnapshotWork,
-    readonly retained: SnapshotAccount,
-  ) {
-    this.account = new SnapshotAccount(budget);
-    this.account.take(131072 + def.columns.length * 256);
-    this.totals = def.columns.map((column) => ({
-      columnId: column.id,
-      nullCount: 0,
-      values: 0,
-      bytes: 0,
-    }));
-  }
-  async add(
-    group: GroupRef,
-    columns: readonly SnapshotStagedColumn[],
-    from: number,
-    to: number,
-    chunks: readonly ColumnChunk[],
-  ): Promise<void> {
-    this.pending.push(group);
-    this.groups++;
-    this.rows += group.rowCount;
-    for (const column of columns) {
-      const total = this.totals.find((total) => total.columnId === column.column.id);
-      snapshotCheck(total !== undefined, "Unknown statistics column");
-      total.bytes += chunks.find((chunk) => chunk.columnId === column.column.id)?.data.length ?? 0;
-      for (let row = from; row < to; row++) {
-        const length = column.lengths[row] ?? 0xffffffff;
-        if (length === 0xffffffff) total.nullCount++;
-        else {
-          total.values++;
-          // Raw logical lengths do not describe native chunk residency.
-        }
-      }
-    }
-    if (this.pending.length === 64) await this.flush();
-  }
-  async flush(): Promise<void> {
-    if (this.pending.length === 0) return;
-    await snapshotPace(this.work);
-    this.account.take(512);
-    this.retained.take(512);
-    const written = await this.writer.write([encodeGroupPage(this.pending)]),
-      ref = written.blobs[0],
-      first = this.pending[0],
-      last = this.pending.at(-1);
-    snapshotCheck(
-      ref !== undefined && first !== undefined && last !== undefined,
-      "Missing group-directory page",
-    );
-    const rows = this.pending.reduce((sum, group) => sum + group.rowCount, 0);
-    this.pages.push({
-      ref,
-      firstRowId: first.firstRowId,
-      lastRowId: last.lastRowId,
-      groupCount: this.pending.length,
-      rowCount: rows,
-      liveRowCount: rows,
-    });
-    this.pending.length = 0;
-  }
-  async finish(lsn: number): Promise<TableRoot> {
-    await this.flush();
-    this.retained.take(1024);
-    const index = await this.writer.write([encodeGroupIndex(this.pages)]),
-      groups = index.blobs[0];
-    snapshotCheck(groups !== undefined, "Missing native group index");
-    let statistics: BlobRef | null = null;
-    if (this.groups > 0) {
-      const totals: ColumnTotals[] = this.totals
-        .slice()
-        .sort((a, b) => a.columnId - b.columnId)
-        .map((total) => ({
-          ...total,
-          unbounded: total.values > 0,
-          min: null,
-          max: null,
-        }));
-      const written = await this.writer.write([
-        encodeTableStatistics({ groupCount: this.groups, columns: totals }),
-      ]);
-      statistics = written.blobs[0] ?? null;
-      snapshotCheck(statistics !== null, "Missing native statistics");
-    }
-    return {
-      tableId: this.def.id,
-      schemaVersion: this.def.schemaVersion,
-      nextRowId: this.rows + 1,
-      flushedThroughLsn: lsn,
-      truncatedThroughLsn: 0,
-      liveRowCount: this.rows,
-      groups,
-      groupCount: this.groups,
-      staged: [],
-      keyIndex: null,
-      secondaryIndexes: [],
-      statistics,
-    };
-  }
-  close(): void {
-    this.account.close();
-  }
+/** The publication step's scratch. */
+const PUBLICATION_BYTES = 4 * 1024 * 1024;
+
+/** What a load keeps open across blocks, so that it writes by the byte and not by the block. */
+interface SnapshotRoom {
+  /** One table's index deltas together (`SnapshotIndexes`). */
+  readonly deltas: number;
+  /** The open group's writer, and the decoded bytes that end a group (`SnapshotTable`). */
+  readonly group: number;
+  readonly groupBytes: number;
+  /** One block's columns staged in memory, beyond those of `INLINE_COLUMN_BYTES`. */
+  readonly block: number;
+  /** All of it at once: the deltas with their arrays while they grow, the writer, and beside them a
+   * block both staged and decoded, or a merge of index runs. */
+  readonly bytes: number;
+}
+/** A share of the cap, and no more than the archive can fill. */
+function snapshotRoom(capBytes: number, archiveBytes: number): SnapshotRoom {
+  const share = (parts: number, limit: number) =>
+    Math.min(limit, Math.max(256 * 1024, Math.floor(capBytes / parts)));
+  const deltas = Math.max(256 * 1024, Math.min(share(32, SNAPSHOT_DELTA_BYTES), 16 * archiveBytes));
+  const group = share(16, 8 * 1024 * 1024),
+    block = share(32, DEFAULT_MAX_GROUP_BYTES);
+  return {
+    deltas,
+    group,
+    groupBytes: DEFAULT_MAX_GROUP_BYTES,
+    block,
+    bytes: 2 * deltas + group + Math.max(2 * 1024 * 1024, 2 * block),
+  };
 }
 
 /** Whole-attempt admission: unwind all retained inputs before a cancellable retry at byte 0.
@@ -664,6 +613,7 @@ export async function loadSnapshot(
   let minimum = 1024;
   // O(1) scalar retry bookkeeping, included in the existing 512B attempt control charge.
   const prefix = new SnapshotSourcePrefix(input.byteLength);
+  const room = { ...snapshotRoom(governor.capBytes, input.byteLength), ...options.room };
   const retainedBytes = () => {
     const bytes = (input.retainedBytes?.(governor) ?? 0) + (options.retainedBytes?.() ?? 0);
     if (!Number.isSafeInteger(bytes) || bytes < 0)
@@ -728,7 +678,7 @@ export async function loadSnapshot(
       control = true;
       await prefix.verify(input, budget, options.signal);
       replay = new SnapshotReplay(input, budget, options.signal, prefix);
-      await loadAttempt(replay, openTarget, budget, options, [grant]);
+      await loadAttempt(replay, openTarget, budget, options, [grant], room);
       return;
     } catch (error) {
       if (
@@ -775,6 +725,7 @@ async function loadAttempt(
   options: SnapshotLoadOptions,
   // The load's own grant, held while `beforePublish` waits.
   kept: readonly Grant[],
+  room: SnapshotRoom,
 ): Promise<void> {
   const account = new SnapshotAccount(budget);
   let reader: SnapshotStreamReader | undefined,
@@ -785,7 +736,7 @@ async function loadAttempt(
     indexes: SnapshotIndexes | undefined,
     fts: SnapshotFtsBuilder | undefined,
     tableCheck: SnapshotTableCheckEvaluator | undefined,
-    table: NativeTable | undefined,
+    table: SnapshotTable | undefined,
     list: ExtentListKeeper | undefined,
     additions: CapturedWriterExtents | undefined;
   let listPrepared = false,
@@ -808,7 +759,8 @@ async function loadAttempt(
       old: ManifestRoot | null = null,
       lsn = 0,
       sequence = 0,
-      blockRows = 0;
+      blockRows = 0,
+      inlineRoom = room.block;
     for await (const frame of reader.frames()) {
       await snapshotPace(options);
       const payload = frame.payload;
@@ -850,10 +802,15 @@ async function loadAttempt(
         catalogBytes = undefined;
         account.free(catalogLength * 2 + catalogParts.length * 128);
         catalogParts.length = 0; // only the decoded catalog/horizon graph survives target open
-        // Prove the publication step fits before acquiring the owner. Its scratch is not
-        // allocated until publication, so it need not overlap temporary extent-list encoding.
-        account.take(4 * 1024 * 1024);
-        account.free(4 * 1024 * 1024);
+        // Prove the publication step, and what the load keeps open across blocks, before acquiring
+        // the owner: a refusal here costs a replay of the catalog, a later one the rows too.
+        // Publication's scratch is not allocated until every table is written.
+        const proof = Math.max(
+          PUBLICATION_BYTES,
+          room.bytes + (catalog.fts.length > 0 ? room.deltas : 0),
+        );
+        account.take(proof);
+        account.free(proof);
         target = await openTarget();
         snapshotCheck(
           target.empty || options.replace === true,
@@ -892,6 +849,7 @@ async function loadAttempt(
           scratchWriter,
           budget,
           options,
+          room.deltas,
         );
         if (catalog.fts.length > 0)
           fts = new SnapshotFtsBuilder(
@@ -901,10 +859,15 @@ async function loadAttempt(
             budget,
             options,
             options.ftsRenderer ?? null,
+            room.deltas,
           );
       } else if (frame.kind === SnapshotKind.tableBegin) {
         snapshotCheck(
-          catalog !== undefined && writer !== undefined && table === undefined,
+          catalog !== undefined &&
+            target !== undefined &&
+            writer !== undefined &&
+            native !== undefined &&
+            table === undefined,
           "Table outside catalog/load scope",
         );
         const def = catalog.tables[tableIndex++];
@@ -914,7 +877,17 @@ async function loadAttempt(
             def.columns.length === snapshotU53(payload, 16),
           "Table/catalog identity mismatch",
         );
-        table = new NativeTable(def, writer, budget, options, account);
+        table = new SnapshotTable(
+          def,
+          native,
+          writer,
+          target.space,
+          budget,
+          options,
+          account,
+          room.group,
+          room.groupBytes,
+        );
         if (def.checks.length > 0) {
           if (options.checkValidator === undefined)
             throw new SnapshotScopeError(
@@ -948,8 +921,9 @@ async function loadAttempt(
           scratchWriter,
           budget,
           options,
-          options.inlineStaging !== false,
+          options.inlineStaging === false ? 0 : Math.max(INLINE_COLUMN_BYTES, inlineRoom),
         );
+        if (current.inline !== null) inlineRoom -= current.expectedBytes;
         staged.push(current);
         columnIndex++;
       } else if (frame.kind === SnapshotKind.columnPart) {
@@ -979,18 +953,10 @@ async function loadAttempt(
             );
           await indexes.append(table.def.id, staged, table.rows + 1);
           await fts?.append(table.def, staged, blockRows, table.rows + 1);
-          for (let from = 0; from < blockRows;) {
-            const to = snapshotBlockEnd(staged, from, blockRows);
-            const group = await native.group(staged, from, to, table.rows + 1, table.groups + 1);
-            try {
-              await table.add(group.group, staged, from, to, group.chunks);
-            } finally {
-              group.release();
-            }
-            from = to;
-          }
+          await table.append(staged, blockRows);
           for (const column of staged) await column.discard();
           staged.length = 0;
+          inlineRoom = room.block;
           columnIndex = 0;
         }
       } else if (frame.kind === SnapshotKind.tableEnd) {
@@ -1002,20 +968,15 @@ async function loadAttempt(
           "Incomplete native table",
         );
         const expected = snapshotU53(payload, 0);
-        if (table.def.columns.length === 0)
-          for (let from = 0; from < expected; from += 256) {
-            const count = Math.min(256, expected - from);
-            tableCheck?.checkBatch({ length: count, columns: [], selection: null });
-            const group = await native.group([], 0, count, table.rows + 1, table.groups + 1);
-            try {
-              await table.add(group.group, [], 0, 0, group.chunks);
-            } finally {
-              group.release();
-            }
-          }
+        if (table.def.columns.length === 0) {
+          // Every row is the same row: one check stands for all of them.
+          if (expected > 0) tableCheck?.checkBatch({ length: 1, columns: [], selection: null });
+          await table.appendEmpty(expected);
+        }
         snapshotCheck(table.rows === expected, "Native/portable table counts disagree");
         account.take(2048 + table.def.columns.length * 64);
         snapshotCheck(indexes !== undefined, "Missing native indexes");
+        await fts?.finishTable();
         tables.push({ ...(await table.finish(lsn)), ...(await indexes.finishTable(table.def.id)) });
         tableCheck?.close();
         tableCheck = undefined;
@@ -1060,7 +1021,7 @@ async function loadAttempt(
       fts: { checkpoint: ftsCheckpoint, staged: null },
       extentList: prepared.list,
     };
-    account.take(4 * 1024 * 1024);
+    account.take(PUBLICATION_BYTES);
     const rootBytes = encodeManifestRoot(root);
     await snapshotPace(options);
     await options.beforePublish?.(rootBytes.length, kept);
@@ -1087,6 +1048,7 @@ async function loadAttempt(
       throw new SnapshotScopeError(
         "Indeterminate publication: reopen target before retrying snapshot load",
       );
+    await table?.abort().catch(() => undefined);
     if (writer?.state === "open") await writer.abort().catch(() => undefined);
     if (scratchWriter?.state === "open") await scratchWriter.abort().catch(() => undefined);
     throw error;

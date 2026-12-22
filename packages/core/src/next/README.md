@@ -5198,8 +5198,14 @@ complete canonical replacement, then drain both roots and check exact-once relea
 `write/snapshot-load.ts` implements the internal portable native loader. Its target factory must hold
 an exclusive, recovered and settled owner with no active writer/maintenance, and report logical
 emptiness and the actual last LSN. Replacement is explicit. Header and catalog checks precede
-target acquisition. Verified portable bytes are staged in writer-owned extents, reconstructed
-as native chunks with common row boundaries, then discarded. Frames, row coordinates, parts,
+target acquisition. The source is read in 64 KiB windows, however small its frames are.
+Portable blocks hold at most 256 rows, so what the load writes follows bytes and not blocks:
+`write/snapshot-table.ts` appends each block to one open `GroupWriter`, which ends at the size
+compaction gives a group (2 MiB decoded). A block's columns are staged in charged memory up to
+2 MiB together (less under a small cap); a larger column is staged in writer-owned extents, its
+block becomes a group of its own, and the staging is discarded. `SnapshotRoom` (snapshot-load.ts)
+sets what stays open across blocks as shares of the governor's cap, and the load proves that room
+before it acquires the target. Frames, row coordinates, parts,
 metadata descriptors and codecs are charged before allocation. A complete native root with a
 fresh log incarnation is published once, only after footer, CRCs, counts and physical EOF.
 An interrupted pre-publication load discards staging; retry starts from byte0. Publication
@@ -5244,9 +5250,10 @@ This is an unreleased internal interface, not a public owner command or frozen f
 
 `write/snapshot-index.ts` reconstructs primary, unique, secondary and FK-supporting runs from
 validated logical rows. It decodes only the current index's columns into reusable scalar
-buffers, bounds its sorted delta at256KiB and keeps at most four charged staging-part leases.
-A denied scalar read drops reconstructible leases before retry; mandatory failures unwind the
-whole admitted load. Native semantic key limits and long-key encoding2 apply. Invalid nonunique
+buffers, with one charged staging-part lease at a time. Each index keeps one sorted delta across
+blocks; a table's deltas share at most 8 MiB (less under a small cap), and the largest is written
+as a run when they pass it. Up to eight runs merge at once. A denied allocation or read unwinds
+the whole admitted load. Native semantic key limits and long-key encoding2 apply. Invalid nonunique
 index definitions remain invalid with empty physical runs, preserving ordinary scan fallback.
 
 Online merges page one continuation piece per sorted input through `mergeSortedRuns`; they

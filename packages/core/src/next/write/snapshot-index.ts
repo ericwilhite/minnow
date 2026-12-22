@@ -1,13 +1,10 @@
-/** Bounded native index reconstruction. Rows are never collected: one scalar row, a small
- * sorted delta, and online merge levels. FK scratch is private until footer validation. */
+/** Bounded native index reconstruction. Rows are never collected: one block's keys at a time, one
+ * sorted delta per index that fills across blocks (`SNAPSHOT_DELTA_BYTES`), and online merge
+ * levels. So the runs written and merged follow the index's bytes, not the portable blocks. FK
+ * scratch is private until footer validation. */
 import { ownedController } from "../signals.js";
 import type { CatalogView, ForeignKeyDef, IndexDef, TableDef } from "../access/catalog.js";
-import {
-  ReadDeniedError,
-  type ByteBudget,
-  type ExtentReader,
-  type ExtentWriter,
-} from "../storage/extents.js";
+import type { ByteBudget, ExtentReader, ExtentWriter } from "../storage/extents.js";
 import type { IndexRoot, RunRef } from "../format/manifest.js";
 import { SnapshotBudgetError, type SnapshotWork } from "../format/snapshot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
@@ -21,15 +18,21 @@ import {
   snapshotPace,
   type SnapshotStagedColumn,
 } from "./snapshot-stage.js";
+import { need } from "./bytes.js";
 import { KeyDelta, type DeltaVisitor } from "./key-hash.js";
 import { indexLimitViolation, indexMaximumKeyBytes } from "./index-limits.js";
 import { RunBuilder, RUN_SPLIT_BYTES, type RunSummary } from "./runs.js";
 import { RunSink } from "./run-output.js";
-import { mergeSortedRuns, runExtent, DEFAULT_MERGE_POLICY } from "./merge.js";
+import { mergeInputBytes, mergeSortedRuns, runExtent, DEFAULT_MERGE_POLICY } from "./merge.js";
 import { RunRangeInput, rangeRunBytes } from "./range-input.js";
 import { runKeyBytes } from "./overflow-keys.js";
 
-const DELTA_BYTES = 256 * 1024;
+/** The most the open deltas of one table's indexes hold together before one is written as a run. */
+export const SNAPSHOT_DELTA_BYTES = 8 * 1024 * 1024;
+/** Column bytes decoded at once for their keys (one larger row is a step of its own). */
+const KEY_STEP_BYTES = 256 * 1024;
+/** What the inputs of one merge may buffer; two runs always merge. */
+const MERGE_INPUTS_BYTES = 2 * 1024 * 1024;
 const cmp = (a: Uint8Array, b: Uint8Array) => compareBytes(a, 0, a.length, b, 0, b.length);
 interface OwnedRuns {
   readonly runs: readonly RunRef[];
@@ -126,10 +129,33 @@ async function foreign(
   }
 }
 
+/** A NULL's length in `SnapshotStagedColumn.lengths`. */
+const NULL_LENGTH = 0xffffffff;
+function valueBytes(column: SnapshotStagedColumn, row: number): number {
+  const length = column.lengths[row] ?? NULL_LENGTH;
+  return length === NULL_LENGTH ? 0 : length;
+}
+/** Rows `[from, to)` of a block, and those of them (counted from `from`) that have a key. */
+interface KeyStep {
+  readonly from: number;
+  readonly to: number;
+  readonly rows: Uint16Array;
+}
+/** What a merge buffers of a sorted run: one piece is read at a time. */
+function inputBytes(runs: readonly RunRef[]): number {
+  let bytes = 0;
+  for (const run of runs) bytes = Math.max(bytes, mergeInputBytes(run));
+  return bytes;
+}
+
 class NativeIndex {
   readonly #account: SnapshotAccount;
   readonly #owned: Set<OwnedRuns>;
-  readonly #levels: Array<OwnedRuns | undefined>;
+  /** Sorted runs waiting to merge, by how often their entries were merged. */
+  readonly #levels: OwnedRuns[][];
+  #delta: KeyDelta | null = null;
+  /** Every key so far is in one delta, once each: its run needs no check for duplicates. */
+  #distinct = true;
   #finished: IndexRoot | undefined;
   constructor(
     readonly def: IndexDef,
@@ -138,6 +164,8 @@ class NativeIndex {
     readonly writer: ExtentWriter,
     readonly budget: ByteBudget,
     readonly work: SnapshotWork,
+    /** The delta is written as a run once it holds this much (`SnapshotIndexes.deltaBytes`). */
+    readonly deltaBytes: number,
   ) {
     this.#account = new SnapshotAccount(budget);
     this.#account.take(8192);
@@ -154,7 +182,7 @@ class NativeIndex {
     owned.release();
     this.#account.free(512);
   }
-  async #merge(a: OwnedRuns, b: OwnedRuns, level: number): Promise<OwnedRuns> {
+  async #merge(inputs: readonly OwnedRuns[], level: number): Promise<OwnedRuns> {
     this.#account.take(512);
     let output: Awaited<ReturnType<typeof mergeSortedRuns>> | undefined,
       adopted = false;
@@ -164,7 +192,7 @@ class NativeIndex {
         writer: this.writer,
         grant: this.budget,
         outputBudget: this.budget,
-        runs: [a.runs, b.runs],
+        runs: inputs.map((input) => input.runs),
         level,
         bottom: true,
         policy: { ...DEFAULT_MERGE_POLICY, splitBytes: 64 * 1024 },
@@ -174,10 +202,10 @@ class NativeIndex {
       const completed = output;
       const owned = this.#keep(completed.runs, () => completed.release());
       adopted = true;
-      for (const ref of a.runs) await this.writer.discard(runExtent(ref));
-      for (const ref of b.runs) await this.writer.discard(runExtent(ref));
-      this.#release(a);
-      this.#release(b);
+      for (const input of inputs) {
+        for (const ref of input.runs) await this.writer.discard(runExtent(ref));
+        this.#release(input);
+      }
       return owned;
     } finally {
       if (!adopted) {
@@ -186,20 +214,40 @@ class NativeIndex {
       }
     }
   }
+  /** The first runs of `waiting` one merge may read: as many as fan in and fit, two at least. */
+  #fanIn(waiting: readonly OwnedRuns[]): number {
+    let count = 0,
+      bytes = 0;
+    for (const { runs } of waiting) {
+      bytes += inputBytes(runs);
+      if (count === DEFAULT_MERGE_POLICY.fanIn || (count >= 2 && bytes > MERGE_INPUTS_BYTES)) break;
+      count++;
+    }
+    return count;
+  }
   async #accept(incoming: OwnedRuns): Promise<void> {
     let next = incoming;
     for (let level = 0; ; level++) {
-      const prior = this.#levels[level];
-      if (prior === undefined) {
-        this.#levels[level] = next;
-        return;
-      }
-      next = await this.#merge(prior, next, level + 1);
-      this.#levels[level] = undefined;
+      const waiting = (this.#levels[level] ??= []);
+      waiting.push(next);
+      const full =
+        waiting.length === DEFAULT_MERGE_POLICY.fanIn ||
+        (waiting.length > 1 &&
+          waiting.reduce((sum, { runs }) => sum + inputBytes(runs), 0) >= MERGE_INPUTS_BYTES);
+      if (!full) return;
+      next = await this.#merge(waiting, level + 1);
+      waiting.length = 0;
     }
   }
-  async #flush(delta: KeyDelta): Promise<void> {
-    if (delta.keyCount === 0) return;
+  /** What the open delta holds. */
+  get openBytes(): number {
+    return this.#delta?.chargedBytes ?? 0;
+  }
+  /** Writes the open delta as one sorted run. */
+  async flush(): Promise<void> {
+    const delta = this.#delta;
+    if (delta === null) return;
+    this.#distinct = this.#owned.size === 0 && delta.keyCount === delta.entryCount;
     this.#account.take(512);
     const summaries: RunSummary[] = [];
     let builder: RunBuilder | undefined,
@@ -224,6 +272,10 @@ class NativeIndex {
         for (const summary of summaries) summary.release();
       });
       adopted = true;
+      builder.close();
+      builder = undefined;
+      this.#delta = null;
+      delta.releaseCharge();
       await this.#accept(owned);
     } finally {
       builder?.close();
@@ -236,11 +288,7 @@ class NativeIndex {
   async append(columns: readonly SnapshotStagedColumn[], firstRowId: number): Promise<void> {
     if (this.def.invalid === true) return;
     const working = new SnapshotAccount(this.budget);
-    let keys: KeyBatch | undefined, delta: KeyDelta | undefined;
-    const sources: SnapshotColumnBytes[] = [];
-    // At most four charged staging-part leases, regardless of index width. Keeping a
-    // small lease window also avoids reopening a single-column part for every scalar.
-    const held: SnapshotColumnBytes[] = [];
+    let keys: KeyBatch | undefined, open: SnapshotColumnBytes | undefined;
     try {
       working.take(65536 + this.def.columnIds.length * 512 + this.table.columns.length * 16);
       const selected = this.def.columnIds.map((id) => {
@@ -248,42 +296,31 @@ class NativeIndex {
         snapshotCheck(column !== undefined, "Missing imported index column");
         return column;
       });
-      const rows = selected[0]?.rows ?? 0,
-        valid = new Uint8Array(rows),
-        maxima = new Uint32Array(selected.length),
-        record = new Uint8Array(64);
-      for (let row = 0; row < rows; row++) {
-        const nullKey = selected.some((column) => column.lengths[row] === 0xffffffff);
-        snapshotCheck(
-          !(nullKey && this.def.unique && this.def.role === "primary"),
-          "NULL imported PRIMARY key",
-        );
-        if (nullKey) continue;
-        valid[row] = 1;
-        for (let c = 0; c < selected.length; c++) {
-          const length = selected[c]?.lengths[row] ?? 0;
-          snapshotCheck(
-            length <= 65536,
-            "Imported index component exceeds native scalar key bound",
-          );
-          maxima[c] = Math.max(maxima[c] ?? 0, length);
+      const steps = this.#steps(selected);
+      if (steps.length === 0) return;
+      let maximumRows = 0;
+      const maxima = new Uint32Array(selected.length);
+      for (const { from, to } of steps) {
+        maximumRows = Math.max(maximumRows, to - from);
+        for (const [c, column] of selected.entries()) {
+          let bytes = 0;
+          for (let row = from; row < to; row++) bytes += valueBytes(column, row);
+          maxima[c] = Math.max(maxima[c] ?? 0, bytes);
         }
       }
       let scalarBytes = 0;
       for (const maximum of maxima) scalarBytes += maximum;
-      working.take(scalarBytes + selected.length * 4096);
+      working.take(scalarBytes + selected.length * 32768);
       const flats = selected.map((column, c) =>
-        snapshotFlat(column.column.type, 1, maxima[c] ?? 0),
+        snapshotFlat(column.column.type, maximumRows, maxima[c] ?? 0),
       );
-      for (const column of selected) sources.push(new SnapshotColumnBytes(column, this.space));
+      const sources = selected.map((column) => new SnapshotColumnBytes(column, this.space));
       // Sparse carrier is in table-column order; key policy only reads selected positions.
       const vectors: FlatVector[] = new Array<FlatVector>(this.table.columns.length);
-      for (let c = 0; c < selected.length; c++) {
-        const flat = flats[c];
-        snapshotCheck(flat !== undefined, "Missing index vector");
-        vectors[this.table.columns.findIndex((column) => column.id === selected[c]?.column.id)] =
-          flat;
-      }
+      for (const [c, column] of selected.entries())
+        vectors[this.table.columns.findIndex((other) => other.id === column.column.id)] = need(
+          flats[c],
+        );
       const keyColumns = flats.map((vector) => ({
         vector,
         direction: "asc" as const,
@@ -294,86 +331,113 @@ class NativeIndex {
       // constructor step before retaining it; no await can consume this headroom in between.
       working.take(initial + 1024);
       working.free(initial + 1024);
-      keys = new KeyBatch(this.budget, Math.max(DELTA_BYTES, initial), initial);
-      for (let row = 0; row < rows; row++) {
-        await snapshotPace(this.work);
-        if (valid[row] !== 1) continue;
-        for (let c = 0; c < selected.length; c++) {
-          const column = selected[c],
-            flat = flats[c],
-            source = sources[c];
-          snapshotCheck(
-            column !== undefined && flat !== undefined && source !== undefined,
-            "Missing scalar index workspace",
-          );
+      keys = new KeyBatch(this.budget, Math.max(KEY_STEP_BYTES, initial), initial);
+      const record = new Uint8Array(64);
+      for (const { from, to, rows } of steps) {
+        for (const [c, column] of selected.entries()) {
+          const flat = need(flats[c]),
+            source = need(sources[c]);
           flat.validity?.fill(0);
-          const prior = held.indexOf(source);
-          if (prior >= 0) held.splice(prior, 1);
-          else if (held.length === 4) held.shift()?.close();
-          held.push(source);
-          try {
-            await fillSnapshotFlat(column, source, row, row + 1, flat, record);
-          } catch (error) {
-            if (!(error instanceof ReadDeniedError) || held.length === 1) throw error;
-            // No admission wait: drop reconstructible leases, then retry this scalar.
-            // A remaining mandatory denial unwinds the entire load through its replay path.
-            for (const other of held) other.close();
-            held.length = 0;
-            held.push(source);
-            flat.validity?.fill(0);
-            await fillSnapshotFlat(column, source, row, row + 1, flat, record);
-          }
+          // One staging-part lease at a time, however wide the index is.
+          if (open !== source) open?.close();
+          open = source;
+          await fillSnapshotFlat(column, source, from, to, flat, record);
         }
         snapshotCheck(
-          indexLimitViolation(this.def, this.table, vectors, null, 0, 1) === null,
+          indexLimitViolation(this.def, this.table, vectors, rows, 0, rows.length) === null,
           "Imported key exceeds its declared native index policy",
         );
-        const encoded = encodeKeyBatch(
-          "equality",
-          keyColumns,
-          { length: 1, selection: null },
-          keys,
-        );
-        if (!encoded.done && encoded.reason === "denied")
-          throw new SnapshotBudgetError(encoded.requiredBytes);
-        snapshotCheck(
-          encoded.done && encoded.encoded === 1,
-          "No progress encoding imported index key",
-        );
-        delta ??= new KeyDelta(this.budget);
-        delta.add(
-          keys.writer.bytes,
-          keys.offsets[0] ?? 0,
-          keys.offsets[1] ?? 0,
-          firstRowId + row,
-          1,
-          false,
-        );
-        if (delta.chargedBytes >= DELTA_BYTES) {
-          await this.#flush(delta);
-          delta.releaseCharge();
-          delta = undefined;
+        for (let at = 0; at < rows.length;) {
+          await snapshotPace(this.work);
+          const encoded = encodeKeyBatch(
+            "equality",
+            keyColumns,
+            { length: to - from, selection: { rows, count: rows.length } },
+            keys,
+            at,
+          );
+          if (!encoded.done && encoded.encoded === 0) {
+            if (encoded.reason === "denied") throw new SnapshotBudgetError(encoded.requiredBytes);
+            snapshotCheck(false, "No progress encoding imported index key");
+          }
+          await this.#add(keys, firstRowId + from, rows.subarray(at, at + encoded.encoded));
+          at += encoded.encoded;
         }
       }
-      if (delta !== undefined) await this.#flush(delta);
     } finally {
-      for (const source of sources) source.close();
-      delta?.releaseCharge();
+      open?.close();
       keys?.close();
       working.close();
     }
   }
+  /** Adds the first `rows.length` keys of `keys`, whose rows are `rows` from `base` on. */
+  async #add(keys: KeyBatch, base: number, rows: Uint16Array): Promise<void> {
+    const { bytes } = keys.writer,
+      { offsets } = keys;
+    const first = need(rows[0]),
+      dense = need(rows[rows.length - 1]) - first === rows.length - 1;
+    const delta = (this.#delta ??= new KeyDelta(this.budget));
+    if (!(dense && delta.addOrderedBatch(bytes, offsets, rows.length, base + first, 1)))
+      for (let k = 0; k < rows.length; k++) {
+        const delta = (this.#delta ??= new KeyDelta(this.budget));
+        delta.add(bytes, need(offsets[k]), need(offsets[k + 1]), base + need(rows[k]), 1, false);
+        if (delta.chargedBytes >= this.deltaBytes) await this.flush();
+      }
+    else if (delta.chargedBytes >= this.deltaBytes) await this.flush();
+  }
+  /**
+   * The block's rows with a key, in steps of bounded column bytes. A row with a NULL component has
+   * none: it is decoded with its neighbours unless it alone outgrows a step.
+   */
+  #steps(selected: readonly SnapshotStagedColumn[]): KeyStep[] {
+    const total = selected[0]?.rows ?? 0;
+    const primary = this.def.unique && this.def.role === "primary";
+    const steps: KeyStep[] = [];
+    let from = 0,
+      bytes = 0,
+      rows: number[] = [];
+    const end = (to: number) => {
+      if (rows.length > 0) steps.push({ from, to, rows: Uint16Array.from(rows) });
+      from = to;
+      bytes = 0;
+      rows = [];
+    };
+    for (let row = 0; row < total; row++) {
+      let size = 0,
+        nullKey = false;
+      for (const column of selected) {
+        size += valueBytes(column, row);
+        nullKey ||= column.lengths[row] === NULL_LENGTH;
+      }
+      snapshotCheck(!(nullKey && primary), "NULL imported PRIMARY key");
+      if (!nullKey)
+        for (const column of selected)
+          snapshotCheck(
+            valueBytes(column, row) <= 65536,
+            "Imported index component exceeds native scalar key bound",
+          );
+      if (row > from && bytes + size > KEY_STEP_BYTES) end(row);
+      if (nullKey && size > KEY_STEP_BYTES) {
+        from = row + 1;
+        continue;
+      }
+      bytes += size;
+      if (!nullKey) rows.push(row - from);
+    }
+    end(total);
+    return steps;
+  }
   async finish(): Promise<IndexRoot> {
     if (this.#finished !== undefined) return this.#finished;
-    let combined: OwnedRuns | undefined;
-    for (let level = 0; level < this.#levels.length; level++) {
-      const next = this.#levels[level];
-      this.#levels[level] = undefined;
-      if (next !== undefined)
-        combined = combined === undefined ? next : await this.#merge(combined, next, level + 1);
-    }
-    const runs = combined?.runs ?? [];
-    if (this.def.unique) await unique(runs, this.space, this.budget, this.work);
+    await this.flush();
+    // The least merged first: what one merge cannot read at once is merged again by the next.
+    const waiting = this.#levels.flat();
+    const level = this.#levels.length;
+    this.#levels.length = 0;
+    while (waiting.length > 1)
+      waiting.unshift(await this.#merge(waiting.splice(0, this.#fanIn(waiting)), level));
+    const runs = waiting[0]?.runs ?? [];
+    if (this.def.unique && !this.#distinct) await unique(runs, this.space, this.budget, this.work);
     return (this.#finished = {
       indexId: this.def.id,
       columnIds: this.def.columnIds,
@@ -382,6 +446,8 @@ class NativeIndex {
     });
   }
   close(): void {
+    this.#delta?.releaseCharge();
+    this.#delta = null;
     for (const owned of this.#owned) this.#release(owned);
     this.#account.close();
   }
@@ -403,6 +469,8 @@ export class SnapshotIndexes {
     scratch: ExtentWriter,
     readonly budget: ByteBudget,
     readonly work: SnapshotWork,
+    /** What one table's open deltas may hold together, at most `SNAPSHOT_DELTA_BYTES`. */
+    readonly deltaBytes: number,
   ) {
     this.#account = new SnapshotAccount(budget);
     let count = 0;
@@ -420,7 +488,9 @@ export class SnapshotIndexes {
         const entry: TableIndexes = { table, indexes: [], foreign: [] };
         this.#tables.set(table.id, entry);
         for (const def of table.indexes)
-          entry.indexes.push(new NativeIndex(def, table, this.#space, writer, budget, work));
+          entry.indexes.push(
+            new NativeIndex(def, table, this.#space, writer, budget, work, deltaBytes),
+          );
         for (const def of table.foreignKeys)
           if (def.enforced) {
             const parent = catalog
@@ -442,7 +512,15 @@ export class SnapshotIndexes {
             };
             entry.foreign.push({
               def,
-              builder: new NativeIndex(policy, table, this.#space, scratch, budget, work),
+              builder: new NativeIndex(
+                policy,
+                table,
+                this.#space,
+                scratch,
+                budget,
+                work,
+                deltaBytes,
+              ),
             });
           }
       }
@@ -458,8 +536,21 @@ export class SnapshotIndexes {
   ): Promise<void> {
     const table = this.#tables.get(tableId);
     snapshotCheck(table !== undefined, "Unknown imported index table");
-    for (const builder of table.indexes) await builder.append(columns, firstRowId);
-    for (const check of table.foreign) await check.builder.append(columns, firstRowId);
+    const builders = [...table.indexes, ...table.foreign.map((check) => check.builder)];
+    for (const builder of builders) {
+      await builder.append(columns, firstRowId);
+      // The largest delta makes room for the others: many indexes still write few, large runs.
+      for (;;) {
+        let held = 0,
+          largest = builder;
+        for (const other of builders) {
+          held += other.openBytes;
+          if (other.openBytes > largest.openBytes) largest = other;
+        }
+        if (held <= this.deltaBytes) break;
+        await largest.flush();
+      }
+    }
   }
   async finishTable(
     tableId: number,

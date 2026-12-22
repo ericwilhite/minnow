@@ -13,10 +13,9 @@ import {
 import { Governor } from "../memory/governor.js";
 import { snapshotBlob } from "./snapshot-source.js";
 import * as native from "./snapshot-native.js";
-import { ReadDeniedError } from "../storage/extents.js";
 import * as merging from "./merge.js";
 import { snapshotTestTarget } from "./snapshot-test-support.js";
-import { loadSnapshot } from "./snapshot-load.js";
+import { loadSnapshot, type SnapshotLoadOptions } from "./snapshot-load.js";
 import { decodeCatalogStream, type CatalogStreamData } from "./catalog-stream.js";
 import { snapshotCatalogParts } from "./snapshot-catalog.js";
 import { exportPinnedSnapshot } from "./snapshot-export.js";
@@ -246,8 +245,11 @@ async function edit(
   expect(governor.usedBytes).toBe(0);
   return out;
 }
+/** Ends a group and an index run at every block, so few rows make many of both. */
+const BLOCKWISE = { room: { deltas: 1, groupBytes: 1 } };
 async function imported(
   parts: readonly Uint8Array[],
+  options: SnapshotLoadOptions,
 ): Promise<{ h: Harness; path: WritePathImpl; peak: number }> {
   const governor = new Governor(64 << 20),
     h = new Harness("strict", "memory");
@@ -262,6 +264,7 @@ async function imported(
       blob(parts),
       () => snapshotTestTarget(h, 0, true, undefined, startup),
       governor,
+      options,
     );
   } finally {
     startup.close();
@@ -278,9 +281,15 @@ for (const seed of seedsFor("next-snapshot-native-indexes", [0xb28b, 0xb28c]))
         fc.uniqueArray(fc.integer({ min: 1, max: 1000000 }), { minLength: 260, maxLength: 264 }),
         async (values) => {
           reach.beginHistory();
-          for (const wide of [false, true]) {
+          for (const [wide, blockwise] of [
+            [false, true],
+            [true, true],
+            [false, false],
+            [true, false],
+          ] as const) {
+            const options = blockwise ? BLOCKWISE : {};
             const original = await archive(values, wide),
-              { h, path, peak } = await imported(original);
+              { h, path, peak } = await imported(original, options);
             try {
               const pin = path.pin();
               try {
@@ -291,7 +300,8 @@ for (const seed of seedsFor("next-snapshot-native-indexes", [0xb28b, 0xb28c]))
                 const table = pin.table(1, {
                   budget: { allocate: () => true, free: () => undefined },
                 });
-                expect(table.segments.length).toBeGreaterThan(1);
+                if (blockwise) expect(table.segments.length).toBeGreaterThan(1);
+                else expect(table.segments.length).toBe(1);
                 const keyBudget = await h.governor.admit({
                   label: "native index probe",
                   minimumBytes: 1 << 20,
@@ -368,7 +378,7 @@ for (const seed of seedsFor("next-snapshot-native-indexes", [0xb28b, 0xb28c]))
                 reopenedPin.release();
               }
               reach.reach(wide ? "overflow keys" : "inline keys");
-              reach.reach("multi block merge");
+              reach.reach(blockwise ? "multi block merge" : "one run and group of all blocks");
               reach.reach("native probes");
               reach.reach("continue reopen");
               reach.reach("null FK");
@@ -396,6 +406,7 @@ for (const seed of seedsFor("next-snapshot-native-indexes", [0xb28b, 0xb28c]))
                     blob(invalid),
                     () => snapshotTestTarget(target, 0, true, undefined, startup),
                     governor,
+                    options,
                   ),
                 ).rejects.toMatchObject({ code: "MINNOW_SNAPSHOT_FORMAT" });
               } finally {
@@ -502,7 +513,7 @@ for (const seed of seedsFor("next-snapshot-index-failure", [0xb28f, 0xb290]))
               blob(original),
               () => snapshotTestTarget(h, lsn, false, undefined, startup),
               governor,
-              { replace: true, signal: controller.signal },
+              { ...BLOCKWISE, replace: true, signal: controller.signal },
             );
             if (mode === "quota")
               await expect(loading).rejects.toMatchObject({ name: "QuotaExceededError" });
@@ -656,7 +667,7 @@ for (const seed of seedsFor("next-snapshot-long-fk", [0xb293, 0xb294]))
         } finally {
           await source.close();
         }
-        const { h, path: loaded } = await imported(parts);
+        const { h, path: loaded } = await imported(parts, {});
         try {
           expect(loaded.catalog.encode()).toEqual(catalog);
           expect(loaded.catalog.table(2)?.indexes[0]?.invalid).toBe(true);
@@ -686,7 +697,7 @@ for (const seed of seedsFor("next-snapshot-long-fk", [0xb293, 0xb294]))
   }, 120000);
 
 for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
-  it(`drops charged staging leases before retrying a denied scalar read seed ${String(seed)}`, async () => {
+  it(`holds one staging lease however wide the key, and replays after a denied read seed ${String(seed)}`, async () => {
     const reach = createReach("snapshot index leases", SNAPSHOT_INDEX_LEASE_REACH);
     await fc.assert(
       fc.asyncProperty(fc.integer({ min: 2, max: 100 }), async (salt) => {
@@ -753,9 +764,8 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
         let filling = 0,
           active = 0,
           peak = 0,
-          pressured = false,
-          retried = false,
-          releasePressure: (() => void) | undefined;
+          attempts = 0,
+          pressured = false;
         const fill = native.fillSnapshotFlat,
           spy = vi.spyOn(native, "fillSnapshotFlat").mockImplementation(async (...args) => {
             filling++;
@@ -768,8 +778,9 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
         try {
           await loadSnapshot(
             blob(parts),
-            () =>
-              snapshotTestTarget(
+            () => {
+              attempts++;
+              return snapshotTestTarget(
                 h,
                 0,
                 true,
@@ -777,8 +788,8 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
                   const read = space.read.bind(space);
                   space.read = async (refs, options) => {
                     const inFill = filling > 0;
-                    let forced = false;
-                    if (inFill && !pressured && active === 3) {
+                    let releasePressure: (() => void) | undefined;
+                    if (inFill && !pressured) {
                       const credit = options.budget.ordinarySource?.();
                       if (
                         credit === undefined ||
@@ -792,22 +803,12 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
                       expect(credit.allocate(amount)).toBe(true);
                       releasePressure = () => credit.free(amount);
                       pressured = true;
-                      forced = true;
                     }
                     let lease;
                     try {
                       lease = await read(refs, options);
-                    } catch (error) {
-                      if (!forced || !(error instanceof ReadDeniedError)) {
-                        releasePressure?.();
-                        releasePressure = undefined;
-                      }
-                      throw error;
-                    }
-                    if (inFill && releasePressure !== undefined) {
-                      retried = true;
-                      releasePressure();
-                      releasePressure = undefined;
+                    } finally {
+                      releasePressure?.();
                     }
                     active++;
                     if (inFill) peak = Math.max(peak, active);
@@ -824,19 +825,18 @@ for (const seed of seedsFor("next-snapshot-index-leases", [0xb295, 0xb296]))
                   };
                 },
                 startup,
-              ),
+              );
+            },
             governor,
             { inlineStaging: false },
           );
           expect(pressured).toBe(true);
-          expect(retried).toBe(true);
-          expect(peak).toBeLessThanOrEqual(4);
-          expect(peak).toBe(4);
+          expect(attempts).toBe(2);
+          expect(peak).toBe(1);
           expect(active).toBe(0);
-          expect(releasePressure).toBeUndefined();
           reach.reach("real grant pressure");
-          reach.reach("drop and retry");
-          reach.reach("four lease bound");
+          reach.reach("unwind and replay");
+          reach.reach("one lease however wide");
           reach.reach("zero after close");
         } finally {
           spy.mockRestore();

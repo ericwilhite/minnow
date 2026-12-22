@@ -205,11 +205,15 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["groupRoot"],
   },
-  "write/snapshot-load.ts:NativeTable.flush:this.writer.write -> ExtentWriter.write": {
+  "write/snapshot-table.ts:SnapshotTable.#endGroup:this.writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["groupRoot"],
+  },
+  "write/snapshot-table.ts:SnapshotTable.#flushPage:this.writer.write -> ExtentWriter.write": {
     count: 1,
     kinds: ["groupPage"],
   },
-  "write/snapshot-load.ts:NativeTable.finish:this.writer.write -> ExtentWriter.write": {
+  "write/snapshot-table.ts:SnapshotTable.finish:this.writer.write -> ExtentWriter.write": {
     count: 2,
     kinds: ["groupIndex", "tableStatistics"],
   },

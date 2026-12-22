@@ -9,7 +9,7 @@ import type { ExtentReader } from "../storage/extents.js";
 import type { PhysicalType } from "../types.js";
 import { encodeArrayValue } from "../vector/array-value.js";
 import { encodeSnapshotColumnHeader } from "./snapshot-column.js";
-import { SnapshotStagedColumn } from "./snapshot-stage.js";
+import { SnapshotColumnBytes, SnapshotStagedColumn } from "./snapshot-stage.js";
 import { validateSnapshotValue } from "./snapshot-validate-value.js";
 import { column } from "./test-support.js";
 
@@ -96,7 +96,12 @@ for (const seed of seedsFor("next-snapshot-validator-lease", [0xb2bd, 0xb2be]))
               expect(grant.allocate(occupy)).toBe(true);
               try {
                 await expect(
-                  validateSnapshotValue(staged, space, 21, example.value.length),
+                  validateSnapshotValue(
+                    staged,
+                    new SnapshotColumnBytes(staged, space),
+                    21,
+                    example.value.length,
+                  ),
                 ).rejects.toMatchObject({ code: "MINNOW_SNAPSHOT_BUDGET" });
                 expect(space.reads).toBe(reads);
                 expect(space.leased).toBe(0);
@@ -114,9 +119,11 @@ for (const seed of seedsFor("next-snapshot-validator-lease", [0xb2bd, 0xb2be]))
                   return lease;
                 },
               };
+              const source = new SnapshotColumnBytes(staged, cancelled);
               await expect(
-                validateSnapshotValue(staged, cancelled, 21, example.value.length),
+                validateSnapshotValue(staged, source, 21, example.value.length),
               ).rejects.toBe(reason);
+              source.close();
               expect(space.leased).toBe(0);
               expect(grant.allocated).toBe(before);
               reach.reach("cancel after lease acquisition");

@@ -44,9 +44,9 @@ export class SnapshotAccount implements ByteBudget {
   }
 }
 
-/** Small column blocks stay in memory when the admitted budget allows, avoiding per-block
- * scratch extent write/read/discard round-trips (especially costly on IndexedDB). */
-const INLINE_STAGE_MAX_BYTES = 256 * 1024;
+/** A column block this small always stays in memory when the admitted budget allows, avoiding
+ * scratch extent write/read/discard round trips (especially costly on IndexedDB). */
+export const INLINE_COLUMN_BYTES = 256 * 1024;
 
 /** One column block, not one table. Frame refs and row coordinates are explicitly charged. */
 export class SnapshotStagedColumn {
@@ -67,7 +67,8 @@ export class SnapshotStagedColumn {
     readonly writer: ExtentWriter,
     readonly budget: ByteBudget,
     readonly work: SnapshotWork,
-    allowInline = false,
+    /** Stay in memory up to this size, when the admitted budget allows. */
+    inlineBytes = 0,
   ) {
     snapshotCheck(
       rows >= 1 &&
@@ -81,11 +82,7 @@ export class SnapshotStagedColumn {
       this.account.take(1024 + rows * 12);
       this.offsets = new Float64Array(rows);
       this.lengths = new Uint32Array(rows);
-      if (
-        allowInline &&
-        expectedBytes <= INLINE_STAGE_MAX_BYTES &&
-        this.account.allocate(expectedBytes)
-      ) {
+      if (expectedBytes <= inlineBytes && this.account.allocate(expectedBytes)) {
         this.#inline = new Uint8Array(expectedBytes);
         this.builder = null;
       } else {
@@ -156,10 +153,15 @@ export class SnapshotStagedColumn {
       }
     }
     if (width === 0) {
-      for (let row = 0; row < this.rows; row++) {
-        const length = this.lengths[row] ?? 0xffffffff;
-        if (length !== 0xffffffff)
-          await validateSnapshotValue(this, space, this.offsets[row] ?? 0, length);
+      const source = new SnapshotColumnBytes(this, space);
+      try {
+        for (let row = 0; row < this.rows; row++) {
+          const length = this.lengths[row] ?? 0xffffffff;
+          if (length !== 0xffffffff)
+            await validateSnapshotValue(this, source, this.offsets[row] ?? 0, length);
+        }
+      } finally {
+        source.close();
       }
     }
   }

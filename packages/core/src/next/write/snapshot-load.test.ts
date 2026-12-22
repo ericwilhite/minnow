@@ -103,13 +103,13 @@ function portableCatalog(catalog: Catalog): Uint8Array {
 }
 function input(
   chunks: readonly Uint8Array[],
-  before?: (offset: number, signal: AbortSignal) => Promise<void>,
+  before?: (offset: number, signal: AbortSignal, length: number) => Promise<void>,
 ): ReplayableSnapshotInput {
   return {
     byteLength: chunks.reduce((sum, chunk) => sum + chunk.length, 0),
     async readInto(offset, into, signal) {
       signal.throwIfAborted();
-      await before?.(offset, signal);
+      await before?.(offset, signal, into.length);
       signal.throwIfAborted();
       let start = 0,
         copied = 0;
@@ -127,14 +127,16 @@ function input(
     },
   };
 }
+/** Holds the read that reaches the last frame. The source is read in windows, so an archive held
+ * after its rows were loaded must be longer than one (`fixture(…, true)`). */
 function stalled(
   chunks: readonly Uint8Array[],
   enter: () => void,
   gate: Promise<void>,
 ): ReplayableSnapshotInput {
   const end = chunks.slice(0, -1).reduce((sum, chunk) => sum + chunk.length, 0);
-  return input(chunks, async (offset, signal) => {
-    if (offset < end) return;
+  return input(chunks, async (offset, signal, length) => {
+    if (offset + length <= end) return;
     enter();
     let cancel!: () => void;
     try {
@@ -152,6 +154,7 @@ function stalled(
     }
   });
 }
+const LARGE_VALUE = "z".repeat((3 << 20) + 17);
 async function fixture(values: ReadonlyArray<number | null>, large = false): Promise<Uint8Array[]> {
   const h = new Harness("strict", "memory"),
     path = await h.open();
@@ -172,11 +175,7 @@ async function fixture(values: ReadonlyArray<number | null>, large = false): Pro
             ints(values),
             texts(
               values.map((v, i) =>
-                v === null
-                  ? null
-                  : large && i === 0
-                    ? "z".repeat((3 << 20) + 17)
-                    : `value${String(v)}`,
+                v === null ? null : large && i === 0 ? LARGE_VALUE : `value${String(v)}`,
               ),
             ),
           ),
@@ -406,6 +405,27 @@ it("discards every incomplete frame prefix and never publishes before physical E
   expect(b.used).toBe(0);
 });
 
+it("reads the source by the window, not by the frame", async () => {
+  const values = Array.from({ length: 5_000 }, (_, i) => i),
+    chunks = await fixture(values),
+    h = new Harness("strict", "memory"),
+    governor = new Governor(64 << 20);
+  const reads: number[] = [];
+  const source = input(chunks, (_offset, _signal, length) => {
+    reads.push(length);
+    return Promise.resolve();
+  });
+  await loadSnapshot(source, () => target(h), governor);
+  expect(await contents(h)).toEqual(values.map((value) => [value, `value${String(value)}`]));
+  // Two columns of 20 blocks: three frames each. A denied admission replays the input, so the
+  // archive may be read a few times over.
+  const windows = Math.ceil(source.byteLength / 65_536);
+  expect(chunks.length).toBeGreaterThan(100);
+  expect(reads.length).toBeLessThan(8 * windows);
+  expect(Math.max(...reads)).toBeLessThanOrEqual(65_536);
+  expect(governor.usedBytes).toBe(0);
+}, 60_000);
+
 for (const seed of seedsFor("next-snapshot-load-faults", [0xb263, 0xb264]))
   it(`releases cancelled, quota-failed and ambiguous loads seed ${String(seed)}`, async () => {
     const reach = createReach("snapshot load faults", SNAPSHOT_LOAD_FAULT_REACH);
@@ -431,7 +451,10 @@ for (const seed of seedsFor("next-snapshot-load-faults", [0xb263, 0xb264]))
             gate = new Promise<void>((r) => {
               unblock = r;
             });
-          const stream = mode === "cancel" ? stalled(chunks, entered, gate) : input(chunks);
+          const stream =
+            mode === "cancel"
+              ? stalled(await fixture([5, null, 7], true), entered, gate)
+              : input(chunks);
           const task = loadSnapshot(
             stream,
             () =>
@@ -742,7 +765,7 @@ for (const seed of seedsFor("next-snapshot-load-openers", [0xb267, 0xb268]))
     await fc.assert(
       fc.asyncProperty(fc.boolean(), async (cancel) => {
         reach.beginHistory();
-        const chunks = await fixture([12, null]),
+        const chunks = await fixture([12, null], true),
           h = new Harness("strict", "memory"),
           b = new Budget(),
           controller = new AbortController();
@@ -774,7 +797,7 @@ for (const seed of seedsFor("next-snapshot-load-openers", [0xb267, 0xb268]))
             await loading;
           }
           const complete = [
-            [12, "value12"],
+            [12, LARGE_VALUE],
             [null, null],
           ];
           // Dropping an unpublished attempt releases its fence before re-admission. A queued
