@@ -11,6 +11,14 @@ beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
   core = await new StorageCore().open();
+  for (const table of ["stock", '"Stock Count"'])
+    for (const sql of [
+      `CREATE TABLE ${table}(id INTEGER PRIMARY KEY,b TEXT)`,
+      `INSERT INTO ${table} VALUES(1,'汉'),(2,'x'),(3,'x')`,
+    ]) {
+      await pg.query(sql);
+      await core.execute(sql);
+    }
 }, 60000);
 afterAll(async () => {
   await core.close();
@@ -102,10 +110,17 @@ it.each(seedsFor("next-json-record-text", [0xb702, 0xb703]))(
         fc.integer({ min: -1000, max: 1000 }),
         fc.boolean(),
         fc.boolean(),
-        async (n, pretty, present) => {
+        fc.constantFrom("q", '"q"', '"Q r"'),
+        async (n, pretty, present, row) => {
           reach.beginHistory();
-          await compare(`SELECT row_to_json(q,${pretty ? "true" : "false"})::text r,
-          to_json(q)::text j,to_jsonb(q)::text b FROM(SELECT ${String(n)} id,NULL::text v)q`);
+          await compare(`SELECT row_to_json(${row},${pretty ? "true" : "false"})::text r,
+          to_json(${row})::text j,to_jsonb(${row})::text b FROM(SELECT ${String(n)} id,NULL::text v)${row}`);
+          // A stored table's columns are known when names are bound, a subquery's are not.
+          const table = row === "q" ? "stock" : row === '"q"' ? '"stock"' : '"Stock Count"';
+          await compare(`SELECT to_json(${table})::text j FROM ${table} ORDER BY ${table}.id`);
+          await compare(`SELECT b,json_agg(${table} ORDER BY ${table}.id DESC)::text a
+          FROM ${table} JOIN(VALUES(1),(2),(3))l(n) ON l.n=id GROUP BY b ORDER BY b`);
+          reach.reach(row === "q" ? "unquoted row name" : "quoted row name");
           await compare(`SELECT row_to_json(ROW(${String(n)},ROW('汉',NULL)))::text r`);
           await compare(`SELECT row_to_json(r)::text r,to_json(r)::text j
           FROM(VALUES(1))l(n) LEFT JOIN(SELECT NULL::int a,NULL::text b)r ON ${present ? "true" : "false"}`);
@@ -132,8 +147,8 @@ it.each(seedsFor("next-json-record-text", [0xb702, 0xb703]))(
         seed,
         numRuns: 24,
         examples: [
-          [0, false, false],
-          [1, true, true],
+          [0, false, false, "q"],
+          [1, true, true, '"q"'],
         ],
       },
     );

@@ -5924,6 +5924,8 @@ export const JSON_RECORD_REACH = [
   "aggregate record separators",
   "exact PG text",
   "scalar subquery value",
+  "quoted row name",
+  "unquoted row name",
 ] as const;
 
 export const JSON_BLOB_LIFETIME_REACH = [

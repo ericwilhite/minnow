@@ -425,6 +425,10 @@ function bindQuotedIdentifiers(
           rememberRowField(expression, match.entry.alias, match.ordinal);
         }
         expression.reference = `${match.entry.alias}.${name}`;
+      } else if (source.parts.length === 1 && sources.some((entry) => entry.alias === name)) {
+        // No column has the name but a source does: the whole row, which `expandRowReferences`
+        // expands next, as it does for the unquoted spelling.
+        return;
       } else if (
         !(allowUnresolvedOuter && source.parts.length === 1) &&
         !(aliasMode === "fallback" && source.parts.length === 1 && outputAliases.has(name)) &&

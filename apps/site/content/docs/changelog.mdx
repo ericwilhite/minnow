@@ -176,6 +176,8 @@ for the semver and stored-format compatibility policy.
   - A subquery that returns one value and does not use the outer query, such as
     `SELECT (SELECT string_agg(name, ',') FROM customers)`, can now build text or JSON. Before, it
     failed with an internal error.
+  - A quoted table name or alias used as a value, such as `json_agg("customers")`, is the whole row
+    as a JSON object, as it already was without the quotes. Before, it failed with `42703`.
   - Extremely deep or large SQL is refused with an error instead of exhausting the engine.
 - **PostgreSQL compatibility notes (`@minnowdb/core`).** The notes in `sql-feature-matrix.json`, shown
   on the [compatibility page](/docs/sql/feature-matrix), described 0.x in about 55 places, such as
