@@ -143,6 +143,7 @@ export interface ColumnBuilder<
   TInput extends SchemaValue = TValue,
   TDomain extends SqlDomain["kind"] | undefined = undefined,
   TGenerated extends boolean = false,
+  TInteger extends boolean = boolean,
 > {
   readonly kind: "column";
   readonly type: SchemaColumnType;
@@ -157,8 +158,12 @@ export interface ColumnBuilder<
     readonly domain: TDomain;
     readonly generated: TGenerated;
   };
-  /** True for exact SQL integer columns; ordinary number columns use Float64 semantics. */
-  readonly integer: boolean;
+  /**
+   * True for exact SQL integer columns; ordinary number columns use Float64 semantics. The type is
+   * the literal `true` for a SMALLINT, INTEGER or BIGINT column, so an adapter can tell the two
+   * apart: AVG over an integer is NUMERIC.
+   */
+  readonly integer: TInteger;
   /** Exact 1.0 SQL column width/type when narrowed beyond the 0.x base family. */
   readonly declaredTypeName?: SchemaDeclaredType;
   /** Logical SQL semantics layered over the stable string storage encoding. */
@@ -179,15 +184,24 @@ export interface ColumnBuilder<
   readonly renamedFromName?: string;
   readonly reference?: ColumnReferenceSpec;
   /** Marks the column nullable; inserts may omit it and reads may return null. */
-  nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  nullable(): ColumnBuilder<
+    TValue,
+    true,
+    TUnique,
+    THasDefault,
+    TInput,
+    TDomain,
+    TGenerated,
+    TInteger
+  >;
   /** Marks the table's unique key; exactly one non-nullable column may carry it. */
   unique(
-    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>,
-  ): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;
+    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
+  ): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /** Declares this column as the rename target of an existing catalog column. */
   renamedFrom(
     name: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /**
    * What rows written before this column existed read as, instead of NULL. Giving one is what
    * makes adding a non-nullable column possible: no stored byte is rewritten, and reads
@@ -198,9 +212,9 @@ export interface ColumnBuilder<
    * disagreeing. It cannot derive from other columns; that would need a value per row.
    */
   backfill(
-    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
     value: TInput | (() => TInput),
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a FOREIGN KEY onto another table's unique key. `migrate()` creates it as a real
    * constraint, so a write naming a parent row that does not exist is rejected — the same
@@ -209,23 +223,32 @@ export interface ColumnBuilder<
    * `onDelete` defaults to `"restrict"`. `"set null"` requires a nullable column.
    */
   references(
-    this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<
+      TValue,
+      TNullable,
+      TUnique,
+      THasDefault,
+      TInput,
+      TDomain,
+      TGenerated,
+      TInteger
+    >,
     table: string,
     column: string,
     options?:
       | { onDelete?: Exclude<ReferentialAction, "set null">; enforced?: true }
       | { enforced: false; onDelete?: never },
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   references(
-    this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
     table: string,
     column: string,
     options: { onDelete: "set null"; enforced?: true },
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /** Declares a literal SQL default. Omission or SQL `DEFAULT` invokes it; NULL does not. */
   default(
     value: TInput,
-  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a variable-free SQL default expression, such as `CURRENT_TIMESTAMP`,
    * `gen_random_uuid()`, or `nextval('orders_id_seq')`. The engine parses and type-checks it
@@ -233,14 +256,14 @@ export interface ColumnBuilder<
    */
   defaultSql(
     sql: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a stored expression over sibling columns. Callers never insert or update it. The
    * engine checks the expression when `migrate()` runs, before the catalog changes.
    */
   generatedSql(
     sql: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true, TInteger>;
   /**
    * Generates monotonically increasing integers for omitted or SQL `DEFAULT` slots from a persistent
    * per-table counter that is atomic across tabs. Explicit values are allowed and bump the
@@ -248,8 +271,17 @@ export interface ColumnBuilder<
    */
   autoIncrement: TValue extends number | bigint
     ? (
-        this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>,
-      ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>
+        this: ColumnBuilder<
+          TValue,
+          false,
+          true,
+          THasDefault,
+          TInput,
+          TDomain,
+          TGenerated,
+          TInteger
+        >,
+      ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>
     : never;
 }
 
@@ -333,6 +365,7 @@ function createColumn<
   TInput extends SchemaValue = TValue,
   TDomain extends SqlDomain["kind"] | undefined = undefined,
   TGenerated extends boolean = false,
+  TInteger extends boolean = boolean,
 >(
   type: TType,
   state: {
@@ -351,7 +384,7 @@ function createColumn<
     backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);
     nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);
   } = {},
-): ColumnBuilder<TValue, false, false, false, TInput, TDomain, TGenerated> {
+): ColumnBuilder<TValue, false, false, false, TInput, TDomain, TGenerated, TInteger> {
   const base = {
     kind: "column" as const,
     type,
@@ -360,7 +393,7 @@ function createColumn<
     hasDefault: (state.defaultSpec !== undefined ||
       state.nativeDefaultValue !== undefined) as false,
     isGenerated: (state.generatedSpec !== undefined) as TGenerated,
-    integer: state.integer ?? false,
+    integer: (state.integer ?? false) as TInteger,
     ...(state.declaredTypeName === undefined ? {} : { declaredTypeName: state.declaredTypeName }),
     ...(state.sqlDomain === undefined ? {} : { sqlDomain: state.sqlDomain }),
     ...(state.withoutTimeZone === true ? { withoutTimeZone: true as const } : {}),
@@ -385,18 +418,36 @@ function createColumn<
   return {
     ...base,
     nullable: () =>
-      createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         isNullable: true,
-      }) as unknown as ColumnBuilder<TValue, true, false, false, TInput, TDomain, TGenerated>,
+      }) as unknown as ColumnBuilder<
+        TValue,
+        true,
+        false,
+        false,
+        TInput,
+        TDomain,
+        TGenerated,
+        TInteger
+      >,
     unique: () =>
-      createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         isUnique: true,
-      }) as unknown as ColumnBuilder<TValue, false, true, false, TInput, TDomain, TGenerated>,
+      }) as unknown as ColumnBuilder<
+        TValue,
+        false,
+        true,
+        false,
+        TInput,
+        TDomain,
+        TGenerated,
+        TInteger
+      >,
     renamedFrom: (name: string) => {
       validateSchemaName(name, "Rename source");
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         renamedFromName: name,
       });
@@ -408,12 +459,12 @@ function createColumn<
           typeof value === "function"
             ? (value as () => bigint | number | Uint8Array)
             : normalizeNativeValue(d, value, `${d.toUpperCase()} backfill`);
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
           ...state,
           nativeBackfillValue: next,
         });
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         backfillValue: value as LegacySchemaValue | (() => LegacySchemaValue),
       });
@@ -428,7 +479,7 @@ function createColumn<
       if (options.enforced === false && options.onDelete !== undefined) {
         throw new TypeError("An informational FOREIGN KEY cannot declare ON DELETE behavior");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         reference: {
           table,
@@ -441,13 +492,13 @@ function createColumn<
     default: ((value: unknown) => {
       const d = state.declaredTypeName;
       if (d === "bigint" || d === "bytea") {
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
           ...state,
           defaultSpec: undefined,
           nativeDefaultValue: normalizeNativeValue(d, value, `${d.toUpperCase()} default literal`),
         });
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain, d),
@@ -459,14 +510,15 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["default"],
     defaultSql: ((sql: string) => {
       const expression = sql.trim();
       if (expression.length === 0 || expression !== sql) {
         throw new TypeError("Default SQL must be a trimmed non-empty expression");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: { kind: "expression", sql: expression },
@@ -478,7 +530,8 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["defaultSql"],
     generatedSql: (sql: string) => {
       const expression = sql.trim();
@@ -488,7 +541,7 @@ function createColumn<
       if (state.defaultSpec !== undefined || state.nativeDefaultValue !== undefined) {
         throw new TypeError("A generated column cannot also have a default");
       }
-      return createColumn<TType, TValue, TInput, TDomain, true>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, true, TInteger>(type, {
         ...state,
         generatedSpec: { kind: "stored", sql: expression },
       });
@@ -500,7 +553,7 @@ function createColumn<
       if (state.declaredTypeName === "real") {
         throw new TypeError("Auto-increment cannot be used on a REAL column");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: { kind: "autoincrement" },
@@ -512,7 +565,8 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["autoIncrement"],
   };
 }
@@ -613,18 +667,19 @@ export const column = {
   real: () => createColumn<"number", number, number>("number", { declaredTypeName: "real" }),
   /** 16-bit signed SQL `SMALLINT` / `INT2` (-32768..32767). */
   smallint: () =>
-    createColumn<"number", number, number>("number", {
+    createColumn<"number", number, number, undefined, false, true>("number", {
       integer: true,
       declaredTypeName: "smallint",
     }),
   /** Exact 32-bit SQL `INTEGER` / `INT4` (0.x safe-integer semantics). */
-  integer: () => createColumn("number", { integer: true }),
+  integer: () =>
+    createColumn<"number", number, number, undefined, false, true>("number", { integer: true }),
   /**
    * 64-bit signed SQL `BIGINT` / `INT8`. Selects return JS `bigint`; inputs accept `bigint` or
    * safe-integer `number`.
    */
   bigint: () =>
-    createColumn<"number", bigint, bigint | number>("number", {
+    createColumn<"number", bigint, bigint | number, undefined, false, true>("number", {
       integer: true,
       declaredTypeName: "bigint",
     }),

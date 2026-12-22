@@ -90,6 +90,19 @@ function isBetter(v: Exclude<Value, null>, best: Exclude<Value, null>, isMax: bo
   return isMax ? v > best : v < best;
 }
 
+/** Coefficient of PostgreSQL NUMERIC's rounded integer quotient (the fixture sink omits scale). */
+function averageCoefficient(sum: bigint, count: number): bigint {
+  const d = BigInt(count);
+  let a = sum < 0n ? -sum : sum;
+  let b = d;
+  let scale = 16;
+  for (; a >= 10000n; a /= 10000n) scale -= 4;
+  for (; b >= 10000n; b /= 10000n) scale += 4;
+  if (a <= b) scale += 4;
+  const numerator = sum * 10n ** BigInt(Math.max(0, scale));
+  return (numerator + (sum < 0n ? -(d / 2n) : d / 2n)) / d;
+}
+
 /** Expected function values for one partition's rows, in their (sorted) order. */
 export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
   const n = rows.length;
@@ -499,7 +512,7 @@ export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
         for (let i = 0; i < n; i++) {
           const v = arg(i);
           if (v !== null) {
-            firstKind = typeof v === "bigint" ? "bigint" : "number";
+            firstKind = typeof v === "bigint" || call.type.kind === "decimal" ? "bigint" : "number";
             break;
           }
         }
@@ -517,7 +530,7 @@ export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
             const prevSum = prefixBig[i] ?? 0n;
             if (v !== null) {
               nonNull[i + 1] = prevCount + 1;
-              prefixBig[i + 1] = prevSum + (v as bigint);
+              prefixBig[i + 1] = prevSum + BigInt(v);
             } else {
               nonNull[i + 1] = prevCount;
               prefixBig[i + 1] = prevSum;
@@ -533,7 +546,7 @@ export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
               cnt += (nonNull[hi1] ?? 0) - (nonNull[lo] ?? 0);
               sum += (prefixBig[hi1] ?? 0n) - (prefixBig[lo] ?? 0n);
             }
-            setOut(i, cnt === 0 ? null : isSum ? sum : Number(sum) / cnt);
+            setOut(i, cnt === 0 ? null : isSum ? sum : averageCoefficient(sum, cnt));
           }
         } else {
           const isPrefix =
@@ -846,7 +859,9 @@ function randomCall(random: () => number, rangeOk: boolean): WindowFunctionSpec 
   const argType = arg === X ? DBL : arg === Y ? BIG : INT;
   const type: PhysicalType =
     fn === "avg"
-      ? DBL
+      ? arg === X
+        ? DBL
+        : ANYNUM
       : fn === "sum"
         ? argType === INT
           ? BIG
@@ -1256,7 +1271,7 @@ describe("window: exact int64, wide floats and long offsets against the oracle",
               call.fn === "sum" && call.arg === Y
                 ? { ...call, type: DECIMAL }
                 : call.fn === "avg"
-                  ? { ...call, type: DBL }
+                  ? { ...call, type: ANYNUM }
                   : call,
             );
           }

@@ -47,6 +47,7 @@ import type { SpilledRun } from "./spill-pages.js";
 import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
+  SAFE_PREFIX,
   WINDOW_STEP_ROWS,
   floatRangeContains,
   membersOf,
@@ -202,10 +203,18 @@ export interface StreamHost {
     valid: Uint8Array,
     big: bigint[] | null,
     count: number,
+    /** Integer AVG: the divisor of each row's exact sum. */
+    divisors: Float64Array | null,
   ): FlatVector;
 }
 
 const SAFE = 9007199254740991;
+
+/** A cumulative sum whose differences may pass 2^53 (or its value itself): it goes to bigints. */
+function unsafePrefix(sum: number): boolean {
+  return sum >= SAFE_PREFIX || sum <= -SAFE_PREFIX;
+}
+
 /** Charged bytes of one bigint ring slot (the array slot and a heap BigInt). */
 const BIGINT_BYTES = 48;
 
@@ -257,6 +266,7 @@ export class PartitionStream {
     values: Float64Array[];
     valid: Uint8Array[];
     bigs: Array<bigint[] | null>;
+    divisors: Array<Float64Array | null>;
   }> | null = null;
   #decimalResults: WindowOwner<Array<Array<DecimalResult | null> | undefined>> | null = null;
   #decimalFrames: Array<DecimalFrame | null> = [];
@@ -516,7 +526,7 @@ export class PartitionStream {
                   state.exact &&
                   (state.totalBig !== null ||
                     x.big !== null ||
-                    Math.abs(state.totalSum + x.value) > SAFE)
+                    unsafePrefix(state.totalSum + x.value))
                 ) {
                   state.totalBig =
                     (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
@@ -813,7 +823,7 @@ export class PartitionStream {
             if (s.runError < 0 && s.runFloat.bad) s.runError = j;
           } else if (
             s.exact &&
-            (s.runBig !== null || x.big !== null || Math.abs(s.runSum + x.value) > SAFE)
+            (s.runBig !== null || x.big !== null || unsafePrefix(s.runSum + x.value))
           ) {
             if (s.big === null) {
               s.big = this.#newBigArray();
@@ -1124,15 +1134,20 @@ export class PartitionStream {
 
   *#main(run: SpilledRun): SlicedJob<void> {
     // Result doubles/validity and possible exact result arrays are separate from ring state.
-    const bytes = this.#calls.length * BATCH_ROWS * (9 + BIGINT_BYTES);
+    const averages = this.#calls.filter((s) => s.exact && s.call.fn === "avg").length;
+    const bytes = BATCH_ROWS * (this.#calls.length * (9 + BIGINT_BYTES) + averages * 8);
     if (!this.host.charge.allocate(bytes))
       throw new RangeError("A window's result batch does not fit");
     const values = this.#calls.map(() => new Float64Array(BATCH_ROWS));
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
     const bigs: Array<bigint[] | null> = this.#calls.map(() => null);
-    this.#result = new WindowOwner({ values, valid, bigs }, this.host.charge, bytes);
+    const divisors = this.#calls.map((s) =>
+      s.exact && s.call.fn === "avg" ? new Float64Array(BATCH_ROWS) : null,
+    );
+    this.#result = new WindowOwner({ values, valid, bigs, divisors }, this.host.charge, bytes);
     this.#result.ownAll(values);
     this.#result.ownAll(valid);
+    this.#result.ownAll(divisors.filter((held) => held !== null));
     // Use prepaid room at the admission floor, leaving half a MiB for spill pages and output.
     const decimalCharge = {
       allocate: (bytes: number) =>
@@ -1205,6 +1220,7 @@ export class PartitionStream {
             valid[f] ?? new Uint8Array(0),
             bigs[f] ?? null,
             outRows,
+            divisors[f] ?? null,
           ),
         );
       }
@@ -1362,6 +1378,7 @@ export class PartitionStream {
                   values[f] ?? new Float64Array(0),
                   valid[f] ?? new Uint8Array(0),
                   bigs,
+                  divisors[f] ?? null,
                   ranges,
                 );
                 if (computation !== undefined) yield* computation;
@@ -1508,6 +1525,7 @@ export class PartitionStream {
     values: Float64Array,
     valid: Uint8Array,
     bigs: Array<bigint[] | null>,
+    divisors: Float64Array | null,
     ranges: number[],
   ): void | SlicedJob<void> {
     const fn = s.call.fn;
@@ -1582,18 +1600,20 @@ export class PartitionStream {
     }
     if (fn === "sum" || fn === "avg") {
       if (s.exact) {
+        // AVG divides when the batch is emitted (window.ts); only its exact sum is made here.
+        if (divisors !== null) divisors[at] = count;
         const useBig = s.big !== null || s.totalBig !== null;
         if (useBig) {
           let sum = 0n;
           for (let r = 0; r < k; r++)
             sum += bigTo(ranges[2 * r + 1] ?? -1) - bigTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? Number(sum) / count : Number(sum);
-          if (fn === "sum") exactOut(bigs, f, at, values, valid)[at] = sum;
+          values[at] = Number(sum);
+          exactOut(bigs, f, at, values, valid)[at] = sum;
         } else {
           let sum = 0;
           for (let r = 0; r < k; r++)
             sum += sumTo(ranges[2 * r + 1] ?? -1) - sumTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? sum / count : sum;
+          values[at] = sum;
           const out = bigs[f];
           if (out !== null && out !== undefined) out[at] = BigInt(sum);
         }

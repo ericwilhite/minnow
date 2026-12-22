@@ -278,7 +278,7 @@ export function referenceValueCheck(
   };
 }
 
-/** Values of a listed known Minnow type defect (#87, #105), judged in the type Minnow returned.
+/** Values of a listed known Minnow type defect (such as #87), judged in the type Minnow returned.
  * Used only to keep checking the rest of such a cell; the type mismatch itself still fails it. */
 export function knownMismatchValueCheck(actualType: string, pgType: string) {
   const spelled =

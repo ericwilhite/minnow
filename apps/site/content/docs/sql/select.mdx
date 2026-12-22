@@ -78,6 +78,8 @@ HAVING SUM(i.line_total) > 10000
 ORDER BY revenue DESC
 ```
 
+As in PostgreSQL, `AVG` over a `SMALLINT`, `INTEGER`, `BIGINT`, or `NUMERIC` column returns an exact `NUMERIC`, which arrives in JavaScript as a string. Cast it when you want a number: `AVG(quantity)::DOUBLE PRECISION`. `AVG` over a float column returns a number.
+
 Grab the latest row per group with PostgreSQL's `DISTINCT ON`:
 
 ```sql

@@ -201,7 +201,8 @@
     {
       "id": "aggregate.avg",
       "status": "supported",
-      "example": "SELECT AVG(amount) AS mean FROM rows"
+      "example": "SELECT AVG(amount) AS mean FROM rows",
+      "notes": "AVG over SMALLINT, INTEGER, BIGINT, and NUMERIC returns NUMERIC at PostgreSQL's division scale, computed from the exact sum, also with DISTINCT, FILTER, and OVER. AVG over REAL and DOUBLE PRECISION returns DOUBLE PRECISION."
     },
     {
       "id": "aggregate.min-max",

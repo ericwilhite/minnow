@@ -10,7 +10,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
-import { BIG, DBL, INT, TEXT, type Row, type Value } from "./join-fixtures.js";
+import { ANYNUM, BIG, DBL, INT, TEXT, type Row, type Value } from "./join-fixtures.js";
 import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound } from "./window-frames.js";
 import { Governor } from "../memory/governor.js";
@@ -122,9 +122,6 @@ function callSql(call: WindowFunctionSpec, over: string): string {
       return `nth_value(${arg}, ${amountSql(call)}) OVER (${over}${frame})`;
     case "count_star":
       return `count(*) OVER (${over}${frame})`;
-    case "avg":
-      // Lowering's avg of integers is double precision (C11); PostgreSQL's is numeric.
-      return `avg(${arg}::float8) OVER (${over}${frame})`;
     default:
       return `${call.fn}(${arg}) OVER (${over}${frame})`;
   }
@@ -228,7 +225,7 @@ function randomCall(random: () => number, range: boolean): WindowFunctionSpec {
   // Under RANGE, integer arguments only: float sums would add peers in a free order.
   const arg = range ? Y : pick([X, Y]);
   const type: PhysicalType =
-    fn === "avg" ? DBL : fn === "sum" && arg === Y ? BIG : arg === X ? DBL : INT;
+    fn === "avg" && arg === Y ? ANYNUM : fn === "sum" && arg === Y ? BIG : arg === X ? DBL : INT;
   return { fn, arg, frame, type };
 }
 
@@ -306,10 +303,15 @@ describe("window functions vs PostgreSQL", () => {
             functions.forEach((call, f) => {
               const value = row[TYPES.length + f] ?? null;
               const float = call.type.kind === "float64";
-              if (!same(value, want[`f${String(f)}`], float))
-                expect(value, `${sql}\nrow ${String(row[ID])} f${String(f)}`).toEqual(
-                  want[`f${String(f)}`],
-                );
+              // The low-level CollectSink reads decimal coefficients; the SQL aggregate result
+              // differential additionally verifies that the scale is not lost.
+              const pgValue = want[`f${String(f)}`];
+              const expected =
+                call.type.kind === "decimal" && typeof pgValue === "string"
+                  ? BigInt(pgValue.replace(".", ""))
+                  : pgValue;
+              if (!same(value, expected, float))
+                expect(value, `${sql}\nrow ${String(row[ID])} f${String(f)}`).toEqual(expected);
             });
           }
           if (streamed) expect(result.profile.streamedPartitions).toBeGreaterThan(0);

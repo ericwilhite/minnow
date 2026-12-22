@@ -12,6 +12,7 @@ import type { ByteCharge } from "../../vector/varlen.js";
 import type { Batch, FlatVector, Vector } from "../../vector/vector.js";
 import { IDENTITY } from "../kernels/vectors.js";
 import { Charged, grownCapacity } from "./groups.js";
+import { emitPackedIntegerAverage } from "./packed-integers.js";
 import { accumulatorFor, type Accumulator } from "./states.js";
 
 interface Member {
@@ -94,7 +95,7 @@ export function typedLayoutCalls(
     take("min", "int32", "int32", 1, 18) &&
     take("max", "int32", "int32", 1, 19) &&
     take("sum", "float64", "float64", 2, 20) &&
-    take("avg", "int32", "float64", 1, 22) &&
+    take("avg", "int32", "decimal", 1, 22) &&
     take("count", "int32", "int64", 1, 23)
   ))
     return null;
@@ -173,7 +174,8 @@ export class TypedLayout {
         ) => this.#restore(slot).update(vector, gids, rows, count, scalar),
         outputBytes: (from: number, count: number) =>
           this.#ordinary[slot]?.outputBytes(from, count) ??
-          (layoutOf(member.call.type) === "i32" ? 12 : 8) * count + 4 * ((count + 31) >>> 5),
+          (member.offset === 22 ? 18 : layoutOf(member.call.type) === "i32" ? 12 : 8) * count +
+            4 * ((count + 31) >>> 5),
         emit: (from: number, count: number) =>
           this.#ordinary[slot]?.emit(from, count) ?? this.#emit(member, from, count),
         close: () => {
@@ -330,6 +332,8 @@ export class TypedLayout {
     ];
   }
   #emit(m: Member, from: number, count: number): FlatVector {
+    if (m.offset === 22)
+      return emitPackedIntegerAverage(m.call.type, this.#state, STRIDE, m.offset, from, count);
     const layout = layoutOf(m.call.type);
     const values = new Float64Array(count),
       validity = new Uint32Array((count + 31) >>> 5),

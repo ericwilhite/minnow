@@ -5,8 +5,7 @@
  * NUMERIC (mixed scales, every tier, NaN and infinities). PostgreSQL's answer is the law; rows
  * are compared as sets (group order is unspecified).
  *
- * Deliberate, documented differences (DECISIONS.md C11): AVG of integers and floats is float64
- * here, NUMERIC in PostgreSQL; those columns are compared numerically within float rounding.
+ * Integer and NUMERIC averages are compared as exact decimals; float AVG is compared as a float.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -257,7 +256,7 @@ const COLUMN_SQL = ["k", "t", "i", "b", "f", "n", "m", "flag"];
 interface Case {
   readonly sql: string;
   readonly call: AggregateCall;
-  /** How to compare: exact text, or float within rounding (AVG of ints/floats, C11). */
+  /** How to compare: exact text, or float within rounding (AVG of floats). */
   readonly compare: "exact" | "float";
 }
 
@@ -286,7 +285,8 @@ const CASES: readonly Case[] = [
   { sql: "sum(m)", call: call("sum", D, [col(6, D12)]), compare: "exact" },
   { sql: "avg(n)", call: call("avg", D, [col(5, D)]), compare: "exact" },
   { sql: "avg(m)", call: call("avg", D, [col(6, D12)]), compare: "exact" },
-  { sql: "avg(i)", call: call("avg", F64, [col(2, I32)]), compare: "float" },
+  { sql: "avg(i)", call: call("avg", D, [col(2, I32)]), compare: "exact" },
+  { sql: "avg(b)", call: call("avg", D, [col(3, I64)]), compare: "exact" },
   { sql: "avg(f)", call: call("avg", F64, [col(4, F64)]), compare: "float" },
   { sql: "min(n)", call: call("min", D, [col(5, D)]), compare: "exact" },
   { sql: "max(b)", call: call("max", I64, [col(3, I64)]), compare: "exact" },

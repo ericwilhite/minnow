@@ -34,7 +34,7 @@ import { NumericOutOfRangeError } from "./errors.js";
 import { WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { bigintBytes } from "../memory/governor.js";
-import type { DecimalResult } from "./kernels/decimal-div.js";
+import { integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
 import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
@@ -74,6 +74,7 @@ import {
   WindowError,
   DEFAULT_ROW,
   NULL_ROW,
+  SAFE_PREFIX,
   aggregate,
   fillPeers,
   frameBounds,
@@ -1022,8 +1023,10 @@ export class WindowOperator implements Operator {
 
 /** One function's per-batch output buffers. */
 interface Output {
+  /** Four 32-bit limbs a row: an integer AVG's coefficients. `f64` and `big` are views of it. */
+  readonly limbs: Uint32Array<ArrayBuffer>;
   readonly f64: Float64Array;
-  readonly f32: Float32Array;
+  readonly f32: Float32Array<ArrayBuffer>;
   readonly i32: Int32Array;
   readonly big: BigInt64Array;
   readonly validity: Uint32Array;
@@ -1234,23 +1237,27 @@ class Evaluator implements Operator {
     if (this.#changes.value !== null)
       this.#changes.own(this.#changes.value.part, this.#changes.value.peer);
     this.#outputs = new WindowOwner(
-      spec.functions.map((call, f) => ({
-        f64: new Float64Array(BATCH_ROWS),
-        f32: new Float32Array(BATCH_ROWS),
-        i32: new Int32Array(BATCH_ROWS),
-        big: new BigInt64Array(BATCH_ROWS),
-        validity: new Uint32Array(BATCH_ROWS >>> 5),
-        gather:
-          this.#sources[f] === null
-            ? null
-            : new ColumnStore([call.type], this.pool, { varlenBytes: 4096 }),
-        ids: new Int32Array(BATCH_ROWS),
-      })),
+      spec.functions.map((call, f) => {
+        const limbs = new Uint32Array(4 * BATCH_ROWS);
+        return {
+          limbs,
+          f64: new Float64Array(limbs.buffer, 0, BATCH_ROWS),
+          f32: new Float32Array(BATCH_ROWS),
+          i32: new Int32Array(BATCH_ROWS),
+          big: new BigInt64Array(limbs.buffer, 0, BATCH_ROWS),
+          validity: new Uint32Array(BATCH_ROWS >>> 5),
+          gather:
+            this.#sources[f] === null
+              ? null
+              : new ColumnStore([call.type], this.pool, { varlenBytes: 4096 }),
+          ids: new Int32Array(BATCH_ROWS),
+        };
+      }),
       this.charge,
       outputBytes,
     );
-    for (const { f64, f32, i32, big, validity, ids } of this.#outputs.value ?? [])
-      this.#outputs.own(f64, f32, i32, big, validity, ids);
+    for (const { limbs, f32, i32, validity, ids } of this.#outputs.value ?? [])
+      this.#outputs.own(limbs, f32, i32, validity, ids);
   }
 
   checkAborted(): void {
@@ -2083,10 +2090,10 @@ class Evaluator implements Operator {
       slice: this.slice,
       stopped: () => this.context.stopped?.() === true,
       push: (columns, count) => this.#pushDense(columns, count),
-      resultVector: (call, f, values, valid, big, count) => {
+      resultVector: (call, f, values, valid, big, count, divisors) => {
         const output = this.#outputs.value?.[f];
         if (output === undefined) throw new RangeError("No window output");
-        return this.#vectorOf(call, output, values, valid, big, 0, count);
+        return this.#vectorOf(call, output, values, valid, big, 0, count, false, divisors);
       },
     };
     const stream = new PartitionStream(this.spec, host);
@@ -2215,7 +2222,7 @@ class Evaluator implements Operator {
       const a = this.#argColumns.indexOf(call.arg);
       if (
         (call.fn === "sum" || call.fn === "avg") &&
-        (wide[a] || n * (magnitudes[a] ?? 0) > Number.MAX_SAFE_INTEGER)
+        (wide[a] || n * (magnitudes[a] ?? 0) >= SAFE_PREFIX)
       )
         slots += 2 * n + 1;
       else if ((call.fn === "min" || call.fn === "max") && wide[a]) slots += n;
@@ -2325,6 +2332,11 @@ class Evaluator implements Operator {
     return { values, valid, big: null };
   }
 
+  #integerAverage(call: WindowFunctionSpec): boolean {
+    const type = call.arg === null ? undefined : this.spec.types[call.arg];
+    return call.fn === "avg" && type !== undefined && integral(type);
+  }
+
   *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<boolean> {
     const spec = this.spec;
     const peers = scratch.peers;
@@ -2354,6 +2366,10 @@ class Evaluator implements Operator {
         big: null,
         errors: errorFlags.subarray(0, n),
         allValid: false,
+        // Only value functions gather by `targets`; an integer AVG keeps its divisors there.
+        ...(this.#integerAverage(call)
+          ? { counts: (scratch.targets[f] ?? new Int32Array(0)).subarray(0, n) }
+          : {}),
       };
       if (RANKING.has(call.fn)) {
         const amount = this.#amountOf(call, args, scratch, f, n);
@@ -2813,6 +2829,7 @@ class Evaluator implements Operator {
       at,
       count,
       scratch.resultAllValid[f] === true,
+      this.#integerAverage(call) ? (scratch.targets[f] ?? null) : null,
     );
   }
 
@@ -2826,6 +2843,7 @@ class Evaluator implements Operator {
     at: number,
     count: number,
     knownAllValid = false,
+    divisors: Int32Array | Float64Array | null = null,
   ): FlatVector {
     let validity: Uint32Array | null;
     if (knownAllValid) {
@@ -2892,6 +2910,20 @@ class Evaluator implements Operator {
         };
       }
       case "decimal": {
+        if (divisors !== null) {
+          return integerAverages(
+            type,
+            values,
+            big === null ? null : (row) => big[row] ?? 0n,
+            divisors,
+            valid,
+            validity,
+            at,
+            count,
+            output.limbs.subarray(0, 4 * count),
+            new Uint16Array(output.f32.buffer, 0, count),
+          );
+        }
         // An exact sum (scale 0): doubles while safe, else int64, else 128-bit limbs.
         let wide = false;
         let beyond64 = false;

@@ -74,6 +74,7 @@ type DeclaredDatabase = InferKyselyDatabase<typeof declaredSchema>;
 const functionSchema = schema([
   table("events", {
     amount: column.number(),
+    units: column.integer(),
     exact_amount: column.numeric({ precision: 12, scale: 2 }),
     happened_at: column.datetime(),
     calendar_day: column.date(),
@@ -177,7 +178,16 @@ function inferredDecodedResults(driver: MinnowSqlDriver): void {
   expectTypeOf<Awaited<ReturnType<typeof query.execute>>>().toEqualTypeOf<
     Array<{ id: number; amount: number; document: MinnowJsonValue | null }>
   >();
-  void db;
+  const averages = db
+    .selectFrom("decoded_values")
+    .select((builder) => [
+      builder.fn.avg("id").as("integer_average"),
+      builder.fn.avg("amount").as("numeric_average"),
+    ]);
+  expectTypeOf<Awaited<ReturnType<typeof averages.execute>>>().toEqualTypeOf<
+    Array<{ integer_average: number | null; numeric_average: number | null }>
+  >();
+  void averages;
   void query;
 }
 
@@ -285,6 +295,9 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
     .select((builder) => [
       builder.fn.sum("amount").as("sum"),
       builder.fn.avg("amount").as("average"),
+      builder.fn.avg("units").as("unit_average"),
+      builder.fn.agg("avg", ["units"]).as("aggregate_average"),
+      builder.fn.avg(builder.ref("units")).as("untraced_average"),
       builder.fn.min("amount").as("minimum"),
       builder.fn.max("amount").as("maximum"),
       builder.fn.sum("exact_amount").as("exact_sum"),
@@ -315,6 +328,9 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
     Array<{
       sum: number | null;
       average: number | null;
+      unit_average: string | null;
+      aggregate_average: string | null;
+      untraced_average: string | number | null;
       minimum: number | null;
       maximum: number | null;
       exact_sum: string | null;
@@ -836,6 +852,7 @@ describe("schema-derived Kysely types", () => {
       .values([
         {
           amount: 2,
+          units: 1,
           exact_amount: 1.25,
           happened_at: january,
           calendar_day: "2026-01-19",
@@ -844,6 +861,7 @@ describe("schema-derived Kysely types", () => {
         },
         {
           amount: 4,
+          units: 2,
           exact_amount: 2.75,
           happened_at: new Date("2026-02-01T00:00:00.000Z"),
           calendar_day: "2026-02-01",
@@ -858,6 +876,7 @@ describe("schema-derived Kysely types", () => {
       .select((builder) => [
         builder.fn.sum("amount").as("sum"),
         builder.fn.avg("amount").as("average"),
+        builder.fn.avg("units").as("unit_average"),
         builder.fn.min("amount").as("minimum"),
         builder.fn.max("amount").as("maximum"),
         builder.fn.sum("exact_amount").as("exact_sum"),
@@ -871,6 +890,7 @@ describe("schema-derived Kysely types", () => {
       Array<{
         sum: number | null;
         average: number | null;
+        unit_average: string | null;
         minimum: number | null;
         maximum: number | null;
         exact_sum: string | null;
@@ -882,6 +902,7 @@ describe("schema-derived Kysely types", () => {
     expect(await aggregate.executeTakeFirstOrThrow()).toEqual({
       sum: 6,
       average: 3,
+      unit_average: "1.5000000000000000",
       minimum: 2,
       maximum: 4,
       exact_sum: "4.00",
@@ -892,6 +913,7 @@ describe("schema-derived Kysely types", () => {
     expect(await aggregate.where("amount", ">", 100).executeTakeFirstOrThrow()).toEqual({
       sum: null,
       average: null,
+      unit_average: null,
       minimum: null,
       maximum: null,
       exact_sum: null,

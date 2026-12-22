@@ -20,11 +20,7 @@ import type { ReferenceQuery, ReferenceRow } from "./browser-perf-reference-stor
 export const knownReferenceFailures = new Map<
   string,
   { issue: number; fields: readonly string[]; actual: string }
->([
-  ["W50K/scan_proj3_agg", { issue: 105, fields: ["a"], actual: "double precision" }],
-  ["W50K/agg_3dims_20aggs", { issue: 105, fields: ["a_i18"], actual: "double precision" }],
-  ["W50K/agg_numeric_grouped", { issue: 87, fields: ["m7", "x8"], actual: "numeric(12,2)" }],
-]);
+>([["W50K/agg_numeric_grouped", { issue: 87, fields: ["m7", "x8"], actual: "numeric(12,2)" }]]);
 
 export class KnownReferenceFailure extends WrongResult {
   constructor(

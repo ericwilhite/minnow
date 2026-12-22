@@ -28,8 +28,8 @@
  *   22003, row by row as float8pl checks it (a later ±∞ in the same group does not hide it).
  * - MIN / MAX: a tie takes the newer value, as PostgreSQL's transition functions do, so the
  *   result's display (1.5 or 1.50, 0 or −0) matches.
- * - AVG of integers and floats is float64 (DECISIONS.md C11): the exact sum divided by the count.
- *   AVG of NUMERIC is NUMERIC: sum / count with PostgreSQL's division scale (decimal-div.ts).
+ * - AVG of integers and NUMERIC is NUMERIC: exact sum / count with PostgreSQL's division scale.
+ *   AVG of floats is float64.
  */
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
@@ -48,7 +48,7 @@ import {
   type Vector,
 } from "../../vector/vector.js";
 import { CardinalityError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
-import { numericDivide } from "../kernels/decimal-div.js";
+import { integerAverages, numericDivide } from "../kernels/decimal-div.js";
 import {
   SCRATCH,
   addTo,
@@ -61,7 +61,6 @@ import {
   setNumber,
   storeInt64,
   toBigInt,
-  toDouble,
 } from "../kernels/limbs.js";
 import {
   POW10,
@@ -565,9 +564,9 @@ class CountAccumulator implements Accumulator {
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return true;
   }
-  /** Counts as plain numbers (AVG reads them). */
-  count(g: number): number {
-    return this.#counts[g] ?? 0;
+  /** Counts as plain numbers (AVG reads them). Borrowed: a growth replaces the array. */
+  get counts(): Float64Array {
+    return this.#counts;
   }
   outputBytes(_from: number, count: number): number {
     return 8 * count;
@@ -1072,7 +1071,7 @@ class IntegerSumAccumulator implements Accumulator {
   constructor(
     readonly type: PhysicalType,
     charge: ByteCharge,
-    /** AVG: also count, and emit sum / count as float64. */
+    /** AVG: also count, and emit sum / count as NUMERIC. */
     readonly average: boolean,
   ) {
     this.#sums = new ExactSums(charge);
@@ -1165,20 +1164,16 @@ class IntegerSumAccumulator implements Accumulator {
     const validity = validityFrom(sums.has, from, count);
     if (average) {
       if (this.#counts === null) throw new TypeError("AVG from a SUM-only state");
-      const out = new Float64Array(count);
-      for (let k = 0; k < count; k++) {
-        const g = from + k;
-        if (sums.has[g] !== 1) continue;
-        const total = sums.total(g, SCRATCH, 4) ? toDouble(SCRATCH, 4) : Number(sums.big(g));
-        out[k] = total / this.#counts.count(g);
-      }
-      return {
-        form: "flat",
-        type: type,
-        length: count,
+      return integerAverages(
+        type,
+        sums.sums,
+        sums.carried === 0 && sums.wide === null ? null : (g) => sums.big(g),
+        this.#counts.counts,
+        sums.has,
         validity,
-        data: { layout: "f64", values: out },
-      };
+        from,
+        count,
+      );
     }
     // SUM(int2/int4) is int64; SUM(int8) is NUMERIC(·, 0) (exact past 2^63).
     const decimal = type.kind === "decimal";

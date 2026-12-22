@@ -323,6 +323,14 @@ it.each([
       `--out=${scratch}`,
     ];
     try {
+      // The run judges its own entry, so the check does not depend on a defect still being open.
+      const { knownReferenceFailures } = await import("./lib/browser-perf-reference-check.mts");
+      knownReferenceFailures.clear();
+      knownReferenceFailures.set("W50K/scan_proj3_agg", {
+        issue: 105,
+        fields: ["a"],
+        actual: "double precision",
+      });
       await import("./browser-perf.mts");
       expect(readFileSync(path.join(scratch, "lane.log"), "utf8")).toMatch(diagnosis);
       const summary = readFileSync(path.join(scratch, "summary.txt"), "utf8");

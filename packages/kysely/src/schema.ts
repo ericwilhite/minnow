@@ -111,9 +111,11 @@ export type MinnowColumnType<
   TUpdate,
   TOperand,
   TDecoding extends MinnowResultDecoding | undefined = undefined,
+  TInteger = boolean,
 > = ColumnType<TSelect, TInsert, TUpdate> & {
   readonly __minnow_operand__: TOperand;
   readonly __minnow_result_decoding__?: TDecoding;
+  readonly __minnow_integer__?: TInteger;
 };
 
 export type MinnowOperandType<DB, TB extends keyof DB, RE extends StringReference<DB, TB>> =
@@ -175,6 +177,49 @@ type NonNullReferenceValue<DB, TB extends keyof DB, RE> = Exclude<
   null
 >;
 
+/**
+ * Whether a numeric argument is an integer. Integer and floating-point columns both select as
+ * `number`, so only a schema-derived column can say; an expression or a hand-written column
+ * answers `boolean`.
+ */
+type MinnowIntegerArgument<DB, TB extends keyof DB, RE> =
+  RE extends StringReference<DB, TB>
+    ? ExtractTypeFromStringReference<DB, TB, RE> extends {
+        readonly __minnow_operand__: unknown;
+        readonly __minnow_integer__?: infer TInteger;
+      }
+      ? [TInteger] extends [true | undefined]
+        ? true
+        : false
+      : boolean
+    : boolean;
+
+/** SUM keeps integers and floats in their own family; SUM over NUMERIC is NUMERIC. */
+type MinnowSumOutput<DB, TValue> = [TValue] extends [never]
+  ? MinnowExactNumericOutput<DB> | number | bigint
+  : TValue extends number
+    ? number
+    : TValue extends bigint
+      ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+        ? number
+        : bigint
+      : TValue extends string
+        ? string
+        : MinnowExactNumericOutput<DB> | number | bigint;
+
+/** AVG is NUMERIC over SMALLINT, INTEGER, BIGINT and NUMERIC, and a float over a float. */
+type MinnowAverageOutput<DB, TB extends keyof DB, RE, TValue> = [TValue] extends [never]
+  ? MinnowExactNumericOutput<DB> | number
+  : TValue extends number
+    ? MinnowIntegerArgument<DB, TB, RE> extends infer TInteger
+      ? TInteger extends true
+        ? MinnowExactNumericOutput<DB>
+        : number
+      : never
+    : TValue extends bigint | string
+      ? MinnowExactNumericOutput<DB>
+      : MinnowExactNumericOutput<DB> | number;
+
 type MinnowNumericAggregateOutput<
   DB,
   TB extends keyof DB,
@@ -183,27 +228,9 @@ type MinnowNumericAggregateOutput<
   TKind extends "sum" | "avg",
 > =
   HasMinnowColumns<DB> extends true
-    ? | ([NonNullReferenceValue<DB, TB, RE>] extends [never]
-          ? TKind extends "sum"
-            ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-              ? number
-              : number | string | bigint
-            : number | string
-          : NonNullReferenceValue<DB, TB, RE> extends number
-            ? number
-            : NonNullReferenceValue<DB, TB, RE> extends bigint
-              ? TKind extends "avg"
-                ? number
-                : DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-                  ? number
-                  : bigint
-              : NonNullReferenceValue<DB, TB, RE> extends string
-                ? string
-                : TKind extends "sum"
-                  ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-                    ? number
-                    : number | string | bigint
-                  : number | string)
+    ? | (TKind extends "sum"
+          ? MinnowSumOutput<DB, NonNullReferenceValue<DB, TB, RE>>
+          : MinnowAverageOutput<DB, TB, RE, NonNullReferenceValue<DB, TB, RE>>)
       | null
     : TPortable;
 
@@ -508,7 +535,8 @@ export type InferKyselyTable<
     InsertValue<TTable["columns"][K]>,
     UpdateValue<TTable["columns"][K]>,
     UpdateValue<TTable["columns"][K]>,
-    TDecoding
+    TDecoding,
+    TTable["columns"][K]["integer"]
   >;
 }>;
 
@@ -522,7 +550,8 @@ export type InferKyselyView<
     never,
     never,
     UpdateValue<TView["columns"][K]>,
-    TDecoding
+    TDecoding,
+    TView["columns"][K]["integer"]
   >;
 }>;
 

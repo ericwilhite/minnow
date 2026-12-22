@@ -44,6 +44,13 @@ for the semver and stored-format compatibility policy.
   migration planner functions it used to export. The `@minnowdb/core/worker/*` entries no longer
   export page helpers such as `deleteDatabase` and `listDatabases`; import them from
   `@minnowdb/core/storage/*`.
+- **`AVG` over integers is `NUMERIC` (`@minnowdb/core`, `@minnowdb/kysely`).** `AVG` over a
+  `SMALLINT`, `INTEGER`, or `BIGINT` column now returns an exact `NUMERIC`, as PostgreSQL does, so
+  JavaScript gets the string `"2.5000000000000000"` where it got the number `2.5`. This also applies
+  to `AVG(...) OVER (...)`. Before, averages of large integers were rounded. If your code does
+  arithmetic on the result, cast it with `AVG(quantity)::DOUBLE PRECISION`, or use
+  `resultDecoding: { numeric: "number" }` in Kysely. `fn.avg()` in Kysely has the new type. `AVG` over
+  `REAL` and `DOUBLE PRECISION` columns, including `column.number()`, still returns a number.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
@@ -143,6 +150,8 @@ for the semver and stored-format compatibility policy.
   - `VARIANCE`, `STDDEV`, and their `_SAMP` and `_POP` forms match PostgreSQL. A group with a single
     value gives `NULL` for the sample forms, large integers no longer overflow, and equal floating
     point values give `0`; before, each of these could fail the query.
+  - `SUM` over `BIGINT` with a moving window frame no longer loses a unit when the running total is
+    close to 9,007,199,254,740,991.
   - `SELECT *` over a `NATURAL JOIN` lists the shared columns in the first table's order, so
     `INSERT INTO ... SELECT *` stores each value in the right column.
   - Extremely deep or large SQL is refused with an error instead of exhausting the engine.

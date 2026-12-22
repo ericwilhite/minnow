@@ -182,9 +182,10 @@ describe("kysely P1 audit regressions", () => {
         .select((eb) => [eb.fn.sum("big").as("total"), eb.fn.avg("big").as("average")]);
       const rawRows = await rawQuery.execute();
       expectTypeOf(rawRows).toEqualTypeOf<
-        Array<{ total: bigint | null; average: number | null }>
+        Array<{ total: bigint | null; average: string | null }>
       >();
-      expect(rawRows).toEqual([{ total: 300n, average: 150 }]);
+      // PostgreSQL's AVG over BIGINT is NUMERIC, at its division scale.
+      expect(rawRows).toEqual([{ total: 300n, average: "150.0000000000000000" }]);
 
       const numQuery = numDb
         .selectFrom("metrics")

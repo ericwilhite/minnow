@@ -21,7 +21,6 @@ import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/mo
 import {
   decorrelatedOriginOf,
   isAggregateCall,
-  isC11NumericCast,
   isUnaryMinus,
   isUnboundedVarcharNode,
 } from "../../engine/query.js";
@@ -36,7 +35,6 @@ import {
   commonType,
   comparisonType,
   listCommonType,
-  markC11LoweredCast,
   nameOf,
   operandName,
   rememberOrderCastTag,
@@ -1325,9 +1323,6 @@ function lowerCall(
         input.expr.type.fixed !== true &&
         (input.varchar === true || input.expr.type.maxLength !== undefined);
       const result = coerce(input, type, "explicit", state.parameters);
-      if (isC11NumericCast(target) && result.expr.op === "cast") {
-        markC11LoweredCast(result.expr);
-      }
       if (targetIsVarchar) {
         if (type.maxLength === undefined) {
           if (inputIsVarchar && input.expr.type.maxLength === undefined) {

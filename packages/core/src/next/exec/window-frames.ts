@@ -283,6 +283,9 @@ export interface NumberArg {
 export interface NumberResult {
   readonly values: Float64Array;
   readonly valid: Uint8Array;
+  /** Integer AVG: each row's divisor. `values` / `big` then hold the exact sum; the operator
+   * divides as it emits a batch, so no partition-sized array of quotients exists. */
+  readonly counts?: Int32Array;
   /** Optional per-output transition errors, surfaced by the operator at delivery. */
   readonly errors?: Uint8Array;
   big: bigint[] | null;
@@ -338,9 +341,13 @@ export function membersOf(
 
 export type AggregateKind = "count_star" | "count" | "sum" | "avg" | "min" | "max";
 
+/** Past this total a difference of two safe prefix sums need not be a safe integer itself. */
+export const SAFE_PREFIX = 2 ** 52;
+
 /**
  * An aggregate over each row's frame. `exact`: integer arguments (prefix sums are exact);
- * otherwise floats, added in frame order. `out.big` is set for exact sums past 2^53.
+ * otherwise floats, added in frame order. `out.big` is set for exact sums past `SAFE_PREFIX`.
+ * An exact AVG leaves its sum in `values` / `big` and its divisor in `counts`.
  */
 export function* aggregate(
   kind: AggregateKind,
@@ -391,7 +398,7 @@ export function* aggregate(
       for (let i = 0; i < n; i++) {
         if (valid[i] === 1) sum += values[i] ?? 0;
         prefix[i + 1] = sum;
-        if (!Number.isSafeInteger(sum)) unsafe = true;
+        if (sum >= SAFE_PREFIX || sum <= -SAFE_PREFIX) unsafe = true;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
       if (unsafe) {
@@ -406,6 +413,8 @@ export function* aggregate(
     }
   }
   if (bigPrefix !== null) out.big = new Array<bigint>(n);
+  const divisors = kind === "avg" ? out.counts : undefined;
+  if (kind === "avg" && divisors === undefined) throw new TypeError("AVG without divisors");
   if (exclude === "no-others" && bigPrefix === null && kind !== "min" && kind !== "max") {
     // The common case: one member range per row, [start, end] (empty when end < start).
     for (let i = 0; i < n; i++) {
@@ -420,8 +429,8 @@ export function* aggregate(
         out.values[i] = 0;
         out.valid[i] = 0;
       } else {
-        const sum = prefix !== null ? (prefix[e + 1] ?? 0) - (prefix[s] ?? 0) : 0;
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = prefix !== null ? (prefix[e + 1] ?? 0) - (prefix[s] ?? 0) : 0;
+        if (divisors !== undefined) divisors[i] = count;
         out.valid[i] = 1;
       }
       if ((i & 1023) === 1023 && slice.due()) yield;
@@ -453,15 +462,16 @@ export function* aggregate(
           sum +=
             (bigPrefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0n) -
             (bigPrefix[ranges[2 * r] ?? 0] ?? 0n);
-        if (kind === "sum") out.big[i] = sum;
-        out.values[i] = kind === "avg" ? Number(sum) / count : Number(sum);
+        out.big[i] = sum;
+        out.values[i] = Number(sum);
       } else {
         let sum = 0;
         if (prefix !== null)
           for (let r = 0; r < k; r++)
             sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
       }
+      if (divisors !== undefined) divisors[i] = count;
       out.valid[i] = 1;
     } else {
       // MIN / MAX (NaN is above every number).

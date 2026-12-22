@@ -48,6 +48,8 @@ const kysely = createKysely({
 
 - `INTEGER` / `SMALLINT` / `REAL` / `DOUBLE PRECISION` → `number`
 - `BIGINT` → `bigint` (`COUNT(*)` → `number`)
+- `NUMERIC` → `string`, or `number` with `resultDecoding: { numeric: "number" }`. `fn.avg()` over an
+  integer or `NUMERIC` column is `NUMERIC`, as in PostgreSQL; over a float column it is a `number`
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` → `string` (ISO 8601; `Date` is accepted on write/parameter input)
 - `BYTEA` → `Uint8Array`
 - `T[]` → JavaScript arrays

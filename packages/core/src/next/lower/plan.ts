@@ -11,8 +11,6 @@ import { columnsRead } from "../ir/columns-read.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import {
-  isC11LoweredCast,
-  markC11LoweredCast,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
@@ -423,7 +421,6 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
     if (tag !== undefined) rememberOrderCastTag(sOut, tag.tag, nextTagInner);
     if (unf !== sOrig) rememberUnfoldedExpr(sOut, nextUnf);
     if (nextOrig !== undefined) rememberOrderOrigin(sOut, nextOrig);
-    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
     return out;
   }
   return changed ? out : value;
@@ -447,7 +444,6 @@ export function mapColumns(expr: ScalarExpr, f: (index: number) => number): Scal
   }
   if (unf !== expr) rememberUnfoldedExpr(result, mapColumns(unf, f));
   if (mappedOrig !== undefined) rememberOrderOrigin(result, mappedOrig);
-  if (isC11LoweredCast(expr)) markC11LoweredCast(result);
   return result;
 }
 
