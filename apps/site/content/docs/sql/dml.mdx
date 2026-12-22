@@ -96,6 +96,8 @@ WHEN NOT MATCHED THEN INSERT (product_id, sku, name, category, unit_price)
   VALUES (s.product_id, s.sku, s.name, s.category, s.unit_price)
 ```
 
+The source is a table, a view, or a query. Name its columns after the alias when it is a list of rows, as in `USING (VALUES ('TEA-1', 4.5)) AS s(sku, unit_price)`.
+
 ```sql
 TRUNCATE TABLE staged_products
 ```

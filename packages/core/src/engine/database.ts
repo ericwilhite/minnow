@@ -29873,13 +29873,15 @@ function mergeSourceKeyExpression(
 
 /** The SELECT that materializes a MERGE's source rows under its correlation name. */
 function mergeSourceSql(statement: Extract<CompiledStatement, { kind: "merge" }>): string {
-  const alias = quoteSqlIdentifier(statement.source.alias);
+  const columns = statement.source.columnAliases?.map(quoteSqlIdentifier).join(", ");
+  const alias =
+    quoteSqlIdentifier(statement.source.alias) + (columns === undefined ? "" : `(${columns})`);
   if (statement.source.table !== undefined) {
     return `SELECT * FROM ${quoteSqlIdentifier(statement.source.table)} AS ${alias}`;
   }
   const query = statement.source.sql;
   if (query === undefined) throw new TypeError("A MERGE source needs a table or a query");
-  return `SELECT * FROM (${query}) AS ${alias}`;
+  return `SELECT * FROM (${query}\n) AS ${alias}`;
 }
 
 /** True when a compiled block groups rows, either explicitly or through select aggregates. */

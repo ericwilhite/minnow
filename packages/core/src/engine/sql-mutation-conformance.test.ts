@@ -406,11 +406,16 @@ const stepTemplates: StepTemplate[] = [
     const source =
       `SELECT ${String(existing)} AS id, ${String(amount)} AS amount ` +
       `UNION ALL SELECT ${String(fresh)} AS id, ${String(amount)} AS amount`;
+    // The same rows as a VALUES list, whose columns only the alias names.
+    const using =
+      fresh % 2 === 0
+        ? `(${source}) s`
+        : `(VALUES (${String(existing)}, ${String(amount)}), (${String(fresh)}, ${String(amount)})) AS s(id, amount)`;
     return {
       kind: "pair",
       minnow: {
         sql:
-          `MERGE INTO items t USING (${source}) s ON t.id = s.id ` +
+          `MERGE INTO items t USING ${using} ON t.id = s.id ` +
           `WHEN MATCHED THEN UPDATE SET amount = s.amount, label = '${label}' ` +
           `WHEN NOT MATCHED THEN INSERT (id, region, amount, active, label) ` +
           `VALUES (s.id, 'west', s.amount, TRUE, '${label}')`,

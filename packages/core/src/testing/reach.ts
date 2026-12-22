@@ -5233,6 +5233,19 @@ export const ARRAY_CAST_REACH = [
   "refused",
 ] as const;
 
+export const MERGE_SOURCES = ["VALUES", "query", "table", "view"] as const;
+/** What a MERGE reads from, with its columns renamed by the alias and not, by what it does. */
+export const MERGE_SOURCE_REACH = [
+  ...MERGE_SOURCES.flatMap((source) =>
+    (["named", "renamed"] as const).map((columns) => `${source}, ${columns}` as const),
+  ),
+  "update",
+  "delete",
+  "insert",
+  "nothing",
+  "21000",
+] as const;
+
 export const INTEGER_QUOTIENT_REACH = [
   "power-of-10000 divisor",
   "wide signed numerator",

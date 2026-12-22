@@ -10,6 +10,7 @@
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
 import { mint } from "../../engine/minted-names.js";
+import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
@@ -980,33 +981,26 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
  */
 export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite {
   const table = targetTable(statement.table, builder);
+  const { alias, table: name, sql, columnAliases } = statement.source;
+  const plain = columnAliases === undefined;
+  const named = quoteSqlIdentifier(name ?? "");
   const source: TableSource =
-    statement.source.sql !== undefined
-      ? {
+    plain && name !== undefined && builder.catalog.tableByName(name) !== undefined
+      ? { table: name, alias }
+      : {
           table: mint("merge source"),
-          alias: statement.source.alias,
+          alias,
           derived: prepareQuery(
-            parseQuery(statement.source.sql, { nested: true }),
+            parseQuery(
+              plain
+                ? (sql ?? `SELECT * FROM ${named}`)
+                : `SELECT * FROM ${sql === undefined ? named : `(${sql}\n)`} AS ${quoteSqlIdentifier(alias)}(${columnAliases.map(quoteSqlIdentifier).join(", ")})`,
+              { nested: true },
+            ),
             builder.catalog,
             { nested: true },
           ),
-        }
-      : builder.catalog.tableByName(statement.source.table ?? "") !== undefined
-        ? { table: statement.source.table ?? "", alias: statement.source.alias }
-        : {
-            table: mint("merge source"),
-            alias: statement.source.alias,
-            derived: prepareQuery(
-              parseQuery(
-                `SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`,
-                {
-                  nested: true,
-                },
-              ),
-              builder.catalog,
-              { nested: true },
-            ),
-          };
+        };
   const targetJoin: JoinPlan = {
     table: table.name,
     alias: statement.alias,

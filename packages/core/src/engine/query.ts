@@ -2272,9 +2272,10 @@ export type CompiledStatement =
       /**
        * The source: a table or view by name, or a parenthesized query kept as its own text —
        * the statement re-reads it through the ordinary query pipeline, so a source query sees
-       * views, CTEs, and joins exactly as it would on its own.
+       * views, CTEs, and joins exactly as it would on its own. `columnAliases` renames its
+       * columns, as in `USING (VALUES (1, 2)) AS s(a, b)`.
        */
-      source: { alias: string; table?: string; sql?: string };
+      source: { alias: string; table?: string; sql?: string; columnAliases?: string[] };
       /**
        * The match condition. The engine requires it to equate the target's unique key with a
        * source expression, which is also what makes each source row match at most one target
@@ -13048,7 +13049,7 @@ class Parser {
     const table = this.#identifier();
     const alias = this.#sourceAlias() ?? table;
     this.#keyword("USING");
-    let source: { alias: string; table?: string; sql?: string };
+    let source: Extract<CompiledStatement, { kind: "merge" }>["source"];
     if (this.#peek().text === "(") {
       const open = this.#peek();
       this.#expectPunctuation("(");
@@ -13068,6 +13069,7 @@ class Parser {
       const name = this.#identifier();
       source = { alias: this.#sourceAlias() ?? name, table: name };
     }
+    if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
     if (source.alias === alias) throw new TypeError("MERGE source and target need distinct names");
     this.#keyword("ON");
     const on = this.#expression();
@@ -14434,19 +14436,18 @@ class Parser {
 
   /** Renames a derived table's output columns from an AS alias(name, ...) list. */
   #applyColumnAliases(derived: CompiledQuery): void {
-    const names: string[] = [];
-    for (;;) {
-      names.push(this.#identifier());
-      if (!this.#punctuation(",")) break;
-    }
-    this.#expectPunctuation(")");
-    renameBlockOutputs(derived, names, "derived table");
+    renameBlockOutputs(derived, this.#columnAliases(), "derived table");
   }
 
   /** The column list of `USING (a, b)`. */
   #usingColumns(): string[] {
     this.#keyword("USING");
     this.#expectPunctuation("(");
+    return this.#columnAliases();
+  }
+
+  /** `a, b)`: a list of column names whose opening parenthesis is already read. */
+  #columnAliases(): string[] {
     const names: string[] = [];
     for (;;) {
       names.push(this.#identifier());
@@ -14670,12 +14671,7 @@ class Parser {
       // E051-09: `FROM t AS y(a, b)` renames the table's columns positionally. The names are
       // kept on the source because the table's own column order is only known at execution.
       this.#expectPunctuation("(");
-      const columnAliases: string[] = [];
-      for (;;) {
-        columnAliases.push(this.#identifier());
-        if (!this.#punctuation(",")) break;
-      }
-      this.#expectPunctuation(")");
+      const columnAliases = this.#columnAliases();
       const aliasedSource: TableSource = { table, alias, columnAliases };
       if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
       return aliasedSource;

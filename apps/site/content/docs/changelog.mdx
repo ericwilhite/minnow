@@ -153,6 +153,8 @@ for the semver and stored-format compatibility policy.
     are close together but far from zero, such as 1000000001 and 1000000002, no longer lose their
     spread to rounding, integer and `NUMERIC` results have PostgreSQL's display scale, and the
     functions accept `DISTINCT`, `FILTER`, and `OVER`.
+  - A `MERGE` source can rename its columns: `USING (VALUES (1, 2)) AS s(a, b)`. This also works for a
+    query, a table, and a view.
   - A cast can name an array type: `ARRAY[]::INT[]`, `'{1,2}'::INT[]`, or
     `CAST(ARRAY['1', '2'] AS INT[])`, also inside `= ANY(...)` and `UNNEST(...)`. A placeholder
     takes one too: `= ANY($1::INT[])` no longer fails with "requires array on right side". Casting an
