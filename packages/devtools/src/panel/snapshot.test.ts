@@ -60,9 +60,12 @@ describe("describeExport", () => {
     );
   });
 
-  it("does not divide by a total it does not have yet", () => {
+  it("counts bytes while the total is unknown, as a 1.0 export streams", () => {
     expect(describeExport({ phase: "transfer", transferredBytes: 0, totalBytes: 0 })).toBe(
-      "copying 0%",
+      "copying 0 B",
+    );
+    expect(describeExport({ phase: "transfer", transferredBytes: 3 << 20, totalBytes: 0 })).toBe(
+      "copying 3.0 MB",
     );
   });
 });
@@ -74,6 +77,42 @@ describe("describeLoad", () => {
     expect(describeLoad({ phase: "done", writtenBytes: 4096, totalBytes: 4096 })).toBe(
       "wrote 4.0 KB",
     );
+  });
+});
+
+describe("progress of a real 1.0 snapshot", () => {
+  it("moves while an export and a restore run", async () => {
+    const source = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const copy = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      // Random bytes as text do not compress away, so the file spans several 1 MiB chunks.
+      await source.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+      const body = (): string =>
+        Array.from(crypto.getRandomValues(new Uint8Array(48 << 10)), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+      for (let id = 0; id < 96; id += 1) {
+        await source.execute("INSERT INTO notes VALUES ($1, $2)", [id, body()]);
+      }
+      const copying: string[] = [];
+      const bytes = await source.exportSnapshot({
+        onProgress: (progress) => {
+          if (progress.phase === "transfer") copying.push(describeExport(progress));
+        },
+      });
+      expect(new Set(copying).size).toBeGreaterThan(2);
+
+      const writing: string[] = [];
+      await copy.importSnapshot(bytes, {
+        onProgress: (progress) => {
+          if (progress.phase === "blocks") writing.push(describeLoad(progress));
+        },
+      });
+      expect(new Set(writing).size).toBeGreaterThan(2);
+    } finally {
+      await source.close();
+      await copy.close();
+    }
   });
 });
 

@@ -24,8 +24,9 @@ import type { SnapshotTarget } from "../target.js";
 /** Snapshot files carry their own magic number; the extension is only for the file picker. */
 const SNAPSHOT_EXTENSION = ".minnow";
 
-function percent(done: number, total: number): string {
-  if (total <= 0) return "0%";
+/** A fraction of a known total. A 1.0 snapshot streams, so its total stays 0 until it is done. */
+function transferred(done: number, total: number): string {
+  if (total <= 0) return formatBytes(done);
   return `${String(Math.min(100, Math.round((done / total) * 100)))}%`;
 }
 
@@ -47,7 +48,7 @@ export function snapshotFileName(
 export function describeExport(progress: SnapshotExportProgress): string {
   if (progress.phase === "reading") return "reading the database…";
   if (progress.phase === "transfer") {
-    return `copying ${percent(progress.transferredBytes, progress.totalBytes)}`;
+    return `copying ${transferred(progress.transferredBytes, progress.totalBytes)}`;
   }
   return `read ${formatBytes(progress.totalBytes)}`;
 }
@@ -55,7 +56,7 @@ export function describeExport(progress: SnapshotExportProgress): string {
 /** And while a restore runs. */
 export function describeLoad(progress: SnapshotLoadProgress): string {
   if (progress.phase === "blocks") {
-    return `writing ${percent(progress.writtenBytes, progress.totalBytes)}`;
+    return `writing ${transferred(progress.writtenBytes, progress.totalBytes)}`;
   }
   if (progress.phase === "catalog") return "writing the catalog…";
   return `wrote ${formatBytes(progress.totalBytes)}`;
