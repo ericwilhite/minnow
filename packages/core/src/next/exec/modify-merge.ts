@@ -6,10 +6,11 @@ import type { Statement } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch, Vector } from "../vector/vector.js";
+import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
 import {
   compileExpr,
+  countSequenceCalls,
   DeferredInitPlanError,
   PendingSequenceError,
   type CompileContext,
@@ -41,6 +42,16 @@ export interface MergeTriggerHooks {
   ): Promise<void>;
   flushAfter(): Promise<void>;
   close(): void;
+}
+
+const selectionOf = (rows: readonly number[]): Selection => ({
+  rows: Uint16Array.from(rows),
+  count: rows.length,
+});
+
+function need<T>(value: T | null | undefined): T {
+  if (value == null) throw new TypeError("Missing MERGE state");
+  return value;
 }
 
 const mergeHooks = new WeakMap<Statement, MergeTriggerHooks>();
@@ -132,6 +143,8 @@ export class MergeWriter implements Operator {
   readonly #columnIds: readonly number[];
   readonly #columnPositions = new Map<number, number>();
   readonly #hooks: MergeTriggerHooks | undefined;
+  /** Whether a batch's rows may be written together (`#writeTogether`). */
+  readonly #together: boolean;
   #pending: Promise<void> = Promise.resolve();
 
   constructor(
@@ -164,6 +177,18 @@ export class MergeWriter implements Operator {
       ...context,
       sequenceAttempt: this.#sequenceAttempt,
     });
+    const expressions = rel.merge.actions.flatMap((entry) => [
+      ...(entry.condition === null ? [] : [entry.condition]),
+      ...(entry.action.kind === "update" || entry.action.kind === "insert"
+        ? entry.action.values
+        : []),
+    ]);
+    this.#together =
+      this.#hooks === undefined &&
+      rel.deferGenerated !== true &&
+      countSequenceCalls(expressions) === 0 &&
+      !statement.catalog.fts.some((index) => index.tableId === table.id) &&
+      !table.columns.some((column) => column.allowedValues !== undefined);
     for (const [index, action] of this.#kernels.actions.entries()) {
       if (action.kind === "update") {
         this.#updates.set(
@@ -293,7 +318,138 @@ export class MergeWriter implements Operator {
     if (idle > 0) this.grant.release(idle);
   }
 
+  /**
+   * A batch's rows written together: each clause takes its rows of those no clause before it took,
+   * every value of every clause is computed and checked, and only then is each clause's batch
+   * written. Answers false, with nothing written, where the rows must go one at a time: one of
+   * them is refused (the first in row order must be the one reported, whatever its clause), an
+   * expression lacks memory or waits for a subquery. Rows with a trigger, a full-text index, a
+   * generated column or a sequence always go one at a time (`#together`).
+   *
+   * What is left to fail in the writes fails as it does row by row: a target matched twice is
+   * refused as its second row is written, and unique and foreign keys are checked at the
+   * statement's end.
+   */
+  async #writeTogether(batch: Batch): Promise<boolean> {
+    const spec = this.rel.merge;
+    const locators = batch.columns[spec?.sourceColumns ?? -1];
+    if (spec === undefined || locators?.form !== "flat" || locators.data.layout !== "f64")
+      return false;
+    const { actions } = this.#kernels;
+    const writes: Array<{
+      readonly action: number;
+      readonly rows: Selection;
+      readonly columns: readonly Vector[];
+    }> = [];
+    try {
+      const count = batch.selection?.count ?? batch.length;
+      const sides: Record<"matched" | "notMatched", number[]> = { matched: [], notMatched: [] };
+      for (let k = 0; k < count; k++) {
+        const row = batch.selection?.rows[k] ?? k;
+        sides[isValidSlot(locators, row) ? "matched" : "notMatched"].push(row);
+      }
+      for (const [index, action] of actions.entries()) {
+        const left = sides[action.when];
+        if (left.length === 0) continue;
+        let taken = left;
+        if (action.condition !== null) {
+          taken = [];
+          const holds = action.condition.evaluate(batch, selectionOf(left));
+          const { data } = flatOf(holds);
+          if (data.layout !== "bool") return false;
+          const rest: number[] = [];
+          for (const row of left)
+            (isValidSlot(holds, row) && data.values[slotIndex(holds, row)] === 1
+              ? taken
+              : rest
+            ).push(row);
+          sides[action.when] = rest;
+        } else sides[action.when] = [];
+        if (taken.length === 0 || action.kind === "nothing") continue;
+        const rows = selectionOf(taken);
+        if (action.kind === "delete") {
+          writes.push({ action: index, rows, columns: [locators] });
+          continue;
+        }
+        const values: Vector[] = [...batch.columns, ...action.values.map(() => locators)];
+        const input: Batch = { length: batch.length, selection: rows, columns: values };
+        for (const [j, kernel] of action.values.entries())
+          values[batch.columns.length + j] = kernel.evaluate(input, rows);
+        const computed = values.slice(batch.columns.length);
+        let next = computed;
+        if (action.kind === "update") {
+          const first = spec.sourceColumns + 1;
+          next = batch.columns.slice(first, first + this.table.columns.length);
+          for (const [j, columnId] of action.assigned.entries()) {
+            const at = this.#columnPositions.get(columnId);
+            const value = computed[j];
+            if (at === undefined || value === undefined) return false;
+            next[at] = value;
+          }
+        }
+        for (const [c, column] of this.table.columns.entries()) {
+          const value = next[c];
+          if (value === undefined) return false;
+          if (!column.nullable && taken.some((row) => !isValidSlot(value, row))) return false;
+        }
+        if (this.scope)
+          await this.scope.prepare(
+            this.table.id,
+            { length: batch.length, selection: rows, columns: next },
+            false,
+            this.pool,
+            this.grant,
+            this.signal,
+          );
+        writes.push({
+          action: index,
+          rows,
+          columns: action.kind === "insert" ? next : [locators, ...computed],
+        });
+      }
+    } catch {
+      // Whatever it is, the rows say it again one at a time, in their order.
+      this.signal.throwIfAborted();
+      return false;
+    }
+    writes.sort((a, b) => (a.rows.rows[0] ?? 0) - (b.rows.rows[0] ?? 0));
+    for (const { action, rows, columns } of writes) {
+      const { kind } = need(actions[action]);
+      this.#releaseIdle();
+      const input: Batch = { length: batch.length, selection: rows, columns };
+      const write = (): Promise<number> =>
+        Promise.resolve(
+          kind === "delete"
+            ? this.#delete.delete(input, null)
+            : kind === "update"
+              ? need(this.#updates.get(action)).update(input, null)
+              : this.#insert.insert(input, null),
+        );
+      const written =
+        this.scope && kind !== "delete"
+          ? await this.scope.withPrevalidated(this.table.id, write)
+          : await write();
+      this.counts[kind === "delete" ? "deleted" : kind === "update" ? "updated" : "inserted"] +=
+        written;
+    }
+    return true;
+  }
+
   async #write(batch: Batch): Promise<void> {
+    if (this.#together && (batch.selection?.count ?? batch.length) > 1) {
+      try {
+        if (await this.#writeTogether(batch)) return;
+      } finally {
+        this.context.arena.retireVarlen();
+        this.scope?.retire(this.table.id);
+      }
+    }
+    await this.#writeEach(batch);
+  }
+
+  /** One row at a time: a clause's triggers fire between rows, and the first refusal in row order
+   * is the one reported. */
+  async #writeEach(batch: Batch): Promise<void> {
     const spec = this.rel.merge;
     if (!spec) throw new TypeError("Missing MERGE specification");
     const n = this.table.columns.length;

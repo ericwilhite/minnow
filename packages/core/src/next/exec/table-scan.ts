@@ -1081,7 +1081,9 @@ export class TableScan implements BatchSource {
       }
       // An empty memory tail cannot decode anything. Do not allocate full chunk staging
       // just to discover its end, especially after a stored scan or for a wide empty table.
-      if (segment.kind === "memory" && segment.rowCount === 0) {
+      // Nor can a group whose every row was deleted (an UPDATE or DELETE of all of them, until
+      // the group is dropped): its marks are counted, not walked an interval at a time.
+      if (segment.kind === "memory" ? segment.rowCount === 0 : segment.liveRowCount === 0) {
         this.#segment += 1;
         yield* this.#pace();
         continue;

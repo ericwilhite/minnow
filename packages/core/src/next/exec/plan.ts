@@ -30,7 +30,7 @@ import {
   mergeWorkspace,
   mergeHooksFor,
 } from "./modify-merge.js";
-import { runTruncate } from "./modify-truncate.js";
+import { clearTable, runTruncate } from "./modify-truncate.js";
 import {
   ReturningWriter,
   returningShape,
@@ -674,6 +674,21 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
   if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
+}
+
+/**
+ * Whether `rel`'s rows reach an UPDATE or DELETE through filters and projections only, with
+ * nothing on the way (or in RETURNING) that shows their order: they may come in physical order.
+ */
+function physicalOrder(root: Rel, rel: Rel): boolean {
+  if (root.op !== "modify" || root.returning !== null) return false;
+  if (root.kind !== "update" && root.kind !== "delete") return false;
+  let input = root.input;
+  while (input !== rel) {
+    if (input.op !== "filter" && input.op !== "project") return false;
+    input = input.input;
+  }
+  return !relContainsVolatile(root.input);
 }
 
 function retryInitPlan(
@@ -1969,6 +1984,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         const child = prepare(rel.input);
         if (inputOnly && rel === plan.root) return child;
+        // A DELETE of every row drops the storage where nothing needs its rows (`clearTable`).
+        const orClear = (visit: Recipe): Recipe =>
+          rel.everyRow !== true
+            ? visit
+            : (runtime, downstream, stops) =>
+                then(clearTable(runtime, rel), (rows) => {
+                  if (rows === null) return visit(runtime, downstream, stops);
+                  runtime.counts.deleted += rows;
+                  return downstream.finish();
+                });
         if (
           rel.returning !== null ||
           rel.kind === "upsert" ||
@@ -2035,7 +2060,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             2 * (variableColumns(types(rel)) + variableColumns(types(rel.input))),
           );
           fixed(rel, (_cap, runtime) => minimum(runtime));
-          return (runtime, _downstream, stops) => {
+          return orClear((runtime, _downstream, stops) => {
             requireModifyRuntime(runtime, rel);
             if (rel.kind === "upsert") {
               const table = runtime.request.statement?.catalog.table(rel.tableId);
@@ -2227,9 +2252,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 return child(runtime, input, stops);
               },
             );
-          };
+          });
         }
-        return (runtime, downstream, stops) => {
+        return orClear((runtime, downstream, stops) => {
           requireModifyRuntime(runtime, rel);
           const statement = runtime.request.statement;
           if (statement === null) throw new TypeError("modify requires a statement");
@@ -2286,7 +2311,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (!spool) throw new TypeError("Missing modification input spool");
           if (spool === sink) runtime.dispose(() => pending?.catch(() => undefined));
           return child(runtime, spool, stops);
-        };
+        });
       }
       case "keyLookup":
       case "indexRange": {
@@ -2425,6 +2450,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // One complete-key probe is already in row-id/locator order, including
         // non-unique matches. Multiple probes, dynamic array probes, and composite-key
         // prefixes still need the bounded merge/dedup sort before a modification consumes them.
+        const physical = physicalOrder(plan.root, rel);
         const needsSort = (runtime: QueryRuntime) => {
           if (rel.op !== "keyLookup") return false;
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
@@ -2461,6 +2487,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               : indexFetchTarget(runtime.sizingBytes),
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
+            physical && rowsNeeded === undefined,
           );
         };
       }

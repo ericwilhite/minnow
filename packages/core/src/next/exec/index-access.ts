@@ -32,6 +32,7 @@ import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../vector/
 import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
+import { fetchLocatorBatch } from "./index-batch-fetch.js";
 import { selectedSegment } from "./late-fetch.js";
 import {
   isPromise,
@@ -888,6 +889,8 @@ class IndexFetch implements Operator {
     readonly stopped: () => boolean,
     readonly canStop: boolean,
     readonly rowsNeeded?: () => number,
+    /** Batches come in physical order, each locator once: read each as a whole. */
+    readonly physical = false,
   ) {
     this.#locator = context.arena.flat({ kind: "locator", tableId: rel.tableId }).vector;
   }
@@ -1375,8 +1378,33 @@ class IndexFetch implements Operator {
     };
     const groupScanState: { scan: TableScan | null } = { scan: null };
     const remainingRef = { value: 0 };
+    let start = 0;
+    if (this.physical && batch.selection === null && input.data.values.length >= count) {
+      const locators = input.data.values.subarray(0, count);
+      start = await fetchLocatorBatch({
+        runtime: this.runtime,
+        table,
+        columns: colIds,
+        context: this.context,
+        // Its own grant pays for its pages: the read step's budget is sized for one row's.
+        pages: this.runtime.view.pages,
+        directories,
+        targetBytes,
+        locators,
+        output: this.rel.emitLocator ? this.#locator : null,
+        sink: this.sink,
+        stopped: this.stopped,
+        checkPin: () => {
+          this.#checkPin();
+        },
+        opened: (scan) => {
+          this.#scan = scan;
+        },
+      });
+      if (start > 0) this.#last = locators[start - 1] ?? -1;
+    }
     try {
-      for (let k = 0; k < count; k++) {
+      for (let k = start; k < count; k++) {
         this.runtime.signal.throwIfAborted();
         if (this.stopped()) return;
         const locator = values[rows?.[k] ?? k] ?? -1;
@@ -1479,6 +1507,9 @@ export async function runIndexAccess(
   fallbackTargetBytes: number = indexFetchTarget(runtime.governor.capBytes),
   preprobedOverflowCount?: number,
   preprobedLocators?: Float64Array,
+  /** Whether nothing above uses the order of the rows (a plain modification's input): rows of
+   * one cursor batch are then read in physical order, together. */
+  physical = false,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -1655,6 +1686,7 @@ export async function runIndexAccess(
       stopped,
       canStop,
       rowsNeeded,
+      physical,
     );
     runtime.onAbort((reason) => fetch.abort(reason));
     runtime.dispose(() => fetch.close());
@@ -1720,6 +1752,7 @@ export async function runIndexAccess(
     stopped,
     canStop,
     rowsNeeded,
+    physical && seen === null,
   );
   runtime.onAbort((reason) => fetch.abort(reason));
   runtime.dispose(() => fetch.close());
@@ -1785,6 +1818,7 @@ export async function runIndexAccess(
         if (n === 0) break;
         step = Math.min(4 * step, locators.length);
         vector.length = n;
+        if (physical && sort === null) locators.subarray(0, n).sort();
         await pushAndWait(sort ?? fetch, { length: n, selection: null, columns: [vector] });
       }
     } finally {

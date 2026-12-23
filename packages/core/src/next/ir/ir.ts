@@ -557,6 +557,12 @@ export type Rel =
       readonly returning: readonly ScalarExpr[] | null;
       /** TRUNCATE … RESTART IDENTITY: reset owned sequences to their start value (additive). */
       readonly restartIdentity?: boolean;
+      /**
+       * A DELETE of every row: no WHERE, no USING, no RETURNING (additive). Execution may then
+       * drop the table's storage in one step where nothing needs the rows one at a time
+       * (exec/modify-truncate.ts `clearTable`); the input still names them for when it may not.
+       */
+      readonly everyRow?: boolean;
       /** Present iff `kind` is `"merge"` (additive, R17.5). */
       readonly merge?: MergeSpec;
     });

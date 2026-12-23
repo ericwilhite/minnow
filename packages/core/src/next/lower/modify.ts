@@ -961,6 +961,9 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
         uniqueTargets: statement.from === undefined,
         onConflict: null,
         returning: returning?.exprs ?? null,
+        ...(statement.predicates.length === 0 && statement.from === undefined && returning === null
+          ? { everyRow: true }
+          : {}),
         ...(oldRow.length === 0 ? {} : { oldRow: true }),
         ...(passthrough.length === 0 ? {} : { passthrough: passthrough.length }),
         output: outputColumns(returning?.columns ?? []),

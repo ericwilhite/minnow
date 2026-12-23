@@ -4,7 +4,7 @@ import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import type { SpillService } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { ColumnStore } from "./column-store.js";
+import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
 import { ensurePoolRoom } from "./row-expr-host.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
@@ -23,6 +23,27 @@ const SPOOL_POOL_KEEP_BYTES = 160 * 1024;
  * copy) and a working page. The statement's result progress lane is sized from it (run.ts). */
 export function wideRowStepBytes(valueBytes: number, columns: number): number {
   return 2 * PageWriter.oneRowBound(valueBytes, columns) + 65536;
+}
+
+/** Rows a write step takes at most: a memtable chunk (write/columns.ts `MEMORY_CHUNK_ROWS`). */
+const STEP_ROWS = 2048;
+/** Rows a spool's chunk holds by default. */
+const SPOOL_ROWS = 256;
+
+/** What a step's chunk may take of the pool, beside each column's own share (`modifySpoolBytes`). */
+const STEP_CHUNK_BYTES = 32768;
+
+/**
+ * Rows a spool of `types` holds a chunk, for a writer that takes a whole step at once: a step's
+ * where a chunk of the input is narrow enough for the pool, else the default. The writer's cost a
+ * batch (a row read, an admitted step, an undo record, an index-order merge) is then paid once a
+ * step; the writer itself holds fewer old rows of a wide table at once (write/transaction.ts
+ * `#inSteps`).
+ */
+export function stepSpoolRows(types: readonly PhysicalType[]): number {
+  return columnStoreFixedBytes(types, STEP_ROWS) <= 8192 * types.length + STEP_CHUNK_BYTES
+    ? STEP_ROWS
+    : SPOOL_ROWS;
 }
 
 export class ModifySpool implements Operator {
@@ -50,6 +71,7 @@ export class ModifySpool implements Operator {
     sharedPool?: Pool,
     readMultiplier = 1,
     onRefuse?: (missing: number, available: number) => never,
+    chunkRows = SPOOL_ROWS,
   ) {
     this.#grant = grant;
     const charge = new Charge(grant);
@@ -97,7 +119,7 @@ export class ModifySpool implements Operator {
       () => signal.throwIfAborted(),
     );
     this.#tape = new RecursiveTape(this.#io, 0);
-    this.#store = new ColumnStore(types, this.#pool, { chunkRows: 256, targetBytes: 65536 });
+    this.#store = new ColumnStore(types, this.#pool, { chunkRows, targetBytes: 65536 });
     this.#views = types.length * SORT_ROW_VIEW_BYTES;
     if (!this.#pool.allocate(this.#views))
       throw new RangeError("Modification input views were not admitted");

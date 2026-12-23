@@ -2,7 +2,7 @@ import { ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
-import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
+import { ModifySpool, stepSpoolRows, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
 import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
@@ -3077,12 +3077,19 @@ export class QueryExecution implements Execution {
     runtime.modifyOutput = (writer) => {
       if (this.plan.root.op !== "modify") throw new TypeError("Missing modification root");
       if (!runtime.spoolsModifyInput()) return writer;
+      const types = this.plan.root.input.output.map((column) => column.type);
       this.#modifySpool = new ModifySpool(
-        this.plan.root.input.output.map((column) => column.type),
+        types,
         grant,
         this.request.spill,
         this.request.queryId,
         this.#signal(),
+        undefined,
+        1,
+        undefined,
+        this.plan.root.kind === "delete" || this.plan.root.kind === "update"
+          ? stepSpoolRows(types)
+          : undefined,
       );
       runtime.modification = { spool: this.#modifySpool, writer };
       return this.#modifySpool;
