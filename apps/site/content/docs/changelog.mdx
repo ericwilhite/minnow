@@ -207,6 +207,8 @@ for the semver and stored-format compatibility policy.
     `JSON` column fails with `42883`, as in PostgreSQL.
   - `data ->> 'key'` no longer returns an empty string instead of `NULL` for a row read directly after
     a very long one. In the same case, `(data -> 'key')::text` could fail with `22P02`.
+  - Reading or building a `JSONB` object with thousands of keys no longer takes time that grows with
+    the square of the number of keys.
   - `TIME` plus or minus an `INTERVAL` gives a `TIME` that wraps at midnight, and `TIME - TIME` gives an
     `INTERVAL`. Before, these were refused.
   - `ESCAPE` after `LIKE`, `ILIKE`, and `SIMILAR TO` takes any text expression, such as a column or a

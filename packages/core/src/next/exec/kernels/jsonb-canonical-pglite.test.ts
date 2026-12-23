@@ -1,11 +1,13 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";
-import { createReach, JSONB_CANONICAL_REACH } from "../../../testing/reach.js";
+import { createReach, JSONB_CANONICAL_REACH, JSONB_MEMBERS_REACH } from "../../../testing/reach.js";
 import { Slice, runToEnd } from "../slices.js";
 import { JsonOutput } from "./json-output.js";
+import { JsonScan } from "./json-scan.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
+import { KeyWindow } from "./jsonb-key-window.js";
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
@@ -14,11 +16,23 @@ beforeAll(async () => {
 afterAll(async () => {
   await pg.close();
 });
-function convert(text: string): string {
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+/** `room`: bytes granted without waiting; `hurried`: every deadline check yields. */
+function convert(text: string, room = 0, hurried = false): string {
   const bytes = new TextEncoder().encode(text),
     slice = new Slice(Infinity);
-  let used = 0;
+  if (hurried) slice.due = () => true;
+  let used = 0,
+    extra = 0;
   const memory = {
+    tryTake(n: number) {
+      if (extra + n > room) return false;
+      extra += n;
+      used += n;
+      return true;
+    },
     // eslint-disable-next-line require-yield -- synchronous, pre-admitted unit-test owner
     *take(n: number) {
       used += n;
@@ -30,6 +44,8 @@ function convert(text: string): string {
   };
   const counter = new JsonOutput(null, slice);
   runToEnd(canonicalJsonb(bytes, counter, memory, slice));
+  expect(used).toBe(0);
+  extra = 0;
   const output = new Uint8Array(counter.position),
     writer = new JsonOutput(output, slice);
   runToEnd(canonicalJsonb(bytes, writer, memory, slice));
@@ -169,3 +185,92 @@ it.each([false, true])(
     }
   },
 );
+
+/** Keys of few lengths, so most pairs differ only in their bytes; some are the same key twice. */
+const key = fc.oneof(
+  { weight: 40, arbitrary: fc.string({ unit: fc.constantFrom("a", "b", "c"), maxLength: 5 }) },
+  {
+    weight: 12,
+    arbitrary: fc.string({ unit: fc.constantFrom("é", "汉", "a", '"'), maxLength: 3 }),
+  },
+  { weight: 1, arbitrary: fc.constantFrom("x".repeat(5000) + "a", "x".repeat(5000) + "b") },
+);
+/** Twenty keys: a window that filled fills again with keys it has. */
+const few = fc.nat(19).map((k) => `a${String.fromCharCode(97 + k)}`);
+/** The key as JSON, sometimes with an escape where none is needed. */
+const spelling = (text: fc.Arbitrary<string>): fc.Arbitrary<string> =>
+  fc
+    .tuple(text, fc.integer({ min: 0, max: 5 }))
+    .map(([name, alias]) =>
+      alias === 0 ? JSON.stringify(name).replace(/a/u, "\\u0061") : JSON.stringify(name),
+    );
+const wide = (value: fc.Arbitrary<string>, most: number): fc.Arbitrary<string> =>
+  fc
+    .oneof(
+      ...[key, few].map((text) =>
+        fc.array(fc.tuple(spelling(text), value), { maxLength: most, size: "max" }),
+      ),
+    )
+    .map((members) => `{${members.map(([name, text]) => `${name}: ${text}`).join(",")}}`);
+const scalar = fc.constantFrom("1", "2.50", '"v"', "null", "[ ]");
+it.each(seedsFor("next-jsonb-wide-objects", [0xe5a0, 0xe5a1]))(
+  "orders the members of wide objects in any room (seed %i)",
+  async (seed) => {
+    const reach = createReach<string>("wide JSONB objects", JSONB_MEMBERS_REACH);
+    let opened = 0,
+      refused = 0,
+      again = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- a static method without `this`
+    const open = KeyWindow.open;
+    vi.spyOn(KeyWindow, "open").mockImplementation((...args) => {
+      const window = open(...args);
+      if (window === null) refused++;
+      else opened++;
+      return window;
+    });
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- receiver supplied with apply
+    const settle = KeyWindow.prototype.settle;
+    vi.spyOn(KeyWindow.prototype, "settle").mockImplementation(function (this: KeyWindow, half) {
+      if (half) again++;
+      return settle.call(this, half);
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(wide(scalar, 120), wide(fc.oneof(scalar, wide(scalar, 40)), 40)),
+        fc.constantFrom(0, 700, 1500, 4000, 1 << 20),
+        fc.boolean(),
+        async (doc, room, hurried) => {
+          reach.beginHistory();
+          opened = refused = again = 0;
+          expect(convert(doc, room, hurried)).toBe(
+            (await pg.query<{ t: string }>("SELECT $1::jsonb::text AS t", [doc])).rows[0]?.t,
+          );
+          if (refused > 0) reach.reach("a scan for each member");
+          if (opened > 0 && again === 0) reach.reach("one window for the object");
+          if (again > 0) reach.reach("several windows an object");
+          if (opened > 2) reach.reach("nested windows");
+          if (opened > 0 && doc.includes("\\u0061")) reach.reach("escaped key");
+          if (opened > 0 && doc.includes("xxxx")) reach.reach("long keys");
+          if (hurried && opened > 0) reach.reach("every slice due");
+        },
+      ),
+      { seed, numRuns: 300 },
+    );
+    reach.assertReached();
+  },
+  120000,
+);
+/** The defect: a scan of the whole object for every member, minutes for some megabytes. */
+it("scans an object that fits its window a fixed number of times", () => {
+  const scans = (members: number): number => {
+    const doc = `{${Array.from({ length: members }, (_, k) => `"k${String((k * 7919) % members)}":${String(k)}`).join(",")}}`;
+    const strings = vi.spyOn(JsonScan.prototype, "string");
+    try {
+      convert(doc, 1 << 21);
+      return strings.mock.calls.length / members;
+    } finally {
+      strings.mockRestore();
+    }
+  };
+  expect(scans(1000)).toBeCloseTo(scans(200), 1);
+});

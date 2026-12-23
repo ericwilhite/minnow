@@ -79,7 +79,10 @@ reopened. Window and UNION ALL initial and additional restore workspaces are ful
 construction or reads. Bound document parameters are accepted and sized from their bound byte
 extents; unbounded foreign document producers, front-end materialized JSON/JSONB without source
 spelling, and JSON paths remain typed refusals.
-Canonical traversal is iterative and charged, with quadratic CPU for wide objects.
+Canonical traversal is iterative and charged. It writes an object's members in key order from a
+sorted window of the next ones (`jsonb-key-window.ts`), as large as the grant has room for: an
+object that fits is scanned twice, a wider one once more for each half window, and without room for
+16 members once for each member.
 
 ## Write-path measurements
 

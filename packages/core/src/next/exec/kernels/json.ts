@@ -40,6 +40,8 @@ const CONSTRUCTORS = new Set([
 
 export interface JsonMemory {
   take(bytes: number): SlicedJob<void>;
+  /** Takes the bytes if there is room for them now; a refusal changes nothing. Absent: never. */
+  tryTake?(bytes: number): boolean;
   free(bytes: number): void;
 }
 /** A native byte-valued row serializer using the same admitted, cancellable runner. */

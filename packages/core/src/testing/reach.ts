@@ -6031,6 +6031,16 @@ export const JSON_AGGREGATE_GROUP_REACH = [
   "zero resources",
 ] as const;
 
+export const JSONB_MEMBERS_REACH = [
+  "a scan for each member",
+  "one window for the object",
+  "several windows an object",
+  "nested windows",
+  "escaped key",
+  "long keys",
+  "every slice due",
+] as const;
+
 export const JSON_BLOB_REACH = [
   "multiple native pages",
   "forward byte order",

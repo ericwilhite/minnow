@@ -10,10 +10,26 @@ export class JsonWorkspaceGrowth extends Error {
  * reserve independent maximum values. Checkpoint ownership retires the row before waiting. */
 export class JsonWorkspace implements JsonMemory {
   #used = 0;
-  constructor(readonly capacity: number) {}
+  constructor(
+    readonly capacity: number,
+    /**
+     * Worth a new admission for speed alone: up to this size a kernel gets the room its one-pass
+     * writer asks for, not only what the exact result takes.
+     */
+    readonly quick = 0,
+  ) {}
   // eslint-disable-next-line require-yield -- cannot wait while holding a producer borrow
   *take(bytes: number): SlicedJob<void> {
     this.takeNow(bytes);
+  }
+  tryTake(bytes: number): boolean {
+    const required = this.#used + bytes;
+    if (required > this.capacity) {
+      if (required <= this.quick) throw new JsonWorkspaceGrowth(required);
+      return false;
+    }
+    this.#used += bytes;
+    return true;
   }
   takeNow(bytes: number): void {
     const required = this.#used + bytes;

@@ -32,6 +32,11 @@ class JsonMemorySlice implements JsonMemory {
       throw new Error("JSON extraction exceeded its admitted input bound");
     this.#used += bytes;
   }
+  tryTake(bytes: number): boolean {
+    if (this.#used + bytes > this.capacity) return false;
+    this.#used += bytes;
+    return true;
+  }
   free(bytes: number): void {
     if (bytes > this.#used) throw new Error("JSON extraction workspace underflow");
     this.#used -= bytes;
@@ -52,6 +57,8 @@ export interface JsonExpressionContext {
   readonly bytes: number;
   /** Expanding expressions checkpoint instead of exceeding this shared row credit. */
   readonly expanding?: boolean;
+  /** `JsonWorkspace.quick` of an expanding expression. */
+  readonly quickBytes?: number;
   readonly signal?: AbortSignal;
   readonly stopped?: () => boolean;
 }
@@ -130,7 +137,7 @@ export class JsonExpressions implements Operator, JsonHost {
     readonly downstream: Operator,
   ) {
     context.arena.take(1024 + 2);
-    this.#workspace = shared.expanding ? new JsonWorkspace(shared.bytes) : null;
+    this.#workspace = shared.expanding ? new JsonWorkspace(shared.bytes, shared.quickBytes) : null;
     this.#one = { rows: new Uint16Array(1), count: 1 };
     this.#batch = { length: 0, columns: [], selection: this.#one };
     this.#arena = new OutputArena(

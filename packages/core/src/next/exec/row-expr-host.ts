@@ -50,6 +50,12 @@ class RowMemory implements JsonMemory {
     if (!this.host.takeBytes(bytes)) throw new ExpressionMemoryError(bytes);
     this.#used += bytes;
   }
+  tryTake(bytes: number): boolean {
+    this.host.check();
+    if (!this.host.tryTakeBytes(bytes)) return false;
+    this.#used += bytes;
+    return true;
+  }
   free(bytes: number): void {
     if (bytes === 0) return;
     if (bytes < 0 || bytes > this.#used) throw new Error("Row expression workspace underflow");
@@ -211,15 +217,19 @@ export class RowExpressionHost implements JsonHost {
     this.#options.check?.();
   }
 
+  /** Room the grant has or can get now, without the step reserve; no refusal is recorded. */
+  tryTakeBytes(bytes: number): boolean {
+    if (
+      !this.#variableCharge.allocate(bytes) &&
+      !(this.#variableGrow?.(bytes) === true && this.#variableCharge.allocate(bytes))
+    )
+      return false;
+    this.#rowBytes += bytes;
+    return true;
+  }
+
   takeBytes(bytes: number): boolean {
-    if (this.#variableCharge.allocate(bytes)) {
-      this.#rowBytes += bytes;
-      return true;
-    }
-    if (this.#variableGrow?.(bytes) === true && this.#variableCharge.allocate(bytes)) {
-      this.#rowBytes += bytes;
-      return true;
-    }
+    if (this.tryTakeBytes(bytes)) return true;
     if (this.#progressBudget !== null && this.#progressBudget.allocate(bytes)) {
       this.#progressBytes += bytes;
       this.#rowBytes += bytes;
