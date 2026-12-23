@@ -1,12 +1,15 @@
 /** Ordered RI defaults over the same lowered, typed expressions as ordinary INSERT.
- * Kernels without a native implementation still refuse at preparation, before writes. */
+ * Kernels without a native implementation still refuse at preparation, before writes. A default
+ * that takes a sequence value or a random one is computed anew for every row, as PostgreSQL does. */
+import type { SequenceAccess } from "../access/write-path.js";
+import type { SequenceSession } from "../exec/executor.js";
 import type { CatalogView } from "../access/catalog.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector } from "../vector/vector.js";
 import { samePhysicalType } from "../types.js";
-import { compileExpr } from "../exec/kernels/compile.js";
+import { compileExpr, PendingSequenceError, type CompileContext } from "../exec/kernels/compile.js";
 import { OutputArena, ExpressionMemoryError, type Compiled } from "../exec/kernels/vectors.js";
 import { RowExpressionHost } from "../exec/row-expr-host.js";
 import { retainedBytes } from "./rule-cache.js";
@@ -23,6 +26,9 @@ export interface NativeDefaultScope {
   readonly clock: FlatVector;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
+  /** What `nextval` and `currval` in a default work on. */
+  readonly sequences: SequenceAccess | null;
+  readonly sequenceSession: SequenceSession | null;
   /** Root-owned work step, invoked with no image/source borrow. */
   prepare(bytes: number, signal: AbortSignal): Promise<void>;
 }
@@ -30,9 +36,16 @@ function compile(
   sources: readonly NativeDefaultSource[],
   arena: OutputArena,
   clock: FlatVector,
+  /** Omitted: the kernels are only sized, never run. */
+  run?: Pick<CompileContext, "sequences" | "sequenceSession" | "sequenceAttempt">,
 ): Array<Compiled | null> {
   new RowExpressionHost(arena);
-  const context = { arena, params: { slots: [clock] }, input: [] };
+  const context: CompileContext = {
+    arena,
+    params: { slots: [clock] },
+    input: [],
+    ...(run ?? { measuring: true }),
+  };
   return sources.map((source) => (source.expr === null ? null : compileExpr(source.expr, context)));
 }
 export function nativeDefaultMinimumBytes(
@@ -178,23 +191,36 @@ export class NativeDefaults {
           arena = new OutputArena(counted, 1);
         this.#arena = arena;
         try {
-          const kernels = compile(sources, arena, scope.clock),
+          // One attempt per row: a kernel that waited for the store answers from it when asked
+          // again, and one that has answered never takes a second value.
+          const kernels = compile(sources, arena, scope.clock, {
+              sequences: scope.sequences,
+              sequenceSession: scope.sequenceSession,
+              sequenceAttempt: { value: 0 },
+            }),
             row = { length: 1, selection: null, columns: [] };
           for (const [i, source] of sources.entries()) {
             check();
             const kernel = kernels[i];
             if (source.expr !== null && !kernel)
               throw new TypeError("Missing compiled default expression");
-            this.#values.push({
-              columnId: source.columnId,
-              value: kernel?.evaluate(row, null) ?? null,
-            });
+            for (;;) {
+              try {
+                const value = kernel?.evaluate(row, null) ?? null;
+                this.#values.push({ columnId: source.columnId, value });
+                break;
+              } catch (error) {
+                if (!(error instanceof PendingSequenceError)) throw error;
+                await error.wait;
+                check();
+              }
+            }
           }
           return this.#values;
         } catch (error) {
           this.retireInternal();
-          // No unsupported/SQL error is retried. Current native function bindings
-          // refuse volatile generators during preparation; no side effect is repeated.
+          // No unsupported/SQL error is retried. The retry computes the row's values anew and
+          // none of this attempt's were shown, so it can only leave a gap in a sequence.
           if (!(error instanceof ExpressionMemoryError) || denied === 0) throw error;
           requested = denied;
         }

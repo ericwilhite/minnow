@@ -200,10 +200,7 @@ export function validateTriggerCatalog(
         ),
         "UPDATE generated assignment",
       );
-      check(
-        body.kind === "insert" ? target.primaryKey === null : target.primaryKey !== null,
-        "target key policy",
-      );
+      check(body.kind === "insert" || target.primaryKey !== null, "target key policy");
       if (body.kind !== "insert") continue;
       const provided = new Set(body.insertColumnIds);
       check(

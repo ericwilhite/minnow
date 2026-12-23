@@ -103,6 +103,10 @@ export class NativeBodyPrograms {
     if (!p) throw new TypeError("Foreign native body program");
     return p;
   }
+  /** The plan of a body this command can run; null for any other. */
+  planOf(body: TriggerBody): PhysicalPlan | null {
+    return this.#programs.find((p) => p.body === body)?.plan ?? null;
+  }
   async close(): Promise<void> {
     for (const p of this.#programs) await p.input.close();
     this.#programs = [];

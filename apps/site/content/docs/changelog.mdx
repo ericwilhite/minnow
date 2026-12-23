@@ -205,6 +205,11 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
+  fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
+  `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now
+  work on tables with triggers, and trigger bodies can insert into tables with a primary key. See
+  [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.

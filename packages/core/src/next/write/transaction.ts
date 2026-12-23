@@ -2534,7 +2534,8 @@ export class TableWriterImpl implements TableWriter {
       }
     }
     let inserted: number | null = null;
-    if (next)
+    if (next) {
+      await this.#advanceIdentities(next.columns, null, 1);
       await this.#insertRows(
         next.columns,
         { rows: null, from: 0, count: 1 },
@@ -2544,6 +2545,7 @@ export class TableWriterImpl implements TableWriter {
         },
         commandId,
       );
+    }
     signal.throwIfAborted();
     // Its prepared row step is still held (`reserveCommandRows`): the capture's credit is reserved
     // beside it (`WriteCredits.extendRowStep`).
@@ -2831,21 +2833,13 @@ export class TableWriterImpl implements TableWriter {
     });
   }
 
-  /** Appends complete validated rows; null denotes their contiguous physical range.
-   * One plan is active at a time under the single-writer contract (EngineHooks.keys). The
-   * owner prepays its fixed OBJECT_OVERHEAD_BYTES allowance through admission and settlement. */
-  insertRows(
+  /** A typed schema's identity column follows the values written into it: its sequence continues
+   * after the largest. Before the rows are stored, so no failure leaves it behind them. */
+  #advanceIdentities(
     columns: readonly Vector[],
     rows: Uint16Array | null,
-    count = rows?.length ?? 0,
-    /** Unique indexes whose keys these rows keep from the versions they replace (`#update`). */
-    sameKeys?: ReadonlySet<number>,
-    /** Work the rows' first step runs before them, charged with it (`#update`'s delete half). */
-    prefix?: StepPrefix,
-    /** Optional work once the last step has stored its rows, before its hold is released. */
-    finished?: () => void,
-  ): MaybePromise<void> {
-    this.statement.checkLegacyWrite();
+    count: number,
+  ): MaybePromise<unknown> {
     const advances: Array<MaybePromise<void>> = [];
     for (const [position, column] of this.def.columns.entries())
       if (column.autoIncrement === true && column.identitySequence !== null) {
@@ -2871,7 +2865,25 @@ export class TableWriterImpl implements TableWriter {
           this.statement.tx.hooks.advanceIdentity(column.identitySequence, maximum + 1n),
         );
       }
-    return this.statement.after(all(advances), () =>
+    return all(advances);
+  }
+
+  /** Appends complete validated rows; null denotes their contiguous physical range.
+   * One plan is active at a time under the single-writer contract (EngineHooks.keys). The
+   * owner prepays its fixed OBJECT_OVERHEAD_BYTES allowance through admission and settlement. */
+  insertRows(
+    columns: readonly Vector[],
+    rows: Uint16Array | null,
+    count = rows?.length ?? 0,
+    /** Unique indexes whose keys these rows keep from the versions they replace (`#update`). */
+    sameKeys?: ReadonlySet<number>,
+    /** Work the rows' first step runs before them, charged with it (`#update`'s delete half). */
+    prefix?: StepPrefix,
+    /** Optional work once the last step has stored its rows, before its hold is released. */
+    finished?: () => void,
+  ): MaybePromise<void> {
+    this.statement.checkLegacyWrite();
+    return this.statement.after(this.#advanceIdentities(columns, rows, count), () =>
       this.statement.after(this.#prepareKeyLimits(this.def.indexes, columns, rows, 0, count), () =>
         this.#insertPreparedRows(columns, rows, count, sameKeys, prefix, finished),
       ),

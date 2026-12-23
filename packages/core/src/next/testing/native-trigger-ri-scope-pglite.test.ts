@@ -124,7 +124,7 @@ const caseArb = fc
     const mode = statement.event === "DELETE" ? c.onDelete : c.onUpdate;
     return {
       ...c,
-      // A body INSERTs only into a keyless table (docs/sql/triggers-1.0.draft.mdx), and c has a key.
+      // No history has a body that INSERTs into c: its ids would meet the statement's.
       trigger:
         c.trigger.startsWith("a body") && statement.table === "c" && statement.event === "INSERT"
           ? ("AFTER on the written table" as const)

@@ -59,6 +59,47 @@ export const BULK_WRITE_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
+export const TRIGGER_DEFAULT_REACH = [
+  "INSERT VALUES",
+  "INSERT of one row",
+  "INSERT SELECT",
+  "INSERT RETURNING",
+  "ON CONFLICT DO NOTHING",
+  "ON CONFLICT DO UPDATE",
+  "ON CONFLICT RETURNING",
+  "UPDATE of generated values",
+  "UPDATE RETURNING",
+  "DELETE RETURNING",
+  "MERGE",
+  "db.insert",
+  "db.upsert",
+  "identity column",
+  "nextval default",
+  "generated column",
+  "BEFORE body",
+  "AFTER body",
+  "body inserts into an identity table",
+  "body inserts several rows with defaults",
+  "body calls nextval",
+  "body calls gen_random_uuid",
+  "body updates with gen_random_uuid",
+  "body updates with nextval",
+  "body reads currval",
+  "body shares the statement's sequence",
+  "bodies ran in batches",
+  "RETURNING in batches",
+  "ON CONFLICT in batches",
+  "statement ran row by row",
+  "batches given up",
+  "batches given up with RETURNING",
+  "sequence values waited for",
+  "refused: a sequence shared with a BEFORE trigger",
+  "statement failed",
+  "savepoint rolled back",
+  "reopened",
+] as const;
+
 /** next/testing/trigger-batches-pglite.test.ts: what rows with batched trigger bodies met. */
 export const TRIGGER_BATCH_REACH = [
   "bodies run in batches",

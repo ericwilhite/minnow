@@ -1,0 +1,40 @@
+/**
+ * Row triggers around the writers that go one row at a time: MERGE, ON CONFLICT and RETURNING
+ * (the owner runs the bodies). A statement with hooks computes, fires, writes and returns one row
+ * before it looks at the next, as PostgreSQL does.
+ */
+import type { Statement } from "../access/modify.js";
+import type { Vector } from "../vector/vector.js";
+
+export type RowHookEvent = "insert" | "update" | "delete";
+
+/** The owner pays for one row's OLD and NEW views (sort-row.ts) and for what it notes. */
+export interface RowTriggerHooks {
+  /** Called once per row of the statement's input, before anything is done for it. */
+  row(): void;
+  /** Runs the BEFORE triggers. The generated columns of `newRow` need no value yet. */
+  before(
+    event: RowHookEvent,
+    oldRow: readonly Vector[] | null,
+    newRow: readonly Vector[] | null,
+  ): Promise<void>;
+  /** Notes the AFTER triggers of a row that was written. */
+  after(
+    event: RowHookEvent,
+    oldRow: readonly Vector[] | null,
+    newRow: readonly Vector[] | null,
+  ): void;
+  /** Runs the AFTER triggers noted, once every row is written. */
+  flushAfter(): Promise<void>;
+  close(): void;
+}
+
+const hooksOf = new WeakMap<Statement, RowTriggerHooks>();
+
+export function registerRowHooks(statement: Statement, hooks: RowTriggerHooks): void {
+  hooksOf.set(statement, hooks);
+}
+
+export function rowHooksFor(statement: Statement): RowTriggerHooks | undefined {
+  return hooksOf.get(statement);
+}

@@ -38,16 +38,38 @@ END
 - **Granularity:** `FOR EACH ROW` (optional — all triggers run per row).
 - **Row references:** `NEW.<column>` on `INSERT` and `UPDATE`; `OLD.<column>` on `UPDATE` and `DELETE`.
 - **Body statements:** one or more semicolon-separated `INSERT ... VALUES`, `UPDATE`, or `DELETE` statements inside `BEGIN ... END` (no `$1` query parameters, `ON CONFLICT`, `RETURNING`, `FROM`/`USING`, or `SAVEPOINT`).
-- **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). Trigger `INSERT ... VALUES` targets a keyless table (such as an append-only audit log); trigger `UPDATE` and `DELETE` target keyed tables (tables with a `PRIMARY KEY`).
+- **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). A trigger can `INSERT ... VALUES` into any other table; trigger `UPDATE` and `DELETE` need a table with a `PRIMARY KEY`.
 
 ### Writing to a table that has a trigger
 
-Plain `INSERT`, `UPDATE`, and `DELETE` statements and `db.insert()` fire the table's triggers. A few forms are not supported yet and fail with SQLSTATE `0A000`:
+Every write fires the table's triggers: `INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `MERGE`, all of
+them also with `RETURNING` where they accept it, and the batch writes such as `db.insert()`.
 
-- `RETURNING` on a statement whose event has a trigger. Read the rows back with a `SELECT` in the same transaction.
-- `INSERT ... ON CONFLICT` and `db.upsert()` on a table with an `INSERT` trigger, and `ON CONFLICT DO UPDATE` and `db.upsert()` on a table with an `UPDATE` trigger. Use `MERGE`, or look for the row first in the same transaction.
-- A statement that takes a value from an identity column, a sequence, `random()`, or
-  `gen_random_uuid()`, also as a column default. Compute the value in your app and pass it.
+Generated values work as in PostgreSQL. This covers identity columns, `nextval()`, `random()`, and
+`gen_random_uuid()`, in the statement, in a column default, and in the trigger body. Minnow makes each
+value once per row, so the stored row, `NEW`, `RETURNING`, and the rows your trigger writes all have
+the same one:
+
+```sql
+CREATE TABLE notes (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), body TEXT);
+CREATE TABLE note_audit (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note UUID, what TEXT);
+
+CREATE TRIGGER audit_notes AFTER INSERT ON notes FOR EACH ROW
+BEGIN
+  INSERT INTO note_audit (note, what) VALUES (NEW.id, 'new');
+END;
+
+INSERT INTO notes (body) VALUES ('a'), ('b') RETURNING id;
+```
+
+A few forms are not supported yet and fail with SQLSTATE `0A000`:
+
+- `RETURNING`, `ON CONFLICT`, or `db.upsert()` when a trigger body fires another trigger, when a
+  foreign-key action writes a table with triggers, or when a `BEFORE` trigger writes rows that
+  reference the table itself. The same can happen with an `ON DELETE SET DEFAULT` or `ON UPDATE`
+  action. Leave the clause out, and read the rows with a `SELECT` in the same transaction.
+- A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
+  triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
 
 ## Execution order & foreign-key actions
 
@@ -80,6 +102,9 @@ Other bodies run once per row and cost a millisecond or more each. The common ca
 - The table the body writes has a trigger of its own for that event, or generated columns.
 - A `BEFORE` and an `AFTER` trigger write the same table.
 - The body changes a key, or deletes rows that another table references.
+- The body uses `random()` or `gen_random_uuid()` in a `WHERE`.
+- The statement and a trigger body use the same sequence, or two bodies that write different tables do.
+- A statement with `ON CONFLICT` fires a `BEFORE INSERT` trigger.
 
 A statement that fails also runs its triggers row by row, to report the error of the first row that
 fails.

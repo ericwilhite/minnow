@@ -21,6 +21,7 @@ import {
 import { ReturningProjector, requireReturningRules, type ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { PageBudgetError } from "../page/reader.js";
 import type { ChunkReads } from "./scan.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
@@ -364,6 +365,7 @@ export class UpsertWriter implements Operator {
   readonly #fetcher: PointFetcher;
   #table: TableSnapshot | null = null;
   readonly #columnIds: readonly number[];
+  readonly #hooks: RowTriggerHooks | undefined;
   #pending: Promise<void> = Promise.resolve();
   constructor(
     readonly rel: ModifyRel,
@@ -461,6 +463,7 @@ export class UpsertWriter implements Operator {
       context,
     });
     this.#rowHost = rowHost;
+    this.#hooks = rowHooksFor(statement);
     this.#kernels = new UpsertExpressions(rel, {
       ...context,
       input: upsertTypes(rel),
@@ -622,6 +625,7 @@ export class UpsertWriter implements Operator {
       if (at < 0 || !value) throw new TypeError("Missing conflict assignment");
       next[at] = value;
     }
+    await this.#hooks?.before("update", current, next);
     if (this.scope)
       next = [
         ...(await this.scope.prepare(
@@ -663,6 +667,7 @@ export class UpsertWriter implements Operator {
     }
     if (updated > 0) this.statement.noteFtsMutation(this.table.id, "upsert");
     this.counts.updated += updated;
+    if (updated > 0) this.#hooks?.after("update", current, next);
     const affected = [...next, ...proposed.slice(n)];
     if (this.#project) await this.#project.emit({ length: 1, selection: null, columns: affected });
     this.context.arena.retireVarlen();
@@ -680,7 +685,10 @@ export class UpsertWriter implements Operator {
     for (let k = 0; k < activeCount; k++) {
       this.signal.throwIfAborted();
       const row = batch.selection?.rows[k] ?? k;
+      this.#hooks?.row();
       let proposed: Vector[] = batch.columns.map((column) => sortRowView(column, row));
+      // Fires for a row that will turn out to conflict too (PostgreSQL: CREATE TRIGGER, INSERT).
+      await this.#hooks?.before("insert", null, proposed.slice(0, n));
       if (this.scope) {
         const complete = await this.scope.prepare(
           this.table.id,
@@ -702,6 +710,7 @@ export class UpsertWriter implements Operator {
       const kind = this.#conflicts.kinds[0];
       if (kind === ConflictKind.none) {
         await this.#insertRun(proposed.slice(0, n), proposed, 1, null);
+        this.#hooks?.after("insert", null, proposed.slice(0, n));
         this.context.arena.retireVarlen();
         this.scope?.retire(this.table.id);
       } else {
@@ -824,6 +833,7 @@ export class UpsertWriter implements Operator {
     // evaluate in exact proposal order before later rows' constraint checks.
     const canTryBatch =
       activeCount > 1 &&
+      this.#hooks === undefined &&
       batch.length <= this.#batchConflicts.kinds.length &&
       this.#project === null &&
       !this.#updatesArbiter &&
@@ -1136,7 +1146,8 @@ export class UpsertWriter implements Operator {
     this.scope?.retire(this.table.id);
   }
   finish() {
-    return this.#project?.finish() ?? this.output.finish();
+    const finish = () => this.#project?.finish() ?? this.output.finish();
+    return this.#hooks === undefined ? finish() : this.#hooks.flushAfter().then(finish);
   }
   abort(reason: unknown): void {
     // The memo's readers and charges go back now; a fetch in flight fails with the statement.
@@ -1145,6 +1156,7 @@ export class UpsertWriter implements Operator {
   }
   async close(): Promise<void> {
     await this.#pending.catch(() => undefined);
+    this.#hooks?.close();
     this.#fetcher.close();
     this.#project = null;
     this.#assigned.close();

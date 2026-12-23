@@ -26,6 +26,8 @@ import type { Pool } from "./spill-pool.js";
 import type { Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { rowHooksFor, type RowHookEvent, type RowTriggerHooks } from "./row-hooks.js";
+import { sortRowView } from "./sort-row.js";
 
 export type ModifyRel = Extract<Rel, { op: "modify" }>;
 export const MODIFY_ROWS = 256;
@@ -184,6 +186,7 @@ export class ReturningWriter implements Operator {
   readonly #start: number;
   readonly #width: number;
   readonly #writer: ReturnType<Statement["table"]>;
+  readonly #hooks: RowTriggerHooks | undefined;
   #pending: Promise<void> = Promise.resolve();
   constructor(
     readonly rel: ModifyRel,
@@ -206,6 +209,9 @@ export class ReturningWriter implements Operator {
       table.columns.findIndex((column) => column.id === id),
     );
     const shape = returningShape(rel);
+    this.#hooks = rowHooksFor(statement);
+    if (this.#hooks !== undefined && shape.width !== table.columns.length)
+      throw new TypeError("Row triggers need the whole row");
     this.#start = shape.start;
     this.#width = shape.width;
     this.#writer = statement.table(rel.tableId, {
@@ -228,12 +234,17 @@ export class ReturningWriter implements Operator {
     const total = batch.selection?.count ?? batch.length;
     for (let from = 0; from < total;) {
       this.signal.throwIfAborted();
-      let count = total - from;
+      let count = this.#hooks === undefined ? total - from : 1;
+      this.#hooks?.row();
       let prepared: { columns: readonly Vector[]; affected: readonly Vector[] };
       for (;;) {
         for (let k = 0; k < count; k++)
           this.#part.rows[k] = batch.selection?.rows[from + k] ?? from + k;
         this.#part.count = count;
+        if (this.#hooks !== undefined) {
+          const { old, next } = this.#images(batch);
+          await this.#hooks.before(this.rel.kind as RowHookEvent, old, next);
+        }
         try {
           prepared = await this.#prepare({ ...batch, selection: this.#part });
           break;
@@ -271,6 +282,10 @@ export class ReturningWriter implements Operator {
           : await writeBatch();
       this.counts[kind === "insert" ? "inserted" : kind === "update" ? "updated" : "deleted"] +=
         written;
+      if (this.#hooks !== undefined && written > 0) {
+        const { old, next } = this.#images(batch, prepared.affected);
+        this.#hooks.after(kind, old, next);
+      }
       const project = this.#project;
       if (project && this.#written.count > 0) {
         await project.emit({
@@ -283,6 +298,26 @@ export class ReturningWriter implements Operator {
       this.scope?.retire(this.table.id);
       from += count;
     }
+  }
+  /** The one row at hand for its triggers: OLD as read, NEW as proposed or as `written`. */
+  #images(
+    batch: Batch,
+    written?: readonly Vector[],
+  ): { readonly old: readonly Vector[] | null; readonly next: readonly Vector[] | null } {
+    const row = this.#part.rows[0] ?? 0;
+    const { kind } = this.rel;
+    const view = (columns: readonly Vector[]): Vector[] =>
+      columns.slice(0, this.#width).map((column) => sortRowView(column, row));
+    const old = kind === "insert" ? null : view(batch.columns.slice(this.#start));
+    if (kind === "delete") return { old, next: null };
+    if (written !== undefined) return { old, next: view(written) };
+    const next = view(batch.columns.slice(this.#start));
+    if (kind === "update")
+      for (const [j, position] of this.#assigned.entries()) {
+        const value = batch.columns[j + 1];
+        if (position >= 0 && value) next[position] = sortRowView(value, row);
+      }
+    return { old, next };
   }
   async #prepare(
     batch: Batch,
@@ -328,10 +363,12 @@ export class ReturningWriter implements Operator {
     return this.#pending;
   }
   finish() {
-    return this.#project ? this.#project.finish() : this.output.finish();
+    const finish = () => (this.#project ? this.#project.finish() : this.output.finish());
+    return this.#hooks === undefined ? finish() : this.#hooks.flushAfter().then(finish);
   }
   async close(): Promise<void> {
     await this.#pending.catch(() => undefined);
+    this.#hooks?.close();
     this.#project = null;
   }
   abort(reason: unknown): void {

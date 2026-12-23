@@ -23,13 +23,8 @@ import {
   upsertMetadata,
   upsertWorkspace,
 } from "./modify-upsert.js";
-import {
-  MergeWriter,
-  MergeExpressions,
-  mergeMetadata,
-  mergeWorkspace,
-  mergeHooksFor,
-} from "./modify-merge.js";
+import { MergeWriter, MergeExpressions, mergeMetadata, mergeWorkspace } from "./modify-merge.js";
+import { rowHooksFor } from "./row-hooks.js";
 import { clearTable, runTruncate } from "./modify-truncate.js";
 import {
   ReturningWriter,
@@ -688,7 +683,7 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
   if (
     (rules?.requiresTriggers ?? reach?.triggers ?? false) &&
     statement.firesTriggers !== true &&
-    !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
+    rowHooksFor(statement) === undefined
   )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
   if (

@@ -105,13 +105,19 @@ for (const seed of seedsFor("next-trigger-catalog", [0xb7c4, 0xb7c5]))
             const invalid = [
               `CREATE TRIGGER bad ${timing.toUpperCase()} ${event.toUpperCase()} ON src BEGIN INSERT INTO audit(msg) VALUES(${event === "insert" ? "OLD" : event === "delete" ? "NEW" : "NEW"}.missing); END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN INSERT INTO src(id) VALUES(1); END`,
-              `CREATE TRIGGER bad AFTER INSERT ON src BEGIN INSERT INTO target(id,n) VALUES(1,2); END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN UPDATE audit SET n=1; END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN INSERT INTO audit(msg,n,g) VALUES('bad',1,9); END`,
               `CREATE TRIGGER bad AFTER INSERT ON src BEGIN UPDATE target SET missing=1; END`,
             ];
             for (const sql of invalid) expect(await both(sql)).toBe(false);
             reach.reach("invalid definition refused");
+            // PostgreSQL lets a body insert into any table; 0.x takes only one without a key.
+            expect(() =>
+              native.lowerer.lower(
+                "CREATE TRIGGER keyed AFTER INSERT ON src BEGIN INSERT INTO target(id,n) VALUES(1,2); END",
+                native.context(),
+              ),
+            ).not.toThrow();
             for (const sql of [
               `ALTER TABLE src RENAME COLUMN ${n} TO renamed`,
               `ALTER TABLE src DROP COLUMN ${n}`,

@@ -19,7 +19,7 @@ export function nativeCommandReachBytes(catalog: CatalogView): number {
 function invalid(): never {
   throw new TypeError("Invalid native command reach");
 }
-function compareNames(a: string, b: string): number {
+export function compareNames(a: string, b: string): number {
   let i = 0,
     j = 0;
   while (i < a.length && j < b.length) {

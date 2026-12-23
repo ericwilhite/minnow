@@ -360,6 +360,8 @@ export class NativeCommandRoot {
           clock: scope.clock,
           charge,
           signal,
+          sequences: scope.execution.sequences,
+          sequenceSession: scope.execution.sequenceSession,
           prepare: (n, s) => this.scope.funding.prepareMetadata(n, s),
         }),
         (v) => v.close(),

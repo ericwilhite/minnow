@@ -20,15 +20,14 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 const capBytes = (process.env.MINNOW_TRIGGER_CAP_MIB === "32" ? 32 : 64) << 20;
 
-// Trigger INSERT bodies write a keyless table; UPDATE and DELETE bodies a keyed one (the shipped
-// native body surface).
+// UPDATE and DELETE bodies write a keyed table.
 const BODIES = [
   { name: "copy", event: "INSERT", sql: "INSERT INTO log VALUES(NEW.id,NEW.v)", ret: "NEW" },
   { name: "follow", event: "UPDATE", sql: "UPDATE mirror SET v=NEW.v WHERE id=NEW.id", ret: "NEW" },
   { name: "drop", event: "DELETE", sql: "DELETE FROM mirror WHERE id=OLD.id", ret: "OLD" },
 ] as const;
 
-it("refuses sequence-backed values in a trigger body before writing anything", async () => {
+it("numbers the rows of a trigger body from its sequence, as PostgreSQL does", async () => {
   const owner = await publicOwner({ capBytes });
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   try {
@@ -40,18 +39,16 @@ it("refuses sequence-backed values in a trigger body before writing anything", a
     await db.execute(
       "CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO a VALUES(nextval('s'),NEW.id); END",
     );
-    await expect(db.execute("INSERT INTO t VALUES(1)")).rejects.toMatchObject({
-      sqlState: "0A000",
-    });
+    await db.execute("INSERT INTO t VALUES(1),(2)");
     await db.execute(
       "CREATE TRIGGER q AFTER INSERT ON u FOR EACH ROW BEGIN INSERT INTO b(id) VALUES(NEW.id); END",
     );
-    await expect(db.execute("INSERT INTO u VALUES(1)")).rejects.toMatchObject({
-      sqlState: "0A000",
-    });
-    // Atomic: neither the root row nor any body row.
-    for (const table of ["t", "u", "a", "b"])
-      expect((await db.query(`SELECT count(*) AS n FROM ${table}`)).rows()).toEqual([{ n: 0 }]);
+    await db.execute("INSERT INTO u VALUES(1),(2)");
+    for (const table of ["a", "b"])
+      expect((await db.query(`SELECT n::int, id FROM ${table} ORDER BY n`)).tuples()).toEqual([
+        [1, 1],
+        [2, 2],
+      ]);
   } finally {
     await db.close();
     await owner.close();

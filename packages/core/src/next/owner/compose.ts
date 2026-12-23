@@ -5,7 +5,13 @@ import { evalConstScalar } from "./const-eval.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
 import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
-import { checkPlan, executeNativeCommand, qualify } from "./native-command.js";
+import {
+  checkInput,
+  checkPlan,
+  executeNativeCommand,
+  qualify,
+  rowHooksRefusal,
+} from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "./trigger-batches.js";
 import { StatementImpl } from "../write/transaction.js";
@@ -13,20 +19,12 @@ import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
-import { registerMergeHooks, type MergeTriggerHooks } from "../exec/modify-merge.js";
-import { scalarValue } from "./result-values.js";
-import {
-  copyFixedSlot,
-  flatOf,
-  isValidSlot,
-  setValidity,
-  slotIndex,
-  validAt,
-} from "../exec/kernels/vectors.js";
-import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
+import { UnsupportedPlanError } from "../exec/errors.js";
+import { registerRowHooks } from "../exec/row-hooks.js";
+import { rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
+import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
-import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
-import { StreamDictionaries, type WireDictionary } from "./frame.js";
+import type { TriggerBody } from "../access/trigger-def.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
  * port (planner.ts, B6), the executor (exec/executor.ts, B4) and the write path
@@ -663,7 +661,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     }
     const plans = bodies;
     try {
-      checkPlan(plan);
+      checkInput(plan);
       const batches = triggerBatchPlan(plan, {
         catalog,
         rules,
@@ -1166,6 +1164,19 @@ function closedEarlyOutcome(command: string): RunOutcome {
 function closedEarlyOr(error: unknown, context: RunContext, command: string): RunOutcome {
   if (context.closedEarly?.() === true) return closedEarlyOutcome(command);
   throw error;
+}
+
+/** What a statement on the trigger path (`#executeNativeOnTx`) leaves its caller. */
+interface NativeRun {
+  readonly returning: "atExecuted" | "atCommit";
+  /** The execution that wrote the statement, with its RETURNING rows; null on the row path. */
+  execution: Execution | null;
+}
+
+/** Resolves once the execution that wrote a statement has given back its resources. */
+async function retiredWith(executed: Promise<unknown>, run: NativeRun): Promise<void> {
+  await executed.catch(() => undefined);
+  await (run.execution?.settled?.() ?? run.execution?.delivered);
 }
 
 class ComposedSession implements EngineSession {
@@ -1825,7 +1836,7 @@ class ComposedSession implements EngineSession {
       }
       if (
         nativeTriggerFiringEnabled() &&
-        !(openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot))
+        !(openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
       ) {
         const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
         if (reach.triggers || reach.unsupportedReferentialActions)
@@ -1851,13 +1862,9 @@ class ComposedSession implements EngineSession {
           targets: rowRules.targets,
           signal: context.signal,
         });
-        if (openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot)) {
-          registerMergeHooks(
-            statement,
-            this.#mergeTriggerHooks(statement, openRoot.tableId, context),
-          );
-        }
         try {
+          if (openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
+            this.#fireRowTriggers(statement, active.plan, context);
           const execution = this.#execute(
             active.plan,
             activeParams,
@@ -1986,17 +1993,11 @@ class ComposedSession implements EngineSession {
         if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
         if (
           nativeTriggerFiringEnabled() &&
-          !(activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot))
+          !(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)
         ) {
           const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
           if (reach.triggers || reach.unsupportedReferentialActions)
-            return {
-              executed: this.#executeNativeOnTx(active, activeParams, context, tx, batchInput),
-              columns: active.columns,
-              catalogVersion: active.plan.catalogVersion,
-              acknowledge: () => undefined,
-              abort: () => undefined,
-            };
+            return this.#startNative(active, activeParams, context, tx, batchInput);
         }
         const rowRules = new StatementRules(
           tx.catalog,
@@ -2009,14 +2010,11 @@ class ComposedSession implements EngineSession {
           targets: rowRules.targets,
           signal: context.signal,
         });
-        if (activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot)) {
-          registerMergeHooks(
-            statement,
-            this.#mergeTriggerHooks(statement, activeRoot.tableId, context),
-          );
-        }
         let execution: Execution;
+        let tables: readonly number[] | null = null;
         try {
+          if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
+          if (tables !== null) this.#fireRowTriggers(statement, active.plan, context);
           execution = this.#execute(
             active.plan,
             activeParams,
@@ -2034,7 +2032,7 @@ class ComposedSession implements EngineSession {
             command: active.command,
             rowCount: summary.rowCount,
             counts: countsOf(summary, active, statement.catalog),
-            tables: active.writes,
+            tables: tables ?? active.writes,
           })),
           results: execution.results,
           columns: active.columns,
@@ -2054,21 +2052,121 @@ class ComposedSession implements EngineSession {
     );
   }
 
-  async #executeNativeOnTx(
-    lowered: LoweredModify,
+  /** `#executeNativeOnTx` as an autocommit statement (`#autocommit`). */
+  #startNative(
+    active: LoweredModify,
     params: readonly WireValue[],
     context: RunContext,
     tx: WriteTransaction,
     batchInput?: BatchInput,
   ) {
-    const batched = await this.#executeTriggerBatches(lowered, params, context, tx, batchInput);
-    if (batched !== null) return batched;
+    const run: NativeRun = { returning: "atCommit", execution: null };
+    const executed = this.#executeNativeOnTx(active, params, context, tx, run, batchInput);
+    return {
+      executed,
+      get results() {
+        return run.execution?.results ?? emptyStream();
+      },
+      columns: active.columns,
+      catalogVersion: active.plan.catalogVersion,
+      acknowledge: () => run.execution?.acknowledgeCommit(),
+      abort: (reason: unknown) => run.execution?.cancel(reason),
+      settled: () => retiredWith(executed, run),
+      holdings: () => run.execution?.waitingHoldings?.() ?? { grants: [] },
+      usedSequence: () => run.execution?.usedSequence?.() === true,
+    };
+  }
+
+  /** Has MERGE, ON CONFLICT and RETURNING fire the table's row triggers as they write each row. */
+  #fireRowTriggers(statement: Statement, plan: PhysicalPlan, context: RunContext): void {
+    const { options } = this.#engine;
+    registerRowHooks(
+      statement,
+      rowTriggerHooks({
+        plan,
+        statement,
+        governor: options.governor,
+        label: `trigger rows#${String(this.#engine.nextQueryId())}`,
+        signal: context.signal,
+        lower: (body) => {
+          const lowered = options.planner.lower(body.sql, {
+            catalog: statement.catalog,
+            statistics: this.#engine.statistics,
+            costs: options.costs ?? EXECUTOR_COSTS,
+            parameterTypes: body.bindings.map((b) => b.type),
+          });
+          if (lowered.kind !== "modify") throw new TypeError("A trigger body must write");
+          return lowered.plan;
+        },
+        execute: (body, values, view) =>
+          this.#execute(
+            body,
+            values,
+            context,
+            {
+              snapshot: view,
+              statement: null,
+              writerHoldings: () => this.#writePath().writerHoldings(),
+            },
+            "atExecuted",
+          ),
+      }),
+    );
+  }
+
+  /**
+   * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
+   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time with RETURNING
+   * or ON CONFLICT (`#executeRowHooks`); one row at a time (native-command.ts). Each computes the
+   * statement anew, and only the one that succeeds shows its values: `run.execution` has the rows
+   * of RETURNING.
+   */
+  async #executeNativeOnTx(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    run: NativeRun,
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    const batches = this.#engine.triggerBatchPlan(
+      lowered.plan,
+      tx.catalog,
+      this.#rules(() => tx.catalog),
+    );
+    if (batches !== null && root.op === "modify") {
+      const batched = await this.#executeTriggerBatches(
+        lowered,
+        params,
+        context,
+        tx,
+        batches,
+        run,
+        batchInput,
+      );
+      if (batched !== null) return batched;
+    }
+    if (root.op === "modify" && (root.returning !== null || root.onConflict !== null)) {
+      const tables = rowHookTables(tx.catalog, root);
+      if (tables !== null)
+        return this.#executeRowHooks(lowered, params, context, tx, tables, run, batchInput);
+    }
+    // RETURNING that only batches can serve: run without it, the statement gives the error that
+    // stopped the batches. Should it succeed, it is undone and refused below.
+    const unreturned =
+      batches !== null &&
+      root.op === "modify" &&
+      root.returning !== null &&
+      root.onConflict === null;
     const options = this.#engine.options,
       queryId = this.#engine.nextQueryId();
     const result = await executeNativeCommand({
       transaction: tx,
       rootId: queryId,
-      plan: lowered.plan,
+      plan: unreturned
+        ? { ...lowered.plan, columns: [], root: { ...root, returning: null, output: [] } }
+        : lowered.plan,
       parameters: params,
       planner: options.planner,
       context: {
@@ -2093,6 +2191,7 @@ class ComposedSession implements EngineSession {
         ...(batchInput === undefined ? {} : { input: batchInput }),
       },
     });
+    if (unreturned) throw new UnsupportedPlanError(rowHooksRefusal("RETURNING"));
     return {
       command: lowered.command,
       rowCount: result.rowCount,
@@ -2112,20 +2211,19 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     tx: WriteTransaction,
+    plan: TriggerBatchPlan,
+    run: NativeRun,
     batchInput?: BatchInput,
   ) {
     const { root } = lowered.plan;
-    const plan = this.#engine.triggerBatchPlan(
-      lowered.plan,
-      tx.catalog,
-      this.#rules(() => tx.catalog),
-    );
-    if (plan === null || root.op !== "modify") return null;
+    if (root.op !== "modify") return null;
     const triggers = TriggerBatches.start({
       plan,
       governor: this.#engine.options.governor,
       label: `triggers#${String(this.#engine.nextQueryId())}`,
       statementTime: this.#statementTime(),
+      sequences: guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
+      sequenceSession: this.sequences,
       signal: context.signal,
     });
     if (triggers === null) return null;
@@ -2151,9 +2249,10 @@ class ComposedSession implements EngineSession {
         params,
         context,
         { snapshot: null, statement, rowRules },
-        "atExecuted",
+        run.returning,
         batchInput,
       );
+      run.execution = execution;
       const summary = await execution.executed;
       return {
         command: lowered.command,
@@ -2162,6 +2261,7 @@ class ComposedSession implements EngineSession {
         tables: plan.tables,
       };
     } catch (error) {
+      run.execution = null;
       execution?.cancel(error);
       statement.rollback();
       await execution?.settled?.().catch(() => undefined);
@@ -2171,6 +2271,54 @@ class ComposedSession implements EngineSession {
     } finally {
       await triggers.close();
     }
+  }
+
+  /** One row at a time on the ordinary write path, its triggers between the rows. */
+  async #executeRowHooks(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    tables: readonly number[],
+    run: NativeRun,
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    if (root.op !== "modify") throw new TypeError("Missing modification root");
+    const rowRules = new StatementRules(
+      tx.catalog,
+      root.tableId,
+      this.#rules(() => tx.catalog),
+      root,
+    );
+    const statement = tx.statement({
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+    });
+    let execution: Execution;
+    try {
+      this.#fireRowTriggers(statement, lowered.plan, context);
+      execution = this.#execute(
+        lowered.plan,
+        params,
+        context,
+        { snapshot: null, statement, rowRules },
+        run.returning,
+        batchInput,
+      );
+    } catch (error) {
+      statement.rollback();
+      throw error;
+    }
+    run.execution = execution;
+    const summary = await execution.executed;
+    return {
+      command: lowered.command,
+      rowCount: summary.rowCount,
+      counts: countsOf(summary, lowered, tx.catalog),
+      tables,
+    };
   }
 
   /** Same SQL/session/commit boundary as ordinary modifications; no public guard override. */
@@ -2198,15 +2346,26 @@ class ComposedSession implements EngineSession {
         this.#state = "failed";
         return failedRun(error);
       }
-      const done = this.#executeNativeOnTx(active, activeParams, context, tx, batchInput).then(
+      const run: NativeRun = { returning: "atExecuted", execution: null };
+      const stream = new DeferredStream(toOutputColumns(active.columns));
+      stream.setCancelHook((reason) => run.execution?.cancel(reason));
+      const done = this.#executeNativeOnTx(active, activeParams, context, tx, run, batchInput).then(
         ({ command, rowCount, counts }) => {
+          stream.attach(run.execution?.results ?? emptyStream());
           for (const [table, rows] of Object.entries(counts))
             this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
           return { command, rowCount, counts, lsn: null };
         },
+        (error: unknown) => {
+          stream.fail(error);
+          throw error;
+        },
       );
       return {
-        results: emptyStream(),
+        results: stream,
+        get cleaned() {
+          return retiredWith(done, run);
+        },
         columns: active.columns,
         catalogVersion: active.plan.catalogVersion,
         done: this.#abortOnFailure(done),
@@ -2221,14 +2380,7 @@ class ComposedSession implements EngineSession {
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
             : { lowered, params };
-        const active = resolved.lowered;
-        return {
-          executed: this.#executeNativeOnTx(active, resolved.params, context, tx, batchInput),
-          columns: active.columns,
-          catalogVersion: active.plan.catalogVersion,
-          acknowledge: () => undefined,
-          abort: () => undefined,
-        };
+        return this.#startNative(resolved.lowered, resolved.params, context, tx, batchInput);
       },
       context,
     );
@@ -2371,368 +2523,6 @@ class ComposedSession implements EngineSession {
       () => retired,
     );
     return run;
-  }
-
-  /**
-   * MERGE hooks only fire the target table's own triggers. Allow them only when no FK-cascaded
-   * descendant table and no table written by any trigger body has triggers or unsupported
-   * referential actions; otherwise refuse cleanly via `requireModifyRuntime` (0A000).
-   */
-  #canUseMergeTriggerHooks(catalog: CatalogView, root: Extract<Rel, { op: "modify" }>): boolean {
-    const tableId = root.tableId;
-    const actions = root.merge?.actions ?? [];
-    const events = new Set<TriggerEvent>();
-    if (actions.some((a) => a.action.kind === "insert")) events.add("insert");
-    if (actions.some((a) => a.action.kind === "update")) events.add("update");
-    if (actions.some((a) => a.action.kind === "delete")) events.add("delete");
-    const direct = catalog.triggers.filter((t) => t.tableId === tableId && events.has(t.event));
-    if (direct.length === 0) return false;
-    const visited = new Set<string>();
-    const queue: Array<{ readonly id: number; readonly event: "update" | "delete" }> = [];
-    if (events.has("delete")) queue.push({ id: tableId, event: "delete" });
-    if (events.has("update")) queue.push({ id: tableId, event: "update" });
-    while (queue.length > 0) {
-      const cur = queue.pop();
-      if (!cur) break;
-      const key = `${String(cur.id)}:${cur.event}`;
-      if (visited.has(key)) continue;
-      visited.add(key);
-      for (const child of catalog.tables) {
-        for (const fk of child.foreignKeys) {
-          if (fk.parentTableId !== cur.id || !fk.enforced) continue;
-          if (cur.event === "delete") {
-            if (fk.onDelete === "setDefault") return false;
-            const childEvent =
-              fk.onDelete === "cascade" ? "delete" : fk.onDelete === "setNull" ? "update" : null;
-            if (childEvent !== null) {
-              if (catalog.triggers.some((t) => t.tableId === child.id && t.event === childEvent))
-                return false;
-              queue.push({ id: child.id, event: childEvent });
-            }
-          } else if (fk.onUpdate !== "follow") {
-            return false;
-          } else {
-            if (catalog.triggers.some((t) => t.tableId === child.id && t.event === "update"))
-              return false;
-            queue.push({ id: child.id, event: "update" });
-          }
-        }
-      }
-    }
-    for (const trigger of direct) {
-      for (const body of trigger.statements) {
-        const bodyReach = statementRuleReach(catalog, body.targetTableId, {
-          ...root,
-          kind: body.kind,
-          tableId: body.targetTableId,
-          assigned: body.kind === "update" ? body.assignedColumnIds : [],
-        });
-        if (bodyReach.triggers || bodyReach.unsupportedReferentialActions) return false;
-      }
-    }
-    return true;
-  }
-
-  #mergeTriggerHooks(
-    statement: Statement,
-    tableId: number,
-    context: RunContext,
-  ): MergeTriggerHooks {
-    const compareNames = (a: string, b: string): number => {
-      let i = 0;
-      let j = 0;
-      while (i < a.length && j < b.length) {
-        const x = a.codePointAt(i) ?? 0;
-        const y = b.codePointAt(j) ?? 0;
-        if (x !== y) return x - y;
-        i += x > 65535 ? 2 : 1;
-        j += y > 65535 ? 2 : 1;
-      }
-      return a.length - i - (b.length - j);
-    };
-    // Per statement, per catalog view: the triggers that fire for one target, event and timing,
-    // in firing order, and each body's lowered plan. Every row of a MERGE fires the same bodies,
-    // so lowering (parse, bind, plan) once per body instead of once per row is the same plan:
-    // the catalog view is immutable (access/catalog.ts), the body's parameter types are fixed by
-    // its definition, and a plan is reusable data (owner plan caches re-execute plans too). A
-    // statement whose catalog view changes (a sequence step publishes a new view) re-lowers.
-    let memoCatalog: CatalogView | null = null;
-    const firingMemo = new Map<string, TriggerDef[]>();
-    const loweredMemo = new Map<object, ReturnType<StatementPlanner["lower"]>>();
-    const memoFor = (): void => {
-      if (memoCatalog === statement.catalog) return;
-      memoCatalog = statement.catalog;
-      firingMemo.clear();
-      loweredMemo.clear();
-    };
-    const triggersFor = (
-      targetTableId: number,
-      event: "insert" | "update" | "delete",
-      timing: "before" | "after",
-    ): TriggerDef[] => {
-      memoFor();
-      const key = `${String(targetTableId)}:${event}:${timing}`;
-      let firing = firingMemo.get(key);
-      if (firing === undefined) {
-        firing = statement.catalog.triggers
-          .filter((t) => t.tableId === targetTableId && t.event === event && t.timing === timing)
-          .sort((a, b) => compareNames(a.name, b.name) || a.id - b.id);
-        firingMemo.set(key, firing);
-      }
-      return firing;
-    };
-
-    const readBinding = (
-      table: TableDef,
-      row: readonly Vector[] | null,
-      columnId: number,
-    ): WireValue => {
-      if (row === null) return null;
-      const position = table.columns.findIndex((c) => c.id === columnId);
-      const col = table.columns[position];
-      const vec = row[position];
-      if (!col || !vec) return null;
-      if (!isValidSlot(vec, 0)) return null;
-      const flat = flatOf(vec);
-      const slot = slotIndex(vec, 0);
-      return scalarValue(
-        resultColumn(
-          { name: col.name, type: col.type, nullable: col.nullable },
-          col.type.kind === "int64",
-        ),
-        flat.data,
-        slot,
-      );
-    };
-
-    const runBody = async (
-      body: TriggerDef["statements"][number],
-      values: readonly WireValue[],
-    ): Promise<void> => {
-      context.signal.throwIfAborted();
-      memoFor();
-      let lowered = loweredMemo.get(body);
-      if (lowered === undefined) {
-        const options = this.#engine.options;
-        lowered = options.planner.lower(body.sql, {
-          catalog: statement.catalog,
-          statistics: this.#engine.statistics,
-          costs: options.costs ?? EXECUTOR_COSTS,
-          parameterTypes: body.bindings.map((b) => b.type),
-        });
-        loweredMemo.set(body, lowered);
-      }
-      if (lowered.kind !== "modify" || lowered.plan.root.op !== "modify")
-        throw new TypeError("Trigger body must be a modification");
-      const root = lowered.plan.root;
-      if (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete")
-        throw new TypeError("Unsupported trigger body kind");
-      const inputPlan: PhysicalPlan = {
-        root: root.input,
-        columns: root.input.output,
-        parameters: lowered.plan.parameters,
-        placeholderCount: lowered.plan.placeholderCount,
-        clockSlot: lowered.plan.clockSlot,
-        initPlans: lowered.plan.initPlans,
-        catalogVersion: lowered.plan.catalogVersion,
-        volatile: lowered.plan.volatile,
-      };
-      const ownView = statement.readOwn();
-      const frames: ResultFrame[] = [];
-      const dictionaries = new StreamDictionaries();
-      const materializeDictionaryColumn = (
-        wire: WireDictionary,
-        type: PhysicalType,
-      ): FlatVector => {
-        const len = wire.length;
-        let totalVarlen = 0;
-        let isVarlen = false;
-        for (let r = 0; r < len; r++) {
-          if (!validAt(wire.validity, r)) continue;
-          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-          if (!validAt(entries.validity, index)) continue;
-          if (entries.data.layout === "varlen") {
-            isVarlen = true;
-            totalVarlen +=
-              (entries.data.offsets[index + 1] ?? 0) - (entries.data.offsets[index] ?? 0);
-          }
-        }
-        const out = allocateFlat(type, len);
-        out.length = len;
-        if (isVarlen && out.data.layout === "varlen") {
-          const bytes = new Uint8Array(totalVarlen);
-          const offsets = new Int32Array(len + 1);
-          const validity = new Uint32Array(Math.ceil(len / 32));
-          let cursor = 0;
-          let hasNull = false;
-          for (let r = 0; r < len; r++) {
-            offsets[r] = cursor;
-            if (!validAt(wire.validity, r)) {
-              hasNull = true;
-              continue;
-            }
-            const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-            if (!validAt(entries.validity, index) || entries.data.layout !== "varlen") {
-              hasNull = true;
-              continue;
-            }
-            const start = entries.data.offsets[index] ?? 0;
-            const end = entries.data.offsets[index + 1] ?? start;
-            bytes.set(entries.data.bytes.subarray(start, end), cursor);
-            cursor += end - start;
-            setValidity(validity, r, true);
-          }
-          offsets[len] = cursor;
-          return {
-            form: "flat",
-            type,
-            length: len,
-            validity: hasNull ? validity : null,
-            data: { layout: "varlen", offsets, bytes },
-          };
-        }
-        const validity = new Uint32Array(Math.ceil(len / 32));
-        let hasNull = false;
-        for (let r = 0; r < len; r++) {
-          if (!validAt(wire.validity, r)) {
-            hasNull = true;
-            continue;
-          }
-          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-          if (!validAt(entries.validity, index)) {
-            hasNull = true;
-            continue;
-          }
-          copyFixedSlot(entries.data, index, out.data, r);
-          setValidity(validity, r, true);
-        }
-        return {
-          form: "flat",
-          type,
-          length: len,
-          validity: hasNull ? validity : null,
-          data: out.data,
-        };
-      };
-      try {
-        const exec = this.#execute(
-          inputPlan,
-          values,
-          context,
-          {
-            snapshot: ownView,
-            statement: null,
-            writerHoldings: () => this.#writePath().writerHoldings(),
-          },
-          "atExecuted",
-        );
-        for (;;) {
-          const frame = await exec.results.next();
-          if (frame === null) break;
-          frames.push(frame);
-        }
-        await exec.executed;
-        const writer = statement.table(body.targetTableId, {
-          inputView: ownView,
-          assigned: root.assigned,
-          onRepeat: root.onRepeat,
-        });
-        const types = root.input.output.map((c) => c.type);
-        for (const frame of frames) {
-          context.signal.throwIfAborted();
-          dictionaries.apply(frame.payload);
-          if (frame.payload.rowCount === 0) continue;
-          const columns: Vector[] = frame.payload.columns.map((wire, index): Vector => {
-            const type = types[index];
-            if (!type) throw new TypeError("Missing trigger body input column type");
-            if (wire.form === "flat") {
-              return {
-                form: "flat",
-                type,
-                length: wire.length,
-                validity: wire.validity,
-                data: wire.data,
-              };
-            }
-            if (wire.form === "constant") {
-              return {
-                form: "constant",
-                type,
-                length: wire.length,
-                value: {
-                  form: "flat",
-                  type,
-                  length: wire.value.length,
-                  validity: wire.value.validity,
-                  data: wire.value.data,
-                },
-              };
-            }
-            return materializeDictionaryColumn(wire, type);
-          });
-          const batch: Batch = {
-            length: frame.payload.rowCount,
-            selection: null,
-            columns,
-          };
-          const count = await writer[root.kind](batch, null);
-          if (count > 0 && root.kind !== "insert")
-            statement.noteFtsMutation(body.targetTableId, root.kind);
-        }
-      } finally {
-        for (const frame of frames) frame.release();
-        ownView.release();
-      }
-    };
-
-    const afterQueue: Array<{
-      readonly body: TriggerDef["statements"][number];
-      readonly values: readonly WireValue[];
-    }> = [];
-    const table = statement.catalog.table(tableId);
-    if (!table) throw new TypeError("Missing MERGE target table");
-
-    return {
-      before: async (event, oldRow, newRow) => {
-        for (const trigger of triggersFor(tableId, event, "before")) {
-          for (const body of trigger.statements) {
-            const values = body.bindings.map((binding) =>
-              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
-            );
-            await runBody(body, values);
-          }
-        }
-      },
-      after: (event, oldRow, newRow) => {
-        for (const trigger of triggersFor(tableId, event, "after")) {
-          for (const body of trigger.statements) {
-            const values = body.bindings.map((binding) =>
-              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
-            );
-            afterQueue.push({ body, values });
-          }
-        }
-        return Promise.resolve();
-      },
-      flushAfter: async () => {
-        // Indexed, not `shift()`: a MERGE over n rows queues n entries, and shifting each was
-        // O(n) of its own. A body that queues more (it cannot: bodies fire no MERGE hooks) would
-        // still be reached by the index.
-        let next = 0;
-        try {
-          while (next < afterQueue.length) {
-            const entry = afterQueue[next++];
-            if (!entry) break;
-            await runBody(entry.body, entry.values);
-          }
-        } finally {
-          afterQueue.splice(0, next);
-        }
-      },
-      close: () => {
-        afterQueue.length = 0;
-      },
-    };
   }
 
   #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
