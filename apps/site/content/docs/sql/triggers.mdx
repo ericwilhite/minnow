@@ -46,6 +46,8 @@ Plain `INSERT`, `UPDATE`, and `DELETE` statements and `db.insert()` fire the tab
 
 - `RETURNING` on a statement whose event has a trigger. Read the rows back with a `SELECT` in the same transaction.
 - `INSERT ... ON CONFLICT` and `db.upsert()` on a table with an `INSERT` trigger, and `ON CONFLICT DO UPDATE` and `db.upsert()` on a table with an `UPDATE` trigger. Use `MERGE`, or look for the row first in the same transaction.
+- A statement that takes a value from an identity column, a sequence, `random()`, or
+  `gen_random_uuid()`, also as a column default. Compute the value in your app and pass it.
 
 ## Execution order & foreign-key actions
 
@@ -61,6 +63,31 @@ Minnow follows PostgreSQL's trigger and referential-action ordering:
 Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), but only one level deep: a trigger's write can fire one more trigger. A longer chain fails with SQLSTATE `54001`, so runaway recursion stops cleanly.
 
 If a trigger statement fails any constraint or raises an error, the entire enclosing DML statement rolls back atomically.
+
+## Speed of large writes
+
+When a statement changes many rows, Minnow runs simple trigger bodies for many rows at once, with the
+same result as one row after the other. A trigger then adds a few microseconds per row. This applies
+to:
+
+- `INSERT ... VALUES` bodies, such as an audit log.
+- `UPDATE` and `DELETE` bodies whose `WHERE` compares every column of an index with `=`, such as a
+  primary key. Other conditions beside the key are fine.
+
+Other bodies run once per row and cost a millisecond or more each. The common causes are:
+
+- No index matches the body's `WHERE`.
+- The table the body writes has a trigger of its own for that event, or generated columns.
+- A `BEFORE` and an `AFTER` trigger write the same table.
+- The body changes a key, or deletes rows that another table references.
+
+A statement that fails also runs its triggers row by row, to report the error of the first row that
+fails.
+
+Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
+the child rows of many parents at once. For `SET DEFAULT` and `ON UPDATE` actions, some schemas still
+take a millisecond or more per parent row: a table that references itself, two foreign keys that reach
+the same child table, a `NOT ENFORCED` foreign key, or a default that is not a constant.
 
 ## Dropping a trigger
 

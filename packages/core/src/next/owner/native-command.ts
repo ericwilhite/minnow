@@ -125,7 +125,7 @@ function fixedRule(expr: ScalarExpr): void {
       refuse("parameterized native row rule");
   }
 }
-function qualify(program: TableRules): void {
+export function qualify(program: TableRules): void {
   const p = tableRuleProgram(program);
   if (!p) return;
   for (const check of p.checks) fixedRule(check.condition);
@@ -140,7 +140,8 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
     ? tableRuleMinimumBytes(binding.program, 1)
     : columnRuleMinimumBytes(binding.table, 1);
 }
-function checkPlan(plan: PhysicalPlan): void {
+/** What no row trigger runtime supports: 0A000. Also asked before a batched run. */
+export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
   if (root.op === "modify" && root.kind === "merge")
     refuse("MERGE with cascaded or nested triggers");

@@ -290,10 +290,12 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   let supplied: (def: ColumnDef) => Typed | undefined;
   let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
-    const query = lowerBlock(
-      prepareQuery(statement.query, builder.catalog, { nested: true }),
-      builder,
-    );
+    const source = prepareQuery(statement.query, builder.catalog, { nested: true });
+    // PostgreSQL leaves the untyped items of the SELECT itself (NULL, a string literal, `$n`) to
+    // the target column. (Those DISTINCT compares are in a block of their own, and text.)
+    const query = lowerBlock(source, builder, undefined, {
+      setOperand: source.orderBy.length === 0,
+    });
     if (query.columns.length > targets.length)
       throw new PlanningError("INSERT has more expressions than target columns", "42601");
     if (query.columns.length < targets.length && explicitColumns)
@@ -305,7 +307,7 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
       const source = query.columns[position];
       if (position === -1 || source === undefined) return undefined;
       return coerce(
-        {
+        query.pending?.[position] ?? {
           expr: { op: "column", index: position, type: source.type },
           nullable: source.nullable,
           big: source.big,

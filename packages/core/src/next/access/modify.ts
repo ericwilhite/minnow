@@ -71,7 +71,8 @@ import type { Batch, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
-import type { LentHoldings, StatementHoldings } from "../memory/governor.js";
+import type { Grant, LentHoldings, StatementHoldings } from "../memory/governor.js";
+import type { TriggerEvent } from "./trigger-def.js";
 
 export interface StatementOptions {
   /** Owner-classified query: retains a read view but may not open row or DDL writers.
@@ -88,6 +89,52 @@ export interface StatementOptions {
   readonly targets?: { testAndSet(tableId: number, rowId: number): MaybePromise<boolean> };
   /** Cancels waits inside the statement (backpressure, index reads). */
   readonly signal?: AbortSignal;
+  /** Fires the row triggers of every table the statement writes, foreign-key actions included. */
+  readonly triggers?: TableRowTriggers;
+}
+
+/**
+ * The row triggers of one statement, run for many rows at a time (owner/trigger-batches.ts). The
+ * write path hands over every row it wrote, once the row is in, and lets the triggers run between
+ * two of its writes, before the foreign-key actions of the rows so far, and before the checks at
+ * the statement's end. The owner gives it only where running them later than their own rows
+ * cannot be told apart, and runs a statement that fails again without it.
+ */
+export interface TableRowTriggers {
+  /** Columns of the old row the triggers of `event` read; null when none fires. */
+  oldColumns(tableId: number, event: TriggerEvent): ReadonlySet<number> | null;
+  /**
+   * Copies `count` written rows (physical rows `rows`, or the first `count`): complete rows in
+   * catalog order, the old ones with at least `oldColumns`. Throws when it cannot hold them.
+   */
+  capture(
+    tableId: number,
+    event: TriggerEvent,
+    old: readonly Vector[] | null,
+    next: readonly Vector[] | null,
+    rows: Uint16Array | null,
+    count: number,
+  ): void;
+  /** Rows wait for their triggers. */
+  readonly pending: boolean;
+  /** Enough rows wait for `run` to be worth its cost now. */
+  readonly due: boolean;
+  /** Fires the triggers of every waiting row, through this statement's writers. */
+  run(): Promise<void>;
+  /** What the triggers keep held while the statement waits for memory. */
+  readonly grants: readonly Grant[];
+  /** Null unless the statement also runs the foreign-key actions that name a mode. */
+  readonly actions: ReferentialActions | null;
+}
+
+/**
+ * ON DELETE SET DEFAULT and every explicit ON UPDATE action, run for all parent rows of a
+ * statement together. Given only where that ends as PostgreSQL's row by row does, or fails; a
+ * statement that fails is run again row by row, so which rule it broke first is not decided here.
+ */
+export interface ReferentialActions {
+  /** Per foreign key with SET DEFAULT: one value (row 0) for each of its columns, in order. */
+  readonly defaults: ReadonlyMap<number, readonly Vector[]>;
 }
 
 export interface Statement {
@@ -118,6 +165,10 @@ export interface Statement {
    * may take long; `rules` validates new CHECKs. Later statements see the new catalog.
    */
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
+  /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
+  readonly firesTriggers?: boolean;
+  /** It runs explicit foreign-key actions itself too (`TableRowTriggers.actions`). */
+  readonly runsReferentialActions?: boolean;
   /** Whether a change feed is open, so that each row this statement writes is owed to it (a live
    * query's re-keys). Absent: not known, so assume it is. */
   readonly changesWatched?: boolean;

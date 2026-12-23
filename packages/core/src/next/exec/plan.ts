@@ -687,10 +687,14 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     rules === undefined ? statementRuleReach(statement.catalog, rel.tableId, rel) : null;
   if (
     (rules?.requiresTriggers ?? reach?.triggers ?? false) &&
+    statement.firesTriggers !== true &&
     !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
   )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
-  if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
+  if (
+    (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false) &&
+    statement.runsReferentialActions !== true
+  )
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
 }
 

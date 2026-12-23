@@ -107,7 +107,7 @@ for (const seed of seedsFor("next-bulk-write", [0xb01c, 0xb01d, 0xb01e, 0xb01f])
       const older = part === 5;
       const checked = part === 6;
       const wide = chance(0.4);
-      // (A trigger's body runs a row at a time, so its table is small, and small enough counts.)
+      // (A trigger's table is small, and small enough counts.)
       const sizes = trigger
         ? [100 + pick(100), 200 + pick(100), 300 + pick(200)]
         : [300 + pick(500), 2100 + pick(3000), CLEAR_TABLE_ROWS + pick(3000)];
