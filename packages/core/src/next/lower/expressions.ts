@@ -59,6 +59,7 @@ import {
   lowerJsonbDelete,
   type Call,
 } from "./document-functions.js";
+import { lowerArrayCall } from "./array-functions.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   boolLiteral,
@@ -1646,6 +1647,8 @@ function lowerCall(
       "42803",
     );
   const lowered = args.map((arg) => lowerExpression(arg, scope, state));
+  const arrayCall = lowerArrayCall(name, lowered, state.parameters);
+  if (arrayCall !== undefined) return arrayCall;
   const document = lowerDocumentCall(name, lowered, state.parameters, callIn(state));
   if (document !== undefined) return document;
   const fn = isDatePart(expression) ? "date_part" : FUNCTION_NAMES[name];

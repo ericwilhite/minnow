@@ -9,6 +9,12 @@ export const nextFunctions: ReadonlySet<string> = new Set([
   "JSON_ARRAY_LENGTH",
   "JSONB_ARRAY_LENGTH",
   "JSONB_SET",
+  "CARDINALITY",
+  "ARRAY_NDIMS",
+  "ARRAY_LENGTH",
+  "ARRAY_LOWER",
+  "ARRAY_UPPER",
+  "ARRAY_POSITION",
 ]);
 
 /** The JSON operators next/ reads, by spelling: the plan name of each one's call. */

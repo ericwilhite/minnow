@@ -47,6 +47,7 @@ import { compileJsonEdit } from "./json-edit.js";
 import { compileJsonInspect } from "./json-inspect.js";
 import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
+import { compileArrayInspect } from "./array-inspect.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import {
@@ -611,6 +612,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileSqlJson(expr.fn, expr.type, args, arena);
     case "regex":
       return compileRegex(expr.fn, expr.type, args, arena);
+    case "arrayInspect":
+      return compileArrayInspect(expr.fn, expr.type, args, arena);
     case "array":
       return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {

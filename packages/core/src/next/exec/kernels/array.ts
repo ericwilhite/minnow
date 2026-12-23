@@ -645,7 +645,8 @@ function decimalCanonicalKey(
   return `${coefficient < 0n ? "-" : ""}${digits}e${String(exp)}`;
 }
 
-function intervalTotalMicros(iv: {
+/** An interval as one number: PostgreSQL compares a month as 30 days and a day as 24 hours. */
+export function intervalTotalMicros(iv: {
   readonly months: number;
   readonly days: number;
   readonly micros: bigint;

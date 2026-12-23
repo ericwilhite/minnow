@@ -158,7 +158,7 @@ function twosComplement(value: bigint): Uint8Array {
   return out;
 }
 
-function fromTwosComplement(bytes: Uint8Array): bigint {
+export function integerFromTwosComplement(bytes: Uint8Array): bigint {
   let length = bytes.length;
   while (length > 1) {
     const last = bytes[length - 1],
@@ -558,7 +558,7 @@ export function* arrayValueElements(
         if (significant > Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + NUMERIC_MAX_SCALE) / 2) + 1)
           throw new MalformedArrayError("Array NUMERIC coefficient is out of range");
         yield { scratchBytes: 4096 + 16 * significant };
-        yield checked({ coefficient: fromTwosComplement(encoded.subarray(0, significant)), scale });
+        yield checked({ coefficient: integerFromTwosComplement(encoded.subarray(0, significant)), scale });
         break;
       }
       case 12: {

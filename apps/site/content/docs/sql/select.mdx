@@ -28,6 +28,23 @@ WHERE status = ANY(ARRAY['returned', 'cancelled'])
   AND store_id <> ALL(ARRAY[1, 2])
 ```
 
+Read an array with a one-based subscript and these functions:
+
+```sql
+SELECT o.order_id,
+       (array_agg(l.product_id ORDER BY l.product_id))[1] AS first_product,
+       cardinality(array_agg(l.product_id)) AS lines,
+       array_position(array_agg(l.product_id ORDER BY l.product_id), 7) AS place_of_seven
+FROM orders o
+JOIN order_items l ON l.order_id = o.order_id
+GROUP BY o.order_id
+ORDER BY o.order_id
+LIMIT 5
+```
+
+`array_length(a, 1)` gives NULL for an empty array, as in PostgreSQL; `cardinality(a)` gives 0.
+`array_lower`, `array_upper`, and `array_ndims` are also available.
+
 ## Dates, timestamps, and intervals
 
 Subtracting timestamps gives an `INTERVAL`; subtracting `DATE` values gives an integer number of days:

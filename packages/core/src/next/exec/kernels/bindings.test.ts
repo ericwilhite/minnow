@@ -273,6 +273,8 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
       : [BOOL];
     for (const variable of variables) {
       const types = argumentTypes(overload, variable);
+      if ("kernel" in binding && binding.kernel === "arrayInspect")
+        types[0] = { kind: "array", element: variable };
       const run = () => {
         const compiled = compileFor(callOf(fn, overload, types), types);
         const output = compiled.evaluate(

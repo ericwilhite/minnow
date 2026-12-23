@@ -1669,7 +1669,7 @@
       "id": "type.array",
       "status": "supported",
       "example": "SELECT ARRAY[1, 2] AS pair",
-      "notes": "An array is a JavaScript array in results and in bound parameters. One-based scalar subscripts, ARRAY_AGG, ANY/ALL over an array, and casts to an array type, as in ARRAY[]::int[] or '{1,2}'::int[], are supported, and so is concatenation (see array.concat). Array functions such as array_length and cardinality are not."
+      "notes": "An array is a JavaScript array in results and in bound parameters. One-based scalar subscripts, ARRAY_AGG, ANY/ALL over an array, and casts to an array type, as in ARRAY[]::int[] or '{1,2}'::int[], are supported, and so are concatenation (see array.concat) and the functions of array.functions."
     },
     {
       "id": "type.array-subscript",
@@ -1688,6 +1688,12 @@
       "status": "supported",
       "example": "SELECT ARRAY[1, 2] || ARRAY[3] AS combined",
       "notes": "Array concatenation (||) supports array || array and element concatenation, matching PostgreSQL."
+    },
+    {
+      "id": "array.functions",
+      "status": "supported",
+      "example": "SELECT array_length(ARRAY[1, 2, 3], 1) AS length, cardinality(ARRAY[1, 2]) AS items, array_position(ARRAY['a', 'b'], 'b') AS place",
+      "notes": "array_length, array_lower, array_upper, array_ndims, cardinality, and array_position (with an optional start). array_length of an empty array is NULL, as in PostgreSQL; cardinality gives 0. The other array functions, such as array_to_string, string_to_array, array_append, array_remove, and array_positions, are not supported; append with ||."
     },
     {
       "id": "json.concat",

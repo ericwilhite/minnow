@@ -15989,6 +15989,27 @@ export const JSON_ROWS_REACH = [
   "left without a match",
 ] as const;
 
+/**
+ * next/testing/array-functions-pglite.test.ts: each function with a value and with NULL,
+ * array_position over every element type, and the refusals.
+ */
+export const ARRAY_FUNCTIONS_REACH = [
+  ...["array_length", "array_ndims", "array_lower", "array_upper", "cardinality", "at"].flatMap(
+    (form) => [`${form} value`, `${form} null`],
+  ),
+  ...["i", "t", "m", "f", "r", "v", "d", "z", "u", "b", "g"].flatMap((column) => [
+    `position ${column} value`,
+    `position ${column} null`,
+  ]),
+  "position start",
+  "position mixed types",
+  "position 0A000",
+  "position 22004",
+  "row",
+  "table",
+  "filter",
+] as const;
+
 /** next/testing/jsonb-functions-pglite.test.ts: each form's outcomes, and how its row was read. */
 export const JSONB_FUNCTIONS_REACH = [
   ...["@>", "<@", "?", "?|", "?&", "||", "typeof"].flatMap((form) => [

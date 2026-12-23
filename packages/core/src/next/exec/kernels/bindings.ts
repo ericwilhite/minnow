@@ -37,6 +37,7 @@ export type CallKernel =
   | "temporalFn"
   | "json"
   | "jsonInspect"
+  | "arrayInspect"
   | "jsonEdit"
   | "sqlJson"
   | "regex"
@@ -193,6 +194,9 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   neg: per({ ...each(NUMERIC, 1, { kernel: "neg" }), interval: INTERVAL }),
   ...bindAll("textcat array_append array_prepend", { kernel: "concat" }),
   array_cat: { kernel: "concat", kinds: new Set(["array"]) },
+  ...bindAll("cardinality array_ndims array_length array_lower array_upper array_position", {
+    kernel: "arrayInspect",
+  }),
   ...bindAll("array_construct array_at array_any array_all", { kernel: "array" }),
   round: ROUND_TRUNC,
   trunc: ROUND_TRUNC,

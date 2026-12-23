@@ -112,6 +112,8 @@ for the semver and stored-format compatibility policy.
     `jsonb_each_text`, `jsonb_object_keys`, and their `json_` forms. They read constants, parameters,
     and columns of the tables before them (`FROM p, jsonb_array_elements_text(p.tags) AS tag`), with
     `LATERAL`, `LEFT JOIN … ON true`, `WITH ORDINALITY`, and column aliases.
+  - Array functions: `array_length`, `cardinality`, `array_position`, `array_lower`, `array_upper`,
+    and `array_ndims`.
 
 ### Changed
 

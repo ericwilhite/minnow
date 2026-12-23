@@ -197,6 +197,13 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_prepend: sig("a,T>T", { arrayArgument: 1 }),
   array_construct: sig("T>A", { variadic: true }),
   array_at: sig("T,i4>E"),
+  // `any` is the array, and array_position's element: lower/array-functions.ts checks them.
+  cardinality: sig("a>i4"),
+  array_ndims: sig("a>i4"),
+  array_length: sig("a,i4>i4"),
+  array_lower: sig("a,i4>i4"),
+  array_upper: sig("a,i4>i4"),
+  array_position: sig("a,a>i4|a,a,i4>i4"),
   array_any: sig("a,a,t>b|a,a,t,t>b"),
   array_all: sig("a,a,t>b|a,a,t,t>b"),
 
@@ -322,6 +329,7 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "array_append",
   "array_prepend",
   "array_construct",
+  "array_position",
   "array_any",
   "array_all",
   "json_record",
