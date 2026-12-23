@@ -1749,13 +1749,12 @@ function lowerBlockBody(
     if (resolved === undefined) throw new PlanningError("select item vanished", "XX000");
     return resolved;
   });
-  // Unknown-typed constants and parameters a set operation still resolves.
+  // Unknown-typed constants and parameters a set operation or an INSERT's columns still resolve.
+  // Sorting by a constant settles it as text (PostgreSQL's addTargetToSortList).
   const pending = keptIndices.map((index) => {
     const typed = raw[index];
-    return typed !== undefined &&
-      (typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true)
-      ? typed
-      : undefined;
+    const kind = usedOrderPositions.has(index) ? undefined : typed?.pending?.kind;
+    return kind === "null" || kind === "text" || unknown[index] === true ? typed : undefined;
   });
 
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
