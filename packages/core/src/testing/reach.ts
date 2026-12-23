@@ -84,6 +84,27 @@ export const INDEX_BUILD_REACH = [
   "reopened under a smaller cap",
 ] as const;
 
+/** next/testing/index-root-generated.test.ts: what an index was logged on, and what roots it met. */
+export const INDEX_ROOT_REACH = [
+  "index logged",
+  "indexed after its TRUNCATE in one transaction",
+  "truncated after its index in one transaction",
+  "indexed after all its rows were deleted",
+  "indexed in the transaction that made it",
+  "indexed under a dropped table's name",
+  "several indexes in one transaction",
+  "index dropped in the transaction that made it",
+  "support index rebuilt by ALTER TABLE",
+  "truncated while a build is pending",
+  "index dropped while a build is pending",
+  "root published below a pending build",
+  "builds in sorted pieces",
+  "index builds replayed",
+  "several builds in sorted pieces replayed",
+  "power lost after the commit",
+  "power lost at a storage step",
+] as const;
+
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
 export const TRIGGER_DEFAULT_REACH = [
   "INSERT VALUES",

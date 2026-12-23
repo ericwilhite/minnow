@@ -672,6 +672,19 @@ function minSeq(memtable: Memtable): number {
   return min;
 }
 
+/**
+ * The seq the entries after `memtables[from - 1]` start at, or Infinity when there are none. A
+ * memtable with none of its own says nothing about the next: the one an index build replayed
+ * into is empty once its entries went to sorted runs, and stands between that commit's builds.
+ */
+function nextSeq(memtables: readonly Memtable[], from: number): number {
+  for (let k = from; k < memtables.length; k++) {
+    const seq = minSeq(need(memtables[k]));
+    if (seq !== Infinity) return seq;
+  }
+  return Infinity;
+}
+
 /** The commit credit recovery keeps: the log appender's header buffer, built when it ends. */
 const RECOVERY_COMMIT_BYTES = LOG_HEADER_BYTES + COMMIT_BUFFER_OVERHEAD;
 /** The objects one sequence reservation makes while it is encoded, and the longest body it has. */
@@ -9137,10 +9150,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // tombstone. Its marker is not an LSN; wait for commit/rollback, not log durability.
       if (through > MAX_LSN) break;
       set.push(memtable);
-      const next = memtables[k + 1];
-      if (next === undefined || minSeq(next) > through) {
-        return { set, through, complete: next === undefined };
-      }
+      if (nextSeq(memtables, k + 1) > through)
+        return { set, through, complete: k + 1 === memtables.length };
     }
     return null;
   }
@@ -9240,8 +9251,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // tombstone. Its marker is not an LSN; wait for commit/rollback, not log durability.
         if (through > MAX_LSN) break;
         set.push(memtable);
-        const next = memtables[k + 1];
-        if (next === undefined || minSeq(next) > through) {
+        if (nextSeq(memtables, k + 1) > through) {
           if (through > this.durableLsn) {
             const wait = this.#appender.durable(through);
             if (wait === null) continue;
@@ -14281,7 +14291,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // Reconciled with this root's catalog (review B3-p2b-3 C3): an index the catalog dropped
         // leaves the table root in this publication even when the table itself did not change;
         // the index-drop pass below retires its runs.
-        const root = withCatalogIndexes(state.root, def, settles !== undefined);
+        const root = withCatalogIndexes(
+          state.root,
+          def,
+          settles !== undefined || hasNoRows(state.root),
+        );
         tables.push(
           settles === undefined
             ? root
@@ -14504,7 +14518,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 }
 
-/** `root` without the indexes `def` (the publication's catalog) no longer has. */
+/**
+ * Whether `root` stores no committed rows as of its checkpoint, so every index is empty there: one
+ * the root lacks can be added with no runs, and replay gives later rows their entries. No pending
+ * record need settle it: a TRUNCATE's empty storage is in a root held below the truncate, by
+ * another table's index build, before the indexes logged with it are, and its checkpoint, just
+ * below the truncate, covers those logged earlier.
+ */
+function hasNoRows(root: TableRoot): boolean {
+  return root.groupCount === 0;
+}
+
 /**
  * `root` with exactly the index roots `def` (the publishing root's catalog) has: dropped ones
  * leave. With `addBuilt`, an index the root lacks is added with no runs; only for a table quiet
