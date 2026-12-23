@@ -17421,3 +17421,10 @@ export const POST_LOAD_STALL_REACH = [
   "post-createIndex writes stayed below frozen cap",
   "writer woke after one merge step while next merge ran",
 ] as const;
+
+/** Batched multi-table metadata loading on open (`open-batched-load.test.ts`). */
+export const BATCHED_LOAD_REACH = [
+  "multi-table open batched space reads",
+  "batch ReadDeniedError fell back to single-blob reads",
+  "corrupted statistics mid-chunk rolled back metadata charges",
+] as const;

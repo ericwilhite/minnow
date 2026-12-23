@@ -306,6 +306,8 @@ import {
 import { IDLE_FLUSH_MS, LogAppender, type LogPosition } from "./log.js";
 import { BlobCache, fullBlobKey } from "../format/blob-cache.js";
 import {
+  decodeGroupIndex,
+  decodeGroupPage,
   decodeGroupRoot,
   decodeManifestRoot,
   encodeGroupRoot,
@@ -1656,104 +1658,239 @@ export class WritePathImpl implements WritePath, EngineHooks {
   async #load(): Promise<void> {
     const root = this.#root;
     const built: GroupDirectory[] = [];
-    try {
-      for (const table of root.tables) {
-        if (this.#catalog.table(table.tableId)?.schemaVersion !== table.schemaVersion)
-          throw new ManifestCorruptionError(
-            "Table replay schema disagrees with checkpoint catalog",
-          );
-        let groups = GroupDirectory.EMPTY;
-        let pages: readonly GroupPageEntry[] = [];
-        let metadataBytes = 0;
-        if (!isEmptyDirectory(table.groups)) {
-          const index = await this.#metadata.groupIndex(table.groups, this.#grant);
-          // The page index is charged before it is materialized; each directory chunk is charged
-          // (exactly) before its buffer exists (review B3-p2a-3, ruling on findings 1, 2, 6).
-          metadataBytes = pageIndexBytes(index.value.length);
+    const batchCap = Math.min(256 * 1024, Math.max(0, Math.floor(this.#governorCap / 16)));
+    const readWithFallback = async (
+      refs: readonly BlobRef[],
+      consume: (index: number, bytes: Uint8Array) => Promise<void>,
+    ): Promise<void> => {
+      if (refs.length === 0) return;
+      if (refs.length > 1 && batchCap > 0) {
+        let lease: Awaited<ReturnType<Space["read"]>> | null = null;
+        try {
+          lease = await this.#space.read(refs, { budget: this.#grant });
+        } catch (error) {
+          if (!(error instanceof ReadDeniedError)) throw error;
+          // Fall back to single-blob reads when the cap cannot lease the whole batch at once.
+        }
+        if (lease !== null) {
           try {
-            await this.#metadataRetry(
-              () => this.#chargeMetadata(metadataBytes),
-              this.#recoverySignal,
-            );
-          } catch (error) {
-            index.release();
-            throw error;
+            for (let i = 0; i < refs.length; i++) {
+              await consume(i, need(lease.bytes[i]));
+            }
+            return;
+          } finally {
+            lease.release();
           }
-          pages = [...index.value];
-          index.release();
-          const builder = GroupDirectory.builder(this.#metadataBudget).expect(table.groupCount);
-          try {
-            for (const page of pages) {
-              const held = await this.#metadata.groupPage(page.ref, this.#grant);
+        }
+      }
+      for (let i = 0; i < refs.length; i++) {
+        const ref = need(refs[i]);
+        const lease = await this.#space.read([ref], { budget: this.#grant });
+        try {
+          await consume(i, need(lease.bytes[0]));
+        } finally {
+          lease.release();
+        }
+      }
+    };
+    try {
+      // Partition tables into bounded read batches so multi-table opens (e.g. 200 tables) coalesce
+      // group indexes, statistics, and group directory pages into a handful of storage reads.
+      let cursor = 0;
+      while (cursor < root.tables.length) {
+        if (cursor > 0 && taskClock.due()) await yieldTask();
+        const chunkTables: TableRoot[] = [];
+        const stage1Refs: BlobRef[] = [];
+        const groupIndexSlot: number[] = [];
+        const statsSlot: number[] = [];
+        let stage1Bytes = 0;
+        while (cursor < root.tables.length && chunkTables.length < 128) {
+          const table = need(root.tables[cursor]);
+          if (this.#catalog.table(table.tableId)?.schemaVersion !== table.schemaVersion)
+            throw new ManifestCorruptionError(
+              "Table replay schema disagrees with checkpoint catalog",
+            );
+          const hasGroups = !isEmptyDirectory(table.groups);
+          const needBytes = (hasGroups ? table.groups.length : 0) + (table.statistics?.length ?? 0);
+          if (chunkTables.length > 0 && stage1Bytes + needBytes > batchCap) break;
+          chunkTables.push(table);
+          if (hasGroups) {
+            groupIndexSlot.push(stage1Refs.length);
+            stage1Refs.push(table.groups);
+          } else {
+            groupIndexSlot.push(-1);
+          }
+          if (table.statistics !== null) {
+            statsSlot.push(stage1Refs.length);
+            stage1Refs.push(table.statistics);
+          } else {
+            statsSlot.push(-1);
+          }
+          stage1Bytes += needBytes;
+          cursor += 1;
+        }
+
+        const chunkPages: Array<readonly GroupPageEntry[]> = chunkTables.map(() => []);
+        const chunkMetadataBytes: number[] = chunkTables.map(() => 0);
+        const chunkStats: Array<ReturnType<typeof decodeTableStatistics> | null> = chunkTables.map(
+          () => null,
+        );
+        const chunkBuilders: Array<ReturnType<typeof GroupDirectory.builder> | null> =
+          chunkTables.map(() => null);
+        let committedCount = 0;
+
+        try {
+          // Stage 1: read group indexes and table statistics for the whole chunk in one batch.
+          const slotOwner = new Array<{ kind: "groupIndex" | "stats"; tableIndex: number }>(
+            stage1Refs.length,
+          );
+          for (let i = 0; i < chunkTables.length; i++) {
+            const gSlot = need(groupIndexSlot[i]);
+            if (gSlot >= 0) slotOwner[gSlot] = { kind: "groupIndex", tableIndex: i };
+            const sSlot = need(statsSlot[i]);
+            if (sSlot >= 0) slotOwner[sSlot] = { kind: "stats", tableIndex: i };
+          }
+          await readWithFallback(stage1Refs, async (slot, bytes) => {
+            const owner = need(slotOwner[slot]);
+            const i = owner.tableIndex;
+            const table = need(chunkTables[i]);
+            if (owner.kind === "groupIndex") {
+              const parsed = await this.#metadataRetry(
+                () => decodeGroupIndex(bytes, this.#grant),
+                this.#recoverySignal,
+              );
+              const pagesBytes = pageIndexBytes(parsed.value.length);
               try {
-                for (const group of held.value) {
+                await this.#metadataRetry(
+                  () => this.#chargeMetadata(pagesBytes),
+                  this.#recoverySignal,
+                );
+              } finally {
+                this.#grant.free(parsed.charge);
+              }
+              chunkMetadataBytes[i] = pagesBytes;
+              chunkPages[i] = [...parsed.value];
+            } else {
+              const parsed = await this.#metadataRetry(
+                () => decodeTableStatistics(bytes, this.#metadataBudget),
+                this.#recoverySignal,
+              );
+              chunkStats[i] = parsed;
+              if (parsed.value.groupCount !== table.groupCount)
+                throw new ManifestCorruptionError(
+                  `Table ${String(table.tableId)}'s statistics cover ${String(parsed.value.groupCount)} of ${String(table.groupCount)} groups`,
+                );
+            }
+          });
+          for (const table of chunkTables) {
+            if (table.statistics === null && table.groupCount > 0)
+              throw new ManifestCorruptionError(
+                `Table ${String(table.tableId)} has groups but no statistics`,
+              );
+          }
+
+          // Stage 2: read all group directory pages for the chunk in bounded batches.
+          const pageTasks: Array<{ tableIndex: number; ref: BlobRef }> = [];
+          for (let i = 0; i < chunkTables.length; i++) {
+            const pages = need(chunkPages[i]);
+            if (pages.length === 0) continue;
+            const table = need(chunkTables[i]);
+            chunkBuilders[i] = GroupDirectory.builder(this.#metadataBudget).expect(
+              table.groupCount,
+            );
+            for (const page of pages) pageTasks.push({ tableIndex: i, ref: page.ref });
+          }
+          let pCursor = 0;
+          while (pCursor < pageTasks.length) {
+            const batchRefs: BlobRef[] = [];
+            const batchOwners: number[] = [];
+            let batchBytes = 0;
+            while (pCursor < pageTasks.length && batchRefs.length < 256) {
+              const task = need(pageTasks[pCursor]);
+              if (batchRefs.length > 0 && batchBytes + task.ref.length > batchCap) break;
+              batchRefs.push(task.ref);
+              batchOwners.push(task.tableIndex);
+              batchBytes += task.ref.length;
+              pCursor += 1;
+            }
+            await readWithFallback(batchRefs, async (slot, bytes) => {
+              const builder = need(chunkBuilders[need(batchOwners[slot])]);
+              const parsed = await this.#metadataRetry(
+                () => decodeGroupPage(bytes, this.#grant),
+                this.#recoverySignal,
+              );
+              try {
+                for (const group of parsed.value) {
                   await this.#metadataRetry(() => builder.add(group), this.#recoverySignal);
                 }
               } finally {
-                held.release();
+                this.#grant.free(parsed.charge);
               }
-            }
-            groups = await this.#metadataRetry(() => builder.finish(), this.#recoverySignal);
-          } catch (error) {
-            builder.abandon();
-            this.#chargeMetadata(-metadataBytes);
-            throw error;
+            });
           }
-          built.push(groups);
+
+          // Finalize each table in the chunk.
+          for (let i = 0; i < chunkTables.length; i++) {
+            const table = need(chunkTables[i]);
+            const pages = need(chunkPages[i]);
+            const builder = chunkBuilders[i] ?? null;
+            let groups = GroupDirectory.EMPTY;
+            if (builder !== null) {
+              groups = await this.#metadataRetry(() => builder.finish(), this.#recoverySignal);
+              chunkBuilders[i] = null;
+              built.push(groups);
+            }
+            const runs = new Map<number, readonly RunRef[]>();
+            for (const index of [table.keyIndex, ...table.secondaryIndexes])
+              if (index !== null) runs.set(index.indexId, index.runs);
+            const generation = this.#nextGeneration++;
+            const stats = chunkStats[i] ?? null;
+            const state: TableState = {
+              tableId: table.tableId,
+              view: {
+                tableId: table.tableId,
+                generation,
+                groups,
+                runs,
+                groupDeletes: new GroupDeletes(this.#grant),
+                foldedThrough: table.flushedThroughLsn,
+                groupSources: new Map(),
+                memtables: [],
+              },
+              root: table,
+              createdLsn: 0,
+              flushedThroughLsn: table.flushedThroughLsn,
+              nextRowId: table.nextRowId,
+              nextGroupId: groups.nextGroupId,
+              stagings: new Map(),
+              pages,
+              metadataBytes: need(chunkMetadataBytes[i]) + (stats?.charge ?? 0),
+              pendingTruncate: null,
+              truncatedLsn: table.truncatedThroughLsn === 0 ? null : table.truncatedThroughLsn,
+              generation,
+              successor: null,
+            };
+            if (stats !== null) {
+              residentChanged();
+              this.#summaries.set(
+                table.tableId,
+                new Map(stats.value.columns.map((column) => [column.columnId, { ...column }])),
+              );
+            }
+            this.#tables.set(table.tableId, state);
+            this.#rootGenerations.set(table.tableId, state.generation);
+            committedCount = i + 1;
+          }
+        } catch (error) {
+          for (let i = committedCount; i < chunkTables.length; i++) {
+            chunkBuilders[i]?.abandon();
+            const mb = chunkMetadataBytes[i] ?? 0;
+            if (mb > 0) this.#chargeMetadata(-mb);
+            const st = chunkStats[i] ?? null;
+            if (st !== null) this.#metadataBudget.free(st.charge);
+          }
+          throw error;
         }
-        const runs = new Map<number, readonly RunRef[]>();
-        for (const index of [table.keyIndex, ...table.secondaryIndexes])
-          if (index !== null) runs.set(index.indexId, index.runs);
-        const generation = this.#nextGeneration++;
-        const state: TableState = {
-          tableId: table.tableId,
-          view: {
-            tableId: table.tableId,
-            generation,
-            groups,
-            runs,
-            groupDeletes: new GroupDeletes(this.#grant),
-            foldedThrough: table.flushedThroughLsn,
-            groupSources: new Map(),
-            memtables: [],
-          },
-          root: table,
-          createdLsn: 0,
-          flushedThroughLsn: table.flushedThroughLsn,
-          nextRowId: table.nextRowId,
-          nextGroupId: groups.nextGroupId,
-          stagings: new Map(),
-          pages,
-          metadataBytes,
-          pendingTruncate: null,
-          truncatedLsn: table.truncatedThroughLsn === 0 ? null : table.truncatedThroughLsn,
-          generation,
-          successor: null,
-        };
-        // Planning totals come from the table's statistics blob: one read per table, never a
-        // group root (Gate A reopen). Its parse charge stays with the table's metadata.
-        if (table.statistics !== null) {
-          const statisticsBytes = await readBlob(this.#space, table.statistics, this.#grant);
-          const parsed = await this.#metadataRetry(
-            () => decodeTableStatistics(statisticsBytes, this.#metadataBudget),
-            this.#recoverySignal,
-          );
-          state.metadataBytes += parsed.charge;
-          residentChanged();
-          if (parsed.value.groupCount !== table.groupCount)
-            throw new ManifestCorruptionError(
-              `Table ${String(table.tableId)}'s statistics cover ${String(parsed.value.groupCount)} of ${String(table.groupCount)} groups`,
-            );
-          this.#summaries.set(
-            table.tableId,
-            new Map(parsed.value.columns.map((column) => [column.columnId, { ...column }])),
-          );
-        } else if (table.groupCount > 0)
-          throw new ManifestCorruptionError(
-            `Table ${String(table.tableId)} has groups but no statistics`,
-          );
-        this.#tables.set(table.tableId, state);
-        this.#rootGenerations.set(table.tableId, state.generation);
       }
       this.#publishState();
     } finally {
