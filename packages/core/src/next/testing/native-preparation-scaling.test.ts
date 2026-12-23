@@ -112,12 +112,19 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
   // Outer columns, one probe column each, read by a LATERAL whose correlation is a range.
   "range LATERAL conditions": (n) =>
     `SELECT x.w FROM t, LATERAL (SELECT u.w FROM u WHERE ${Array.from({ length: n }, (_, i) => `u.k + ${String(i)} <= t.id`).join(" AND ")} ORDER BY u.k DESC LIMIT 1) x`,
+  "OR join chain": (n) =>
+    `SELECT u0.k FROM u u0${Array.from({ length: n }, (_, i) => ` JOIN u u${String(i + 1)} ON u${String(i + 1)}.k = u${String(i)}.k OR u${String(i + 1)}.w = u${String(i)}.w`).join("")}`,
 };
 
 /** Nesting stays under the parser's 128-level limit at 8N. */
 const NESTED = new Set(["nested parentheses", "function nesting", "subquery nesting"]);
 /** Shapes whose plan grows with joins x columns run at quarter size, to keep the 8N run short. */
-const JOINED = new Set(["join chain", "USING join chain", "correlated select items"]);
+const JOINED = new Set([
+  "join chain",
+  "USING join chain",
+  "correlated select items",
+  "OR join chain",
+]);
 const sizeOf = (shape: string, n: number): number =>
   NESTED.has(shape) ? Math.min(n, 15) : JOINED.has(shape) ? n >> 2 : n;
 

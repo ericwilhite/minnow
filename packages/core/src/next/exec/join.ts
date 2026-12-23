@@ -111,6 +111,7 @@ import {
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { DeferredInitPlanError } from "./kernels/compile.js";
 import { JoinRuntimeFilter, kindPublishes } from "./join-filter.js";
+import { EitherIndex, type EitherCursor, type JoinEither } from "./join-either.js";
 import { RangeIndex, type JoinRange } from "./join-range.js";
 
 const BATCH_ROWS = IMPORTED_BATCH_ROWS;
@@ -211,6 +212,8 @@ export interface HashJoinSpec {
   readonly residual: VectorPredicate | null;
   /** The residual's bounds on a build value, for the sorted index of a range join (join-range.ts). */
   readonly range?: JoinRange | null;
+  /** The residual's OR of equalities, for lookups by each arm (join-either.ts); before `range`. */
+  readonly either?: JoinEither | null;
   /**
    * Mark joins only (ruling R20.5): the subquery's own WHERE, correlated conditions included. A
    * build row takes part only where it is TRUE (FALSE and NULL exclude it); `residual` is then
@@ -249,8 +252,9 @@ export interface HashJoinContext {
    */
   readonly chainPacking?: "auto" | "always" | "eager" | "never";
   /**
-   * Test seam: when a join whose residual bounds a build value sorts its build rows. `auto` (the
-   * default) once the probe has compared enough pairs to have paid for the sort; `eager` before
+   * Test seam: when a join whose residual bounds a build value sorts its build rows, or groups
+   * them for an OR of equalities. `auto` (the default) once the probe has compared enough pairs to
+   * have paid for the index; `eager` before
    * the first probe row; `never` keeps comparing every pair. Results are the same.
    */
   readonly rangeIndex?: "auto" | "eager" | "never";
@@ -1071,15 +1075,15 @@ class Level {
   csrPending = false;
   /** Candidates the pre-filtered linked walk has scanned on this level while `csrPending`. */
   csrScanned = 0;
-  /** The build rows sorted for a range residual (join-range.ts), once built. */
-  range: RangeIndex | null = null;
-  /** The residual has a range form this level may still sort for. */
+  /** The build rows sorted for a range residual or grouped for an either-or one, once built. */
+  range: RangeIndex | EitherIndex | null = null;
+  /** The residual has a range or either-or form this level may still build an index for. */
   rangePending = false;
   /** Pairs the walks of this level have compared while `rangePending`. */
   rangeScanned = 0;
   /** Pairs to compare before the sort is paid for. */
   #rangeRent = 0;
-  #rangeJob: SlicedJob<RangeIndex | null> | null = null;
+  #rangeJob: SlicedJob<RangeIndex | EitherIndex | null> | null = null;
   /** What the build rows held when they stopped fitting. */
   #fittedBytes = 0;
   #csrJob: SlicedJob<void> | null = null;
@@ -1757,7 +1761,7 @@ class Level {
     this.rangeScanned = 0;
     this.rangePending =
       policy !== "never" &&
-      (spec.range ?? null) !== null &&
+      (spec.range ?? spec.either ?? null) !== null &&
       kind !== "mark" &&
       spec.oldestFirst !== true &&
       this.table?.multiplicity === false &&
@@ -1783,26 +1787,28 @@ class Level {
   }
 
   /**
-   * Sorts the build rows in slices: false while more work remains, true once `range` is built or
+   * Sorts or groups the build rows in slices: false while more work remains, true once `range` is built or
    * given up for good (refused bytes, or an operand that failed: the residual decides then).
    */
   buildRange(slice: Slice): boolean {
     const { shared, store } = this;
-    const range = shared.spec.range ?? null;
+    const { range = null, either = null } = shared.spec;
     const next = this.table?.next ?? null;
-    if (range !== null && next !== null) {
-      this.#rangeJob ??= RangeIndex.buildJob(
-        range,
-        {
+    if ((range !== null || either !== null) && next !== null) {
+      if (this.#rangeJob === null) {
+        const build = {
           rows: store.rows,
           next,
           chunkRows: store.chunkRows,
           chunkCount: store.chunkCount,
-          chunkVector: (c, k) => this.chunkVector(c, k),
-        },
-        shared.charge,
-        slice,
-      );
+          chunkVector: (c: number, k: number) => this.chunkVector(c, k),
+        };
+        if (either !== null)
+          this.#rangeJob = EitherIndex.buildJob(either, build, shared.charge, slice);
+        else if (range !== null)
+          this.#rangeJob = RangeIndex.buildJob(range, build, shared.charge, slice);
+        else return true;
+      }
       try {
         const step = this.#rangeJob.next();
         if (step.done !== true) return false;
@@ -2281,6 +2287,8 @@ class Prober {
   #rangeExact = false;
   /** Next position in the run of probe key `#pk`, or -1 before it. */
   #rangePos = -1;
+  /** The same, by arm, in an either-or index. */
+  readonly #either: EitherCursor = { pk: -1, arm: 0, pos: -1, looked: 0 };
   /** InitPlan slots resolved when this batch's probe operands failed (-1: they have not). */
   #rangeFailed = -1;
   /** InitPlan slots already resolved for the current probe batch (prevents infinite retry loops). */
@@ -2395,6 +2403,7 @@ class Prober {
     this.#csrPos = -1;
     this.#rangeLocated = false;
     this.#rangePos = -1;
+    this.#either.pk = -1;
     this.#rangeFailed = -1;
     this.#resolvedInitSlots.clear();
     this.#groupsLooked = false;
@@ -4264,8 +4273,9 @@ class Prober {
 
   /**
    * Phase 3 over the level's range index: each probe key's pairs are its run of the sorted build
-   * rows (join-range.ts), after the rest of a chain the linked walk had begun. Null when the
-   * index cannot serve this batch: the linked walk goes on.
+   * rows (join-range.ts), or its groups in the arms of an either-or index (join-either.ts), after
+   * the rest of a chain the linked walk had begun. Null when the index cannot serve this batch:
+   * the linked walk goes on.
    */
   #emitRanges(batch: Batch, level: Level): Step | null {
     const shared = this.shared;
@@ -4279,20 +4289,17 @@ class Prober {
       // A lazy subquery an operand needs is resolved by the residual; try again after it.
       if (this.#rangeFailed === this.#resolvedInitSlots.size) return null;
       try {
-        this.#rangeExact = index.locate(
-          batch,
-          this.#identity ? null : resident,
-          shared.heads,
-          this.#pk,
-          count,
-        );
+        const selection = this.#identity ? null : resident;
+        if (index instanceof EitherIndex) {
+          index.locate(batch, selection, count);
+          this.#rangeExact = false;
+        } else this.#rangeExact = index.locate(batch, selection, shared.heads, this.#pk, count);
       } catch {
         this.#rangeFailed = this.#resolvedInitSlots.size;
         return null;
       }
       this.#rangeLocated = true;
     }
-    const { rows, from, to } = index;
     let n = this.#carry;
     let exact = this.#rangeExact && (n === 0 || this.#carryPreFiltered);
     let pk = this.#pk;
@@ -4312,7 +4319,18 @@ class Prober {
       }
       if (chain === 0) pk++;
     }
-    if (chain === 0) {
+    if (index instanceof EitherIndex) {
+      if (chain === 0) {
+        n = this.#offerPairs(index, pk, n, count);
+        pk = this.#either.pk;
+        if (n === 0 && pk < count) {
+          this.#pk = pk;
+          this.#chain = 0;
+          return this.#yieldStep();
+        }
+      }
+    } else if (chain === 0) {
+      const { rows, from, to } = index;
       const existence = shared.kind === "semi" || shared.kind === "anti";
       if (pos >= 0 && this.#settled(pk)) {
         pos = -1;
@@ -4354,6 +4372,36 @@ class Prober {
     if (this.#carry === 0 && pk >= count && chain === 0)
       this.#phase = shared.kind === "inner" || shared.kind === "right" ? 9 : 5;
     return step;
+  }
+
+  /**
+   * Adds the candidates an either-or index has for probe keys from `pk` on to the pair batch, from
+   * `n` on, until it is full or the slice is due. The cursor's `pk` says where to go on.
+   */
+  #offerPairs(index: EitherIndex, pk: number, n: number, count: number): number {
+    const { resident, pairProbe, pairBuild, heads, slice } = this.shared;
+    const arms = index.either.arms.length;
+    const at = this.#either;
+    if (at.pk !== pk) {
+      at.pk = pk;
+      at.arm = 0;
+      at.pos = -1;
+    } else if (this.#settled(pk)) at.arm = arms;
+    at.looked = 0;
+    while (at.pk < count && n < BATCH_ROWS) {
+      if (at.looked >= CSR_SCAN_BUDGET) {
+        if (slice.due()) break;
+        at.looked = 0;
+      }
+      const from = n;
+      n = index.offer(at, heads[at.pk] ?? 0, pairBuild, n, BATCH_ROWS, CSR_SCAN_BUDGET);
+      pairProbe.fill(this.#identity ? at.pk : (resident.rows[at.pk] ?? 0), from, n);
+      if (at.arm < arms) continue;
+      at.pk++;
+      at.arm = 0;
+      at.pos = -1;
+    }
+    return n;
   }
 
   /**

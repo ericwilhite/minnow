@@ -203,6 +203,7 @@ import {
   type HashJoinSpec,
   type VectorPredicate,
 } from "./join.js";
+import { joinEitherOf } from "./join-either.js";
 import { joinRangeOf } from "./join-range.js";
 import {
   compileExpr,
@@ -4523,6 +4524,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     lt.length,
                     (expr) => compileExpr(expr, predicateContext),
                     rel.nearest ?? null,
+                  ),
+            either:
+              rel.residual === null || rel.either !== true
+                ? null
+                : joinEitherOf(rel.residual, lt.length, (expr) =>
+                    compileExpr(expr, predicateContext),
                   ),
             filter: condition(
               rel.filter ?? null,

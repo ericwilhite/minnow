@@ -161,6 +161,7 @@ for the semver and stored-format compatibility policy.
   - The nearest row for each row: the previous reading, the next event, or the price at a time, with
     `max()`, `min()`, or `ORDER BY ... LIMIT 1` in a subquery.
   - Joins on `IS NOT DISTINCT FROM`.
+  - Joins and `EXISTS` on an `OR` of equalities, such as `ON a.email = b.email OR a.phone = b.phone`.
 - **Filters reach the table (`@minnowdb/core`).** A filter on a subquery's `PARTITION BY` or `GROUP BY`
   column, such as `WHERE customer_id = 7` around a `row_number()` query, now reads only those rows, by
   index when there is one. Before, every group was computed first. The same goes for `HAVING` on a

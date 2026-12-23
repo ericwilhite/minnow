@@ -13155,6 +13155,7 @@ export const NATIVE_PREPARATION_SCALING_REACH = [
   "DEFAULT rows",
   "correlated select items",
   "range LATERAL conditions",
+  "OR join chain",
   "large size",
 ] as const;
 
@@ -16098,6 +16099,65 @@ export const RANGE_JOIN_OPERATOR_REACH = [
   "chunked",
   "NULL operand",
   "resumed run",
+] as const;
+
+/**
+ * Either-or joins at the operator (next/exec/join-either.test.ts): an OR of equalities in every
+ * kind against the nested-loop oracle, resident and spilled, looked up before, during and never.
+ */
+export const EITHER_JOIN_OPERATOR_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "keyless",
+  "keyed",
+  "two arms",
+  "three arms",
+  "two equalities in an arm",
+  "another condition in an arm",
+  "grouped before the probe",
+  "grouped during the probe",
+  "spilled",
+  "chunked",
+  "NULL operand",
+  "a pair of several arms",
+  "resumed group",
+] as const;
+
+/**
+ * Either-or joins against PostgreSQL (next/testing/either-join-pglite.test.ts): how the OR is
+ * written, where it stands, and the types its arms compare.
+ */
+export const EITHER_JOIN_SQL_REACH = [
+  "inner",
+  "left",
+  "right",
+  "exists",
+  "not exists",
+  "count per row",
+  "two arms",
+  "three arms",
+  "another condition in an arm",
+  "another condition beside the OR",
+  "equality beside the OR",
+  "computed operand",
+  "one column in two arms",
+  "a condition that can fail",
+  "index built",
+  "a pair of several arms",
+  "no match for a row",
+  "matches",
+  "integer",
+  "bigint past 2^53",
+  "double with NaN and -0",
+  "numeric of several scales",
+  "text",
+  "date",
+  "uuid",
+  "boolean",
 ] as const;
 
 /**

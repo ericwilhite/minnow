@@ -68,6 +68,23 @@ export interface NearestRows {
   readonly rows: number;
 }
 
+/** One side's `expr`, over probe ++ build columns, as an operand over that side's own columns. */
+export function compileOperand(
+  expr: ScalarExpr,
+  left: number,
+  compile: (expr: ScalarExpr) => {
+    evaluate(batch: Batch, selection: Selection | null): Vector;
+  },
+): RangeOperand {
+  const compiled = compile(expr);
+  const indexes = operandColumns(expr);
+  const columns: Vector[] = [];
+  return (column, length, selection) => {
+    for (const index of indexes) columns[index] = column(index < left ? index : index - left);
+    return compiled.evaluate({ length, columns, selection }, selection);
+  };
+}
+
 /** The range form of a join condition over probe ++ build columns, its operands compiled, or null. */
 export function joinRangeOf(
   condition: ScalarExpr,
@@ -79,15 +96,7 @@ export function joinRangeOf(
 ): JoinRange | null {
   const shape = joinRangeShape(condition, left);
   if (shape === null) return null;
-  const operand = (expr: ScalarExpr): RangeOperand => {
-    const compiled = compile(expr);
-    const indexes = operandColumns(expr);
-    const columns: Vector[] = [];
-    return (column, length, selection) => {
-      for (const index of indexes) columns[index] = column(index < left ? index : index - left);
-      return compiled.evaluate({ length, columns, selection }, selection);
-    };
-  };
+  const operand = (expr: ScalarExpr): RangeOperand => compileOperand(expr, left, compile);
   const { other } = shape;
   return {
     key: operand(shape.key),
@@ -156,7 +165,7 @@ function numberAt(data: VectorData, s: number): number {
  * Writes `count` values of `vector` (rows `rows[k]`, or `k`) at `out[at + k]`, NaN for NULL.
  * True when some value was rounded.
  */
-function decode(
+export function decode(
   vector: Vector,
   rows: ArrayLike<number> | null,
   count: number,

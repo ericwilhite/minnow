@@ -93,12 +93,8 @@ import {
 import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
 import { aggregateResult } from "../ir/functions.js";
+import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
-
-/** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
-function byteCollation(collation: string | null | undefined): boolean {
-  return collation == null || ["C", "POSIX", "default", "ucs_basic"].includes(collation);
-}
 
 export const SOURCE_STRIDE = 1 << 16;
 /** The local index of a table source's row locator. */
