@@ -2658,6 +2658,12 @@ shipped-engine or stored-format change.
   until transition errors (including NULL array inputs) have been considered. Row-local
   data and value-size errors preserve the cursor's complete earlier rows, including under
   pressure and through grouped aggregate delivery.
+- Regular expressions (`kernels/regex.ts`): a parsed pattern's NFA defines its matches and groups
+  (PostgreSQL's leftmost-longest match and `cdissect`). After eight values, `regex-dfa.ts` answers
+  from the bytes of a value: each step from a set of NFA places over a class of characters is
+  computed once and then read from a table, and a step reads the character ahead, so assertions see
+  both sides. A pattern's tables hold at most 256 KiB, charged to the expression's arena. When they are full
+  or refused, or one value takes more than 16 steps a byte, the NFA answers instead.
 - Text `||` is strict. A whole `a || b || c` tree is one call, whatever its nesting, and an operand
   cast to TEXT is read as the value itself. `text-parts.ts` prints a batch of joined values (`||`,
   casts to TEXT, `concat`, `concat_ws` with a constant separator, `format` with plain `%s`) from

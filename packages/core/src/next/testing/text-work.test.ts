@@ -68,6 +68,10 @@ it.each([
   "reverse(n)",
   "translate(n,'net','abc')",
   "md5(n)",
+  "substring(n from '[0-9]+')",
+  "regexp_replace(n,'^note ([0-9]+)$','\\1')",
+  "regexp_replace(n,'[aeiou]','','g')",
+  "CASE WHEN n ~ '7$' THEN s END",
 ])("computes %s from bytes", async (expression) => {
   const decodes = vi.spyOn(TextDecoder.prototype, "decode"),
     encodes = vi.spyOn(TextEncoder.prototype, "encodeInto");

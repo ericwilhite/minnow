@@ -6164,6 +6164,34 @@ export const TEXT_FUNCTION_REACH = [
   "spooled plan",
 ] as const;
 
+/** Regular expressions against PostgreSQL (next/testing/regex-pglite.test.ts). */
+export const REGEX_REACH = [
+  "match",
+  "substring",
+  "replace",
+  "every match replaced",
+  "group in the replacement",
+  "groups",
+  "anchored",
+  "word boundary",
+  "pattern past ASCII",
+  "pattern from a column",
+  "grouping key",
+  "spooled plan",
+] as const;
+
+/** Regular expressions over bytes against the NFA (next/exec/kernels/regex-bytes.test.ts). */
+export const REGEX_BYTES_REACH = [
+  "no match",
+  "later match",
+  "empty match",
+  "groups",
+  "group not matched",
+  "word boundary",
+  "newline-sensitive",
+  "match past ASCII",
+] as const;
+
 export const JSON_GROUP_REACH = [
   "one row a group",
   "several groups a batch",
