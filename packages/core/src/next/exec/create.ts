@@ -3,6 +3,7 @@ import type { PhysicalPlan } from "../ir/ir.js";
 import type { Executor, PreparedPlan, ParameterValue, ExecuteRequest } from "./executor.js";
 import type { Grant } from "../memory/governor.js";
 import { bindParameters, checkParameterType } from "./parameters.js";
+import { stackDepthError } from "../planning-error.js";
 import { compilePlan, type CompileOptions } from "./plan.js";
 import { QueryExecution } from "./run.js";
 
@@ -106,12 +107,20 @@ export function copyPlan(source: PhysicalPlan): { plan: PhysicalPlan; usesSequen
 }
 
 export function createExecutor(options: CompileOptions = {}): Executor {
+  /** One step of preparing: a plan too deep for the stack is PostgreSQL's 54001. */
+  const within = <T>(step: () => T): T => {
+    try {
+      return step();
+    } catch (error) {
+      throw stackDepthError(error) ?? error;
+    }
+  };
   return {
     prepare(source: PhysicalPlan): PreparedPlan {
       // The caller may reuse/mutate its lowering result; the compiled recipe owns its snapshot.
-      const { plan, usesSequences } = copyPlan(source);
+      const { plan, usesSequences } = within(() => copyPlan(source));
       for (const type of plan.parameters) checkParameterType(type);
-      const program = compilePlan(plan, options);
+      const program = within(() => compilePlan(plan, options));
       return Object.freeze({
         plan,
         columns: plan.columns,

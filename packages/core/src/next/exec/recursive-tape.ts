@@ -18,10 +18,103 @@ interface Frame {
   readonly ref: SpillPageRef;
   readonly level: number;
 }
+interface ReadPage {
+  readonly page: { bytes: Uint8Array; charged: number };
+  readonly decoded: DecodedPage;
+}
+/** One pass over a tape, in append order. */
+export class TapeReader {
+  /** The next root, and the pages still to read below the one before it. */
+  #root = LEVELS;
+  readonly #stack: Frame[] = [];
+  #held: ReadPage | null = null;
+  constructor(
+    readonly run: SpilledRun,
+    readonly roots: ReadonlyArray<SpillPageRef | null>,
+    readonly types: readonly PhysicalType[],
+    readonly io: SpillIo,
+    readonly beforeLeaf: ((bytes: number) => Promise<void>) | undefined,
+    readonly check: () => void,
+  ) {}
+  /** The next page of rows, or null; the one before it is given back. */
+  async next(): Promise<DecodedPage | null> {
+    this.release();
+    for (;;) {
+      this.check();
+      const frame = this.#stack.pop() ?? this.#nextRoot();
+      if (frame === null) return null;
+      if (frame.level === 0) {
+        await this.beforeLeaf?.(frame.ref.length);
+        this.#held = await this.#read(frame.ref, this.types);
+        return this.#held.decoded;
+      }
+      const node = await this.#read(frame.ref, INDEX_TYPES);
+      try {
+        this.#open(node.decoded, frame.level - 1);
+      } finally {
+        this.io.releasePage(node.page);
+      }
+    }
+  }
+  /** Gives the page read last back. */
+  release(): void {
+    const held = this.#held;
+    this.#held = null;
+    if (held !== null) this.io.releasePage(held.page);
+  }
+  /** Carry roots high-to-low are successive chunks in original append order. */
+  #nextRoot(): Frame | null {
+    while (this.#root > 0) {
+      const level = --this.#root,
+        ref = this.roots[level];
+      if (ref != null) return { ref, level };
+    }
+    return null;
+  }
+  #open({ rows, columns }: DecodedPage, level: number): void {
+    const offsets = columns[0]?.data,
+      lengths = columns[1]?.data,
+      checksums = columns[2]?.data;
+    if (
+      rows !== 2 ||
+      offsets?.layout !== "int64" ||
+      lengths?.layout !== "i32" ||
+      checksums?.layout !== "i32"
+    )
+      throw new SpillCorruptionError("Invalid recursive directory");
+    if (this.#stack.length + 2 > LEVELS)
+      throw new SpillCorruptionError("Recursive directory depth");
+    for (const k of [1, 0]) {
+      const offset = Number(int64At(offsets.values, k)),
+        length = lengths.values[k] ?? 0;
+      if (!Number.isSafeInteger(offset) || offset < 0 || length <= 0)
+        throw new SpillCorruptionError("Invalid recursive directory reference");
+      this.#stack.push({
+        ref: { offset, length, checksum: (checksums.values[k] ?? 0) >>> 0 },
+        level,
+      });
+    }
+  }
+  async #read(ref: SpillPageRef, types: readonly PhysicalType[]): Promise<ReadPage> {
+    this.check();
+    const paced = this.io.pace?.();
+    if (paced != null) await paced;
+    this.check();
+    const page = await this.io.readRef(this.run, ref);
+    try {
+      this.check();
+      const decoded = await this.io.decode(page, types);
+      this.check();
+      return { page, decoded };
+    } catch (error) {
+      this.io.releasePage(page);
+      throw error;
+    }
+  }
+}
 export class RecursiveTape {
   readonly run: SpilledRun;
   readonly #roots: Array<SpillPageRef | null>;
-  readonly #stack: Array<Frame | null>;
   readonly #offset: Float64Array;
   readonly #length: Int32Array;
   readonly #checksum: Int32Array;
@@ -38,7 +131,6 @@ export class RecursiveTape {
       throw new RangeError("Recursive tape metadata must be admitted");
     this.run = new SpilledRun();
     this.#roots = new Array<SpillPageRef | null>(LEVELS).fill(null);
-    this.#stack = new Array<Frame | null>(LEVELS).fill(null);
     this.#offset = new Float64Array(2);
     this.#length = new Int32Array(2);
     this.#checksum = new Int32Array(2);
@@ -117,28 +209,6 @@ export class RecursiveTape {
     }
     this.#roots[level] = ref;
   }
-  async #read(ref: SpillPageRef, types: readonly PhysicalType[]) {
-    this.#check();
-    const paced = this.io.pace?.();
-    if (paced != null) await paced;
-    this.#check();
-    this.run.pages.push(ref);
-    let page;
-    try {
-      page = await this.io.readPage(this.run, 0);
-    } finally {
-      this.run.pages.pop();
-    }
-    try {
-      this.#check();
-      const decoded = await this.io.decode(page, types);
-      this.#check();
-      return { page, decoded };
-    } catch (error) {
-      this.io.releasePage(page);
-      throw error;
-    }
-  }
   each(
     types: readonly PhysicalType[],
     visit: (columns: readonly Vector[], rows: number) => Promise<boolean>,
@@ -161,74 +231,40 @@ export class RecursiveTape {
     copy: ((columns: readonly Vector[], rows: number) => void) | null,
     beforeLeaf?: (bytes: number) => Promise<void>,
   ): Promise<void> {
-    this.#reading = true;
-    let top = 0;
-    const push = (ref: SpillPageRef, level: number) => {
-      if (top === LEVELS) throw new SpillCorruptionError("Recursive directory depth");
-      this.#stack[top++] = { ref, level };
-    };
-    // Carry roots high-to-low are successive chunks in original append order.
-    for (let level = LEVELS - 1; level >= 0; level--) {
-      const root = this.#roots[level];
-      if (root == null) continue;
-      push(root, level);
-      while (top > 0) {
-        this.#check();
-        const frame = this.#stack[--top];
-        this.#stack[top] = null;
-        if (frame == null) throw new SpillCorruptionError("Missing recursive directory frame");
-        if (frame.level === 0) {
-          await beforeLeaf?.(frame.ref.length);
-          let data: { page: { bytes: Uint8Array; charged: number }; decoded: DecodedPage } | null =
-            await this.#read(frame.ref, types);
-          if (copy === null) {
-            try {
-              if (!(await visit(data.decoded.columns, data.decoded.rows))) return;
-            } finally {
-              this.io.releasePage(data.page);
-            }
-          } else {
-            try {
-              copy(data.decoded.columns, data.decoded.rows);
-            } finally {
-              this.io.releasePage(data.page);
-              // eslint-disable-next-line no-useless-assignment -- Drop native buffers before async continuation.
-              data = null;
-            }
-            this.#check();
-            if (!(await visit([], 0))) return;
-          }
+    const reader = this.reader(types, this.io, beforeLeaf);
+    try {
+      for (;;) {
+        let page = await reader.next();
+        if (page === null) return;
+        if (copy === null) {
+          if (!(await visit(page.columns, page.rows))) return;
           continue;
         }
-        const node = await this.#read(frame.ref, INDEX_TYPES);
-        let left: SpillPageRef, right: SpillPageRef;
-        try {
-          const offsets = node.decoded.columns[0]?.data,
-            lengths = node.decoded.columns[1]?.data,
-            checksums = node.decoded.columns[2]?.data;
-          if (
-            node.decoded.rows !== 2 ||
-            offsets?.layout !== "int64" ||
-            lengths?.layout !== "i32" ||
-            checksums?.layout !== "i32"
-          )
-            throw new SpillCorruptionError("Invalid recursive directory");
-          const ref = (k: number): SpillPageRef => {
-            const offset = Number(int64At(offsets.values, k)),
-              length = lengths.values[k] ?? 0;
-            if (!Number.isSafeInteger(offset) || offset < 0 || length <= 0)
-              throw new SpillCorruptionError("Invalid recursive directory reference");
-            return { offset, length, checksum: (checksums.values[k] ?? 0) >>> 0 };
-          };
-          left = ref(0);
-          right = ref(1);
-        } finally {
-          this.io.releasePage(node.page);
-        }
-        push(right, frame.level - 1);
-        push(left, frame.level - 1);
+        copy(page.columns, page.rows);
+        // Drop native buffers before async continuation.
+        page = null;
+        reader.release();
+        this.#check();
+        if (!(await visit([], 0))) return;
       }
+    } finally {
+      reader.release();
     }
+  }
+
+  /**
+   * Reads the pages from the first one, through buffers of `io`. Several readers may be open at
+   * once, each with its own `io`. The tape takes no more pages then.
+   */
+  reader(
+    types: readonly PhysicalType[],
+    io: SpillIo = this.io,
+    beforeLeaf?: (bytes: number) => Promise<void>,
+  ): TapeReader {
+    this.#reading = true;
+    return new TapeReader(this.run, this.#roots, types, io, beforeLeaf, () => {
+      this.#check();
+    });
   }
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing;
@@ -238,7 +274,6 @@ export class RecursiveTape {
         await this.io.files.release(this.run);
       } finally {
         this.#roots.fill(null);
-        this.#stack.fill(null);
         this.io.pool.free(METADATA);
       }
     })();

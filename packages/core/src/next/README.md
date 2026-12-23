@@ -4262,13 +4262,24 @@ not require a home cache directory.
   the rows of all. Aggregations over the same input and groups share even if each use reads other aggregates: the plan computes
   every one. Not shared: a use that a pushed filter narrowed, volatile functions, slots an `apply`
   or a join binds, aggregates whose values grow (STRING_AGG, ARRAY_AGG, JSON), and plans that read
-  fewer than 1,000 rows. So a CTE with a volatile function still runs once per use, where
-  PostgreSQL runs it once.
+  fewer than 1,000 rows.
   At execution (`exec/shared-rows.ts`) the first operator to run computes the plan and the rows are
   kept for all, in at most a sixteenth of the cap for one statement. A window over a whole table
   that statistics say takes more (`leastBytes`) is not tried. Keeping is optional: it never
   waits for memory, the rows go when anyone needs the room and nobody reads them, and an error in
   the plan ends it. Then every operator runs its own copy, which raises that error if it gets there.
+- CTEs that call a volatile function (`shared-ctes.ts`) are computed once because their rows must
+  agree, not to save time. The parser gives every reference the same `SharedCte`; the optimizer sees
+  a table it knows nothing about, so nothing moves into the CTE and no column leaves it. The query is
+  lowered once, each reference is a `cteScan`, and `placeCtes` puts the query in its place at the end:
+  nowhere if nothing reads it, instead of the leaf if one operator reads it once, else in
+  `PhysicalPlan.ctePlans`. Views and subqueries are not CTEs: each use of a view has its own, also of
+  the CTEs inside it. The front end refuses a volatile CTE that reads an outer row (0A000).
+  At execution (`exec/cte-rows.ts`) the first `cteScan` to run has the whole CTE computed. The rows are
+  kept until the statement ends, in memory up to a sixteenth of the cap and past that on scratch pages.
+  They are never computed again: with no room to keep or to read them the statement fails with 53200,
+  and so does a restart after a sequence gave a number. The sequence blocks an init plan or a CTE
+  reserved are part of `requiresLsn` of the statement.
 - Page first (`page-first.ts`, after the planner rewrites, before common subexpressions): a page of
   parents with values from correlated subqueries costs what the page costs.
   1. LIMIT / OFFSET, and an ORDER BY … LIMIT whose keys read the outer side only, move below

@@ -368,6 +368,9 @@ export function hasResidualFilter(
   }
 }
 
+/** Pushed predicates of one scan. Each holds buffers of its own; the rest run as one condition. */
+const MAX_PUSHED = 32;
+
 /** Splits a scan filter's conjuncts into pushed predicates and the residual. */
 export function splitFilter(
   filter: ScalarExpr | null,
@@ -379,7 +382,7 @@ export function splitFilter(
   const pushed: PushedPredicate[] = [];
   const rest: ScalarExpr[] = [];
   for (const conjunct of all) {
-    const p = pushable(conjunct, types, params);
+    const p = pushed.length === MAX_PUSHED ? null : pushable(conjunct, types, params);
     if (p === null) rest.push(conjunct);
     else pushed.push(p);
   }

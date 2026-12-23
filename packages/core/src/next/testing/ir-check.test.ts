@@ -223,6 +223,52 @@ describe("checkPlan checks window calls and work tables", () => {
   });
 });
 
+describe("checkPlan: the CTEs of a plan", () => {
+  const twice = "WITH r AS (SELECT random() x) SELECT a.x FROM r a,r b";
+  const cteOf = (plan: PhysicalPlan) => {
+    const cte = plan.ctePlans?.[0];
+    if (cte === undefined) throw new Error("Expected a CTE");
+    return cte as Mutable<typeof cte>;
+  };
+  it("rejects a scan of a CTE the plan does not have", () => {
+    const { plan, check } = setup();
+    const missing = plan(twice) as Mutable<PhysicalPlan>;
+    missing.ctePlans = [];
+    expect(check(missing)).toThrow("slot 0: nothing fills it");
+    // Nor is the slot of a scalar subquery one.
+    const other = plan("WITH r AS (SELECT random() x) SELECT a.x,(SELECT 1) y FROM r a,r b"),
+      slot = other.initPlans[0]?.slot;
+    if (slot === undefined) throw new Error("Expected an init plan");
+    for (const rel of all(other.root))
+      if (rel.op === "cteScan") (rel as Mutable<typeof rel>).slot = slot;
+    expect(check(other)).toThrow("a CTE without a plan");
+  });
+
+  it("rejects a CTE that reads itself", () => {
+    const { plan, check } = setup();
+    const cyclic = plan(twice),
+      scan = all(cyclic.root).find((rel) => rel.op === "cteScan");
+    if (scan === undefined) throw new Error("Expected a scan of the CTE");
+    cteOf(cyclic).plan = scan;
+    expect(check(cyclic)).toThrow("reads itself");
+  });
+
+  it("rejects a CTE nothing reads, and one computed for two slots at once", () => {
+    const { plan, check } = setup();
+    const unread = plan(twice) as Mutable<PhysicalPlan>,
+      cte = cteOf(unread);
+    unread.root = structuredClone(cte.plan);
+    unread.columns = unread.columns.map((column) => ({
+      ...column,
+      nullable: cte.plan.output[0]?.nullable ?? true,
+    }));
+    expect(check(unread)).toThrow("nothing reads it");
+    const doubled = plan(twice) as Mutable<PhysicalPlan>;
+    doubled.ctePlans = [cteOf(doubled), cteOf(doubled)];
+    expect(check(doubled)).toThrow("slot filled twice");
+  });
+});
+
 describe("checkPlan: slot producers and every expression position (review B6-p2b-2 finding 6)", () => {
   it("rejects a declared slot nothing fills (the init plan removed)", () => {
     const { plan, check } = setup();

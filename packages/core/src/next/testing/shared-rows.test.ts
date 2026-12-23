@@ -112,12 +112,11 @@ describe("a repeated subquery reads its table once", () => {
     expect(
       await scanned(`${M} SELECT (SELECT max(s) FROM m),(SELECT s FROM m WHERE cid=3)`),
     ).toBeGreaterThan(ROWS);
-    // PostgreSQL would compute the CTE once. Every use here has its own numbers, as before.
-    expect(
-      await scanned(
-        "WITH r AS (SELECT cid,sum(random()) x FROM o GROUP BY cid) SELECT (SELECT max(x) FROM r),(SELECT min(x) FROM r)",
-      ),
-    ).toBe(2 * ROWS);
+    // Each has its own numbers, which only a CTE would share (volatile-cte.test.ts).
+    const R = "(SELECT cid,sum(random()) x FROM o GROUP BY cid) r";
+    expect(await scanned(`SELECT (SELECT max(x) FROM ${R}),(SELECT min(x) FROM ${R})`)).toBe(
+      2 * ROWS,
+    );
   });
 });
 

@@ -68,6 +68,7 @@ import {
 } from "./coerce.js";
 import { evalActiveScalarConst } from "./const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { outerRowsRefusal } from "./shared-ctes.js";
 import {
   asBool,
   lowerCondition,
@@ -99,6 +100,9 @@ import {
 } from "./plan.js";
 import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
+import { SetChain } from "./set-chains.js";
+import { distinctRows, mixesSpellings } from "./key-spelling.js";
+import { rowsForExists, rowTest } from "./quantified.js";
 import { aggregateResult } from "../ir/functions.js";
 import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
@@ -483,11 +487,16 @@ export function lowerFrom(
     if (source.union !== undefined)
       return derived(lowerSetOperation(source.union, builder, lowerInner, options.outer));
     if (source.recursive !== undefined)
-      return derived(lowerRecursive(source.recursive, builder, lowerInner));
+      return derived(lowerRecursive(source.recursive, builder, lowerInner, options.outer));
     if (source.windowed !== undefined)
       return derived(lowerWindowed(source.windowed, builder, lowerInner, options.outer));
+    if (source.cte !== undefined) {
+      if (builder.ctes === undefined) throw new PlanningError("unbound shared CTE", "XX000");
+      return derived(builder.ctes.scan(source.cte, options.outer));
+    }
     if (source.workTable) {
       const work = builder.workTables.get(source.table);
+      if (!work && builder.ctes?.lowering) throw outerRowsRefusal();
       if (!work) throw new PlanningError("unbound recursive work table", "XX000");
       return derived({
         rel: {
@@ -553,7 +562,7 @@ export function lowerFrom(
             return typedOf(entry, found);
           }),
       ),
-    base.derived === undefined && base.union === undefined,
+    base.derived === undefined && base.union === undefined && base.cte === undefined,
   );
   const makeScope = (subset: readonly Entry[]): Scope => {
     const subsetByQualifier = (qualifier: string) =>
@@ -645,6 +654,7 @@ export function lowerFrom(
 
   /** A subquery attached to this clause's rows (see the module comment). */
   function attachSubquery(request: SubqueryRequest, activeScope: Scope = scope): Typed {
+    if (request.kind === "rows") return rowMark(request);
     const mark = request.kind === "quantified" ? markJoin(request) : null;
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
@@ -745,7 +755,7 @@ export function lowerFrom(
     state.volatile = false;
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
     const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
@@ -763,7 +773,7 @@ export function lowerFrom(
     }
     const id = builder.source();
     const innerColumn = inner.columns[0];
-    let innerRel = inner.rel;
+    let innerRel = request.kind === "exists" ? rowsForExists(inner.rel, block, builder) : inner.rel;
     let quantified: Extract<Rel, { op: "apply" }>["quantified"] = null;
     if (request.kind === "quantified") {
       if (innerColumn === undefined)
@@ -1120,6 +1130,32 @@ export function lowerFrom(
       big: result.big,
       ...(result.varchar ? { varchar: true as const } : {}),
       ...columnCollation(result),
+    };
+  }
+
+  /** `(a, b) op ANY|ALL (subquery)` as a mark join over the subquery's rows. */
+  function rowMark(request: Extract<SubqueryRequest, { kind: "rows" }>): Typed {
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog);
+    const test = rowTest(request, lowerInner(block, builder), builder);
+    const id = builder.source();
+    const mark: RelColumn = {
+      name: mint("mark"),
+      type: { kind: "bool" },
+      nullable: true,
+      big: false,
+    };
+    attachments.push({
+      source: id,
+      column: mark,
+      attach: (acc, position) => test.join(acc, position, mark),
+    });
+    const found: ScalarExpr = column(virtual(id, 0), mark.type);
+    return {
+      expr: test.negated ? { op: "not", arg: found, type: mark.type } : found,
+      nullable: true,
+      big: false,
     };
   }
 
@@ -1873,7 +1909,8 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
         source.derived !== undefined ||
         source.union !== undefined ||
         source.recursive !== undefined ||
-        source.windowed !== undefined,
+        source.windowed !== undefined ||
+        source.cte !== undefined,
     )
   );
 }
@@ -4201,6 +4238,7 @@ export function lowerSetOperation(
   const values = union.values === true;
   if (first === undefined) throw new PlanningError("empty set operation", "XX000");
   let acc: LoweredRel = first;
+  const chain = new SetChain(() => builder.id());
   for (const [index, next] of rest.entries()) {
     const op = union.ops[index] ?? "union";
     if (next.columns.length !== acc.columns.length)
@@ -4287,15 +4325,16 @@ export function lowerSetOperation(
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
     if (!(kind === "union" && all === "all"))
       for (const type of types) requireKeyType(type, "equality");
+    const respelled = kind === "union" && all !== "all" && mixesSpellings(types);
     acc = {
-      rel: {
-        op: "setOp",
-        id: builder.id(),
+      rel: chain.apply(
         kind,
-        all: all === "all",
-        inputs: [left.rel, right.rel],
-        output: outputColumns(columns),
-      },
+        all === "all",
+        left.rel,
+        right.rel,
+        outputColumns(columns),
+        respelled ? (rel) => distinctRows({ rel, columns }, builder) : undefined,
+      ),
       columns,
       rows:
         (left.rows ?? DEFAULT_TABLE_ROWS) +

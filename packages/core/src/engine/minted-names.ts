@@ -88,6 +88,8 @@ export const UPDATE_DEFAULT_MARKER = "\u0000default";
 /** Kinds only next/ makes (the lowering's own sources and IR columns): no 0.x spelling. */
 type NativeKind =
   | "bound view"
+  /** A CTE computed once (plan/model.ts `SharedCte`). */
+  | "shared cte"
   | "view binding"
   | "row presence"
   | "view source"
@@ -111,7 +113,17 @@ type NativeKind =
   /** A page row's position, to restore the page's order above its joins. */
   | "page position"
   /** A set-returning JSON function in FROM (engine/json-row-sources.ts). */
-  | "json rows";
+  | "json rows"
+  /** The query of an `ARRAY(query)`. */
+  | "array subquery"
+  /** The query of `UPDATE … SET (a, b) = (query)`, once for each column. */
+  | "row assignment"
+  /** A column of a grouped query's groups, below its HAVING (engine/subquery-places.ts). */
+  | "group output"
+  /** A correlation key of a LATERAL subquery whose rows are the inner rows, one for one. */
+  | "lateral row key"
+  /** The value of a subquery in an outer join's ON, on the side it reads. */
+  | "join value";
 
 export type MintKind = keyof typeof LEGACY | NativeKind;
 

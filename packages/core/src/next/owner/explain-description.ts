@@ -12,10 +12,11 @@ function walk(
   if (!("plan" in statement.lowered)) return;
   const stack: Array<{ node: Rel; depth: number }> = [];
   const plan = statement.lowered.plan;
-  for (let i = plan.initPlans.length - 1; i >= 0; i--) {
-    const init = plan.initPlans[i];
-    if (init) stack.push({ node: init.plan, depth: 0 });
-  }
+  for (const inner of [plan.ctePlans ?? [], plan.initPlans])
+    for (let i = inner.length - 1; i >= 0; i--) {
+      const entry = inner[i];
+      if (entry) stack.push({ node: entry.plan, depth: 0 });
+    }
   stack.push({ node: plan.root, depth: 0 });
   const seen = new Set<Rel>();
   while (stack.length) {
@@ -51,6 +52,7 @@ function detail(node: Rel): string {
   if ("indexId" in node) text += ` index=${String(node.indexId)}`;
   if ("kind" in node) text += ` kind=${node.kind}`;
   if (node.op === "join") text += ` algorithm=${node.algorithm}`;
+  if (node.op === "cteScan") text += ` cte=${String(node.slot)}`;
   if ("shared" in node) text += ` once=${String(node.shared.slot)}`;
   return text;
 }

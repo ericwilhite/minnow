@@ -712,7 +712,7 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
       `);
       await h.expectSameRows("SELECT id, qty FROM jt ORDER BY id");
 
-      // MERGE ON with EXISTS / IN subquery refuses cleanly with 0A000 (never XX000)
+      // MERGE ON with a correlated EXISTS refuses cleanly with 0A000 (never XX000)
       await expect(
         h.db.execute(`
           MERGE INTO jt
@@ -721,14 +721,19 @@ describe("Wave 9 Lane 3: initPlan scalar subqueries, WITH ... DML, and Upsert", 
           WHEN MATCHED THEN UPDATE SET qty = 0
         `),
       ).rejects.toMatchObject({ sqlState: "0A000" });
-      await expect(
-        h.db.execute(`
+      // MERGE ON with an uncorrelated IN works and matches PGlite
+      for (const [on, qty] of [
+        ["js.id IN (SELECT id FROM two)", "jt.qty + 5000"],
+        ["js.id NOT IN (SELECT id FROM two UNION SELECT 9)", "0"],
+      ] as const) {
+        await h.execBoth(`
           MERGE INTO jt
           USING js
-          ON jt.id = js.id AND js.id IN (SELECT id FROM two)
-          WHEN MATCHED THEN UPDATE SET qty = 0
-        `),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
+          ON jt.id = js.id AND ${on}
+          WHEN MATCHED THEN UPDATE SET qty = ${qty}
+        `);
+        await h.expectSameRows("SELECT id, qty FROM jt ORDER BY id");
+      }
 
       // Outer join ON preserves FTS scope hook (MATCH ... AGAINST works in LEFT/RIGHT/FULL JOIN ON)
       await h.db.execute("CREATE TABLE fts_docs (id INTEGER PRIMARY KEY, body TEXT)");

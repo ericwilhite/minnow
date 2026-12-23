@@ -355,6 +355,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       placeholderCount: plan.placeholderCount,
       clockSlot: plan.clockSlot,
       initPlans: plan.initPlans,
+      ...(plan.ctePlans === undefined ? {} : { ctePlans: plan.ctePlans }),
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
     };

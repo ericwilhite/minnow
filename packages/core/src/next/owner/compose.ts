@@ -1387,7 +1387,9 @@ class ComposedSession implements EngineSession {
     const prepared = this.#engine.prepare(plan);
     const options = this.#engine.options;
     const statementTime =
-      plan.clockSlot === null && plan.initPlans.length === 0 ? 0n : this.#statementTime();
+      plan.clockSlot === null && plan.initPlans.length === 0 && plan.ctePlans === undefined
+        ? 0n
+        : this.#statementTime();
     const sequences =
       context.queryOnly === true
         ? this.#readSequences

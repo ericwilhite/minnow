@@ -270,12 +270,27 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT sum(id ORDER BY row_number() OVER ()) FROM a",
     "aggregate function calls cannot contain window function calls",
   ],
+  ["SELECT id FROM a WHERE (id, v) IN (SELECT id FROM b)", "subquery has too few columns"],
+  [
+    "SELECT id FROM a WHERE id IN (SELECT id, v FROM b WHERE b.v = a.v)",
+    "An IN subquery must select exactly one",
+  ],
+  ["SELECT 1 FROM a JOIN (SELECT 1 AS id, 2 AS id) q USING (id)", "appears more than once in"],
+  ["UPDATE a SET (id, v) = (SELECT 1)", "number of columns does not match number of values"],
+  ["SELECT count(*) FROM a GROUP BY 'x'", "non-integer constant in GROUP BY"],
+  ["SELECT DISTINCT id FROM a ORDER BY v", "SELECT DISTINCT orders by selected columns"],
+  ["SELECT id FROM a GROUP BY 2", "GROUP BY position 2 is not in select list"],
   // Refusals of SQL PostgreSQL runs.
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
     "Correlated subqueries are supported only as top-level WHERE conditions",
+    "published",
   ],
-  ["SELECT id FROM a WHERE id IN (SELECT a.id FROM b)", "Correlated IN subqueries support only"],
+  [
+    "SELECT id FROM a WHERE id IN (SELECT a.id FROM b)",
+    "Correlated IN subqueries support only",
+    "published",
+  ],
   [
     "SELECT a.id FROM a LEFT JOIN b ON b.id = a.id FULL JOIN b c ON c.id = a.id",
     "FULL JOIN is only supported as the sole join",
@@ -324,9 +339,14 @@ describe("every pattern's code against PostgreSQL", () => {
       expect(frontEndSqlState(cause, failure.position !== undefined)).toBe(failure.sqlState);
     }
     // Every pattern of the map is exercised by SQL above, but those whose messages only the
-    // current engine's execution paths raise: lowering resolves those names itself first.
+    // current engine's execution paths raise: lowering resolves those names itself first. The
+    // limits of nesting and size are Minnow's own (long-chains.ts runs statements beyond them).
     expect(
       FRONT_END_STATES.map(([pattern]) => pattern.source).filter((source) => !reached.has(source)),
-    ).toEqual([String.raw`^Unknown table alias: `, String.raw`^Ambiguous or missing column: `]);
+    ).toEqual([
+      String.raw`^Unknown table alias: `,
+      String.raw`^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) `,
+      String.raw`^Ambiguous or missing column: `,
+    ]);
   });
 });

@@ -400,6 +400,7 @@ export function liftedSlotsAreEquivalent(
   plan: {
     readonly root: Rel;
     readonly initPlans: ReadonlyArray<{ readonly plan: Rel }>;
+    readonly ctePlans?: ReadonlyArray<{ readonly plan: Rel }>;
     readonly ftsParameters?: ReadonlyArray<{ readonly source: number; readonly slot: number }>;
   },
   lifted: ReadonlySet<number>,
@@ -557,7 +558,7 @@ export function liftedSlotsAreEquivalent(
     }
   };
   visit(plan.root);
-  for (const init of plan.initPlans) visit(init.plan);
+  for (const { plan: inner } of [...plan.initPlans, ...(plan.ctePlans ?? [])]) visit(inner);
   return safe;
 }
 

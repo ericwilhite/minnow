@@ -12,6 +12,8 @@ import {
   type MergedJoinColumnTypeLookup,
   type MergedJoinType,
 } from "../../engine/query.js";
+import { identifierSource } from "../../engine/identifier-sources.js";
+import { NUL } from "../../engine/minted-names.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import type { PhysicalType } from "../types.js";
 
@@ -88,7 +90,11 @@ export function columnSpellings(
   const ofExpression = (block: CompiledQuery, expression: Expression): Spelling | undefined => {
     switch (expression.kind) {
       case "column":
-        return ofColumn(block, expression.reference);
+        return ofColumn(
+          block,
+          expression.reference,
+          identifierSource(expression)?.parts.length !== 1,
+        );
       case "condition":
       case "logical":
       case "exists":
@@ -109,15 +115,30 @@ export function columnSpellings(
     }
     return ofTag(inferMergedExpressionType(expression, block, () => undefined, mergedTypeOf));
   };
-  const ofOutput = (block: CompiledQuery, name: string): Spelling | undefined => {
+  const ofOutput = (block: CompiledQuery, name: string): Spelling | "missing" | undefined => {
     const item = block.select.find(({ alias }) => alias === name);
     if (item !== undefined) return ofExpression(block, item.expression);
+    if (!block.select.some(({ expression }) => expression.kind === "wildcard")) return "missing";
     // `SELECT *` over a single set operation or subquery.
     return block.select[0]?.expression.kind === "wildcard" && block.joins.length === 0
-      ? ofColumn(block, `${block.base.alias}.${name}`)
+      ? ofSourceColumn(block, `${block.base.alias}.${name}`)
       : undefined;
   };
-  const ofColumn = (block: CompiledQuery, reference: string): Spelling | undefined => {
+  const ofColumn = (
+    block: CompiledQuery,
+    reference: string,
+    qualified = false,
+  ): Spelling | undefined => {
+    const spelling = ofSourceColumn(block, reference);
+    if (spelling !== "missing") return spelling;
+    if (qualified && reference.includes(".") && !reference.includes(NUL))
+      throw new TypeError(`column ${reference} does not exist`);
+    return undefined;
+  };
+  const ofSourceColumn = (
+    block: CompiledQuery,
+    reference: string,
+  ): Spelling | "missing" | undefined => {
     const dot = reference.indexOf(".");
     const name = reference.slice(dot + 1);
     const sources = [block.base, ...block.joins];
@@ -132,14 +153,16 @@ export function columnSpellings(
     if (source.union !== undefined) {
       const [first] = source.union.blocks;
       const position = first?.select.findIndex(({ alias }) => alias === name) ?? -1;
-      return position < 0
-        ? undefined
-        : common(
-            source.union.blocks.map((member) => {
-              const item = member.select[position];
-              return item === undefined ? undefined : ofExpression(member, item.expression);
-            }),
-          );
+      if (position < 0)
+        return first?.select.some(({ expression }) => expression.kind === "wildcard") === false
+          ? "missing"
+          : undefined;
+      return common(
+        source.union.blocks.map((member) => {
+          const item = member.select[position];
+          return item === undefined ? undefined : ofExpression(member, item.expression);
+        }),
+      );
     }
     if (source.windowed !== undefined) {
       const window = source.windowed.windows.find(({ alias }) => alias === name);
@@ -147,8 +170,10 @@ export function columnSpellings(
       return ofOutput(source.windowed.block, name);
     }
     if (source.recursive !== undefined) return ofOutput(source.recursive.base, name);
-    const type = types.get(source.table)?.get(name);
-    return type === undefined ? undefined : ofType(type);
+    const columns = types.get(source.table);
+    const type = columns?.get(name);
+    if (type === undefined) return columns === undefined ? undefined : "missing";
+    return ofType(type);
   };
   return (block, column) => ofExpression(block, column);
 }

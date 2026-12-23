@@ -21,7 +21,7 @@ import { BATCH_ROWS } from "../vector/vector.js";
 import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
 import { UnsupportedPlanError } from "./errors.js";
 import { isPromise } from "./pipeline.js";
-import { RecursiveTape } from "./recursive-tape.js";
+import { RecursiveTape, type TapeReader } from "./recursive-tape.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
@@ -90,6 +90,13 @@ export interface WorkQueueContext {
   readonly pace: () => Promise<void> | null;
 }
 
+/** One pass over the rows of a sealed queue. A batch is lent until the next call. */
+export interface WorkReader {
+  next(): MaybePromise<Batch | null>;
+  /** Not while `next` is at work. */
+  close(): void;
+}
+
 export class WorkQueue {
   readonly #memory: ColumnStore;
   readonly #layout: WorkLayout;
@@ -100,6 +107,7 @@ export class WorkQueue {
   #staging: ColumnStore | null = null;
   #tape: RecursiveTape | null = null;
   #rows = 0;
+  #poolOpen = true;
   #closing: Promise<void> | null = null;
 
   constructor(
@@ -154,12 +162,12 @@ export class WorkQueue {
     return this.#files.written;
   }
 
-  /** Copies the active rows of `batch`. */
-  append(batch: Batch): MaybePromise<void> {
+  /** Copies the active rows of `batch`, to scratch pages from now on if not `inMemory`. */
+  append(batch: Batch, inMemory = true): MaybePromise<void> {
     const count = batch.selection?.count ?? batch.length;
     this.#rows += count;
     let done = 0;
-    if (this.#tape === null) {
+    if (inMemory && this.#tape === null) {
       done = this.#memory.append(batch.columns, batch.selection?.rows ?? null, 0, count);
       if (done === count) return;
     }
@@ -235,6 +243,81 @@ export class WorkQueue {
     );
   }
 
+  /** Ends the writing for good: the buffers of the writer go back, and `reader` may be used. */
+  async seal(): Promise<void> {
+    const staging = this.#staging;
+    if (this.#tape !== null && staging !== null && staging.rows > 0)
+      await this.#flush(staging, this.#tape);
+    await this.#files.sealAll();
+    staging?.close();
+    this.#staging = null;
+    this.#pages.close();
+    if (this.#tape === null) this.#closePool();
+  }
+
+  /**
+   * Reads the rows of a sealed queue from the first one. Several readers may be open at once: each
+   * reads pages into buffers of its own, and `grow` makes room for one that is larger than what
+   * the queue still holds, or throws.
+   */
+  reader(grow: (bytes: number) => Promise<void>): WorkReader {
+    const memory = this.#memory,
+      chunks = Math.ceil(memory.rows / memory.chunkRows),
+      tape = this.#tape,
+      { context } = this;
+    let chunk = 0,
+      pages: { readonly pool: Pool; readonly reader: TapeReader } | null = null;
+    const openPages = (from: RecursiveTape) => {
+      const pool = new Pool(this.#pool, 0);
+      const io = new SpillIo(
+        pool,
+        this.#files,
+        this.#pages,
+        {
+          grant: context.grant,
+          queryId: context.queryId,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+          need: async (bytes) => {
+            const missing = bytes - pool.room;
+            if (missing <= 0 || pool.grow(missing)) return;
+            await grow(missing);
+            if (!pool.grow(missing)) throw new RangeError("A page of rows found no room");
+          },
+        },
+        context.check,
+      );
+      return { pool, reader: from.reader(this.types, io) };
+    };
+    return {
+      next: () => {
+        context.check();
+        const k = chunk;
+        if (k < chunks) {
+          chunk++;
+          const columns = this.types.map((_, c) => memory.chunk(c, k));
+          return { length: columns[0]?.length ?? 0, columns, selection: null };
+        }
+        if (tape === null) return null;
+        pages ??= openPages(tape);
+        return pages.reader
+          .next()
+          .then((page) =>
+            page === null ? null : { length: page.rows, columns: page.columns, selection: null },
+          );
+      },
+      close: () => {
+        pages?.reader.release();
+        pages?.pool.close();
+        pages = null;
+      },
+    };
+  }
+
+  #closePool(): void {
+    if (this.#poolOpen) this.#pool.close();
+    this.#poolOpen = false;
+  }
+
   /** Empties the queue for the next level. */
   reset(): MaybePromise<void> {
     this.#rows = 0;
@@ -256,7 +339,7 @@ export class WorkQueue {
         this.#staging?.close();
         this.#memory.close();
         this.#pages.close();
-        this.#pool.close();
+        this.#closePool();
       }
     })());
   }

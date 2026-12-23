@@ -129,6 +129,37 @@ LIMIT 20
 The subquery can also group, aggregate, or use `DISTINCT` and `DISTINCT ON`. It cannot call volatile
 functions such as `random()` or `nextval()`.
 
+## Subqueries
+
+A subquery can be any query: a `SELECT`, a `VALUES` list, `UNION`, `INTERSECT` and `EXCEPT`, or
+`WITH`, with its own `ORDER BY` and `LIMIT`. It works in `IN`, `ANY`, `ALL`, `EXISTS` and
+`ARRAY(...)`, as a single value, and in `FROM`:
+
+```sql
+SELECT c.customer_id,
+       EXISTS (VALUES (1)) AS always,
+       ARRAY(SELECT o.status FROM orders o WHERE o.customer_id = c.customer_id
+             UNION SELECT 'none' ORDER BY 1) AS statuses
+FROM customers c
+WHERE c.customer_id IN (
+  SELECT o.customer_id FROM orders o WHERE o.status = 'completed'
+  EXCEPT
+  SELECT o.customer_id FROM orders o WHERE o.status = 'refunded'
+)
+ORDER BY c.customer_id
+LIMIT 20
+```
+
+Compare several columns at once with a row on the left: `(store_id, status) IN (VALUES (1, 'completed'))`.
+
+A subquery can read the row around it, whatever its form. Minnow runs it once for all rows and joins
+the result, so it does not run again for each row. Three of these can fail with `0A000`: a subquery
+that also calls a volatile function such as `random()`, one with a `FULL JOIN` of its own, and one in
+the `ON` of an outer join that reads both sides of the join.
+
+A statement can have thousands of `OR`, `AND`, `+` or `||` terms, or `UNION ALL` parts. One nested
+too deeply fails with `54001`.
+
 ## Grouping and aggregates
 
 Standard aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`, `ARRAY_AGG`, `BOOL_AND`, `BOOL_OR`, `VARIANCE`, `STDDEV`), `FILTER (WHERE ...)`, `DISTINCT`, `HAVING`, `ROLLUP`, `CUBE`, and `GROUPING SETS` all work out of the box:
@@ -280,6 +311,24 @@ SELECT month, revenue,
 FROM monthly
 ORDER BY month
 ```
+
+A CTE that calls `RANDOM()`, `gen_random_uuid()`, or `NEXTVAL()` is computed once, and every place that uses it reads the same rows. This draws one ticket for each order and lists the orders close to the lowest one:
+
+```sql
+WITH draw AS (
+  SELECT order_id, RANDOM() AS ticket FROM orders
+)
+SELECT order_id, ticket
+FROM draw
+WHERE ticket <= (SELECT MIN(ticket) + 0.01 FROM draw)
+ORDER BY ticket
+```
+
+- **`MATERIALIZED` and `NOT MATERIALIZED`** do not change this, as in PostgreSQL. Without such a function, Minnow accepts both words and plans the query the same way.
+- **Views and subqueries** are different: each use of a view, or each copy of a subquery, is computed separately and has its own random values.
+- **A CTE that nothing uses** is not computed, so it takes no numbers from a sequence.
+- **Memory:** the rows of a CTE that is used more than once are kept while the query runs. Rows that take more than a sixteenth of the memory cap go to temporary storage. If there is no room to read them back, the query fails with `53200`.
+- **Outer rows:** such a CTE inside a `LATERAL` subquery cannot use columns of the query around it (`0A000`).
 
 Generate calendars and number series with `WITH RECURSIVE`:
 

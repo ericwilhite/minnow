@@ -135,6 +135,20 @@ for the semver and stored-format compatibility policy.
     `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` key. A frame offset can be a string (`'1 month'`) or
     any expression without columns. `OVER (w ORDER BY … ROWS …)` and `WINDOW w2 AS (w …)` extend a
     named window.
+  - Any query as a [subquery](/docs/sql/select#subqueries): `VALUES`, `UNION`, `INTERSECT`, `EXCEPT`,
+    and `WITH` in `IN`, `ANY`, `ALL`, `EXISTS`, `ARRAY(…)`, a single value, `LATERAL`, and
+    `INSERT INTO t (WITH …)`, also when it reads the row around it, in the `ON` of its own joins too
+    or by a column name without its table (which failed with `42703`), and `(a, b) IN (SELECT …)`,
+    `UPDATE t SET (a, b) = (SELECT …)`, `LIMIT` and `OFFSET` in a correlated `EXISTS`, `IN`, or `ANY`,
+    and a derived table with two columns of one name. Statements can have thousands of `OR`, `AND`,
+    `+`, or `||` terms or `UNION` parts; one nested too deeply fails with `54001`. `EXISTS` no longer
+    computes what its subquery selects, and two correlated subqueries in one condition no longer give
+    wrong rows. A constant that is not a position in `GROUP BY` (`42601`), an unknown collation
+    (`42704`), and `SELECT DISTINCT … ORDER BY` of another column (`42P10`) fail as in PostgreSQL.
+    Two older errors in results are gone: a subquery that joins a `BIGINT` or `NUMERIC` to a
+    `DOUBLE PRECISION` or `REAL` column no longer repeats a row when two values round to the same
+    float, and `GROUP BY` and `DISTINCT` over a `NUMERIC` and another column show `1.00` where the
+    group's rows hold `1.00`, not another group's `1.0`.
   - `ORDER BY` in any aggregate (`SUM(x ORDER BY y)`), and `FILTER` on `PERCENTILE_CONT`,
     `PERCENTILE_DISC`, and `MODE`.
   - `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and row counts above 100,000.
@@ -281,6 +295,14 @@ for the semver and stored-format compatibility policy.
   subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
   by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three
   times faster. Several aggregates of one table in separate scalar subqueries read the table once too.
+- **CTEs with random or sequence values (`@minnowdb/core`).** A CTE that calls `RANDOM()`,
+  `gen_random_uuid()`, or `NEXTVAL()` is now computed once, and every use reads the same rows, as in
+  PostgreSQL. Before, each use computed its own rows, so
+  `WITH r AS (SELECT gen_random_uuid() AS id) SELECT a.id = b.id FROM r a, r b` returned `false`, and
+  a sequence advanced once for each use. If the rows of such a CTE do not fit under the memory cap,
+  even with temporary storage, the query fails with `53200`. A statement that takes a sequence value
+  inside a scalar subquery now also waits until that value is stored before it returns, as other
+  statements do. Stored data does not change.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under

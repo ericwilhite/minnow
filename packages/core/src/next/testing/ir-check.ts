@@ -54,6 +54,9 @@ interface Context {
   /** Shared plans by slot, and how many operators name each. */
   readonly shared: ReadonlyMap<number, NonNullable<PhysicalPlan["sharedPlans"]>[number]>;
   readonly sharers: Map<number, number>;
+  /** The columns of the CTEs (`PhysicalPlan.ctePlans`), and those the plan being checked reads. */
+  readonly ctes: ReadonlyMap<number, readonly OutputColumn[]>;
+  cteReads: Set<number>;
 }
 
 // checkPlan is synchronous: the plan under check, set for the duration of one call.
@@ -65,6 +68,8 @@ let context: Context = {
   reads: null,
   shared: new Map(),
   sharers: new Map(),
+  ctes: new Map(),
+  cteReads: new Set(),
 };
 
 /** A slot's declared type (writes and reads). */
@@ -773,6 +778,13 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
           fail(where, `work table column ${String(index)} of another type`);
       return;
     }
+    case "cteScan": {
+      const columns = context.ctes.get(rel.slot);
+      if (columns === undefined) fail(where, "a CTE without a plan");
+      checkSameColumns(columns, rel.output, where);
+      context.cteReads.add(rel.slot);
+      return;
+    }
     default:
       return;
   }
@@ -862,6 +874,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     reads: null,
     shared: new Map((plan.sharedPlans ?? []).map((shared) => [shared.slot, shared])),
     sharers: new Map(),
+    ctes: new Map((plan.ctePlans ?? []).map((cte) => [cte.slot, cte.plan.output])),
+    cteReads: new Set(),
   };
   try {
     if (plan.placeholderCount > plan.parameters.length) fail("plan", "placeholders past the slots");
@@ -892,8 +906,12 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       if (global.has(slot)) fail(`shared plan ${String(slot)}`, "slot filled twice");
       global.add(slot);
     }
+    for (const { slot } of plan.ctePlans ?? []) {
+      if (global.has(slot)) fail(`CTE ${String(slot)}`, "slot filled twice");
+      global.add(slot);
+    }
     // Every declared slot has exactly one producer: a placeholder, the clock, an init plan, a
-    // shared plan, a join's build keys or an apply binding (the last two for one relation only, checked where the
+    // shared plan, a CTE, a join's build keys or an apply binding (the last two for one relation only, checked where the
     // slot is read).
     const producers = new Map<number, number>();
     for (const slot of global) producers.set(slot, 1);
@@ -920,6 +938,7 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     for (const init of plan.initPlans) visitApplies(init.plan);
     for (const { attempt, plan: own } of plan.sharedPlans ?? [])
       if (attempt !== undefined) visitApplies(own);
+    for (const cte of plan.ctePlans ?? []) visitApplies(cte.plan);
     for (let slot = 0; slot < plan.parameters.length; slot += 1) {
       const count = producers.get(slot) ?? 0;
       if (count !== 1)
@@ -959,7 +978,25 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       if (attempt !== undefined && !holdsOperator(shared, attempt.outer))
         fail(`shared plan ${String(slot)}`, "its attempt names no operator of it");
     }
+    // A CTE reads only plan-wide slots, never itself, and has a reader.
+    const cteReads = new Map<number, ReadonlySet<number>>();
+    const readCtes = context.cteReads;
+    for (const cte of plan.ctePlans ?? []) {
+      context.cteReads = new Set();
+      checkRel(cte.plan, catalog);
+      cteReads.set(cte.slot, context.cteReads);
+    }
+    context.cteReads = readCtes;
     checkRel(plan.root, catalog);
+    const reached = new Set<number>();
+    const reach = (slot: number, path: readonly number[]): void => {
+      if (path.includes(slot)) fail(`CTE ${String(slot)}`, "reads itself");
+      reached.add(slot);
+      for (const next of cteReads.get(slot) ?? []) reach(next, [...path, slot]);
+    };
+    for (const slot of context.cteReads) reach(slot, []);
+    for (const slot of context.ctes.keys())
+      if (!reached.has(slot)) fail(`CTE ${String(slot)}`, "nothing reads it");
     for (const [slot, { attempt }] of context.shared) {
       const sharers = context.sharers.get(slot) ?? 0;
       if (attempt === undefined ? sharers < 2 : sharers !== 1)

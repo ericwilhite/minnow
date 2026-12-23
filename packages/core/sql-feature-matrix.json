@@ -245,7 +245,7 @@
       "id": "cte.materialized",
       "status": "supported",
       "example": "WITH w AS MATERIALIZED (SELECT region, amount FROM rows) SELECT region FROM w",
-      "notes": "[NOT] MATERIALIZED is PostgreSQL's planner hint on a CTE; the block is planned the same way either way."
+      "notes": "[NOT] MATERIALIZED is PostgreSQL's planner hint on a CTE; the block is planned the same way either way. A CTE that calls a volatile function is computed once with either word or none, as in PostgreSQL."
     },
     {
       "id": "cte.chained",
@@ -603,11 +603,40 @@
       "notes": "Top-level WHERE uses semi/anti joins. Nested expressions group true, false, unknown, and empty-set counts per distinct outer probe tuple."
     },
     {
+      "id": "subquery.in-values",
+      "status": "supported",
+      "example": "SELECT region FROM rows WHERE amount IN (VALUES (3), (10)) AND (region, amount) NOT IN (VALUES ('east', 10))",
+      "notes": "A VALUES list stands wherever a subquery does: IN, ANY, ALL, EXISTS, ARRAY(...), and as a value. One value or one parenthesized row on the left."
+    },
+    {
+      "id": "subquery.set-operation",
+      "status": "supported",
+      "example": "SELECT region FROM rows WHERE region IN (SELECT region FROM dims UNION SELECT 'east' ORDER BY 1 LIMIT 2)",
+      "notes": "UNION, INTERSECT, and EXCEPT in any subquery, nested in parentheses, with ORDER BY and LIMIT over the whole."
+    },
+    {
+      "id": "subquery.with",
+      "status": "supported",
+      "example": "SELECT amount FROM rows WHERE amount > ALL (WITH RECURSIVE n AS (SELECT 1 AS v UNION ALL SELECT v + 1 FROM n WHERE v < 5) SELECT v FROM n)",
+      "notes": "WITH and WITH RECURSIVE inside any subquery."
+    },
+    {
+      "id": "subquery.scalar-set-operation",
+      "status": "supported",
+      "example": "SELECT (VALUES (7)) AS seven, (SELECT 3 UNION SELECT 3) AS three",
+      "notes": "More than one row is 21000 and more than one column 42601, as for any scalar subquery."
+    },
+    {
+      "id": "subquery.correlated-set-operation",
+      "status": "supported",
+      "example": "SELECT amount FROM rows r WHERE EXISTS (SELECT 1 FROM dims d WHERE d.region = r.region UNION ALL SELECT 1 FROM rows q WHERE q.amount = r.amount * 2)",
+      "notes": "A set operation, CTE, grouped, or limited subquery that reads the outer row runs once for all distinct outer values, never once per row; EXISTS over UNION becomes an OR of joins."
+    },
+    {
       "id": "subquery.array-constructor",
-      "status": "unsupported",
-      "example": "SELECT ARRAY(SELECT amount FROM rows) AS amounts FROM rows",
-      "error": "Expected )",
-      "notes": "ARRAY(subquery) is not supported; a scalar subquery with json_agg builds the same list as a JSON document."
+      "status": "supported",
+      "example": "SELECT ARRAY(SELECT amount FROM rows ORDER BY 1 DESC) AS amounts, ARRAY(SELECT amount FROM rows WHERE amount > 100) AS none",
+      "notes": "ARRAY(query) collects the one column of any query in the query's order; no rows make an empty array."
     },
     {
       "id": "cte.recursive",
@@ -2171,6 +2200,12 @@
       "notes": "A scalar subquery in VALUES is evaluated when the statement runs, at its snapshot, like the statement clock and sequence calls."
     },
     {
+      "id": "mutation.insert-query-forms",
+      "status": "supported",
+      "example": "INSERT INTO keyed (name, score) (WITH q AS (SELECT 'q' AS name) SELECT name, 1 FROM q UNION VALUES ('r', 2))",
+      "notes": "INSERT reads any query: WITH, VALUES, and set operations, in parentheses or not."
+    },
+    {
       "id": "mutation.insert-select-on-conflict",
       "status": "supported",
       "example": "INSERT INTO keyed (name, score) SELECT name, score + 100 FROM keyed WHERE score > 0 ON CONFLICT (name) DO UPDATE SET score = EXCLUDED.score",
@@ -2216,14 +2251,13 @@
       "id": "mutation.update-row-value",
       "status": "supported",
       "example": "UPDATE keyed SET (score, bonus) = (score + 1, 2) WHERE name = 'x'",
-      "notes": "SET (a, b) = (x, y), or = ROW(x, y), assigns each column the matching value; every value reads the row as it was before the statement. The sub-SELECT source is separate (mutation.update-row-value-subquery)."
+      "notes": "SET (a, b) = (x, y), or = ROW(x, y), assigns each column the matching value; every value reads the row as it was before the statement. A query may give the row (mutation.update-row-value-subquery)."
     },
     {
       "id": "mutation.update-row-value-subquery",
-      "status": "unsupported",
-      "example": "UPDATE keyed SET (score, bonus) = (SELECT 1, 2) WHERE name = 'x'",
-      "error": "UPDATE SET (columns) = (SELECT …) is not supported",
-      "notes": "A row-value assignment from a sub-SELECT is not supported; assign each column from its own scalar subquery, or join the source with UPDATE … FROM."
+      "status": "supported",
+      "example": "UPDATE keyed SET (score, bonus) = (SELECT d.amount, keyed.score FROM dims d WHERE d.region = 'west') WHERE name = 'x'",
+      "notes": "No row assigns NULL to every column and more than one row is 21000. A query with volatile functions is refused (0A000)."
     },
     {
       "id": "mutation.returning-source-columns",

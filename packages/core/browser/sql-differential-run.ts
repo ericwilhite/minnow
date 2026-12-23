@@ -245,7 +245,9 @@ async function openPglite(): Promise<Engine> {
     sql: string,
     params: readonly SqlParameter[] = [],
   ): Promise<MutationResult> => {
-    const result = await database.query(positionalToNumbered(sql), [...params], {
+    // Without parameters, a `?` is an operator of JSONB.
+    const text = params.length === 0 ? sql : positionalToNumbered(sql);
+    const result = await database.query(text, [...params], {
       rowMode: "array",
       parsers: {
         20: (value: string) => Number(value),

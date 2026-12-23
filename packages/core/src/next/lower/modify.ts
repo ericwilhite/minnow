@@ -47,7 +47,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { frontEndCatalog, parseQuery, prepareQuery } from "./frontend.js";
+import { parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -290,7 +290,10 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   let supplied: (def: ColumnDef) => Typed | undefined;
   let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
-    const source = prepareQuery(statement.query, builder.catalog, { nested: true });
+    const source = prepareQuery(statement.query, builder.catalog, {
+      nested: true,
+      ctes: builder.ctes,
+    });
     // PostgreSQL leaves the untyped items of the SELECT itself (NULL, a string literal, `$n`) to
     // the target column. (Those DISTINCT compares are in a block of their own, and text.)
     const query = lowerBlock(source, builder, undefined, {
@@ -686,11 +689,12 @@ function prepareMutationSubqueries(
         source.derived !== undefined ||
         source.union !== undefined ||
         source.windowed !== undefined ||
-        source.recursive !== undefined,
+        source.recursive !== undefined ||
+        source.cte !== undefined,
     ) ||
       sources.joins.some((join) => join.natural === true));
   const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural;
-  const catalogColumns = frontEndCatalog(builder.catalog).columns;
+  const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
   if (sources !== undefined) {
     recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
   }
@@ -709,7 +713,7 @@ function prepareMutationSubqueries(
         discardedExists: [],
       };
     }
-    const prepared = prepareQuery(scoped, builder.catalog, { nested: true });
+    const prepared = prepareQuery(scoped, builder.catalog, { nested: true, ctes: builder.ctes });
     return {
       predicates: prepared.predicates,
       sources: undefined,
@@ -730,7 +734,7 @@ function prepareMutationSubqueries(
     return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
-  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true });
+  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true, ctes: builder.ctes });
   return {
     predicates: prepared.predicates,
     sources: undefined,
@@ -1003,7 +1007,7 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
               { nested: true },
             ),
             builder.catalog,
-            { nested: true },
+            { nested: true, ctes: builder.ctes },
           ),
         };
   const targetJoin: JoinPlan = {

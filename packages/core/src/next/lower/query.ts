@@ -86,6 +86,8 @@ import {
 import { aggregateOrder, inputSort, sameExpression, type InputOrder } from "./aggregate-order.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
 import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
+import { ownSpellings } from "./key-spelling.js";
+import { arrayTest, rowsForExists } from "./quantified.js";
 import {
   andOf,
   at,
@@ -980,7 +982,7 @@ class Grouping {
         big: draft.big,
       })),
     ];
-    const rel: Rel = {
+    const grouped: Extract<Rel, { op: "aggregate" }> = {
       op: "aggregate",
       id: this.builder.id(),
       input: pre,
@@ -989,7 +991,7 @@ class Grouping {
       aggregates: calls,
       output: outputColumns(columns),
     };
-    return { rel, columns };
+    return { rel: ownSpellings(grouped, this.keys.length, this.builder), columns };
   }
 }
 
@@ -1007,8 +1009,9 @@ function boundOf(
 
 /**
  * Subqueries in scopes that cannot attach an `apply` (HAVING, grouped select lists, DML
- * values): an uncorrelated scalar subquery or EXISTS becomes an init plan; a correlated one, or
- * IN / ANY / ALL there, is refused until it can be attached (`correlatedSubquery`).
+ * values, an outer join's ON): an uncorrelated scalar subquery or EXISTS becomes an init plan, and
+ * so do the values of an uncorrelated IN / ANY / ALL (lower/quantified.ts). A correlated one, or a
+ * row test, is refused there (`correlatedSubquery`).
  */
 export function installSubqueries(builder: PlanBuilder): void {
   builder.state.subquery = (request, scope) => {
@@ -1036,14 +1039,17 @@ export function installSubqueries(builder: PlanBuilder): void {
         },
       },
     );
-    if (request.kind === "quantified")
-      throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
+    if (request.kind === "rows")
+      throw unsupported("correlatedSubquery", "a row IN / ANY / ALL over a subquery here");
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
     const inner = lowerBlock(block, builder, uncorrelated);
+    if (request.kind === "quantified") return arrayTest(request, inner, builder);
     const init =
-      request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
+      request.kind === "scalar"
+        ? builder.initPlan(inner)
+        : builder.existsInitPlan(rowsForExists(inner.rel, block, builder));
     rememberOrderOrigin(init.expr, {
       __subquery: request.kind,
       rel: canonicalizeRelForOrder(inner.rel, new Map()),
@@ -1147,6 +1153,7 @@ export function validateDiscardedExists(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     if (builder.catalogDeclarations !== undefined) {
       child.catalogDeclarations = builder.catalogDeclarations;
     }
@@ -1446,7 +1453,7 @@ function lowerBlockBody(
   if (hasDeferredDistinctOrderError(block)) {
     throw new PlanningError(
       "SELECT DISTINCT orders by selected columns or output aliases only",
-      "42601",
+      "42P10",
     );
   }
   const settleItem = (typed: Collated): { readonly unknown: boolean; readonly item: Collated } => {
@@ -1494,6 +1501,7 @@ function lowerBlockBody(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
     const boundOuter = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const slotToOuter = new Map<number, ScalarExpr>();
@@ -1568,7 +1576,12 @@ function lowerBlockBody(
         };
         canonical = origExpr.negated ? { __not: core } : core;
       } else if (origExpr.kind === "condition" && origExpr.right.kind === "subquery") {
-        const left = lowerExpression(origExpr.left, source, childState);
+        // `(a, b) IN (…)` tests a row: its fields are lowered one by one.
+        const tested = (value: Expression) => ({
+          __pendingOuter: lowerExpression(value, source, childState).expr,
+        });
+        const { left } = origExpr;
+        const test = left.kind === "list" ? left.items.map(tested) : tested(left);
         const inner = lowerBlock(origExpr.right.block, child, resolver);
         const q = parseQuantified(origExpr.operator);
         const cmp =
@@ -1588,7 +1601,7 @@ function lowerBlockBody(
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
           orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
-          test: { __pendingOuter: left.expr },
+          test,
           cmp,
           quantifier,
         };

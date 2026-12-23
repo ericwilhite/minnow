@@ -104,6 +104,10 @@ export type ScalarFunctionName =
   | "MINNOW_TUPLE_KEY"
   /** Parser-produced wrapper carrying one explicit collation through ordering/comparison. */
   | "MINNOW_COLLATE"
+  /** Parser-produced long `a + b - c …` or `a || b || …` as one flat call (query.ts). */
+  | "MINNOW_OPERATOR_CHAIN"
+  /** Optimizer-only: a number a group is joined to a float by, as a float (float-keys.ts). */
+  | "MINNOW_FLOAT_KEY"
   /**
    * Compiler-produced wrapper around a `timestamp without time zone` operand of a text or JSON
    * rendering: renders its Date without the `+00` a `timestamp with time zone` carries. The
@@ -385,6 +389,19 @@ export interface TableSource {
   windowed?: { block: CompiledQuery; windows: WindowSpec[] };
   columnAliases?: string[];
   lateral?: true;
+  /** A CTE whose rows every reference reads, computed once (next/ only). */
+  cte?: SharedCte;
+}
+
+/**
+ * A CTE that calls a volatile function. PostgreSQL computes it once and never inlines it, so a
+ * reference is a source of its own, named by `name`, with no copy of the query: every reference,
+ * and every copy of one, holds the same `body`.
+ */
+export interface SharedCte {
+  /** Unique in the process (engine/minted-names.ts). */
+  readonly name: string;
+  readonly body: CompiledQuery;
 }
 
 export interface JoinPlan extends TableSource {

@@ -105,6 +105,7 @@ import type {
   SelectItem,
   SelectTail,
   SetOperator,
+  SharedCte,
   TableSource,
   WindowFrame,
   WindowFrameBound,
@@ -201,11 +202,13 @@ import {
   jsonDocumentOf,
 } from "./sql-json.js";
 import {
+  blockHasVolatileOrSequenceCall,
   optimizeNativePlan,
   optimizePlan,
   rewriteBoundCalendarEqualities,
   type OptimizeOptions,
 } from "./optimizer.js";
+import { rejectRepeatedColumnReferences } from "./repeated-columns.js";
 import {
   compareSqlValues as compareValues,
   compileLikePattern,
@@ -1221,6 +1224,20 @@ export function isNoFromSource(source: TableSource): boolean {
   return recordDeclaredTypes ? source.noFrom === true : source.table === DUAL_TABLE;
 }
 
+/** `SELECT * FROM source`. */
+function wholeSourceBlock(source: TableSource): CompiledQuery {
+  return {
+    sql: "(cte)",
+    base: source,
+    joins: [],
+    select: [{ expression: { kind: "wildcard" }, alias: "*" }],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+}
+
 /** The dual source's single row, shared by every resolution path. */
 export function dualTableRows(): DatabaseRow[] {
   return [{ [DUAL_TABLE]: 1 }];
@@ -1281,6 +1298,30 @@ export function compileWithDeclaredTypes<T>(compile: () => T): T {
     recordDeclaredTypes = outer;
     setNativeNames(outer);
   }
+}
+
+let volatileRelations: ReadonlySet<string> | undefined;
+
+/**
+ * Runs `compile` knowing the views whose queries call a volatile function: a CTE that reads one
+ * is volatile too, and is computed once (plan/model.ts `SharedCte`).
+ */
+export function compileWithVolatileRelations<T>(names: ReadonlySet<string>, compile: () => T): T {
+  const outer = volatileRelations;
+  volatileRelations = names;
+  try {
+    return compile();
+  } finally {
+    volatileRelations = outer;
+  }
+}
+
+/** Numbers the names of shared CTEs, for the life of the process. */
+let sharedCtes = 0;
+
+/** Whether any statement ever had a shared CTE; if not, no parsed statement holds one. */
+export function sharedCtesParsed(): boolean {
+  return sharedCtes > 0;
 }
 
 /**
@@ -1481,7 +1522,8 @@ function normalizeSql(sql: string): { text: string; offset: number } {
 function normalizeQuerySql(sql: string): { text: string; offset: number } {
   const spelling = "SELECT * FROM ";
   const table = /^\s*TABLE\s+(?=[A-Za-z_"])/i.exec(sql);
-  if (table === null) return normalizeSql(sql);
+  // The 1.0 parser reads the form wherever a query may stand (`#expandTable`).
+  if (table === null || recordDeclaredTypes) return normalizeSql(sql);
   const { text } = normalizeSql(spelling + sql.slice(table[0].length));
   return { text, offset: table[0].length - spelling.length };
 }
@@ -1956,6 +1998,7 @@ function compileQueryInternal(
   try {
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
     // columns are already known; a plain table's alias waits for the catalog.
+    if (recordDeclaredTypes) rejectRepeatedColumnReferences(plan, () => undefined);
     plan = expandRowReferences(plan, () => undefined);
     if (legacy !== undefined) {
       legacy.annotatePlanTimestampText(plan);
@@ -4129,7 +4172,9 @@ function cloneTreeValue(
   const copy: Record<string, unknown> = {};
   memo.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo, budget);
+    const child = (value as Record<string, unknown>)[key];
+    // Every copy of a reference to a shared CTE is a reference to that CTE.
+    copy[key] = key === "cte" ? child : cloneTreeValue(child, memo, budget);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
@@ -7323,6 +7368,8 @@ export function extendGroupByWithKeyDependents(
   plan: CompiledQuery,
   keyColumns: (table: string) => readonly string[] | undefined,
   tableColumns: (table: string) => readonly string[] | undefined = keyColumns,
+  /** The columns of this query that a subquery in it reads, which must be grouped too. */
+  outsideColumns: (subquery: CompiledQuery) => readonly Expression[] = () => [],
 ): CompiledQuery {
   const pass = { probing: true, needed: false };
   const rewriteBlock = (block: CompiledQuery): void => {
@@ -7419,7 +7466,10 @@ export function extendGroupByWithKeyDependents(
           if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
-        if (expression.kind === "subquery" || expression.kind === "exists") return;
+        if (expression.kind === "subquery" || expression.kind === "exists") {
+          for (const read of outsideColumns(expression.block)) collect(read, insideAggregate);
+          return;
+        }
         const aggregate =
           insideAggregate ||
           (expression.kind === "call" && aggregateNames.has(expression.name as AggregateName));
@@ -9758,6 +9808,16 @@ export function isUnaryMinus(expression: Expression): boolean {
   );
 }
 
+/** ARRAY_AGG as the front end writes it: an adapter around JSON_ARRAYAGG. */
+export function isArrayAggregate(expression: Expression): boolean {
+  return (
+    expression.kind === "call" &&
+    expression.name === "MINNOW_ARRAY_FROM_JSON" &&
+    expression.arguments[0] !== undefined &&
+    isAggregateCall(expression.arguments[0])
+  );
+}
+
 /** One root aggregate call, using the same canonical set as parsing and execution. */
 export function isAggregateCall(
   expression: Expression,
@@ -11318,6 +11378,10 @@ class Parser {
   readonly #cteRefCounts = new WeakMap<CompiledQuery, number>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
+  /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds (next/ only). */
+  readonly #sharedCtes = new WeakMap<CompiledQuery, SharedCte>();
+  /** Whether the CTE query being parsed called a volatile function so far. */
+  #volatileCte = false;
   /** Named windows of the block being parsed: `WINDOW w AS (...)`, referenced by `OVER w`. */
   #namedWindows = new Map<string, { start: number; end: number }>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
@@ -11373,7 +11437,8 @@ class Parser {
       // because the step refers to the working set by these names and not by the base's.
       const columns = this.#cteColumnList();
       this.#keyword("AS");
-      // [NOT] MATERIALIZED is PostgreSQL's planner hint; the block is planned the same way.
+      // [NOT] MATERIALIZED is PostgreSQL's planner hint; it changes no rows. PostgreSQL ignores
+      // NOT MATERIALIZED where it would: on a CTE that calls a volatile function.
       if (this.#isKeyword("NOT")) {
         this.#keyword("NOT");
         this.#keyword("MATERIALIZED");
@@ -11383,6 +11448,8 @@ class Parser {
       this.#expectPunctuation("(");
       const outerLocking = this.rowLocking;
       const outerCtes = this.rowLockingCtes;
+      const outerVolatile = this.#volatileCte;
+      this.#volatileCte = false;
       this.rowLocking = undefined;
       this.rowLockingCtes = [];
       if (recursive) {
@@ -11412,7 +11479,22 @@ class Parser {
         withRowLockCtes(body, this.rowLockingCtes);
         withRowLock(body, expandRowLockCteViews(body));
         declarations.push(body);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Parsing the query sets it.
+        if (this.#volatileCte && recordDeclaredTypes)
+          this.#sharedCtes.set(body, {
+            name: mint("shared cte", ++sharedCtes, name),
+            body:
+              recursiveBody === undefined || this.#ctes.has(name)
+                ? body
+                : wholeSourceBlock({
+                    table: mint("recursive source", this.nextDerivedSequence(), name),
+                    alias: name,
+                    recursive: recursiveBody,
+                  }),
+          });
       }
+      // The rows of a volatile CTE are the same for every reader, so its readers are not volatile.
+      this.#volatileCte = outerVolatile;
       this.rowLocking = outerLocking;
       this.rowLockingCtes = outerCtes;
       if (!this.#punctuation(",")) break;
@@ -12851,10 +12933,18 @@ class Parser {
       };
     }
     const wrapped = this.#parenthesizedValuesAhead();
+    const values = this.#index;
+    const listed = wrapped === 0 && this.#isKeyword("VALUES") ? this.#insertRows(columns) : [];
+    // `VALUES (…) UNION SELECT …`: the rows are the first member of a query.
+    const member =
+      recordDeclaredTypes && listed.length > 0 && afterQueryMember.has(this.#wordAt(this.#index));
+    if (member) this.#index = values;
     if (
+      member ||
       this.#isKeyword("SELECT") ||
       this.#isKeyword("WITH") ||
-      (this.#peek().text === "(" && wrapped === 0)
+      (listed.length === 0 && wrapped === 0 && this.#peek().text === "(") ||
+      (recordDeclaredTypes && this.#atTable(this.#index))
     ) {
       // Any query expression feeds INSERT: a plain SELECT, a WITH, a set operation, or a
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
@@ -12893,6 +12983,21 @@ class Parser {
       };
     }
     for (let k = 0; k < wrapped; k += 1) this.#expectPunctuation("(");
+    const rows = listed.length > 0 ? listed : this.#insertRows(columns);
+    for (let k = 0; k < wrapped; k += 1) this.#expectPunctuation(")");
+    return {
+      kind: "insert",
+      table,
+      columns,
+      rows,
+      ...aliased,
+      ...this.#onConflictClause(table, alias),
+      ...this.#returningClause(table, alias),
+    };
+  }
+
+  /** The rows of `INSERT … VALUES`, each as wide as the column list. */
+  #insertRows(columns: readonly string[]): InsertValue[][] {
     this.#keyword("VALUES");
     const rows: InsertValue[][] = [];
     for (;;) {
@@ -12909,16 +13014,7 @@ class Parser {
       rows.push(values);
       if (!this.#punctuation(",")) break;
     }
-    for (let k = 0; k < wrapped; k += 1) this.#expectPunctuation(")");
-    return {
-      kind: "insert",
-      table,
-      columns,
-      rows,
-      ...aliased,
-      ...this.#onConflictClause(table, alias),
-      ...this.#returningClause(table, alias),
-    };
+    return rows;
   }
 
   /**
@@ -12934,37 +13030,16 @@ class Parser {
     };
     let wrapped = 0;
     while (at(this.#index + wrapped) === "(") wrapped += 1;
-    if (wrapped === 0 || at(this.#index + wrapped) !== "VALUES") return 0;
-    let depth = 0;
-    let index = this.#index;
+    let index = this.#index + wrapped;
+    if (wrapped === 0 || at(index) !== "VALUES") return 0;
     do {
-      const text = at(index);
-      if (text === "" || index >= this.tokens.length) return 0;
-      if (text === "(") depth += 1;
-      else if (text === ")") depth -= 1;
-      index += 1;
-      // Between the last row and the last parenthesis only the others close.
-      if (depth > 0 && depth < wrapped && index > this.#index + wrapped && at(index) !== ")")
-        return 0;
-    } while (depth > 0);
-    const next = at(index);
+      const close = at(index + 1) === "(" ? this.#closing(index + 1) : undefined;
+      if (close === undefined) return 0;
+      index = close + 1;
+    } while (at(index) === ",");
+    for (let k = 0; k < wrapped; k += 1) if (at(index + k) !== ")") return 0;
+    const next = at(index + wrapped);
     return next === "" || next === "ON" || next === "RETURNING" ? wrapped : 0;
-  }
-
-  /** `( SELECT …`, `( VALUES (…`, `( WITH …` or `( (`: a query, where a column list may stand. */
-  #parenthesizedQueryAhead(): boolean {
-    const open = this.#peek();
-    if (open.kind !== "punctuation" || open.text !== "(") return false;
-    const first = this.tokens[this.#index + 1];
-    if (first?.kind === "punctuation") return first.text === "(";
-    if (first?.kind !== "identifier" || first.quoted === true) return false;
-    const keyword = first.text.toUpperCase();
-    // `values` may name a column; SELECT and WITH are reserved.
-    if (keyword === "VALUES") {
-      const next = this.tokens[this.#index + 2];
-      return next?.kind === "punctuation" && next.text === "(";
-    }
-    return keyword === "SELECT" || keyword === "WITH";
   }
 
   #onConflictClause(
@@ -13132,7 +13207,13 @@ class Parser {
     }
     const aliases = new Set<string>();
     for (const item of items) {
-      if (aliases.has(item.alias)) throw new TypeError(`Duplicate output column: ${item.alias}`);
+      if (aliases.has(item.alias)) {
+        if (!recordDeclaredTypes) throw new TypeError(`Duplicate output column: ${item.alias}`);
+        // The number is not part of the name a result shows (minted-names.ts).
+        let suffix = 2;
+        while (aliases.has(numbered(item.alias, suffix))) suffix += 1;
+        item.alias = numbered(item.alias, suffix);
+      }
       aliases.add(item.alias);
     }
     return { returningItems: items };
@@ -13308,6 +13389,13 @@ class Parser {
         this.#operator("=");
         if (this.#isKeyword("ROW")) this.#keyword("ROW");
         this.#expectPunctuation("(");
+        if (recordDeclaredTypes && this.#queryAhead()) {
+          assignments.push(
+            ...rowAssignments(columns, this.#subqueryBody(), this.nextDerivedSequence),
+          );
+          if (!this.#punctuation(",")) break;
+          continue;
+        }
         if (this.#isKeyword("SELECT") || this.#isKeyword("WITH") || this.#isKeyword("VALUES")) {
           throw new TypeError(
             "UPDATE SET (columns) = (SELECT …) is not supported; assign each column its own scalar subquery",
@@ -13493,18 +13581,145 @@ class Parser {
     return asQueryValue(this.legacy.evaluate(this.legacy.resolveStatementExpression(expression)));
   }
 
+  /** The index of the parenthesis that closes each opening one, by token index. */
+  #closingParentheses: ReadonlyMap<number, number> | undefined;
+
+  #closing(open: number): number | undefined {
+    if (this.#closingParentheses === undefined) {
+      const closing = new Map<number, number>();
+      const opened: number[] = [];
+      this.tokens.forEach((token, index) => {
+        if (token.kind !== "punctuation") return;
+        if (token.text === "(") opened.push(index);
+        else if (token.text === ")") {
+          const start = opened.pop();
+          if (start !== undefined) closing.set(start, index);
+        }
+      });
+      this.#closingParentheses = closing;
+    }
+    return this.#closingParentheses.get(open);
+  }
+
+  #wordAt(index: number): string {
+    const token = this.tokens[index];
+    return token?.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
+  }
+
+  /**
+   * Whether a query starts here, inside a parenthesis that is already read. Any number of extra
+   * parentheses may stand around the query or around its first member; each of them must hold a
+   * query and nothing else, which tells `((SELECT 1) UNION SELECT 2)` from `((SELECT 1) + 2)`.
+   */
+  #queryAhead(): boolean {
+    let start = this.#index;
+    const opens = (index: number): boolean => {
+      const token = this.tokens[index];
+      return token?.kind === "punctuation" && token.text === "(";
+    };
+    while (opens(start)) start += 1;
+    const word = this.#wordAt(start);
+    if (word === "VALUES" ? !opens(start + 1) : !queryWords.has(word) && !this.#atTable(start))
+      return false;
+    for (let open = start - 1; open >= this.#index; open -= 1) {
+      const close = this.#closing(open);
+      if (close === undefined) return false;
+      const after = this.tokens[close + 1];
+      if (after?.kind === "punctuation" && after.text === ")") continue;
+      if (!afterQueryMember.has(this.#wordAt(close + 1))) return false;
+    }
+    return true;
+  }
+
+  /** Whether the `(` ahead opens a query, not a list of names. */
+  #parenthesizedQueryAhead(): boolean {
+    if (this.#peek().text !== "(") return false;
+    this.#index += 1;
+    try {
+      return this.#queryAhead();
+    } finally {
+      this.#index -= 1;
+    }
+  }
+
+  /** Whether `TABLE name` starts at token `index`: a query, `SELECT * FROM name`. */
+  #atTable(index: number): boolean {
+    return this.#wordAt(index) === "TABLE" && this.tokens[index + 1]?.kind === "identifier";
+  }
+
+  /** Reads `TABLE name` as `SELECT * FROM name`. It takes no alias and none of SELECT's clauses. */
+  #expandTable(): void {
+    const table = this.#peek();
+    let end = this.#index + 2;
+    while (this.tokens[end]?.text === "." && this.tokens[end]?.kind === "punctuation") end += 2;
+    const after = this.tokens[end];
+    const closed =
+      after === undefined ||
+      after.kind === "eof" ||
+      (after.kind === "punctuation" && after.text === ")") ||
+      afterQueryMember.has(this.#wordAt(end)) ||
+      ["ON", "RETURNING", "WITH"].includes(this.#wordAt(end));
+    if (!closed) throw new TypeError(`syntax error at or near "${after.text}"`);
+    this.tokens.splice(
+      this.#index,
+      1,
+      { ...table, text: "SELECT" },
+      { ...table, kind: "operator", text: "*" },
+      { ...table, text: "FROM" },
+    );
+    this.#closingParentheses = undefined;
+  }
+
+  /** Whether the parenthesis just read opens a subquery. 0.x reads one plain SELECT there. */
+  #atSubquery(): boolean {
+    return recordDeclaredTypes ? this.#queryAhead() : this.#isKeyword("SELECT");
+  }
+
+  /** The query of a subquery whose opening parenthesis is read, and its closing parenthesis. */
+  #subqueryBody(label = "(subquery)"): CompiledQuery {
+    const block = recordDeclaredTypes ? this.#queryExpression(label) : this.#selectBlock(label);
+    this.#expectPunctuation(")");
+    return block;
+  }
+
+  /**
+   * `(query) ORDER BY … LIMIT …`: the clauses belong to the query inside the parentheses, whose
+   * columns they may name (PostgreSQL's insertSelectOptions), so they move into them.
+   */
+  #moveTailInside(): void {
+    const close = this.#closing(this.#index);
+    if (close === undefined || !queryTailWords.has(this.#wordAt(close + 1))) return;
+    let end = close + 1;
+    for (; end < this.tokens.length; end += 1) {
+      const token = this.tokens[end];
+      if (token === undefined || token.kind === "eof") break;
+      if (token.kind !== "punctuation") continue;
+      if (token.text === ")") break;
+      if (token.text === "(") end = this.#closing(end) ?? end;
+    }
+    const [closing] = this.tokens.splice(close, 1);
+    if (closing !== undefined) this.tokens.splice(end - 1, 0, closing);
+    this.#closingParentheses = undefined;
+  }
+
   #unionMember(
     sql: string,
     member: boolean,
   ): { block: CompiledQuery; parenthesized: boolean; values?: true } {
-    if (this.#punctuation("(")) {
-      const block = this.#isKeyword("VALUES") ? this.#valuesBlock() : this.#queryExpression(sql);
+    if (this.#peek().kind === "punctuation" && this.#peek().text === "(") {
+      if (recordDeclaredTypes && !member) this.#moveTailInside();
+      this.#expectPunctuation("(");
+      const block =
+        !recordDeclaredTypes && this.#isKeyword("VALUES")
+          ? this.#valuesBlock()
+          : this.#queryExpression(sql);
       this.#expectPunctuation(")");
       return { block, parenthesized: true };
     }
     if (this.#isKeyword("VALUES")) {
       return { block: this.#valuesBlock(), parenthesized: false, values: true };
     }
+    if (recordDeclaredTypes && this.#atTable(this.#index)) this.#expandTable();
     this.#compoundMember = member;
     return { block: this.#selectBlock(sql), parenthesized: false };
   }
@@ -13919,6 +14134,8 @@ class Parser {
     // An integer constant in DISTINCT ON or ORDER BY is a select-list position (PostgreSQL), so
     // it names that item's output here, before the window and the outer block are built.
     const position = (expression: Expression, clause: string): Expression => {
+      if (!parts.select.some((item) => item.expression.kind === "wildcard"))
+        selectListPosition(expression, clause, parts.select.length);
       if (
         expression.kind !== "literal" ||
         typeof expression.value !== "number" ||
@@ -14388,7 +14605,8 @@ class Parser {
     }
     if (first?.kind !== "identifier") return false;
     const keyword = first.quoted === true ? "" : first.text.toUpperCase();
-    if (keyword !== "SELECT" && keyword !== "VALUES" && keyword !== "WITH") return true;
+    const table = recordDeclaredTypes && this.#atTable(cursor);
+    if (keyword !== "SELECT" && keyword !== "VALUES" && keyword !== "WITH" && !table) return true;
     // A query right inside the parenthesis is a derived table, with or without its alias; only
     // a query one level deeper can be a group's first source.
     if (cursor === this.#index + 1) return false;
@@ -14728,9 +14946,10 @@ class Parser {
 
   #source(first = false): TableSource {
     if (this.#punctuation("(")) {
-      const derived = this.#isKeyword("VALUES")
-        ? this.#valuesBlock()
-        : this.#queryExpression("(derived)");
+      const derived =
+        !recordDeclaredTypes && this.#isKeyword("VALUES")
+          ? this.#valuesBlock()
+          : this.#queryExpression("(derived)");
       this.#expectPunctuation(")");
       const alias = this.#sourceAlias();
       if (alias === undefined) throw new TypeError("A derived table requires an alias");
@@ -14913,6 +15132,8 @@ class Parser {
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
       this.rowLocking = strongestRowLock([this.rowLocking, cte.rowLocking]);
+      const shared = this.#sharedCtes.get(cte);
+      if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
       const source = clonePlanTreeBudgeted(
         cte,
         this.#cteCloneBudget,
@@ -14936,6 +15157,8 @@ class Parser {
         recursive.base.rowLocking,
         recursive.step.rowLocking,
       ]);
+      const shared = this.#sharedCtes.get(recursive.base);
+      if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
       const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
@@ -14954,13 +15177,23 @@ class Parser {
       // kept on the source because the table's own column order is only known at execution.
       this.#expectPunctuation("(");
       const columnAliases = this.#columnAliases();
+      if (volatileRelations?.has(table) === true) this.#volatileCte = true;
       const aliasedSource: TableSource = { table, alias, columnAliases };
       if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
       return aliasedSource;
     }
+    if (volatileRelations?.has(table) === true) this.#volatileCte = true;
     const plainSource: TableSource = { table, alias };
     if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
     return plainSource;
+  }
+
+  /** A reference to a volatile CTE: like a table's, whose rows the statement computes once. */
+  #sharedCteSource(cte: SharedCte, name: string, parsedAlias: string | undefined): TableSource {
+    const source: TableSource = { table: cte.name, alias: parsedAlias ?? name, cte };
+    if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
+    if (parsedAlias !== undefined) markExplicitSourceAlias(source);
+    return source;
   }
 
   /** A column label written without AS: an identifier that no clause or operator can claim. */
@@ -14999,21 +15232,21 @@ class Parser {
   // Comparisons are ordinary boolean-valued expressions, so parenthesized conditions, boolean
   // select items, and NOT/OR trees all share one parse path.
   #expression(): Expression {
-    let left = this.#andExpression();
+    const terms = [this.#andExpression()];
     while (this.#isKeyword("OR")) {
       this.#keyword("OR");
-      left = { kind: "logical", operator: "or", left, right: this.#andExpression() };
+      terms.push(this.#andExpression());
     }
-    return left;
+    return joinConditions("or", terms);
   }
 
   #andExpression(): Expression {
-    let left = this.#notExpression();
+    const terms = [this.#notExpression()];
     while (this.#isKeyword("AND")) {
       this.#keyword("AND");
-      left = { kind: "logical", operator: "and", left, right: this.#notExpression() };
+      terms.push(this.#notExpression());
     }
-    return left;
+    return joinConditions("and", terms);
   }
 
   #notExpression(): Expression {
@@ -15124,6 +15357,13 @@ class Parser {
     if (this.#isKeyword("IN")) {
       this.#keyword("IN");
       this.#expectPunctuation("(");
+      if (recordDeclaredTypes && this.#queryAhead())
+        return {
+          kind: "condition",
+          operator: negated ? "NOT IN" : "IN",
+          left: row,
+          right: { kind: "subquery", block: this.#subqueryBody() },
+        };
       const items = this.#expressionList();
       this.#expectPunctuation(")");
       const membership = items
@@ -15148,6 +15388,11 @@ class Parser {
       throw new TypeError("A row constructor takes a comparison, IN, or IS NULL");
     }
     const operator = this.#comparison();
+    if (
+      recordDeclaredTypes &&
+      (this.#isKeyword("ANY") || this.#isKeyword("SOME") || this.#isKeyword("ALL"))
+    )
+      return this.#quantifiedComparison(operator, row);
     const right = this.#additive();
     if (right.kind !== "list") throw new TypeError("A row comparison takes a row on both sides");
     return this.#rowComparison(operator, fields, right.items);
@@ -15367,14 +15612,20 @@ class Parser {
       this.#keyword("IN");
       const operator: PredicateOperator = negated ? "NOT IN" : "IN";
       this.#expectPunctuation("(");
-      if (this.#isKeyword("SELECT")) {
-        const block = this.#selectBlock("(subquery)");
-        this.#expectPunctuation(")");
-        return { kind: "condition", operator, left, right: { kind: "subquery", block } };
+      if (this.#atSubquery()) {
+        const block = this.#subqueryBody();
+        const items = left.kind === "list" ? undefined : constantValues(block);
+        const right: Expression =
+          items === undefined ? { kind: "subquery", block } : { kind: "list", items };
+        return { kind: "condition", operator, left, right };
       }
       const items = this.#expressionList();
       this.#expectPunctuation(")");
-      if (items.some((item) => item.kind === "wildcard" || item.kind === "subquery")) {
+      if (
+        items.some(
+          (item) => item.kind === "wildcard" || (!recordDeclaredTypes && item.kind === "subquery"),
+        )
+      ) {
         throw new TypeError("IN lists accept only scalar expressions");
       }
       return { kind: "condition", operator, left, right: { kind: "list", items } };
@@ -15420,19 +15671,18 @@ class Parser {
     // Kysely's fn.any(subquery) emits PostgreSQL's valid ANY((SELECT ...)) spelling.
     const operandStart = this.#index;
     let wrapped = 0;
-    while (this.#punctuation("(")) wrapped += 1;
-    if (!this.#isKeyword("SELECT")) {
+    if (!recordDeclaredTypes) while (this.#punctuation("(")) wrapped += 1;
+    if (!this.#atSubquery()) {
       this.#index = operandStart;
       const array = this.#arrayOperand();
       this.#expectPunctuation(")");
       return quantifiedArrayCondition(operator, all, left, array);
     }
-    const block = this.#selectBlock("(quantified subquery)");
+    const block = this.#subqueryBody("(quantified subquery)");
     while (wrapped > 0) {
       this.#expectPunctuation(")");
       wrapped -= 1;
     }
-    this.#expectPunctuation(")");
     return {
       kind: "condition",
       operator: `${operator} ${all ? "ALL" : "ANY"}`,
@@ -15480,9 +15730,19 @@ class Parser {
     return this.#operators(this.#primary(), minimumPrecedence);
   }
 
+  /** The name after COLLATE. PostgreSQL's own collations are in the schema pg_catalog. */
+  #collationName(): string {
+    const name = this.#identifier();
+    if (!recordDeclaredTypes || !this.#punctuation(".")) return name;
+    const inSchema = this.#identifier();
+    return name.toLowerCase() === "pg_catalog" ? inSchema : `${name}.${inSchema}`;
+  }
+
   /** `first` and the operators above the comparisons that follow it. */
   #operators(first: Expression, minimumPrecedence: number): Expression {
     let left = first;
+    // The arithmetic and || steps read last, all of them on the left spine of `left`.
+    let steps = 0;
     for (;;) {
       // COLLATE binds below prefix minus (PostgreSQL's Table 4.2): the operand of `-` (read at
       // 30, next/ only) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
@@ -15491,7 +15751,7 @@ class Parser {
         left = {
           kind: "call",
           name: "MINNOW_COLLATE",
-          arguments: [left, { kind: "literal", value: this.#identifier() }],
+          arguments: [left, { kind: "literal", value: this.#collationName() }],
         };
         continue;
       }
@@ -15614,12 +15874,15 @@ class Parser {
         };
         continue;
       }
-      left = {
-        kind: "binary",
-        operator: operator as BinaryOperator,
-        left,
-        right: this.#additive(precedence + 1),
-      };
+      const right = this.#additive(precedence + 1);
+      const chain = asOperatorChain(left);
+      if (chain !== undefined) {
+        chain.arguments.push({ kind: "literal", value: operator }, right);
+        continue;
+      }
+      steps = left.kind === "binary" ? steps + 1 : 1;
+      left = { kind: "binary", operator: operator as BinaryOperator, left, right };
+      if (recordDeclaredTypes && steps === FLAT_CHAIN_TERMS) left = operatorChain(left, steps);
     }
     return left;
   }
@@ -15808,11 +16071,7 @@ class Parser {
       return { kind: "wildcard" };
     }
     if (this.#punctuation("(")) {
-      if (this.#isKeyword("SELECT")) {
-        const block = this.#selectBlock("(subquery)");
-        this.#expectPunctuation(")");
-        return { kind: "subquery", block };
-      }
+      if (this.#atSubquery()) return { kind: "subquery", block: this.#subqueryBody() };
       const expression = this.#expression();
       if (this.#peek().text === ",") {
         // F641: a parenthesized list of values is a row constructor. Comparisons against it
@@ -15931,12 +16190,9 @@ class Parser {
     }
     if (upper === "EXISTS" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
-      if (!this.parsingTypeModifiers && !this.#isKeyword("SELECT"))
+      if (!this.parsingTypeModifiers && !this.#atSubquery())
         throw new TypeError("EXISTS requires a subquery");
-      const block = this.parsingTypeModifiers
-        ? this.#queryExpression("(subquery)")
-        : this.#selectBlock("(subquery)");
-      this.#expectPunctuation(")");
+      const block = this.#subqueryBody();
       // Existence needs at most one row, so cap the subquery unless it already limits itself.
       block.limit ??= 1;
       return { kind: "exists", block, negated: false };
@@ -16197,6 +16453,10 @@ class Parser {
       }
       return { kind: "call", name: "ARRAY", arguments: arguments_ };
     }
+    if (recordDeclaredTypes && upper === "ARRAY" && this.#punctuation("(")) {
+      if (!this.#queryAhead()) throw new TypeError("ARRAY takes a list in brackets or a subquery");
+      return arraySubquery(this.#subqueryBody(), this.nextDerivedSequence());
+    }
     if (this.#punctuation("(")) {
       if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
       if (
@@ -16418,6 +16678,7 @@ class Parser {
       if (
         name === "MINNOW_TUPLE_KEY" ||
         name === "MINNOW_COLLATE" ||
+        name === OPERATOR_CHAIN ||
         name === "MINNOW_ARRAY_AT" ||
         name === "MINNOW_ARRAY_FROM_JSON" ||
         name === "MINNOW_ARRAY_ELEMENT" ||
@@ -16437,8 +16698,10 @@ class Parser {
         !(recordDeclaredTypes && nextFunctions.has(name))
       )
         throw new TypeError(`Unsupported function: ${identifier}`);
-      if (name === "NEXTVAL" || name === "CURRVAL") this.usesSequenceCalls = true;
-      if (volatileScalarFunctionNames.has(name)) this.usesVolatileFunctions = true;
+      if (name === "NEXTVAL" || name === "CURRVAL")
+        this.usesSequenceCalls = this.#volatileCte = true;
+      if (volatileScalarFunctionNames.has(name))
+        this.usesVolatileFunctions = this.#volatileCte = true;
       let distinct = false;
       if (this.#isKeyword("DISTINCT")) {
         if (!aggregateNames.has(name as AggregateName)) {
@@ -17926,12 +18189,52 @@ function desugarGroupingSets(
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */
+/**
+ * The select-list position a bare constant of GROUP BY, ORDER BY or DISTINCT ON names, or
+ * undefined for any other expression. PostgreSQL takes no other constant there: 'x' or NULL would
+ * put every row in one group (next/ only).
+ */
+function selectListPosition(
+  expression: Expression,
+  clause: string,
+  width: number,
+): number | undefined {
+  const negated = isUnaryMinus(expression);
+  const constant = negated && expression.kind === "binary" ? expression.right : expression;
+  // `DATE '…'`, `TIMESTAMP '…'` are casts.
+  if (
+    constant.kind !== "literal" ||
+    constant.sqlDomain !== undefined ||
+    constant.timestamp === true
+  )
+    return undefined;
+  const { value } = constant;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    constant.decimal === true ||
+    value > 2 ** 31 - 1
+  )
+    throw new TypeError(`non-integer constant in ${clause}`);
+  if (negated || value < 1 || value > width)
+    throw new TypeError(
+      `${clause} position ${negated ? "-" : ""}${String(value)} is not in select list`,
+    );
+  return value;
+}
+
 /** Resolves ORDER BY ordinals (ORDER BY 2) to the matching select item's output alias. */
 function resolveOrderByOrdinals(
   orderBy: CompiledQuery["orderBy"],
   select: readonly SelectItem[],
 ): CompiledQuery["orderBy"] {
   return orderBy.map((order) => {
+    if (
+      recordDeclaredTypes &&
+      !groupingMaskLiterals.has(order.expression) &&
+      !select.some((item) => item.expression.kind === "wildcard")
+    )
+      selectListPosition(order.expression, "ORDER BY", select.length);
     if (order.expression.kind !== "literal" || typeof order.expression.value !== "number") {
       return order;
     }
@@ -18050,6 +18353,8 @@ function resolveGroupByReferences(
 ): Expression[] | undefined {
   const resolved: Expression[] = [];
   for (const expression of groupBy) {
+    if (recordDeclaredTypes && !select.some((item) => item.expression.kind === "wildcard"))
+      selectListPosition(expression, "GROUP BY", select.length);
     if (expression.kind === "literal" && typeof expression.value === "number") {
       const ordinal = expression.value;
       const item = Number.isInteger(ordinal) ? select[ordinal - 1] : undefined;
@@ -18122,7 +18427,7 @@ function sourceColumnPresence(
  * when the block cannot tell: an outer reference, or an unqualified name across several sources
  * before the schemas are known. Returns the same object when nothing needed respelling.
  */
-function columnExprParts(
+export function columnExprParts(
   expression: Extract<Expression, { kind: "column" }>,
 ): { qualifier?: string; column: string } | undefined {
   const idSrc = identifierSource(expression);
@@ -20076,6 +20381,198 @@ function setOutputSelect(block: CompiledQuery | undefined): readonly SelectItem[
   return member?.select ?? [];
 }
 
+/** A longer VALUES stays rows to join: it is hashed once, however many there are. */
+const MAX_CONSTANT_VALUES = 64;
+
+/**
+ * The items of the list that `VALUES (1), (2)` is to IN: a list of constants can use an index.
+ * Only where a list types its items as the column of VALUES does: integers, or casts to one type.
+ */
+function constantValues({ base, ...block }: CompiledQuery): Expression[] | undefined {
+  if (!recordDeclaredTypes || (base.union !== undefined && base.union.values !== true))
+    return undefined;
+  const members = base.union === undefined ? [{ base, ...block }] : base.union.blocks;
+  if (
+    members.length > MAX_CONSTANT_VALUES ||
+    [block, ...members].some(
+      (part) =>
+        part.joins.length + part.predicates.length + part.groupBy.length + part.having.length > 0 ||
+        part.orderBy.length > 0 ||
+        part.select.length !== 1 ||
+        part.limit !== undefined ||
+        part.offset !== undefined ||
+        part.limitParameter !== undefined ||
+        part.offsetParameter !== undefined,
+    ) ||
+    !members.every((member) => isNoFromSource(member.base)) ||
+    (base.union !== undefined && block.select[0]?.expression.kind !== "wildcard")
+  )
+    return undefined;
+  const items = members.flatMap(({ select }) => select.map(({ expression }) => expression));
+  const targets = new Set(items.map(constantType));
+  return targets.size === 1 && !targets.has(undefined) ? items : undefined;
+}
+
+/** What tells the type of an integer or of the cast of a constant; undefined for the rest. */
+function constantType(item: Expression): string | undefined {
+  // `-1` is read as `-1 * 1`.
+  if (item.kind === "binary" && item.operator === "*" && item.left.kind === "literal")
+    return item.left.value === -1 && isPlainInteger(item.right) ? "integer" : undefined;
+  if (isPlainInteger(item)) return "integer";
+  if (item.kind !== "call" || item.name !== "CAST") return undefined;
+  const [value, target] = item.arguments;
+  const constant = value?.kind === "literal" || value?.kind === "parameter";
+  return constant ? JSON.stringify(target) : undefined;
+}
+
+const isPlainInteger = (item: Expression): boolean =>
+  item.kind === "literal" && Number.isSafeInteger(item.value) && item.decimal !== true;
+
+/** The terms of one level of operators from which an expression is not a left-deep tree (next/). */
+const FLAT_CHAIN_TERMS = 64;
+
+/**
+ * `terms` joined by AND or OR. Many terms make a balanced tree: every pass over an expression takes
+ * a stack frame for each level of it.
+ */
+export function joinConditions(operator: "and" | "or", terms: readonly Expression[]): Expression {
+  const [first, ...rest] = terms;
+  if (first === undefined) return { kind: "literal", value: operator === "and" };
+  if (!recordDeclaredTypes || terms.length <= FLAT_CHAIN_TERMS)
+    return rest.reduce((left, right) => ({ kind: "logical", operator, left, right }), first);
+  const joined = (start: number, end: number): Expression => {
+    const middle = (start + end + 1) >> 1;
+    return end === start + 1
+      ? (terms[start] ?? first)
+      : { kind: "logical", operator, left: joined(start, middle), right: joined(middle, end) };
+  };
+  return joined(0, terms.length);
+}
+
+/**
+ * A long chain of arithmetic or `||` as one flat call: its first operand, then each operator (a
+ * text literal) and its right operand, applied from left to right (next/ only).
+ */
+export const OPERATOR_CHAIN = "MINNOW_OPERATOR_CHAIN";
+
+/** A number as DOUBLE PRECISION, and any other value as it is (engine/float-keys.ts; next/ only). */
+export const FLOAT_KEY = "MINNOW_FLOAT_KEY";
+
+type CallExpression = Extract<Expression, { kind: "call" }>;
+
+const asOperatorChain = (expression: Expression): CallExpression | undefined =>
+  expression.kind === "call" && expression.name === OPERATOR_CHAIN ? expression : undefined;
+
+/** The left spine of `last`, `steps` operators long, as an `OPERATOR_CHAIN`. */
+function operatorChain(last: Expression, steps: number): CallExpression {
+  const reversed: Expression[] = [];
+  let left = last;
+  for (let step = 0; step < steps && left.kind === "binary"; step += 1) {
+    reversed.push(left.right, { kind: "literal", value: left.operator });
+    left = left.left;
+  }
+  return { kind: "call", name: OPERATOR_CHAIN, arguments: [left, ...reversed.reverse()] };
+}
+
+/** The words that start a query, beside VALUES and TABLE, which are names elsewhere. */
+const queryWords: ReadonlySet<string> = new Set(["SELECT", "WITH"]);
+/** The clauses that close a query expression. */
+const queryTailWords: ReadonlySet<string> = new Set(["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]);
+/** What may follow a parenthesized query that is the first member of a larger one. */
+const afterQueryMember: ReadonlySet<string> = new Set([
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  ...queryTailWords,
+]);
+
+/** The output column of the query of an `ARRAY(query)`. */
+const ARRAY_SUBQUERY = "array subquery";
+const ARRAY_SUBQUERY_SQL = "(array subquery)";
+
+/**
+ * `ARRAY(query)` collects the query's one column in the query's order. No rows make an empty
+ * array, where ARRAY_AGG returns NULL.
+ */
+function arraySubquery(query: CompiledQuery, sequence: number): Expression {
+  const source = mint("array subquery", sequence);
+  renameBlockOutputs(query, ["value"], ARRAY_SUBQUERY);
+  const collected: Expression = {
+    kind: "call",
+    name: "MINNOW_ARRAY_FROM_JSON",
+    arguments: [
+      {
+        kind: "call",
+        name: "JSON_ARRAYAGG",
+        arguments: [
+          {
+            kind: "call",
+            name: "MINNOW_ARRAY_ELEMENT",
+            arguments: [{ kind: "column", reference: `${source}.value` }],
+          },
+        ],
+      },
+    ],
+  };
+  const block: CompiledQuery = {
+    sql: ARRAY_SUBQUERY_SQL,
+    base: { table: source, alias: source, derived: query },
+    joins: [],
+    select: [{ expression: collected, alias: "array" }],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+  return {
+    kind: "call",
+    name: "COALESCE",
+    arguments: [
+      { kind: "subquery", block },
+      { kind: "literal", value: "{}" },
+    ],
+  };
+}
+
+/** What `renameBlockOutputs` names in the query of `SET (a, b) = (query)`. */
+const ROW_ASSIGNMENT = "row assignment";
+
+/** `SET (a, b) = (query)`: each column takes its value from the query's one row. */
+function rowAssignments(
+  columns: readonly string[],
+  query: CompiledQuery,
+  sequence: () => number,
+): Array<{ column: string; expression: Expression }> {
+  if (blockHasVolatileOrSequenceCall(query))
+    throw new TypeError(
+      "UPDATE SET (columns) = (SELECT …) with a volatile or sequence function is not supported",
+    );
+  renameBlockOutputs(
+    query,
+    columns.map((_, index) => `value${String(index + 1)}`),
+    ROW_ASSIGNMENT,
+  );
+  return columns.map((column, index) => {
+    const source = mint("row assignment", sequence());
+    const block: CompiledQuery = {
+      sql: "(row assignment)",
+      base: { table: source, alias: source, derived: index === 0 ? query : clonePlanTree(query) },
+      joins: [],
+      select: [
+        {
+          expression: { kind: "column", reference: `${source}.value${String(index + 1)}` },
+          alias: column,
+        },
+      ],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    return { column, expression: { kind: "subquery", block } };
+  });
+}
+
 /** Wraps compound members into the set-operation source the executor folds left to right. */
 export function compoundSelectBlock(
   sql: string,
@@ -20191,7 +20688,11 @@ function assembleOrderByExpressionBlock(
     if (!orderNeedsHiddenColumn(order.expression, parts)) continue;
     // A bare literal is almost always a SQL ordinal (ORDER BY 2); sorting by a constant would
     // silently do nothing. Valid ordinals have already resolved; a remaining literal is invalid.
-    if (order.expression.kind === "literal" && !groupingMaskLiterals.has(order.expression)) {
+    if (
+      order.expression.kind === "literal" &&
+      !groupingMaskLiterals.has(order.expression) &&
+      (!recordDeclaredTypes || selectListPosition(order.expression, "ORDER BY", 0) !== undefined)
+    ) {
       throw new TypeError("ORDER BY position is outside the select list");
     }
   }
@@ -20492,6 +20993,14 @@ function remapRenamedOrderBy(
   });
 }
 
+/** The query whose select list names the outputs of `block`: a set operation's first member. */
+function namingMember(block: CompiledQuery): CompiledQuery {
+  const first = block.base.union?.blocks[0];
+  return first !== undefined && block.select[0]?.expression.kind === "wildcard"
+    ? namingMember(first)
+    : block;
+}
+
 function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], name: string): void {
   // Set-operation output names come from the first member. Its width may itself be pending on a
   // wildcard, so preserve the alias list on the compound until all members have schema-bound.
@@ -20501,9 +21010,10 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
       block.pendingOutputAliases = { columns: [...columns], sourceName: name };
       return;
     }
-    const oldSelect = first.select;
+    const named = namingMember(first);
+    const oldSelect = named.select;
     renameBlockOutputs(first, columns, name);
-    remapRenamedOrderBy(block, oldSelect, first.select);
+    remapRenamedOrderBy(block, oldSelect, named.select);
     return;
   }
   if (block.pendingSelectShape !== undefined) {
@@ -20514,6 +21024,9 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     throw new TypeError(`A column list needs named columns in the query body: ${name}`);
   }
   if (block.select.length !== columns.length) {
+    if (name === ARRAY_SUBQUERY) throw new TypeError("subquery must return only one column");
+    if (name === ROW_ASSIGNMENT)
+      throw new TypeError("number of columns does not match number of values");
     if (name === "derived table") {
       throw new TypeError("Column alias list must match the derived table's column count");
     }
@@ -21448,6 +21961,21 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
   }
 }
 
+/** PostgreSQL's name for a subquery's column (FigureColname): the subquery's own column's name. */
+function subqueryLabel(expression: Expression): string | undefined {
+  if (expression.kind === "exists") return "exists";
+  if (expression.kind === "subquery") {
+    const [item] = setOutputSelect(expression.block);
+    if (item === undefined || item.expression.kind === "wildcard") return undefined;
+    return rowOutputName(item) ?? item.alias;
+  }
+  if (expression.kind !== "call" || expression.name !== "COALESCE") return undefined;
+  const [collected] = expression.arguments;
+  return collected?.kind === "subquery" && collected.block.sql === ARRAY_SUBQUERY_SQL
+    ? "array"
+    : undefined;
+}
+
 function defaultAlias(expression: Expression): string {
   if (expression.kind === "column")
     return (
@@ -21462,6 +21990,11 @@ function defaultAlias(expression: Expression): string {
     // PostgreSQL names `CAST(placed AS DATE)` and `placed::date` after what they cast.
     const operand = expression.arguments[0];
     if (operand?.kind === "column" || operand?.kind === "call") return defaultAlias(operand);
+  }
+  if (asOperatorChain(expression) !== undefined) return "expression";
+  if (recordDeclaredTypes) {
+    const label = subqueryLabel(expression);
+    if (label !== undefined) return label;
   }
   if (expression.kind === "call" && !isNextOperator(expression.name))
     return isDatePart(expression)

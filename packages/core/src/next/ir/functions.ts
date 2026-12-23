@@ -360,6 +360,22 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "num_nulls",
 ]);
 
+/**
+ * A long chain of operators as one flat call: the first argument is a text literal with the
+ * functions to apply, separated by commas, and the rest are their operands. Each step takes the
+ * value so far as its left operand and returns the type of the whole call. Lowering alone makes it
+ * (lower/chains.ts), so it has no signature here.
+ */
+export const LEFT_FOLD = "left_fold";
+/** The functions a `LEFT_FOLD` may apply. */
+export const LEFT_FOLD_FUNCTIONS: ReadonlySet<string> = new Set([
+  "add",
+  "sub",
+  "mul",
+  "div",
+  "mod",
+]);
+
 /** Evaluated once per row in input order; the plan is `volatile`. */
 export const VOLATILE_FUNCTIONS: ReadonlySet<string> = new Set([
   "nextval",

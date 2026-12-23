@@ -17131,3 +17131,86 @@ export const SHARED_ROWS_REACH = [
   "given back between uses",
   "stops and resumes",
 ] as const;
+
+/** next/testing/subquery-forms-pglite.test.ts: a subquery's form, its test and its place, with rows. */
+export const SUBQUERY_FORMS_REACH = [
+  ...[
+    ...["select", "values", "table", "with", "with recursive", "union", "union all", "intersect"],
+    ...["except", "several set operations", "set operation in parentheses", "nested subquery"],
+    ...["order by and limit over the whole", "aggregate", "join"],
+  ].map((form) => `form: ${form}`),
+  ...["in", "not in", "row in", "any", "all", "exists", "not exists", "scalar", "array"].map(
+    (test) => `test: ${test}`,
+  ),
+  "test: array_agg of an ordered source",
+  ...[
+    ...["where", "select list", "case", "having", "order by", "join on", "lateral"],
+    ...["left join lateral", "aggregate argument", "update", "delete", "insert", "view"],
+  ].map((place) => `place: ${place}`),
+  "two in one condition",
+  "correlated",
+  "parameters",
+  "more than one row",
+  "floats beside bigints",
+  "a bigint joined to a float",
+  "an outer column without its table",
+] as const;
+
+/** next/testing/subquery-forms-pglite.test.ts: live queries whose rows a write to a table changed. */
+export const SUBQUERY_FORMS_LIVE_REACH = [
+  "changed by INSERT",
+  "changed by UPDATE",
+  "changed by DELETE",
+] as const;
+
+/** next/exec/cte-rows.test.ts: where the rows of a CTE are kept, and what its readers do. */
+export const CTE_ROWS_REACH = [
+  "no rows",
+  "in memory",
+  "on scratch pages",
+  "some rows of a batch",
+  "reads beside another",
+  "a reader stops early",
+  "a reader fails",
+  "no room for a reader",
+] as const;
+
+/** next/testing/volatile-cte-pglite.test.ts: volatile CTEs, their uses, and how their rows went. */
+export const VOLATILE_CTE_REACH = [
+  "a table",
+  "one row",
+  "no rows",
+  "groups",
+  "a set operation",
+  "a recursion",
+  "random numbers",
+  "random uuids",
+  "joined with itself",
+  "scalar subqueries",
+  "IN and EXISTS",
+  "set operations",
+  "a CTE over the CTE",
+  "a recursion over the CTE",
+  "one use in a recursion",
+  "LATERAL",
+  "a subquery per row",
+  "groups of the rows",
+  "one use",
+  "one use a row, many times",
+  "not read",
+  "a query",
+  "a derived table",
+  "INSERT",
+  "WITH before INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "CREATE TABLE AS",
+  "MATERIALIZED",
+  "NOT MATERIALIZED",
+  "kept in memory",
+  "read from scratch pages",
+  "past a small cap",
+  "no room for a statement",
+  "stops and resumes",
+] as const;

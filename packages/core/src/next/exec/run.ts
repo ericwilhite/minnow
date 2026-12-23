@@ -66,6 +66,7 @@ import type { ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
 import { ReservedGrant } from "./admission.js";
+import type { CteRows } from "./cte-rows.js";
 import type { SharedRows } from "./shared-rows.js";
 import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
@@ -137,6 +138,8 @@ export interface InitPlanSlot {
   readonly bytes: number;
   /** The rows of a shared plan (exec/shared-rows.ts), when they are kept. */
   readonly rows?: SharedRows;
+  /** The rows of a CTE computed once (exec/cte-rows.ts). */
+  readonly cte?: CteRows;
 }
 
 interface ResourcePhase {
@@ -345,7 +348,7 @@ export class QueryRuntime {
   #bounds: Map<number, { readonly limit: number | null; readonly offset: number }> | null = null;
   #initPlanSlots: Map<number, InitPlanSlot> | null = null;
   #initPlanGrants: Grant[] | null = null;
-  #initPlanCleanups: Array<() => void> | null = null;
+  #initPlanCleanups: Array<() => MaybePromise<void>> | null = null;
   #pendingInitPlans: Map<number, () => Promise<void>> | null = null;
   #pendingInitSlotSet: Set<number> | null = null;
   #parentInitRuntime: QueryRuntime | null = null;
@@ -410,7 +413,17 @@ export class QueryRuntime {
     }
     this.params.pendingInitSlots = pendingSet;
   }
-  /** A plan several operators share: `run` computes it, once one of them asks (`sharedRows`). */
+  /** The rows of the CTE at `slot`, computed on the first call. */
+  cteRows(slot: number): MaybePromise<CteRows> {
+    const kept = (): CteRows => {
+      const rows = this.initPlanValue(slot)?.cte;
+      if (rows === undefined) throw new TypeError("A CTE has no plan");
+      return rows;
+    };
+    return this.initPlanValue(slot) === undefined ? this.resolveInitPlan(slot).then(kept) : kept();
+  }
+  /** A plan several operators share: `run` computes it, once one of them asks (`sharedRows`), or
+   * a CTE's (`cteRows`). */
   registerSharedPlan(slot: number, run: () => Promise<void>): void {
     (this.#pendingInitPlans ??= new Map()).set(slot, run);
   }
@@ -472,7 +485,12 @@ export class QueryRuntime {
     (this.#initPlanInFlight ??= new Map()).set(slot, work);
     return work;
   }
-  setInitPlanValue(slot: number, value: InitPlanSlot, grant?: Grant, cleanup?: () => void): void {
+  setInitPlanValue(
+    slot: number,
+    value: InitPlanSlot,
+    grant?: Grant,
+    cleanup?: () => MaybePromise<void>,
+  ): void {
     (this.#initPlanSlots ??= new Map()).set(slot, value);
     this.#pendingInitPlans?.delete(slot);
     this.#pendingInitSlotSet?.delete(slot);
@@ -2455,9 +2473,18 @@ export class QueryRuntime {
     this.nativeInputTargets = null;
     this.params.slots = [];
     this.#ownedParamSlots = false;
-    const closeInitPlans = () => {
-      if (this.#initPlanCleanups !== null)
-        for (const cleanup of this.#initPlanCleanups.splice(0).reverse()) cleanup();
+    const closeInitPlans = (): MaybePromise<void> => {
+      const closing = (this.#initPlanCleanups?.splice(0).reverse() ?? [])
+        .map((cleanup) => cleanup())
+        .filter((work) => work instanceof Promise);
+      if (closing.length > 0)
+        return Promise.allSettled(closing).then((ends) => {
+          forgetInitPlans();
+          for (const end of ends) if (end.status === "rejected") throw end.reason;
+        });
+      forgetInitPlans();
+    };
+    const forgetInitPlans = () => {
       if (this.#initPlanGrants !== null)
         for (const grant of this.#initPlanGrants.splice(0).reverse()) grant.close();
       this.#initPlanSlots?.clear();
@@ -2469,27 +2496,28 @@ export class QueryRuntime {
       this.#inheritedInitLocalSlots = [];
       delete this.params.pendingInitSlots;
     };
-    const closeSources = () => {
+    const closeSources = (): MaybePromise<void> => {
       let first: unknown,
         failed = false;
-      try {
-        if (this.#sourceRecipes !== null) {
-          for (const recipe of this.#sourceRecipes.values()) {
-            try {
-              recipe.close();
-            } catch (error) {
-              if (!failed) {
-                first = error;
-                failed = true;
-              }
+      if (this.#sourceRecipes !== null) {
+        for (const recipe of this.#sourceRecipes.values()) {
+          try {
+            recipe.close();
+          } catch (error) {
+            if (!failed) {
+              first = error;
+              failed = true;
             }
           }
-          this.#sourceRecipes.clear();
         }
-      } finally {
-        closeInitPlans();
+        this.#sourceRecipes.clear();
       }
-      if (failed) throw first;
+      const end = () => {
+        if (failed) throw first;
+      };
+      const closing = closeInitPlans();
+      if (closing instanceof Promise) return closing.then(end);
+      end();
     };
     if (
       (this.#sourceRecipes === null || this.#sourceRecipes.size === 0) &&
@@ -2497,21 +2525,25 @@ export class QueryRuntime {
       (this.#initPlanCleanups === null || this.#initPlanCleanups.length === 0)
     )
       return this.#releaseResources();
-    const fail = (error: unknown): never => {
+    const fail = (error: unknown): Promise<never> => {
+      const end = (): never => {
+        throw error;
+      };
       try {
-        closeSources();
+        const closing = closeSources();
+        if (closing instanceof Promise) return closing.then(end, end);
       } catch {
         /* Preserve the first native cleanup failure. */
       }
-      throw error;
+      return end();
     };
     try {
       const work = this.#releaseResources();
       if (work instanceof Promise) return work.then(closeSources, fail);
     } catch (error) {
-      fail(error);
+      return fail(error);
     }
-    closeSources();
+    return closeSources();
   }
   #releaseResources(): MaybePromise<void> {
     if (this.#dispose === null || this.#dispose.length === 0) {
@@ -3309,11 +3341,6 @@ function scopedProgress(ordinary: number, scoped: number | { complete: number })
 }
 
 /**
- * Evaluates one uncorrelated initPlan scalar subquery before the outer operator starts,
- * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
- * and charging the buffered scalar value to the memory governor with zero leaked bytes.
- */
-/**
  * Signals that a nested initPlan could not immediately admit its preparation buffers while an
  * outer initPlan holds memory. The outer `runInitPlan` releases its buffers, resolves `slot`
  * while holding nothing, and restarts cleanly without deadlocking the governor.
@@ -3357,30 +3384,181 @@ export function initPlanRequest(
   };
 }
 
-export async function runInitPlan(
+/** A plan inside another, compiled, with the slots of the outer plan it reads. */
+export interface InnerPlan {
+  readonly slot: number;
+  readonly plan: PhysicalPlan;
+  readonly program: Program;
+  readonly referencedSlots: readonly number[];
+}
+
+/** Where the rows of an inner plan go. */
+export interface InnerRows {
+  readonly sink: ProgramSink;
+  /** The grant of the plan's own result buffers, which goes with the rows. */
+  readonly result: () => DeferredGrant;
+  /** That grant and any other that keeps rows: every wait of the plan names them. */
+  readonly grants: () => readonly Grant[];
+  /** Whether a row came. After that the plan is never run again for want of memory. */
+  readonly started: () => boolean;
+  /** Ends when no write to the store runs. */
+  readonly settled: () => Promise<void>;
+  /** Gives everything back, so that the statement may wait; `open` makes the store anew. */
+  readonly discard: () => MaybePromise<void>;
+  readonly open: () => MaybePromise<void>;
+}
+
+/**
+ * Runs an inner plan to its end, beside the operators of `parent` that wait for its rows. Its
+ * memory is asked for with all that the statement holds; while an outer inner plan runs, nothing
+ * may wait, and `NestedInitPlanWouldWait` has that one give its memory back first.
+ */
+export async function runInnerPlan(
   parent: QueryRuntime,
-  subPlan: PhysicalPlan,
-  subProgram: Program,
-  slot: number,
-  referencedSlots: readonly number[] = [],
+  { slot, plan, program, referencedSlots }: InnerPlan,
+  label: string,
+  rows: InnerRows,
 ): Promise<void> {
-  parent.signal.throwIfAborted();
-  const type = parent.plan.parameters[slot];
-  if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
   const subRequest = initPlanRequest(parent, referencedSlots);
-  const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
-  let deferred = new DeferredGrant(`${label}/result`);
+  const holdings = () => {
+    const outer = parent.waitingHoldings();
+    return { ...outer, grants: [...outer.grants, ...rows.grants()] };
+  };
   const makePreparation = () => {
     const prep = preparationGovernor(parent.request.governor, label, () =>
       parent.hasActiveInitPlans(),
     );
-    prep?.besides(() => {
-      const outer = parent.waitingHoldings();
-      return { ...outer, grants: [...outer.grants, deferred] };
-    });
+    prep?.besides(holdings);
     return prep;
   };
   let preparation = makePreparation();
+  let runtime: QueryRuntime | null = null;
+  let restartNeed = 0;
+  let restartEpoch = macrotaskEpoch();
+  let restarts = 0;
+  const resolvedNested = new Set<number>();
+  const stop = async (error: unknown): Promise<void> => {
+    runtime?.abort(error);
+    await rows.settled().catch(() => undefined);
+    await runtime?.close();
+    runtime = null;
+  };
+  try {
+    for (;;) {
+      parent.signal.throwIfAborted();
+      runtime = new QueryRuntime(
+        plan,
+        subRequest,
+        parent.view,
+        parent.signal,
+        null,
+        preparation ?? parent.request.governor,
+      );
+      const result = rows.result();
+      runtime.inheritInitPlans(parent, referencedSlots);
+      runtime.atomicResult(result, 0);
+      runtime.resultGrant(result);
+      runtime.resultAllocator(deferredResultAllocator(result, parent.signal));
+      // What the statement answers or commits waits for the numbers this plan took.
+      runtime.onSequenceLsn((lsn) => {
+        parent.recordSequenceLsn(lsn);
+      });
+      try {
+        parent.enterInitPlan();
+        try {
+          await program(runtime, rows.sink);
+          await rows.settled();
+        } finally {
+          parent.leaveInitPlan();
+        }
+        break;
+      } catch (error) {
+        if (error instanceof NestedInitPlanWouldWait && !resolvedNested.has(error.slot)) {
+          // The plan starts over. Numbers a sequence gave would then be taken twice.
+          if (runtime.sequenceLsn > 0) throw memoryExceeded(`${label} could not run`);
+          resolvedNested.add(error.slot);
+          await stop(error);
+          preparation?.close();
+          await rows.discard();
+          await sizingSettled(parent.signal);
+          await parent.resolveInitPlan(error.slot);
+          preparation = makePreparation();
+          await rows.open();
+          continue;
+        }
+        if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
+          throw new NestedInitPlanWouldWait(slot);
+        }
+        if (
+          !(error instanceof PreparationWouldWait) ||
+          preparation === null ||
+          !preparation.preparing ||
+          rows.started()
+        )
+          throw error;
+        const epoch = macrotaskEpoch();
+        if (error.needed > restartNeed || epoch !== restartEpoch) {
+          restartNeed = Math.max(restartNeed, error.needed);
+          restartEpoch = epoch;
+          restarts = 0;
+        } else restarts++;
+        checkRetries(`${label} preparation`, restarts);
+        await stop(error);
+        await sizingSettled(parent.signal);
+        await preparation.regrow(error, parent.signal, holdings);
+      }
+    }
+    preparation?.close();
+    await runtime.close();
+    runtime = null;
+    parent.signal.throwIfAborted();
+  } catch (error) {
+    preparation?.close();
+    await stop(error).catch(() => undefined);
+    throw error;
+  }
+}
+
+export const memoryExceeded = (message: string) =>
+  new ExecutionError(`${message}: out of memory`, "MINNOW_MEMORY_EXCEEDED", "53200");
+
+/**
+ * The first grant of an inner plan's result. While an outer inner plan runs it may not wait.
+ */
+export async function admitInner(
+  parent: QueryRuntime,
+  slot: number,
+  options: { readonly label: string; readonly minimumBytes: number; readonly spillable: boolean },
+): Promise<Grant> {
+  const { governor } = parent.request;
+  if (parent.hasActiveInitPlans()) {
+    const grant = governor.tryAdmit(options);
+    if (grant === null) throw new NestedInitPlanWouldWait(slot);
+    return grant;
+  }
+  const [grant] = await admitWorkingSet(governor, {
+    label: options.label,
+    includesProgress: true,
+    signal: parent.signal,
+    holdings: () => parent.waitingHoldings(),
+    grants: [options],
+  });
+  if (grant === undefined) throw new TypeError("An admission without a grant");
+  return grant;
+}
+
+/**
+ * Evaluates one uncorrelated initPlan scalar subquery before the outer operator starts,
+ * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
+ * and charging the buffered scalar value to the memory governor with zero leaked bytes.
+ */
+export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promise<void> {
+  const { slot } = inner;
+  parent.signal.throwIfAborted();
+  const type = parent.plan.parameters[slot];
+  if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
+  const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
+  let deferred = new DeferredGrant(`${label}/result`);
 
   const capture: {
     count: number;
@@ -3450,110 +3628,36 @@ export async function runInitPlan(
     },
   };
 
-  let subRuntime: QueryRuntime | null = null;
-  let restartNeed = 0;
-  let restartEpoch = macrotaskEpoch();
-  let restarts = 0;
   let keepDeferred = false;
-  const resolvedNested = new Set<number>();
   try {
-    for (;;) {
-      parent.signal.throwIfAborted();
-      subRuntime = new QueryRuntime(
-        subPlan,
-        subRequest,
-        parent.view,
-        parent.signal,
-        null,
-        preparation ?? parent.request.governor,
-      );
-      subRuntime.inheritInitPlans(parent, referencedSlots);
-      subRuntime.atomicResult(deferred, 0);
-      subRuntime.resultGrant(deferred);
-      subRuntime.resultAllocator(deferredResultAllocator(deferred, parent.signal));
-      try {
-        parent.enterInitPlan();
-        try {
-          await subProgram(subRuntime, sink);
-          await pending;
-        } finally {
-          parent.leaveInitPlan();
-        }
-        break;
-      } catch (error) {
-        if (error instanceof NestedInitPlanWouldWait && !resolvedNested.has(error.slot)) {
-          resolvedNested.add(error.slot);
-          subRuntime.abort(error);
-          await pending.catch(() => undefined);
-          closeCaptured();
-          capture.count = 0;
-          capture.bytes = 512;
-          pending = Promise.resolve();
-          await subRuntime.close();
-          subRuntime = null;
-          preparation?.close();
-          deferred.close();
-          await sizingSettled(parent.signal);
-          await parent.resolveInitPlan(error.slot);
-          deferred = new DeferredGrant(`${label}/result`);
-          preparation = makePreparation();
-          continue;
-        }
-        if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
-          throw new NestedInitPlanWouldWait(slot);
-        }
-        if (
-          !(error instanceof PreparationWouldWait) ||
-          preparation === null ||
-          !preparation.preparing ||
-          capture.count > 0
-        )
-          throw error;
-        const epoch = macrotaskEpoch();
-        if (error.needed > restartNeed || epoch !== restartEpoch) {
-          restartNeed = Math.max(restartNeed, error.needed);
-          restartEpoch = epoch;
-          restarts = 0;
-        } else restarts++;
-        checkRetries(`${label} preparation`, restarts);
-        subRuntime.abort(error);
-        await subRuntime.close();
-        subRuntime = null;
-        await sizingSettled(parent.signal);
-        await preparation.regrow(error, parent.signal, () => {
-          const outer = parent.waitingHoldings();
-          return { ...outer, grants: [...outer.grants, deferred] };
-        });
-      }
-    }
-    preparation?.close();
-    await subRuntime.close();
-    subRuntime = null;
-    parent.signal.throwIfAborted();
+    await runInnerPlan(parent, inner, label, {
+      sink,
+      result: () => deferred,
+      grants: () => [deferred],
+      started: () => capture.count > 0,
+      settled: () => pending,
+      discard() {
+        closeCaptured();
+        deferred.close();
+      },
+      open() {
+        capture.count = 0;
+        capture.bytes = 512;
+        pending = Promise.resolve();
+        deferred = new DeferredGrant(`${label}/result`);
+      },
+    });
 
     if (capture.count === 0) {
       closeCaptured();
       deferred.close();
-      let nullGrant: Grant | null = null;
-      if (parent.hasActiveInitPlans()) {
-        nullGrant = parent.request.governor.tryAdmit({
-          label: `${label}/scalar`,
-          minimumBytes: 512,
-          spillable: false,
-        });
-        if (nullGrant === null) throw new NestedInitPlanWouldWait(slot);
-      } else {
-        const [admitted] = await admitWorkingSet(parent.request.governor, {
-          label: `${label}/scalar`,
-          includesProgress: true,
-          signal: parent.signal,
-          holdings: () => parent.waitingHoldings(),
-          grants: [{ label: `${label}/scalar`, minimumBytes: 512, spillable: false }],
-        });
-        nullGrant = admitted ?? null;
-      }
-      if (!nullGrant?.allocate(512)) {
-        nullGrant?.close();
+      const nullGrant = await admitInner(parent, slot, {
+        label: `${label}/scalar`,
+        minimumBytes: 512,
+        spillable: false,
+      });
+      if (!nullGrant.allocate(512)) {
+        nullGrant.close();
         throw new ExecutionError(
           "initPlan scalar value exceeded admitted memory",
           "MINNOW_MEMORY_EXCEEDED",
@@ -3613,14 +3717,6 @@ export async function runInitPlan(
     keepDeferred = true;
     parent.setInitPlanValue(slot, { vector: vec, bytes: exactNeed }, deferred, closeCaptured);
   } catch (error) {
-    preparation?.close();
-    if (subRuntime !== null) {
-      subRuntime.abort(error);
-      await pending.catch(() => undefined);
-      await Promise.resolve(subRuntime.close()).catch(() => undefined);
-    } else {
-      await pending.catch(() => undefined);
-    }
     if (!keepDeferred) {
       closeCaptured();
       deferred.close();

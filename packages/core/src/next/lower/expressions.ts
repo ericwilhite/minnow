@@ -22,11 +22,18 @@ import {
 import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
-import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
+import type {
+  BinaryOperator,
+  CompiledQuery,
+  Expression,
+  PredicateOperator,
+} from "../../plan/model.js";
 import {
   decorrelatedOriginOf,
   isAggregateCall,
   isUnaryMinus,
+  FLOAT_KEY,
+  OPERATOR_CHAIN,
   isUnboundedVarcharNode,
 } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
@@ -60,11 +67,13 @@ import {
   collatingOf,
   collationOf,
   joinCollations,
+  namedCollation,
   NO_COLLATION,
   withCollation,
   type Collated,
   type Collating,
 } from "./collation.js";
+import { ChainFolder } from "./chains.js";
 import {
   lowerDocumentCall,
   lowerJsonbConcat,
@@ -97,6 +106,15 @@ export type SubqueryRequest =
       readonly cmp: "=" | "<>" | "<" | "<=" | ">" | ">=";
       readonly quantifier: "any" | "all";
       /** The operator PostgreSQL's 42883 names: NOT IN (subquery) is NOT (x = ANY (subquery)). */
+      readonly named?: "=";
+    }
+  | {
+      /** `(a, b) op ANY|ALL (subquery)`; the subquery reads no row of this scope. */
+      readonly kind: "rows";
+      readonly block: CompiledQuery;
+      readonly tests: readonly Collated[];
+      readonly cmp: "=" | "<>" | "<" | "<=" | ">" | ">=";
+      readonly quantifier: "any" | "all";
       readonly named?: "=";
     };
 
@@ -918,6 +936,14 @@ export function lowerCondition(
 ): Typed {
   const quantified = QUANTIFIED[operator];
   if (quantified !== undefined && right.kind === "subquery") {
+    if (left.kind === "list") {
+      const tests = left.items.map((item) => lowerExpression(item, scope, state));
+      return requestSubquery(
+        { kind: "rows", block: right.block, tests, ...quantified },
+        scope,
+        state,
+      );
+    }
     const test = lowerExpression(left, scope, state);
     return requestSubquery(
       { kind: "quantified", block: right.block, test, ...quantified },
@@ -1552,6 +1578,15 @@ function lowerCall(
       );
       return { ...typed, nullable: true };
     }
+    case OPERATOR_CHAIN:
+      return lowerChain(args, scope, state);
+    case FLOAT_KEY: {
+      const [operand] = args;
+      if (operand === undefined) throw new PlanningError(`Malformed ${name}`, "42601");
+      const key = lowerExpression(operand, scope, state);
+      const number = ["int16", "int32", "int64", "decimal"].includes(key.expr.type.kind);
+      return number ? coerce(key, { kind: "float64" }, "explicit", state.parameters) : key;
+    }
     case "MINNOW_COLLATE": {
       const [operand, collation] = args;
       // The value of a column the front end inlined: its COLLATE is the column's collation.
@@ -1569,10 +1604,7 @@ function lowerCall(
         "implicit",
         state.parameters,
       );
-      return withCollation(typed, {
-        explicitCollation: true,
-        ...(collation.value === "default" ? {} : { collation: collation.value }),
-      });
+      return withCollation(typed, namedCollation(collation.value));
     }
     case "MINNOW_TIMESTAMP_TEXT": {
       // Rendering wrapper of the current engine: a zoneless timestamp already renders bare.
@@ -1749,6 +1781,88 @@ export function lowerExpression(
   return result;
 }
 
+/** `left operator right` for the operators above the comparisons. */
+function lowerOperator(
+  operator: BinaryOperator,
+  left: Collated,
+  right: Collated,
+  state: ExpressionState,
+): Collated {
+  if (operator === "||") {
+    const leftArray = left.expr.type.kind === "array",
+      rightArray = right.expr.type.kind === "array";
+    if (leftArray || rightArray) {
+      const fn =
+        (leftArray && rightArray) || left.pending !== undefined || right.pending !== undefined
+          ? "array_cat"
+          : leftArray
+            ? "array_append"
+            : "array_prepend";
+      return callFunction(fn, [left, right], state);
+    }
+    // text || anynonarray requires a text/unknown operand. An unknown next
+    // to JSONB/BYTEA selects that type's exact || overload, not textcat.
+    const textOperand = [left, right].some(
+      (v) => v.pending === undefined && v.expr.type.kind === "text",
+    );
+    const unknownOperand = left.pending !== undefined || right.pending !== undefined;
+    if (!textOperand) {
+      const document = lowerJsonbConcat(left, right, state.parameters, callIn(state));
+      if (document !== undefined) return document;
+      if (
+        (left.expr.type.kind === "bytes" &&
+          (right.expr.type.kind === "bytes" || right.pending !== undefined)) ||
+        (right.expr.type.kind === "bytes" && left.pending !== undefined)
+      )
+        throw unsupported("function", "BYTEA concatenation");
+      if (!unknownOperand)
+        throw new PlanningError(
+          "operator does not exist for non-text concatenation operands",
+          "42883",
+        );
+    }
+    const text: PhysicalType = { kind: "text" };
+    const asText = (value: Typed) =>
+      coerce(value, text, value.pending !== undefined ? "implicit" : "explicit", state.parameters);
+    return callFunction("textcat", [asText(left), asText(right)], state);
+  }
+  if (operator === "-") {
+    const document = lowerJsonbDelete(left, right, state.parameters, callIn(state));
+    if (document !== undefined) return document;
+  }
+  const fn = BINARY_FUNCTIONS[operator];
+  if (fn === undefined) throw unsupported("function", `the ${operator} operator`);
+  return callFunction(fn, [left, right], state);
+}
+
+/** Steps lowered before a chain is folded: fewer would copy a long chain more often. */
+const CHAIN_STEPS = 64;
+
+/** `a + b - c …`, one flat call for each long chain (`OPERATOR_CHAIN`). */
+function lowerChain(
+  [first, ...rest]: readonly Expression[],
+  scope: Scope,
+  state: ExpressionState,
+): Collated {
+  if (first === undefined) throw new PlanningError("Malformed operator chain", "42601");
+  const folder = new ChainFolder();
+  let value = lowerExpression(first, scope, state);
+  for (let index = 0; index + 1 < rest.length; index += 2) {
+    const [operator, operand] = [rest[index], rest[index + 1]];
+    if (operator?.kind !== "literal" || operand === undefined)
+      throw new PlanningError("Malformed operator chain", "42601");
+    value = lowerOperator(
+      operator.value as BinaryOperator,
+      value,
+      lowerExpression(operand, scope, state),
+      state,
+    );
+    if (index % (2 * CHAIN_STEPS) === 2 * (CHAIN_STEPS - 1))
+      value = { ...value, expr: folder.shallow(value.expr) };
+  }
+  return { ...value, expr: folder.finish(value.expr) };
+}
+
 function lowerExpressionBody(
   expression: Expression,
   scope: Scope,
@@ -1816,58 +1930,12 @@ function lowerExpressionBody(
       // 22003 for -32768), where -1 * c would be an integer.
       if (isUnaryMinus(expression))
         return callFunction("neg", [lowerExpression(expression.right, scope, state)], state);
-      const left = lowerExpression(expression.left, scope, state);
-      const right = lowerExpression(expression.right, scope, state);
-      if (expression.operator === "||") {
-        const leftArray = left.expr.type.kind === "array",
-          rightArray = right.expr.type.kind === "array";
-        if (leftArray || rightArray) {
-          const fn =
-            (leftArray && rightArray) || left.pending !== undefined || right.pending !== undefined
-              ? "array_cat"
-              : leftArray
-                ? "array_append"
-                : "array_prepend";
-          return callFunction(fn, [left, right], state);
-        }
-        // text || anynonarray requires a text/unknown operand. An unknown next
-        // to JSONB/BYTEA selects that type's exact || overload, not textcat.
-        const textOperand = [left, right].some(
-          (v) => v.pending === undefined && v.expr.type.kind === "text",
-        );
-        const unknownOperand = left.pending !== undefined || right.pending !== undefined;
-        if (!textOperand) {
-          const document = lowerJsonbConcat(left, right, state.parameters, callIn(state));
-          if (document !== undefined) return document;
-          if (
-            (left.expr.type.kind === "bytes" &&
-              (right.expr.type.kind === "bytes" || right.pending !== undefined)) ||
-            (right.expr.type.kind === "bytes" && left.pending !== undefined)
-          )
-            throw unsupported("function", "BYTEA concatenation");
-          if (!unknownOperand)
-            throw new PlanningError(
-              "operator does not exist for non-text concatenation operands",
-              "42883",
-            );
-        }
-        const text: PhysicalType = { kind: "text" };
-        const asText = (value: Typed) =>
-          coerce(
-            value,
-            text,
-            value.pending !== undefined ? "implicit" : "explicit",
-            state.parameters,
-          );
-        return callFunction("textcat", [asText(left), asText(right)], state);
-      }
-      if (expression.operator === "-") {
-        const document = lowerJsonbDelete(left, right, state.parameters, callIn(state));
-        if (document !== undefined) return document;
-      }
-      const fn = BINARY_FUNCTIONS[expression.operator];
-      if (fn === undefined) throw unsupported("function", `the ${expression.operator} operator`);
-      return callFunction(fn, [left, right], state);
+      return lowerOperator(
+        expression.operator,
+        lowerExpression(expression.left, scope, state),
+        lowerExpression(expression.right, scope, state),
+        state,
+      );
     }
     case "call":
       return lowerCall(expression, scope, state);

@@ -25,6 +25,7 @@ import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
 import type { OuterResolver } from "./from.js";
+import type { SharedCtes } from "./shared-ctes.js";
 
 /** An output column of a lowered relation, with what result descriptors need. */
 export interface RelColumn extends Collating {
@@ -95,6 +96,8 @@ export class PlanBuilder {
   readonly columnDependencies = new Map<number, Set<number>>();
   /** Declaration-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
+  /** The CTEs computed once for the statement, whichever builder lowers a reference. */
+  ctes: SharedCtes | undefined;
   depend(table: TableDef, columnId: number): void {
     let columns = this.columnDependencies.get(table.id);
     if (columns === undefined) this.columnDependencies.set(table.id, (columns = new Set()));
@@ -190,7 +193,7 @@ export class PlanBuilder {
     };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
-  existsInitPlan(inner: LoweredRel): Typed {
+  existsInitPlan(rows: Rel): Typed {
     const int8: PhysicalType = { kind: "int64" };
     const bool: PhysicalType = { kind: "bool" };
     const slot = this.slot(bool);
@@ -200,10 +203,10 @@ export class PlanBuilder {
       input: {
         op: "limit",
         id: this.id(),
-        input: inner.rel,
+        input: rows,
         limit: { kind: "const", value: 1 },
         offset: null,
-        output: inner.rel.output,
+        output: rows.output,
       },
       groupBy: [],
       groupingSets: null,
