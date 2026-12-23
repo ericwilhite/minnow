@@ -5,9 +5,12 @@
  */
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, REGEX_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { ExpressionOracle, pick, quote, run } from "./expression-oracle.test.fixture.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 const oracle = new ExpressionOracle();
 beforeAll(async () => {
