@@ -695,6 +695,31 @@
     "state": "0A000"
   },
   {
+    "file": "recursive-cte.ts",
+    "message": "recursive reference to query \"X\" must not appear within X",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "aggregate functions are not allowed in a recursive query's recursive term",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "recursive query \"X\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "recursive reference to query \"X\" must not appear more than once",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "X in a recursive query is not implemented",
+    "state": "0A000"
+  },
+  {
     "file": "sql-casts.ts",
     "message": "Unsupported CAST: X to X",
     "state": "0A000"

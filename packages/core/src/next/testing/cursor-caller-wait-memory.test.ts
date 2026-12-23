@@ -525,15 +525,6 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       fits: true,
     },
     {
-      label: "10 x 21 MiB @ 256 MiB DELETE",
-      cap: undefined,
-      rowSizes: Array<number>(10).fill(21 * MiB),
-      sql: "DELETE FROM t",
-      liveCount: 1,
-      liveBytes: 5 * MiB,
-      fits: true,
-    },
-    {
       label: "4 x 50 MiB @ 256 MiB UPDATE SET body = NULL beside 3 live queries",
       cap: undefined,
       rowSizes: Array<number>(4).fill(50 * MiB),
@@ -582,15 +573,6 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       fits: false,
     },
     {
-      label: "44 x 5 MiB @ 256 MiB DELETE",
-      cap: undefined,
-      rowSizes: Array<number>(44).fill(5 * MiB),
-      sql: "DELETE FROM t",
-      liveCount: 1,
-      liveBytes: 5 * MiB,
-      fits: false,
-    },
-    {
       label: "5 x 44 MiB @ 256 MiB UPDATE SET body = NULL",
       cap: undefined,
       rowSizes: Array<number>(5).fill(44 * MiB),
@@ -604,15 +586,6 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       cap: undefined,
       rowSizes: Array<number>(45).fill(5 * MiB),
       sql: "UPDATE t SET body = NULL",
-      liveCount: 1,
-      liveBytes: 5 * MiB,
-      fits: false,
-    },
-    {
-      label: "45 x 5 MiB @ 256 MiB DELETE",
-      cap: undefined,
-      rowSizes: Array<number>(45).fill(5 * MiB),
-      sql: "DELETE FROM t",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: false,
@@ -661,6 +634,40 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       } finally {
         if (!closed) for (const store of stores) await store.close();
       }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  // A DELETE writes none of the columns, and holds none of them for its writes: whether it reads
+  // the wide one or not, it runs beside the live query at sizes the UPDATEs above are refused at.
+  it.each([
+    { rows: 10, mib: 21 },
+    { rows: 44, mib: 5 },
+    { rows: 45, mib: 5 },
+  ])("$rows x $mib MiB @ 256 MiB DELETE runs beside a live query", async (shape) => {
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      await opened.db.migrate(schema([t]));
+      for (let id = 1; id <= shape.rows; id++)
+        await opened.db.insert("t", [{ id, n: 0, body: String(id % 10).repeat(shape.mib * MiB) }]);
+      const store = (await opened.connect()).db.liveQuery("SELECT length($1) AS l", [
+        "x".repeat(5 * MiB),
+      ] as never);
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      for (const sql of ["DELETE FROM t WHERE length(body) > 0 AND id % 2 = 0", "DELETE FROM t"]) {
+        const beside = await timed(sql, opened.db.execute(sql));
+        expect(beside.error, sql).toBeNull();
+        expect(beside.ms, sql).toBeLessThan(QUICK_MS);
+      }
+      expect((await opened.db.query("SELECT id FROM t")).rows()).toEqual([]);
+      await store.close();
     } finally {
       await opened.close();
     }

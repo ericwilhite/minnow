@@ -19,10 +19,14 @@ it.each(["stored", "resident"])(
   async (mode) => {
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
+    // A view a finished read's own turns still reach is not kept by the snapshot: collected again
+    // after more turns, up to a bound that a kept view outlives (a loaded machine left 4 once).
     const settle = async () => {
-      await new Promise((resolve) => setImmediate(resolve));
-      gc();
-      gc();
+      for (let round = 0; round < 20; round++) {
+        await new Promise((resolve) => setTimeout(resolve, round));
+        gc();
+        if (alive() <= 2) return;
+      }
     };
     const owner = await publicOwner({ capBytes: 32 << 20 });
     const db = new MinnowDatabaseClient(owner.client, {

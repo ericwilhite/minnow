@@ -179,6 +179,31 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 1e400 PRECEDING AND CURRENT ROW) FROM a",
     "bigint out of range",
   ],
+  // Recursive queries PostgreSQL refuses.
+  [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT a.id FROM a LEFT JOIN r ON r.n = a.id) SELECT * FROM r",
+    'recursive reference to query "r" must not appear within an outer join',
+  ],
+  [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT max(n) + 1 FROM r) SELECT * FROM r",
+    "aggregate functions are not allowed in a recursive query's recursive term",
+  ],
+  [
+    "WITH RECURSIVE r(n) AS (SELECT n + 1 FROM r) SELECT * FROM r",
+    'recursive query "r" does not have the form non-recursive-term UNION [ALL] recursive-term',
+  ],
+  [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n FROM r, r s) SELECT * FROM r",
+    'recursive reference to query "r" must not appear more than once',
+  ],
+  [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r ORDER BY 1) SELECT * FROM r",
+    "ORDER BY in a recursive query is not implemented",
+  ],
+  [
+    "WITH RECURSIVE r(n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
+    'WITH query "r" has 1 columns available but 2 columns specified',
+  ],
   // Refusals of SQL PostgreSQL runs.
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
