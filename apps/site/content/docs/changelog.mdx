@@ -204,6 +204,13 @@ for the semver and stored-format compatibility policy.
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
+- **Steady spilling and point reads under tight memory (`@minnowdb/core`).** Spilled hash joins now
+  reuse their working pool when the governor cannot grow the grant, chunk single-key partitions
+  directly, route unmatchable `NULL` build rows out of hash partitions, and build on the smaller
+  side after partitioning, avoiding multi-second stalls under mixed read/write load. Spilled sorts
+  omit duplicate normalized key bytes on disk, `GROUP BY` coalesces small spilled partitions and
+  uses exact variable-width growth bounds, and unique fixed-width point reads reserve only what a
+  point probe needs so they do not queue behind waiting writers.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less

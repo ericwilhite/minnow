@@ -260,6 +260,17 @@ function buildArrayFallbackFilter(
 export const indexFetchTarget = (cap: number) => Math.min(64 * 1024, batchTargetFor(cap, 4));
 export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
   const index = runtime.view.index(rel.tableId, rel.indexId);
+  if (
+    rel.op === "keyLookup" &&
+    endsOf(rel) === undefined &&
+    index.def.unique &&
+    (rel.arrayKeys === undefined
+      ? rel.keys.every((tuple) => tuple.length === index.def.columnIds.length)
+      : (rel.keys[0]?.length ?? 0) + 1 === index.def.columnIds.length)
+  ) {
+    const pointMin = index.pointProbeMinimumBytes?.();
+    if (pointMin !== null && pointMin !== undefined) return pointMin;
+  }
   const plan =
     index.def.kind === "ordered"
       ? index.planRange?.({ lower: null, upper: null }, "asc")
@@ -550,11 +561,42 @@ async function readLookup(
   // A preparation admission (exec/preparation.ts): it never waits while the query holds memory.
   const { governor } = runtime,
     signal = runtime.signal;
+  const index = runtime.view.index(rel.tableId, rel.indexId);
+  const isUniqueCompleteLookup =
+    rel.op === "keyLookup" &&
+    rel.arrayKeys === undefined &&
+    endsOf(rel) === undefined &&
+    index.def.unique &&
+    rel.keys.every((tuple) => tuple.length === index.def.columnIds.length);
+  const effectiveBound = isUniqueCompleteLookup
+    ? Math.min(bound, Math.max(1, rel.keys.length))
+    : bound;
   // One spare slot shows that the bound was exceeded.
-  const locatorBytes = (bound + 1) * Float64Array.BYTES_PER_ELEMENT,
+  const locatorBytes = (effectiveBound + 1) * Float64Array.BYTES_PER_ELEMENT,
     // The segment list and the selected locators, both kept until sizing finishes.
-    segmentBytes = bound * (Uint32Array.BYTES_PER_ELEMENT + Float64Array.BYTES_PER_ELEMENT),
-    scratchBytes = 2 * keyMinimum + locatorBytes;
+    segmentBytes =
+      effectiveBound * (Uint32Array.BYTES_PER_ELEMENT + Float64Array.BYTES_PER_ELEMENT);
+  const pointMin =
+    isUniqueCompleteLookup &&
+    rel.keys.every((tuple) =>
+      tuple.every(
+        (expr) =>
+          expr.op === "literal" ||
+          (expr.op === "param" &&
+            expr.type.kind !== "text" &&
+            expr.type.kind !== "bytes" &&
+            expr.type.kind !== "enum" &&
+            expr.type.kind !== "decimal" &&
+            expr.type.kind !== "json" &&
+            expr.type.kind !== "array"),
+      ),
+    )
+      ? (index.pointProbeMinimumBytes?.() ?? null)
+      : null;
+  const scratchBytes =
+    pointMin !== null
+      ? Math.max(16 * 1024, pointMin + 16 * 1024) + locatorBytes
+      : 2 * keyMinimum + locatorBytes;
   if (scratchBytes + segmentBytes > governor.capBytes - governor.reserveBytes) return null;
   // An optional window: refused typed beside what the statement keeps (its wait carries the
   // statement's holdings), the plan reads without it.
@@ -582,8 +624,8 @@ async function readLookup(
   try {
     if (!grant.allocate(locatorBytes) || !held.allocate(segmentBytes))
       throw new Error("lookup sizing did not receive its minimum");
-    const out = new Float64Array(bound + 1);
-    const list = new Uint32Array(bound);
+    const out = new Float64Array(effectiveBound + 1);
+    const list = new Uint32Array(effectiveBound);
     // Mutated by the cursor reads below.
     const state = { filled: 0, over: false };
     /** How many keys there are, when they, or the rows they find, are more than a scan is worth. */
@@ -606,8 +648,7 @@ async function readLookup(
     const context: CompileContext = { arena, input: [], params };
     const encode = (tuple: readonly ScalarExpr[]) =>
       orFallback(() => ({ key: encodeIndexKey(tuple, context, grant, keys) }));
-    const index = runtime.view.index(rel.tableId, rel.indexId);
-    const read = async (plan: IndexRangePlan, rowLimit: number = bound) => {
+    const read = async (plan: IndexRangePlan, rowLimit: number = effectiveBound) => {
       // Sizing is optional: a range larger than the scratch sizes the whole source instead.
       if (grant.held - grant.allocated < plan.minimumBytes) {
         state.over = true;
@@ -624,16 +665,16 @@ async function readLookup(
       ownedSignal(signal).addEventListener("abort", close, { once: true });
       try {
         for (;;) {
-          const cap = Math.min(bound, rowLimit) + 1;
+          const cap = Math.min(effectiveBound, rowLimit) + 1;
           const count = await cursor.next(out.subarray(state.filled, cap));
           signal.throwIfAborted();
           if (!Number.isInteger(count) || count < 0 || count > cap - state.filled)
             throw new RangeError("invalid index cursor count");
           if (count === 0) return;
-          for (let k = state.filled; k < state.filled + count && k < bound; k++)
+          for (let k = state.filled; k < state.filled + count && k < effectiveBound; k++)
             list[k] = locatorSegment(out[k] ?? -1);
           state.filled += count;
-          if (state.filled > Math.min(bound, rowLimit)) {
+          if (state.filled > Math.min(effectiveBound, rowLimit)) {
             state.over = true;
             return;
           }
