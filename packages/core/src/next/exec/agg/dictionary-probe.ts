@@ -10,6 +10,7 @@ import { readTable } from "../read-table.js";
 import { engineChunkReads, type ChunkPages, type ChunkReads } from "../scan.js";
 import type { SpaceReader } from "../../access/space.js";
 import { ColumnTarget } from "../column-target.js";
+import { readRefused } from "../../page/read-ahead.js";
 import { PageBudgetError } from "../../page/reader.js";
 import { ReadDeniedError } from "../../access/space.js";
 import { BATCH_ROWS, type FlatVector } from "../../vector/vector.js";
@@ -191,7 +192,7 @@ export function probeDictionaryGroups(
           }
           return activeProbe.seal();
         } catch (error) {
-          if (error instanceof PageBudgetError || error instanceof ReadDeniedError) return null;
+          if (readRefused(error) || error instanceof MemoryAdmissionError) return null;
           throw error;
         } finally {
           scan?.abort();

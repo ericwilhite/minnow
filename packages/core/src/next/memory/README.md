@@ -953,9 +953,12 @@ They are not the executor's concurrent-execution admission protocol. The compati
 `makeRoom` read path waits/reclaims when the caller holds no allocated input; a caller
 retaining input must use an admitted read step. `ReadStepBoundaryError` identifies a
 violated internal protocol, rather than treating ordinary pressure as `ReadDeniedError`.
-One case is ordinary pressure: a read that is optional, such as an index's rows read by page, whose
-lease does not fit the reader's own account. Such readers ask `readRefused` (`page/read-ahead.ts`)
-and go on with smaller reads (`testing/index-read-memory.test.ts`).
+One case is ordinary pressure: a finished read whose lease does not fit the reader's own account.
+The error then carries the lease's bytes. Readers with a smaller step ask `readRefused`
+(`page/read-ahead.ts`) and take it: an index's rows are read one by one
+(`testing/index-read-memory.test.ts`), and a scan holding the pages of several read intervals goes
+on with one at a time (`testing/wide-text-scan-pglite.test.ts`). A statement whose smallest read
+does not fit ends with SQLSTATE 53200 (`exec/run.ts`); a violated protocol is reported as it is.
 
 `read-step.test.ts` generates two to four executions filling the cap, retained leases,
 further reads, downstream allocation, cancellation and FIFO admission. It also generates

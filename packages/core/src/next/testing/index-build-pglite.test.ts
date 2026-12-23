@@ -11,10 +11,10 @@
  * or not, narrow and wide keys, the bound of a piece (the cap's own, or a few kilobytes so small
  * tables make many pieces), and the statements around the build.
  *
- * Limits: wide keys run at 64 MB or more, and a range of them is read only through an index: a
- * scan of wide text can be refused its memory there (ReadStepBoundaryError), index or not. A crash
- * at every step is write/crash-sweep-index-build.test.ts's; memory left behind, cancellation and
- * storage failures are write/index-build.test.ts's.
+ * Limits: wide keys run at 64 MB or more, and a range of them is read only through an index;
+ * scans of wide text under small caps are wide-text-scan-pglite.test.ts's. A crash at every step
+ * is write/crash-sweep-index-build.test.ts's; memory left behind, cancellation and storage
+ * failures are write/index-build.test.ts's.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";

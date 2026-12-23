@@ -464,6 +464,10 @@ for the semver and stored-format compatibility policy.
   row, Minnow uses the first one it reads. If the statement did not fit in memory, it could use
   another one. It now always uses the same row. PostgreSQL does not say which row it uses, so make the
   match unique if the value matters.
+- **Queries over long text with little memory (`@minnowdb/core`).** With values of about 1 KB and a
+  small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
+  `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
+  read or write less at a time and finish.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.
