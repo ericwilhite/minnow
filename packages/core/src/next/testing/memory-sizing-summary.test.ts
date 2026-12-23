@@ -2,9 +2,11 @@
  * Memtable sizing summaries (write/memtable.ts `valueSummary`, `MemorySegment.readSummary`) bound
  * what one-row `readHint`s over the same chunk report, after inserts with nulls, updates (new
  * versions), deletes, a rolled-back transaction, an added column (catalog-only, read as its missing
- * value) and publication (re-pointed readers size row by row: no summary survives). Law (page/read-bounds.ts, one-row sizing): the
+ * value), publication, and recovery of a staged group from the log (its rows never passed through
+ * `append`: a read measures them once). Law (page/read-bounds.ts, one-row sizing): the
  * summary of a chunk is at least the largest one-row output, at least the sum of the one-row
- * outputs, and at least every reader term of a one-row hint; summaries only grow within a chunk.
+ * outputs, and at least every reader term of a one-row hint; summaries only grow within a chunk;
+ * every segment has one, so sizing never falls back to a hint per row.
  * Where no row was dropped or appended after the pin and one varlen column is read, the summary is
  * exact: a summary never pays for more than the widest row of that column.
  */
@@ -49,7 +51,8 @@ const text = (width: number, at: number): string =>
 function memorySegments(snapshot: Snapshot, table: number): MemorySegment[] {
   const view = snapshot.table(table, { budget: new Budget() });
   if (view instanceof Promise) throw new Error("resident table view expected");
-  return view.segments.filter((s): s is MemorySegment => s.kind === "memory");
+  // A memtable of tombstones alone (a delete after recovery) has no row to size.
+  return view.segments.filter((s): s is MemorySegment => s.kind === "memory" && s.rowCount > 0);
 }
 
 for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
@@ -68,21 +71,33 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
           rollback: fc.boolean(),
           alter: fc.boolean(),
           publish: fc.boolean(),
+          // One transaction over several small memtables, staged, then replayed by a reopen.
+          recover: fc.boolean(),
         }),
         async (s) => {
           reach.beginHistory();
-          const core = await new StorageCore().open();
+          // The process that writes a recovered group never folds it (its flushes do not publish),
+          // and the one that recovers it does so only after the pin.
+          let crashed = false;
+          let release: () => void = () => undefined;
+          const pinned = new Promise<void>((resolve) => (release = resolve));
+          const core = await new StorageCore(s.recover ? 1_024 : undefined, {
+            beforeFlushPublish: async () => {
+              if (s.recover) await (crashed ? pinned : new Promise<never>(() => undefined));
+            },
+          }).open();
           let snapshot: Snapshot | null = null;
           try {
             await core.execute("CREATE TABLE t(id INT PRIMARY KEY, a TEXT, b TEXT)");
             const id = core.harness.path.catalog.tableByName("t")?.id ?? -1;
             const a = widths(s.salt, s.rows, s.maxWidth),
               b = widths(s.salt ^ 0x5bd1e995, s.rows, s.maxWidth);
-            for (let from = 0; from < s.rows; from += 1_000)
+            const batchRows = s.recover ? s.rows : 1_000;
+            for (let from = 0; from < s.rows; from += batchRows)
               await core.writeBatch(
                 "insertBatch",
                 "t",
-                Array.from({ length: Math.min(1_000, s.rows - from) }, (_, k) => {
+                Array.from({ length: Math.min(batchRows, s.rows - from) }, (_, k) => {
                   const at = from + k;
                   return {
                     id: at,
@@ -91,6 +106,14 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
                   };
                 }),
               );
+            if (s.recover) {
+              crashed = true;
+              await core.harness.crash();
+              expect(
+                core.harness.path.maintenance.publishedReplays,
+                "the insert was replayed as staged groups",
+              ).toBe(s.rows > 1_024 ? 1 : 0);
+            }
             if (s.nulls) reach.reach("null values");
             // Historical summaries of the inserted rows, per memtable, stored column and chunk:
             // later updates, deletes, a rollback and an added column may only raise them.
@@ -102,9 +125,9 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
               sum: number;
             }> = [];
             {
-              const pinned = core.harness.path.pin();
+              const before = core.harness.path.pin();
               try {
-                for (const segment of memorySegments(pinned, id)) {
+                for (const segment of memorySegments(before, id)) {
                   const memtable = (segment as unknown as { memtable: Memtable }).memtable;
                   for (let chunk = 0; chunk * MEMORY_CHUNK_ROWS < segment.rowCount; chunk++)
                     for (let at = 0; at < memtable.columns.length; at++) {
@@ -113,7 +136,7 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
                     }
                 }
               } finally {
-                pinned.release();
+                before.release();
               }
             }
             if (s.update) {
@@ -166,6 +189,7 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
               if (s.update || s.remove || s.rollback) reach.reach("maxima kept after later writes");
             }
             snapshot = core.harness.path.pin();
+            release();
             const table = core.harness.path.catalog.table(id);
             if (table === undefined) throw new Error("missing table");
             const ids = table.columns.map((column) => column.id);
@@ -201,8 +225,8 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
               const memtable = (segment as unknown as { memtable: Memtable }).memtable;
               const chunks = Math.ceil(segment.rowCount / MEMORY_CHUNK_ROWS);
               if (chunks > 1) reach.reach("several chunks");
-              // Publication's release drops the chunks and their summaries: re-pointed readers then
-              // size row by row (the summary answers null, the caller's fallback).
+              if (memtable.staged !== null && memtable.valueSummary(1, 0) === null)
+                reach.reach("recovered group");
               // A background flush may publish it while this history reads: checked at each read.
               const published = () => memtable.published !== null || memtable.state === "published";
               // Exact unless rows were dropped (rollback) or appended after the pin (publish).
@@ -219,7 +243,6 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
                 ) => {
                   // Until its rows are released, a published memtable still summarizes them.
                   if (published()) reach.reach("published chunk");
-                  if (published() && summary === null) return;
                   if (summary === undefined || summary === null)
                     throw new Error(`${where}: a memtable run lacks its summary`);
                   expect(summary.rowBytes, where).toBeGreaterThanOrEqual(hints.largest);
@@ -274,6 +297,7 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
             }
             expect(budget.used).toBe(0);
           } finally {
+            release();
             snapshot?.release();
             await core.close();
           }
@@ -294,6 +318,7 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
               rollback: true,
               alter: true,
               publish: true,
+              recover: false,
             },
           ],
           [
@@ -307,6 +332,21 @@ for (const seed of seedsFor("next-memory-sizing-summary", [52011, 52012]))
               rollback: false,
               alter: true,
               publish: false,
+              recover: false,
+            },
+          ],
+          [
+            {
+              rows: 4_500,
+              maxWidth: 300,
+              salt: 13,
+              nulls: true,
+              update: false,
+              remove: true,
+              rollback: false,
+              alter: true,
+              publish: false,
+              recover: true,
             },
           ],
         ],

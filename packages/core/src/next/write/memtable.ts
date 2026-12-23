@@ -247,13 +247,15 @@ export class Memtable {
    * publication (`release`): readers older than it read the same positions from the group, where
    * measuring rows reads their pages, so the summaries stay until `dropDeltas`. Rows that did not
    * arrive through `append` (a recovered staged group) leave the memtable without summaries
-   * (`valueSummary` answers null).
+   * (`valueSummary` answers null), until a read measures them (`keepMeasured`).
    */
   /** Column → summary index, maxima and sums; allocated (and charged) with the first row. */
   #summary: { columns: Int32Array; max: Float64Array; sum: Float64Array } | null = null;
   readonly #summaryChunks: number;
   readonly #summarySlots: number;
   #summaryBytes = 0;
+  /** What reads measured of a published group without summaries: rows, maximum and sum, by slot. */
+  #measured: Float64Array | null = null;
   /** Rows `0 … #appendedRows − 1` all arrived through `append` (or none did, when it is 0). */
   #appendedRows = 0;
   #summarized = true;
@@ -318,6 +320,51 @@ export class Memtable {
     if (at < 0) return { max: 0, sum: 0 };
     const slot = at * this.#summaryChunks + chunk;
     return { max: summary.max[slot] ?? 0, sum: summary.sum[slot] ?? 0 };
+  }
+
+  /** The slot of a varlen column's chunk among the summaries, or -1. */
+  #slot(column: number, chunk: number): number {
+    if (chunk < 0 || chunk >= this.#summaryChunks) return -1;
+    let varlen = 0;
+    for (let c = 0; c < column; c++) {
+      const type = this.columns[c]?.type;
+      if (type !== undefined && layoutOf(type) === "varlen") varlen++;
+    }
+    return varlen * this.#summaryChunks + chunk;
+  }
+
+  /** What `keepMeasured` kept of at least the first `rows` rows of a chunk, or null. */
+  measuredSummary(
+    column: number,
+    chunk: number,
+    rows: number,
+  ): { max: number; sum: number } | null {
+    const at = 3 * this.#slot(column, chunk);
+    const kept = this.#measured;
+    if (kept === null || at < 0 || !((kept[at] ?? 0) >= rows)) return null;
+    return { max: kept[at + 1] ?? 0, sum: kept[at + 2] ?? 0 };
+  }
+
+  /**
+   * Keeps what a read measured of the first `rows` rows of a chunk, whose summary is missing:
+   * measuring reads the column's pages, and each sizing of a statement would do it again. Rows of
+   * a published group never change. Optional: without room for it, the next read measures again.
+   */
+  keepMeasured(column: number, chunk: number, rows: number, max: number, sum: number): void {
+    const at = 3 * this.#slot(column, chunk);
+    if (this.published === null || this.deltasDropped || at < 0) return;
+    if (this.#measured === null) {
+      const bytes = 3 * this.#summarySlots * Float64Array.BYTES_PER_ELEMENT;
+      if (!this.#counter.allocate(bytes)) return;
+      this.#measured = new Float64Array(3 * this.#summarySlots);
+    }
+    this.#measured.set([rows, max, sum], at);
+  }
+
+  #dropMeasured(): void {
+    if (this.#measured === null) return;
+    this.#counter.free(this.#measured.byteLength);
+    this.#measured = null;
   }
 
   #summarize(c: number, chunkIndex: number, chunk: ColumnChunk, from: number, to: number): void {
@@ -469,6 +516,7 @@ export class Memtable {
    * physical rows `from …`. The caller has checked capacity. Positions `rowCount …` are theirs.
    */
   append(columns: readonly Vector[], rows: Uint16Array | null, from: number, count: number): void {
+    this.#dropMeasured();
     // Rows placed without `append` (recovery sets `rowCount`) have no summaries.
     if (this.#appendedRows !== this.rowCount) this.#summarized = false;
     if (this.#summarized && this.#summary === null && this.#summarySlots > 0 && count > 0) {
@@ -602,6 +650,7 @@ export class Memtable {
       this.#markRows.pop();
     }
     if (rowCount >= this.rowCount) return;
+    this.#dropMeasured();
     const keepChunks = Math.ceil(rowCount / MEMORY_CHUNK_ROWS);
     // Whole chunks past the kept rows return their memory (borrowed ones once their borrow ends).
     const chunkCount = this.chunks[0]?.length ?? 0;
@@ -642,6 +691,7 @@ export class Memtable {
 
   /** No reader sizes the rows any more: gives back the summaries and their charge. */
   #dropSummaries(): void {
+    this.#dropMeasured();
     this.#summarized = false;
     this.#summary = null;
     if (this.#summaryBytes > 0) {

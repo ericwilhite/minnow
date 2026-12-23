@@ -314,6 +314,10 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
+  sorted query after opening the database could take many seconds, because it measured each row on
+  its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
+  a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
   fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now

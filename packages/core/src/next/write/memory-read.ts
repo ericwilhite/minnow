@@ -371,6 +371,8 @@ export interface MemoryReadSource {
   /** The memtable's sizing summary of a stored column in a chunk (write/memtable.ts
    * `valueSummary`), or null without one (including a column the memtable does not store). */
   summary?(columnId: number, chunk: number): { max: number; sum: number } | null;
+  /** Keeps what a read measured of a whole chunk whose `summary` is missing. */
+  measured?(columnId: number, chunk: number, summary: { max: number; sum: number }): void;
   /** Explicit source recipe, independently owned by the query, keeps this chunk resident. */
   retained?(chunk: number): boolean;
   check(): void;
@@ -1386,13 +1388,37 @@ export class MemoryReads {
   }
 
   /**
+   * The summary of a chunk that has none: a group recovered from the log. One pass over the
+   * column's lengths, kept for the next sizing. The same rows hinted one by one opened their page
+   * once each: a statement over 200,000 rows after a reopen spent 10 seconds on sizing.
+   */
+  *#measure(
+    columnId: number,
+    chunk: number,
+    context: RoutedRead,
+    check: () => void,
+  ): Generator<Promise<unknown>, { max: number; sum: number }, unknown> {
+    const rows = Math.min(MEMORY_CHUNK_ROWS, this.source.rowCount - chunk * MEMORY_CHUNK_ROWS);
+    const summary = { max: 0, sum: 0 };
+    const request = { columns: [columnId], chunk, startRow: 0, maxRows: rows, targetBytes: 1 };
+    yield* this.#lengths(columnId, request, rows, context, check, (_, bytes) => {
+      summary.max = Math.max(summary.max, bytes);
+      summary.sum += bytes;
+      return true;
+    });
+    this.source.measured?.(columnId, chunk, summary);
+    return summary;
+  }
+
+  /**
    * What the one-row hints of a run of rows would report, from the summaries: a row's output is its
    * value bytes plus fixed per-column terms (as in `#hint` with one row), so the largest is at most
    * the sum of each column's largest value over the run's chunks, and the total is the summed values
    * plus the fixed terms per row. Reader terms are those of a one-row hint (a retained chunk's
    * smaller terms only when every chunk of the run is retained); a published run's format envelope
    * comes from its page directories over the whole run, which covers every row's pages. Cost: the
-   * columns times the run's chunks (at most a memtable's 32), never its rows.
+   * columns times the run's chunks (at most a memtable's 32), never its rows, but for the first
+   * reads of a recovered group (`#measure`).
    */
   *#summary(
     input: MemorySummaryRequest,
@@ -1431,8 +1457,8 @@ export class MemoryReads {
         let max = 0;
         for (let chunk = firstChunk; chunk < endChunk; chunk++) {
           if (layoutOf(type) === "varlen") {
-            const summary = this.source.summary?.(id, chunk) ?? null;
-            if (summary === null) return null;
+            const summary =
+              this.source.summary?.(id, chunk) ?? (yield* this.#measure(id, chunk, context, check));
             max = Math.max(max, summary.max);
             values += summary.sum;
           }

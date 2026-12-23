@@ -89,3 +89,59 @@ it("charges every summary byte with the first row and returns them with the key 
   expect(charged).toBe(0);
   memtable.releaseAll();
 });
+
+it("charges what a read measured of a recovered group, and returns it with the key deltas", () => {
+  let charged = 0;
+  let refuse = true;
+  const charge = {
+    allocate: (n: number) => {
+      if (refuse) return false;
+      charged += n;
+      return true;
+    },
+    free: (n: number) => {
+      charged -= n;
+    },
+  };
+  const memtable = new Memtable(1, 0, 1, columns, [], charge, 4_096);
+  // As recovery makes one: rows that never passed through `append`, in a published group.
+  memtable.rowCount = 3_000;
+  memtable.storedRows = 3_000;
+  memtable.keepMeasured(1, 0, 2_048, 5, 9);
+  expect(memtable.measuredSummary(1, 0, 2_048), "no group: nothing to keep").toBeNull();
+  memtable.published = {
+    group: {
+      groupId: 1,
+      firstRowId: 0,
+      lastRowId: 2_999,
+      rowCount: 3_000,
+      liveRowCount: 3_000,
+      root: { extent: { offset: 0, length: 1 }, offset: 0, length: 1, checksum: 0 },
+      deletions: null,
+    },
+    groupRoot: { rowCount: 3_000, columns: [], rowIds: { kind: "dense" } },
+    runs: new Map(),
+    pin: { generation: 0, label: "test", released: false, release: () => undefined },
+  };
+  memtable.keepMeasured(1, 0, 2_048, 5, 9);
+  expect(memtable.measuredSummary(1, 0, 2_048), "refused: measured again").toBeNull();
+  refuse = false;
+  const counted = countTypedArrays();
+  memtable.keepMeasured(1, 0, 2_048, 5, 9);
+  memtable.keepMeasured(2, 1, 900, 7, 8);
+  expect(counted.bytes(), "every byte charged, once").toBe(charged);
+  expect(memtable.bytes).toBe(charged);
+  expect(memtable.measuredSummary(1, 0, 2_048)).toEqual({ max: 5, sum: 9 });
+  expect(memtable.measuredSummary(1, 1, 952), "another chunk").toBeNull();
+  expect(memtable.measuredSummary(2, 0, 2_048), "another column").toBeNull();
+  // A view that sees fewer rows reads an upper bound; one that sees more measures again.
+  expect(memtable.measuredSummary(2, 1, 900)).toEqual({ max: 7, sum: 8 });
+  expect(memtable.measuredSummary(2, 1, 500)).toEqual({ max: 7, sum: 8 });
+  expect(memtable.measuredSummary(2, 1, 952)).toBeNull();
+  expect(memtable.measuredSummary(1, 2, 1), "past the memtable").toBeNull();
+  memtable.dropDeltas();
+  expect(memtable.measuredSummary(1, 0, 2_048), "no reader is left to size").toBeNull();
+  memtable.keepMeasured(1, 0, 2_048, 5, 9);
+  expect(charged, "nothing stays charged, nor is kept again").toBe(0);
+  memtable.releaseAll();
+});

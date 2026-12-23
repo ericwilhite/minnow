@@ -472,6 +472,11 @@ class MemorySegmentImpl implements MemorySegment {
     }
   }
 
+  /** The rows this view sees in a chunk. */
+  #rowsIn(chunk: number): number {
+    return Math.min(MEMORY_CHUNK_ROWS, this.rowCount - chunk * MEMORY_CHUNK_ROWS);
+  }
+
   #storedIndex(columnId: number): number {
     // The ordinary path keeps its O(1) lookup. Only a catalog-only ALTER needs remapping.
     return this.memtable.schemaVersion === this.view.schemaVersion
@@ -541,7 +546,15 @@ class MemorySegmentImpl implements MemorySegment {
       publishedRoot: () => need(this.memtable.published).group.root,
       summary: (id, chunk) => {
         const stored = this.#storedIndex(id);
-        return stored < 0 ? null : this.memtable.valueSummary(stored, chunk);
+        if (stored < 0) return null;
+        return (
+          this.memtable.valueSummary(stored, chunk) ??
+          this.memtable.measuredSummary(stored, chunk, this.#rowsIn(chunk))
+        );
+      },
+      measured: (id, chunk, { max, sum }) => {
+        const stored = this.#storedIndex(id);
+        if (stored >= 0) this.memtable.keepMeasured(stored, chunk, this.#rowsIn(chunk), max, sum);
       },
       // Staged replay must remain lazy at open. The group's validated ID list, not
       // the current catalog used to construct its wrapper, owns physical membership.

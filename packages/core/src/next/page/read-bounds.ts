@@ -610,9 +610,9 @@ export function boundSource(
               // upper bounds, at a cost independent of the rows. The hints of a published chunk
               // read its pages to measure each step; those of a retained one read nothing, and
               // bound a single chunk a little closer.
-              const oneRow = source.batchRows === 1;
+              const oneRow = source.batchRows === 1 || prefixRows === 1;
               const read =
-                selected === null && (oneRow || prefixRows > 1) && segment.readSummary !== undefined
+                selected === null && segment.readSummary !== undefined
                   ? yield* readValue(
                       segment.readSummary(
                         { columns: source.columns, chunk: 0, rows },

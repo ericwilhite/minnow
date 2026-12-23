@@ -13615,6 +13615,7 @@ export const MEMORY_SIZING_SUMMARY_REACH = [
   "several varlen columns",
   "exact for one varlen column",
   "maxima kept after later writes",
+  "recovered group",
 ] as const;
 
 /** Trigger-body point lookups whose sizing work does not grow with the memtable. */
@@ -13623,6 +13624,7 @@ export const MEMORY_SIZING_WORK_REACH = [
   "1,000-row memtable",
   "20,000-row memtable",
   "summaries read",
+  "recovered rows",
 ] as const;
 
 /** Commit encoding linear in the undo log (write/stream-body.ts effects). */
