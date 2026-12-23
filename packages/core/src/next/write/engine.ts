@@ -6310,7 +6310,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         const before = this.#flushProgress();
         this.#scheduleFlush();
-        await this.#flushes;
+        await this.#waitFlushStep();
         await yieldTask();
         this.#checkNotClosing();
         this.#check();
@@ -6319,12 +6319,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (this.#memtableBytes() > this.#memtableCap) await this.#relieve(0);
       // Level-0 runs past their stall bound make writers wait for merges (merges never wait on
       // writers, so this cannot deadlock).
-      // The wait is on a real signal (the merge chain) with a task yield per round, and ends
+      // The wait is on a real signal (one merge step) with a task yield per round, and ends
       // when no merge is left that could reduce the count (review B3-p2b-2 B2).
       while (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns) {
         if (this.#nextMerge() === null) break;
         this.#scheduleMerge();
-        await this.#merges;
+        await this.#waitMergeStep();
         await yieldTask();
         this.#checkNotClosing();
         this.#check();
@@ -9064,6 +9064,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** The flush loop is running (between `#scheduleFlush`'s start and its end). */
   #flushLoop = false;
+  readonly #flushStepWaiters = new Set<() => void>();
+
+  #notifyFlushStep(): void {
+    if (this.#flushStepWaiters.size === 0) return;
+    for (const wake of [...this.#flushStepWaiters]) {
+      this.#flushStepWaiters.delete(wake);
+      wake();
+    }
+  }
+
+  #waitFlushStep(): Promise<void> {
+    if (!this.#flushLoop && !this.#flushScheduled) return this.#flushes;
+    return new Promise<void>((resolve) => {
+      this.#flushStepWaiters.add(resolve);
+    });
+  }
 
   #scheduleFlush(): void {
     if (this.#flushScheduled || this.#closed) return;
@@ -9101,6 +9117,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             if (!this.closed) this.#failure ??= typedFailure(error);
             return;
           }
+          this.#notifyFlushStep();
           // Invariant: every flush the loop runs makes progress (a publication, an abandoned
           // flush of a dropped table, or durability for a wait); otherwise it stops rather than
           // spin.
@@ -9108,6 +9125,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       } finally {
         this.#flushLoop = false;
+        this.#notifyFlushStep();
         // The flushed memtables' arenas are now idle credit a queued admission may reclaim.
         this.#reclaimable();
       }
@@ -11664,59 +11682,84 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#merges;
   }
 
+  #mergeLoop = false;
+  readonly #mergeStepWaiters = new Set<() => void>();
+
+  #notifyMergeStep(): void {
+    if (this.#mergeStepWaiters.size === 0) return;
+    for (const wake of [...this.#mergeStepWaiters]) {
+      this.#mergeStepWaiters.delete(wake);
+      wake();
+    }
+  }
+
+  #waitMergeStep(): Promise<void> {
+    if (!this.#mergeLoop && !this.#mergeScheduled) return this.#merges;
+    return new Promise<void>((resolve) => {
+      this.#mergeStepWaiters.add(resolve);
+    });
+  }
+
   #runMerges(): void {
     if (this.#mergeScheduled || this.#closed || this.#mergeMode === "off") return;
     this.#mergeScheduled = true;
     this.#merges = this.#merges.then(async () => {
       this.#mergeScheduled = false;
+      this.#mergeLoop = true;
       this.#reclaimable();
-      for (;;) {
-        if (this.failure !== null || this.#closed) return;
-        const job = this.#nextMerge();
-        if (job === null) {
-          this.#armIdlePublish();
-          return;
-        }
-        // A merge that fails before its publish leaves its inputs as they are (review B3-p2b-1
-        // #3): it is retried once with a quarter of the split bound, then its inputs are left
-        // alone. Only a failed publish (the space failed) fails the write path.
-        let done = false;
-        for (const divisor of [1, 4]) {
-          try {
-            const merge = () =>
-              this.#metadataRetry(() =>
-                this.#merge(job.state, job.indexId, job.plan, job.inputs, divisor),
-              );
-            const named = WritePathImpl.nameWork;
-            await (named === null
-              ? merge()
-              : named("merge", job.state.tableId, async () => merge()));
-            done = true;
-            break;
-          } catch (error) {
-            if (error instanceof MergeAbortedError) return;
-            // A retry loop that spun is an invariant failure (test builds): never retried, never
-            // left behind as a merge failure; the write path fails with it.
-            if (error instanceof RetrySpinError) {
-              this.#failure ??= error;
-              return;
-            }
-            // The extent-list sink failed: never published around (access/write-path.ts).
-            if (error instanceof ExtentSinkError) {
-              this.#failure ??= error;
-              return;
-            }
-            // The publish failed (the space refuses everything after) or something else failed.
-            if (this.#space.failed !== null || this.#hasFailed()) {
-              this.#failure ??= typedFailure(error);
-              return;
-            }
-            this.maintenance.mergeFailures += 1;
-            this.maintenance.lastMergeFailure =
-              error instanceof Error ? error.message : String(error);
+      try {
+        for (;;) {
+          if (this.failure !== null || this.#closed) return;
+          const job = this.#nextMerge();
+          if (job === null) {
+            this.#armIdlePublish();
+            return;
           }
+          // A merge that fails before its publish leaves its inputs as they are (review B3-p2b-1
+          // #3): it is retried once with a quarter of the split bound, then its inputs are left
+          // alone. Only a failed publish (the space failed) fails the write path.
+          let done = false;
+          for (const divisor of [1, 4]) {
+            try {
+              const merge = () =>
+                this.#metadataRetry(() =>
+                  this.#merge(job.state, job.indexId, job.plan, job.inputs, divisor),
+                );
+              const named = WritePathImpl.nameWork;
+              await (named === null
+                ? merge()
+                : named("merge", job.state.tableId, async () => merge()));
+              done = true;
+              break;
+            } catch (error) {
+              if (error instanceof MergeAbortedError) return;
+              // A retry loop that spun is an invariant failure (test builds): never retried, never
+              // left behind as a merge failure; the write path fails with it.
+              if (error instanceof RetrySpinError) {
+                this.#failure ??= error;
+                return;
+              }
+              // The extent-list sink failed: never published around (access/write-path.ts).
+              if (error instanceof ExtentSinkError) {
+                this.#failure ??= error;
+                return;
+              }
+              // The publish failed (the space refuses everything after) or something else failed.
+              if (this.#space.failed !== null || this.#hasFailed()) {
+                this.#failure ??= typedFailure(error);
+                return;
+              }
+              this.maintenance.mergeFailures += 1;
+              this.maintenance.lastMergeFailure =
+                error instanceof Error ? error.message : String(error);
+            }
+          }
+          if (!done) this.#unmergeable.add(need(job.inputs[0]));
+          this.#notifyMergeStep();
         }
-        if (!done) this.#unmergeable.add(need(job.inputs[0]));
+      } finally {
+        this.#mergeLoop = false;
+        this.#notifyMergeStep();
       }
     });
   }
@@ -11777,7 +11820,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (!this.#runsByRef.has(ref)) missing += RunReader.residentBound(ref);
     if (missing > this.#mergeReaderBytes) return null;
     const readers: RunReader[] = [];
-    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    for (const ref of inputs) {
+      if (readers.length > 0 && taskClock.due()) await yieldTask();
+      this.#check();
+      readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    }
     return readers;
   }
 
@@ -13915,6 +13962,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const chunks = Math.ceil(memtable.rowCount / MEMORY_CHUNK_ROWS);
     let decodedBytes = 0;
     for (let chunk = 0; chunk < chunks; chunk++) {
+      if (chunk > 0 && taskClock.due()) await yieldTask();
+      this.#check();
       const length = Math.min(MEMORY_CHUNK_ROWS, memtable.rowCount - chunk * MEMORY_CHUNK_ROWS);
       const vectors = memtable.chunks.map((list) => {
         const stored = list[chunk];

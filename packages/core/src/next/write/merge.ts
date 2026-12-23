@@ -757,6 +757,11 @@ async function mergeHeads(
   };
   try {
     for (let k = 0; k < count; k++) {
+      if (k > 0 && policy.sliceEntries === null && taskClock.due()) {
+        await yieldTask();
+        slices += 1;
+        if (input.stopped()) throw new MergeAbortedError();
+      }
       signal.throwIfAborted();
       const cursor = make(k, signal);
       cursors.push(cursor);
@@ -780,19 +785,27 @@ async function mergeHeads(
           grant,
           overflow ? 2 : 1,
         );
+        if (policy.sliceEntries === null && taskClock.due()) {
+          await yieldTask();
+          slices += 1;
+          if (input.stopped()) throw new MergeAbortedError();
+          sinceCheck = 0;
+        }
       }
       encoder.add(top.bytes, top.keyStart, top.keyEnd, top.rowId, top.tombstone);
       entriesIn += 1;
+      let reloaded = false;
       if (top.advance()) heap.down();
       else {
         heap.pop();
+        reloaded = true;
         if (await top.load()) heap.push(top);
       }
       if (queued >= DRAIN_BYTES) await drain();
       sinceCheck += 1;
       const due =
         policy.sliceEntries === null
-          ? sinceCheck >= 256 && taskClock.due()
+          ? (reloaded || sinceCheck >= 256) && taskClock.due()
           : sinceCheck >= policy.sliceEntries;
       if (due) {
         await yieldTask();

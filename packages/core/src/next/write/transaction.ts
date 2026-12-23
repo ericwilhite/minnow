@@ -55,6 +55,7 @@ import {
 } from "../access/modify.js";
 import {
   type Snapshot,
+  FROZEN_MEMTABLE_CAP_BYTES,
   MAX_STATEMENTS,
   pendingSeq,
   statementBound,
@@ -3398,7 +3399,14 @@ export class TableWriterImpl implements TableWriter {
 
   /** Ends an index build: its entries go to the live memtable, or its runs to the table's view. */
   async finishBackfill(index: IndexDef, fill: IndexFill): Promise<void> {
-    if (fill.build !== null && !this.#invalidated(index)) return this.#installBuild(index, fill);
+    if (
+      !this.#invalidated(index) &&
+      (fill.build !== null ||
+        (fill.delta !== null &&
+          fill.delta.entryCount > 0 &&
+          fill.delta.bytes + fill.delta.bulkOrderBytes() >= FROZEN_MEMTABLE_CAP_BYTES / 2))
+    )
+      return this.#installBuild(index, fill);
     const { hooks } = this.statement.tx;
     const delta = this.#invalidated(index) ? null : fill.delta;
     if (delta !== null && delta.entryCount > 0)
