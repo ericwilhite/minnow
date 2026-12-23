@@ -28,6 +28,7 @@ What to look for in the plan:
 - **Range & segment skipping:** Filters like `placed_at >= ...` or `total > 500` skip stored column groups whose min/max statistics can't match.
 - **Index scans:** Selective equality, `IN` / `= ANY(...)`, range predicates, and index-aligned `ORDER BY ... LIMIT` use primary or secondary indexes directly.
 - **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
+- **Filter pushdown:** A filter on a subquery's `PARTITION BY` or `GROUP BY` column runs before the grouping, and can use an index there.
 - **Top-N & bounded window fast paths:** `ORDER BY ... LIMIT k` and `ROW_NUMBER() / RANK() / DENSE_RANK() <= k` keep only the top `k` candidates instead of sorting the entire table.
 
 ## Practical tips for fast queries

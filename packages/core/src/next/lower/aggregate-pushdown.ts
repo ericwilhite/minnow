@@ -47,7 +47,7 @@ type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 type ProjectRel = Extract<Rel, { op: "project" }>;
 
 /** Volatile or sequence-sensitive functions that must never be reordered or dropped. */
-const VOLATILE_FNS: ReadonlySet<string> = new Set([
+export const VOLATILE_FNS: ReadonlySet<string> = new Set([
   ...VOLATILE_FUNCTIONS,
   "currval",
   "lastval",
@@ -124,7 +124,7 @@ const EMPTY_FACTS: RelFacts = {
   hasFilter: true,
 };
 
-function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
+export function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
   switch (expr.op) {
     case "column":
     case "literal":
@@ -174,7 +174,7 @@ function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>)
  * (no division, arithmetic overflow, cast failure, regex/JSON/date_trunc error, volatile call,
  * or lazy `initPlan` evaluation).
  */
-function isNonThrowingPureExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
+export function isNonThrowingPureExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
   switch (expr.op) {
     case "column":
     case "literal":

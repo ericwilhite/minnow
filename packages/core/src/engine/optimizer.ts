@@ -4649,6 +4649,25 @@ function scalarShape(inner: CompiledQuery, resolvedNames = false): ScalarShape {
   };
 }
 
+/**
+ * Every column of `source`, for a wrapper that only filters its rows. `*` leaves out the engine's
+ * own columns (a DISTINCT ON row number, an ORDER BY key), which the enclosing block still reads,
+ * so a derived source that has any is listed by name.
+ */
+function probeFilterColumns(source: TableSource): CompiledQuery["select"] {
+  const items = source.derived?.select ?? [];
+  if (
+    !items.some((item) => isMinted(item.alias)) ||
+    items.some((item) => item.expression.kind === "wildcard") ||
+    new Set(items.map((item) => derivedOutputLabel(item.alias))).size !== items.length
+  )
+    return [{ expression: { kind: "wildcard", table: source.alias }, alias: "*" }];
+  return items.map((item) => ({
+    expression: { kind: "column", reference: `${source.alias}.${derivedOutputLabel(item.alias)}` },
+    alias: item.alias,
+  }));
+}
+
 /** Replaces references to a derived row with the expressions that produced its named columns. */
 function inlineDerivedProjection(
   expression: Expression,
@@ -5380,7 +5399,7 @@ function decorrelateGeneralScalar(
             sql: "(correlation probe filter)",
             base: originalBase,
             joins: [semiJoin],
-            select: [{ expression: { kind: "wildcard", table: baseAlias }, alias: "*" }],
+            select: probeFilterColumns(originalBase),
             predicates: [],
             groupBy: [],
             having: [],

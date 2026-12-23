@@ -45,6 +45,7 @@ import {
   catalogDeclarations,
 } from "../../engine/catalog-ddl-sources.js";
 import type { TableSource } from "../../plan/model.js";
+import { pushFilters } from "./filter-pushdown.js";
 import type { OuterResolver } from "./from.js";
 import { expressionObjects } from "./expression-objects.js";
 import type {
@@ -177,18 +178,21 @@ function physicalPlan(
 ): PhysicalPlan {
   const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
   const nextId = () => plan.builder.id();
-  const optimizedRoot = eliminateCommonSubexpressions(
-    optimizePlannerRewrites(root, catalog, nextId, initSlots),
-    nextId,
-    initSlots,
-  );
-  const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
-    slot: entry.slot,
-    plan: eliminateCommonSubexpressions(
-      optimizePlannerRewrites(entry.plan, catalog, nextId, initSlots),
+  const optimized = (rel: Rel): Rel =>
+    eliminateCommonSubexpressions(
+      optimizePlannerRewrites(
+        pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+        catalog,
+        nextId,
+        initSlots,
+      ),
       nextId,
       initSlots,
-    ),
+    );
+  const optimizedRoot = optimized(root);
+  const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
+    slot: entry.slot,
+    plan: optimized(entry.plan),
   }));
   return {
     root: optimizedRoot,

@@ -15912,3 +15912,40 @@ export const SIZING_READS_REACH = [
   "row prefix",
   "one-row recipe",
 ] as const;
+
+/**
+ * Filter pushdown against PostgreSQL (next/testing/filter-pushdown-pglite.test.ts): the derived
+ * rows a condition is put over, how they are used, and the operators it moved below.
+ */
+export const FILTER_PUSHDOWN_REACH = [
+  "window",
+  "two windows",
+  "aggregate",
+  "ungrouped aggregate",
+  "grouping sets",
+  "distinct",
+  "distinct on",
+  "set operation",
+  "limit",
+  "unsorted limit",
+  "window over a join",
+  "outer join of filtered rows",
+  "alone",
+  "inner join",
+  "null-safe join",
+  "left join",
+  "right join",
+  "full join",
+  "exists",
+  "not exists",
+  "in",
+  "not in",
+  "no such row",
+  "lateral",
+  "per row",
+  "rows",
+  "below a window",
+  "below an aggregate",
+  "below a set operation",
+  "index read",
+] as const;
