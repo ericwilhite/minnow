@@ -20,10 +20,10 @@ import { ColumnStore } from "../column-store.js";
 import { ExecutionError } from "../errors.js";
 import type { Grant } from "../../memory/governor.js";
 import type { StreamedJsonField } from "../json-records.js";
-import type { Operator } from "../pipeline.js";
 import type { SortColumn } from "../sort-keys.js";
-import { SortOperator, sortMinimumBytes } from "../sort.js";
+import { sortMinimumBytes } from "../sort.js";
 import { isValidSlot } from "../kernels/vectors.js";
+import { GroupSort } from "./group-sort.js";
 import { JsonStream } from "./json-stream.js";
 import {
   jsonArgument,
@@ -45,14 +45,12 @@ export class SequenceTransition implements JsonTransition {
   readonly #previous: ColumnStore;
   readonly #grant: Grant | null;
   readonly #types: readonly PhysicalType[];
-  readonly #keys: readonly SortColumn[];
   readonly #distinct: readonly SortColumn[];
   readonly #equal: JsonGroupKeys | null;
   readonly #element: PhysicalType | null;
   readonly #out: JsonStream;
   readonly #bitmap: JsonStream;
-  #sort: SortOperator | null = null;
-  #pending: Promise<void> | null = null;
+  readonly #sort: GroupSort | null;
   #result: StreamedJsonField | Promise<StreamedJsonField> | null = null;
   #args: readonly Vector[] = [];
   #seen = 0;
@@ -101,12 +99,12 @@ export class SequenceTransition implements JsonTransition {
         "MINNOW_AGG_ORDER",
         "42P10",
       );
-    this.#keys = [
+    const keys = [
       ...ordered,
       ...(call.distinct
         ? this.#distinct.filter((k) => !ordered.some((o) => o.column === k.column))
         : []),
-      { column: this.#types.length - 1, direction: "asc", nulls: "last", collation: null },
+      { column: this.#types.length - 1, direction: "asc", nulls: "last", collation: null } as const,
     ];
     this.#previous = new ColumnStore(
       call.args.map((a) => a.type),
@@ -121,7 +119,14 @@ export class SequenceTransition implements JsonTransition {
     if (this.#element) arrayElementTag(this.#element);
     this.#out = this.#stream();
     this.#bitmap = this.#stream(false);
-    this.#makeSort();
+    this.#sort =
+      this.#grant &&
+      new GroupSort(
+        { types: this.#types, keys, distinct: call.distinct ? this.#distinct : null },
+        host,
+        this.#grant,
+        (batch) => this.#consume(batch),
+      );
   }
   #stream(check = true): JsonStream {
     return new JsonStream(
@@ -130,23 +135,6 @@ export class SequenceTransition implements JsonTransition {
       this.host.slice,
       () => this.host.check(),
       check ? (n) => this.host.checkValueLength(n, 1) : undefined,
-    );
-  }
-  #makeSort(): void {
-    if (!this.#grant) return;
-    const sink: Operator = {
-      push: (batch) => {
-        this.#pending = this.#consume(batch);
-        return "blocked";
-      },
-      ready: () => this.#pending ?? Promise.resolve(),
-      finish: () => undefined,
-      abort: () => undefined,
-    };
-    this.#sort = new SortOperator(
-      { types: this.#types, keys: this.#keys, limit: null, offset: 0, withTies: false },
-      this.host.sortContext(this.#grant),
-      sink,
     );
   }
   add(
@@ -185,13 +173,7 @@ export class SequenceTransition implements JsonTransition {
       }),
       ordinal,
     ];
-    return this.#sort.push({
-      length: batch.length,
-      columns,
-      selection: { rows: this.#rows, count: n },
-    }) === "blocked"
-      ? this.#sort.ready()
-      : undefined;
+    return this.#sort.push({ length: batch.length, columns, selection: null }, this.#rows, n);
   }
   /** Sorted rows: repeats are neighbours, so DISTINCT compares each with the one before. */
   async #consume(batch: Batch): Promise<void> {
@@ -339,10 +321,8 @@ export class SequenceTransition implements JsonTransition {
   result(): StreamedJsonField | Promise<StreamedJsonField> {
     return (this.#result ??= this.#sort ? this.#sorted(this.#sort) : this.#finish());
   }
-  async #sorted(sort: SortOperator): Promise<StreamedJsonField> {
+  async #sorted(sort: GroupSort): Promise<StreamedJsonField> {
     await sort.finish();
-    await sort.closed;
-    if (this.#grant) this.host.resetSort(this.#grant);
     return this.#finish();
   }
   #finish(): StreamedJsonField | Promise<StreamedJsonField> {
@@ -377,8 +357,7 @@ export class SequenceTransition implements JsonTransition {
     );
   }
   restart(): Promise<void> | undefined {
-    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
-    this.#sort = null;
+    this.#sort?.restart();
     this.#previous.reset(true);
     this.#seen = 0;
     this.#count = 0;
@@ -388,16 +367,11 @@ export class SequenceTransition implements JsonTransition {
     this.#shape = [];
     this.#lower = [];
     this.#result = null;
-    this.#pending = null;
     const out = this.#out.restart(),
       bitmap = this.#bitmap.restart();
-    if (out === 0 && bitmap === 0) {
-      this.#makeSort();
-      return undefined;
-    }
+    if (out === 0 && bitmap === 0) return undefined;
     return Promise.all([out, bitmap]).then((bytes) => {
       this.host.spilled(bytes[0] + bytes[1]);
-      this.#makeSort();
     });
   }
   abort(reason: unknown): void {
@@ -406,12 +380,8 @@ export class SequenceTransition implements JsonTransition {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const settled = await Promise.allSettled([this.#pending, this.#sort?.closed]);
-    this.host.spilled(
-      (this.#sort?.profile.spilledBytes ?? 0) +
-        (await this.#out.close()) +
-        (await this.#bitmap.close()),
-    );
+    const settled = await Promise.allSettled([this.#sort?.close()]);
+    this.host.spilled((await this.#out.close()) + (await this.#bitmap.close()));
     this.#previous.close();
     this.host.pool.free(2 * BATCH_ROWS + 8192);
     const failed = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");

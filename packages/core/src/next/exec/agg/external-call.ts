@@ -16,6 +16,7 @@ import type { Operator } from "../pipeline.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { Charge, Pool } from "../spill-pool.js";
+import { GroupSort } from "./group-sort.js";
 import { SortGrants } from "./sort-grants.js";
 import { accumulatorFor, type Accumulator } from "./states.js";
 
@@ -78,7 +79,7 @@ export class ExternalCall {
   readonly #valueType: PhysicalType | null;
   readonly #types: readonly PhysicalType[];
   readonly #valueGrant: Grant | null;
-  #values: SortOperator | null = null;
+  readonly #values: GroupSort | null;
   readonly #ordinalGrant: Grant | null;
   readonly #prefixOrdinal: Vector | null;
   #ordinals: SortOperator | null = null;
@@ -87,7 +88,6 @@ export class ExternalCall {
   #largest = 0;
   #emitted = 0;
   #output: Vector | null = null;
-  #pending: Promise<void> | null = null;
   #cleanup: Promise<void> | null = null;
   readonly #sorts = new Set<SortOperator>();
 
@@ -159,6 +159,26 @@ export class ExternalCall {
             };
           })()
         : null;
+    this.#values =
+      this.#valueGrant &&
+      new GroupSort(
+        {
+          types: this.#types,
+          keys: [asc(0), asc(1)],
+          // A restored member marks later repeats, so there every row goes to the order.
+          distinct: prefix ? null : VALUE_ORDER,
+        },
+        {
+          pool: this.#pool,
+          sortContext: (grant) => host.sortContext(grant),
+          resetSort: (grant) => {
+            host.grants.reset(grant);
+          },
+          spilled: () => undefined,
+        },
+        this.#valueGrant,
+        (batch) => this.#deduplicate(batch),
+      );
     this.#restartSorts();
   }
   #newAccumulator(): Accumulator {
@@ -181,17 +201,6 @@ export class ExternalCall {
     return sort;
   }
   #restartSorts(): void {
-    if (this.#valueGrant === null) return;
-    const valuesSink: Operator = {
-      push: (batch) => {
-        this.#pending = this.#deduplicate(batch);
-        return "blocked";
-      },
-      ready: () => this.#pending ?? Promise.resolve(),
-      finish: () => undefined,
-      abort: () => undefined,
-    };
-    this.#values = this.#makeSort(this.#valueGrant, [asc(0), asc(1)], valuesSink);
     if (this.#ordinalGrant !== null) {
       this.#ordinals = this.#makeSort(this.#ordinalGrant, [asc(1)], {
         push: (batch) => {
@@ -234,15 +243,9 @@ export class ExternalCall {
   }
   async restoreMember(value: Vector): Promise<void> {
     if (!this.#values || !this.#prefixOrdinal) throw new Error("Missing prefix membership sort");
-    if (
-      isValidSlot(value, 0) &&
-      this.#values.push({
-        length: 1,
-        columns: [value, { ...this.#prefixOrdinal, length: 1 }],
-        selection: null,
-      }) === "blocked"
-    )
-      await this.#values.ready();
+    const columns = [value, { ...this.#prefixOrdinal, length: 1 }];
+    if (isValidSlot(value, 0))
+      await this.#values.push({ length: 1, columns, selection: null }, Uint16Array.of(0), 1);
   }
   async restoreMembers(value: Vector, from: number, count: number): Promise<void> {
     if (!this.#values || !this.#prefixOrdinal) throw new Error("Missing prefix membership sort");
@@ -251,20 +254,13 @@ export class ExternalCall {
       const row = from + i;
       if (isValidSlot(value, row)) this.#rows[kept++] = row;
     }
-    this.#selection.count = kept;
     if (kept === 0) return;
     const ord: Vector =
       this.#prefixOrdinal.length === value.length
         ? this.#prefixOrdinal
         : { ...this.#prefixOrdinal, length: value.length };
-    if (
-      this.#values.push({
-        length: value.length,
-        columns: [value, ord],
-        selection: this.#selection,
-      }) === "blocked"
-    )
-      await this.#values.ready();
+    const input = { length: value.length, columns: [value, ord], selection: null };
+    await this.#values.push(input, this.#rows, kept);
   }
   async #room(peak: number): Promise<void> {
     this.host.check();
@@ -309,17 +305,10 @@ export class ExternalCall {
         const row = selected.rows[k] ?? 0;
         if (value !== null && isValidSlot(value, row)) this.#rows[kept++] = row;
       }
-      this.#selection.count = kept;
-      if (
-        kept !== 0 &&
-        value !== null &&
-        this.#values.push({
-          length: batch.length,
-          columns: [value, ordinal],
-          selection: this.#selection,
-        }) === "blocked"
-      )
-        await this.#values.ready();
+      if (kept !== 0 && value !== null) {
+        const input = { length: batch.length, columns: [value, ordinal], selection: null };
+        await this.#values.push(input, this.#rows, kept);
+      }
     } else {
       // FILTER rows can be sparse; preserve their exact positions and order.
       this.#largest = Math.max(this.#largest, this.#width(value, selected.rows, selected.count));
@@ -429,8 +418,6 @@ export class ExternalCall {
     this.host.check();
     if (this.#values !== null) {
       await this.#values.finish();
-      await this.#values.closed;
-      if (this.#valueGrant !== null) this.host.grants.reset(this.#valueGrant);
       if (this.#ordinals) {
         await this.#ordinals.finish();
         await this.#ordinals.closed;
@@ -440,7 +427,6 @@ export class ExternalCall {
       this.#previous?.reset(true);
       this.#pool.settle();
       this.#sorts.clear();
-      this.#values = null;
     }
     const bytes = this.#accumulator.outputBytes(0, 1);
     await this.#room(this.#used + bytes);
@@ -462,24 +448,26 @@ export class ExternalCall {
     this.#pool.settle();
     this.#accumulator = this.#newAccumulator();
     this.#largest = 0;
+    this.#values?.restart();
     this.#restartSorts();
   }
   abort(reason: unknown): void {
+    this.#values?.abort(reason);
     for (const sort of this.#sorts) sort.abort(reason);
   }
   close(): Promise<void> {
     return (this.#cleanup ??= (async () => {
-      const results = await Promise.allSettled([...this.#sorts].map((s) => s.closed));
-      await this.#pending?.catch(() => undefined);
+      const results = await Promise.allSettled([
+        ...[...this.#sorts].map((s) => s.closed),
+        this.#values?.close(),
+      ]);
       this.#output = null;
       this.#charge.free(this.#emitted);
       this.#emitted = 0;
       this.#accumulator.close();
       this.#previous?.close();
       this.#sorts.clear();
-      this.#values = null;
       this.#ordinals = null;
-      this.#pending = null;
       this.#charge.free(2 * BATCH_ROWS);
       this.#charge.free(this.#scratch);
       if (this.#prefixOrdinal) this.#charge.free(520);

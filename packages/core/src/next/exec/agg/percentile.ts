@@ -4,7 +4,7 @@
 import type { Rel } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
-import { BATCH_ROWS, type Batch, type Vector, type FlatVector } from "../../vector/vector.js";
+import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../../vector/vector.js";
 import { ExecutionError } from "../errors.js";
 import { type CompileContext } from "../kernels/compile.js";
 import {
@@ -18,6 +18,12 @@ import {
 import { type Operator, type PushResult, YIELD_INTERVAL_MS } from "../pipeline.js";
 import { Slice, runSliced, type SlicedJob } from "../slices.js";
 import { Charged, GroupTable } from "./groups.js";
+import {
+  decimalNumber,
+  decimalNumbers,
+  fitsNumber,
+  type DecimalNumbers,
+} from "./decimal-number.js";
 import { orderedSetArguments } from "./ordered-set.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
@@ -513,6 +519,20 @@ function scatterValidChunk(
   return hasNaN;
 }
 
+/** Whether a number holds every value of the type exactly, and compares as the value does. */
+function numberHolds(type: PhysicalType | undefined): boolean {
+  switch (type?.kind) {
+    case "float64":
+    case "int32":
+    case "date":
+      return true;
+    case "decimal":
+      return fitsNumber(type);
+    default:
+      return false;
+  }
+}
+
 export function supportsPercentile(rel: AggregateRel, input: readonly PhysicalType[]): boolean {
   return (
     rel.groupingSets === null &&
@@ -526,7 +546,7 @@ export function supportsPercentile(rel: AggregateRel, input: readonly PhysicalTy
         call.filter === null &&
         call.orderBy.length === 1 &&
         order?.expr.op === "column" &&
-        ["float64", "int32"].includes(input[order.expr.index]?.kind ?? "") &&
+        numberHolds(input[order.expr.index]) &&
         (call.fn !== "percentile_cont" || order.expr.type.kind === "float64")
       );
     })
@@ -559,6 +579,7 @@ export function percentileMinimum(
     compiler +
     bound.keyMinimum +
     bound.rows * (12 + 9 * rel.aggregates.length) +
+    9 * bound.groups * rel.aggregates.length +
     256 * 1024 +
     32 * (bound.groups + 1)
   );
@@ -572,13 +593,14 @@ export class PercentileOperator implements Operator {
   readonly #values: Float64Array[] = [];
   readonly #valid: Uint8Array[] = [];
   readonly #hasNull: boolean[] = [];
-  readonly #isFloat: boolean[] = [];
+  readonly #mayBeNaN: boolean[] = [];
   readonly #scratch: Float64Array;
   readonly #counts: Int32Array;
   readonly #offsets: Int32Array;
   readonly #heads: Int32Array;
   readonly #fractions: Array<Compiled | null>;
   readonly #output: OutputVector[];
+  readonly #decimals: Array<DecimalNumbers | null>;
   readonly #keys: Vector[] = [];
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   #rows = 0;
@@ -619,11 +641,23 @@ export class PercentileOperator implements Operator {
         this.#valid.push(this.#memory.make(Uint8Array, bound.rows));
         this.#hasNull.push(false);
         const order = call.orderBy[0];
-        this.#isFloat.push(
-          order?.expr.op === "column" && context.input[order.expr.index]?.kind === "float64",
-        );
+        const kind =
+          order?.expr.op === "column" ? context.input[order.expr.index]?.kind : undefined;
+        this.#mayBeNaN.push(kind === "float64" || kind === "decimal");
       }
-      this.#output = rel.aggregates.map((call) => context.arena.flat(call.type));
+      // A NUMERIC result is held as its number, and written as one after that.
+      this.#output = rel.aggregates.map((call) =>
+        context.arena.flat(call.type.kind === "decimal" ? { kind: "float64" } : call.type),
+      );
+      this.#decimals = rel.aggregates.map((call) =>
+        call.type.kind === "decimal"
+          ? decimalNumbers(
+              call.type,
+              this.#memory.make(Float64Array, bound.groups),
+              this.#memory.make(Uint8Array, bound.groups),
+            )
+          : null,
+      );
     } catch (error) {
       this.#close();
       throw error;
@@ -661,6 +695,7 @@ export class PercentileOperator implements Operator {
         values = this.#values[c],
         valid = this.#valid[c];
       if (!v || !values || !valid) throw new TypeError("Missing percentile input");
+      const type = this.context.input[order.index];
       const source =
         v.form === "flat" && (v.data.layout === "i32" || v.data.layout === "f64")
           ? v.data.values
@@ -685,9 +720,11 @@ export class PercentileOperator implements Operator {
         else {
           const [flat, at] = slotOf(v, row),
             data = flat.data;
-          if (data.layout !== "i32" && data.layout !== "f64")
-            throw new TypeError("Invalid percentile layout");
-          values[base + k] = data.values[at] ?? NaN;
+          if (data.layout === "decimal")
+            values[base + k] = type?.kind === "decimal" ? decimalNumber(data, at, type) : NaN;
+          else if (data.layout === "i32" || data.layout === "f64")
+            values[base + k] = data.values[at] ?? NaN;
+          else throw new TypeError("Invalid percentile layout");
         }
         if (hasNull) valid[base + k] = 1;
       }
@@ -749,7 +786,7 @@ export class PercentileOperator implements Operator {
         throw new TypeError("Missing percentile state");
       const descending = call.orderBy[0]?.direction === "desc";
       const hasNull = this.#hasNull[c] ?? false;
-      const checkNaN = this.#isFloat[c] ?? true;
+      const checkNaN = this.#mayBeNaN[c] ?? true;
       let hasNaN = false;
       let workBuf: Float64Array;
       if (this.#groups === null && !hasNull) {
@@ -881,6 +918,7 @@ export class PercentileOperator implements Operator {
         const value =
           low === high ? lower : lower + (position - Math.floor(position)) * (upper - lower);
         outValues[g] = value;
+        this.#decimals[c]?.set(g, value);
         output.validity[g >>> 5] = (output.validity[g >>> 5] ?? 0) | (1 << (g & 31));
         if (this.#slice.due()) yield;
       }
@@ -897,7 +935,14 @@ export class PercentileOperator implements Operator {
         const v = this.#groups?.emitKey(c, 0, groups);
         if (v) columns.push(v);
       }
-      for (const out of this.#output) columns.push(out.vector);
+      for (const [c, out] of this.#output.entries()) {
+        const decimal = this.#decimals[c]?.vector;
+        columns.push(
+          decimal === undefined
+            ? out.vector
+            : { ...decimal, length: groups, validity: out.vector.validity },
+        );
+      }
       if (this.downstream.push({ length: groups, columns, selection: null }) === "blocked")
         yield this.downstream.ready();
       this.#check();

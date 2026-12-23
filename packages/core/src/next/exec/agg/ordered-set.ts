@@ -3,7 +3,15 @@ import type { AggregateCall, Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
 import type { PhysicalType } from "../../types.js";
 import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../../vector/vector.js";
+import {
+  decimalNumber,
+  decimalNumbers,
+  fitsNumber,
+  type DecimalNumbers,
+} from "./decimal-number.js";
+import { GroupSort } from "./group-sort.js";
 import { SortGrants } from "./sort-grants.js";
+import { ValueCounts } from "./value-counts.js";
 import { ColumnStore, nullConstant } from "../column-store.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { compileExpr, type CompileContext } from "../kernels/compile.js";
@@ -16,7 +24,7 @@ import {
   type PushResult,
 } from "../pipeline.js";
 import { Slice } from "../slices.js";
-import { keysEqual, type SortColumn } from "../sort-keys.js";
+import { keysEqual, needsOperands, type SortColumn } from "../sort-keys.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { Charge, Pool } from "../spill-pool.js";
 
@@ -47,6 +55,8 @@ const ORDERABLE = new Set([
 ]);
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
 const POOL_BASE = 1024 * 1024;
+/** Two sets of row numbers and a batch of float8, for one call. */
+const SCRATCH_BYTES = 12 * BATCH_ROWS;
 
 /** Validate before constructing any breaker, also used during recipe preparation. */
 export function orderedSetArguments(
@@ -105,15 +115,22 @@ export function orderedSetMinimumBytes(rel: AggregateRel, types: readonly Physic
   );
 }
 
-/** One group's values. SortOperator charges copies first, spills via its shared pool, and paces sorting. */
-export class OrderedSetAccumulator implements Operator {
+/**
+ * One group's values: put in order by `GroupSort` for a percentile, counted for MODE. A group with
+ * more different values than `ValueCounts` holds goes on in the sort.
+ */
+export class OrderedSetAccumulator {
   readonly result: ColumnStore;
   readonly previous: ColumnStore;
   readonly #rows: Uint16Array;
-  readonly #sortKey: readonly SortColumn[];
-  #sort: SortOperator;
-  readonly #grant: Grant;
-  #pending: Promise<void> | null = null;
+  readonly #sortKey: SortColumn;
+  readonly #sorted: GroupSort;
+  readonly #counted: ValueCounts | null;
+  /** A NUMERIC percentile orders its values as numbers: a batch of them, and the one result. */
+  readonly #numbers: (FlatVector & { data: { layout: "f64"; values: Float64Array } }) | null;
+  readonly #decimal: DecimalNumbers | null;
+  /** Whether this group's values are in `#counted`. */
+  #counting: boolean;
   #count = 0;
   #position = 0;
   #low = 0;
@@ -135,22 +152,61 @@ export class OrderedSetAccumulator implements Operator {
       chunkRows: 1,
       targetBytes: Infinity,
     });
-    if (!host.pool.allocate(2 * BATCH_ROWS))
+    if (!host.pool.allocate(SCRATCH_BYTES))
       throw new RangeError("Ordered-set row selection not admitted");
     this.#rows = new Uint16Array(BATCH_ROWS);
+    const numbers =
+      call.fn === "percentile_disc" && valueType.kind === "decimal" && fitsNumber(valueType);
+    this.#numbers = numbers
+      ? {
+          form: "flat",
+          type: { kind: "float64" },
+          length: BATCH_ROWS,
+          validity: null,
+          data: { layout: "f64", values: new Float64Array(BATCH_ROWS) },
+        }
+      : null;
+    this.#decimal = numbers
+      ? decimalNumbers(valueType, new Float64Array(1), new Uint8Array(1))
+      : null;
     const order = present(call.orderBy[0]);
-    this.#sortKey = [
-      { column: 0, direction: order.direction, nulls: order.nulls, collation: order.collation },
-    ];
-    this.#grant = host.sortGrant(sortMinimumBytes([valueType]), slot);
-    this.#sort = this.#newSort();
-  }
-  #newSort(): SortOperator {
-    return new SortOperator(
-      { types: [this.valueType], keys: this.#sortKey, limit: null, offset: 0, withTies: false },
-      this.host.sortContext(this.#grant),
-      this,
+    this.#sortKey = {
+      column: 0,
+      direction: order.direction,
+      nulls: order.nulls,
+      collation: order.collation,
+    };
+    const types = [this.#numbers?.type ?? valueType],
+      keys = [this.#sortKey];
+    this.#sorted = new GroupSort(
+      { types, keys, distinct: null },
+      {
+        pool: host.pool,
+        sortContext: (grant) => host.sortContext(grant),
+        resetSort: (grant) => {
+          host.resetGrant(grant);
+        },
+        spilled: () => undefined,
+      },
+      host.sortGrant(sortMinimumBytes(types), slot),
+      (batch) => this.#consume(batch),
     );
+    this.#counted =
+      call.fn === "mode" && !needsOperands(types, keys)
+        ? new ValueCounts(
+            valueType,
+            this.#sortKey,
+            {
+              // Never the pool's own room, which the steps that must succeed count on.
+              allocate: (bytes) => host.pool.allocate(bytes, Infinity),
+              free: (bytes) => {
+                host.pool.free(bytes);
+              },
+            },
+            new Uint16Array(BATCH_ROWS),
+          )
+        : null;
+    this.#counting = this.#counted !== null;
   }
   async add(batch: Batch, from: number, count: number): Promise<void> {
     const index = present(this.call.orderBy[0]).expr;
@@ -160,16 +216,34 @@ export class OrderedSetAccumulator implements Operator {
     let selected = 0;
     for (let row = from; row < from + count; row++)
       if (isValidSlot(vector, row)) this.#rows[selected++] = row;
+    if (selected === 0) return;
     this.#count += selected;
-    if (
-      selected &&
-      this.#sort.push({
-        length: batch.length,
-        columns: [vector],
-        selection: { rows: this.#rows, count: selected },
-      }) === "blocked"
-    )
-      await this.#sort.ready();
+    let taken = 0;
+    if (this.#counting && this.#counted !== null) {
+      if (this.#counted.add(vector, this.#rows, selected)) return;
+      taken = this.#counted.taken;
+      this.#counting = false;
+      await this.#counted.drain(vector, (held, ids, n) => this.#order(held, ids, n));
+    }
+    if (taken < selected)
+      await this.#order(vector, this.#rows.subarray(taken, selected), selected - taken);
+  }
+  async #order(vector: Vector, ids: Uint16Array, count: number): Promise<void> {
+    if (this.#numbers !== null && this.valueType.kind === "decimal") {
+      const { values } = this.#numbers.data;
+      for (let k = 0; k < count; k++) {
+        const row = ids[k] ?? 0,
+          [flat, slot] = slotOf(vector, row);
+        if (flat.data.layout !== "decimal") throw new TypeError("Expected NUMERIC values");
+        values[row] = decimalNumber(flat.data, slot, this.valueType);
+      }
+      vector = this.#numbers;
+    }
+    await this.#sorted.push(
+      { length: vector.length, columns: [vector], selection: { rows: ids, count } },
+      ids,
+      count,
+    );
   }
   async emit(): Promise<Vector> {
     this.host.check();
@@ -192,92 +266,90 @@ export class OrderedSetAccumulator implements Operator {
         this.call.fn === "percentile_disc"
           ? Math.max(Math.ceil((this.#fraction ?? 0) * this.#count), 1) - 1
           : Math.floor(position);
-      this.#high = Math.ceil(position);
+      this.#high = this.call.fn === "percentile_disc" ? this.#low : Math.ceil(position);
       this.#weight = position - Math.floor(position);
     }
-    await this.#sort.finish();
-    await this.#sort.closed;
-    this.host.resetGrant(this.#grant);
+    if (this.#counting && this.#counted !== null) {
+      const most = await this.#counted.most(() => this.host.pace());
+      if (most !== null) await this.host.capture(this.result, [most.vector], most.row);
+    } else await this.#sorted.finish();
     return this.result.rows === 0 ? nullConstant(this.call.type, 1) : this.result.chunk(0, 0);
   }
-  push(batch: Batch): PushResult {
-    this.#pending = this.#consume(batch);
-    return "blocked";
-  }
-  ready(): Promise<void> {
-    const pending = this.#pending ?? Promise.resolve();
-    this.#pending = null;
-    return pending;
-  }
+  /** Takes the next values of the group in order. */
   async #consume(batch: Batch): Promise<void> {
+    await this.host.pace();
     const vector = batch.columns[0];
     if (!vector) throw new TypeError("Missing sorted values");
-    for (let row = 0; row < batch.length; row++, this.#position++) {
-      await this.host.pace();
-      if (this.call.fn === "mode") {
-        const equal =
-          this.previous.rows > 0 &&
-          keysEqual(
-            [this.valueType],
-            [{ ...present(this.#sortKey[0]), column: 0 }],
-            this.previous.vectors(),
-            0,
-            [vector],
-            row,
-          );
-        this.#run = equal ? this.#run + 1 : 1;
-        if (!equal) await this.host.capture(this.previous, [vector], row);
-        if (this.#run > this.#best) {
-          this.#best = this.#run;
-          await this.host.capture(this.result, this.previous.vectors(), 0);
-        }
-      } else if (this.#fraction !== null) {
-        if (this.call.fn === "percentile_disc") {
-          if (this.#position === this.#low) await this.host.capture(this.result, [vector], row);
-        } else {
-          const [flat, slot] = slotOf(vector, row);
-          if (flat.data.layout !== "f64")
-            throw new TypeError("Interpolation requires float8 input");
-          const value = flat.data.values[slot] ?? NaN;
-          if (this.#position === this.#low) this.#lower = value;
-          if (this.#position === this.#high) {
-            const interpolated =
-              this.#low === this.#high ? value : this.#lower + (value - this.#lower) * this.#weight;
-            const v = this.host.numericResult;
-            v.data.values[0] = interpolated;
-            await this.host.capture(this.result, [v], 0);
-          }
-        }
+    const from = this.#position;
+    this.#position += batch.length;
+    if (this.call.fn === "mode") return this.#runs(vector, batch);
+    if (this.#fraction === null) return;
+    // A sort gives dense batches, one kept in memory perhaps in input order: no selection either way.
+    const has = (rank: number): boolean => rank >= from && rank < this.#position;
+    if (this.call.fn === "percentile_disc") {
+      if (!has(this.#low)) return;
+      const row = this.#low - from;
+      if (this.#decimal === null) return this.host.capture(this.result, [vector], row);
+      this.#decimal.set(0, this.#number(vector, row));
+      return this.host.capture(this.result, [this.#decimal.vector], 0);
+    }
+    if (has(this.#low)) this.#lower = this.#number(vector, this.#low - from);
+    if (has(this.#high)) {
+      const value = this.#number(vector, this.#high - from);
+      const v = this.host.numericResult;
+      v.data.values[0] =
+        this.#low === this.#high ? value : this.#lower + (value - this.#lower) * this.#weight;
+      await this.host.capture(this.result, [v], 0);
+    }
+  }
+  #number(vector: Vector, row: number): number {
+    const [flat, slot] = slotOf(vector, row);
+    if (flat.data.layout !== "f64") throw new TypeError("Interpolation requires float8 input");
+    return flat.data.values[slot] ?? NaN;
+  }
+  /** The longest run of equal values, the first of those as long. */
+  async #runs(vector: Vector, batch: Batch): Promise<void> {
+    for (let row = 0; row < batch.length; row++) {
+      if (row % 64 === 0) await this.host.pace();
+      const equal =
+        this.previous.rows > 0 &&
+        keysEqual([this.valueType], [this.#sortKey], this.previous.vectors(), 0, [vector], row);
+      this.#run = equal ? this.#run + 1 : 1;
+      if (!equal) await this.host.capture(this.previous, [vector], row);
+      if (this.#run > this.#best) {
+        this.#best = this.#run;
+        await this.host.capture(this.result, this.previous.vectors(), 0);
       }
     }
   }
-  finish(): void {
-    return undefined;
-  }
   abort(reason: unknown): void {
-    this.#sort.abort(reason);
+    this.#sorted.abort(reason);
   }
-  get closed(): Promise<void> {
-    return this.#sort.closed;
-  }
-  /** Keep next group's fixed sort buffers resident before upstream/downstream can reclaim them. */
   restart(): void {
     this.#count = 0;
     this.#position = 0;
     this.#run = 0;
     this.#best = 0;
     this.#fraction = null;
-    this.#sort = this.#newSort();
+    this.#sorted.restart();
+    this.#counted?.reset();
+    this.#counting = this.#counted !== null;
   }
   resetResult(): void {
     this.host.pool.settle();
     this.result.reset(true);
     this.previous.reset(true);
   }
-  close(): void {
-    this.result.close();
-    this.previous.close();
-    this.host.pool.free(2 * BATCH_ROWS);
+  /** Waits for a sort that still runs, then frees everything. */
+  async close(): Promise<void> {
+    try {
+      await this.#sorted.close();
+    } finally {
+      this.#counted?.close();
+      this.result.close();
+      this.previous.close();
+      this.host.pool.free(SCRATCH_BYTES);
+    }
   }
 }
 
@@ -472,12 +544,11 @@ export class OrderedSetOperator implements Operator {
   }
   #close(): Promise<void> {
     return (this.#cleanup ??= (async () => {
-      const results = await Promise.allSettled([
-        this.#sort.closed,
-        ...this.#accumulators.map((a) => a.closed),
-      ]);
+      const sorted = await Promise.allSettled([this.#sort.closed]);
       await this.#pending?.catch(() => undefined);
-      for (const a of this.#accumulators) a.close();
+      const results = sorted.concat(
+        await Promise.allSettled(this.#accumulators.map((a) => a.close())),
+      );
       this.#keys.close();
       this.pool.free(8);
       this.pool.close();

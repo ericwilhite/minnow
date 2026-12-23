@@ -6192,6 +6192,49 @@ export const REGEX_BYTES_REACH = [
   "match past ASCII",
 ] as const;
 
+/** DISTINCT and ORDER BY aggregates in groups (next/testing/distinct-groups-pglite.test.ts). */
+export const DISTINCT_GROUPS_REACH = [
+  "sum of a set",
+  "joined",
+  "array",
+  "JSON array",
+  "ordered set",
+  "ordered values",
+  "several over one argument",
+  "set of pairs",
+  "a set before a set of pairs",
+  "beside a plain aggregate",
+  "FILTER",
+  "one group",
+  "group sorted on disk or in runs",
+  "spooled plan",
+] as const;
+
+export const ORDERED_SET_GROUPS_REACH = [
+  "mode",
+  "a value at a rank",
+  "between two values",
+  "NUMERIC expression",
+  "more digits than a number holds",
+  "interval",
+  "descending",
+  "NULL fraction",
+  "fraction refused",
+  "one group",
+  "counted",
+  "counting ended",
+  "group sorted on disk or in runs",
+  "spooled plan",
+] as const;
+
+export const VALUE_COUNTS_REACH = [
+  "small group",
+  "used again",
+  "table freed after a long group",
+  "ended in a batch",
+  "values left in the batch",
+] as const;
+
 export const JSON_GROUP_REACH = [
   "one row a group",
   "several groups a batch",

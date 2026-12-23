@@ -184,6 +184,10 @@ for the semver and stored-format compatibility policy.
   are two to six times faster over many distinct values, and `MD5` is one and a half times faster.
   Regular expressions (`~`, `SUBSTRING ... FROM`, `REGEXP_REPLACE`, `SIMILAR TO`) are two to twelve
   times faster.
+- **Faster aggregates (`@minnowdb/core`).** Aggregates with `DISTINCT` or their own `ORDER BY`, such
+  as `STRING_AGG(DISTINCT name, ',')` and `SUM(DISTINCT price)`, are two to thirty times faster over
+  many small groups. `MODE`, `PERCENTILE_CONT`, and `PERCENTILE_DISC` are two to four times faster over
+  a whole table, and twenty times or more over many small groups, such as a median per customer.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under

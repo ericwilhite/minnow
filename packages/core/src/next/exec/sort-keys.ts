@@ -24,7 +24,14 @@ import type { PhysicalType } from "../types.js";
 import { decodeArrayValue } from "../vector/array-value.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
-import type { FlatVector, Validity, Vector } from "../vector/vector.js";
+import {
+  scaleAt,
+  smallCoefficient,
+  specialAt,
+  type FlatVector,
+  type Validity,
+  type Vector,
+} from "../vector/vector.js";
 import { wordsOf } from "./column-store.js";
 import { SLICE_ROWS, type Slice } from "./slices.js";
 import {
@@ -645,6 +652,10 @@ function compareValues(
     case "f64":
       return compareNumbers(x.values[i] ?? 0, (y as typeof x).values[j] ?? 0);
     case "int64": {
+      const r = x.values;
+      const t = (y as typeof x).values;
+      if (r.repr === "safe" && t.repr === "safe")
+        return compareNumbers(r.values[i] ?? 0, t.values[j] ?? 0);
       const p = int64Of(x, i);
       const q = int64Of(y as typeof x, j);
       return p < q ? -1 : p > q ? 1 : 0;
@@ -669,6 +680,12 @@ function compareValues(
       return p < q ? -1 : p > q ? 1 : 0;
     }
     case "decimal": {
+      const z = y as typeof x;
+      if (scaleAt(x, i) === scaleAt(z, j) && specialAt(x, i) === 0 && specialAt(z, j) === 0) {
+        const p = smallCoefficient(x, i);
+        const q = smallCoefficient(z, j);
+        if (p === p && q === q) return p < q ? -1 : p > q ? 1 : 0;
+      }
       const key = (d: typeof x, s: number) => {
         const special = d.specials?.[s] ?? 0;
         if (special !== 0) {

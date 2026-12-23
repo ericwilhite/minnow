@@ -2647,6 +2647,14 @@ shipped-engine or stored-format change.
   array inputs must be non-NULL, nonempty and identically shaped. Empty input returns NULL.
   Grouped calls (these and the JSON ones) with the same ORDER BY take their order from the sort by
   group (`sharedOrder`, json.ts); a call with another order, or DISTINCT, sorts each group itself.
+  `GroupSort` (`group-sort.ts`) does that for every aggregate with an order or DISTINCT: one charged
+  store of at most 1,024 rows and 256 KiB, used again for each group, which keeps no repeat of a
+  DISTINCT value and is sorted in place of an external sort. A group that outgrows it, or whose
+  memory is refused, goes on in the external sort.
+  Where every aggregate is DISTINCT over the same arguments, `groupDistinctArguments`
+  (`lower/distinct-aggregates.ts`) first groups by the keys and those arguments, so repeats go in
+  a hash table and SUM, AVG and COUNT need no DISTINCT. It needs types whose equal values are
+  alike (not floats, nor NUMERIC without a scale), and no FILTER or grouping sets.
   Consecutive rows of a group append to one buffer that lives as long as the operator
   (`json-stream.ts`); its spill log opens only when a value outgrows the buffer. `jsonb_object_agg`
   holds a group's members in memory (`json-members.ts`, 1,024 members and 24 KiB of keys) and sorts
@@ -2974,8 +2982,13 @@ shipped-engine or stored-format change.
   complete input. NULL values are ignored, NaN sorts after infinity (before it for DESC), and
   continuous interpolation uses PostgreSQL's `lo + weight * (hi - lo)` operation order.
   Introselect has a paced heapsort fallback for adversarial pivots. Unknown domains, computed
-  sources, other numeric types, mode, or a resident minimum that cannot fit keep the external
-  recipe; no partly applied push is retried. `groupedPercentiles:false` retains that recipe for
+  sources, types that are not `int4`, `date`, `float8` or a `NUMERIC` of at most 15 digits, mode,
+  or a resident minimum that cannot fit keep the external
+  recipe; no partly applied push is retried. That recipe orders a percentile's group with
+  `GroupSort` (a `NUMERIC` of at most 15 digits as the number its coefficient is), and MODE sorts
+  nothing: `ValueCounts` (`agg/value-counts.ts`) counts each different value in a charged hash
+  table of at most 131,072 values and 8 MiB. A value it has no room or no cheap hash for ends the
+  counting, and every value goes on to the external sort as often as it was counted. `groupedPercentiles:false` retains that recipe for
   diagnostics. The quiet driver includes a decoded, dictionary-keyed percentile component
   alongside the whole `win_median_pct` frames and materialized-row boundaries. Acceptance
   requires paired gains in both that isolated component and the whole frames, with no accepted

@@ -16,10 +16,10 @@ import { jsonbNumber } from "../kernels/jsonb-number.js";
 import { canonicalJsonb } from "../kernels/jsonb-canonical.js";
 import { isValidSlot, slotOf } from "../kernels/vectors.js";
 import { ColumnStore } from "../column-store.js";
-import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
+import { sortMinimumBytes, type SortContext } from "../sort.js";
+import { GroupSort } from "./group-sort.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
 import type { Slice } from "../slices.js";
-import type { Operator } from "../pipeline.js";
 import { JsonStream } from "./json-stream.js";
 
 const INT8: PhysicalType = { kind: "int64" };
@@ -184,23 +184,23 @@ export function streamedField(
   }));
 }
 const EMPTY = new Uint8Array(0);
+/** The value of a sorted row, for DISTINCT. */
+const VALUE: SortColumn = { column: 0, direction: "asc", nulls: "last", collation: null };
 export class JsonArrayTransition implements JsonTransition {
   readonly #rows: Uint16Array;
   readonly #previous: ColumnStore;
   readonly #grant: Grant | null;
   readonly #sortTypes: readonly PhysicalType[];
-  readonly #keys: readonly SortColumn[];
   readonly #out: JsonStream;
   readonly #parts: BatchPart;
   /** A record starts a line of its own in `json_agg`. */
   readonly #lines: boolean;
-  #sort: SortOperator | null = null;
+  readonly #sort: GroupSort | null;
   #value: Vector | null = null;
   #part: JsonPart | null = null;
   #seen = 0;
   #emitted = 0;
   #result: StreamedJsonField | Promise<StreamedJsonField> | null = null;
-  #pending: Promise<void> | null = null;
   #closed = false;
   constructor(
     readonly call: AggregateCall,
@@ -215,7 +215,7 @@ export class JsonArrayTransition implements JsonTransition {
       targetBytes: Infinity,
     });
     this.#sortTypes = jsonArraySortTypes(call);
-    this.#keys = call.distinct
+    const keys: readonly SortColumn[] = call.distinct
       ? [
           {
             column: 0,
@@ -230,10 +230,6 @@ export class JsonArrayTransition implements JsonTransition {
           nulls: k.nulls,
           collation: k.collation,
         }));
-    this.#keys = [
-      ...this.#keys,
-      { column: this.#sortTypes.length - 1, direction: "asc", nulls: "last", collation: null },
-    ];
     this.#grant =
       call.distinct || call.orderBy.length
         ? host.forkSort(sortMinimumBytes(this.#sortTypes), slot)
@@ -247,25 +243,23 @@ export class JsonArrayTransition implements JsonTransition {
       () => host.check(),
       (n) => host.checkValueLength(n),
     );
-    this.#begin();
+    this.#out.put(91);
+    const place = this.#sortTypes.length - 1;
+    this.#sort =
+      this.#grant &&
+      new GroupSort(
+        {
+          types: this.#sortTypes,
+          keys: [...keys, { column: place, direction: "asc", nulls: "last", collation: null }],
+          distinct: call.distinct ? [VALUE] : null,
+        },
+        host,
+        this.#grant,
+        (batch) => this.#consume(batch),
+      );
   }
   #begin(): void {
     this.#out.put(91);
-    if (!this.#grant) return;
-    const sink: Operator = {
-      push: (batch) => {
-        this.#pending = this.#consume(batch);
-        return "blocked";
-      },
-      ready: () => this.#pending ?? Promise.resolve(),
-      finish: () => undefined,
-      abort: () => undefined,
-    };
-    this.#sort = new SortOperator(
-      { types: this.#sortTypes, keys: this.#keys, limit: null, offset: 0, withTies: false },
-      this.host.sortContext(this.#grant),
-      sink,
-    );
   }
   add(
     batch: Batch,
@@ -299,13 +293,8 @@ export class JsonArrayTransition implements JsonTransition {
       }),
       ordinal,
     ];
-    return this.#sort.push({
-      length: batch.length,
-      columns,
-      selection: { rows: this.#rows, count: selected },
-    }) === "blocked"
-      ? this.#sort.ready()
-      : undefined;
+    const input = { length: batch.length, columns, selection: null };
+    return this.#sort.push(input, this.#rows, selected);
   }
   /** Sorted rows: repeats are neighbours, so DISTINCT compares each with the one before. */
   async #consume(batch: Batch): Promise<void> {
@@ -315,12 +304,11 @@ export class JsonArrayTransition implements JsonTransition {
     if (!this.call.distinct)
       for (; selected < batch.length; selected++) this.#rows[selected] = selected;
     else {
-      const key: SortColumn = { column: 0, direction: "asc", nulls: "last", collation: null };
       let before: readonly Vector[] = this.#previous.vectors(),
         at = this.#previous.rows ? 0 : -1;
       for (let row = 0; row < batch.length; row++) {
         if (this.host.slice.tick()) await this.host.pace();
-        if (at < 0 || !keysEqual([value.type], [key], before, at, [value], row))
+        if (at < 0 || !keysEqual([value.type], [VALUE], before, at, [value], row))
           this.#rows[selected++] = row;
         before = [value];
         at = row;
@@ -369,10 +357,8 @@ export class JsonArrayTransition implements JsonTransition {
   result(): StreamedJsonField | Promise<StreamedJsonField> {
     return (this.#result ??= this.#sort ? this.#sorted(this.#sort) : this.#finish());
   }
-  async #sorted(sort: SortOperator): Promise<StreamedJsonField> {
+  async #sorted(sort: GroupSort): Promise<StreamedJsonField> {
     await sort.finish();
-    await sort.closed;
-    if (this.#grant) this.host.resetSort(this.#grant);
     return this.#finish();
   }
   #finish(): StreamedJsonField | Promise<StreamedJsonField> {
@@ -380,13 +366,11 @@ export class JsonArrayTransition implements JsonTransition {
     return streamedField(this.call.type, this.#out, this.#seen > 0);
   }
   restart(): Promise<void> | undefined {
-    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
-    this.#sort = null;
+    this.#sort?.restart();
     this.#previous.reset(true);
     this.#seen = 0;
     this.#emitted = 0;
     this.#result = null;
-    this.#pending = null;
     const spilled = this.#out.restart();
     if (typeof spilled === "number") {
       this.#begin();
@@ -403,8 +387,8 @@ export class JsonArrayTransition implements JsonTransition {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const results = await Promise.allSettled([this.#pending, this.#sort?.closed]);
-    this.host.spilled((this.#sort?.profile.spilledBytes ?? 0) + (await this.#out.close()));
+    const results = await Promise.allSettled([this.#sort?.close()]);
+    this.host.spilled(await this.#out.close());
     this.#previous.close();
     this.host.pool.free(2 * BATCH_ROWS + 4096);
     const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
