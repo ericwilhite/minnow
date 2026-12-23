@@ -17378,3 +17378,14 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "rows staged",
   "refused beside a flush that waits for it",
 ] as const;
+
+/** IndexedDB scratch writeback cache batching, read-ahead, and I/O floor states (`idb-scratch-cache.test.ts`). */
+export const IDB_SCRATCH_CACHE_REACH = [
+  "clean eviction returned synchronously",
+  "dirty batch flushed multiple entries",
+  "small read-ahead hit backward read",
+  "large forward read-ahead hit sequential read",
+  "left-overlap read filled from cache plus read-ahead",
+  "ioBudget batched dirty writes with zero cache room",
+  "dirty entries flushed to make room for read-ahead",
+] as const;

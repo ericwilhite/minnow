@@ -562,6 +562,10 @@ async function openResources(
     } else {
       // The write path is open: its owner minimum stays held through this wait. Boot is exclusive
       // owner work (no writing transaction can be open yet): an owner holder chain.
+      const ioBytes =
+        persistentScratch.attachIoBudget !== undefined
+          ? (persistentScratch.ioBufferBytes?.(governor.capBytes) ?? 0)
+          : 0;
       const boot = holderChain(governor, "native boot");
       try {
         scratchControl = await governor.admit({
@@ -569,13 +573,14 @@ async function openResources(
           holdsCredit: boot,
           // What it keeps: the open write path's holdings, by the writer's one figure.
           holdings: () => ({ grants: [], lent: openedPath.writerHoldings() }),
-          minimumBytes: SCRATCH_OWNER_BYTES,
+          minimumBytes: SCRATCH_OWNER_BYTES + ioBytes,
           spillable: false,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
       } finally {
         boot.close();
       }
+      if (ioBytes > 0) persistentScratch.attachIoBudget?.(scratchControl, ioBytes);
       scratchMemory = governor.registerCache({
         label: "native scratch",
         evictableBytes: 0,

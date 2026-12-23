@@ -96,9 +96,9 @@ import {
 } from "./owner-identity.js";
 import { ByteStore, inOrder } from "./idb-bytes.js";
 import { indexedDbStores } from "./legacy-data.js";
-import type { CacheMemory, EvictableCacheLike } from "./extents.js";
+import type { ByteBudget, CacheMemory, EvictableCacheLike } from "./extents.js";
 import { IdbMetadataCache, type MetadataCacheBacking } from "./idb-metadata-cache.js";
-import { IdbScratchCache } from "./idb-scratch-cache.js";
+import { IdbScratchCache, idbScratchIoFloorBytesFor } from "./idb-scratch-cache.js";
 import {
   IDB_STORES,
   idbLayout,
@@ -1589,6 +1589,16 @@ class IdbScratch implements ScratchSpace {
     if (this.#space !== null || this.#used)
       throw new TypeError("chargeTo after the spill space was opened");
     this.#memory = memory;
+  }
+
+  /** Dedicated write/read batching floor so IndexedDB spills batch even when operators fill ordinary memory. */
+  ioBufferBytes(capBytes: number): number {
+    return this.#cache === null ? 0 : idbScratchIoFloorBytesFor(capBytes);
+  }
+
+  /** Installs the dedicated permanent I/O batching grant into the writeback cache. */
+  attachIoBudget(budget: ByteBudget, bytes: number): void {
+    this.#cache?.attachIoBudget(budget, bytes);
   }
 
   /**
