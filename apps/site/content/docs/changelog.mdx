@@ -322,6 +322,20 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Faster IndexedDB spills, multi-table opens, and cold run lookups (`@minnowdb/core`).** IndexedDB
+  scratch writes now batch dirty blocks and use governed adaptive read-ahead; multi-table opens batch
+  group directory and statistics reads instead of issuing one storage read per table; and sorted
+  index runs load Bloom filter partitions lazily per probed block instead of reading every partition
+  at open.
+- **Large updates and post-`CREATE INDEX` writes under tight memory caps (`@minnowdb/core`).** Bulk
+  `UPDATE`s over 200,000 rows now fit within a 32 MiB cap (and reopen under the same cap) by storing
+  uniform delete marks in compact bitmaps and exact-sizing staged residuals. Writes inserted after
+  `CREATE INDEX` on an existing table in the same transaction now stage to disk instead of staying in
+  memory until commit.
+- **Post-`CREATE INDEX` write stalls (`@minnowdb/core`).** Large `CREATE INDEX` backfills above half
+  the frozen memtable cap now spill directly as built index runs instead of leaving an oversized live
+  memtable delta that stalled subsequent single-row writes, and backpressure waiters wake after a
+  single flush or merge step rather than draining the whole background queue.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
