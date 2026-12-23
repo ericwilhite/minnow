@@ -5620,6 +5620,9 @@ existing `signal` and `onProgress` option shapes. This does not change the publi
 The protocol server uses its snapshot operations automatically. Export pins one committed
 view and captures sequence high-water synchronously. Streaming transfers at most one
 acknowledged 1 MiB dedicated chunk at a time; cached and borrowed page buffers never transfer.
+The writer's small pieces are gathered into 512 KiB chunks (`SNAPSHOT_GATHER_BYTES`): the other half
+of the transport's 1 MiB credit pays for cutting the last chunk to its length. A larger piece goes
+in 1 MiB chunks without gathering. An export that fails sends nothing it still had gathered.
 Native export work and transport are admitted as one complete minimum. A queued export holds
 neither grant; this includes private progress, so only a minimum above the whole cap refuses
 with `MINNOW_MEMORY_ADMISSION`.

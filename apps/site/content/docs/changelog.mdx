@@ -141,6 +141,10 @@ for the semver and stored-format compatibility policy.
   groups and index data for every 256 rows. It now fills row groups and index runs of the normal
   size, so importing 16,000 rows into IndexedDB takes about 50 transactions instead of thousands,
   and the restored tables are as compact as after a bulk `db.insert()`.
+- **Snapshot export sends larger chunks (`@minnowdb/core`).** `exportSnapshotStream()` used to yield
+  a separate small chunk for almost every value block, each with its own round trip to the owner
+  worker: 766 chunks for a 3.2 MB archive. It now yields chunks of 512 KiB to 1 MiB (7 for that
+  archive) in the same memory. `onProgress` reports once per chunk, so a small export reports once.
 
 ### Fixed
 

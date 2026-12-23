@@ -1,5 +1,12 @@
 /** Byte ownership and suspended/cancelled handle histories over real MessageChannels.
- * Native format semantics live in snapshot-owner.test.ts; this isolates transport ownership. */
+ * Native format semantics live in snapshot-owner.test.ts; this isolates transport ownership.
+ *
+ * Law: owner/snapshot-api.ts, "One acknowledged chunk at a time", each a message and its answer,
+ * within the transport's credit of `SNAPSHOT_TRANSFER_BYTES`. However small the pieces the native
+ * writer hands over (it writes a header and each value on its own), every chunk but the last holds
+ * at least `SNAPSHOT_GATHER_BYTES`, the bytes arrive in order and whole, the gathering buffer and
+ * the copy made of it fit that credit together, and an export that fails never ends as a complete
+ * archive. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
@@ -8,6 +15,8 @@ import { createReach, SNAPSHOT_TRANSPORT_REACH } from "../../testing/reach.js";
 import { OwnerServer, type ServerPort } from "../owner/server.js";
 import { ProtocolClient } from "../owner/client.js";
 import type { SnapshotSink } from "../format/snapshot.js";
+import { SNAPSHOT_TRANSFER_BYTES } from "../owner/snapshot-api.js";
+import { SNAPSHOT_GATHER_BYTES } from "../owner/snapshot-connection.js";
 import { harness } from "./owner-harness.js";
 
 function equalBytes(a: Uint8Array, b: Uint8Array | undefined): void {
@@ -22,14 +31,29 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
     const reach = createReach("snapshot transport", SNAPSHOT_TRANSPORT_REACH);
     await fc.assert(
       fc.asyncProperty(
-        fc.integer({ min: 1, max: (1 << 20) + 31 }),
-        fc.constantFrom("all", "break", "cancel", "reconnect", "owner change"),
-        async (length, mode) => {
+        fc.integer({ min: 1, max: 3 * SNAPSHOT_TRANSFER_BYTES + 31 }),
+        fc.constantFrom("all", "break", "cancel", "reconnect", "owner change", "failure"),
+        // The writer's pieces, taken in turn: small ones, and ones on either side of a chunk.
+        fc.array(
+          fc.oneof(
+            fc.integer({ min: 512, max: 20_000 }),
+            fc.integer({ min: SNAPSHOT_GATHER_BYTES - 9, max: SNAPSHOT_GATHER_BYTES + 9 }),
+            fc.integer({ min: SNAPSHOT_TRANSFER_BYTES - 9, max: SNAPSHOT_TRANSFER_BYTES + 9 }),
+            fc.constant(Number.POSITIVE_INFINITY),
+          ),
+          { minLength: 1, maxLength: 4 },
+        ),
+        async (length, mode, pieces) => {
           reach.beginHistory();
           const h = harness(),
             ports: MessagePort[] = [],
             servers: OwnerServer[] = [];
           let borrowed: Uint8Array | undefined, signalClose!: () => void;
+          // What the sink is handed: overwritten once each write returns, as the native writer's
+          // buffers are.
+          let scratch: Uint8Array | undefined,
+            gathering = false,
+            writes = 0;
           const closed = new Promise<void>((resolve) => {
             signalClose = resolve;
           });
@@ -51,11 +75,18 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
             start,
             end,
           ) {
-            if (this === borrowed) {
+            const copy = slice.call(this, start, end);
+            if (this.buffer === scratch?.buffer) {
               expect(transport?.allocated).toBeGreaterThanOrEqual((1 << 20) + 1024);
               reach.reach("precharged transfer copies");
+            } else if (gathering && this.byteLength === SNAPSHOT_GATHER_BYTES) {
+              expect(this.byteLength + copy.byteLength).toBeLessThanOrEqual(
+                SNAPSHOT_TRANSFER_BYTES,
+              );
+              expect(transport?.allocated).toBeGreaterThanOrEqual(SNAPSHOT_TRANSFER_BYTES);
+              reach.reach("last gathered chunk cut to its length");
             }
-            return slice.call(this, start, end);
+            return copy;
           });
 
           const operations = {
@@ -67,7 +98,17 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
               try {
                 expect(grant.allocate(length + 64)).toBe(true);
                 borrowed = Uint8Array.from({ length }, (_, n) => (n * 31 + length) & 255);
-                await sink.write(borrowed);
+                scratch = new Uint8Array(length);
+                gathering = true;
+                for (let at = 0; at < length; writes++) {
+                  const size = pieces[writes % pieces.length] ?? length;
+                  const piece = scratch.subarray(at, Math.min(length, at + size));
+                  piece.set(borrowed.subarray(at, at + piece.length));
+                  at += piece.length;
+                  await sink.write(piece);
+                  piece.fill(0xee);
+                }
+                if (mode === "failure") throw new Error("The export broke at its end");
               } finally {
                 grant.free(length + 64);
                 signalClose();
@@ -129,17 +170,47 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
                 signal: abort.signal,
                 onProgress: (p) => phases.push(p.phase),
               });
+            const chunks: Uint8Array[] = [];
+            if (mode === "failure") {
+              // What came before the failure is a prefix; the end of an archive never comes.
+              await expect(
+                (async () => {
+                  for await (const chunk of iterator) chunks.push(chunk);
+                })(),
+              ).rejects.toThrow("The export broke at its end");
+              await closed;
+              expect(phases.includes("done")).toBe(false);
+              expect(client.hasPins).toBe(false);
+              let at = 0;
+              for (const chunk of chunks) {
+                equalBytes(chunk, borrowed?.subarray(at, at + chunk.length));
+                at += chunk.length;
+              }
+              // The bytes still gathered when it broke are not sent.
+              expect(length - at).toBeLessThan(SNAPSHOT_GATHER_BYTES);
+              reach.reach(mode);
+              return;
+            }
             const first = await iterator.next();
             expect(first.done).toBe(false);
             if (first.done) throw new Error("Missing snapshot chunk");
             const held = first.value;
             expect(held.byteOffset).toBe(0);
             expect(held.length).toBe(held.buffer.byteLength);
-            equalBytes(held, borrowed?.subarray(0, Math.min(length, 1 << 20)));
-            reach.reach(length > 1 << 20 ? "split native write" : "single chunk");
+            expect(held.length).toBeGreaterThanOrEqual(Math.min(length, SNAPSHOT_GATHER_BYTES));
+            equalBytes(held, borrowed?.subarray(0, held.length));
+            // One write of it all is not gathered: it goes in chunks of the whole transfer size.
+            if (pieces[0] === Number.POSITIVE_INFINITY) {
+              expect(held.length).toBe(Math.min(length, SNAPSHOT_TRANSFER_BYTES));
+              reach.reach(length > SNAPSHOT_TRANSFER_BYTES ? "split native write" : "single chunk");
+            }
             if (mode === "all") {
-              const chunks = [held];
+              chunks.push(held);
               for await (const chunk of iterator) chunks.push(chunk);
+              for (const chunk of chunks.slice(0, -1))
+                expect(chunk.length).toBeGreaterThanOrEqual(SNAPSHOT_GATHER_BYTES);
+              expect(transfers).toBe(chunks.length);
+              if (writes > 20 && chunks.length > 1) reach.reach("many writes in a few chunks");
               const output = new Uint8Array(length);
               let at = 0;
               for (const chunk of chunks) {
@@ -192,11 +263,14 @@ for (const seed of seedsFor("next-snapshot-transport", [0xb2e7, 0xb2e8]))
         seed,
         numRuns: 8,
         examples: [
-          [(1 << 20) + 31, "all"],
-          [1, "break"],
-          [17, "cancel"],
-          [33, "reconnect"],
-          [64, "owner change"],
+          [(1 << 20) + 31, "all", [Number.POSITIVE_INFINITY]],
+          [1, "break", [Number.POSITIVE_INFINITY]],
+          [17, "cancel", [Number.POSITIVE_INFINITY]],
+          [33, "reconnect", [Number.POSITIVE_INFINITY]],
+          [64, "owner change", [Number.POSITIVE_INFINITY]],
+          [3 << 20, "all", [40, 9_000, 7]],
+          [SNAPSHOT_TRANSFER_BYTES, "failure", [40, 9_000, 7]],
+          [100, "failure", [40]],
         ],
       },
     );

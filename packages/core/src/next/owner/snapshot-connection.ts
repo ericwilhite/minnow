@@ -10,6 +10,13 @@ import { SnapshotScopeError } from "../snapshot-errors.js";
 import { SNAPSHOT_TRANSFER_BYTES, type SnapshotOp } from "./snapshot-api.js";
 import type { WireValue } from "./protocol.js";
 
+/**
+ * An export gathers the writer's small pieces (a frame header, a value) into chunks of this size,
+ * since each chunk costs a round trip to its reader. Half the transport's credit: the other half
+ * pays for the exact copy of the last chunk, as a chunk's buffer holds nothing but the chunk.
+ */
+export const SNAPSHOT_GATHER_BYTES = SNAPSHOT_TRANSFER_BYTES / 2;
+
 export interface SnapshotImportFunding {
   readonly transport: Grant;
   readonly work: readonly Grant[];
@@ -202,16 +209,41 @@ export class SnapshotConnection {
         consumed.reject(workSignal.reason);
       };
       ownedSignal(workSignal).addEventListener("abort", aborted, { once: true });
+      /** Hands `chunk` to the reader, and returns once the reader asks for the next. */
+      const send = async (chunk: Uint8Array): Promise<void> => {
+        workSignal.throwIfAborted();
+        available.resolve(chunk);
+        await consumed.promise;
+      };
+      let gathered: Uint8Array | null = null;
+      let used = 0;
+      const sendGathered = async (): Promise<void> => {
+        if (gathered === null) return;
+        const chunk = used === gathered.length ? gathered : gathered.slice(0, used);
+        gathered = null;
+        used = 0;
+        await send(chunk);
+      };
       const done = Promise.resolve()
         .then(() =>
           this.operations.export(
             {
+              // The native sink borrows its input: only dedicated copies are transferred.
               write: async (bytes) => {
-                for (let at = 0; at < bytes.length; at += SNAPSHOT_TRANSFER_BYTES) {
-                  workSignal.throwIfAborted();
-                  // The native sink borrows its input. Only this dedicated copy is transferred.
-                  available.resolve(bytes.slice(at, at + SNAPSHOT_TRANSFER_BYTES));
-                  await consumed.promise;
+                workSignal.throwIfAborted();
+                for (let at = 0; at < bytes.length;) {
+                  if (gathered === null && bytes.length - at >= SNAPSHOT_GATHER_BYTES) {
+                    const chunk = bytes.slice(at, at + SNAPSHOT_TRANSFER_BYTES);
+                    at += chunk.length;
+                    await send(chunk);
+                    continue;
+                  }
+                  gathered ??= new Uint8Array(SNAPSHOT_GATHER_BYTES);
+                  const part = bytes.subarray(at, at + gathered.length - used);
+                  gathered.set(part, used);
+                  used += part.length;
+                  at += part.length;
+                  if (used === gathered.length) await sendGathered();
                 }
               },
             },
@@ -219,8 +251,12 @@ export class SnapshotConnection {
             work,
           ),
         )
+        .then(sendGathered)
         .then(() => {
           available.resolve(null);
+        })
+        .finally(() => {
+          gathered = null;
         });
       flow = {
         id,

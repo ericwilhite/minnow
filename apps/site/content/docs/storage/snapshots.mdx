@@ -26,6 +26,8 @@ const stream = db.exportSnapshotStream();
 
 Exporting pins a read snapshot, so your app can keep reading and writing normally while the export runs.
 
+The stream yields chunks of 512 KiB to 1 MiB, and a last one with what is left. The next chunk is made only when you ask for it, so a slow upload never fills memory. Stop reading (`break`) or abort the `signal` to end an export early; if an export fails, the stream throws, so an archive that ends normally is complete.
+
 ## Importing a snapshot
 
 ```ts
