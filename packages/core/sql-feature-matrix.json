@@ -424,6 +424,12 @@
       "notes": "Null-safe: NULL is not distinct from NULL."
     },
     {
+      "id": "predicate.is-precedence",
+      "status": "supported",
+      "example": "SELECT amount > 30 IS NULL AS unknown, region LIKE 'e%' IS NOT TRUE AS elsewhere, amount IN (10, 20) = active AS agrees FROM rows",
+      "notes": "PostgreSQL's precedence without parentheses: NOT, then IS, ISNULL, and NOTNULL, then the comparisons, then BETWEEN, IN, LIKE, ILIKE, and SIMILAR TO, then the other operators. Comparisons do not chain: a = b = c is a syntax error."
+    },
+    {
       "id": "predicate.boolean-test",
       "status": "supported",
       "example": "SELECT region FROM rows WHERE active IS TRUE OR active IS UNKNOWN",

@@ -15989,6 +15989,34 @@ export const JSON_ROWS_REACH = [
   "left without a match",
 ] as const;
 
+/**
+ * next/testing/predicate-precedence-pglite.test.ts: each written form in a predicate PostgreSQL
+ * accepts, in one it refuses, and the statements the predicates stand in.
+ */
+export const PREDICATE_PRECEDENCE_REACH = [
+  ...[
+    "compare",
+    "is",
+    "distinct",
+    "postfix",
+    "in",
+    "between",
+    "any",
+    "like",
+    "arithmetic",
+    "concat",
+    "not",
+    "and",
+    "or",
+    "row",
+  ].map((form) => `${form} accepted`),
+  ...["compare", "distinct", "between", "like"].map((form) => `${form} refused`),
+  "select",
+  "where",
+  "case",
+  "join",
+] as const;
+
 /** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
 export const INTERVAL_ARITHMETIC_REACH = [
   ...["+", "-", "* double", "* integer", "* numeric", "/ double", "/ integer", "/ numeric"].flatMap(

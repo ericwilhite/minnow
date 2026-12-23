@@ -116,6 +116,9 @@ for the semver and stored-format compatibility policy.
     and `array_ndims`.
   - Interval arithmetic: `INTERVAL '1 day' * n`, `n * INTERVAL '1 day'`, `INTERVAL '1 month' / 4`,
     `interval + interval`, `interval - interval`, `-interval`, and `INTERVAL '1 day' + placed_at`.
+  - `IS` after a comparison without parentheses: `a > 3 IS NULL`, `t LIKE 'a%' IS NOT TRUE`,
+    `x IN (1, 2) IS NULL`. `ISNULL` and `NOTNULL` are accepted. `~~` and its variants now bind as
+    tightly as `||`, as in PostgreSQL.
 
 ### Changed
 

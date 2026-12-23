@@ -11235,6 +11235,13 @@ function rewriteUpsertExpression(
   return rewrite(expression);
 }
 
+const LIKE_OPERATORS: ReadonlyMap<string, PredicateOperator> = new Map([
+  ["~~", "LIKE"],
+  ["!~~", "NOT LIKE"],
+  ["~~*", "ILIKE"],
+  ["!~~*", "NOT ILIKE"],
+]);
+
 class Parser {
   /** The statement text the tokens came from, for the clauses stored verbatim (CHECK bodies). */
   readonly text: string;
@@ -14994,81 +15001,98 @@ class Parser {
     return this.#rowComparison(operator, fields, right.items);
   }
 
+  /**
+   * PostgreSQL's three levels between the operators and NOT (gram.y): IS binds loosest, then the
+   * comparisons, then BETWEEN, IN, LIKE and SIMILAR. So `a > 3 IS NULL` is `(a > 3) IS NULL`.
+   * A form that ends in a word or a parenthesis (`IS NULL`, `IN (…)`, `= ANY (…)`) is a complete
+   * operand: any operator may follow it. One that ends in an operand takes no second operator of
+   * its own level (`a = b = c`), which is left for the caller to refuse.
+   */
   #comparisonExpression(): Expression {
-    const left = this.#additive();
-    if (left.kind === "list") {
-      // A row constructor either heads a predicate here, or is one member of an IN list and
-      // belongs to the enclosing comparison, which reads it as a row.
-      const token = this.#peek();
-      const heads =
-        this.#isKeyword("IS") ||
-        this.#isKeyword("IN") ||
-        this.#isKeyword("NOT") ||
-        (token.kind === "operator" && ["=", "!=", "<>", ">", ">=", "<", "<="].includes(token.text));
-      return heads ? this.#rowPredicate(left) : left;
-    }
-    if (this.#isKeyword("IS")) {
-      this.#keyword("IS");
-      let negatedIs = false;
-      if (this.#isKeyword("NOT")) {
-        this.#keyword("NOT");
-        negatedIs = true;
-      }
-      if (this.#isKeyword("DISTINCT")) {
-        this.#keyword("DISTINCT");
-        this.#keyword("FROM");
-        return {
+    let left = this.#comparisonLevel(this.#additive());
+    for (;;) {
+      if (left.kind === "list") {
+        if (!this.#isKeyword("IS")) return left;
+        left = this.#rowPredicate(left);
+      } else if (this.#isKeyword("IS")) {
+        const distinct = this.#isDistinctFrom(left);
+        if (distinct !== undefined) return distinct;
+        left = this.#isPredicate(left);
+      } else if (recordDeclaredTypes && (this.#isKeyword("ISNULL") || this.#isKeyword("NOTNULL"))) {
+        const isNull = this.#isKeyword("ISNULL");
+        this.#keyword(isNull ? "ISNULL" : "NOTNULL");
+        left = {
           kind: "condition",
-          operator: negatedIs ? "IS NOT DISTINCT FROM" : "IS DISTINCT FROM",
-          left,
-          right: this.#additive(),
-        };
-      }
-      if (this.#isKeyword("JSON")) {
-        // T825: IS JSON [VALUE|OBJECT|ARRAY|SCALAR], optionally negated.
-        this.#keyword("JSON");
-        let kind = "value";
-        for (const shape of ["VALUE", "OBJECT", "ARRAY", "SCALAR"] as const) {
-          if (!this.#isKeyword(shape)) continue;
-          this.#keyword(shape);
-          kind = shape.toLowerCase();
-          break;
-        }
-        const test: Expression = {
-          kind: "call",
-          name: "IS_JSON",
-          arguments: [left, { kind: "literal", value: kind }],
-        };
-        return negatedIs ? { kind: "not", operand: test } : test;
-      }
-      // IS [NOT] TRUE/FALSE never return UNKNOWN, which is exactly null-safe (in)equality.
-      if (this.#isKeyword("TRUE") || this.#isKeyword("FALSE")) {
-        const truth = this.#isKeyword("TRUE");
-        this.#keyword(truth ? "TRUE" : "FALSE");
-        const right: Expression = { kind: "literal", value: truth };
-        // next/'s lowering names PostgreSQL's IS TRUE errors (a side table, json-call-sources.ts).
-        if (recordDeclaredTypes) rememberRewrite(1 /* truth */, right);
-        return {
-          kind: "condition",
-          operator: negatedIs ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM",
-          left,
-          right,
-        };
-      }
-      if (this.#isKeyword("UNKNOWN")) {
-        this.#keyword("UNKNOWN");
-        return {
-          kind: "condition",
-          operator: negatedIs ? "IS NOT NULL" : "IS NULL",
+          operator: isNull ? "IS NULL" : "IS NOT NULL",
           left,
           right: { kind: "literal", value: null },
         };
+      } else return left;
+      left = this.#comparisonLevel(this.#operators(left, 0));
+    }
+  }
+
+  /** `left IS [NOT] DISTINCT FROM right`, whose right side is a comparison, or undefined. */
+  #isDistinctFrom(left: Expression): Expression | undefined {
+    const word = (at: number): string => {
+      const token = this.tokens[this.#index + at];
+      return token?.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
+    };
+    const negated = word(1) === "NOT";
+    if (word(negated ? 2 : 1) !== "DISTINCT") return undefined;
+    this.#keyword("IS");
+    if (negated) this.#keyword("NOT");
+    this.#keyword("DISTINCT");
+    this.#keyword("FROM");
+    return {
+      kind: "condition",
+      operator: negated ? "IS NOT DISTINCT FROM" : "IS DISTINCT FROM",
+      left,
+      right: this.#comparisonLevel(this.#additive()),
+    };
+  }
+
+  /** `left IS [NOT] NULL | TRUE | FALSE | UNKNOWN | JSON …`. */
+  #isPredicate(left: Expression): Expression {
+    this.#keyword("IS");
+    let negatedIs = false;
+    if (this.#isKeyword("NOT")) {
+      this.#keyword("NOT");
+      negatedIs = true;
+    }
+    if (this.#isKeyword("JSON")) {
+      // T825: IS JSON [VALUE|OBJECT|ARRAY|SCALAR], optionally negated.
+      this.#keyword("JSON");
+      let kind = "value";
+      for (const shape of ["VALUE", "OBJECT", "ARRAY", "SCALAR"] as const) {
+        if (!this.#isKeyword(shape)) continue;
+        this.#keyword(shape);
+        kind = shape.toLowerCase();
+        break;
       }
-      const token = this.#peek();
-      if (token.kind !== "identifier" || token.text.toUpperCase() !== "NULL") {
-        throw new TypeError(`Expected NULL, found ${token.text || "end of query"}`);
-      }
-      this.#identifier();
+      const test: Expression = {
+        kind: "call",
+        name: "IS_JSON",
+        arguments: [left, { kind: "literal", value: kind }],
+      };
+      return negatedIs ? { kind: "not", operand: test } : test;
+    }
+    // IS [NOT] TRUE/FALSE never return UNKNOWN, which is exactly null-safe (in)equality.
+    if (this.#isKeyword("TRUE") || this.#isKeyword("FALSE")) {
+      const truth = this.#isKeyword("TRUE");
+      this.#keyword(truth ? "TRUE" : "FALSE");
+      const right: Expression = { kind: "literal", value: truth };
+      // next/'s lowering names PostgreSQL's IS TRUE errors (a side table, json-call-sources.ts).
+      if (recordDeclaredTypes) rememberRewrite(1 /* truth */, right);
+      return {
+        kind: "condition",
+        operator: negatedIs ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM",
+        left,
+        right,
+      };
+    }
+    if (this.#isKeyword("UNKNOWN")) {
+      this.#keyword("UNKNOWN");
       return {
         kind: "condition",
         operator: negatedIs ? "IS NOT NULL" : "IS NULL",
@@ -15076,6 +15100,65 @@ class Parser {
         right: { kind: "literal", value: null },
       };
     }
+    const token = this.#peek();
+    if (token.kind !== "identifier" || token.text.toUpperCase() !== "NULL") {
+      throw new TypeError(`Expected NULL, found ${token.text || "end of query"}`);
+    }
+    this.#identifier();
+    return {
+      kind: "condition",
+      operator: negatedIs ? "IS NOT NULL" : "IS NULL",
+      left,
+      right: { kind: "literal", value: null },
+    };
+  }
+
+  /** `left` and the comparison that follows it, if one does. */
+  #comparisonLevel(first: Expression): Expression {
+    let left = first;
+    const compares = (): boolean => {
+      const { kind, text } = this.#peek();
+      return kind === "operator" && ["=", "!=", "<>", ">", ">=", "<", "<="].includes(text);
+    };
+    for (;;) {
+      if (left.kind === "list") {
+        // A row constructor either heads a predicate here, or is one member of an IN list and
+        // belongs to the enclosing comparison, which reads it as a row.
+        if (compares()) return this.#rowPredicate(left);
+        if (!this.#isKeyword("IN") && !this.#isKeyword("NOT")) return left;
+        left = this.#operators(this.#rowPredicate(left), 0);
+        continue;
+      }
+      left = this.#patternLevel(left);
+      if (!compares()) return left;
+      const operator = this.#comparison();
+      if (!this.#isKeyword("ANY") && !this.#isKeyword("SOME") && !this.#isKeyword("ALL"))
+        return {
+          kind: "condition",
+          operator,
+          left,
+          right: this.#patternLevel(this.#additive()),
+        };
+      left = this.#operators(this.#quantifiedComparison(operator, left), 0);
+    }
+  }
+
+  /** `left` and the BETWEEN, IN, LIKE or SIMILAR predicates that follow it. */
+  #patternLevel(first: Expression): Expression {
+    let left = first;
+    while (left.kind !== "list") {
+      const at = this.#index;
+      const next = this.#patternPredicate(left);
+      if (this.#index === at) return left;
+      // Only IN ends in a parenthesis of its own; the others end in an operand.
+      if (next.kind !== "condition" || (next.operator !== "IN" && next.operator !== "NOT IN"))
+        return next;
+      left = this.#operators(next, 0);
+    }
+    return left;
+  }
+
+  #patternPredicate(left: Expression): Expression {
     // After a value expression, NOT can only introduce NOT BETWEEN / NOT IN / NOT LIKE.
     let negated = false;
     if (this.#isKeyword("NOT")) {
@@ -15144,20 +15227,13 @@ class Parser {
       }
       return { kind: "condition", operator, left, right: { kind: "list", items } };
     }
-    // ~~, !~~, ~~*, !~~*: PostgreSQL's operator spellings of LIKE, NOT LIKE, ILIKE, NOT ILIKE.
+    // 0.x reads PostgreSQL's operator spellings of LIKE here; next/ reads them in `#operators`.
     const likeSpelling = this.#peek();
-    if (likeSpelling.kind === "operator" && /^!?~~\*?$/.test(likeSpelling.text)) {
+    const likeOperator =
+      likeSpelling.kind === "operator" ? LIKE_OPERATORS.get(likeSpelling.text) : undefined;
+    if (likeOperator !== undefined) {
       this.#index += 1;
-      const negatedSpelling = likeSpelling.text.startsWith("!") !== negated;
-      const insensitiveSpelling = likeSpelling.text.endsWith("*");
-      const operator: PredicateOperator = insensitiveSpelling
-        ? negatedSpelling
-          ? "NOT ILIKE"
-          : "ILIKE"
-        : negatedSpelling
-          ? "NOT LIKE"
-          : "LIKE";
-      return { kind: "condition", operator, left, right: this.#additive() };
+      return { kind: "condition", operator: likeOperator, left, right: this.#additive() };
     }
     if (this.#isKeyword("LIKE") || this.#isKeyword("ILIKE")) {
       const insensitive = this.#isKeyword("ILIKE");
@@ -15181,39 +15257,36 @@ class Parser {
         ...this.#escapedPattern(1),
       };
     }
-    const token = this.#peek();
-    if (token.kind === "operator" && ["=", "!=", "<>", ">", ">=", "<", "<="].includes(token.text)) {
-      const operator = this.#comparison();
-      if (this.#isKeyword("ANY") || this.#isKeyword("SOME") || this.#isKeyword("ALL")) {
-        const all = this.#isKeyword("ALL");
-        this.#keyword(this.#isKeyword("ANY") ? "ANY" : all ? "ALL" : "SOME");
-        this.#expectPunctuation("(");
-        // Kysely's fn.any(subquery) emits PostgreSQL's valid ANY((SELECT ...)) spelling.
-        const operandStart = this.#index;
-        let wrapped = 0;
-        while (this.#punctuation("(")) wrapped += 1;
-        if (!this.#isKeyword("SELECT")) {
-          this.#index = operandStart;
-          const array = this.#arrayOperand();
-          this.#expectPunctuation(")");
-          return quantifiedArrayCondition(operator, all, left, array);
-        }
-        const block = this.#selectBlock("(quantified subquery)");
-        while (wrapped > 0) {
-          this.#expectPunctuation(")");
-          wrapped -= 1;
-        }
-        this.#expectPunctuation(")");
-        return {
-          kind: "condition",
-          operator: `${operator} ${all ? "ALL" : "ANY"}`,
-          left,
-          right: { kind: "subquery", block },
-        };
-      }
-      return { kind: "condition", operator, left, right: this.#additive() };
-    }
     return left;
+  }
+
+  /** `left operator ANY | SOME | ALL (…)`, from the quantifier on. */
+  #quantifiedComparison(operator: ComparisonOperator, left: Expression): Expression {
+    const all = this.#isKeyword("ALL");
+    this.#keyword(this.#isKeyword("ANY") ? "ANY" : all ? "ALL" : "SOME");
+    this.#expectPunctuation("(");
+    // Kysely's fn.any(subquery) emits PostgreSQL's valid ANY((SELECT ...)) spelling.
+    const operandStart = this.#index;
+    let wrapped = 0;
+    while (this.#punctuation("(")) wrapped += 1;
+    if (!this.#isKeyword("SELECT")) {
+      this.#index = operandStart;
+      const array = this.#arrayOperand();
+      this.#expectPunctuation(")");
+      return quantifiedArrayCondition(operator, all, left, array);
+    }
+    const block = this.#selectBlock("(quantified subquery)");
+    while (wrapped > 0) {
+      this.#expectPunctuation(")");
+      wrapped -= 1;
+    }
+    this.#expectPunctuation(")");
+    return {
+      kind: "condition",
+      operator: `${operator} ${all ? "ALL" : "ANY"}`,
+      left,
+      right: { kind: "subquery", block },
+    };
   }
 
   /**
@@ -15252,7 +15325,12 @@ class Parser {
   }
 
   #additive(minimumPrecedence = 0): Expression {
-    let left = this.#primary();
+    return this.#operators(this.#primary(), minimumPrecedence);
+  }
+
+  /** `first` and the operators above the comparisons that follow it. */
+  #operators(first: Expression, minimumPrecedence: number): Expression {
+    let left = first;
     for (;;) {
       // COLLATE binds below prefix minus (PostgreSQL's Table 4.2): the operand of `-` (read at
       // 30, next/ only) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
@@ -15286,6 +15364,11 @@ class Parser {
       // left-to-right to whole arithmetic terms: `'a' || d ->> 'k'` is `('a' || d) ->> 'k'`.
       const regexOperator =
         operator === "~" || operator === "~*" || operator === "!~" || operator === "!~*";
+      // An operator like any other in PostgreSQL's grammar, tighter than the word LIKE.
+      const likeOperator =
+        recordDeclaredTypes && opToken.kind === "operator"
+          ? LIKE_OPERATORS.get(operator)
+          : undefined;
       const precedence =
         operator === "::"
           ? 30
@@ -15299,6 +15382,7 @@ class Parser {
                     operator === "->" ||
                     operator === "->>" ||
                     regexOperator ||
+                    likeOperator !== undefined ||
                     jsonOperator !== undefined
                   ? 5
                   : -1;
@@ -15309,6 +15393,11 @@ class Parser {
         // 2 ^ 3 ^ 2 is (2 ^ 3) ^ 2.
         const exponent = this.#additive(precedence + 1);
         left = { kind: "call", name: "POWER", arguments: [left, exponent] };
+        continue;
+      }
+      if (likeOperator !== undefined) {
+        const right = this.#additive(precedence + 1);
+        left = { kind: "condition", operator: likeOperator, left, right };
         continue;
       }
       if (regexOperator) {
