@@ -1,0 +1,303 @@
+/**
+ * Pages read in index order.
+ *
+ *     SELECT * FROM messages WHERE chat = 7 ORDER BY at DESC, id LIMIT 50
+ *
+ * With an index on `(chat, at)`, or on `at`, the page's rows lie at one end of an index range. The
+ * plan stays a top-N sort over the table's source; where its order is an index's, the source is
+ * told so (`OrderedPage`, ir.ts). It may then read just that end (exec/ordered-page.ts), and
+ * otherwise reads every row as before. Which one is cheaper is known only while running: it
+ * depends on how many rows the other conditions refuse.
+ *
+ * ## Which index
+ * Its leading columns are held equal by the conditions, and the ones after them are the sort's
+ * keys in order. The sort may have more keys: rows that tie on the index's are all read, and the
+ * sort orders them. Range conditions on the first sort key bound the read, which is what makes
+ * keyset paging (`(at, id) < ($1, $2)`) cost the same on every page.
+ *
+ * `max(at)` and `min(at)` are the first row of such an order, and read as one.
+ *
+ * Indexes hold no row with a NULL in one of their columns. Such a row must be ruled out by the
+ * conditions, or sort last by the first key.
+ */
+import type { IndexDef, TableDef } from "../access/catalog.js";
+import { ftsExpression } from "../ir/fts-expression.js";
+import { jsonExpression } from "../ir/json-expression.js";
+import type { IndexBound, OrderedPage, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import { BATCH_ROWS } from "../vector/vector.js";
+import { byteCollation, factsOf, type Facts, type KeyBound } from "./access-path.js";
+import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
+import type { Typed } from "./coerce.js";
+import { column, columnsIn, mapColumns, type PlanBuilder } from "./plan.js";
+import { conjunctsOf, identity, mapInputs } from "./tree.js";
+
+/** What a page is of: a top-N sort, or as much of one. */
+type Order = Pick<Extract<Rel, { op: "sort" }>, "input" | "keys" | "limit" | "offset" | "withTies">;
+type Source = Extract<Rel, { op: "scan" | "indexRange" }>;
+
+const BOOL = { kind: "bool" } as const;
+
+/** What a page reads: `source`'s rows that satisfy `conditions`, by `keys`, both over its columns. */
+interface Shape {
+  readonly source: Source;
+  /** The sort's keys up to the first one that is no column of `source`. */
+  readonly keys: ReadonlyArray<SortKey & { readonly position: number }>;
+  readonly conditions: readonly ScalarExpr[];
+}
+
+function shapeOf(sort: Order): Shape | null {
+  let keys: Array<SortKey & { position: number }> = [];
+  for (const key of sort.keys) {
+    if (key.expr.op !== "column") break;
+    keys.push({ ...key, position: key.expr.index });
+  }
+  let node = sort.input;
+  for (; node.op === "project"; node = node.input) {
+    const { exprs } = node;
+    const below: typeof keys = [];
+    for (const key of keys) {
+      const expr = exprs[key.position];
+      if (expr?.op !== "column") break;
+      below.push({ ...key, position: expr.index });
+    }
+    keys = below;
+  }
+  const conditions = node.op === "filter" ? [...conjunctsOf(node.predicate)] : [];
+  if (node.op === "filter") node = node.input;
+  if (keys.length === 0 || (node.op !== "scan" && node.op !== "indexRange")) return null;
+  if (node.op === "scan") {
+    if (node.runtimeFilters.length > 0) return null;
+    for (const condition of conjunctsOf(node.filter)) conditions.push(condition);
+  }
+  return { source: node, keys, conditions };
+}
+
+/** The conditions `range`'s bounds stand for, over its columns; null when they are not a column's. */
+function rangeConditions(
+  range: Extract<Rel, { op: "indexRange" }>,
+  table: TableDef,
+): readonly ScalarExpr[] | null {
+  const index = table.indexes.find(({ id }) => id === range.indexId);
+  const lower = range.lower?.keys ?? [];
+  const upper = range.upper?.keys ?? [];
+  const conditions: ScalarExpr[] = [];
+  const compare = (at: number, cmp: "=" | "<" | "<=" | ">" | ">=", key: ScalarExpr): boolean => {
+    const position = range.columns.indexOf(index?.columnIds[at] ?? -1);
+    const type = range.output[position]?.type;
+    if (type === undefined) return false;
+    const left = column(position, type);
+    conditions.push({ op: "compare", cmp, left, right: key, collation: null, type: BOOL });
+    return true;
+  };
+  let equal = 0;
+  for (; equal < Math.min(lower.length, upper.length); equal++) {
+    const [low, high] = [lower[equal], upper[equal]];
+    if (low === undefined || high === undefined || identity(low) !== identity(high)) break;
+    if (!compare(equal, "=", low)) return null;
+  }
+  // Both ends exclude the key they share: the range is empty, not a set of equal rows.
+  if (equal === lower.length && range.lower?.inclusive === false) return null;
+  if (equal === upper.length && range.upper?.inclusive === false) return null;
+  for (const [keys, cmp, inclusive] of [
+    [lower, ">", range.lower?.inclusive],
+    [upper, "<", range.upper?.inclusive],
+  ] as const) {
+    if (keys.length > equal + 1) return null;
+    const key = keys[equal];
+    if (key !== undefined && !compare(equal, inclusive === true ? `${cmp}=` : cmp, key))
+      return null;
+  }
+  return conditions;
+}
+
+type Choice = Pick<
+  OrderedPage,
+  "indexId" | "lower" | "upper" | "descending" | "width" | "whole"
+> & {
+  /** Conditions the bounds already are. */
+  readonly used: ReadonlySet<number>;
+  /** Columns held equal, columns sorted by, and bounds: more is a shorter read. */
+  readonly rank: readonly [number, number, number];
+};
+
+/** How `index` gives the order of `keys`, or null. */
+function choiceOf(
+  index: IndexDef,
+  table: TableDef,
+  source: Source,
+  keys: Shape["keys"],
+  facts: Facts,
+): Choice | null {
+  if (index.kind !== "ordered" || index.invalid === true) return null;
+  const positions = index.columnIds.map((id) => source.columns.indexOf(id));
+  const prefix: ScalarExpr[] = [];
+  const used = new Set<number>();
+  for (const position of positions) {
+    const equal = facts.equal.get(position);
+    if (equal === undefined) break;
+    prefix.push(equal.key);
+    used.add(equal.conjunct);
+  }
+  // A key held equal is the same in every row.
+  const order = keys.filter(({ position }) => !facts.equal.has(position));
+  const [first] = order;
+  if (first === undefined) return null;
+  let follows = 0;
+  for (const key of order) {
+    if (
+      positions[prefix.length + follows] !== key.position ||
+      key.direction !== first.direction ||
+      !byteCollation(key.collation)
+    )
+      break;
+    follows++;
+  }
+  if (follows === 0) return null;
+  const mayLack = index.columnIds.filter((id, at) => {
+    const position = positions[at] ?? -1;
+    return (
+      table.columns.find((candidate) => candidate.id === id)?.nullable !== false &&
+      !facts.nonNull.has(position) &&
+      !facts.equal.has(position)
+    );
+  });
+  const whole = mayLack.length === 0;
+  if (
+    !whole &&
+    (first.nulls !== "last" || mayLack.some((id) => id !== index.columnIds[prefix.length]))
+  )
+    return null;
+  const bound = (range: KeyBound | undefined): IndexBound | null => {
+    if (range?.conjunct != null) used.add(range.conjunct);
+    return prefix.length === 0 && range === undefined
+      ? null
+      : {
+          keys: range === undefined ? prefix : [...prefix, range.key],
+          inclusive: range?.inclusive ?? true,
+        };
+  };
+  const low = facts.lower.get(first.position);
+  const high = facts.upper.get(first.position);
+  return {
+    indexId: index.id,
+    lower: bound(low),
+    upper: bound(high),
+    descending: first.direction === "desc",
+    width: prefix.length + follows,
+    whole,
+    used,
+    rank: [prefix.length, follows, Number(low !== undefined) + Number(high !== undefined)],
+  };
+}
+
+function better(a: Choice, b: Choice | null): boolean {
+  if (b === null) return true;
+  for (const [at, value] of a.rank.entries()) {
+    const other = b.rank[at] ?? 0;
+    if (value !== other) return value > other;
+  }
+  return false;
+}
+
+/** `sort`'s source told of the index that has its order, or null. */
+function pageOf(sort: Order, builder: PlanBuilder): { source: Source; page: OrderedPage } | null {
+  const { limit, offset } = sort;
+  if (limit === null || sort.withTies || (limit.kind === "const" && limit.value > BATCH_ROWS))
+    return null;
+  const shape = shapeOf(sort);
+  if (shape === null) return null;
+  const { source, keys } = shape;
+  const table = builder.catalog.table(source.tableId);
+  if (table === undefined || source.columns.some((id) => id < 0)) return null;
+  const bounds = source.op === "indexRange" ? rangeConditions(source, table) : [];
+  if (bounds === null) return null;
+  const conditions = [...bounds, ...shape.conditions];
+  if (!conditions.every(scanTests)) return null;
+  const facts = factsOf(conditions.map((expr): Typed => ({ expr, nullable: true, big: false })));
+  let best: Choice | null = null;
+  for (const index of table.indexes) {
+    const choice = choiceOf(index, table, source, keys, facts);
+    if (choice === null || !better(choice, best)) continue;
+    // A source that reads an index range is cheap already: only a page of that range can beat it.
+    if (bounds.every((_, at) => choice.used.has(at))) best = choice;
+  }
+  if (best === null) return null;
+  const { used, indexId, lower, upper, descending, width, whole } = best;
+  const rest = conditions.filter((_, at) => !used.has(at));
+  const read = [...new Set(rest.flatMap((expr) => [...columnsIn(expr)]))];
+  const over = rest.map((expr) => mapColumns(expr, (index) => read.indexOf(index)));
+  const [only] = over;
+  return {
+    source,
+    page: {
+      id: builder.id(),
+      limit,
+      offset,
+      indexId,
+      lower,
+      upper,
+      descending,
+      width,
+      whole,
+      residual:
+        only === undefined
+          ? null
+          : over.length === 1
+            ? only
+            : { op: "and", args: over, type: BOOL },
+      columns: read.map((position) => source.columns[position] ?? -1),
+    },
+  };
+}
+
+const NO_SLOTS: ReadonlySet<number> = new Set();
+/**
+ * Whether a scan can test `condition`. Full-text conditions, and those that build text or JSON of
+ * any size, need an operator of their own.
+ */
+const scanTests = (condition: ScalarExpr) =>
+  isPureNonVolatileExpr(condition, NO_SLOTS) &&
+  !ftsExpression(condition) &&
+  !jsonExpression(condition);
+
+/** `max(x)` as the first row by `x` descending (`min`: ascending), of the rows that have one. */
+function extremeOf(node: Extract<Rel, { op: "aggregate" }>): Order | null {
+  const [first] = node.aggregates;
+  const arg = first?.args[0];
+  if (
+    node.groupBy.length > 0 ||
+    node.groupingSets !== null ||
+    first === undefined ||
+    (first.fn !== "min" && first.fn !== "max") ||
+    arg?.op !== "column" ||
+    !node.aggregates.every(
+      (call) =>
+        call.fn === first.fn &&
+        call.filter === null &&
+        call.args[0]?.op === "column" &&
+        call.args[0].index === arg.index,
+    )
+  )
+    return null;
+  const direction = first.fn === "min" ? "asc" : "desc";
+  return {
+    input: node.input,
+    keys: [{ expr: arg, direction, nulls: "last", collation: null }],
+    limit: { kind: "const", value: 1 },
+    offset: null,
+    withTies: false,
+  };
+}
+
+/** `rel` with the sources marked whose rows one page of an index holds. */
+export function orderedPages(rel: Rel, builder: PlanBuilder): Rel {
+  // These run a part again for new parameter values (`QueryRuntime.bounds` is read once).
+  if (rel.op === "recursive" || rel.op === "apply")
+    return mapInputs(rel, (input, at) => (at === 0 ? orderedPages(input, builder) : input));
+  const order = rel.op === "sort" ? rel : rel.op === "aggregate" ? extremeOf(rel) : null;
+  const found = order === null ? null : pageOf(order, builder);
+  if (found === null) return mapInputs(rel, (input) => orderedPages(input, builder));
+  const { source, page } = found;
+  const mark = (node: Rel): Rel => (node === source ? { ...source, page } : mapInputs(node, mark));
+  return mark(rel);
+}

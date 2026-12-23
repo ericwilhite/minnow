@@ -39,7 +39,14 @@ import {
 import type { Typed } from "./coerce.js";
 import { evalActiveScalarConst } from "./const-eval.js";
 import { columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
-import { mapInputs, operandsOf, rowExpressions, sameColumn } from "./tree.js";
+import {
+  conjunctsOf,
+  identity,
+  mapInputs,
+  operandsOf,
+  rowExpressions,
+  sameColumn,
+} from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type ScanRel = Extract<Rel, { op: "scan" }>;
@@ -48,26 +55,10 @@ type Comparison = Extract<ScalarExpr, { op: "compare" }>["cmp"];
 const LEAVES = { column: true, literal: true, param: true };
 const BOOL: PhysicalType = { kind: "bool" };
 
-function conjunctsOf(expr: ScalarExpr | null): readonly ScalarExpr[] {
-  if (expr === null) return [];
-  return expr.op === "and" ? expr.args.flatMap(conjunctsOf) : [expr];
-}
-
 function conjunction(conjuncts: readonly ScalarExpr[]): ScalarExpr | null {
   const [first] = conjuncts;
   if (first === undefined) return null;
   return conjuncts.length === 1 ? first : { op: "and", args: conjuncts, type: BOOL };
-}
-
-/** Structural identity (literals by value). */
-function identity(expr: ScalarExpr): string {
-  return JSON.stringify(expr, (_key, value: unknown) =>
-    typeof value === "bigint"
-      ? `${value.toString()}n`
-      : typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))
-        ? `#${Object.is(value, -0) ? "-0" : String(value)}`
-        : value,
-  );
 }
 
 /** `existing` and the conditions of `added` it does not already have. */

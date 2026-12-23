@@ -95,7 +95,15 @@ import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
 import { columnsRead } from "../ir/columns-read.js";
-import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type {
+  Bound,
+  IndexBound,
+  OrderedPage,
+  PhysicalPlan,
+  Rel,
+  ScalarExpr,
+  SortKey,
+} from "../ir/ir.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
@@ -232,6 +240,7 @@ import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
 import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
+import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
@@ -2482,6 +2491,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               : indexFetchTarget(runtime.sizingBytes),
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
+            rel.op === "indexRange" && rel.page !== undefined
+              ? (table) => pageLocators(runtime, rel, table)
+              : undefined,
           );
         };
       }
@@ -2920,7 +2932,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             BATCH_ROWS,
             (context, grant, retire) => ({ context, grant, retire }),
             ({ context, grant, retire }) =>
-              then(runtime.table(rel.tableId, grant), (table) => {
+              then(pagedTable(runtime, rel, runtime.table(rel.tableId, grant)), (table) => {
                 const terminalFull =
                   terminal &&
                   rel.columns.length === table.columns.length &&
@@ -7386,6 +7398,20 @@ function joinKeySlots(root: Rel): ReadonlySet<number> {
   return out;
 }
 
+function visitPage(
+  page: OrderedPage | undefined,
+  onExpr: (expr: ScalarExpr) => boolean,
+  onSlot?: (slot: number) => void,
+): boolean {
+  if (page === undefined) return false;
+  if (page.limit.kind === "param") onSlot?.(page.limit.slot);
+  if (page.offset?.kind === "param") onSlot?.(page.offset.slot);
+  return (
+    [...(page.lower?.keys ?? []), ...(page.upper?.keys ?? [])].some(onExpr) ||
+    (page.residual !== null && onExpr(page.residual))
+  );
+}
+
 function visitRel(
   node: Rel,
   onExpr: (expr: ScalarExpr) => boolean,
@@ -7398,11 +7424,15 @@ function visitRel(
     list?.some(onExpr) === true;
   switch (node.op) {
     case "scan":
-      return check(node.filter);
+      return check(node.filter) || visitPage(node.page, onExpr, onSlot);
     case "keyLookup":
       return node.keys.some((t) => checkAll(t)) || check(node.arrayKeys);
     case "indexRange":
-      return checkAll(node.lower?.keys) || checkAll(node.upper?.keys);
+      return (
+        checkAll(node.lower?.keys) ||
+        checkAll(node.upper?.keys) ||
+        visitPage(node.page, onExpr, onSlot)
+      );
     case "filter":
       return check(node.predicate) || visitRel(node.input, onExpr, onSlot, includeExtras);
     case "project":
@@ -7555,9 +7585,26 @@ function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
   const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
   const mapR = (rel: Rel) => remapRelParamSlots(rel, slotMap);
+  const mapPage = ({ page }: { readonly page?: OrderedPage }): { page?: OrderedPage } => {
+    if (page === undefined) return {};
+    const end = (bound: IndexBound | null) =>
+      bound === null ? null : { ...bound, keys: bound.keys.map(mapE) };
+    return {
+      page: {
+        ...page,
+        limit: remapBoundSlot(page.limit, slotMap) ?? page.limit,
+        offset: remapBoundSlot(page.offset, slotMap),
+        lower: end(page.lower),
+        upper: end(page.upper),
+        residual: page.residual === null ? null : mapE(page.residual),
+      },
+    };
+  };
   switch (node.op) {
     case "scan":
-      return node.filter === null ? node : { ...node, filter: mapE(node.filter) };
+      return node.filter === null && node.page === undefined
+        ? node
+        : { ...node, filter: node.filter === null ? null : mapE(node.filter), ...mapPage(node) };
     case "keyLookup":
       return {
         ...node,
@@ -7569,6 +7616,7 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         ...node,
         lower: node.lower === null ? null : { ...node.lower, keys: node.lower.keys.map(mapE) },
         upper: node.upper === null ? null : { ...node.upper, keys: node.upper.keys.map(mapE) },
+        ...mapPage(node),
       };
     case "filter":
       return { ...node, predicate: mapE(node.predicate), input: mapR(node.input) };

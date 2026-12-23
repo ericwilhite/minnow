@@ -126,6 +126,37 @@ export type Bound =
   | { readonly kind: "const"; readonly value: number }
   | { readonly kind: "param"; readonly slot: number };
 
+/** Rows of an ordered index between two bounds, on the leading `keys` of its columns. */
+export interface IndexBound {
+  readonly keys: readonly ScalarExpr[];
+  readonly inclusive: boolean;
+}
+
+/**
+ * The one consumer of a table's rows is a top-N whose order an index has (lower/ordered-page.ts).
+ * The source may read the rows at that end of the index and leave out any row that is not among
+ * the sort's first `offset + limit`, however ties are broken; or ignore this and read every row.
+ *
+ * It names catalog columns, not the source's output, so rewrites of the source keep it as it is.
+ */
+export interface OrderedPage {
+  /** Names the bounds (`QueryRuntime.bounds`). */
+  readonly id: number;
+  readonly limit: Bound;
+  readonly offset: Bound | null;
+  readonly indexId: number;
+  readonly lower: IndexBound | null;
+  readonly upper: IndexBound | null;
+  readonly descending: boolean;
+  /** Leading index columns that decide a row's place: those held equal, then the sort's. */
+  readonly width: number;
+  /** The index holds every row between the bounds. Else those it lacks sort after all it holds. */
+  readonly whole: boolean;
+  /** What a row between the bounds must also satisfy, over `columns` (catalog ids). */
+  readonly residual: ScalarExpr | null;
+  readonly columns: readonly number[];
+}
+
 export interface SortKey {
   readonly expr: ScalarExpr;
   readonly direction: "asc" | "desc";
@@ -255,6 +286,7 @@ export type Rel =
        * later `fetch` can read the columns this scan deferred.
        */
       readonly emitLocator: boolean;
+      readonly page?: OrderedPage;
     })
   /**
    * Late materialization (vector/locator.ts): appends `columns` of `tableId`, read through the
@@ -315,11 +347,12 @@ export type Rel =
       readonly op: "indexRange";
       readonly tableId: number;
       readonly indexId: number;
-      readonly lower: { readonly keys: readonly ScalarExpr[]; readonly inclusive: boolean } | null;
-      readonly upper: { readonly keys: readonly ScalarExpr[]; readonly inclusive: boolean } | null;
+      readonly lower: IndexBound | null;
+      readonly upper: IndexBound | null;
       readonly descending: boolean;
       readonly columns: readonly number[];
       readonly emitLocator: boolean;
+      readonly page?: OrderedPage;
     })
   /**
    * The rows of a client batch write, supplied with the execution rather than read from storage

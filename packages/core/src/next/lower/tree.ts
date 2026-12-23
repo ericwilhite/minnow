@@ -105,3 +105,20 @@ export function operandsOf(expr: ScalarExpr): readonly ScalarExpr[] {
       return [expr.arg, expr.pattern];
   }
 }
+
+/** What `expr` requires, condition by condition. */
+export function conjunctsOf(expr: ScalarExpr | null): readonly ScalarExpr[] {
+  if (expr === null) return [];
+  return expr.op === "and" ? expr.args.flatMap(conjunctsOf) : [expr];
+}
+
+/** Structural identity (literals by value). */
+export function identity(expr: ScalarExpr): string {
+  return JSON.stringify(expr, (_key, value: unknown) =>
+    typeof value === "bigint"
+      ? `${value.toString()}n`
+      : typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))
+        ? `#${Object.is(value, -0) ? "-0" : String(value)}`
+        : value,
+  );
+}

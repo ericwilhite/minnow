@@ -165,6 +165,11 @@ for the semver and stored-format compatibility policy.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
+- **Pages by index (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order now reads the
+  page's rows from the end of the index instead of the whole table. With an index on `(chat_id, sent_at)`,
+  the newest 50 messages of a chat take about 3 ms in a table of a million rows, from 50 to 70 ms
+  before. Every page costs the same with keyset paging, `(sent_at, id) < ($1, $2)`. `max(sent_at)` and
+  `min(sent_at)` read one row. Rows that tie keep the order they had.
 - **Reading part of a table by index (`@minnowdb/core`).** A query that reads many rows through a
   secondary index reads each stored page once instead of once per row.
 - **Snapshot import writes in larger units (`@minnowdb/core`).** An import used to write separate row

@@ -1,0 +1,281 @@
+/**
+ * Pages read in index order (lower/ordered-page.ts, exec/ordered-page.ts).
+ *
+ * Two laws, on generated tables and queries. PostgreSQL's rows, where the order names every row
+ * apart. And the same statement with the index route closed, where it does not: a page has the
+ * rows and the order of ties of the scan it replaces, so paging by OFFSET never repeats or skips a
+ * row because two of its queries took different routes.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { createReach, ORDERED_PAGE_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { observeOrderedPages } from "../exec/ordered-page.js";
+import { oracleRows } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
+
+let pg: PGlite;
+let core: StorageCore;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+  await pg.exec("SET TIME ZONE 'UTC'");
+}, 60_000);
+afterEach(async () => {
+  observeOrderedPages(null);
+  await core.close();
+});
+afterAll(async () => {
+  await pg.close();
+});
+
+async function both(sql: string): Promise<void> {
+  await pg.exec(sql);
+  await core.execute(sql);
+}
+
+interface Page {
+  readonly rows: Array<Record<string, unknown>>;
+  /** Rows the index gave; null when it gave up; undefined when it was not asked. */
+  readonly found: number | null | undefined;
+  readonly tested: number;
+}
+
+/** `sql` with a page allowed to cost `budget` rows of a scan. */
+async function paged(sql: string, budget: number, parameters: readonly number[] = []) {
+  const page = { found: undefined as number | null | undefined, tested: 0 };
+  observeOrderedPages({
+    budget: () => budget,
+    done: (found, tested) => {
+      page.found = found;
+      page.tested += tested;
+    },
+    // It falls back to the scan, which would hide what went wrong.
+    failed: (error) => {
+      failure = error;
+    },
+  });
+  let failure: unknown;
+  try {
+    const result = await core.execute(sql, parameters);
+    expect(failure, sql).toBeUndefined();
+    if (!("batches" in result)) throw new Error("Expected rows");
+    return { rows: oracleRows(result), ...page } satisfies Page;
+  } finally {
+    observeOrderedPages(null);
+  }
+}
+
+const text = (rows: ReadonlyArray<Record<string, unknown>>) =>
+  rows.map((row) =>
+    Object.values(row).map((v) => (v === null ? null : String(v as number | string))),
+  );
+
+const day = (n: number) => new Date(Date.UTC(2024, 0, 1 + n)).toISOString();
+const nullable = (value: fc.Arbitrary<string>) =>
+  fc.oneof({ weight: 9, arbitrary: value }, { weight: 1, arbitrary: fc.constant("NULL") });
+
+/** Columns to order by: few values each, so that pages end among ties. */
+const COLUMNS = [
+  { name: "i", type: "INT NOT NULL", value: fc.integer({ min: -30, max: 30 }).map(String) },
+  { name: "n", type: "INT", value: nullable(fc.integer({ min: 0, max: 40 }).map(String)) },
+  {
+    name: "b",
+    type: "BIGINT NOT NULL",
+    value: fc.integer({ min: -20, max: 20 }).map((n) => String(9007199254740991n * BigInt(n))),
+  },
+  {
+    name: "f",
+    type: "DOUBLE PRECISION NOT NULL",
+    value: fc.oneof(
+      { weight: 9, arbitrary: fc.integer({ min: -20, max: 20 }).map((n) => String(n / 4)) },
+      { weight: 1, arbitrary: fc.constantFrom("'NaN'", "'Infinity'", "'-Infinity'") },
+    ),
+  },
+  {
+    name: "d",
+    type: "NUMERIC",
+    value: nullable(fc.integer({ min: -30, max: 30 }).map((n) => `${String(n)}.25`)),
+  },
+  {
+    name: "t",
+    type: "TIMESTAMPTZ NOT NULL",
+    value: fc.integer({ min: 0, max: 60 }).map((n) => `'${day(n)}'`),
+  },
+  {
+    name: "s",
+    type: "TEXT",
+    value: nullable(fc.stringMatching(/^[a-c]{0,3}$/).map((s) => `'${s}'`)),
+  },
+] as const;
+
+const names = COLUMNS.map(({ name }) => name);
+
+async function load(rows: number, seed: number, stored: boolean): Promise<void> {
+  await pg.exec("DROP TABLE IF EXISTS r; DROP TABLE IF EXISTS g");
+  await both(
+    `CREATE TABLE r (id INT PRIMARY KEY, k INT NOT NULL, ${COLUMNS.map(({ name, type }) => `${name} ${type}`).join(", ")})`,
+  );
+  await both("CREATE TABLE g (id INT PRIMARY KEY, label TEXT NOT NULL)");
+  await both("INSERT INTO g VALUES (0, 'zero'), (1, 'one'), (2, 'two')");
+  const row = fc.tuple(
+    fc.integer({ min: 0, max: 3 }).map(String),
+    ...COLUMNS.map(({ value }) => value),
+  );
+  const values = fc
+    .sample(row, { seed, numRuns: rows })
+    .map((cells, at) => `(${[String(((at * 7919) % rows) + 1), ...cells].join(", ")})`);
+  const part = Math.ceil(rows / 3);
+  // Rows stored in groups, others only in memory, some replaced or gone.
+  await both(`INSERT INTO r VALUES ${values.slice(0, part).join(", ")}`);
+  // One only has an index with a column more than the order.
+  for (const name of names)
+    await both(`CREATE INDEX r_${name} ON r (${name === "t" ? "t, k" : name})`);
+  await both(`INSERT INTO r VALUES ${values.slice(part, 2 * part).join(", ")}`);
+  if (stored) await core.harness.path.recycleLog();
+  for (const name of names) await both(`CREATE INDEX r_k_${name} ON r (k, ${name})`);
+  await both("CREATE INDEX r_i_t ON r (i, t)");
+  await both(`INSERT INTO r VALUES ${values.slice(2 * part).join(", ")}`);
+  await both("DELETE FROM r WHERE id % 11 = 3");
+  await both("UPDATE r SET i = -i, t = t + INTERVAL '1 day', n = NULL WHERE id % 13 = 5");
+}
+
+/** Where the rows are: in memory, in stored groups. */
+function kinds(): string[] {
+  const pin = core.harness.path.pin();
+  try {
+    const id = pin.catalog.tables.find(({ name }) => name === "r")?.id ?? -1;
+    const table = pin.table(id, { budget: { allocate: () => true, free: () => undefined } });
+    return [...new Set(Array.from(table.segments, ({ kind }) => kind))].sort();
+  } finally {
+    pin.release();
+  }
+}
+
+const statement = fc.record({
+  column: fc.nat({ max: COLUMNS.length - 1 }),
+  descending: fc.boolean(),
+  nulls: fc.constantFrom("", "", " NULLS FIRST", " NULLS LAST"),
+  then: fc.constantFrom("id", "id", "other way", "t, id", "t other way", "nothing", "expression"),
+  range: fc.constantFrom("", "", "<", ">=", "both", "row", "or", "null", "subquery"),
+  at: fc.nat(),
+  equal: fc.boolean(),
+  filter: fc.constantFrom("", "", "most", "few", "none", "not null", "subquery", "text", "json"),
+  limit: fc.integer({ min: 1, max: 40 }),
+  offset: fc.constantFrom(0, 0, 3, 60),
+  shape: fc.constantFrom("rows", "rows", "left join", "scalar", "extreme", "counted", "parameters"),
+  budget: fc.constantFrom(Infinity, Infinity, 4000),
+});
+
+it.each(
+  seedsFor("next-ordered-page", [0x0b01, 0x0b02]).flatMap((seed) => [
+    { seed, stored: false },
+    { seed, stored: true },
+  ]),
+)(
+  "reads the scan's page, and PostgreSQL's (seed $seed, stored rows: $stored)",
+  async ({ seed, stored }) => {
+    const reach = createReach<string>("ordered pages", ORDERED_PAGE_REACH);
+    core = await new StorageCore().open();
+    await load(900, seed, stored);
+    expect(kinds()).toEqual(stored ? ["group", "memory"] : ["memory"]);
+    await fc.assert(
+      fc.asyncProperty(statement, async (q) => {
+        reach.beginHistory();
+        const { name, value } = COLUMNS[q.column] ?? COLUMNS[0];
+        const literals = fc
+          .sample(value, { seed: q.at, numRuns: 24 })
+          .filter((literal) => literal !== "NULL");
+        const [low = "0", high = "0"] = literals;
+        const way = q.descending ? "DESC" : "ASC";
+        const [before, past] = q.descending ? ["<", ">"] : [">", "<"];
+        const where: string[] = [];
+        if (q.equal) where.push(q.shape === "parameters" ? "k = $1" : "k = 2");
+        if (q.range === "<" || q.range === ">=") where.push(`${name} ${q.range} ${low}`);
+        if (q.range === "both") where.push(`${name} BETWEEN ${low} AND ${high}`);
+        if (q.range === "row") where.push(`(${name}, id) ${before} (${low}, 450)`);
+        if (q.range === "or")
+          where.push(`(${name} ${before} ${low} OR (${name} = ${low} AND id ${before} 450))`);
+        if (q.range === "null") where.push(`${name} ${past} NULL`);
+        if (q.range === "subquery")
+          where.push(
+            `${name} ${before} (SELECT ${name} FROM r WHERE id = ${String((q.at % 40) + 1)})`,
+          );
+        if (q.filter === "subquery") where.push("id > (SELECT count(*) FROM g)");
+        if (q.filter === "text") where.push("upper(s) LIKE 'A%' AND s IN ('a', 'ab', 'abc')");
+        if (q.filter === "json") where.push("jsonb_build_object('k', k) ->> 'k' <> '1'");
+        if (q.filter === "most") where.push("id % 7 <> 3");
+        if (q.filter === "few") where.push("id % 37 = 5");
+        if (q.filter === "none") where.push("id < 0");
+        if (q.filter === "not null") where.push(`${name} IS NOT NULL`);
+        const then =
+          q.then === "id"
+            ? `, id ${way}`
+            : q.then === "other way"
+              ? `, id ${q.descending ? "ASC" : "DESC"}`
+              : q.then === "t other way"
+                ? `, t ${q.descending ? "ASC" : "DESC"}, id`
+                : q.then === "t, id"
+                  ? `, t ${way}, id`
+                  : q.then === "expression"
+                    ? ", k * 7 % 3, id"
+                    : "";
+        const from = `FROM r${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}`;
+        const order = `ORDER BY ${name} ${way}${q.nulls}${then}`;
+        const parameters = q.shape === "parameters" ? [2, q.limit, q.offset] : [];
+        const slots = q.equal ? ["$2", "$3"] : ["$1", "$2"];
+        const cut =
+          q.shape === "parameters"
+            ? `LIMIT ${slots[0] ?? ""} OFFSET ${slots[1] ?? ""}`
+            : `LIMIT ${String(q.limit)}${q.offset === 0 ? "" : ` OFFSET ${String(q.offset)}`}`;
+        const sql =
+          q.shape === "left join"
+            ? `SELECT r.id, r.${name}::text AS v, g.label FROM (SELECT * ${from}) r LEFT JOIN g ON g.id = r.k ${order.replaceAll(/\b(id|t|k)\b/g, "r.$1")} ${cut}`
+            : q.shape === "scalar"
+              ? `SELECT id, (SELECT ${name}::text ${from} ${order} LIMIT 1) AS v FROM g ORDER BY id`
+              : q.shape === "extreme"
+                ? `SELECT ${q.descending ? "max" : "min"}(${name})::text AS v ${from}`
+                : q.shape === "counted"
+                  ? `SELECT count(*) AS n, sum(id) AS ids FROM (SELECT id ${from} ${order} ${cut}) q`
+                  : `SELECT id, ${name}::text AS v, k * 2 AS twice, t::text AS u ${from} ${order} ${cut}`;
+        const bound = q.equal ? parameters : parameters.slice(1);
+        const page = await paged(sql, q.budget, bound);
+        const scan = await paged(sql, 0, bound);
+        expect(scan.found).toBeUndefined();
+        expect(text(page.rows), sql).toEqual(text(scan.rows));
+        const total = q.then !== "nothing" || q.shape === "scalar" || q.shape === "extreme";
+        const expected = (await pg.query<Record<string, unknown>>(sql, bound)).rows;
+        if (total) expect(text(page.rows), sql).toEqual(text(expected));
+
+        if (page.found === undefined) {
+          if (q.filter === "json") reach.reach("a condition with an operator of its own");
+          if (q.nulls !== "" || name === "n" || name === "d" || name === "s")
+            reach.reach("nulls the index does not hold come first");
+          return;
+        }
+        if (page.found === null) {
+          reach.reach(q.budget === Infinity ? "rows the index lacks were needed" : "gave up");
+          if (page.tested > 0) reach.reach("gave up after testing rows");
+          return;
+        }
+        reach.reach(q.shape);
+        reach.reach(name);
+        reach.reach(q.descending ? "descending" : "ascending");
+        if (q.range !== "") reach.reach(`bounded: ${q.range}`);
+        if (q.filter !== "") reach.reach(`another condition: ${q.filter}`);
+        if (q.equal) reach.reach("within one value of another column");
+        if (q.offset > 0) reach.reach("offset");
+        const wanted = q.limit + q.offset;
+        if (q.shape === "rows" && page.found > wanted) reach.reach("ties past the page");
+        if (q.shape === "rows" && page.found < wanted) reach.reach("the range ended first");
+        if (q.shape === "rows" && page.found === 0) reach.reach("no rows");
+        if (q.then === "nothing") reach.reach("ties in no order");
+        if (page.tested > 2 * wanted) reach.reach("read on for more rows");
+      }),
+      { seed, numRuns: 450 },
+    );
+    reach.assertReached();
+  },
+  240_000,
+);

@@ -71,6 +71,12 @@ function invalid(message: string): never {
 export function planUsesAnyIndex(rel: Rel, indexIds: ReadonlySet<number>): boolean {
   if (indexIds.size === 0) return false;
   if ((rel.op === "keyLookup" || rel.op === "indexRange") && indexIds.has(rel.indexId)) return true;
+  if (
+    (rel.op === "scan" || rel.op === "indexRange") &&
+    rel.page !== undefined &&
+    indexIds.has(rel.page.indexId)
+  )
+    return true;
   if ("input" in rel && planUsesAnyIndex(rel.input, indexIds)) return true;
   if ("base" in rel && planUsesAnyIndex(rel.base, indexIds)) return true;
   if ("step" in rel && planUsesAnyIndex(rel.step, indexIds)) return true;

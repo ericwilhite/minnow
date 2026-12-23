@@ -1089,6 +1089,23 @@ export class QueryRuntime {
     return table instanceof Promise ? table.then(wrap) : wrap(table);
   }
 
+  /** What `heldTable` takes from its grant. */
+  async heldTableBytes(id: number): Promise<number> {
+    if (this.#sourceRecipes?.has(id) === true) return 0;
+    const table = await this.view.table(id, { budget: DENY_ALL });
+    return table.residentRecipeBytes?.() ?? 0;
+  }
+
+  /**
+   * The table with its unpublished rows held in memory until `close`: a read of some of them then
+   * needs no room for pages. Null when there are none, or this query holds them already.
+   */
+  async heldTable(id: number, grant: Grant): Promise<TableReadRecipe | null> {
+    if (this.#sourceRecipes?.has(id) === true) return null;
+    const table = await this.view.table(id, { budget: DENY_ALL });
+    return table.prepareRead?.({ budget: grant }) ?? null;
+  }
+
   sourceBounds(bounds: ReadonlyMap<number, ReadBound>): void {
     this.#readBounds = bounds.size === 0 ? null : new Map(bounds);
     this.#nonRetainingReads = bounds.size === 1 && bounds.values().next().value?.retain === false;
@@ -2050,7 +2067,11 @@ export class QueryRuntime {
   /** Bind an active node's own bounds once, before deciding whether to open its input.
    * PostgreSQL recompute_limits checks OFFSET before LIMIT. Parameter type/range checks
    * precede those sign checks; a child's bounds are never requested when its parent is zero. */
-  bounds(rel: Extract<Rel, { op: "limit" | "sort" }>): {
+  bounds(rel: {
+    readonly id: number;
+    readonly limit: Bound | null;
+    readonly offset: Bound | null;
+  }): {
     readonly limit: number | null;
     readonly offset: number;
   } {

@@ -608,7 +608,8 @@ export function boundSource(
               }
               // One summary of every sized row instead of one hint per step: the same terms, as
               // upper bounds, at a cost independent of the rows. The hints of a published chunk
-              // read its pages to measure each step; those of a retained one read nothing.
+              // read its pages to measure each step; those of a retained one read nothing, and
+              // bound a single chunk a little closer.
               const oneRow = source.batchRows === 1;
               const read =
                 selected === null && (oneRow || prefixRows > 1) && segment.readSummary !== undefined
@@ -619,7 +620,8 @@ export function boundSource(
                       ),
                     )
                   : null;
-              const summary = oneRow || (read?.residentBytes ?? 0) > 0 ? read : null;
+              const summary =
+                oneRow || rows > BATCH_ROWS || (read?.residentBytes ?? 0) > 0 ? read : null;
               if (summary !== null) {
                 totalOutput += Math.min(summary.totalBytes, Math.max(0, target - totalOutput));
                 largestOutput = Math.max(largestOutput, summary.rowBytes);

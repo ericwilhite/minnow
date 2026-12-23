@@ -29,7 +29,7 @@
  * assignments (`SET a = 5`), and literals anywhere but directly after `=`. Statements other than SELECT, WITH, INSERT, UPDATE and
  * DELETE are left alone.
  */
-import type { Rel, ScalarExpr } from "../ir/ir.js";
+import type { OrderedPage, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { LoweredStatement } from "./lowerer.js";
 import { NUL } from "../../engine/minted-names.js";
@@ -517,8 +517,8 @@ export function liftedSlotsAreEquivalent(
       for (const tuple of (node as unknown as Extract<Rel, { op: "keyLookup" }>).keys)
         for (const key of tuple) if (liftedOperand(key)) permit(key);
     }
-    if (node.op === "indexRange") {
-      const range = node as unknown as Extract<Rel, { op: "indexRange" }>;
+    if (node.op === "indexRange" || ("indexId" in node && "width" in node)) {
+      const range = node as unknown as Pick<OrderedPage, "lower" | "upper">;
       // Only the equality prefix, the same key in both bounds: a range bound appears in one
       // bound alone, and its value is costed (it moves the estimate).
       const lower = range.lower?.keys ?? [];

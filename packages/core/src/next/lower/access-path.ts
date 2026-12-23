@@ -46,6 +46,7 @@ import {
   type PlanBuilder,
   type TableRead,
 } from "./plan.js";
+import { conjunctsOf, identity } from "./tree.js";
 
 /** Index ranges are chosen only when they keep at most this fraction of the table's rows. */
 export const INDEX_RANGE_MAX_FRACTION = 0.05;
@@ -204,7 +205,7 @@ function isArrayKey(expr: ScalarExpr): boolean {
   );
 }
 
-interface Bound {
+export interface KeyBound {
   readonly key: ScalarExpr;
   readonly inclusive: boolean;
   /** Index of the consumed conjunct, or null for a derived conservative bound (keep residual). */
@@ -212,13 +213,13 @@ interface Bound {
 }
 
 /** What the conjuncts say about each read position. */
-interface Facts {
+export interface Facts {
   readonly nonNull: Set<number>;
   readonly equal: Map<number, { readonly key: ScalarExpr; readonly conjunct: number }>;
   readonly lists: Map<number, { readonly keys: readonly ScalarExpr[]; readonly conjunct: number }>;
   readonly arrays: Map<number, { readonly array: ScalarExpr; readonly conjunct: number }>;
-  readonly lower: Map<number, Bound>;
-  readonly upper: Map<number, Bound>;
+  readonly lower: Map<number, KeyBound>;
+  readonly upper: Map<number, KeyBound>;
 }
 
 /**
@@ -227,7 +228,7 @@ interface Facts {
  * `checkComparable`, exec/kernels/compile.ts IN): a predicate under any other collation stays
  * in place, so the index never consumes it and the executor reports its typed refusal.
  */
-function byteCollation(collation: string | null): boolean {
+export function byteCollation(collation: string | null): boolean {
   return collation === null || collation === "C" || collation === "default";
 }
 
@@ -568,7 +569,74 @@ function calendarEqualityBounds(
   return null;
 }
 
-function factsOf(conjuncts: readonly Typed[]): Facts {
+type Comparison = Extract<ScalarExpr, { op: "compare" }>["cmp"];
+const FLIPPED = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "<>": "<>" } as const;
+
+/** `expr` as `column cmp key`, when an index of the column orders by that comparison. */
+function keyComparison(
+  expr: ScalarExpr,
+): { readonly position: number; readonly cmp: Comparison; readonly key: ScalarExpr } | null {
+  if (expr.op !== "compare") return null;
+  const [column, key, cmp] =
+    expr.left.op === "column" && isKey(expr.right)
+      ? [expr.left, expr.right, expr.cmp]
+      : expr.right.op === "column" && isKey(expr.left)
+        ? [expr.right, expr.left, FLIPPED[expr.cmp]]
+        : [null, null, null];
+  // Byte equality and order are index equality and order only under a byte collation (C8).
+  if (column === null || !sameBaseKind(column, key) || !byteCollation(expr.collation)) return null;
+  return { position: column.index, cmp, key };
+}
+
+/**
+ * The bound every branch of an OR puts on one column: `at < x OR (at = x AND id < y)` implies
+ * `at <= x`. That is how `(at, id) < (x, y)` lowers, the condition of keyset paging.
+ */
+function impliedBound(or: readonly ScalarExpr[]): {
+  readonly position: number;
+  readonly side: "lower" | "upper";
+  readonly key: ScalarExpr;
+  readonly inclusive: boolean;
+} | null {
+  const branches = or.map((branch) =>
+    conjunctsOf(branch).flatMap((expr) => keyComparison(expr) ?? []),
+  );
+  const [first, ...others] = branches;
+  if (first === undefined || others.length === 0) return null;
+  for (const { position, key } of first) {
+    const same = identity(key);
+    const compared = branches.map((branch) =>
+      branch.filter((one) => one.position === position && identity(one.key) === same),
+    );
+    for (const [side, strict] of [
+      ["upper", "<"],
+      ["lower", ">"],
+    ] as const) {
+      const cmps = compared.map(
+        (branch) =>
+          branch.find(({ cmp }) => cmp === strict || cmp === "=" || cmp === `${strict}=`)?.cmp,
+      );
+      if (cmps.every((cmp) => cmp !== undefined))
+        return { position, side, key, inclusive: cmps.some((cmp) => cmp !== strict) };
+    }
+  }
+  return null;
+}
+
+/** `x IS TRUE` keeps the rows `x` does. */
+function conditionOf(expr: ScalarExpr): ScalarExpr {
+  if (expr.op !== "distinctFrom" || !expr.negated) return expr;
+  const { right } = expr;
+  return right.op === "literal" &&
+    right.type.kind === "bool" &&
+    right.value.validity === null &&
+    right.value.data.layout === "bool" &&
+    (right.value.data.values[0] ?? 0) % 2 === 1
+    ? expr.left
+    : expr;
+}
+
+export function factsOf(conjuncts: readonly Typed[]): Facts {
   const facts: Facts = {
     nonNull: new Set(),
     equal: new Map(),
@@ -578,7 +646,15 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
     upper: new Map(),
   };
   for (const [index, conjunct] of conjuncts.entries()) {
-    const expr = conjunct.expr;
+    const expr = conditionOf(conjunct.expr);
+    if (expr.op === "or") {
+      const bound = impliedBound(expr.args);
+      if (bound === null) continue;
+      const { position, side, key, inclusive } = bound;
+      facts.nonNull.add(position);
+      if (!facts[side].has(position)) facts[side].set(position, { key, inclusive, conjunct: null });
+      continue;
+    }
     if (expr.op === "isNull" && expr.negated && expr.arg.op === "column")
       facts.nonNull.add(expr.arg.index);
     if (expr.op === "call" && expr.fn === "array_any" && expr.args.length === 3) {
@@ -653,18 +729,9 @@ function factsOf(conjuncts: readonly Typed[]): Facts {
     }
     if (expr.left.op === "column") facts.nonNull.add(expr.left.index);
     if (expr.right.op === "column") facts.nonNull.add(expr.right.index);
-    const flip = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "<>": "<>" } as const;
-    const [columnSide, keySide, cmp] =
-      expr.left.op === "column" && isKey(expr.right)
-        ? [expr.left, expr.right, expr.cmp]
-        : expr.right.op === "column" && isKey(expr.left)
-          ? [expr.right, expr.left, flip[expr.cmp]]
-          : [null, null, null];
-    if (columnSide === null) continue;
-    if (!sameBaseKind(columnSide, keySide)) continue;
-    // Byte equality and order are index equality and order only under a byte collation (C8).
-    if (!byteCollation(expr.collation)) continue;
-    const position = columnSide.index;
+    const comparison = keyComparison(expr);
+    if (comparison === null) continue;
+    const { position, cmp, key: keySide } = comparison;
     if (cmp === "=") {
       if (!facts.equal.has(position)) facts.equal.set(position, { key: keySide, conjunct: index });
       continue;
@@ -716,15 +783,15 @@ function numberOf(value: StatValue | null): number | null {
 /** Estimated fraction of rows a range on one column keeps (statistics bounds, else defaults). */
 function rangeFraction(
   def: ColumnDef,
-  lower: Bound | undefined,
-  upper: Bound | undefined,
+  lower: KeyBound | undefined,
+  upper: KeyBound | undefined,
   builder: PlanBuilder,
   tableId: number,
 ): number {
   const stats = builder.statistics.table(tableId)?.column(def.id) ?? null;
   const min = numberOf(stats?.min ?? null);
   const max = numberOf(stats?.max ?? null);
-  const at = (bound: Bound | undefined): number | null => {
+  const at = (bound: KeyBound | undefined): number | null => {
     if (bound === undefined) return null;
     const value = integerLiteralValue(bound.key);
     return value === null ? null : Number(value);
@@ -928,7 +995,7 @@ export function accessPath(
     }
     if (fraction > INDEX_RANGE_MAX_FRACTION || (best !== null && fraction >= best.fraction))
       continue;
-    const bound = (range: Bound | undefined) =>
+    const bound = (range: KeyBound | undefined) =>
       prefix.length === 0 && range === undefined
         ? null
         : {

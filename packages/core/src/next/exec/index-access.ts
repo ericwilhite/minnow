@@ -1494,6 +1494,8 @@ export async function runIndexAccess(
   fallbackTargetBytes: number = indexFetchTarget(runtime.governor.capBytes),
   preprobedOverflowCount?: number,
   preprobedLocators?: Float64Array,
+  /** The rows of a page of the range, when only those are needed (ordered-page.ts). */
+  pageOf?: (table: TableSnapshot) => Promise<Float64Array | null>,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -1651,14 +1653,15 @@ export async function runIndexAccess(
   }
   // When optional sizing already proved a pure literal/parameter `= ANY(...)` lookup is selective
   // on the same pinned snapshot, reuse its sorted, deduplicated locators directly instead of
-  // re-evaluating the array and probing the index a second time.
-  if (
-    preprobedLocators !== undefined &&
-    preprobedLocators.length <= BATCH_ROWS &&
-    rel.op === "keyLookup" &&
-    rel.arrayKeys !== undefined &&
-    (rel.keys[0]?.length ?? 0) === 0
-  ) {
+  // re-evaluating the array and probing the index a second time. A page of the range is likewise
+  // a few known rows.
+  const known =
+    rel.op === "indexRange"
+      ? await pageOf?.(await runtime.table(rel.tableId, grant))
+      : rel.arrayKeys !== undefined && (rel.keys[0]?.length ?? 0) === 0
+        ? preprobedLocators
+        : undefined;
+  if (known != null && known.length <= BATCH_ROWS) {
     const fetch = new IndexFetch(
       runtime,
       rel,
@@ -1677,13 +1680,13 @@ export async function runIndexAccess(
     startPipeline();
     try {
       runtime.signal.throwIfAborted();
-      if (preprobedLocators.length > 0 && !stopped()) {
+      if (known.length > 0 && !stopped()) {
         const vector = arena.flat(LOCATOR).vector;
         if (vector.data.layout !== "f64") throw new TypeError("Cursor output layout");
-        vector.data.values.set(preprobedLocators);
-        vector.length = preprobedLocators.length;
+        vector.data.values.set(known);
+        vector.length = known.length;
         await pushAndWait(fetch, {
-          length: preprobedLocators.length,
+          length: known.length,
           selection: null,
           columns: [vector],
         });

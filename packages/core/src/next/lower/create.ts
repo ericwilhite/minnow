@@ -35,6 +35,7 @@ import {
   type ScalarConstEvaluator,
 } from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
+import { orderedPages } from "./ordered-page.js";
 import { pageFirst } from "./page-first.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
@@ -183,11 +184,14 @@ function physicalPlan(
   // Slots a join fills while the statement runs; like an init plan's, no expression may read one
   // before its producer ran.
   const lazySlots = new Set(initSlots);
+  const repeatable =
+    !plan.state.volatile && !plan.state.sequences && plan.builder.rowLocking === undefined;
   const paged = root.op !== "modify" && !plan.state.volatile && !plan.state.sequences;
   const optimized = (rel: Rel, main: boolean): Rel => {
     let query = pushFilters(rel, { catalog, builder: plan.builder, initSlots });
     query = optimizePlannerRewrites(query, catalog, nextId, initSlots);
     if (main && paged) query = pageFirst(query, plan.builder, initSlots, lazySlots);
+    if (repeatable) query = orderedPages(query, plan.builder);
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return markNearestRows(query, plan.builder);
   };
