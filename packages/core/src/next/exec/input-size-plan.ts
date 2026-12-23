@@ -166,6 +166,11 @@ export function columnInputBytes(
       return sizes.input === undefined ? null : coefficient * sizes.input(column);
     case "series":
       return 16 * coefficient;
+    // A member is a part of its document, and decoding a string never makes it longer.
+    case "jsonRows": {
+      const document = rel.input.output.length - 1;
+      return columnInputBytes(rel.input, Math.min(column, document), sizes, coefficient);
+    }
     default:
       return null;
   }

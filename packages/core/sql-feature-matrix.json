@@ -1614,7 +1614,19 @@
       "status": "unsupported",
       "example": "SELECT jt.v FROM (SELECT '[1,2]' AS document) AS d, JSON_TABLE(d.document, '$[*]' COLUMNS (v INTEGER PATH '$')) AS jt",
       "error": "JSON_TABLE currently requires a constant document",
-      "notes": "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time."
+      "notes": "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time. jsonb_array_elements and the related functions read column-valued documents (see json.rows-lateral)."
+    },
+    {
+      "id": "json.rows-lateral",
+      "status": "supported",
+      "example": "SELECT p.id, x AS tag FROM (VALUES (1, '[\"a\", \"b\"]'::jsonb), (2, '[]'::jsonb)) AS p(id, tags), jsonb_array_elements_text(p.tags) AS x ORDER BY p.id, x",
+      "notes": "json[b]_array_elements, json[b]_array_elements_text, json[b]_each, json[b]_each_text and json[b]_object_keys in FROM, over constants, parameters and the columns of the sources before them (with or without LATERAL). They stream: a large document is not copied. In a subquery they cannot read the outer query's columns, and they are not accepted in a select list."
+    },
+    {
+      "id": "json.rows-ordinality",
+      "status": "supported",
+      "example": "SELECT d.id, e.k, e.v, e.position FROM (VALUES (1, '{\"a\": 1, \"b\": null}'::jsonb), (2, NULL)) AS d(id, doc) LEFT JOIN LATERAL jsonb_each(d.doc) WITH ORDINALITY AS e(k, v, position) ON true ORDER BY d.id, e.position",
+      "notes": "WITH ORDINALITY and column aliases on the JSON functions in FROM, and LEFT JOIN ... ON true. A LEFT JOIN to a function of the row before it takes no other condition."
     },
     {
       "id": "predicate.similar-to",

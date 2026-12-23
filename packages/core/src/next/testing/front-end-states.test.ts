@@ -82,6 +82,23 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ],
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
+  ["SELECT 1 FROM jsonb_array_elements('[1]') AS x(a, b)", 'table "x" has 1 columns available but'],
+  [
+    "SELECT 1 FROM a RIGHT JOIN jsonb_array_elements(to_jsonb(a.id)) AS x ON true",
+    "invalid reference to FROM-clause entry for table in the arguments of x",
+  ],
+  [
+    "SELECT 1 FROM jsonb_array_elements(to_jsonb(count(*))) AS x",
+    "aggregate functions are not allowed in functions in FROM",
+  ],
+  [
+    "SELECT 1 FROM jsonb_array_elements(to_jsonb(row_number() OVER ())) AS x",
+    "window functions are not allowed in functions in FROM",
+  ],
+  [
+    "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(to_jsonb(ARRAY[a.id])) AS x)",
+    "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+  ],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],
   ["SELECT z.* FROM a", "Unknown table for z.*: "],
   [

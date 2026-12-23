@@ -15963,6 +15963,32 @@ export const TYPED_CONSTANTS_REACH = [
   "42704",
 ] as const;
 
+/** next/testing/json-rows-pglite.test.ts: each function's outcomes, and how its rows were read. */
+export const JSON_ROWS_REACH = [
+  ...["array_elements", "array_elements_text", "each", "each_text", "object_keys"].flatMap((name) =>
+    ["json", "jsonb"].flatMap((type) => [
+      `${type}_${name} rows`,
+      `${type}_${name} no rows`,
+      `${type}_${name} 22023`,
+    ]),
+  ),
+  "constant",
+  "parameter",
+  "lateral",
+  "left",
+  "on",
+  "chain",
+  "group",
+  "limit",
+  "count",
+  "derived",
+  "subquery",
+  "after a join",
+  "ordinality",
+  "column names",
+  "left without a match",
+] as const;
+
 /** next/testing/jsonb-functions-pglite.test.ts: each form's outcomes, and how its row was read. */
 export const JSONB_FUNCTIONS_REACH = [
   ...["@>", "<@", "?", "?|", "?&", "||", "typeof"].flatMap((form) => [

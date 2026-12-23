@@ -95,6 +95,8 @@ import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
 import { aggregateResult } from "../ir/functions.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
+import { rowsOf, takeRowsDocument, type RowsRecursion } from "../../engine/json-row-sources.js";
+import { jsonRowsColumns, jsonRowsDocument, jsonRowsOver } from "./json-rows.js";
 
 /** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
 function byteCollation(collation: string | null | undefined): boolean {
@@ -175,6 +177,8 @@ interface Entry {
   indexedColumn?(local: number): boolean;
   /** Semantic ORDER BY equivalence metadata for derived/union/windowed/recursive sources. */
   readonly orderMeta?: unknown;
+  /** A JSON function whose document reads the entries to its left: it has no unit of its own. */
+  readonly rows?: RowsRecursion;
 }
 
 interface Conjunct {
@@ -440,6 +444,39 @@ export function lowerFrom(
             };
       return relationEntry(id, kind, nullSupplied, qualifiers, renamed, builder);
     };
+    const rows = rowsOf(source);
+    if (rows !== undefined) {
+      if (join !== null && takeRowsDocument(join.on).document !== undefined) {
+        const columns = jsonRowsColumns(rows, kind === "left");
+        const none: Rel = {
+          op: "values",
+          id: builder.id(),
+          rows: [],
+          output: outputColumns(columns),
+        };
+        return { ...derived({ rel: none, columns }), rows };
+      }
+      const width = jsonRowsColumns(rows, false).length;
+      const block = { ...rows.base, select: rows.base.select.slice(width) };
+      const input = lowerInner(
+        isPreparedQuery(block) ? block : prepareNestedQuery(block, builder.catalog),
+        builder,
+        options.outer,
+      );
+      const [given] = input.columns;
+      if (given === undefined) throw new PlanningError("a JSON source without a document", "XX000");
+      const document = jsonRowsDocument(
+        rows,
+        input.pending?.[0] ?? {
+          expr: column(0, given.type),
+          nullable: given.nullable,
+          big: given.big,
+        },
+        builder,
+      );
+      const over = jsonRowsOver(rows, { ...input, columns: [], rows: 1 }, document, false, builder);
+      return derived(over);
+    }
     if (source.derived !== undefined)
       return derived(lowerInner(source.derived, builder, options.outer));
     if (source.union !== undefined)
@@ -1297,9 +1334,25 @@ export function lowerFrom(
 
   // Join conditions, typed once every entry exists.
   const joinConditions = new Map<number, Typed[]>();
-  for (const [position, join] of joins.entries()) {
+  const documents = new Map<number, Typed>();
+  for (const [position, given] of joins.entries()) {
     const entry = entries[position + 1];
     if (entry === undefined) continue;
+    let join = given;
+    if (entry.rows !== undefined) {
+      const { on, ...rest } = given;
+      const taken = takeRowsDocument(on);
+      if (taken.document === undefined)
+        throw new PlanningError("a JSON source without a document", "XX000");
+      join = taken.on === undefined ? rest : { ...rest, on: taken.on };
+      // As an outer join's ON below: a correlated subquery would need its apply before this join.
+      const left: Scope = { ...makeScope(entries.slice(0, position + 1)) };
+      delete left.subquery;
+      documents.set(
+        entry.source,
+        jsonRowsDocument(entry.rows, lowerExpression(taken.document, left, builder.state), builder),
+      );
+    }
     const conditions: Typed[] = [];
     if (!isCrossJoinPlan(join)) {
       const keyed = !(
@@ -1663,6 +1716,47 @@ export function lowerFrom(
       let group: Unit[] = [];
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         const entry = at(entries, entryIndex);
+        const document = documents.get(entry.source);
+        if (entry.rows !== undefined && document !== undefined) {
+          const conditions = joinConditions.get(entry.source) ?? [];
+          const keepEmpty = entry.kind === "left";
+          if (!keepEmpty) for (const typed of conditions) add(typed);
+          else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
+            throw unsupported(
+              "lateral",
+              "LEFT JOIN to a JSON function of the row before it, with a condition other than TRUE",
+            );
+          const input = orderInner(
+            acc === null ? group : [acc, ...group],
+            pool,
+            builder,
+            entries,
+            !entries.slice(entryIndex).some((item) => item.kind === "full"),
+          );
+          group = [];
+          const position = positionIn(input.layout);
+          const over = jsonRowsOver(
+            entry.rows,
+            input,
+            { ...document, expr: mapColumns(document.expr, position) },
+            keepEmpty,
+            builder,
+          );
+          acc = {
+            rel: over.rel,
+            layout: [
+              ...input.layout,
+              ...over.columns
+                .slice(input.columns.length)
+                .map((_, local) => virtual(entry.source, local)),
+            ],
+            columns: over.columns,
+            rows: over.rows ?? input.rows,
+            sources: new Set([...input.sources, entry.source]),
+            pointRead: false,
+          };
+          continue;
+        }
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
@@ -3399,6 +3493,7 @@ function relHasWindowOrAggregate(rel: Rel): boolean {
     case "distinct":
     case "fetch":
     case "series":
+    case "jsonRows":
       return relHasWindowOrAggregate(rel.input);
     case "join":
       return relHasWindowOrAggregate(rel.left) || relHasWindowOrAggregate(rel.right);

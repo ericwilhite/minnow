@@ -182,7 +182,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "json.table-correlated",
     error: "JSON_TABLE currently requires a constant document",
     notes:
-      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time.",
+      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time. jsonb_array_elements and the related functions read column-valued documents (see json.rows-lateral).",
   },
   {
     id: "literal.bit-string",

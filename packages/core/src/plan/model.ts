@@ -185,7 +185,8 @@ export type ScalarFunctionName =
   | "MINNOW_JSONB_CONTAINED"
   | "MINNOW_JSONB_EXISTS"
   | "MINNOW_JSONB_EXISTS_ANY"
-  | "MINNOW_JSONB_EXISTS_ALL";
+  | "MINNOW_JSONB_EXISTS_ALL"
+  | "MINNOW_JSON_ROWS";
 
 /** PostgreSQL's name of a declared numeric type (engine/query.ts `compileWithDeclaredTypes`). */
 export type DeclaredNumericTypeName =
@@ -448,6 +449,16 @@ export interface RecursiveCte {
    * the definition.
    */
   series?: "integer" | "timestamp";
+  /**
+   * Set when this source is a set-returning JSON function (next/ only): `base` only names its
+   * columns, and nothing recurses (engine/json-row-sources.ts).
+   */
+  rows?: {
+    binary: boolean;
+    rows: "elements" | "members" | "keys";
+    text: boolean;
+    ordinality: boolean;
+  };
 }
 
 export type PredicateOperator =

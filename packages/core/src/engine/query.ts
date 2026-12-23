@@ -169,6 +169,14 @@ import {
 } from "./sql-semantics.js";
 import { simpleScalarFunctions } from "./sql-functions.js";
 import { simpleScalarFunctionMeta } from "./sql-function-meta.js";
+import {
+  jsonRowsFunctions,
+  jsonRowsSource,
+  rowsCondition,
+  scalarRowsColumn,
+  setRowsDocument,
+  takeRowsDocument,
+} from "./json-row-sources.js";
 import { isNextOperator, jsonOperators, nextFunctions } from "./next-functions.js";
 import {
   decodeUnicodeString,
@@ -3315,11 +3323,13 @@ export function subqueryResolutionSteps(plan: CompiledQuery): {
   return { plan: clone, steps };
 }
 
+function containsSubquery(expression: Expression): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  return childExpressions(expression).some(containsSubquery);
+}
+
 export function blockHasSubqueries(plan: CompiledQuery): boolean {
-  const expressionHas = (expression: Expression): boolean => {
-    if (expression.kind === "subquery" || expression.kind === "exists") return true;
-    return childExpressions(expression).some(expressionHas);
-  };
+  const expressionHas = containsSubquery;
   const blockHas = (block: CompiledQuery): boolean =>
     block.select.some((item) => expressionHas(item.expression)) ||
     block.groupBy.some(expressionHas) ||
@@ -7172,10 +7182,27 @@ export function expandRowReferences(
     if (source.columnAliases !== undefined) return source.columnAliases;
     return sourceWildcardColumns(source, tableColumns) ?? [];
   };
+  const columnsKnown = (source: TableSource): boolean =>
+    source.columnAliases !== undefined || sourceWildcardColumns(source, tableColumns) !== undefined;
+  /** A query's sources and those of the queries around it: linked, so nesting copies no list. */
+  interface Level {
+    readonly sources: readonly TableSource[];
+    readonly outer: Level | undefined;
+  }
+  let enclosing: Level | undefined;
+  const names = (sources: readonly TableSource[], reference: string): boolean =>
+    sources.some((candidate) => sourceColumns(candidate).includes(reference));
   const rewriteBlock = (block: CompiledQuery): void => {
     if (pass.probing && pass.needed) return;
     forEachNestedBlock(block, rewriteBlock);
     const sources = [block.base, ...block.joins];
+    const outer = enclosing;
+    const level: Level = { sources, outer };
+    const rewriteSubquery = (inner: CompiledQuery): void => {
+      enclosing = level;
+      rewriteBlock(inner);
+      enclosing = outer;
+    };
     // A bare ORDER BY name is an output column first, as in PostgreSQL: `SELECT a.n AS a FROM t a
     // ORDER BY a` orders by the selected value, not by the row of the source aliased a.
     const outputNames = new Set(block.select.map((item) => item.alias));
@@ -7191,11 +7218,21 @@ export function expandRowReferences(
     );
     const rowObject = (reference: string): Expression | undefined => {
       if (reference.includes(".")) return undefined;
-      const source = sources.find((candidate) => candidate.alias === reference);
-      if (source === undefined) return undefined;
-      if (sources.some((candidate) => sourceColumns(candidate).includes(reference))) {
-        return undefined;
+      const named = (candidate: TableSource): boolean => candidate.alias === reference;
+      const source = sources.find(named);
+      let scalarSource = source;
+      for (let at = outer; at !== undefined && scalarSource === undefined; at = at.outer)
+        scalarSource = at.sources.find(named);
+      if (scalarSource === undefined || names(sources, reference)) return undefined;
+      const scalar = scalarRowsColumn(scalarSource);
+      if (scalar !== undefined) {
+        // A column of any enclosing query comes before a source's row, as in PostgreSQL, so this
+        // waits for the pass that knows every table's columns.
+        for (let at: Level | undefined = level; at !== undefined; at = at.outer)
+          if (names(at.sources, reference) || !at.sources.every(columnsKnown)) return undefined;
+        return { kind: "column", reference: `${scalarSource.alias}.${scalar}` };
       }
+      if (source === undefined) return undefined;
       const columns = sourceColumns(source);
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;
@@ -7236,7 +7273,7 @@ export function expandRowReferences(
           return;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") {
-          rewriteBlock(expression.block);
+          rewriteSubquery(expression.block);
           return;
         }
         childExpressions(expression).forEach(probe);
@@ -7250,7 +7287,7 @@ export function expandRowReferences(
         return rowObject(expression.reference) ?? expression;
       }
       if (expression.kind === "subquery" || expression.kind === "exists") {
-        rewriteBlock(expression.block);
+        rewriteSubquery(expression.block);
         return expression;
       }
       return mapChildExpressions(expression, rewrite);
@@ -13957,13 +13994,27 @@ class Parser {
     groupConditions: Expression[],
     recordedScopes: RecordedJoinScope[],
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number } {
-    const first = this.#joinOperand(select, groupConditions, recordedScopes);
+    const first = this.#joinOperand(select, groupConditions, recordedScopes, true);
     let base = first.base;
     const joins: JoinPlan[] = [...first.joins];
     let rightJoins = first.rightJoins;
     let windowBase = first.base;
     let windowAliases = [base.alias, ...first.joins.map((join) => join.alias)];
     let hasComma = false;
+    const commas: JoinPlan[] = [];
+    /** The condition of a join to a function that reads the sources to its left. */
+    const rowsJoin = (source: TableSource, on?: Expression): Expression | undefined => {
+      const document = this.#rowsDocuments.get(source);
+      if (document === undefined) return undefined;
+      this.#rowsDocuments.delete(source);
+      const visibleAliases = [base.alias, ...joins.map((join) => join.alias)];
+      recordedScopes.push({ expr: document, visibleAliases, hoisted: true });
+      return rowsCondition(document, on);
+    };
+    const productWith = (source: TableSource): JoinPlan => {
+      const on = rowsJoin(source);
+      return on === undefined ? crossJoinPlan(source) : { ...crossJoinPlan(source), on };
+    };
     const rejectRightNestedOuter = (operand: {
       joins: readonly JoinPlan[];
       rightJoins: number;
@@ -13988,8 +14039,8 @@ class Parser {
         hasComma = true;
         const operand = this.#joinOperand(select, groupConditions, recordedScopes);
         rejectRightNestedOuter(operand);
-        const entry = crossJoinPlan(operand.base);
-        markCommaJoinBoundary(entry);
+        const entry = productWith(operand.base);
+        commas.push(entry);
         joins.push(entry, ...operand.joins);
         rightJoins += operand.rightJoins;
         windowBase = operand.base;
@@ -14001,7 +14052,7 @@ class Parser {
         this.#keyword("JOIN");
         const operand = this.#joinOperand(select, groupConditions, recordedScopes);
         rejectRightNestedOuter(operand);
-        joins.push(crossJoinPlan(operand.base), ...operand.joins);
+        joins.push(productWith(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
         windowAliases.push(operand.base.alias, ...operand.joins.map((join) => join.alias));
         continue;
@@ -14062,11 +14113,16 @@ class Parser {
         });
         markScopedAliases(onCondition, windowAliases);
         groupConditions.push(onCondition);
-        joins.push(crossJoinPlan(operand.base), ...operand.joins);
+        joins.push(productWith(operand.base), ...operand.joins);
         rightJoins += operand.rightJoins;
         continue;
       }
       const source = operand.base;
+      if ((right || full) && this.#rowsDocuments.has(source))
+        throw new TypeError(
+          `invalid reference to FROM-clause entry for table in the arguments of ${source.alias}: the combining JOIN type must be INNER or LEFT for a LATERAL reference`,
+        );
+      const document = rowsJoin(source);
       const leftOperandAliases = [...windowAliases];
       windowAliases.push(source.alias);
       if (natural) {
@@ -14084,6 +14140,7 @@ class Parser {
           left: { kind: "literal", value: null },
           right: { kind: "literal", value: null },
           natural: true,
+          ...(document === undefined ? {} : { on: document }),
           ...(full ? { full } : {}),
         };
         markJoinLeftAliases(naturalJoin, leftOperandAliases);
@@ -14110,6 +14167,7 @@ class Parser {
           kind,
           left: condition.left,
           right: condition.right,
+          ...(document === undefined ? {} : { on: document }),
           ...(full ? { full } : {}),
           ...merged,
         };
@@ -14120,7 +14178,10 @@ class Parser {
           kind,
           left: { kind: "literal", value: null },
           right: { kind: "literal", value: null },
-          on: condition,
+          on:
+            document === undefined
+              ? condition
+              : { kind: "logical", operator: "and", left: document, right: condition },
           ...(full ? { full } : {}),
           ...merged,
         };
@@ -14162,6 +14223,10 @@ class Parser {
       throw new TypeError("RIGHT JOIN is only supported as the sole join");
     }
     assertDistinctSourceNames([base, ...joins]);
+    // A comma starts a new scope for the joins after it, but not for a function's arguments. In a
+    // list with such a function the recorded scopes alone check the names (42P01).
+    if (!joins.some((join) => takeRowsDocument(join.on).document !== undefined))
+      commas.forEach(markCommaJoinBoundary);
     return { base, joins, rightJoins };
   }
 
@@ -14170,6 +14235,7 @@ class Parser {
     select: readonly SelectItem[],
     groupConditions: Expression[],
     recordedScopes: RecordedJoinScope[],
+    first = false,
   ): { base: TableSource; joins: JoinPlan[]; rightJoins: number; group: boolean } {
     const next = this.#peek();
     if (next.kind === "punctuation" && next.text === "(" && this.#parenthesizedJoinAhead()) {
@@ -14182,7 +14248,7 @@ class Parser {
       }
       return { ...inner, group: true };
     }
-    return { base: this.#source(), joins: [], rightJoins: 0, group: false };
+    return { base: this.#source(first), joins: [], rightJoins: 0, group: false };
   }
 
   /**
@@ -14458,7 +14524,54 @@ class Parser {
     return names;
   }
 
-  #source(): TableSource {
+  /** Documents that read the sources to their left, until the source's join takes them. */
+  readonly #rowsDocuments = new Map<TableSource, Expression>();
+
+  /** `jsonb_array_elements(document) [WITH ORDINALITY] [AS] x (a, b)`, after its name. */
+  #jsonRowsSource(name: string, first: boolean): TableSource {
+    const fn = jsonRowsFunctions.get(name);
+    if (fn === undefined) throw new TypeError(`Unknown function: ${name}`);
+    this.#expectPunctuation("(");
+    const args = this.#punctuation(")") ? [] : this.#expressionList();
+    const [argument] = args;
+    if (args.length > 0) this.#expectPunctuation(")");
+    if (argument === undefined || args.length > 1 || argument.kind === "list")
+      throw new TypeError(`${name} takes 1 arguments`);
+    if (hasAggregate(argument))
+      throw new TypeError("aggregate functions are not allowed in functions in FROM");
+    if (containsWindow(argument))
+      throw new TypeError("window functions are not allowed in functions in FROM");
+    let ordinality = false;
+    if (this.#isKeyword("WITH")) {
+      this.#keyword("WITH");
+      this.#keyword("ORDINALITY");
+      ordinality = true;
+    }
+    const alias = this.#sourceAlias();
+    const names = alias !== undefined && this.#punctuation("(") ? this.#columnAliases() : [];
+    const source = jsonRowsSource(
+      fn,
+      alias ?? name.toLowerCase(),
+      names,
+      ordinality,
+      this.nextDerivedSequence(),
+      noFromSource,
+    );
+    // A constant or a parameter takes the document's type, as an argument of this function does.
+    const document: Expression = untypedOperand(argument)
+      ? {
+          kind: "call",
+          name: "CAST",
+          arguments: [argument, { kind: "literal", value: fn.binary ? "jsonb" : "json" }],
+        }
+      : argument;
+    const readsRows = expressionColumns(argument).length > 0 || containsSubquery(argument);
+    if (first || !readsRows) setRowsDocument(source, document);
+    else this.#rowsDocuments.set(source, document);
+    return source;
+  }
+
+  #source(first = false): TableSource {
     if (this.#punctuation("(")) {
       const derived = this.#isKeyword("VALUES")
         ? this.#valuesBlock()
@@ -14469,9 +14582,16 @@ class Parser {
       if (this.#punctuation("(")) this.#applyColumnAliases(derived);
       return this.#derivedSource(derived, alias);
     }
-    const tableToken = this.#peek();
-    const table = this.#identifier();
-    if (tableToken.quoted !== true && table.toUpperCase() === "LATERAL") {
+    let tableToken = this.#peek();
+    let table = this.#identifier();
+    let lateral = tableToken.quoted !== true && table.toUpperCase() === "LATERAL";
+    if (lateral && recordDeclaredTypes && jsonRowsFunctions.has(this.#peek().text.toUpperCase())) {
+      // A function in FROM may read the sources to its left with or without the word.
+      lateral = false;
+      tableToken = this.#peek();
+      table = this.#identifier();
+    }
+    if (lateral) {
       this.#expectPunctuation("(");
       const derived = this.#queryExpression("(lateral)");
       this.#expectPunctuation(")");
@@ -14487,6 +14607,8 @@ class Parser {
       // Two row-producing sources the executors have no operator for; both parse far enough to
       // say so, rather than failing on the punctuation that follows.
       const upper = table.toUpperCase();
+      if (recordDeclaredTypes && tableToken.quoted !== true && jsonRowsFunctions.has(upper))
+        return this.#jsonRowsSource(upper, first);
       if (upper === "UNNEST") {
         this.#expectPunctuation("(");
         const operand = this.#expression();

@@ -102,6 +102,10 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Offset RANGE frames require exactly one ORDER BY expression$/u, "42P20"],
   [/^Window frame (bounds are reversed|end cannot precede frame start)$/u, "42P20"],
   [/^GROUPS frames require ORDER BY inside/u, "42P20"],
+  [/^table \S+ has \d+ columns available but \d+ columns specified$/u, "42P10"],
+  [/^invalid reference to FROM-clause entry for table .+: the combining JOIN type /u, "42P10"],
+  [/^aggregate functions are not allowed in /u, "42803"],
+  [/^window functions are not allowed in /u, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
   [
     /not supported|is only supported|are supported only|supports? only|cannot (use|contain|select)|^Unsupported /u,

@@ -61,6 +61,8 @@ export function jsonInputsBounded(
         return column(rel.input, index);
       case "window":
         return index < rel.input.output.length && column(rel.input, index);
+      case "jsonRows":
+        return column(rel.input, Math.min(index, rel.input.output.length - 1));
       case "join":
         return index < rel.left.output.length
           ? column(rel.left, index)

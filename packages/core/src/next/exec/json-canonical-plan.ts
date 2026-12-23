@@ -45,6 +45,8 @@ function canonicalColumn(rel: Rel, index: number): boolean {
       return canonicalColumn(rel.input, index);
     case "window":
       return index < rel.input.output.length && canonicalColumn(rel.input, index);
+    case "jsonRows":
+      return canonicalColumn(rel.input, Math.min(index, rel.input.output.length - 1));
     case "join":
       return index < rel.left.output.length
         ? canonicalColumn(rel.left, index)

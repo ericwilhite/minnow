@@ -191,6 +191,11 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
     "state": "0A000"
   },
@@ -466,6 +471,11 @@
   },
   {
     "file": "query.ts",
+    "message": "invalid reference to FROM-clause entry for table in the arguments of X: the combining JOIN type must be INNER or LEFT for a LATERAL reference",
+    "state": "42P10"
+  },
+  {
+    "file": "query.ts",
     "message": "NATURAL RIGHT JOIN is not supported; write it as a LEFT join",
     "state": "0A000"
   },
@@ -473,6 +483,26 @@
     "file": "query.ts",
     "message": "RIGHT JOIN is only supported as the sole join",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Unknown function: X",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X takes 1 arguments",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate functions are not allowed in functions in FROM",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "window functions are not allowed in functions in FROM",
+    "state": "42P20"
   },
   {
     "file": "query.ts",

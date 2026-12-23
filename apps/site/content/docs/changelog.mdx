@@ -108,6 +108,10 @@ for the semver and stored-format compatibility policy.
     `JSONB`. New functions: `jsonb_set`, `jsonb_typeof`, `json_typeof`, `jsonb_array_length`, and
     `json_array_length`. A `?` after a value is the operator, and any other `?` is still a
     placeholder.
+  - JSON functions in `FROM`: `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_each`,
+    `jsonb_each_text`, `jsonb_object_keys`, and their `json_` forms. They read constants, parameters,
+    and columns of the tables before them (`FROM p, jsonb_array_elements_text(p.tags) AS tag`), with
+    `LATERAL`, `LEFT JOIN … ON true`, `WITH ORDINALITY`, and column aliases.
 
 ### Changed
 

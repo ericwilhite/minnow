@@ -420,6 +420,22 @@ export type Rel =
       readonly kind: "integer" | "timestamp";
       readonly input: Rel;
     })
+  /**
+   * A set-returning JSON function (`jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, …)
+   * over the last input column, a document. Output: the other input columns, then the function's:
+   * the key (members, keys) and the value (elements, members), and with `ordinality` the member's
+   * position from 1. A NULL or empty document has no rows; `keepEmpty` gives it one, NULL in the
+   * function's columns (LEFT JOIN LATERAL … ON TRUE).
+   */
+  | (RelBase & {
+      readonly op: "jsonRows";
+      readonly input: Rel;
+      readonly rows: "elements" | "members" | "keys";
+      /** The value as text (`…_text`): a string's content, and SQL NULL for a JSON null. */
+      readonly text: boolean;
+      readonly ordinality: boolean;
+      readonly keepEmpty: boolean;
+    })
   | (RelBase & {
       readonly op: "recursive";
       readonly workTable: number;

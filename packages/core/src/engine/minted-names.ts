@@ -105,7 +105,9 @@ type NativeKind =
   | "sort"
   | "returning parameter"
   /** An index next/ builds to check a foreign key (write/catalog.ts); PostgreSQL makes none. */
-  | "foreign key index";
+  | "foreign key index"
+  /** A set-returning JSON function in FROM (engine/json-row-sources.ts). */
+  | "json rows";
 
 export type MintKind = keyof typeof LEGACY | NativeKind;
 

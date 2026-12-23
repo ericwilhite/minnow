@@ -1692,6 +1692,7 @@ export function optimizePlannerRewrites(
       case "fetch":
       case "window":
       case "series":
+      case "jsonRows":
       case "fts":
       case "modify": {
         const input = walk(node.input, false);

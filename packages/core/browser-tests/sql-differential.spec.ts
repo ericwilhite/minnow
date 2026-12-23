@@ -111,9 +111,9 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       // These are the committed matrix/profile populations. Exact counts make removing examples
       // or routing one around execution a visible review change instead of silently weakening CI.
       expect(result.matrix).toEqual({
-        entries: 399,
-        supported: 344,
-        compatibleReadsCompared: 242,
+        entries: 401,
+        supported: 346,
+        compatibleReadsCompared: 244,
         compatibleReadAcceptance: 1,
         nonportableReadsAccepted: 17,
         compatibleMutationsCompared: 34,
