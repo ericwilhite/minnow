@@ -559,6 +559,20 @@ it("two indexes of one table, replayed as sorted pieces: power lost between thei
   expect(taken).toBe(SOAK ? taken : 15);
 });
 
+it("an index dropped before its transaction's rows are staged: power lost beside the stage", async () => {
+  reach.beginHistory();
+  // Three memtables of rows: the first two are staged before the commit.
+  const steps = [index("b", "w"), rows("b", 37), on("unindex", "b"), index("d")];
+  const taken = await history([{ steps, after: "none" }, HOLD], {
+    durability: "strict",
+    pieces: false,
+    sample: (_step, _unit, sync) => sync,
+    most: 20,
+    label: "staged, dropped",
+  });
+  expect(taken).toBeGreaterThan(5);
+});
+
 for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a]))
   it(`keeps every index through random DDL and power loss (seed ${String(seed)})`, async () => {
     const random = mulberry32(seed);

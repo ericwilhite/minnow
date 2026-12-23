@@ -339,6 +339,9 @@ for the semver and stored-format compatibility policy.
 - **New table dropped during an index build (`@minnowdb/core`).** If a new table had rows added, deleted,
   and was then dropped while a new index on another table was not saved yet, and the app then
   stopped, the database could refuse to open with "A logged delete names unknown row". It now opens.
+- **Unused storage after a stopped transaction (`@minnowdb/core`).** A large transaction that dropped an
+  index it had created or changed, and stopped before its rows were saved, could leave storage marked
+  as used that nothing used. That storage is now freed.
 - **`db.compact()` with many tables (`@minnowdb/core`).** It no longer fails with
   `WriterInventoryRequiredError` in a database with about a hundred or more tables.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer

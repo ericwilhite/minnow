@@ -10487,14 +10487,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
           this.#check();
           directory = directoryExtents(written.ref, written.pages);
+          // Also an index the transaction dropped since its rows took entries: the root names every
+          // run staged, so what it lists is what it reaches, and the fold retires them.
+          const indexIds = new Set(def.indexes.map((index) => index.id));
+          for (const memtable of memtables)
+            for (const indexId of partOf(memtable).runs.keys()) indexIds.add(indexId);
           entry = {
             transaction: id,
             firstRowId: need(refs[0]).firstRowId,
             rowCount: refs.reduce((sum, ref) => sum + ref.rowCount, 0),
             groups: written.ref,
-            indexRuns: def.indexes.map((index) => ({
-              indexId: index.id,
-              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(index.id) ?? []),
+            indexRuns: [...indexIds].map((indexId) => ({
+              indexId,
+              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(indexId) ?? []),
             })),
           };
         }
