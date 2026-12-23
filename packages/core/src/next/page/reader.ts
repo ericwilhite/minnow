@@ -341,7 +341,7 @@ export function dataAddress(data: ChunkData): number {
 }
 
 /** A page's blob: its offset is relative to the chunk's data range (manifest.ts "Chunks"). */
-function blobOf(chunk: ColumnChunk, entry: PageEntry): BlobRef {
+export function blobOf(chunk: ColumnChunk, entry: PageEntry): BlobRef {
   return {
     extent: chunk.data.extent,
     offset: chunk.data.offset + entry.offset,
@@ -597,8 +597,15 @@ export class ChunkReader {
     return out;
   }
 
+  /**
+   * Whether the page can be decoded now. A dictionary page whose dictionary was refused memory is
+   * not loaded, though its codes are: `load` then takes only the dictionary.
+   */
   isLoaded(page: number): boolean {
-    return this.#pages[page] !== undefined;
+    if (this.#pages[page] === undefined) return false;
+    if (this.#dictionary !== null) return true;
+    const entry = this.directory.pages[page];
+    return entry !== undefined && !isDictionary(entry);
   }
 
   /**

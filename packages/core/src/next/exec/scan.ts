@@ -126,7 +126,11 @@ export interface ChunkPages {
   largeValueBytes(from: number, to: number): number;
   largeValueBytesOf(rows: GroupRows, start?: number, end?: number): number;
   /** What a decimal target needs: the chunk's one scale (null: per-slot scales), … */
-  readonly directory: { readonly scale: number | null };
+  readonly directory: {
+    readonly scale: number | null;
+    /** The chunk's dictionary page, for a caller that reads it ahead. */
+    readonly dictionary?: PageEntry | null;
+  };
   /** … 128-bit coefficients, … */
   readonly needsInt128: boolean;
   /** … and NaN / ±Infinity flags. */

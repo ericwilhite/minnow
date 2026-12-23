@@ -8,6 +8,7 @@ export function reclaimingReader(
   signal?: AbortSignal,
 ): SpaceReader {
   return {
+    ...(pages.transactionalReads === true ? { transactionalReads: true } : {}),
     peek: (ref, options) => pages.peek(ref, options),
     parsed: (ref) => pages.parsed?.(ref) ?? null,
     attach: (ref, parsed, bytes, of) => pages.attach?.(ref, parsed, bytes, of) ?? false,

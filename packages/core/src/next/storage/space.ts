@@ -728,6 +728,9 @@ class Space implements ExtentSpace {
   get dataLength(): number {
     return this.#fileLength;
   }
+  get transactionalReads(): boolean {
+    return this.#cache.transactionalReads;
+  }
   get stats(): SpaceStats {
     let writerBytes = 0;
     for (const writer of this.writers) writerBytes += writer.bytes;

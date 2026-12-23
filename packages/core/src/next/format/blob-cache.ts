@@ -161,6 +161,11 @@ export class BlobCache<T> implements EvictableCacheLike {
     return freed;
   }
 
+  /** The cached value, or null: not pinned, not a use, and valid only until the caller yields. */
+  peek(ref: BlobRef): T | null {
+    return this.#lookup(ref)?.value ?? null;
+  }
+
   /** The entry for `ref`, pinned for the caller, or null. */
   pin(ref: BlobRef, options: PinOptions = {}): Pinned<T> | null {
     const entry = this.#lookup(ref);

@@ -424,6 +424,12 @@ export interface ExtentReader {
   /** Physical byte bound when known; no admission or I/O is performed to obtain it. */
   readonly dataLength?: number;
   /**
+   * Each `read` that misses costs a platform transaction however little it reads (IndexedDB), so
+   * callers gather what they need into fewer reads and keep what they may read again. A hint: a
+   * reader without it, or a wrapper that drops it, is only read less well.
+   */
+  readonly transactionalReads?: boolean;
+  /**
    * Verified bytes for `refs` (any order; duplicates share one array): cache hits, then the
    * misses in coalesced slabs. At most `MAX_READ_BYTES` in total (`RangeError` otherwise).
    * Readable: blobs of sealed extents, published or not, and of extents any kept root or pin
@@ -613,7 +619,8 @@ export interface SpaceStats {
     readonly misses: number;
     /**
      * Store read calls (`readDataInto`, one per coalesced slab) and the bytes they read (gaps
-     * included). On OPFS each is one file read; on IndexedDB a transaction of several requests.
+     * included), or one `readDataRanges` for several slabs. On OPFS each is one file read; on
+     * IndexedDB a transaction of several requests.
      */
     readonly platformReads: number;
     readonly bytesRead: number;

@@ -1637,6 +1637,34 @@ independent processes, nine balanced CPU pairs and a preceding identical-build c
 full row and sizing verification outside the clock. A component gain must beat the full paired
 range and the control bias plus IQR. Whole-query acceptance remains a separate native run.
 
+#### Reads that cost a transaction
+
+On IndexedDB every platform read is a transaction, so the number of reads, not their bytes, is
+what a cold query waits for. A store session that can read many ranges in one transaction offers
+`readDataRanges`; the page cache then reads several slabs per request, and the space reports
+`transactionalReads`. OPFS and memory stores offer neither and read as before.
+
+- **Sizing reads only what the directory does not say.** `page/sizing-need.ts` names it per page:
+  nothing for a plain page; the first word (its raw length) of a gzip page, which is never
+  inflated; the values only when a single value's exact length is asked. The planner asks for that
+  only when the bound from page lengths passes half of the room it has.
+- **Read-ahead** (`page/read-ahead.ts`) gathers the directories and pages the caller is about to
+  visit, up to 1 MiB in one read; each reader then loads, charges and releases its own pages from
+  it. It is optional: its memory never waits, it halves its request after a refusal, and it holds
+  what `admit` gave it until it is dropped. `page/columns-ahead.ts` runs it over a group's columns
+  for sizing and for point lookups, on a grant of its own. A scan pays from its own grant, and
+  `ScanMemory` drops the read-ahead before it refuses anything the scan needs, so a scan that fits
+  without it fits with it.
+- **An unfiltered scan reads on** for the rows its consumer still asks for (`rowsAhead`), so one-row
+  steps under a small cap do not read a page per transaction.
+- **Late fetch admits its winners' pages to the cache** there, one-pass or not: a repeated query
+  otherwise pays for them again on every run.
+
+`testing/cold-read-transactions.test.ts` counts IndexedDB transactions of cold and repeated queries;
+`page/sizing-reads.test.ts` generates sources and checks what sizing reads and that its bound
+holds; `exec/table-scan.test.ts` ("reading ahead changes neither the rows nor what fits") scans the
+same table with and without it under generated budgets.
+
 ### Storage access (`access/`)
 
 The single read/write contract (ruling R1): the write path implements it; the executor, lowering
@@ -2091,7 +2119,7 @@ as read/sort buffers. When the additional fixed minimums cannot fit, preparation
 ordinary recipe for execution under that cap. The query's pin protects locators through
 publication and payload reads. Internal helper grants report statistics through the original
 IR operator, including the peak sum of simultaneous holdings. Winner payload reads are
-one-pass: existing cache hits remain usable, while new encoded pages, parsed directories and
+one-pass, except where a read costs a transaction: existing cache hits remain usable, while new encoded pages, parsed directories and
 inflated pages stay private to the reader. Sparse payload leases use exact-sized buffers rather
 than rounding each column's small page up to a pooled buffer. Selection still decodes only
 sort-key columns; fetching visits winners in physical page order before restoring SQL order.

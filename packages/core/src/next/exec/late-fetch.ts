@@ -248,7 +248,11 @@ export function scopedGrant(grant: Grant, minimum: number): Grant {
 }
 
 export interface LateFetchContext {
-  /** Winner payloads are consumed once in physical order, without cache admission. */
+  /**
+   * Winner payloads are consumed once in physical order, without cache admission. Ignored where a
+   * read costs a transaction (`ExtentReader.transactionalReads`): a repeated query would pay for
+   * its winners' pages again on every run, far more than their cache admission costs.
+   */
   readonly onePass?: boolean;
   readonly pages?: SpaceReader;
   /** Ordered index input may already be in physical order; preserve its borrowed stream. */
@@ -462,7 +466,8 @@ export class LateFetchOperator implements Operator {
         reclaimingReader(context.snapshot.pages, context.grant, this.#abort.signal);
       // Sparse winners often need one small page per column. Pooling rounds each lease up to
       // 64 KiB, so keep these one-pass slabs exact-sized rather than inflating scan admission.
-      const payloadPages: SpaceReader = context.onePass
+      const onePass = context.onePass === true && pages.transactionalReads !== true;
+      const payloadPages: SpaceReader = onePass
         ? {
             peek: (ref, options) => pages.peek(ref, options),
             parsed: (ref) => pages.parsed?.(ref) ?? null,
@@ -478,7 +483,7 @@ export class LateFetchOperator implements Operator {
         pages: payloadPages,
         ...(context.directories === undefined ? {} : { directories: context.directories }),
         reads: context.reads === directChunkReads ? chunkReads : context.reads,
-        ...(context.onePass ? { pageOnce: true } : {}),
+        ...(onePass ? { pageOnce: true } : {}),
         budget: context.grant,
         context: { ...context.compile, input: context.types },
         targetBytes: context.targetBytes,

@@ -12,6 +12,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   createReach,
+  SCAN_READ_AHEAD_REACH,
   SCAN_WINDOW_RESIDENCY_REACH,
   RESULT_OWNED_REACH,
   OUTPUT_CLASS_SCAN_REACH,
@@ -34,7 +35,7 @@ import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { ChunkReader } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
-import type { ByteBudget } from "../access/space.js";
+import type { ByteBudget, SpaceReader } from "../access/space.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   F64,
@@ -57,7 +58,7 @@ import {
 import { OutputArena } from "./kernels/vectors.js";
 import { andThen } from "./pushdown.js";
 import type { ChunkPages, ChunkReads, ColumnChunkRef } from "./scan.js";
-import { chunkReads } from "./scan.js";
+import { chunkReads, directChunkReads } from "./scan.js";
 import { TableScan, type ScanStats, type TableScanOptions } from "./table-scan.js";
 
 /** `xs[i]`, which must exist. */
@@ -246,6 +247,12 @@ function readsOver(space: MemoryExtentSpace): ChunkReads {
     open: (_pages, chunk, options) => ChunkReader.open(space.view({ cache: true }), chunk, options),
   };
 }
+
+/** Whether a budget's refusal is what failed the scan. */
+const outOfMemory = (error: unknown): boolean =>
+  error instanceof Error &&
+  (/was refused by (its|the scan's) grant/u.test(error.message) ||
+    ("code" in error && /BUDGET|DENIED|MEMORY|BOUNDARY/u.test(String(error.code))));
 
 /** A budget that counts what is held. */
 function counting(): ByteBudget & { held: number } {
@@ -498,6 +505,116 @@ describe("table scan: pushdown, gather and late materialization never change the
         JSON.stringify({ seed, states: Object.fromEntries(reach.counts()) }),
       );
     },
+  );
+
+  // Law: reading ahead is optional (page/read-ahead.ts). Over a store whose reads cost a
+  // transaction, a scan gives the same rows, and is refused for memory only where the same scan
+  // without it is.
+  it.each(seedsFor("next-scan-read-ahead", [0xb2c1, 0xb2c2]))(
+    "reading ahead changes neither the rows nor what fits (seed %i)",
+    async (seed) => {
+      const reach = createReach("next-scan-read-ahead", SCAN_READ_AHEAD_REACH);
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 200, max: 6000 }),
+          fc.boolean(),
+          fc.boolean(),
+          fc.option(fc.integer({ min: 1, max: 300 }), { nil: null }),
+          fc.integer(),
+          async (count, longText, predatesLate, demand, inner) => {
+            reach.beginHistory();
+            const source = rowsOf(mulberry32(inner), count, longText);
+            const space = new MemoryExtentSpace();
+            const table: TableSnapshot = {
+              tableId: 9,
+              schemaVersion: 1,
+              columns: DEFS,
+              liveRowCount: count,
+              segments: [await groupSegment(0, source, new Set(), predatesLate, space)],
+            };
+            const want = source.map((row) => expectedRow(row, predatesLate));
+            const run = async (transactional: boolean, limit: number) => {
+              let ahead = 0;
+              const budget = {
+                held: 0,
+                peak: 0,
+                allocate(bytes: number) {
+                  if (budget.held + bytes > limit) {
+                    if (ahead > 0) reach.reach("refusal beside pages read ahead");
+                    return false;
+                  }
+                  budget.held += bytes;
+                  budget.peak = Math.max(budget.peak, budget.held);
+                  return true;
+                },
+                free(bytes: number) {
+                  budget.held -= bytes;
+                },
+              };
+              const stored = space.view({ cache: false });
+              const pages: SpaceReader = {
+                ...(transactional ? { transactionalReads: true } : {}),
+                peek: () => null,
+                async read(refs, options) {
+                  const lease = await stored.read(refs, options);
+                  if (options.site !== "read-ahead") return lease;
+                  reach.reach("pages read ahead");
+                  if (refs.length > 2) reach.reach("several pages in one read");
+                  ahead += 1;
+                  return {
+                    bytes: lease.bytes,
+                    release() {
+                      ahead -= 1;
+                      lease.release();
+                    },
+                  };
+                },
+              };
+              if (demand !== null) reach.reach("row demand");
+              let rows: unknown[][] | null = null;
+              let scan: TableScan | null = null;
+              try {
+                scan = scanOf(table, space, null, {
+                  pages,
+                  reads: directChunkReads,
+                  budget,
+                  targetBytes: 16 * 1024,
+                  ...(demand === null ? {} : { rowsNeeded: () => demand }),
+                });
+                rows = await collect(scan);
+              } catch (error) {
+                if (!outOfMemory(error)) throw error;
+              } finally {
+                scan?.close();
+              }
+              // A scan refused in its constructor belongs to a grant that closes with it.
+              if (scan === null) return { rows, peak: budget.peak };
+              expect(budget.held).toBe(0);
+              return { rows, peak: budget.peak };
+            };
+            const plain = await run(false, Infinity);
+            expect(plain.rows).toEqual(want);
+            expect((await run(true, Infinity)).rows).toEqual(want);
+            for (const share of [0.4, 0.6, 0.8, 0.95, 1, 1.1, 1.4]) {
+              const limit = Math.ceil(plain.peak * share);
+              const alone = await run(false, limit);
+              const read = await run(true, limit);
+              if (alone.rows === null) {
+                if (read.rows === null) reach.reach("refused with and without read-ahead");
+                else expect(read.rows).toEqual(want);
+                continue;
+              }
+              expect(alone.rows).toEqual(want);
+              expect(read.rows, `under ${String(limit)} bytes`).toEqual(want);
+              reach.reach("completed under a tight budget");
+            }
+          },
+        ),
+        { seed, numRuns: 24 },
+      );
+      reach.assertReached();
+    },
+    120_000,
   );
 
   it.each(seedsFor("next-scan-windows", [0xb2a1, 0xb2a2]))(

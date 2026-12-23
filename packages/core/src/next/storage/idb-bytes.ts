@@ -45,7 +45,7 @@
  * the at most two records straddling its ends (the only record reads on a write path): no step,
  * recursion or callback per record.
  */
-import { StoreCorruptionError } from "./contract.js";
+import { StoreCorruptionError, type RangeRead } from "./contract.js";
 import type { CacheMemory } from "./extents.js";
 import type { IdbDatabaseLike, IdbKey, IdbTransactionLike } from "./idb-like.js";
 
@@ -68,6 +68,18 @@ export const CHARGE_STEP = 64 * 1024;
 export const LOAD_PAGE = 4096;
 /** Serial metadata reads hold at most one small index page and one native byte record. */
 export const SERIAL_READ_PAGE = 128;
+
+/**
+ * `readMany` holds at most this many native record bytes in flight: what one 1 MiB slab read can
+ * already hold (its own records and the two that straddle its ends).
+ */
+export const READ_MANY_BYTES = 1024 * 1024 + 2 * IDB_RECORD_BYTES;
+/**
+ * `readMany` finds its records with one index request per run of ranges this close together and
+ * this long: at most 1,024 index entries each (an extent is at least 4 KiB).
+ */
+const INDEX_RUN_GAP = 1024 * 1024;
+const INDEX_RUN_SPAN = 4 * 1024 * 1024;
 
 /**
  * Runs `run(0)`, `run(1)`, … `run(count - 1)` in order, each calling `done` when finished (at once
@@ -796,6 +808,87 @@ export class ByteStore {
         for (const entry of entries) issue(entry);
       });
     });
+  }
+
+  /**
+   * `read` for several disjoint ranges, ascending by offset, in one transaction. Each record is
+   * read once however many ranges it holds, and at most `READ_MANY_BYTES` of records are in flight.
+   */
+  readMany(tx: IdbTransactionLike, reads: readonly RangeRead[]): void {
+    const wanted = reads.filter(({ target }) => target.length > 0);
+    let previous = 0;
+    for (const { offset, target } of wanted) {
+      if (offset < previous) throw new RangeError("Grouped reads must be ascending and disjoint");
+      previous = offset + target.length;
+      target.fill(0);
+    }
+    const index = tx.store(this.indexName),
+      records = tx.store(this.name);
+    const queue: Array<{ readonly entry: IndexEntry; readonly first: number }> = [];
+    let issued = 0,
+      inFlight = 0;
+    const pump = (): void => {
+      while (issued < queue.length) {
+        const next = queue[issued];
+        if (next === undefined) return;
+        const { entry, first } = next;
+        if (inFlight > 0 && inFlight + entry.length > READ_MANY_BYTES) return;
+        issued += 1;
+        inFlight += entry.length;
+        records.get(entry.offset, (value) => {
+          inFlight -= entry.length;
+          const found = value as StoredRecord | undefined;
+          if (!(found?.bytes instanceof ArrayBuffer) || found.bytes.byteLength !== entry.length)
+            throw corrupt(
+              `record ${String(entry.offset)} of ${this.name} is missing or disagrees with its entry`,
+            );
+          const end = entry.offset + entry.length;
+          for (let k = first; k < wanted.length; k++) {
+            const read = wanted[k];
+            if (read === undefined || read.offset >= end) break;
+            const from = Math.max(read.offset, entry.offset);
+            const to = Math.min(read.offset + read.target.length, end);
+            if (to > from)
+              read.target.set(
+                new Uint8Array(found.bytes, from - entry.offset, to - from),
+                from - read.offset,
+              );
+          }
+          pump();
+        });
+      }
+    };
+    for (let at = 0; at < wanted.length;) {
+      const start = wanted[at]?.offset ?? 0;
+      const run = at;
+      let end = start;
+      for (; at < wanted.length; at++) {
+        const read = wanted[at];
+        if (read === undefined) break;
+        const stop = read.offset + read.target.length;
+        if (at > run && (read.offset - end > INDEX_RUN_GAP || stop - start > INDEX_RUN_SPAN)) break;
+        end = stop;
+      }
+      index.last({ upper: start, upperOpen: true }, (before) => {
+        index.getAll({ lower: start, upper: end, upperOpen: true }, (inside) => {
+          let previousEnd = -1,
+            first = run;
+          for (const entry of before === undefined ? inside : [before, ...inside]) {
+            if (!isEntry(entry) || entry.offset < previousEnd)
+              throw corrupt(`${this.indexName} is malformed near ${String(start)}`);
+            previousEnd = entry.offset + entry.length;
+            // The first range that ends past the record's start: the record holds bytes of it or none.
+            for (; first < wanted.length; first++) {
+              const read = wanted[first];
+              if (read !== undefined && read.offset + read.target.length > entry.offset) break;
+            }
+            const read = wanted[first];
+            if (read !== undefined && read.offset < previousEnd) queue.push({ entry, first });
+          }
+          pump();
+        });
+      });
+    }
   }
 
   #readSerial(tx: IdbTransactionLike, offset: number, target: Uint8Array, then: () => void): void {

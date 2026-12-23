@@ -18,7 +18,7 @@ import type {
   SpaceStats,
 } from "../storage/extents.js";
 
-export type { ByteBudget, ReadLease } from "../storage/extents.js";
+export type { BlobRef, ByteBudget, ReadLease } from "../storage/extents.js";
 export { MAX_BLOB_BYTES, MAX_READ_BYTES, ReadDeniedError } from "../storage/extents.js";
 
 /** Verified, cached reads (B1 `ExtentReader`). */

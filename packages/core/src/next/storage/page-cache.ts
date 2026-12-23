@@ -20,8 +20,9 @@
  *   charged evicts probation (never protected) to make room, so a one-pass scan recycles
  *   probation and leaves hot directories, roots and fences alone. `oldestUnusedAt` is when the
  *   next victim was last used, so the governor can evict across caches oldest first.
- * - **Misses** of one call are planned into slabs (slabs.ts), read one slab at a time into the
- *   shared 1 MiB read slab (serialized: the slab is one buffer), verified and copied out.
+ * - **Misses** of one call are planned into slabs (slabs.ts), read into the shared 1 MiB read slab
+ *   (serialized: the slab is one buffer), verified and copied out: one slab at a time, or as many
+ *   as fit the buffer when the session reads them in one request (`readDataRanges`, IndexedDB).
  * - **Reentrancy.** The governor may call `evict` from inside any charge or release this class
  *   makes (`memory/governor.ts` rule 7). Every list or map change is complete before a call out,
  *   and pinned entries are never in a list, so a nested eviction sees a consistent cache.
@@ -42,7 +43,7 @@ import {
   type ReadLease,
   type ReadOptions,
 } from "./extents.js";
-import { MAX_SLAB, MAX_SLAB_GAP, planSlabs } from "./slabs.js";
+import { MAX_SLAB, MAX_SLAB_GAP, planSlabs, type Slab } from "./slabs.js";
 
 /**
  * Bytes charged per cached entry beyond its data: the entry, its slots in the address and extent
@@ -138,6 +139,12 @@ interface OwnedSlabs {
   readonly views: Array<{ readonly bytes: Uint8Array; readonly checksum: number }>;
   /** The pooled buffer the lease's views live in (`ReadOptions.reuseBuffers`), or null. */
   pooled: ArrayBuffer | null;
+}
+
+/** One planned slab and the buffer it is read into. */
+interface SlabRead {
+  readonly slab: Slab;
+  readonly target: Uint8Array;
 }
 
 const align8 = (bytes: number): number => (bytes + 7) & ~7;
@@ -519,7 +526,7 @@ export class PageCache implements EvictableCacheLike {
     }));
     const slabs = planSlabs(ranges);
     const work = async (buffer: Uint8Array): Promise<void> => {
-      for (const slab of slabs) {
+      for (let next = 0; next < slabs.length;) {
         // Keep exact export continuations cooperative even on synchronous OPFS handles.
         if (owned) {
           const pause = pauseIfDue({ ...task, ...(signal ? { signal } : {}) });
@@ -527,36 +534,68 @@ export class PageCache implements EvictableCacheLike {
         }
         signal?.throwIfAborted();
         this.#live();
-        const target = buffer.subarray(0, slab.length);
-        await this.#session.readDataInto(slab.offset, target);
-        this.#platformReads += 1;
-        this.#bytesRead += slab.length;
-        for (const member of slab.members) {
-          const miss = misses[member];
-          if (miss === undefined) continue;
-          const { key, ref } = miss;
-          const address = ref.extent.offset + ref.offset;
-          const start = address - slab.offset;
-          const bytes = target.slice(start, start + ref.length);
-          if (xxHash32(bytes) !== ref.checksum)
-            throw new StoreCorruptionError(
-              `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
-            );
-          this.#misses += 1;
-          if (owned !== undefined) {
-            owned.bytes += bytes.length;
-            this.#pinnedBytes += bytes.length;
-            if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
-            resolved.set(key, bytes);
-          } else {
-            const entry = this.#insertPinned(ref, address, bytes);
-            held.push(entry);
-            resolved.set(key, entry.bytes);
-          }
+        // As many slabs as the buffer holds, when the session reads them in one request.
+        const batch: SlabRead[] = [];
+        let used = 0;
+        for (; next < slabs.length; next++) {
+          const slab = slabs[next];
+          if (slab === undefined) break;
+          if (
+            batch.length > 0 &&
+            (this.#session.readDataRanges === undefined || used + slab.length > buffer.length)
+          )
+            break;
+          batch.push({ slab, target: buffer.subarray(used, used + slab.length) });
+          used += slab.length;
         }
+        await this.#readSlabs(batch);
+        for (const { slab, target } of batch)
+          for (const member of slab.members) {
+            const miss = misses[member];
+            if (miss === undefined) continue;
+            const { key, ref } = miss;
+            const address = ref.extent.offset + ref.offset;
+            const start = address - slab.offset;
+            const bytes = target.slice(start, start + ref.length);
+            if (xxHash32(bytes) !== ref.checksum)
+              throw new StoreCorruptionError(
+                `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
+              );
+            this.#misses += 1;
+            if (owned !== undefined) {
+              owned.bytes += bytes.length;
+              this.#pinnedBytes += bytes.length;
+              if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
+              resolved.set(key, bytes);
+            } else {
+              const entry = this.#insertPinned(ref, address, bytes);
+              held.push(entry);
+              resolved.set(key, entry.bytes);
+            }
+          }
       }
     };
     await this.withReadSlab(work);
+  }
+
+  /** Whether every store read costs a transaction (`ExtentReader.transactionalReads`). */
+  get transactionalReads(): boolean {
+    return this.#session.readDataRanges !== undefined;
+  }
+
+  /** Fills each slab's target: one store request for all of them when the session has one. */
+  async #readSlabs(batch: readonly SlabRead[]): Promise<void> {
+    if (batch.length > 1 && this.#session.readDataRanges !== undefined) {
+      await this.#session.readDataRanges(
+        batch.map(({ slab, target }) => ({ offset: slab.offset, target })),
+      );
+      this.#platformReads += 1;
+    } else
+      for (const { slab, target } of batch) {
+        await this.#session.readDataInto(slab.offset, target);
+        this.#platformReads += 1;
+      }
+    for (const { slab } of batch) this.#bytesRead += slab.length;
   }
 
   /**
@@ -603,33 +642,36 @@ export class PageCache implements EvictableCacheLike {
     this.#pinnedBytes += members;
     if (size !== null) owned.pooled = this.#takePooled(size);
     let cursor = 0;
-    for (const slab of slabs) {
+    const grouped = this.#session.readDataRanges !== undefined;
+    for (let next = 0; next < slabs.length;) {
       signal?.throwIfAborted();
       this.#live();
-      let buffer: Uint8Array;
-      if (owned.pooled === null) buffer = new Uint8Array(slab.length);
-      else {
-        buffer = new Uint8Array(owned.pooled, cursor, slab.length);
-        cursor += align8(slab.length);
+      const batch: SlabRead[] = [];
+      for (const slab of grouped ? slabs : slabs.slice(next, next + 1)) {
+        next += 1;
+        if (owned.pooled === null) batch.push({ slab, target: new Uint8Array(slab.length) });
+        else {
+          batch.push({ slab, target: new Uint8Array(owned.pooled, cursor, slab.length) });
+          cursor += align8(slab.length);
+        }
       }
-      await this.#session.readDataInto(slab.offset, buffer);
-      this.#platformReads += 1;
-      this.#bytesRead += slab.length;
-      for (const member of slab.members) {
-        const miss = misses[member];
-        if (miss === undefined) continue;
-        const { key, ref } = miss;
-        const address = ref.extent.offset + ref.offset;
-        const start = address - slab.offset;
-        const bytes = buffer.subarray(start, start + ref.length);
-        if (xxHash32(bytes) !== ref.checksum)
-          throw new StoreCorruptionError(
-            `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
-          );
-        this.#misses += 1;
-        resolved.set(key, bytes);
-        if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
-      }
+      await this.#readSlabs(batch);
+      for (const { slab, target: buffer } of batch)
+        for (const member of slab.members) {
+          const miss = misses[member];
+          if (miss === undefined) continue;
+          const { key, ref } = miss;
+          const address = ref.extent.offset + ref.offset;
+          const start = address - slab.offset;
+          const bytes = buffer.subarray(start, start + ref.length);
+          if (xxHash32(bytes) !== ref.checksum)
+            throw new StoreCorruptionError(
+              `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
+            );
+          this.#misses += 1;
+          resolved.set(key, bytes);
+          if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
+        }
     }
   }
 

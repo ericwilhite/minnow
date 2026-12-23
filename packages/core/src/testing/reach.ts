@@ -884,6 +884,16 @@ export const STORAGE_BOUNDED_IO_REACH = [
 ] as const;
 
 /** Full-scan shared windows: the default and override must cover cold and resident reads. */
+/** A scan over a store whose reads cost transactions, under any budget (exec/table-scan.ts). */
+export const SCAN_READ_AHEAD_REACH = [
+  "pages read ahead",
+  "several pages in one read",
+  "refusal beside pages read ahead",
+  "completed under a tight budget",
+  "refused with and without read-ahead",
+  "row demand",
+] as const;
+
 export const SCAN_WINDOW_RESIDENCY_REACH = [
   "default cold",
   "default resident",
@@ -15815,4 +15825,21 @@ export const LARGE_VALUE_LIMIT_REACH = [
   "accepted out of line",
   "reopened and read back",
   "jsonb parameter refused for memory",
+] as const;
+
+/**
+ * Source sizing over stored pages (next/page/sizing-reads.test.ts): each page shape sizing treats
+ * apart, sized for a window and for one value, with its reads grouped and one by one.
+ */
+export const SIZING_READS_REACH = [
+  "gzip page",
+  "dictionary chunk with later plain pages",
+  "longest value on a plain page of a dictionary chunk",
+  "out-of-line values",
+  "out-of-line values of a page across windows",
+  "null page",
+  "plain chunk sized without a page read",
+  "grouped reads",
+  "row prefix",
+  "one-row recipe",
 ] as const;

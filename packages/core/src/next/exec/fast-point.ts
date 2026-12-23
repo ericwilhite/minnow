@@ -18,12 +18,11 @@ import {
 import {
   MEMORY_CHUNK_ROWS,
   SnapshotReleasedError,
-  type GroupSegment,
   type MemorySegment,
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import type { ByteBudget } from "../access/space.js";
+import type { BlobRef, ByteBudget, SpaceReader } from "../access/space.js";
 import {
   MetadataReader,
   metadataCachesFor,
@@ -37,6 +36,9 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
+import { admitAhead, ColumnsAhead } from "../page/columns-ahead.js";
+import { pagesForPickedRows, type ChunkDirectory } from "../page/directory.js";
+import { blobOf } from "../page/reader.js";
 import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { isValid, setValid } from "../vector/validity.js";
@@ -53,7 +55,7 @@ import { isValidSlot } from "./kernels/vectors.js";
 import { isByteCollation } from "./sort-keys.js";
 import { columnStoreFixedBytes } from "./column-store.js";
 import { ResultSink, resultFrameMetadataBytes } from "./result-sink.js";
-import type { ChunkPages } from "./scan.js";
+import { engineChunkReads, type ChunkPages } from "./scan.js";
 
 type IndexLeaf = Extract<Rel, { op: "keyLookup" | "indexRange" }>;
 type SortRel = Extract<Rel, { op: "sort" }>;
@@ -2554,14 +2556,93 @@ function executeFastRowsAfterReserve(
   return finishWithLocators(execCollect.locators, execCollect.count, execOrderSatisfied);
 }
 
+type StoredChunk = GroupRoot["columns"][number];
+
+/**
+ * One group's columns, over a store whose reads cost a transaction each: the fetch still opens
+ * and gathers one column at a time, but the directories of all of them are read together, then
+ * their pages. A `SELECT *` of one row otherwise costs two transactions per column.
+ */
+class FetchAhead {
+  readonly pages: SpaceReader;
+  readonly #ahead: ColumnsAhead;
+  /** The stored chunk of each fetched column; ends at the first one the group lacks. */
+  readonly #chunks: () => Iterable<StoredChunk>;
+
+  constructor(
+    runtime: QueryRuntime,
+    directories: ReturnType<typeof directoryCacheFor>,
+    chunks: () => Iterable<StoredChunk>,
+  ) {
+    const space = runtime.view.pages;
+    const ahead = new ColumnsAhead(space, {
+      directories,
+      signal: runtime.signal,
+      admit: admitAhead(runtime.governor, "fast-point/read-ahead"),
+    });
+    this.#ahead = ahead;
+    this.#chunks = chunks;
+    this.pages = {
+      peek: (ref, options) => ahead.peek(ref) ?? space.peek(ref, options),
+      parsed: (ref) => space.parsed?.(ref) ?? null,
+      attach: (ref, parsed, bytes, of) => space.attach?.(ref, parsed, bytes, of) ?? false,
+      read: (refs, options) => space.read(refs, options),
+    };
+  }
+
+  /** Before `chunk` opens: its directory and those of the columns after it. */
+  open(chunk: StoredChunk): Promise<void> | null {
+    return this.#ahead.open(chunk, () => this.#from(chunk));
+  }
+
+  /** Before `chunk` loads: its blobs for `rows` and those of the columns after it. */
+  load(chunk: StoredChunk, rows: Uint32Array): Promise<void> | null {
+    const directory = this.#ahead.directory(chunk);
+    if (directory === null) return null;
+    return this.#ahead.load(blobsOf(chunk, directory, rows), () => this.#blobsFrom(chunk, rows));
+  }
+
+  drop(): void {
+    this.#ahead.drop();
+  }
+
+  *#from(first: StoredChunk): Generator<StoredChunk> {
+    let started = false;
+    for (const chunk of this.#chunks()) if ((started ||= chunk === first)) yield chunk;
+  }
+
+  *#blobsFrom(first: StoredChunk, rows: Uint32Array): Generator<BlobRef> {
+    for (const chunk of this.#from(first)) {
+      const directory = this.#ahead.directory(chunk);
+      if (directory === null) return;
+      yield* blobsOf(chunk, directory, rows);
+    }
+  }
+}
+
+/** What gathering `rows` of a chunk loads. */
+function* blobsOf(
+  chunk: StoredChunk,
+  directory: ChunkDirectory,
+  rows: Uint32Array,
+): Generator<BlobRef> {
+  for (const page of pagesForPickedRows(directory.pages, rows)) {
+    const entry = directory.pages[page];
+    if (entry !== undefined) yield blobOf(chunk, entry);
+  }
+  if (directory.dictionary !== null) yield blobOf(chunk, directory.dictionary);
+}
+
 function gatherStoredChunk(
-  chunk: NonNullable<ReturnType<GroupSegment["chunk"]>>,
+  chunk: StoredChunk,
   type: PhysicalType,
   positions: Uint32Array,
   runtime: QueryRuntime,
   scratchGrant: Grant,
   directories: ReturnType<typeof directoryCacheFor>,
   openReaders: ChunkPages[],
+  /** With it, `positions` are the caller's own, never the shared scratch: a read may retry. */
+  ahead: FetchAhead | null,
 ): MaybePromise<FlatVector | null> {
   const finishGather = (
     reader: ChunkPages,
@@ -2604,26 +2685,32 @@ function gatherStoredChunk(
   const afterOpen = (reader: ChunkPages, pos: Uint32Array): MaybePromise<FlatVector | null> => {
     openReaders.push(reader);
     const pages = reader.pagesForRows(pos);
-    if (pages.some((page) => !reader.isLoaded(page))) {
+    const load = (rows: Uint32Array): MaybePromise<FlatVector | null> => {
       const loaded = reader.load(pages);
       if (isPromise(loaded)) {
-        const ownedPos = pos.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(pos) : pos;
+        const ownedPos = rows.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(rows) : rows;
         return loaded.then(() => afterLoad(reader, pages, ownedPos));
       }
-    }
-    return afterLoad(reader, pages, pos);
+      return afterLoad(reader, pages, rows);
+    };
+    if (pages.every((page) => reader.isLoaded(page))) return afterLoad(reader, pages, pos);
+    const read = ahead?.load(chunk, pos) ?? null;
+    return read === null ? load(pos) : read.then(() => load(pos));
   };
 
-  const readerMaybe = runtime.request.reads.open(runtime.view.pages, chunk, {
-    budget: scratchGrant,
-    ...(directories === undefined ? {} : { directories }),
-  });
-  if (isPromise(readerMaybe)) {
-    const ownedPos =
-      positions.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(positions) : positions;
-    return readerMaybe.then((reader) => afterOpen(reader, ownedPos));
-  }
-  return afterOpen(readerMaybe, positions);
+  const open = (pos: Uint32Array): MaybePromise<FlatVector | null> => {
+    const reader = runtime.request.reads.open(ahead?.pages ?? runtime.view.pages, chunk, {
+      budget: scratchGrant,
+      ...(directories === undefined ? {} : { directories }),
+    });
+    if (isPromise(reader)) {
+      const ownedPos = pos.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(pos) : pos;
+      return reader.then((opened) => afterOpen(opened, ownedPos));
+    }
+    return afterOpen(reader, pos);
+  };
+  const read = ahead?.open(chunk) ?? null;
+  return read === null ? open(positions) : read.then(() => open(positions));
 }
 
 function fetchFromOneSegment(
@@ -2650,6 +2737,18 @@ function fetchFromOneSegment(
     ): MaybePromise<FlatVector[] | null> => {
       openedRoots.push(held);
       const cols = held.value.columns;
+      const ahead =
+        colCount > 1 &&
+        runtime.view.pages.transactionalReads === true &&
+        engineChunkReads(runtime.request.reads)
+          ? new FetchAhead(runtime, directories, function* () {
+              for (const id of fetchColumnIds) {
+                const chunk = cols.find((candidate) => candidate.columnId === id);
+                if (chunk === undefined) return;
+                yield chunk;
+              }
+            })
+          : null;
       const stepCol = (
         cStart: number,
         activePos: Uint32Array,
@@ -2672,6 +2771,7 @@ function fetchFromOneSegment(
             scratchGrant,
             directories,
             openReaders,
+            ahead,
           );
           if (isPromise(target)) {
             const ownedPos =
@@ -2689,7 +2789,20 @@ function fetchFromOneSegment(
         }
         return out;
       };
-      return stepCol(0, pos);
+      if (ahead === null) return stepCol(0, pos);
+      let fetched: MaybePromise<FlatVector[] | null>;
+      try {
+        fetched = stepCol(0, pos.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(pos) : pos);
+      } catch (error) {
+        ahead.drop();
+        throw error;
+      }
+      if (isPromise(fetched))
+        return fetched.finally(() => {
+          ahead.drop();
+        });
+      ahead.drop();
+      return fetched;
     };
 
     const rootMaybe = metadata.groupRoot(seg.group.root, scratchGrant);

@@ -74,6 +74,7 @@ import {
   type AcquireOptions,
   type DataRange,
   type OwnerLease,
+  type RangeRead,
   type ReleaseReport,
   type ScratchSpace,
   type ScratchMetadata,
@@ -1015,6 +1016,14 @@ class IdbSession implements StoreSession {
     this.#checkData(offset, target.length);
     await this.#read([this.#data.name, this.#data.indexName], (tx) => {
       this.#data.read(tx, offset, target, () => undefined, options?.serialRecords === true);
+    });
+  }
+
+  async readDataRanges(reads: readonly RangeRead[]): Promise<void> {
+    this.#live();
+    for (const { offset, target } of reads) this.#checkData(offset, target.length);
+    await this.#read([this.#data.name, this.#data.indexName], (tx) => {
+      this.#data.readMany(tx, reads);
     });
   }
 

@@ -38,10 +38,10 @@ describe("compressed download budgets", () => {
     expect(broker.totalGzipBytes, "1.0 SharedWorker broker gzip bytes").toBeLessThanOrEqual(
       4 * 1024,
     );
-    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,287.6 KiB gz measured).
+    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,310.6 KiB gz measured).
     expect(
       worker.totalGzipBytes + client.totalGzipBytes + broker.totalGzipBytes,
       "1.0 worker + client + broker gzip bytes",
-    ).toBeLessThanOrEqual(1_310 * 1024);
+    ).toBeLessThanOrEqual(1_314 * 1024);
   });
 });

@@ -68,6 +68,7 @@ export class ReadStep {
 
   reader(pages: SpaceReader, nonRetaining = false): SpaceReader {
     return {
+      ...(pages.transactionalReads === true ? { transactionalReads: true } : {}),
       peek: (ref, options) =>
         pages.peek(
           ref,

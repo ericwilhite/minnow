@@ -92,14 +92,19 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/space.js";
+import {
+  ReadDeniedError,
+  type BlobRef,
+  type ByteBudget,
+  type SpaceReader,
+} from "../access/space.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { EncodedPageCheck } from "../page/consume.js";
-import { DecodeFact } from "../page/reader.js";
+import { blobOf, DecodeFact } from "../page/reader.js";
 import { LOCATOR_POSITIONS } from "../vector/locator.js";
 import { allocateSelection } from "../vector/validity.js";
 import {
@@ -146,7 +151,9 @@ import {
   type PushedColumn,
   type PushedPredicate,
 } from "./pushdown.js";
-import { engineChunkReads, type ChunkPages, type ChunkReads } from "./scan.js";
+import { engineChunkReads, type ChunkPages, type ChunkReads, type ColumnChunkRef } from "./scan.js";
+import { ReadAhead } from "../page/read-ahead.js";
+import { isDictionaryPage } from "../page/sizing-need.js";
 import { PAGE_CONSUMER_METADATA_BYTES, type ScanPageConsumer } from "./page-consumer.js";
 
 /** Fixed staging needed when a scan reaches a resident or re-pointed memory segment.
@@ -345,6 +352,11 @@ export interface TableScanOptions {
   readonly singleRows?: boolean;
   /** Rows whose pages are read and held together, and the most a batch has (`ReadBound.spanRows`). */
   readonly intervalRows?: number;
+  /**
+   * The consumer's own demand where `rowsNeeded` also holds a step to fewer rows (one-row steps
+   * under pressure): how far pages may be read ahead. Default: `rowsNeeded`, else the whole source.
+   */
+  readonly rowsAhead?: () => number;
   /** Synchronous work between the scan's task yields (default `YIELD_INTERVAL_MS`). */
   readonly yieldIntervalMs?: number;
   /** The clock in ms (default `performance.now`); injectable for tests. */
@@ -496,6 +508,8 @@ const DECODE_HEADER_PROVES_SAFE: EncodedPageCheck = (view) =>
  */
 class ScanMemory implements TargetMemory, ByteBudget {
   reserve = 0;
+  /** Optional memory of the scan's own (its read-ahead): given back before anything is refused. */
+  spare: { readonly held: boolean; drop(): void } | null = null;
   constructor(
     readonly budget: ByteBudget,
     readonly buffers?: {
@@ -512,7 +526,7 @@ class ScanMemory implements TargetMemory, ByteBudget {
       this.reserve -= bytes;
       return true;
     }
-    if (!this.budget.allocate(bytes - this.reserve)) return false;
+    if (!this.#more(bytes - this.reserve)) return false;
     this.reserve = 0;
     return true;
   }
@@ -526,11 +540,20 @@ class ScanMemory implements TargetMemory, ByteBudget {
       this.reserve -= bytes;
       return true;
     }
-    const owner = this.budget as ByteBudget & { optionalAllocate?(bytes: number): boolean };
-    const more = bytes - this.reserve;
-    if (!(owner.optionalAllocate?.(more) ?? owner.allocate(more))) return false;
+    if (!this.#optional(bytes - this.reserve)) return false;
     this.reserve = 0;
     return true;
+  }
+  #optional(bytes: number): boolean {
+    const owner = this.budget as ByteBudget & { optionalAllocate?(bytes: number): boolean };
+    return owner.optionalAllocate?.(bytes) ?? owner.allocate(bytes);
+  }
+  #more(bytes: number): boolean {
+    if (this.spare?.held === true) {
+      if (this.#optional(bytes)) return true;
+      this.spare.drop();
+    }
+    return this.budget.allocate(bytes);
   }
   free(bytes: number): void {
     this.budget.free(bytes);
@@ -545,7 +568,7 @@ class ScanMemory implements TargetMemory, ByteBudget {
   /** Takes `bytes` ahead of a decode; false when the budget refuses. */
   prepay(bytes: number): boolean {
     if (bytes <= 0) return true;
-    if (!this.budget.allocate(bytes)) return false;
+    if (!this.#more(bytes)) return false;
     this.reserve += bytes;
     return true;
   }
@@ -576,6 +599,13 @@ const SHARED_PLACEHOLDER: Vector = {
   length: 0,
   value: allocateFlat({ kind: "bool" }, 1),
 };
+
+/** Pages one column has to load for a batch. */
+interface PageLoad {
+  readonly column: number;
+  readonly reader: ChunkPages;
+  readonly pages: readonly number[];
+}
 
 export class TableScan implements BatchSource {
   readonly stats: ScanStats = {
@@ -639,6 +669,11 @@ export class TableScan implements BatchSource {
   #loan: Loan | null = null;
   readonly #readAbort = ownedController();
   readonly #reads: ChunkReads;
+  /** The scan's reader: serves the directories read ahead for a group's columns, if any. */
+  readonly #pages: SpaceReader;
+  /** The store's reads cost a transaction each: gather them (`ExtentReader.transactionalReads`). */
+  readonly #transactional: boolean;
+  #ahead: ReadAhead | null = null;
   /**
    * An injected `ChunkReads` is code outside the engine: each open gets an I/O target of its own
    * (`ioLink`), for its signal and its task's, so one reader's listener cannot keep another's
@@ -663,6 +698,18 @@ export class TableScan implements BatchSource {
     this.#locatorRun = options.locatorRun;
     this.#reads = options.reads;
     this.#injected = !engineChunkReads(options.reads);
+    this.#transactional = !this.#injected && options.pages.transactionalReads === true;
+    const { pages } = options;
+    this.#pages = this.#transactional
+      ? {
+          transactionalReads: true,
+          peek: (ref, peek) => this.#ahead?.peek(ref) ?? pages.peek(ref, peek),
+          parsed: (ref) => pages.parsed?.(ref) ?? null,
+          attach: (ref, parsed, bytes, of) => pages.attach?.(ref, parsed, bytes, of) ?? false,
+          read: async (refs, read) =>
+            this.#ahead?.lease(refs, read.budget) ?? pages.read(refs, read),
+        }
+      : pages;
     this.#transferOutputs =
       (options.transferOutputs === true || options.transferOutputs === "dictionary") &&
       options.filter === null &&
@@ -1489,10 +1536,11 @@ export class TableScan implements BatchSource {
           columns.push({ opened: false, pages: null, missing: null, hasLarge: false });
           continue;
         }
+        yield* this.#directoriesAhead(segment, chunk, c, (k) => eagerSet?.has(k) !== false);
         // Its page and value leases are charged through the scan's memory (see `ScanMemory`).
         const { signal, task } = targets();
         const pages = yield* this.#wait(
-          this.#reads.open(this.#options.pages, chunk, {
+          this.#reads.open(this.#pages, chunk, {
             budget: this.#memory,
             signal,
             ...(this.#options.directories === undefined
@@ -1512,6 +1560,7 @@ export class TableScan implements BatchSource {
         const hasLarge = pages.hasLarge ?? (pages.pageEntry === undefined || hasLargeRegion(pages));
         columns.push({ opened: true, pages, missing: null, hasLarge });
       }
+      this.#ahead?.drop();
       // Prune: a pushed conjunct the chunk's statistics rule out skips the group unread.
       const pushed: PushedColumn[] = [];
       const deferred: number[] = [];
@@ -1627,10 +1676,132 @@ export class TableScan implements BatchSource {
         fresh: false,
       });
     } catch (error) {
+      this.#ahead?.drop();
       for (const pages of opened) pages.close();
       this.#endSegment(segment);
       throw error;
     }
+  }
+
+  /** The scan's read-ahead, funded from what its grant has to spare (`ScanMemory.spare`). */
+  #readAhead(): ReadAhead {
+    if (this.#ahead !== null) return this.#ahead;
+    const ahead = new ReadAhead(this.#options.pages, {
+      signal: this.#readAbort.signal,
+      task: this.#readTask,
+      ...(this.#options.directoryOnce === true || this.#options.pageOnce === true
+        ? { retain: false }
+        : {}),
+      admit: (bytes) => {
+        if (!this.#memory.optionalAllocate(bytes)) return null;
+        let left = bytes;
+        return {
+          allocate(need) {
+            if (need > left) return false;
+            left -= need;
+            return true;
+          },
+          free(back) {
+            left += back;
+          },
+          close: () => {
+            this.#memory.free(bytes);
+          },
+        };
+      },
+    });
+    this.#ahead = ahead;
+    this.#memory.spare = ahead;
+    return ahead;
+  }
+
+  /**
+   * Before `loads[k]` loads over a store whose reads cost transactions: reads its pages with those
+   * of the columns after it, up to one slab. Where the scan is sure to need them (no filter, as far
+   * as its consumer still asks for rows) the pages of the rows after `spec` follow: a small batch
+   * (one row under pressure) otherwise reads its table a page per transaction. Each reader still
+   * charges and releases its own pages, so a page never waits for its neighbours to be freed.
+   */
+  *#pagesAhead(
+    group: OpenGroup,
+    spec: DecodeSpec,
+    all: boolean,
+    loads: readonly PageLoad[],
+    k: number,
+  ): Step<void> {
+    const chunkOf = (c: number): ColumnChunkRef | null => group.segment.chunk(at(this.#defs, c).id);
+    const blobs = function* ({ column, reader, pages }: PageLoad): Generator<BlobRef> {
+      const chunk = chunkOf(column);
+      if (chunk === null || reader.pageEntry === undefined) return;
+      let coded = false;
+      for (const page of pages) {
+        const entry = reader.pageEntry(page);
+        coded ||= isDictionaryPage(entry);
+        yield blobOf(chunk, entry);
+      }
+      const dictionary = reader.directory.dictionary ?? null;
+      if (coded && dictionary !== null && reader.dictionary === null)
+        yield blobOf(chunk, dictionary);
+    };
+    const ahead = this.#readAhead();
+    let missing = false;
+    for (const ref of blobs(at(loads, k))) if ((missing ||= ahead.misses(ref))) break;
+    if (!missing) return;
+    const sure = all && this.#options.filter === null && group.deletions === null;
+    const demand = (this.#options.rowsAhead ?? this.#options.rowsNeeded)?.() ?? Infinity;
+    const later = sure && "from" in spec ? spec.to : Infinity;
+    const end = "from" in spec ? Math.min(group.segment.rowCount, spec.from + demand) : 0;
+    const { columns } = group;
+    yield* this.#wait(
+      ahead.read(function* () {
+        for (const load of loads.slice(k)) yield* blobs(load);
+        for (let row = later; row < end; row += BATCH_ROWS)
+          for (let c = 0; c < columns.length; c++) {
+            const reader = at(columns, c).pages;
+            const chunk = reader === null ? null : chunkOf(c);
+            if (reader?.pageEntry === undefined || chunk === null) continue;
+            const [first, stop] = reader.pagesInRange(row, Math.min(end, row + BATCH_ROWS));
+            for (let page = first; page < stop; page++) {
+              const entry = reader.pageEntry(page);
+              // A page that began in an earlier step was named there.
+              if (entry.firstRow >= row) yield blobOf(chunk, entry);
+            }
+          }
+      }),
+      () => {
+        ahead.drop();
+      },
+    );
+  }
+
+  /**
+   * Before column `c` opens over a store whose reads cost transactions: the directories of the
+   * columns from `c` on that `wanted` names and the scan still lacks, in one read.
+   */
+  *#directoriesAhead(
+    segment: GroupSegment,
+    chunk: ColumnChunkRef,
+    c: number,
+    wanted: (column: number) => boolean,
+  ): Step<void> {
+    if (!this.#transactional) return;
+    const { directories } = this.#options;
+    const parsed = (ref: BlobRef): boolean => (directories?.peek(ref) ?? null) !== null;
+    if (parsed(chunk.directory)) return;
+    const ahead = this.#readAhead();
+    if (!ahead.misses(chunk.directory)) return;
+    const defs = this.#defs;
+    yield* this.#wait(
+      ahead.read(function* () {
+        for (let k = c; k < defs.length; k++) {
+          const next = wanted(k) ? segment.chunk(at(defs, k).id) : null;
+          if (next !== null && !parsed(next.directory)) yield next.directory;
+        }
+      }),
+      () => {
+        ahead.drop();
+      },
+    );
   }
 
   /** Opens any still-unopened output column readers in `cols` lazily when surviving rows need them. */
@@ -1638,48 +1809,55 @@ export class TableScan implements BatchSource {
     if (group.allOpen) return;
     const segment = group.segment;
     const links = this.#injected ? this.#groupLinks.get(segment) : undefined;
-    for (const c of cols) {
-      const col = at(group.columns, c);
-      if (col.opened) continue;
-      const def = at(this.#defs, c);
-      const chunk = segment.chunk(def.id);
-      if (chunk === null) {
-        col.missing = def.missing ?? nullOf(def.type);
+    const closed = (k: number): boolean => cols.includes(k) && !at(group.columns, k).opened;
+    try {
+      for (const c of cols) {
+        const col = at(group.columns, c);
+        if (col.opened) continue;
+        const def = at(this.#defs, c);
+        const chunk = segment.chunk(def.id);
+        if (chunk === null) {
+          col.missing = def.missing ?? nullOf(def.type);
+          col.opened = true;
+          continue;
+        }
+        yield* this.#directoriesAhead(segment, chunk, c, closed);
+        let signal = this.#readAbort.signal;
+        if (this.#injected) {
+          const link = ioLink(this.#readAbort.signal);
+          links?.push(link);
+          signal = link.signal;
+        }
+        const pages = yield* this.#wait(
+          this.#reads.open(this.#pages, chunk, {
+            budget: this.#memory,
+            signal,
+            ...(this.#options.directories === undefined
+              ? {}
+              : { directories: this.#options.directories }),
+            ...(this.#options.directoryOnce === true || this.#options.pageOnce === true
+              ? { once: true }
+              : {}),
+          }),
+          (late) => {
+            late.close();
+          },
+        );
+        const hasLarge = pages.hasLarge ?? (pages.pageEntry === undefined || hasLargeRegion(pages));
+        col.pages = pages;
+        col.hasLarge = hasLarge;
         col.opened = true;
-        continue;
+        if (hasLarge) group.anyLarge = true;
       }
-      let signal = this.#readAbort.signal;
-      if (this.#injected) {
-        const link = ioLink(this.#readAbort.signal);
-        links?.push(link);
-        signal = link.signal;
-      }
-      const pages = yield* this.#wait(
-        this.#reads.open(this.#options.pages, chunk, {
-          budget: this.#memory,
-          signal,
-          ...(this.#options.directories === undefined
-            ? {}
-            : { directories: this.#options.directories }),
-          ...(this.#options.directoryOnce === true || this.#options.pageOnce === true
-            ? { once: true }
-            : {}),
-        }),
-        (late) => {
-          late.close();
-        },
-      );
-      const hasLarge = pages.hasLarge ?? (pages.pageEntry === undefined || hasLargeRegion(pages));
-      col.pages = pages;
-      col.hasLarge = hasLarge;
-      col.opened = true;
-      if (hasLarge) group.anyLarge = true;
+    } finally {
+      this.#ahead?.drop();
     }
     if (cols === this.#all) group.allOpen = true;
   }
 
   /** A group's readers are closed: its root and its readers' target go. */
   #endSegment(segment: GroupSegment): void {
+    this.#ahead?.drop();
     segment.releaseRoot?.();
     const links = this.#groupLinks.get(segment);
     if (links === undefined) return;
@@ -2126,62 +2304,39 @@ export class TableScan implements BatchSource {
   /** Loads the pages of `cols` that `spec` touches, coalescing gathers via `loadTogether` when available. */
   *#loadPagesFor(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): Step<void> {
     if (group.windowRows > 0 && "from" in spec && spec.to <= group.windowEnd) return;
-    if (this.#options.reads.loadTogether !== undefined && cols.length > 1 && !("from" in spec)) {
-      const loads: Array<{ reader: ChunkPages; pages: number[] }> = [];
-      for (const c of cols) {
-        const pages = group.columns[c]?.pages;
-        if (pages === null || pages === undefined) continue;
-        const needed = pages.pagesForRows(spec.rows, 0, spec.count);
-        let missing: number[] | null = null;
-        for (const p of needed) {
-          if (!pages.isLoaded(p)) (missing ??= []).push(p);
-        }
-        if (missing !== null) {
-          this.stats.pagesRead += missing.length;
-          loads.push({ reader: pages, pages: missing });
-        }
-      }
-      if (loads.length > 0) {
-        yield* this.#wait(this.#options.reads.loadTogether(loads), () => {
-          if (group.retired && group.retained > 0) for (const load of loads) load.reader.release();
-        });
-      }
+    const loads: PageLoad[] = [];
+    for (const c of cols) {
+      const reader = group.columns[c]?.pages;
+      if (reader === null || reader === undefined) continue;
+      let pages: number[] | null = null;
+      if ("from" in spec) {
+        const [first, end] = reader.pagesInRange(spec.from, spec.to);
+        for (let p = first; p < end; p++) if (!reader.isLoaded(p)) (pages ??= []).push(p);
+      } else
+        for (const p of reader.pagesForRows(spec.rows, 0, spec.count))
+          if (!reader.isLoaded(p)) (pages ??= []).push(p);
+      if (pages !== null) loads.push({ column: c, reader, pages });
+    }
+    if (loads.length === 0) return;
+    const retired = (): void => {
+      if (group.retired && group.retained > 0) for (const { reader } of loads) reader.release();
+    };
+    // A range loads column by column (its window, `#prefetch`, is what groups it), and so does a
+    // gather whose reads are grouped ahead of it.
+    const { reads } = this.#options;
+    const gather = !("from" in spec) && !this.#transactional && cols.length > 1;
+    if (gather && reads.loadTogether !== undefined) {
+      for (const { pages } of loads) this.stats.pagesRead += pages.length;
+      yield* this.#wait(reads.loadTogether(loads), retired);
       return;
     }
-    for (const c of cols) {
-      const pages = group.columns[c]?.pages;
-      if (pages === null || pages === undefined) continue;
-      if ("from" in spec) {
-        const [first, end] = pages.pagesInRange(spec.from, spec.to);
-        if (end <= first) continue;
-        let allLoaded = true;
-        for (let p = first; p < end; p++) {
-          if (!pages.isLoaded(p)) {
-            allLoaded = false;
-            break;
-          }
-        }
-        if (allLoaded) continue;
-        const list =
-          end - first === 1 ? [first] : Array.from({ length: end - first }, (_, k) => first + k);
-        yield* this.#wait(loadProfiled(pages, list, this.stats), () => {
-          if (group.retired && group.retained > 0) pages.release();
-        });
-      } else {
-        const needed = pages.pagesForRows(spec.rows, 0, spec.count);
-        let allLoaded = true;
-        for (const p of needed) {
-          if (!pages.isLoaded(p)) {
-            allLoaded = false;
-            break;
-          }
-        }
-        if (allLoaded) continue;
-        yield* this.#wait(loadProfiled(pages, needed, this.stats), () => {
-          if (group.retired && group.retained > 0) pages.release();
-        });
-      }
+    const all = cols === this.#all;
+    for (const [k, { reader, pages }] of loads.entries()) {
+      if (this.#transactional) yield* this.#pagesAhead(group, spec, all, loads, k);
+      yield* this.#wait(loadProfiled(reader, pages, this.stats), retired);
     }
+    // Only a range's later rows are worth holding on to.
+    if (!all || !("from" in spec)) this.#ahead?.drop();
   }
 
   /** Loads pages (unless already loaded), then the out-of-line values of exactly what `spec` decodes. */
@@ -2191,50 +2346,16 @@ export class TableScan implements BatchSource {
     columns: readonly number[],
     pagesLoaded = false,
   ): Step<void> {
-    if (pagesLoaded && !group.anyLarge) return;
+    if (!pagesLoaded) yield* this.#loadPagesFor(group, spec, columns);
+    if (!group.anyLarge) return;
     for (const c of columns) {
-      const col = at(group.columns, c);
-      const pages = col.pages;
-      if (pages === null) continue;
-      if ("from" in spec) {
-        if (!pagesLoaded && !(group.windowRows > 0 && spec.to <= group.windowEnd)) {
-          const [first, end] = pages.pagesInRange(spec.from, spec.to);
-          let allLoaded = true;
-          for (let p = first; p < end; p++) {
-            if (!pages.isLoaded(p)) {
-              allLoaded = false;
-              break;
-            }
-          }
-          if (!allLoaded) {
-            const list =
-              end - first === 1
-                ? [first]
-                : Array.from({ length: end - first }, (_, k) => first + k);
-            yield* this.#wait(loadProfiled(pages, list, this.stats), () => {
-              if (group.retired && group.retained > 0) pages.release();
-            });
-          }
-        }
-        if (col.hasLarge) yield* this.#wait(pages.loadValues(spec.from, spec.to));
-      } else {
-        if (!pagesLoaded) {
-          const needed = pages.pagesForRows(spec.rows, 0, spec.count);
-          let allLoaded = true;
-          for (const p of needed) {
-            if (!pages.isLoaded(p)) {
-              allLoaded = false;
-              break;
-            }
-          }
-          if (!allLoaded) {
-            yield* this.#wait(loadProfiled(pages, needed, this.stats), () => {
-              if (group.retired && group.retained > 0) pages.release();
-            });
-          }
-        }
-        if (col.hasLarge) yield* this.#wait(pages.loadValuesOf(spec.rows, 0, spec.count));
-      }
+      const { pages, hasLarge } = at(group.columns, c);
+      if (pages === null || !hasLarge) continue;
+      yield* this.#wait(
+        "from" in spec
+          ? pages.loadValues(spec.from, spec.to)
+          : pages.loadValuesOf(spec.rows, 0, spec.count),
+      );
     }
   }
 
@@ -3265,6 +3386,7 @@ export class TableScan implements BatchSource {
    * then repays an outstanding loan (its bytes are free by then). Once; `#repay` retries.
    */
   #release(): void {
+    this.#ahead?.drop();
     if (!this.#released) {
       this.#released = true;
       this.#memoryScan?.abort();

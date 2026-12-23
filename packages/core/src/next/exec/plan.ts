@@ -2824,6 +2824,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),
                   singleRows: runtime.sourceBatchRows(rel.id) !== undefined,
                   intervalRows: runtime.sourceSpanRows(rel.id) ?? BATCH_ROWS,
+                  rowsAhead: () => rowsNeeded?.() ?? Infinity,
                 });
                 return fts.scan(runtime, rel, scan, countedSink, stops, retire);
               }),
@@ -6155,6 +6156,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // four-copy envelope (page/read-bounds.ts `compactValues`).
         compactValues = false,
         resultSizing = false,
+        // Single values are first bounded by their pages' lengths, which needs no page read.
+        exactValues = false,
+        coarseValues = false as boolean,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
       const sizeBound: typeof boundSource = (
@@ -6165,16 +6169,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         target,
         prefixRows,
         caches,
-      ) =>
-        boundSource(
+      ) => {
+        const coarse = source.singleValueBound === true && !exactValues;
+        coarseValues ||= coarse;
+        return boundSource(
           view,
-          compactValues ? { ...source, compactValues: true } : source,
+          {
+            ...source,
+            ...(compactValues ? { compactValues: true } : {}),
+            ...(coarse ? { coarseValue: true } : {}),
+          },
           governor,
           signal,
           target,
           prefixRows,
           caches,
         );
+      };
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
@@ -6563,6 +6574,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // consume nearly the entire servable budget, so downstream single-row expressions such as
         // `upper(body)` do not run out of scratch beside an unflushed memtable.
         const tightHeadroom = !overCap && progress > 0 && minimum + progress > budgetRoom;
+        // Beyond half of what is servable now, the looser value bounds could choose a tighter
+        // recipe or wait for memory the statement does not need: measure the values first.
+        if (coarseValues && !exactValues && 2 * (minimum + progress) > budgetRoom) {
+          exactValues = true;
+          continue;
+        }
         if (
           windows &&
           (overCap || tightHeadroom) &&

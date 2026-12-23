@@ -285,6 +285,12 @@ export interface StorageBackend {
   scratch(lease: OwnerLease): ScratchSpace | null;
 }
 
+/** One range of `StoreSession.readDataRanges`: fills `target` from `offset`. */
+export interface RangeRead {
+  readonly offset: number;
+  readonly target: Uint8Array;
+}
+
 export interface StoreSession {
   readonly epoch: number;
   /** Owner-private identity for prepared root frames; wrappers preserve this value. */
@@ -341,6 +347,14 @@ export interface StoreSession {
    * the data length.
    */
   readDataInto(offset: number, target: Uint8Array, options?: ReadDataOptions): Promise<void>;
+  /**
+   * `readDataInto` for several disjoint ranges, ascending by offset, in ONE platform request. Only
+   * a session whose reads each cost a transaction has it (IndexedDB: a wide table's directories,
+   * one small range per column, took one transaction each). The session bounds the platform's own
+   * copies in flight. Absent, a range read alone costs no more than it would in a group, and the
+   * caller loops.
+   */
+  readDataRanges?(reads: readonly RangeRead[]): Promise<void>;
   /** Guarantee 5. */
   releaseData(ranges: readonly DataRange[]): Promise<void>;
   /** Bytes in the data space (the allocator's high-water mark on open). */

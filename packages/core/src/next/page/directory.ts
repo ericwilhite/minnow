@@ -489,3 +489,18 @@ export function pageIndexOf(pages: readonly PageEntry[], row: number): number {
   }
   return low;
 }
+
+/** Distinct page indices holding ascending `rows` (mirrors `ChunkReader.pagesForRows`). */
+export function pagesForPickedRows(pages: readonly PageEntry[], rows: Uint32Array): number[] {
+  const out: number[] = [];
+  let page = -1,
+    pageEnd = 0;
+  for (const row of rows) {
+    if (page >= 0 && row < pageEnd) continue;
+    page = pageIndexOf(pages, row);
+    const entry = pages[page];
+    pageEnd = entry === undefined ? 0 : entry.firstRow + entry.rowCount;
+    if (out[out.length - 1] !== page) out.push(page);
+  }
+  return out;
+}

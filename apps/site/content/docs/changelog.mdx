@@ -146,6 +146,13 @@ for the semver and stored-format compatibility policy.
   worker: 766 chunks for a 3.2 MB archive. It now yields chunks of 512 KiB to 1 MiB (7 for that
   archive) in the same memory. `onProgress` reports once per chunk, so a small export reports once.
 
+- **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
+  data in a few large IndexedDB transactions instead of one per page. For example,
+  `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under
+  a small memory cap, a repeated query also reads fewer pages again.
+  `StoreSession` in `@minnowdb/core/storage/contracts` has a new optional method, `readDataRanges`, for
+  storage that pays for each read request. Existing implementations work without it.
+
 ### Fixed
 
 - **SQL results (`@minnowdb/core`).**
