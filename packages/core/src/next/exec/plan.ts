@@ -5,7 +5,6 @@ import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./bat
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
 import {
-  arrayLookupLimits,
   cursorMinimum,
   runIndexAccess,
   lookupSegments,
@@ -14,7 +13,6 @@ import {
   indexMetadata,
   indexFetchTarget,
   INDEX_KEY_FIXED_SLACK,
-  SMALL_INDEX_IN_KEYS,
 } from "./index-access.js";
 import {
   UpsertWriter,
@@ -81,7 +79,13 @@ import {
 } from "./recursive.js";
 import { RowSet } from "./row-set.js";
 import { WorkQueue, workLayout } from "./work-queue.js";
-import { JoinLookup, lookupMinimumBytes, lookupScan, lookupSide } from "./join-lookup.js";
+import {
+  JoinLookup,
+  lookupMinimumBytes,
+  lookupScan,
+  lookupSide,
+  recursionLookupLimits,
+} from "./join-lookup.js";
 import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
@@ -101,6 +105,7 @@ import type {
   SortKey,
   WindowFrameBound,
 } from "../ir/ir.js";
+import { FEW_LOOKUP_KEYS, LOOKUP_BATCH_ROWS } from "../ir/costs.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
@@ -1515,6 +1520,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     spec.paramSlots.filter((slot) => keySlots.has(slot)).length * 4 * copies * keySlotBytes(cap);
   const compileInner = (entry: { readonly slot: number; readonly plan: Rel }) => {
     const referencedSet = new Set(collectRelParamSlots(entry.plan));
+    // A key slot that nothing reads after all still has a join that fills it.
+    for (const slot of joinKeySlots(entry.plan)) referencedSet.add(slot);
     if (ftsBySlot !== null) {
       for (const slot of [...referencedSet]) {
         const mapping = ftsBySlot.get(slot);
@@ -1563,13 +1570,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       plan: subPlan,
       program: compilePlan(subPlan, options.controls),
       referencedSlots,
+      slotMap,
     };
   };
   const compiledInitPlans = plan.initPlans.map(compileInner);
-  const compiledSharedPlans = (plan.sharedPlans ?? []).map((entry) => ({
-    ...compileInner(entry),
-    leastBytes: entry.leastBytes,
-  }));
+  const compiledSharedPlans = (plan.sharedPlans ?? []).map((entry) => {
+    const { attempt, leastBytes } = entry,
+      { slotMap, ...compiled } = compileInner(entry);
+    return {
+      ...compiled,
+      leastBytes,
+      attempt:
+        attempt === undefined
+          ? null
+          : {
+              ...attempt,
+              limit: remapBoundSlot(attempt.limit, slotMap) ?? attempt.limit,
+              outerLimit: remapBoundSlot(attempt.outerLimit, slotMap) ?? attempt.outerLimit,
+            },
+    };
+  });
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -1629,8 +1649,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const compoundCopies = new Map<number, number>();
   const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
   const indexFetchOwners = new Set<number>();
-  /** At most this many rows a lookup's sizing found are kept for its execution (4 KiB). */
-  const MAX_REUSED_LOCATORS = 512;
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
   const arrayLookupLocators = new WeakMap<QueryRuntime, Map<number, Float64Array>>();
@@ -2038,7 +2056,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           keys: lookup.keys.map((key) => at(keys.indexes, key)),
           admit: () => runtime.admit(`join#${String(identity.id)}`, minimum, true, identity),
           limits: async (grant) =>
-            arrayLookupLimits((await runtime.table(scan.tableId, grant)).liveRowCount),
+            recursionLookupLimits((await runtime.table(scan.tableId, grant)).liveRowCount),
           async find(key, sink) {
             for (const [k, slot] of slots.entries()) runtime.setLocalParameter(slot, at(key, k));
             const profile = runtime.profile(found),
@@ -2531,7 +2549,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const trackLocators = (runtime: QueryRuntime) =>
           plan.root.op !== "modify" &&
           rel.op === "keyLookup" &&
-          (rel.arrayKeys !== undefined || rel.keys.length > SMALL_INDEX_IN_KEYS) &&
+          (rel.arrayKeys !== undefined || rel.keys.length > FEW_LOOKUP_KEYS) &&
           fullKeys(runtime);
         const minimum = (cap: number, runtime: QueryRuntime) =>
           BATCH_ROWS * 32 +
@@ -6797,7 +6815,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               if (
                 (pureArrayLookup || !readsArray) &&
                 found.locators !== undefined &&
-                found.locators.length <= MAX_REUSED_LOCATORS
+                found.locators.length <= LOOKUP_BATCH_ROWS
               ) {
                 let map = arrayLookupLocators.get(runtime);
                 if (map === undefined) {
@@ -7557,14 +7575,21 @@ function joinKeySlots(root: Rel): ReadonlySet<number> {
   return out;
 }
 
+function visitBound(bound: Bound | null, onSlot?: (slot: number) => void): void {
+  if (bound?.kind === "param") onSlot?.(bound.slot);
+  if (bound?.kind !== "end") return;
+  visitBound(bound.limit, onSlot);
+  visitBound(bound.offset, onSlot);
+}
+
 function visitPage(
   page: OrderedPage | undefined,
   onExpr: (expr: ScalarExpr) => boolean,
   onSlot?: (slot: number) => void,
 ): boolean {
   if (page === undefined) return false;
-  if (page.limit.kind === "param") onSlot?.(page.limit.slot);
-  if (page.offset?.kind === "param") onSlot?.(page.offset.slot);
+  visitBound(page.limit, onSlot);
+  visitBound(page.offset, onSlot);
   return (
     [...(page.lower?.keys ?? []), ...(page.upper?.keys ?? [])].some(onExpr) ||
     (page.residual !== null && onExpr(page.residual))
@@ -7618,8 +7643,8 @@ function visitRel(
         ) || visitRel(node.input, onExpr, onSlot, includeExtras)
       );
     case "sort":
-      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
-      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      visitBound(node.limit, onSlot);
+      visitBound(node.offset, onSlot);
       return (
         node.keys.some((k) => check(k.expr)) || visitRel(node.input, onExpr, onSlot, includeExtras)
       );
@@ -7651,8 +7676,8 @@ function visitRel(
         visitRel(node.step, onExpr, onSlot, includeExtras)
       );
     case "limit":
-      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
-      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      visitBound(node.limit, onSlot);
+      visitBound(node.offset, onSlot);
       return visitRel(node.input, onExpr, onSlot, includeExtras);
     case "modify":
       return (
@@ -7738,9 +7763,14 @@ function remapExprParamSlots(expr: ScalarExpr, slotMap: ReadonlyMap<number, numb
 }
 
 function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number>): Bound | null {
-  return bound !== null && bound.kind === "param"
-    ? { kind: "param", slot: slotMap.get(bound.slot) ?? bound.slot }
-    : bound;
+  if (bound?.kind === "param")
+    return { kind: "param", slot: slotMap.get(bound.slot) ?? bound.slot };
+  if (bound?.kind !== "end") return bound;
+  return {
+    ...bound,
+    limit: remapBoundSlot(bound.limit, slotMap) ?? bound.limit,
+    offset: remapBoundSlot(bound.offset, slotMap),
+  };
 }
 
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
@@ -7798,6 +7828,14 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           ? {}
           : { filter: node.filter === null ? null : mapE(node.filter) }),
         residual: node.residual === null ? null : mapE(node.residual),
+        ...(node.keySlots === undefined
+          ? {}
+          : {
+              keySlots: node.keySlots.map(({ slot, key }) => ({
+                slot: slotMap.get(slot) ?? slot,
+                key,
+              })),
+            }),
         left: mapR(node.left),
         right: mapR(node.right),
       };

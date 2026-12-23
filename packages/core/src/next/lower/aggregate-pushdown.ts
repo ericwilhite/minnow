@@ -41,7 +41,9 @@ import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { groupDistinctArguments } from "./distinct-aggregates.js";
+import { integerLiteralValue } from "./literals.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
+import { conjunctsOf } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
@@ -114,6 +116,8 @@ interface RelFacts {
   readonly strictUniqueKeys: ReadonlyArray<readonly number[]>;
   /** Functional dependencies `lhs -> rhs` under `IS NOT DISTINCT FROM`. */
   readonly fds: readonly FunctionalDep[];
+  /** Output columns that hold a `row_number()`: 1 or more, and never NULL. */
+  readonly rowNumbers?: readonly number[];
   /** Whether this subtree contains any row-filtering predicate / limit / range / lookup. */
   readonly hasFilter: boolean;
 }
@@ -504,6 +508,19 @@ function tableScanFacts(
   return { uniqueKeys, strictUniqueKeys, fds, hasFilter };
 }
 
+/** Which of `rowNumbers` are 1 in every row that satisfies `predicate`. */
+function firstRowsOnly(predicate: ScalarExpr, rowNumbers: readonly number[]): Set<number> {
+  const first = new Set<number>();
+  for (const expr of conjunctsOf(predicate)) {
+    if (expr.op !== "compare" || expr.left.op !== "column") continue;
+    if (!rowNumbers.includes(expr.left.index)) continue;
+    const bound = integerLiteralValue(expr.right);
+    if (bound === (expr.cmp === "<" ? 2n : expr.cmp === "<=" || expr.cmp === "=" ? 1n : null))
+      first.add(expr.left.index);
+  }
+  return first;
+}
+
 /**
  * Bottom-up uniqueness and functional-dependency analysis over `Rel`.
  * Memoized by `Rel` object identity per optimization pass.
@@ -542,7 +559,30 @@ function computeFacts(
       return tableScanFacts(node.tableId, node.columns, node.output.length, true, catalog);
     case "filter": {
       const inner = analyzeFacts(node.input, catalog, initSlots, cache);
-      return { ...inner, hasFilter: true };
+      const first = firstRowsOnly(node.predicate, inner.rowNumbers ?? []);
+      const without = (keys: RelFacts["uniqueKeys"]) =>
+        first.size === 0 ? keys : keys.map((key) => key.filter((index) => !first.has(index)));
+      return {
+        ...inner,
+        uniqueKeys: without(inner.uniqueKeys),
+        strictUniqueKeys: without(inner.strictUniqueKeys),
+        hasFilter: true,
+      };
+    }
+    case "window": {
+      // Every input row, its columns first. A partition numbers its rows apart.
+      const inner = analyzeFacts(node.input, catalog, initSlots, cache);
+      const width = node.input.output.length;
+      const rowNumbers = node.functions.flatMap(({ fn }, at) =>
+        fn === "row_number" ? [width + at] : [],
+      );
+      const numbered = rowNumbers.map((index) => [...node.partitionBy, index]);
+      return {
+        ...inner,
+        uniqueKeys: [...inner.uniqueKeys, ...numbered],
+        strictUniqueKeys: [...inner.strictUniqueKeys, ...numbered],
+        rowNumbers: [...(inner.rowNumbers ?? []), ...rowNumbers],
+      };
     }
     case "limit": {
       const inner = analyzeFacts(node.input, catalog, initSlots, cache);
@@ -562,6 +602,7 @@ function computeFacts(
         uniqueKeys: [...inner.uniqueKeys, allCols],
         strictUniqueKeys: [...inner.strictUniqueKeys, allCols],
         fds: inner.fds,
+        rowNumbers: inner.rowNumbers ?? [],
         hasFilter: inner.hasFilter,
       };
     }
@@ -679,7 +720,8 @@ function computeFacts(
         }
       }
 
-      return { uniqueKeys, strictUniqueKeys, fds, hasFilter: inner.hasFilter };
+      const rowNumbers = (inner.rowNumbers ?? []).flatMap((index) => inToOut.get(index) ?? []);
+      return { uniqueKeys, strictUniqueKeys, fds, rowNumbers, hasFilter: inner.hasFilter };
     }
     case "join": {
       const left = analyzeFacts(node.left, catalog, initSlots, cache);

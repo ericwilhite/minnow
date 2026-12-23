@@ -19,7 +19,7 @@ import { MinnowError } from "../../minnow-error.js";
 import { bigintBytes } from "../memory-values.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Grant } from "../memory/governor.js";
-import type { PhysicalPlan } from "../ir/ir.js";
+import type { PageAttempt, PhysicalPlan } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -126,6 +126,10 @@ export class SharedRows {
     if (this.#refused) throw new RowsRefused();
   }
 
+  get rows(): number {
+    return this.#store?.rows ?? 0;
+  }
+
   /** The plan gave its last row. */
   complete(): void {
     this.#leave();
@@ -182,6 +186,7 @@ interface SharedPlan {
   readonly program: Program;
   readonly referencedSlots: readonly number[];
   readonly leastBytes: number;
+  readonly attempt: PageAttempt | null;
 }
 
 /** Runs `shared` for every operator of `parent` that shares it, and keeps its rows if it can. */
@@ -202,7 +207,7 @@ export async function runSharedPlan(
 
 async function computeRows(
   parent: QueryRuntime,
-  { slot, plan, program, referencedSlots, leastBytes }: SharedPlan,
+  { slot, plan, program, referencedSlots, leastBytes, attempt }: SharedPlan,
   budget: RowsBudget,
 ): Promise<SharedRows | null> {
   parent.signal.throwIfAborted();
@@ -255,7 +260,7 @@ async function computeRows(
     } finally {
       parent.leaveInitPlan();
     }
-    kept = true;
+    kept = attempt === null || isWhole(attempt, runtime, rows.rows);
   } catch (error) {
     runtime.abort(error);
     parent.signal.throwIfAborted();
@@ -266,8 +271,19 @@ async function computeRows(
     result.close();
     if (!kept) rows.close();
   }
-  rows.complete();
+  if (kept) rows.complete();
   return rows.kept ? rows : null;
+}
+
+/** Whether `rows` rows are the page that `attempt` was for (ir.ts `sharedPlans`). */
+function isWhole(attempt: PageAttempt, runtime: QueryRuntime, rows: number): boolean {
+  const limit = runtime.limitOf(attempt.limit),
+    outerLimit = runtime.limitOf(attempt.outerLimit);
+  return (
+    (limit !== null && rows >= limit) ||
+    outerLimit === null ||
+    (runtime.profiles.get(attempt.outer)?.rowsOut ?? Infinity) < outerLimit
+  );
 }
 
 /** Whether the operators may go on alone after `error`: anything but a defect of the engine. */

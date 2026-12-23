@@ -33,6 +33,8 @@ export class StorageCore implements NextCore {
   readonly lowerer = createLowerer();
   readonly executor: ReturnType<typeof createExecutor>;
   readonly spill = new MemorySpillService();
+  /** What lowering knows of the tables: nothing before `useStoredStatistics`. */
+  statistics: LoweringContext["statistics"] = { table: () => null };
   #queryId = 0;
 
   constructor(
@@ -50,10 +52,14 @@ export class StorageCore implements NextCore {
     await this.harness.open();
     return this;
   }
+  /** Lowers with the statistics the tables have, as a database does. */
+  useStoredStatistics(): void {
+    this.statistics = { table: (id) => this.harness.path.statistics(id) };
+  }
   context(): LoweringContext {
     return {
       catalog: this.harness.path.catalog,
-      statistics: { table: () => null },
+      statistics: this.statistics,
       costs: EXECUTOR_COSTS,
     };
   }

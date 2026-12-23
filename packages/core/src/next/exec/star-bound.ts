@@ -67,7 +67,10 @@ export function terminalStar(plan: PhysicalPlan, aggregate: number): boolean {
       if (boundText && node.keys.some((key) => key.expr.op !== "column")) return false;
       node = node.input;
     } else if (node.op === "limit") {
-      if (boundText && (node.limit?.kind === "param" || node.offset?.kind === "param"))
+      if (
+        boundText &&
+        [node.limit, node.offset].some((bound) => (bound?.kind ?? "const") !== "const")
+      )
         return false;
       node = node.input;
     } else if (node.op === "project") {

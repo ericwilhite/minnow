@@ -1,0 +1,400 @@
+/**
+ * Pages over joins that repeat or drop the rows of their outer side (lower/page-first.ts), against
+ * PostgreSQL (PGlite).
+ *
+ * Such a page reads the joined rows of only its first outer rows. The law is PostgreSQL's rows
+ * where ORDER BY names every row apart. Where it does not, a page is right when its sort keys are
+ * PostgreSQL's, position by position, and each of its rows is one of the unlimited query's, once.
+ *
+ * Pages over inner joins are tried on some of the outer rows first. The generator reaches each way
+ * that ends: the page is whole, it is not, and there were no more outer rows.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReach, PAGE_JOINS_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { observeIndexReads } from "../exec/index-access.js";
+import type { PhysicalPlan, Rel } from "../ir/ir.js";
+import { Governor } from "../memory/governor.js";
+import { oracleRows } from "./differential-adapter.js";
+import { checkPlan } from "./ir-check.js";
+import { StorageCore } from "./storage-core.js";
+
+type State = (typeof PAGE_JOINS_REACH)[number];
+type Rows = ReadonlyArray<Record<string, unknown>>;
+
+const CHATS = 600;
+const MESSAGES = 9_000;
+const TIGHT_CAP = 48 * 1024 * 1024;
+
+// A chat has 0 to 29 messages. `mi` has indexes on the join keys, `m` has none.
+const messages = (name: string) => [
+  `CREATE TABLE ${name}(id INT PRIMARY KEY, chat INT, usr INT NOT NULL, tag TEXT, at INT NOT NULL, n INT, body TEXT NOT NULL)`,
+  `INSERT INTO ${name} SELECT i,
+     CASE WHEN i % 31 = 0 THEN NULL ELSE 1 + (i * 7 + i / 600) % 640 * (i % 2 + 1) / 2 END,
+     1 + i * 11 % 90, 'tag ' || i * 13 % 700, i * 17 % 400,
+     CASE WHEN i % 6 = 0 THEN NULL ELSE i % 25 END, 'message ' || i
+   FROM generate_series(1, ${String(MESSAGES)}) AS x(i)`,
+];
+const SETUP = [
+  "CREATE TABLE c(id INT PRIMARY KEY, title TEXT NOT NULL, updated INT NOT NULL, grp INT, tag TEXT NOT NULL)",
+  `INSERT INTO c SELECT i, 'chat ' || i, i * 7919 % 211, CASE WHEN i % 8 = 0 THEN NULL ELSE i % 5 END, 'tag ' || i
+   FROM generate_series(1, ${String(CHATS)}) AS x(i)`,
+  "CREATE INDEX c_updated ON c(updated)",
+  // Unique only as a whole: rows still tie on its first column.
+  "CREATE UNIQUE INDEX c_updated_id ON c(updated, id)",
+  "CREATE TABLE u(id INT PRIMARY KEY, name TEXT NOT NULL, kind INT NOT NULL)",
+  // Messages name users 61 to 90, who are not here.
+  "INSERT INTO u SELECT i, 'user ' || i % 20, i % 4 FROM generate_series(1, 60) AS x(i)",
+  ...messages("m"),
+  ...messages("mi"),
+  "CREATE INDEX mi_chat_at ON mi(chat, at)",
+  "CREATE INDEX mi_tag ON mi(tag)",
+  "CREATE INDEX mi_at ON mi(at)",
+];
+
+/** Three pages, each tried on its first messages, beside a subquery of its own. */
+const PAGES = ["m.id", "m.id DESC", "m.at, m.id"].map(
+  (order) =>
+    `(SELECT m.id, c.title FROM mi AS m JOIN c ON c.id = m.chat ORDER BY ${order} LIMIT 20)`,
+);
+const SEVERAL = `SELECT id, title, (SELECT max(kind) FROM u) AS k
+  FROM (${PAGES.join(" UNION ALL ")}) AS q ORDER BY id, title`;
+
+let pg: PGlite;
+/** The same rows in memory, and written out. */
+let inMemory: StorageCore;
+let stored: StorageCore;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+  inMemory = await new StorageCore().open();
+  stored = await new StorageCore().open();
+  for (const statement of SETUP) {
+    await pg.exec(statement);
+    await inMemory.execute(statement);
+    await stored.execute(statement);
+  }
+  await stored.harness.path.recycleLog();
+  inMemory.useStoredStatistics();
+  stored.useStoredStatistics();
+  await pg.exec("CREATE INDEX m_chat ON m(chat); CREATE INDEX m_tag ON m(tag); ANALYZE");
+}, 120_000);
+afterAll(async () => {
+  await inMemory.close();
+  await stored.close();
+  await pg.close();
+});
+
+const text = (rows: Rows): string[] =>
+  rows.map((row) =>
+    JSON.stringify(
+      Object.values(row).map((value) => (typeof value === "bigint" ? Number(value) : value)),
+    ),
+  );
+type Parameter = number | null;
+async function postgres(sql: string, params: readonly Parameter[] = []): Promise<Rows> {
+  return (await pg.query<Record<string, unknown>>(sql, [...params])).rows;
+}
+
+const operators = (rel: Rel): Rel[] => [
+  rel,
+  ...Object.values(rel).flatMap((child: unknown) =>
+    typeof child === "object" && child !== null && "op" in child ? operators(child as Rel) : [],
+  ),
+];
+
+/** How the page of `plan` was computed in the last statement. */
+function outcomeOf(core: StorageCore, plan: PhysicalPlan): State | null {
+  const attempt = (plan.sharedPlans ?? []).find((shared) => shared.attempt !== undefined);
+  if (attempt === undefined) return null;
+  // The page itself: below the projection that names the attempt.
+  const page = operators(plan.root).find((rel) => "shared" in rel);
+  if (page?.op !== "project") throw new Error("no page names the attempt");
+  const { id } = page.input;
+  const ran = core.lastProfile?.operators.some(
+    ({ relId, batchesOut }) => relId === id && batchesOut > 0,
+  );
+  return ran === true ? "tried and too few" : "tried and kept";
+}
+
+/** `from` with aliases c, m and u; `ids` name a row of it. */
+interface Shape {
+  readonly state: State;
+  readonly from: string;
+  readonly ids: string;
+  readonly columns: string;
+  /** Whether its outer rows are chats: an order by them can cut it. */
+  readonly outer: "c" | "m";
+}
+const shapes = (table: string): readonly Shape[] => [
+  {
+    state: "several matches",
+    from: `c LEFT JOIN ${table} AS m ON m.chat = c.id`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
+  {
+    state: "a residual condition",
+    from: `c LEFT JOIN ${table} AS m ON m.chat = c.id AND m.at > c.updated`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
+  {
+    state: "a lateral limit",
+    from: `c LEFT JOIN LATERAL (SELECT * FROM ${table} AS l WHERE l.chat = c.id ORDER BY l.at DESC, l.id LIMIT 3) AS m ON true`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
+  {
+    state: "a lateral limit that drops",
+    from: `c CROSS JOIN LATERAL (SELECT * FROM ${table} AS l WHERE l.chat = c.id ORDER BY l.at DESC, l.id LIMIT 1) AS m`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
+  {
+    state: "an inner join",
+    from: `${table} AS m JOIN c ON c.id = m.chat`,
+    ids: "m.id, c.id",
+    columns: "c.title, m.body",
+    outer: "m",
+  },
+  {
+    state: "an inner join",
+    from: `c JOIN ${table} AS m ON m.tag = c.tag`,
+    ids: "c.id, m.id",
+    columns: "c.title, m.body",
+    outer: "c",
+  },
+  {
+    state: "two inner joins",
+    from: `${table} AS m JOIN c ON c.id = m.chat JOIN u ON u.id = m.usr`,
+    ids: "m.id, c.id, u.id",
+    columns: "c.title, u.name, m.body",
+    outer: "m",
+  },
+  {
+    state: "two inner joins",
+    from: `${table} AS m JOIN c ON c.id = m.chat LEFT JOIN u ON u.id = m.usr`,
+    ids: "m.id, c.id, u.id",
+    columns: "c.title, u.name, m.body",
+    outer: "m",
+  },
+];
+
+const ORDERS = {
+  c: ["c.id", "c.id DESC", "c.updated DESC", "c.updated DESC, m.at DESC", "c.grp, c.title"],
+  m: ["m.id", "m.id DESC", "m.at DESC", "m.at, c.title DESC", "m.n DESC NULLS LAST, m.id"],
+} as const;
+
+const drawn = fc.record({
+  shape: fc.nat({ max: shapes("m").length - 1 }),
+  indexed: fc.boolean(),
+  order: fc.nat({ max: 4 }),
+  /** Sort by the table that is not the outer one. */
+  other: fc.constantFrom(false, false, false, false, true),
+  ordered: fc.constantFrom(true, true, true, true, true, false),
+  total: fc.boolean(),
+  ties: fc.constantFrom(false, false, false, true),
+  where: fc.constantFrom(
+    "",
+    "",
+    "",
+    "c.grp = 2",
+    "m.n > 20",
+    "m.n + c.updated < 60",
+    "c.id > 590",
+    "c.title = 'chat 77'",
+    "(m.n IS NULL OR c.grp = 1)",
+  ),
+  limit: fc.constantFrom(1, 3, 10, 25, 25, 60, 300),
+  offset: fc.constantFrom(null, null, 0, 7, 40, 500),
+  bound: fc.constantFrom("no", "no", "both", "both", "null"),
+  tight: fc.constantFrom(false, false, true),
+});
+
+describe("pages over joins", () => {
+  it.each(
+    seedsFor("next-page-joins", [0xa1d1, 0xa1d2]).flatMap((seed) => [
+      { seed, written: false },
+      { seed, written: true },
+    ]),
+  )(
+    "agree with PostgreSQL (seed $seed, stored rows: $written)",
+    { timeout: 240_000 },
+    async ({ seed, written: isStored }) => {
+      const core = isStored ? stored : inMemory;
+      const reach = createReach<State>("page joins", PAGE_JOINS_REACH);
+      await fc.assert(
+        fc.asyncProperty(drawn, async (page) => {
+          reach.beginHistory();
+          const shape = shapes(page.indexed ? "mi" : "m")[page.shape];
+          if (shape === undefined) throw new Error("no such shape");
+          const side = page.other ? (shape.outer === "c" ? "m" : "c") : shape.outer;
+          const written = page.ordered ? (ORDERS[side][page.order] ?? "c.id") : null;
+          const order = written === null ? [] : [written, ...(page.total ? [shape.ids] : [])];
+          const keys = order.join(", ").replace(/ (DESC|ASC|NULLS LAST)/gu, "");
+          const names =
+            keys === "" ? [] : keys.split(", ").map((key, k) => `${key} AS k${String(k)}`);
+          const ids = shape.ids.split(", ").map((id, k) => `${id} AS i${String(k)}`);
+          const all = `SELECT ${[...names, ...ids, shape.columns].join(", ")} FROM ${shape.from}${page.where === "" ? "" : ` WHERE ${page.where}`}`;
+          const by = order.length === 0 ? "" : ` ORDER BY ${order.join(", ")}`;
+          const limit = page.bound === "null" ? null : page.limit;
+          const params =
+            page.bound === "no" ? [] : [limit, ...(page.offset === null ? [] : [page.offset])];
+          const count = page.bound === "no" ? String(page.limit) : "$1";
+          const skip =
+            page.offset === null
+              ? ""
+              : ` OFFSET ${page.bound === "no" ? String(page.offset) : "$2"}`;
+          // PostgreSQL refuses a NULL count of WITH TIES.
+          const ties = page.ties && order.length > 0 && page.bound !== "null";
+          const sql = `${all}${by}${ties ? `${skip} FETCH FIRST ${count} ROWS WITH TIES` : ` LIMIT ${count}${skip}`}`;
+          const label = `${sql} ${JSON.stringify(params)}`;
+
+          const governor = page.tight ? new Governor(TIGHT_CAP) : undefined;
+          const { plan } = core.prepare(sql);
+          checkPlan(plan, core.harness.path.catalog);
+          const result = await core.execute(sql, params, undefined, governor);
+          if (!("batches" in result)) throw new Error("no rows");
+          const rows = oracleRows(result);
+          if (governor !== undefined) expect(governor.usedBytes, label).toBe(0);
+          const expected = await postgres(sql, params);
+          if (page.total && order.length > 0) expect(text(rows), label).toEqual(text(expected));
+          else {
+            const keysOf = (from: Rows) =>
+              from.map((row) => names.map((_, k) => row[`k${String(k)}`]));
+            expect(rows.length, label).toBe(expected.length);
+            expect(keysOf(rows), label).toEqual(keysOf(expected));
+            const every = new Set(text(await postgres(all)));
+            const own = text(rows);
+            expect(new Set(own).size, label).toBe(own.length);
+            for (const row of own) expect(every.has(row), `${label}: ${row}`).toBe(true);
+          }
+
+          reach.reach(shape.state);
+          if (page.where.includes("m.n + c.") || page.where.includes(" OR "))
+            reach.reach("a filter over both sides");
+          if (page.where.startsWith("c.") && shape.outer === "m")
+            reach.reach("a joined table's filter");
+          if (page.ordered) {
+            if (page.other) reach.reach("ordered by the other side");
+            else if (/, m\.at|, c\.title DESC/u.test(written ?? ""))
+              reach.reach("ordered by the joined side last");
+            if (!page.total && rows.length > 0) reach.reach("ties of the outer rows");
+          } else reach.reach("limit without order");
+          if (ties) reach.reach("with ties");
+          if (page.bound === "both") reach.reach("bounds as parameters");
+          if (page.bound === "null") reach.reach("a limit of null");
+          if ((page.offset ?? 0) > 0 && rows.length > 0) reach.reach("offset");
+          if (limit !== null && rows.length > 0 && rows.length < limit)
+            reach.reach("fewer rows than the page");
+          if (page.tight) reach.reach("a small cap");
+          const outcome = outcomeOf(core, plan);
+          if (outcome !== null && rows.length > 0) {
+            reach.reach(outcome);
+            if (outcome === "tried and kept" && limit !== null && rows.length < limit)
+              reach.reach("tried and every outer row read");
+          } else if (
+            outcome === null &&
+            operators(plan.root).some((rel) => rel.op === "join" && rel.keySlots !== undefined)
+          )
+            reach.reach("the outer rows were cut");
+        }),
+        { seed, numRuns: 260 },
+      );
+      reach.assertReached();
+    },
+  );
+
+  // One page after another, where more outer rows tie than a page has: no row twice. PostgreSQL
+  // promises this only for an order that names every row. It holds here up to 4,096 rows: the page
+  // of a larger LIMIT + OFFSET joins every row, and has the rows that tie in another order.
+  it.each(["mi", "m"])("follow on each other over %s", async (table) => {
+    const of = (offset: number) =>
+      `SELECT c.id, m.id AS mid FROM c LEFT JOIN ${table} AS m ON m.chat = c.id
+       ORDER BY c.grp LIMIT 60 OFFSET ${String(offset)}`;
+    const seen: string[] = [];
+    for (let offset = 0; offset + 60 <= 4096; offset += 60) {
+      const result = await stored.execute(of(offset));
+      if (!("batches" in result)) throw new Error("no rows");
+      seen.push(...text(oracleRows(result)));
+    }
+    expect(seen).toHaveLength(68 * 60);
+    expect(new Set(seen).size).toBe(seen.length);
+    const all = new Set(
+      text(await postgres("SELECT c.id, m.id AS mid FROM c LEFT JOIN m ON m.chat = c.id")),
+    );
+    expect(seen.filter((row) => !all.has(row))).toEqual([]);
+  });
+
+  it("are tried one by one in a statement of several", async () => {
+    const { plan } = stored.prepare(SEVERAL);
+    expect(plan.sharedPlans).toHaveLength(3);
+    const result = await stored.execute(SEVERAL);
+    if (!("batches" in result)) throw new Error("no rows");
+    expect(text(oracleRows(result))).toEqual(text(await postgres(SEVERAL)));
+  });
+});
+
+describe("the work of a page over joins", () => {
+  /** The most rows an operator gave for `sql`. */
+  async function most(sql: string): Promise<number> {
+    await stored.execute(sql);
+    return Math.max(...(stored.lastProfile?.operators.map(({ rowsOut }) => rowsOut) ?? [Infinity]));
+  }
+
+  it.each([
+    [
+      "every message of a chat",
+      "SELECT c.id, m.body FROM c LEFT JOIN mi AS m ON m.chat = c.id ORDER BY c.updated DESC LIMIT 20",
+    ],
+    [
+      "its latest messages",
+      "SELECT c.id, x.body FROM c LEFT JOIN LATERAL (SELECT body FROM mi WHERE mi.chat = c.id ORDER BY at DESC LIMIT 3) AS x ON true ORDER BY c.updated DESC, c.id LIMIT 20",
+    ],
+  ])("reads the page's rows only: %s", async (_, sql) => {
+    // All 600 chats; every message would be 9,000.
+    expect(await most(sql)).toBeLessThanOrEqual(CHATS);
+  });
+
+  // A key slot that the page's own plan does not know makes the lookup read every message.
+  it("reads the messages of each page by key in a statement of several", async () => {
+    // Large enough that a scan is no cheaper than the page's keys.
+    for (const statement of [
+      "CREATE TABLE large(id INT PRIMARY KEY, chat INT NOT NULL, body TEXT NOT NULL)",
+      `INSERT INTO large SELECT i, i % 6000, 'message ' || i FROM generate_series(1, 60000) AS x(i)`,
+      "CREATE INDEX large_chat ON large(chat)",
+    ])
+      await stored.execute(statement);
+    await stored.harness.path.recycleLog();
+    stored.useStoredStatistics();
+    const pages = ["c.id", "c.id DESC", "c.updated, c.id"].map(
+      (order) =>
+        `(SELECT c.id, m.body FROM c JOIN large AS m ON m.chat = c.id ORDER BY ${order}, m.id LIMIT 5)`,
+    );
+    const sql = pages.join(" UNION ALL ");
+    expect(stored.prepare(sql).plan.sharedPlans).toHaveLength(3);
+    let scans = 0;
+    observeIndexReads({ take: (rows) => rows, read: () => undefined, scanned: () => (scans += 1) });
+    try {
+      await stored.execute(sql);
+    } finally {
+      observeIndexReads(null);
+    }
+    expect(scans).toBe(0);
+  });
+
+  it("does not run the page's own plan when the first outer rows give the page", async () => {
+    const sql =
+      "SELECT m.id, c.title FROM mi AS m JOIN c ON c.id = m.chat ORDER BY m.id DESC LIMIT 20";
+    const { plan } = stored.prepare(sql);
+    await stored.execute(sql);
+    expect(outcomeOf(stored, plan)).toBe("tried and kept");
+  });
+});

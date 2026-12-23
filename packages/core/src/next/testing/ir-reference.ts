@@ -16,7 +16,7 @@
  * Tables are arrays of rows in catalog order; a locator is the row's index.
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { Rel, ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
+import type { Bound, Rel, ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import {
   INT16_MAX,
@@ -547,15 +547,15 @@ function sortRows(rows: Row[], keys: readonly SortKey[], env: Environment): Row[
     .map((entry) => entry.row);
 }
 
-function boundValue(
-  bound:
-    | { readonly kind: "const"; readonly value: number }
-    | { readonly kind: "param"; readonly slot: number }
-    | null,
-  env: Environment,
-): number | null {
+function boundValue(bound: Bound | null, env: Environment): number | null {
   if (bound === null) return null;
   if (bound.kind === "const") return bound.value;
+  if (bound.kind === "end") {
+    const limit = boundValue(bound.limit, env);
+    return limit === null
+      ? null
+      : (limit + (boundValue(bound.offset, env) ?? 0)) * bound.times + bound.plus;
+  }
   const value = env.params[bound.slot];
   return value === null || value === undefined ? null : Number(value);
 }

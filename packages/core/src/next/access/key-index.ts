@@ -103,7 +103,22 @@ export interface ResidentIndexRangePlan extends IndexRangePlan {
  */
 export interface IndexRangePlan {
   readonly minimumBytes: number;
-  open(options: { readonly budget: Grant; readonly signal: AbortSignal }): IndexCursor;
+  open(options: IndexRangeOpen): IndexCursor;
+}
+
+export interface IndexRangeOpen {
+  readonly budget: Grant;
+  readonly signal: AbortSignal;
+  readonly first?: FirstEntries;
+}
+
+/**
+ * The cursor of a range ends after its first `rows` entries, and those after them that equal the
+ * last one in the index's first `tied` columns (0: none).
+ */
+export interface FirstEntries {
+  readonly rows: number;
+  readonly tied: number;
 }
 
 /** Caller-owned probe output. Capacity is `min(probes.length, locators.length)`. */

@@ -7,8 +7,7 @@
  * its keys. The lookups are ordinary `keyLookup` plans (exec/index-access.ts), and the joining is
  * `HashJoin`'s, so NULL keys, residual conditions and LEFT, SEMI and ANTI joins need no rule here.
  *
- * The budget is that module's break-even against a scan, over the whole recursion and not per
- * level. Past it the side is read whole, once, and stays: at worst a recursion pays one scan and
+ * The budget holds for the whole recursion, not per level. Past it the side is read whole, once, and stays: at worst a recursion pays one scan and
  * as much again in lookups.
  */
 import type { Grant } from "../memory/governor.js";
@@ -28,6 +27,18 @@ type TableScanRel = Extract<Rel, { op: "scan" }>;
 /** Key tuples one recursion may look up, whatever the table's size: they are compared in memory. */
 const MAX_KEYS = 256;
 const KEY_BYTES = 64 << 10;
+
+/** What one recursion may look up in a table of `liveRows` rows: each key is a plan run of its own. */
+export function recursionLookupLimits(liveRows: number): {
+  readonly maxProbes: number;
+  readonly maxFetchRows: number;
+} {
+  const share = Math.floor(liveRows / 1800);
+  return {
+    maxProbes: Math.min(MAX_KEYS, Math.max(8, share)),
+    maxFetchRows: Math.min(BATCH_ROWS - 1, Math.max(32, share)),
+  };
+}
 const MAX_KEY_BYTES = 1024;
 
 type KeyLookupRel = Extract<Rel, { op: "keyLookup" }>;
@@ -137,7 +148,7 @@ export class JoinLookup {
   async open(): Promise<void> {
     const grant = (this.#grant = await this.context.admit());
     const { maxProbes, maxFetchRows } = await this.context.limits(grant);
-    this.#maxProbes = Math.min(MAX_KEYS, maxProbes);
+    this.#maxProbes = maxProbes;
     this.#maxFetchRows = maxFetchRows;
   }
 

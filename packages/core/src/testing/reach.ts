@@ -16685,6 +16685,57 @@ export const PAGE_FIRST_REACH = [
   "more keys than a slot holds",
 ] as const;
 
+/** Pages over joins that repeat or drop rows (next/testing/page-joins-pglite.test.ts). */
+export const PAGE_JOINS_REACH = [
+  "several matches",
+  "a lateral limit",
+  "a lateral limit that drops",
+  "an inner join",
+  "two inner joins",
+  "a filter over both sides",
+  "a joined table's filter",
+  "a residual condition",
+  "ordered by the joined side last",
+  "ordered by the other side",
+  "ties of the outer rows",
+  "with ties",
+  "limit without order",
+  "bounds as parameters",
+  "a limit of null",
+  "offset",
+  "fewer rows than the page",
+  "a small cap",
+  "the outer rows were cut",
+  "tried and kept",
+  "tried and too few",
+  "tried and every outer row read",
+] as const;
+
+/** The first rows of each key, read from an index's ends (next/testing/key-ends-pglite.test.ts). */
+export const KEY_ENDS_REACH = [
+  "left lateral",
+  "cross lateral",
+  "scalar",
+  "ranked",
+  "distinct on",
+  "extreme",
+  "one key",
+  "ascending",
+  "descending",
+  "many keys",
+  "several rows of a key",
+  "ties read on",
+  "sort keys in both directions",
+  "another index has the order",
+  "a condition on the key",
+  "bounded within a key",
+  "offset",
+  "no rows",
+  "a condition drops some rows of a key",
+  "a sort key the index lacks",
+  "rows the index lacks",
+] as const;
+
 /**
  * Pages read in index order (next/testing/ordered-page-pglite.test.ts): what was ordered and
  * bounded, how pages ended, and why the index did not give one.
@@ -17040,6 +17091,8 @@ export const IN_KEYS_REACH = [
     ["id", "v", "w"].map((column) => `${shape} of ${column}: from the index`),
   ),
   ...["rows", "count", "limit"].map((shape) => `${shape}: rows of keys gathered`),
+  "rows: by a scan after all",
+  "update: by a scan after all",
 ] as const;
 
 /** `IN` lists against PostgreSQL (next/testing/in-list-pglite.test.ts), by the list's length. */

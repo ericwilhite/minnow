@@ -3,7 +3,7 @@
  *
  * `SELECT g.id, (SELECT count(*) FROM t WHERE t.grp = g.id) FROM g ORDER BY g.name LIMIT 50`
  * lowers to `limit(g LEFT JOIN (t grouped by grp))`: every group is built and every parent
- * joined, then 50 rows are kept. Two rewrites over the typed IR make it read what 50 rows need.
+ * joined, then 50 rows are kept. These rewrites over the typed IR make it read what 50 rows need.
  *
  * ## 1. The LIMIT moves under joins that keep their outer side one for one
  * A join keeps its probe side one for one when each probe row gives exactly one output row: a
@@ -34,21 +34,48 @@
  * A right join emits in `R`'s order, so the page rows carry their position (`row_number`) and one
  * sort by it above the joins restores the order the statement had.
  *
+ * ## 3. A LEFT JOIN with several matches
+ * It repeats an outer row, but never drops one: the page's rows come from the first
+ * `LIMIT + OFFSET` outer rows. The outer side is cut to those, with every row that ties with the
+ * last one unless other sort keys follow that tell them apart, and the page itself stays above the
+ * join (`Cut`). Where rows tie on ORDER BY, SQL promises no order, but one page after another must
+ * not repeat a row: the outer rows are numbered, and their number is the last sort key. It holds up
+ * to `PAGE_MAX_ROWS`; past it the plan joins every row, and ties fall another way.
+ *
+ * ## 4. A join or a filter that drops rows
+ * How many outer rows a page of an inner join needs is not known before. The plan is tried on
+ * twice as many as the page has and 32 more (`PageAttempt`), as a shared plan that one operator
+ * names. When it gives a whole page, or there were no more outer rows, its rows are the page
+ * (exec/shared-rows.ts `isWhole`). Otherwise the operator runs as if nothing had been tried, which
+ * costs what the attempt read. It is not tried on tables below `ATTEMPT_ROWS`, nor when no join
+ * could look its inner rows up by the outer rows' keys.
+ *
  * ## What is never rewritten
  * Volatile plans, writes, init plans, recursive steps: how often and in which order they evaluate
  * is observable, or their slots belong to another program.
  */
 import { mint } from "../../engine/minted-names.js";
 import type { TableDef } from "../access/catalog.js";
-import type { AggregateCall, OutputColumn, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type {
+  AggregateCall,
+  Bound,
+  OutputColumn,
+  PhysicalPlan,
+  Rel,
+  ScalarExpr,
+  SortKey,
+} from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
-import { accessPath } from "./access-path.js";
+import { accessPath, estimatedDistinct } from "./access-path.js";
 import { atMostOneMatch, isNonThrowingPureExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
+import { rowsOf, swapped } from "./nearest-rows.js";
 import { at, column, columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
+type FilterRel = Extract<Rel, { op: "filter" }>;
 type PageRel = Extract<Rel, { op: "limit" | "sort" }>;
+type Attempt = NonNullable<PhysicalPlan["sharedPlans"]>[number];
 
 const BOOL: PhysicalType = { kind: "bool" };
 const INT8: PhysicalType = { kind: "int64" };
@@ -58,6 +85,10 @@ const INT8: PhysicalType = { kind: "int64" };
  * is not known here; the join decides at run time whether its keys are few enough to filter by.
  */
 const PAGE_MAX_ROWS = 4096;
+/** Rows of the largest relation from which a page of joins that may drop rows is tried first. */
+const ATTEMPT_ROWS = 5000;
+/** Rows that tie on a page's leading sort key above which a page is not cut by that key alone. */
+const MANY_TIES = 1024;
 
 /** Types the key slot can hold and `= ANY` compares exactly as the join's `=` does. */
 function slotKeyType(type: PhysicalType): boolean {
@@ -195,12 +226,35 @@ interface Pushed {
   readonly carried: readonly number[];
   /** Position of the page row's ordinal, once a join was turned around. */
   readonly ordinal: number | null;
+  /** The operator that numbers the page's rows. */
+  readonly outer: number | null;
+}
+
+/** Which joins and filters a page may move below. */
+type Crossing = (rel: JoinRel | FilterRel) => boolean;
+
+/** A page over fewer outer rows, of which `outer` gives `limit`. */
+interface Narrowed {
+  readonly rel: Rel;
+  readonly outer: number;
+  readonly limit: Bound;
+}
+
+/** A page on its way below the joins that it `crosses`. */
+interface Cut {
+  readonly page: PageRel;
+  readonly crosses: Crossing;
+  /** Its rows are numbered: a join's output has to be put back in their order. */
+  readonly numbered: boolean;
 }
 
 class PageFirst {
   readonly #builder: PlanBuilder;
   readonly #initSlots: ReadonlySet<number>;
   readonly #keySlots: Set<number>;
+  /** Pages that stay as they are. */
+  readonly #settled = new WeakSet<Rel>();
+  readonly attempts: Attempt[] = [];
   constructor(builder: PlanBuilder, initSlots: ReadonlySet<number>, keySlots: Set<number>) {
     this.#builder = builder;
     this.#initSlots = initSlots;
@@ -240,13 +294,19 @@ class PageFirst {
   // ---- 1. The LIMIT below the joins ----
 
   #page(page: PageRel): Rel | null {
-    if (page.limit === null || !this.#crossesJoin(page.input)) return null;
-    if (page.limit.kind === "const" && page.limit.value === 0) return null;
-    const keys = page.op === "sort" ? page.keys : [];
+    if (page.limit === null || (page.limit.kind === "const" && page.limit.value === 0)) return null;
+    if (this.#settled.has(page)) return null;
+    return this.#moved(page) ?? this.#overLeftJoins(page) ?? this.#attempted(page);
+  }
+
+  /** The page below the joins that keep their outer side one for one. */
+  #moved(page: PageRel): Rel | null {
+    if (!crossesJoin(page.input, this.#keepsLeft)) return null;
     const pushed = this.#push(
       page.input,
-      page,
-      keys.map((key) => key.expr),
+      // Without an ORDER BY no order is owed.
+      { page, crosses: this.#keepsLeft, numbered: page.op === "sort" && !oneRowPage(page) },
+      keysOf(page).map((key) => key.expr),
     );
     if (pushed === null) return null;
     let rel = pushed.rel;
@@ -254,14 +314,201 @@ class PageFirst {
     return this.#take(rel, pushed.map, page.output);
   }
 
-  /** Whether a join that keeps its outer side is reached through projections. */
-  #crossesJoin(rel: Rel): boolean {
-    let current = rel;
-    while (current.op === "project") current = current.input;
-    return current.op === "join" && this.#keepsLeft(current);
+  /**
+   * A LEFT JOIN gives each outer row at least once, so the first `limit + offset` of them give the
+   * whole page.
+   */
+  #overLeftJoins(page: PageRel): Rel | null {
+    const crosses: Crossing = (rel) =>
+      this.#keepsLeft(rel) || (rel.op === "join" && rel.kind === "left");
+    return this.#narrowed(page, crosses, 1, 0)?.rel ?? null;
   }
 
-  #keepsLeft(join: JoinRel): boolean {
+  /**
+   * An inner join and a filter may drop outer rows, so how many of them a page needs is known only
+   * once it is there. The page keeps its plan, and gets another one to try first, over somewhat
+   * more outer rows than it has rows (`PhysicalPlan.sharedPlans`).
+   */
+  #attempted(page: PageRel): Rel | null {
+    if (this.#builder.rowLocking !== undefined) return null;
+    const input = this.#leftmost(page.input, keysOf(page)[0]?.expr ?? null);
+    const read = this.#largest(input);
+    if (read < ATTEMPT_ROWS) return null;
+    const crosses: Crossing = (rel) =>
+      this.#keepsLeft(rel) ||
+      (rel.op === "filter"
+        ? isNonThrowingPureExpr(rel.predicate, this.#initSlots)
+        : rel.kind === "left" || (rel.kind === "inner" && rel.leftKeys.length > 0));
+    const declared = this.#keySlots.size;
+    const narrowed = this.#narrowed({ ...page, input }, crosses, 2, 32);
+    // Without its keys in the inner side, the attempt would read as much as the page's own plan.
+    if (narrowed === null || page.limit === null || this.#keySlots.size === declared) return null;
+    const slot = this.#builder.slot({ kind: "bool" });
+    this.attempts.push({
+      slot,
+      plan: narrowed.rel,
+      leastBytes: 0,
+      attempt: { limit: page.limit, outer: narrowed.outer, outerLimit: narrowed.limit },
+    });
+    this.#settled.add(page);
+    return {
+      op: "project",
+      id: this.#builder.id(),
+      input: page,
+      exprs: page.output.map(({ type }, index) => column(index, type)),
+      output: page.output,
+      shared: { slot, columns: page.output.map((_, index) => index) },
+    };
+  }
+
+  /** `rel` with the side of each inner join on the left that `key`, or its outer side, comes from. */
+  #leftmost(rel: Rel, key: ScalarExpr | null): Rel {
+    if (key === null) return rel;
+    if (rel.op === "project") {
+      const below = this.#substitute(key, rel.exprs);
+      return below === null ? rel : { ...rel, input: this.#leftmost(rel.input, below) };
+    }
+    if (rel.op === "filter") return { ...rel, input: this.#leftmost(rel.input, key) };
+    if (rel.op !== "join") return rel;
+    const width = rel.left.output.length;
+    const reads = [...columnsIn(key)];
+    if (reads.every((index) => index < width))
+      return { ...rel, left: this.#leftmost(rel.left, key) };
+    if (rel.kind !== "inner" || reads.some((index) => index < width)) return rel;
+    const own = mapColumns(key, (index) => index - width);
+    const turned = swapped({ ...rel, right: this.#leftmost(rel.right, own) });
+    const other = rel.right.output.length;
+    return this.#take(
+      turned,
+      rel.output.map((_, index) => (index < width ? index + other : index - width)),
+      rel.output,
+    );
+  }
+
+  /** Rows of the largest relation that `rel` joins, roughly. */
+  #largest(rel: Rel): number {
+    if (rel.op === "project" || rel.op === "filter" || rel.op === "window")
+      return this.#largest(rel.input);
+    if (rel.op === "join") return Math.max(this.#largest(rel.left), this.#largest(rel.right));
+    this.#builder.dependsOnStatistics();
+    return rowsOf(rel, this.#builder);
+  }
+
+  /**
+   * The page where it was, over joins of only the first outer rows: `times` as many as there are
+   * rows up to the page's end, and `plus` more. Sort keys of the joined side come after the outer
+   * side's: every outer row that ties with the last one on those is then kept too.
+   */
+  #narrowed(page: PageRel, crosses: Crossing, times: number, plus: number): Narrowed | null {
+    if (page.limit === null || !crossesJoin(page.input, crosses)) return null;
+    const limit = pageEnd(page.limit, page.offset, times, plus);
+    if (limit.kind === "const" && limit.value > PAGE_MAX_ROWS) return null;
+    const keys = keysOf(page);
+    const joined = joinedColumns(page.input, crosses);
+    const inner = keys.findIndex((key) => [...columnsIn(key.expr)].some((k) => joined.has(k)));
+    const outer = inner === -1 ? keys : keys.slice(0, inner);
+    if (keys.length > 0 && outer.length === 0) return null;
+    // Without a sort key of the joined side, any of the rows that tie will do.
+    const ties = inner === -1 ? "none" : this.#ties(page.input, outer, crosses);
+    if (ties === "many") return null;
+    const { id, input, output } = page;
+    const lower: PageRel =
+      outer.length === 0
+        ? { op: "limit", id, input, limit, offset: null, output }
+        : {
+            op: "sort",
+            id,
+            input,
+            keys: outer,
+            limit,
+            offset: null,
+            withTies: ties === "few" || (page.op === "sort" && page.withTies),
+            output,
+          };
+    const pushed = this.#push(
+      input,
+      { page: lower, crosses, numbered: true },
+      outer.map((key) => key.expr),
+    );
+    if (pushed?.ordinal == null || pushed.outer === null) return null;
+    const moved = keys.map((key) => ({
+      ...key,
+      expr: mapColumns(key.expr, (index) => at(pushed.map, index)),
+    }));
+    const withTies = page.op === "sort" && page.withTies;
+    const top: Rel = {
+      op: "sort",
+      id: this.#builder.id(),
+      input: pushed.rel,
+      // Rows that tie stay in the order of the outer rows, as in the pages before and after.
+      keys: withTies ? moved : [...moved, ordinalKey(pushed.ordinal)],
+      limit: page.limit,
+      offset: page.offset,
+      withTies,
+      output: pushed.rel.output,
+    };
+    this.#settled.add(top);
+    return { rel: this.#take(top, pushed.map, output), outer: pushed.outer, limit };
+  }
+
+  /** How many outer rows can tie on their sort keys `keys`. */
+  #ties(input: Rel, keys: readonly SortKey[], crosses: Crossing): "none" | "few" | "many" {
+    const sources = keys.map((key) => this.#tableColumn(input, key.expr, crosses));
+    const [first] = sources;
+    if (first == null) return "many";
+    const { table, column: leading } = first;
+    const sorted = sources.map((source) => (source?.table === table ? source.column.id : null));
+    if (
+      table.indexes.some(
+        (index) =>
+          index.unique &&
+          index.kind === "ordered" &&
+          index.columnIds.every(
+            (id) =>
+              sorted.includes(id) && table.columns.find((c) => c.id === id)?.nullable === false,
+          ),
+      )
+    )
+      return "none";
+    this.#builder.dependsOnStatistics();
+    const distinct = estimatedDistinct(table, leading.id, this.#builder);
+    if (distinct !== null)
+      return this.#builder.rowsOf(table.id) / distinct <= MANY_TIES ? "few" : "many";
+    // A column that an index has first tells rows apart, most likely.
+    return leading.type.kind !== "bool" &&
+      table.indexes.some(({ kind, columnIds }) => kind === "ordered" && columnIds[0] === leading.id)
+      ? "few"
+      : "many";
+  }
+
+  /** The column of a table that `expr` over `rel` is, below the joins and filters it `crosses`. */
+  #tableColumn(
+    rel: Rel,
+    expr: ScalarExpr | null,
+    crosses: Crossing,
+  ): { readonly table: TableDef; readonly column: TableDef["columns"][number] } | null {
+    if (expr?.op !== "column") return null;
+    switch (rel.op) {
+      case "project":
+        return this.#tableColumn(rel.input, at(rel.exprs, expr.index), crosses);
+      case "filter":
+        return this.#tableColumn(rel.input, expr, crosses);
+      case "join":
+        return crosses(rel) ? this.#tableColumn(rel.left, expr, crosses) : null;
+      case "scan":
+      case "indexRange":
+      case "keyLookup": {
+        const table = this.#builder.catalog.table(rel.tableId);
+        const column = table?.columns.find(({ id }) => id === rel.columns[expr.index]);
+        return table === undefined || column === undefined ? null : { table, column };
+      }
+      default:
+        return null;
+    }
+  }
+
+  readonly #keepsLeft: Crossing = (join) => {
+    if (join.op === "filter") return false;
     if (join.kind === "mark") return true;
     if (join.kind === "left")
       return (
@@ -274,16 +521,17 @@ class PageFirst {
       join.residual === null &&
       exactlyOneRow(join.right)
     );
-  }
+  };
 
   /**
    * `page` applied as deep in `rel` as it may go. `carry` are expressions over `rel`'s output the
    * page needs below (its sort keys, then what must be computed under the OFFSET). Null when one
    * of them reads a joined column.
    */
-  #push(rel: Rel, page: PageRel, carry: readonly ScalarExpr[]): Pushed | null {
+  #push(rel: Rel, cut: Cut, carry: readonly ScalarExpr[]): Pushed | null {
+    const { page, crosses } = cut;
     if (rel.op === "project") {
-      const joined = joinedColumns(rel.input, (join) => this.#keepsLeft(join));
+      const joined = joinedColumns(rel.input, crosses);
       const outer = (expr: ScalarExpr) => ![...columnsIn(expr)].some((index) => joined.has(index));
       const below = carry.map((expr) => this.#substitute(expr, rel.exprs));
       if (below.some((expr) => expr === null || !outer(expr))) return null;
@@ -291,7 +539,7 @@ class PageFirst {
       if (page.offset !== null || page.op === "sort")
         for (const [index, expr] of rel.exprs.entries())
           if (outer(expr) && !isNonThrowingPureExpr(expr, NO_SLOTS)) early.push(index);
-      const pushed = this.#push(rel.input, page, [
+      const pushed = this.#push(rel.input, cut, [
         ...(below as ScalarExpr[]),
         ...early.map((index) => at(rel.exprs, index)),
       ]);
@@ -325,23 +573,36 @@ class PageFirst {
         map: rel.exprs.map((_, index) => index),
         carried,
         ordinal,
+        outer: pushed.outer,
       };
     }
-    if (rel.op === "join" && this.#keepsLeft(rel)) {
+    if (rel.op === "filter" && crosses(rel)) {
+      const pushed = this.#push(rel.input, cut, carry);
+      if (pushed === null) return null;
+      const predicate = mapColumns(rel.predicate, (index) => at(pushed.map, index));
+      const { output } = pushed.rel;
+      return {
+        ...pushed,
+        rel: { op: "filter", id: this.#builder.id(), input: pushed.rel, predicate, output },
+      };
+    }
+    if (rel.op === "join" && crosses(rel)) {
       const width = rel.left.output.length;
       if (carry.some((expr) => [...columnsIn(expr)].some((index) => index >= width))) return null;
-      const pushed = this.#push(rel.left, page, carry);
+      const pushed = this.#push(rel.left, cut, carry);
       if (pushed === null) return null;
-      const small = page.limit?.kind === "param" || (page.limit?.value ?? 0) <= PAGE_MAX_ROWS;
+      const small = page.limit?.kind !== "const" || page.limit.value <= PAGE_MAX_ROWS;
       const turned =
-        small && rel.kind === "left" ? this.#turn(rel, pushed, !oneRowPage(page), false) : null;
+        small && (rel.kind === "left" || rel.kind === "inner")
+          ? this.#turn(rel, pushed, cut.numbered || !oneRowPage(page), !this.#keepsLeft(rel))
+          : null;
       return turned ?? this.#rejoin(rel, pushed);
     }
-    return this.#base(rel, page, carry);
+    return this.#base(rel, cut, carry);
   }
 
   /** The page itself: `page` over `rel`, with the carried expressions beside `rel`'s columns. */
-  #base(rel: Rel, page: PageRel, carry: readonly ScalarExpr[]): Pushed {
+  #base(rel: Rel, { page, numbered }: Cut, carry: readonly ScalarExpr[]): Pushed {
     const width = rel.output.length;
     const exprs = rel.output.map((col, index) => column(index, col.type));
     const output = [...rel.output];
@@ -370,13 +631,14 @@ class PageFirst {
             output: input.output,
           };
     // A join emits the rows of a partition it spilled after the others, so an ORDER BY below it
-    // is restored above it. Without an ORDER BY no order is owed.
-    const numbered = page.op === "sort" && !oneRowPage(page);
+    // is restored above it.
+    const outer = numbered ? this.#numbered(limited) : null;
     return {
-      rel: numbered ? this.#numbered(limited) : limited,
+      rel: outer ?? limited,
       map: rel.output.map((_, index) => index),
       carried,
       ordinal: numbered ? limited.output.length : null,
+      outer: outer?.id ?? null,
     };
   }
 
@@ -403,13 +665,14 @@ class PageFirst {
       map: join.output.map((_col, index) => both(index)),
       carried: page.carried,
       ordinal: page.ordinal,
+      outer: page.outer,
     };
   }
 
   // ---- 2. The page's keys in the inner side ----
 
   /**
-   * `page LEFT JOIN right` as `right RIGHT JOIN page` with the page's keys filtering `right`; null
+   * `page LEFT JOIN right` as `right RIGHT JOIN page` (an inner join stays one) with the page's keys filtering `right`; null
    * when no key reaches a scan. `ordered`: the consumer sees the page's row order; `orderedRight`:
    * and the order of several matches of one page row.
    */
@@ -460,7 +723,7 @@ class PageFirst {
       rel: {
         op: "join",
         id: this.#builder.id(),
-        kind: "right",
+        kind: join.kind === "inner" ? "inner" : "right",
         algorithm: "hash",
         left: right,
         right: build,
@@ -475,6 +738,7 @@ class PageFirst {
       map: join.output.map((_, index) => both(index)),
       carried: page.carried.map((index) => probe + index),
       ordinal: ordinal === null ? null : probe + ordinal,
+      outer: page.outer,
     };
   }
 
@@ -593,6 +857,7 @@ class PageFirst {
         map: left.output.map((_, index) => index),
         carried: [],
         ordinal: null,
+        outer: null,
       };
       const turned = this.#turn(join, outer, ordered, ordered);
       if (turned === null) return { ...join, left };
@@ -671,7 +936,7 @@ class PageFirst {
       op: "sort",
       id: this.#builder.id(),
       input,
-      keys: [{ expr: column(ordinal, INT8), direction: "asc", nulls: "last", collation: null }],
+      keys: [ordinalKey(ordinal)],
       limit: null,
       offset: null,
       withTies: false,
@@ -695,6 +960,30 @@ class PageFirst {
 }
 
 const NO_SLOTS: ReadonlySet<number> = new Set();
+
+const ordinalKey = (ordinal: number): SortKey => ({
+  expr: column(ordinal, INT8),
+  direction: "asc",
+  nulls: "last",
+  collation: null,
+});
+
+const keysOf = (page: PageRel): readonly SortKey[] => (page.op === "sort" ? page.keys : []);
+
+/** A LIMIT of `times` the rows up to the end of a page, and `plus` more. */
+function pageEnd(limit: Bound, offset: Bound | null, times: number, plus: number): Bound {
+  return limit.kind === "const" && (offset === null || offset.kind === "const")
+    ? { kind: "const", value: (limit.value + (offset?.value ?? 0)) * times + plus }
+    : { kind: "end", limit, offset, times, plus };
+}
+
+/** Whether a join that `crosses` is reached through projections and filters it crosses. */
+function crossesJoin(rel: Rel, crosses: Crossing): boolean {
+  let current = rel;
+  while (current.op === "project" || (current.op === "filter" && crosses(current)))
+    current = current.input;
+  return current.op === "join" && crosses(current);
+}
 
 /** The join's equality pairs, IS NOT DISTINCT FROM conjuncts of its residual included. */
 function pairsOf(join: JoinRel): {
@@ -745,7 +1034,7 @@ function pairsOf(join: JoinRel): {
 }
 
 /** Output columns of `rel` that come from the joined side of a join the page crosses. */
-function joinedColumns(rel: Rel, crosses: (join: JoinRel) => boolean): Set<number> {
+function joinedColumns(rel: Rel, crosses: Crossing): Set<number> {
   if (rel.op === "project") {
     const inner = joinedColumns(rel.input, crosses);
     const out = new Set<number>();
@@ -753,6 +1042,7 @@ function joinedColumns(rel: Rel, crosses: (join: JoinRel) => boolean): Set<numbe
       if ([...columnsIn(expr)].some((from) => inner.has(from))) out.add(index);
     return out;
   }
+  if (rel.op === "filter" && crosses(rel)) return joinedColumns(rel.input, crosses);
   if (rel.op !== "join" || !crosses(rel)) return new Set();
   const out = joinedColumns(rel.left, crosses);
   for (let index = rel.left.output.length; index < rel.output.length; index += 1) out.add(index);
@@ -780,12 +1070,16 @@ function oneRowAtMost(rel: Rel): boolean {
   return false;
 }
 
-/** Applies the module's rewrites to a query's root. `keySlots` receives the slots its joins fill. */
+/**
+ * Applies the module's rewrites to a query's root, and gives the plans to try first for some of its
+ * pages. `keySlots` receives the slots its joins fill.
+ */
 export function pageFirst(
   root: Rel,
   builder: PlanBuilder,
   initSlots: ReadonlySet<number>,
   keySlots: Set<number>,
-): Rel {
-  return new PageFirst(builder, initSlots, keySlots).rewrite(root);
+): { readonly root: Rel; readonly attempts: readonly Attempt[] } {
+  const pages = new PageFirst(builder, initSlots, keySlots);
+  return { root: pages.rewrite(root), attempts: pages.attempts };
 }

@@ -519,12 +519,16 @@ export function encodeEqualityKey(parts: readonly EqualityKeyPart[]): Uint8Array
  * components (never a partial composite prefix, empty probe, or truncated key).
  */
 export function isCompleteEqualityKey(key: Uint8Array, types: readonly PhysicalType[]): boolean {
-  if (key.length === 0 || types.length === 0) return false;
+  return key.length > 0 && types.length > 0 && equalityKeyEnd(key, types) === key.length;
+}
+
+/** Where the non-null components of `types` end that start `key`, or −1 when they do not. */
+export function equalityKeyEnd(key: Uint8Array, types: readonly PhysicalType[]): number {
   let at = 0;
   for (const type of types) {
-    if (at >= key.length) return false;
+    if (at >= key.length) return -1;
     const header = key[at++];
-    if (header !== 0x01) return false;
+    if (header !== 0x01) return -1;
     switch (type.kind) {
       case "bool":
         at += 1;
@@ -560,15 +564,15 @@ export function isCompleteEqualityKey(key: Uint8Array, types: readonly PhysicalT
               terminated = true;
               break;
             }
-            return false;
+            return -1;
           }
           at += 1;
         }
-        if (!terminated) return false;
+        if (!terminated) return -1;
         break;
       }
       case "decimal": {
-        if (at >= key.length) return false;
+        if (at >= key.length) return -1;
         const cls = key[at++];
         if (cls === 0x01 || cls === 0x03 || cls === 0x05 || cls === 0x06) break;
         if (cls === 0x04 || cls === 0x02) {
@@ -581,17 +585,17 @@ export function isCompleteEqualityKey(key: Uint8Array, types: readonly PhysicalT
               break;
             }
           }
-          if (!terminated) return false;
+          if (!terminated) return -1;
           break;
         }
-        return false;
+        return -1;
       }
       default:
-        return false;
+        return -1;
     }
-    if (at > key.length) return false;
+    if (at > key.length) return -1;
   }
-  return at === key.length;
+  return at;
 }
 
 export interface KeyColumn {

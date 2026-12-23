@@ -680,7 +680,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       expect(operators(loweredTenWithStats.plan.root)).not.toContain("keyLookup");
 
       // Large literal array on PK is refused at plan time.
-      const largeLiteralSql = `SELECT id FROM perf_50k WHERE id = ANY('{${Array.from({ length: 200 }, (_, i) => i + 1).join(",")}}')`;
+      const largeLiteralSql = `SELECT id FROM perf_50k WHERE id = ANY('{${Array.from({ length: 400 }, (_, i) => i + 1).join(",")}}')`;
       const loweredLit = core.lowerer.lower(largeLiteralSql, statsContext);
       if (loweredLit.kind !== "query") throw new Error("query expected");
       expect(operators(loweredLit.plan.root)).not.toContain("keyLookup");

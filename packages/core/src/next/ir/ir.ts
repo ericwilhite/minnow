@@ -121,10 +121,27 @@ export type ScalarExpr =
       readonly type: PhysicalType;
     };
 
-/** LIMIT/OFFSET: a constant or a parameter slot. */
+/**
+ * LIMIT/OFFSET: a constant or a parameter slot. `end`: `times` the rows up to the end of the page
+ * that `limit` and `offset` name, and `plus` more; for a page one of whose bounds is a parameter.
+ */
 export type Bound =
   | { readonly kind: "const"; readonly value: number }
-  | { readonly kind: "param"; readonly slot: number };
+  | { readonly kind: "param"; readonly slot: number }
+  | {
+      readonly kind: "end";
+      readonly limit: Bound;
+      readonly offset: Bound | null;
+      readonly times: number;
+      readonly plus: number;
+    };
+
+/** What tells whether a plan of some outer rows gave a whole page (`PhysicalPlan.sharedPlans`). */
+export interface PageAttempt {
+  readonly limit: Bound;
+  readonly outer: number;
+  readonly outerLimit: Bound;
+}
 
 /** Rows of an ordered index between two bounds, on the leading `keys` of its columns. */
 export interface IndexBound {
@@ -281,6 +298,18 @@ export interface FtsScanCall {
   readonly query: ScalarExpr;
 }
 
+/**
+ * Of the rows of each key a lookup is given (for `indexRange`, of its one range), the plan above
+ * uses only the first `rows` in the index's order, or the last ones when `descending`, and those
+ * that tie with the last of them on the index's first `tied` columns (0: any will do). The
+ * executor may leave out the others and need not (lower/key-ends.ts). Only on an `ordered` index.
+ */
+export interface KeyEnds {
+  readonly rows: number;
+  readonly descending: boolean;
+  readonly tied: number;
+}
+
 export type Rel =
   | (RelBase & {
       readonly op: "scan";
@@ -347,6 +376,7 @@ export type Rel =
       readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;
+      readonly ends?: KeyEnds;
     })
   /**
    * Rows of an `ordered` index between two bounds (additive, R17.5). Their order is open: no plan
@@ -371,6 +401,7 @@ export type Rel =
       readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       readonly emitLocator: boolean;
       readonly page?: OrderedPage;
+      readonly ends?: KeyEnds;
     })
   /**
    * The rows of a client batch write, supplied with the execution rather than read from storage
@@ -387,13 +418,14 @@ export type Rel =
       readonly calls: readonly FtsScanCall[];
     })
   | (RelBase & { readonly op: "filter"; readonly input: Rel; readonly predicate: ScalarExpr })
-  | (RelBase & {
-      readonly op: "project";
-      readonly input: Rel;
-      readonly exprs: readonly ScalarExpr[];
-      /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
-      readonly hiddenTrim?: true;
-    })
+  | (RelBase &
+      Shareable & {
+        readonly op: "project";
+        readonly input: Rel;
+        readonly exprs: readonly ScalarExpr[];
+        /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
+        readonly hiddenTrim?: true;
+      })
   | (RelBase & {
       readonly op: "join";
       readonly kind: JoinKind;
@@ -706,11 +738,17 @@ export interface PhysicalPlan {
    * operator that names `slot` and runs computes `plan` once, and all of them read its rows.
    * Absent when there are none. `slot` is no value: no expression reads it. Keeping the rows takes
    * at least `leastBytes`, an estimate from statistics: 0 when nothing is known.
+   *
+   * With `attempt`, one operator names `slot`, a page, and `plan` computes the page from only the
+   * first rows of its outer side (lower/page-first.ts). Its rows are that page if there are as many
+   * as `limit` allows, or if operator `outer` of `plan` gave fewer rows than `outerLimit`: then
+   * there are no others. Otherwise they are not kept, and the operator runs.
    */
   readonly sharedPlans?: ReadonlyArray<{
     readonly slot: number;
     readonly plan: Rel;
     readonly leastBytes: number;
+    readonly attempt?: PageAttempt;
   }>;
   /** Catalog version the plan was lowered against; a mismatch means re-lower. */
   readonly catalogVersion: number;

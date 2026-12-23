@@ -485,6 +485,7 @@ function evalBound(
     if (bound.value < 0) return "bail";
     return bound.value;
   }
+  if (bound.kind === "end") return "bail";
   const vec = slots[bound.slot];
   if (vec === undefined) return "bail";
   if (!isValidSlot(vec, 0)) return isOffset ? 0 : null;

@@ -50,6 +50,7 @@ import {
 } from "../../engine/catalog-ddl-sources.js";
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
+import { markKeyEnds } from "./key-ends.js";
 import { markNearestRows } from "./nearest-rows.js";
 import { shareRepeatedRows } from "./shared-rows.js";
 import type { OuterResolver } from "./from.js";
@@ -190,25 +191,43 @@ function physicalPlan(
   const repeatable =
     !plan.state.volatile && !plan.state.sequences && plan.builder.rowLocking === undefined;
   const paged = root.op !== "modify" && !plan.state.volatile && !plan.state.sequences;
-  const optimized = (rel: Rel, main: boolean): Rel => {
-    let query = pushFilters(rel, { catalog, builder: plan.builder, initSlots });
-    query = optimizePlannerRewrites(query, catalog, nextId, initSlots);
-    if (main && paged) query = pageFirst(query, plan.builder, initSlots, lazySlots);
-    if (repeatable) query = orderedPages(query, plan.builder);
+  const simplified = (rel: Rel): Rel =>
+    optimizePlannerRewrites(
+      pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+      catalog,
+      nextId,
+      initSlots,
+    );
+  const placed = (rel: Rel, main: boolean): Rel => {
+    let query = rel;
+    if (repeatable) query = markKeyEnds(orderedPages(query, plan.builder), plan.builder);
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
   };
-  const optimizedRoot = optimized(root, true);
+  const { root: pages, attempts } = paged
+    ? pageFirst(simplified(root), plan.builder, initSlots, lazySlots)
+    : { root: simplified(root), attempts: [] };
+  const optimizedRoot = placed(pages, true);
+  const attempted = attempts.map((attempt) => ({ ...attempt, plan: placed(attempt.plan, true) }));
   const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
     slot: entry.slot,
-    plan: optimized(entry.plan, false),
+    plan: placed(simplified(entry.plan), false),
   }));
   // Slots with one value for the whole statement: placeholders, the clock and init plans.
   const constantSlots = new Set(initSlots);
   for (let slot = 0; slot < plan.placeholders; slot++) constantSlots.add(slot);
   if (plan.builder.clockSlot !== null) constantSlots.add(plan.builder.clockSlot);
+  const repeated = shareRepeatedRows(
+    optimizedRoot,
+    optimizedInitPlans,
+    constantSlots,
+    plan.builder,
+  );
   return {
-    ...shareRepeatedRows(optimizedRoot, optimizedInitPlans, constantSlots, plan.builder),
+    ...repeated,
+    ...(attempted.length === 0
+      ? {}
+      : { sharedPlans: [...(repeated.sharedPlans ?? []), ...attempted] }),
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
       ? {

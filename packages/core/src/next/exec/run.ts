@@ -2097,6 +2097,20 @@ export class QueryRuntime {
   } {
     const prior = this.#bounds?.get(rel.id);
     if (prior !== undefined) return prior;
+    const values = this.#boundsOf(rel);
+    (this.#bounds ??= new Map()).set(rel.id, values);
+    return values;
+  }
+
+  /** The value of one LIMIT; null when it limits nothing. */
+  limitOf(limit: Bound): number | null {
+    return this.#boundsOf({ limit, offset: null }).limit;
+  }
+
+  #boundsOf(rel: { readonly limit: Bound | null; readonly offset: Bound | null }): {
+    readonly limit: number | null;
+    readonly offset: number;
+  } {
     if (
       (this.nativeParameters?.placeholderCount ?? this.request.parameters.length) !==
       this.plan.placeholderCount
@@ -2108,6 +2122,12 @@ export class QueryRuntime {
     const read = (value: Bound | null, offset: boolean): number | null => {
       if (value === null) return offset ? 0 : null;
       if (value.kind === "const") return value.value;
+      if (value.kind === "end") {
+        const { limit, offset } = this.#boundsOf(value);
+        return limit === null
+          ? null
+          : Math.min((limit + offset) * value.times + value.plus, Number.MAX_SAFE_INTEGER);
+      }
       const integer = this.boundParameter(value.slot);
       if (integer === null) return offset ? 0 : null;
       // A finite relation cannot distinguish larger positive int8 bounds. Keep negative
@@ -2124,9 +2144,7 @@ export class QueryRuntime {
       throw new ExecutionError("LIMIT must not be negative", "MINNOW_INVALID_BOUND", "2201W");
     if (!Number.isSafeInteger(offset) || (limit !== null && !Number.isSafeInteger(limit)))
       throw new TypeError("invalid LIMIT/OFFSET constant");
-    const values = { limit, offset };
-    (this.#bounds ??= new Map()).set(rel.id, values);
-    return values;
+    return { limit, offset };
   }
 
   /** Reservation pruning needs integer bounds before materializing any vectors. */

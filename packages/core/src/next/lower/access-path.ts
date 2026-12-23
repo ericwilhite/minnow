@@ -21,6 +21,7 @@
  *   0.005 two-sided).
  */
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import { FEW_LOOKUP_KEYS, lookupLimits } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { jsonExpression } from "../ir/json-expression.js";
 import { samePhysicalType, type PhysicalType, type StatValue } from "../types.js";
@@ -61,13 +62,6 @@ export const INDEX_RANGE_MAX_FRACTION = 0.05;
  * a vectorized columnar scan when one key matches a tiny fraction of the table.
  */
 export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
-/**
- * Static probe-count ceiling relative to table rows for literal `= ANY(array)` plans
- * (~75 µs/probe vs ~0.04–0.09 µs/row lazy-column scan; parameterized arrays use the same runtime gate).
- */
-const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 1800;
-/** A list of this many keys or fewer is always looked up. */
-const SMALL_KEY_LIST = 16;
 
 const DEFAULT_EQ_SEL = 0.005;
 /**
@@ -190,15 +184,13 @@ function arrayLookupCostOk(
   // Without real table statistics, leave the probe-count decision to the runtime adaptive gate
   // (which observes the exact `liveRowCount`) instead of throttling against `DEFAULT_TABLE_ROWS`.
   if (tableRows === null) return true;
-  const maxProbes = Math.max(8, Math.floor(tableRows / ARRAY_LOOKUP_PROBE_ROWS_RATIO));
-  if (literalCount > maxProbes) return false;
-  if (
-    !uniqueFull &&
-    singleKeyFraction !== null &&
-    literalCount * singleKeyFraction > ARRAY_LOOKUP_MAX_KEY_FRACTION
-  )
-    return false;
-  return true;
+  const limits = lookupLimits(tableRows);
+  return (
+    literalCount <= limits.keys &&
+    (uniqueFull ||
+      singleKeyFraction === null ||
+      literalCount * singleKeyFraction * tableRows <= limits.rows)
+  );
 }
 
 /** A dynamic array key input: a non-null array literal, a parameter, or a pure non-assignment cast. */
@@ -887,7 +879,7 @@ export function accessPath(
     }
     if (tuples === null) continue;
     const keys = dedupe(tuples);
-    if (keys.length > SMALL_KEY_LIST) {
+    if (keys.length > FEW_LOOKUP_KEYS) {
       builder.dependsOnStatistics();
       // One scan reads this many rows sooner than the index finds them one by one.
       if (!arrayLookupCostOk(keys.length, null, knownTableRows, true)) continue;

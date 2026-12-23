@@ -127,14 +127,19 @@ export function planIndexRange(
   let opened = false;
   return {
     minimumBytes: sizes.minimum,
-    open({ budget, signal }) {
+    open({ budget, signal, first }) {
       if (opened) throw new TypeError("Index range plan has already opened");
       opened = true;
       table.snapshot.check();
       signal.throwIfAborted();
       if (budget.held - budget.allocated < sizes.minimum)
         throw new RangeError("Index range grant is smaller than the planned minimum");
-      return new StreamingRangeCursor(index, range, direction, { plan: { sizes }, budget, signal });
+      return new StreamingRangeCursor(index, range, direction, {
+        plan: { sizes },
+        budget,
+        signal,
+        ...(first === undefined ? {} : { first }),
+      });
     },
   };
 }
@@ -184,7 +189,7 @@ export function prepareResidentIndexRange(
     return {
       minimumBytes: resident,
       close,
-      open({ budget, signal }) {
+      open({ budget, signal, first }) {
         table.snapshot.checkRead();
         signal.throwIfAborted();
         if (closed) throw Error("Resident index range is closed");
@@ -196,6 +201,7 @@ export function prepareResidentIndexRange(
           plan,
           budget,
           signal,
+          ...(first === undefined ? {} : { first }),
         }));
       },
     };

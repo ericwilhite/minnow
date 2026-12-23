@@ -159,17 +159,19 @@ it.each(seedsFor("next-in-list-keys", [0x0d11]))(
         "CREATE TABLE k (id INT PRIMARY KEY, v INT NOT NULL, w INT NOT NULL, s TEXT)",
       );
       await core.execute(
-        "INSERT INTO k SELECT g, g % 15000, g % 1000, 'text' || g FROM generate_series(0, 59999) g",
+        "INSERT INTO k SELECT g, g % 37500, g % 2500, 'text' || g FROM generate_series(0, 149999) g",
       );
       await core.execute("CREATE INDEX k_v ON k (v)");
       await core.execute("CREATE INDEX k_w ON k (w)");
       await core.harness.path.recycleLog();
       const reach = createReach<string>("IN keys", IN_KEYS_REACH);
       let looked = 0;
+      let scans = 0;
       observeIndexReads({
         take: (count) => count,
         read: () => looked++,
         counted: () => looked++,
+        scanned: () => scans++,
       });
       await fc.assert(
         fc.asyncProperty(
@@ -177,7 +179,7 @@ it.each(seedsFor("next-in-list-keys", [0x0d11]))(
             // Some of them come twice, and some are not in the table.
             keys: fc.array(fc.nat(80), { minLength: 17, maxLength: 32 }),
             spread: fc.constantFrom(1, 767),
-            // One row, 4 and 60 rows for a key.
+            // One row, 4 and 60 rows for a key: 32 keys of 60 find more than a scan is worth.
             column: fc.constantFrom("id", "v", "w"),
             parameters: fc.boolean(),
             shape: fc.constantFrom("rows", "count", "limit", "update"),
@@ -188,17 +190,19 @@ it.each(seedsFor("next-in-list-keys", [0x0d11]))(
             const values = keys.map((key) => key * spread);
             const list = values.map((value, at) => (parameters ? `$${String(at + 1)}` : value));
             const where = `WHERE ${column} IN (${list.join(", ")})`;
-            const per = { id: 60000, v: 15000, w: 1000 }[column];
-            const wanted = Array.from({ length: 60000 / per }, (_, k) =>
+            const per = { id: 150000, v: 37500, w: 2500 }[column];
+            const wanted = Array.from({ length: 150000 / per }, (_, k) =>
               [...new Set(values)].filter((value) => value < per).map((value) => value + k * per),
             )
               .flat()
               .sort((a, b) => a - b);
             const run = async (sql: string) => {
               const before = looked;
+              const scansBefore = scans;
               const result = await core.execute(sql, parameters ? values : []);
               const got = "batches" in result ? result : result.returning;
               if (got === undefined) throw new Error("Expected rows");
+              if (scans > scansBefore) reach.reach(`${shape}: by a scan after all`);
               return { rows: oracleRows(got), looked: looked > before };
             };
             let indexed = false;
@@ -221,7 +225,7 @@ it.each(seedsFor("next-in-list-keys", [0x0d11]))(
               );
               indexed = got.looked;
             }
-            // More than are kept from sizing the read (MAX_REUSED_LOCATORS), less than a batch.
+            // Many rows, fewer than the lookup finds worth a scan (`lookupLimits`).
             if (indexed && wanted.length > 512) reach.reach(`${shape}: rows of keys gathered`);
             if (new Set(values).size < values.length) reach.reach(`${shape}: a key twice`);
             if (indexed) reach.reach(`${shape} of ${column}: from the index`);
@@ -237,6 +241,46 @@ it.each(seedsFor("next-in-list-keys", [0x0d11]))(
   },
   120_000,
 );
+
+// A list costs what its keys and their rows do, until a scan costs less (`lookupLimits`).
+it("reads by index until a scan is sooner", async () => {
+  const core = await new StorageCore().open();
+  try {
+    await core.execute("CREATE TABLE k (id INT PRIMARY KEY, v INT NOT NULL, s TEXT NOT NULL)");
+    await core.execute(
+      "INSERT INTO k SELECT g, g % 6000, 'text' || g FROM generate_series(0, 59999) g",
+    );
+    await core.execute("CREATE INDEX k_v ON k (v)");
+    await core.harness.path.recycleLog();
+    core.useStoredStatistics();
+    let scans = 0;
+    observeIndexReads({ take: (rows) => rows, read: () => undefined, scanned: () => scans++ });
+    for (const [column, keys, scanned] of [
+      ["id", 42, false],
+      ["id", 400, false],
+      ["id", 401, true],
+      ["v", 60, false],
+      ["v", 61, true],
+    ] as const) {
+      scans = 0;
+      const values = Array.from({ length: keys }, (_, k) => k * 13);
+      const result = await core.execute(`SELECT id, s FROM k WHERE ${column} = ANY($1)`, [values]);
+      if (!("batches" in result)) throw new Error("Expected rows");
+      expect(oracleRows(result)).toHaveLength(column === "id" ? keys : 10 * keys);
+      expect(scans > 0, `${column}, ${String(keys)} keys`).toBe(scanned);
+    }
+    // A few of the rows are found sooner by index, however many the keys have.
+    scans = 0;
+    const values = Array.from({ length: 200 }, (_, k) => k * 13);
+    const page = await core.execute("SELECT id, s FROM k WHERE v = ANY($1) LIMIT 5", [values]);
+    if (!("batches" in page)) throw new Error("Expected rows");
+    expect(oracleRows(page)).toHaveLength(5);
+    expect(scans, "LIMIT 5").toBe(0);
+  } finally {
+    observeIndexReads(null);
+    await core.close();
+  }
+});
 
 it("takes as many parameters as PostgreSQL", async () => {
   const core = await new StorageCore().open();

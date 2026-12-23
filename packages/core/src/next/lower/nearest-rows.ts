@@ -40,7 +40,7 @@ const SWAP_PAIRS = 4;
 const DEFAULT_DISTINCT = 200;
 
 /** Rows of `node`, roughly. */
-function rowsOf(node: Rel, builder: PlanBuilder): number {
+export function rowsOf(node: Rel, builder: PlanBuilder): number {
   switch (node.op) {
     case "scan": {
       const rows = builder.rowsOf(node.tableId);
@@ -101,7 +101,7 @@ function distinctOf(node: Rel, index: number, builder: PlanBuilder): number | nu
 }
 
 /** The inner join with its sides exchanged; its output is the other side's columns first. */
-function swapped(node: JoinRel): JoinRel {
+export function swapped(node: JoinRel): JoinRel {
   const left = node.left.output.length;
   const right = node.right.output.length;
   const { skipEmptyProbe, ...rest } = node;
@@ -245,10 +245,10 @@ function taggedInput(
 }
 
 /** The most rows per partition that `predicate` keeps of rank column `rank`, or null. */
-function rankLimit(predicate: ScalarExpr, rank: (index: number) => boolean): number | null {
+function limitOf(predicate: ScalarExpr, rank: (index: number) => boolean): number | null {
   if (predicate.op === "and") {
     for (const arg of predicate.args) {
-      const limit = rankLimit(arg, rank);
+      const limit = limitOf(arg, rank);
       if (limit !== null) return limit;
     }
     return null;
@@ -261,7 +261,23 @@ function rankLimit(predicate: ScalarExpr, rank: (index: number) => boolean): num
   return cmp === "<=" || cmp === "=" ? Number(value) : cmp === "<" ? Number(value) - 1 : null;
 }
 
-function ofAggregate(node: Extract<Rel, { op: "aggregate" }>, builder: PlanBuilder): Rel {
+/** The most rows per partition that `filter` keeps by the first function of `window`, or null. */
+export function rankLimit(
+  filter: Extract<Rel, { op: "filter" }>,
+  window: Extract<Rel, { op: "window" }>,
+): number | null {
+  /** The window's output column that shows as `index` above `below`, or −1. */
+  const trace = (below: Rel, index: number): number => {
+    if (below.op !== "project") return index;
+    const expr = below.exprs[index];
+    return expr?.op === "column" ? trace(below.input, expr.index) : -1;
+  };
+  const rank = window.input.output.length;
+  return limitOf(filter.predicate, (index) => trace(filter.input, index) === rank);
+}
+
+/** The column and end that all of `node`'s aggregates are the extreme of, or null. */
+export function extremeColumn(node: Extract<Rel, { op: "aggregate" }>): OrderKey | null {
   const [first] = node.aggregates;
   const arg = first?.args[0];
   if (
@@ -277,19 +293,18 @@ function ofAggregate(node: Extract<Rel, { op: "aggregate" }>, builder: PlanBuild
         call.args[0].index === arg.index,
     )
   )
-    return node;
-  const order: OrderKey = { index: arg.index, end: first.fn === "min" ? "lowest" : "highest" };
+    return null;
+  return { index: arg.index, end: first.fn === "min" ? "lowest" : "highest" };
+}
+
+function ofAggregate(node: Extract<Rel, { op: "aggregate" }>, builder: PlanBuilder): Rel {
+  const order = extremeColumn(node);
+  if (order === null) return node;
   const input = taggedInput(node.input, [order], node.groupBy, 1, builder);
   return input === null ? node : { ...node, input };
 }
 
 function ofRank(node: Extract<Rel, { op: "filter" }>, builder: PlanBuilder): Rel {
-  /** The window's output column that shows as `index` above `below`, or −1. */
-  const trace = (below: Rel, index: number): number => {
-    if (below.op !== "project") return index;
-    const expr = below.exprs[index];
-    return expr?.op === "column" ? trace(below.input, expr.index) : -1;
-  };
   let window: Rel = node.input;
   while (window.op === "project") window = window.input;
   if (window.op !== "window" || window.functions.length !== 1) return node;
@@ -300,8 +315,7 @@ function ofRank(node: Extract<Rel, { op: "filter" }>, builder: PlanBuilder): Rel
     if (expr.op !== "column") break;
     order.push({ index: expr.index, end: direction === "asc" ? "lowest" : "highest" });
   }
-  const rank = window.input.output.length;
-  const limit = rankLimit(node.predicate, (index) => trace(node.input, index) === rank);
+  const limit = rankLimit(node, window);
   if (limit === null || limit < 1) return node;
   const input = taggedInput(window.input, order, window.partitionBy, limit, builder);
   if (input === null) return node;

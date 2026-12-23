@@ -17,6 +17,7 @@ import {
   sqlTypeOf,
 } from "../ir/functions.js";
 import type {
+  Bound,
   AggregateFn,
   OutputColumn,
   PhysicalPlan,
@@ -25,6 +26,7 @@ import type {
   SortKey,
   WindowCall,
 } from "../ir/ir.js";
+import { mapInputs } from "../lower/tree.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 
 function base(type: PhysicalType): PhysicalType {
@@ -50,7 +52,7 @@ interface Context {
   /** Init-plan slots read, collected while one init plan's body is checked (for cycles). */
   reads: Set<number> | null;
   /** Shared plans by slot, and how many operators name each. */
-  readonly shared: ReadonlyMap<number, Rel>;
+  readonly shared: ReadonlyMap<number, NonNullable<PhysicalPlan["sharedPlans"]>[number]>;
   readonly sharers: Map<number, number>;
 }
 
@@ -91,6 +93,12 @@ function checkBound(bound: unknown, where: string): void {
   if (shape.kind === "param" && typeof shape.slot === "number") {
     checkSlot(shape.slot, INT8_TYPE, where);
     return;
+  }
+  if (shape.kind === "end") {
+    const { limit, offset, times, plus } = bound as Extract<Bound, { kind: "end" }>;
+    checkBound(limit, where);
+    checkBound(offset, where);
+    if (Number.isInteger(times) && times >= 1 && Number.isInteger(plus) && plus >= 0) return;
   }
   fail(where, `malformed bound ${JSON.stringify(bound)}`);
 }
@@ -360,7 +368,18 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
     const { slot, columns } = rel.shared,
       shared = context.shared.get(slot);
     if (shared === undefined) fail(where, "no shared plan for its slot");
-    if (!sharesPlan(rel, shared, columns)) fail(where, "its shared plan is another plan");
+    if (shared.attempt === undefined) {
+      if (!sharesPlan(rel, shared.plan, columns)) fail(where, "its shared plan is another plan");
+    } else
+      checkOutput(
+        columns.map((index) => ({
+          op: "column",
+          index,
+          type: at(shared.plan.output, index).type,
+        })),
+        rel.output,
+        where,
+      );
     context.sharers.set(slot, (context.sharers.get(slot) ?? 0) + 1);
   }
   switch (rel.op) {
@@ -804,6 +823,15 @@ function aggregation(rel: Extract<Rel, { op: "aggregate" }>) {
   };
 }
 
+function holdsOperator(rel: Rel, id: number): boolean {
+  let holds = rel.id === id;
+  mapInputs(rel, (input) => {
+    holds ||= holdsOperator(input, id);
+    return input;
+  });
+  return holds;
+}
+
 /** Whether `columns` of `shared` are the output of `rel`. */
 function sharesPlan(rel: Rel, shared: Rel, columns: readonly number[]): boolean {
   if (rel.op !== "aggregate" || shared.op !== "aggregate")
@@ -832,7 +860,7 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     global,
     bound: new Set(),
     reads: null,
-    shared: new Map((plan.sharedPlans ?? []).map((shared) => [shared.slot, shared.plan])),
+    shared: new Map((plan.sharedPlans ?? []).map((shared) => [shared.slot, shared])),
     sharers: new Map(),
   };
   try {
@@ -890,6 +918,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     };
     visitApplies(plan.root);
     for (const init of plan.initPlans) visitApplies(init.plan);
+    for (const { attempt, plan: own } of plan.sharedPlans ?? [])
+      if (attempt !== undefined) visitApplies(own);
     for (let slot = 0; slot < plan.parameters.length; slot += 1) {
       const count = producers.get(slot) ?? 0;
       if (count !== 1)
@@ -922,12 +952,24 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       state.set(slot, "done");
     };
     for (const slot of initSlots) visit(slot);
-    // A shared plan reads only plan-wide slots, and is that of two operators or more.
-    for (const { plan: shared } of plan.sharedPlans ?? []) checkRel(shared, catalog);
+    // A shared plan reads only plan-wide slots, and is that of two operators or more; an attempt
+    // is of one, and names an operator of its own.
+    for (const { slot, plan: shared, attempt } of plan.sharedPlans ?? []) {
+      checkRel(shared, catalog);
+      if (attempt !== undefined && !holdsOperator(shared, attempt.outer))
+        fail(`shared plan ${String(slot)}`, "its attempt names no operator of it");
+    }
     checkRel(plan.root, catalog);
-    for (const slot of context.shared.keys())
-      if ((context.sharers.get(slot) ?? 0) < 2)
-        fail(`shared plan ${String(slot)}`, "fewer than two operators need it");
+    for (const [slot, { attempt }] of context.shared) {
+      const sharers = context.sharers.get(slot) ?? 0;
+      if (attempt === undefined ? sharers < 2 : sharers !== 1)
+        fail(
+          `shared plan ${String(slot)}`,
+          attempt === undefined
+            ? "fewer than two operators need it"
+            : `${String(sharers)} operators name an attempt`,
+        );
+    }
     checkOutput(
       plan.columns.map((column) => ({ op: "literal", type: column.type }) as ScalarExpr),
       plan.root.output,

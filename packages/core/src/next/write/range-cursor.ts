@@ -3,6 +3,7 @@ import { ownedController, ownedSignal } from "../signals.js";
 import {
   IndexCorruptionError,
   type IndexCursor,
+  type IndexRangeOpen,
   type KeyRange,
   type MaybePromise,
 } from "../access/key-index.js";
@@ -15,6 +16,7 @@ import { MinimumBudget } from "../memory/working-set.js";
 import type { PlannedRange } from "./range-plan.js";
 import type { ByteBudget } from "../access/space.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
+import { equalityKeyEnd } from "../keys/key-encoding.js";
 import { compareBytes } from "../vector/varlen.js";
 import { rangeSide } from "./range-bound.js";
 import { runOutsideRange } from "./run-bounds.js";
@@ -112,12 +114,17 @@ export class StreamingRangeCursor implements IndexCursor {
   #previous = EMPTY;
   #previousLength = -1;
   #previousRow = -1;
+  /** Entries still to give, when only the first ones are wanted (`FirstEntries`). */
+  #left: number;
+  /** Bytes of the last entry's key that one tying with it starts with; −1 until it is known. */
+  #tiedBytes = -1;
   constructor(
     readonly index: ViewIndex,
     readonly range: KeyRange,
     direction: "asc" | "desc",
-    readonly admitted?: { plan: PlannedRange; budget: Grant; signal: AbortSignal },
+    readonly admitted?: { plan: PlannedRange } & IndexRangeOpen,
   ) {
+    this.#left = admitted?.first?.rows ?? Infinity;
     this.#direction = direction === "asc" ? 1 : -1;
     this.#unwatch = index.table.snapshot.watchCursor(this);
     if (admitted !== undefined) {
@@ -425,6 +432,10 @@ export class StreamingRangeCursor implements IndexCursor {
     this.index.table.snapshot.checkRead();
     this.admitted?.signal.throwIfAborted();
     if (this.#closed || limit === 0) return 0;
+    if (this.#left === 0 && this.#tied === 0) {
+      this.close();
+      return 0;
+    }
     if (this.#busy) throw new TypeError("Only one outstanding index cursor call is allowed");
     this.#busy = true;
     const work = this.#fill(limit, out, keys);
@@ -493,8 +504,34 @@ export class StreamingRangeCursor implements IndexCursor {
     }
     return (this.#entryBytes = key === 0 ? 0 : 2 + (key < 128 ? 1 : 2) + key + 7);
   }
+  /** The first key columns in which an entry past the wanted ones must equal the last of them. */
+  get #tied(): number {
+    return this.admitted?.first?.tied ?? 0;
+  }
+  /**
+   * Whether the entry with the key at `bytes[start … start + length)` still belongs to the first
+   * ones, after the last one given (`#previous`).
+   */
+  #wanted(bytes: Uint8Array, start: number, length: number): boolean {
+    if (this.#left > 0) {
+      this.#left--;
+      return true;
+    }
+    if (this.#tied === 0) return false;
+    if (this.#tiedBytes < 0) {
+      const { def, table } = this.index;
+      const types = def.columnIds.slice(0, this.#tied).map((id) => need(table.column(id)).type);
+      this.#tiedBytes = equalityKeyEnd(this.#previous.subarray(0, this.#previousLength), types);
+      if (this.#tiedBytes < 0) throw new IndexCorruptionError("An index entry has no whole key");
+    }
+    return (
+      length >= this.#tiedBytes &&
+      compareBytes(bytes, start, start + this.#tiedBytes, this.#previous, 0, this.#tiedBytes) === 0
+    );
+  }
   /** Whether whole blocks or runs of the first input may be skipped (`#skipAhead`). */
   #maySkipAhead(): boolean {
+    if (this.#left !== Infinity) return false;
     // A current-write-prefix view (Statement.readOwn, checks) sees the statement's own puts
     // before Statement.end checks uniqueness, so a staged run may hold a duplicate key. Only
     // the ordinary merge reports it; counts would step over it.
@@ -578,6 +615,7 @@ export class StreamingRangeCursor implements IndexCursor {
     let count = 0,
       checked = 0;
     const unique = this.index.def.unique;
+    const some = this.#left !== Infinity;
     // An entry of the first input that comes before the next input's is nobody else's: a run's
     // entries go out without the heap for as long as they do.
     let rival: RangeInput | null | undefined;
@@ -626,7 +664,7 @@ export class StreamingRangeCursor implements IndexCursor {
           row = head.rowId,
           dead = head.tombstone;
         // Two live rows of a unique key are only seen one entry at a time.
-        if (out === null && !unique && (head.ref.encoding ?? 1) !== 2)
+        if (out === null && !unique && !some && (head.ref.encoding ?? 1) !== 2)
           count += head.skipBefore(limit - count, rival);
         else if (!dead) {
           if (unique) {
@@ -636,8 +674,13 @@ export class StreamingRangeCursor implements IndexCursor {
               this.#previousRow !== row
             )
               throw new IndexCorruptionError("A unique index has two live rows for one key");
-            for (let i = 0; i < length; i++) this.#previous[i] = key[start + i] ?? 0;
           }
+          if (some && !this.#wanted(key, start, length)) {
+            this.close();
+            return count;
+          }
+          if (unique || some)
+            for (let i = 0; i < length; i++) this.#previous[i] = key[start + i] ?? 0;
           this.#previousLength = length;
           this.#previousRow = row;
           if (out !== null) out[count] = this.index.table.locator(row);
@@ -713,7 +756,11 @@ export class StreamingRangeCursor implements IndexCursor {
         this.#previousRow !== row
       )
         throw new IndexCorruptionError("A unique index has two live rows for one key");
-      if (unique) for (let i = 0; i < length; i++) this.#previous[i] = this.#pair[i] ?? 0;
+      if (some && !this.#wanted(this.#pair, 0, length)) {
+        this.close();
+        return count;
+      }
+      if (unique || some) for (let i = 0; i < length; i++) this.#previous[i] = this.#pair[i] ?? 0;
       this.#previousLength = length;
       this.#previousRow = row;
       if (out !== null) out[count] = this.index.table.locator(row);

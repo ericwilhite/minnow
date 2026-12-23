@@ -232,6 +232,14 @@ for the semver and stored-format compatibility policy.
   the newest 50 messages of a chat take about 3 ms in a table of a million rows, from 50 to 70 ms
   before. Every page costs the same with keyset paging, `(sent_at, id) < ($1, $2)`. `max(sent_at)` and
   `min(sent_at)` read one row. Rows that tie keep the order they had.
+- **Pages over joins and the newest row of each key (`@minnowdb/core`).** The usual list screens now
+  read what the page shows, not the whole joined table. With 5,000 chats and 300,000 messages, 20
+  chats with the latest message of each take 2 ms instead of 80, the newest 20 messages joined to their
+  chats take 1.3 ms instead of 10, and 20 chats with a `LEFT JOIN` to their messages take 6 ms instead
+  of 64. The latest messages need an index on `(chat_id, sent_at)`. Rows that tie in the `ORDER BY` of
+  such a page can come in another order than before.
+- **Lists of 20 to 2,000 keys (`@minnowdb/core`).** `id IN (...)` and `= ANY($1)` use the index for
+  many more keys before they scan the table: 100 ids out of 400,000 rows take 0.9 ms instead of 8.
 - **Row triggers on large writes (`@minnowdb/core`).** A statement that changes many rows of a table
   with a trigger used to spend 2 to 5 ms per row on it. Triggers that insert a row, or update or
   delete rows by key, now run for many rows at once and add about 0.01 ms per row. See
@@ -250,7 +258,6 @@ for the semver and stored-format compatibility policy.
   a separate small chunk for almost every value block, each with its own round trip to the owner
   worker: 766 chunks for a 3.2 MB archive. It now yields chunks of 512 KiB to 1 MiB (7 for that
   archive) in the same memory. `onProgress` reports once per chunk, so a small export reports once.
-
 - **Faster text and dates (`@minnowdb/core`).** Joining values into text with `||`, `CONCAT`,
   `CONCAT_WS`, and `FORMAT` is three to eleven times faster, in `SELECT` lists, `WHERE`, `GROUP BY`,
   and `ORDER BY`. `TO_CHAR` over dates, timestamps, and numbers is four to seven times faster.
