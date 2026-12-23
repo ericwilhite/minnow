@@ -445,7 +445,7 @@ function windowOrderOf(sort: Extract<Rel, { op: "sort" }>): Order | null {
   let at = 0;
   while (at < inputKeys.length && seenPart.size < partSet.size) {
     const key = inputKeys[at];
-    if (key === undefined || key.expr.op !== "column") break;
+    if (key?.expr.op !== "column") break;
     const base = underlyingColumn(node.input, key.expr.index);
     if (base === null || !partSet.has(base)) break;
     if (seenPart.has(base)) return null;
@@ -488,7 +488,7 @@ export function orderedPages(rel: Rel, builder: PlanBuilder): Rel {
   if (rel.op === "recursive" || rel.op === "apply")
     return mapInputs(rel, (input, at) => (at === 0 ? orderedPages(input, builder) : input));
   const extreme = rel.op === "aggregate" ? extremeOf(rel) : null;
-  const order = rel.op === "sort" ? rel : extreme?.order ?? null;
+  const order = rel.op === "sort" ? rel : (extreme?.order ?? null);
   let found = order === null ? null : pageOf(order, builder, extreme?.bothEnds ?? false);
   if (found === null && rel.op === "sort") {
     const windowOrder = windowOrderOf(rel);

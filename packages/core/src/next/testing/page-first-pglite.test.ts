@@ -18,6 +18,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, PAGE_FIRST_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import type { ParameterValue } from "../exec/executor.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
 import type { Rel } from "../ir/ir.js";
 import { Governor } from "../memory/governor.js";
@@ -857,10 +858,8 @@ describe("the work of a page", () => {
       await same(
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'paid' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 0",
       );
-      // Fallback when page keys exceed keySlotMaxKeys: nullArrayReadsAll reads all rows safely.
-      const tightCore = new StorageCore(undefined, undefined, local.harness, { keySlotMaxKeys: 5 });
-      tightCore.useStoredStatistics();
-      const tightRes = await tightCore.execute(compSql);
+      // Fallback under a tight governor cap: nullArrayReadsAll reads all rows safely.
+      const tightRes = await local.execute(compSql, [], undefined, new Governor(TIGHT_CAP));
       if (!("batches" in tightRes)) throw new Error("Expected rows");
       expect(cells(oracleRows(tightRes))).toEqual(
         cells((await pg.query<Record<string, unknown>>(compSql)).rows),

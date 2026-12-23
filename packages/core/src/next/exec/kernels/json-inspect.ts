@@ -165,7 +165,8 @@ function compilePattern(
   end = trimSpaceEnd(bytes, start, end);
   const first = bytes[start] ?? 0;
   if (!isContainer(first)) {
-    const trimmed = first === 45 || (first >= 48 && first <= 57) ? significantEnd(bytes, start, end) : end;
+    const trimmed =
+      first === 45 || (first >= 48 && first <= 57) ? significantEnd(bytes, start, end) : end;
     return { kind: "scalar", first, bytes, start, end: trimmed };
   }
   if (depth >= MAX_COMPILE_DEPTH) return null;
@@ -234,7 +235,8 @@ function containsCompiledValue(
     const n = entries.length;
     if (n === 0) return true;
     let ei = 0;
-    let entry = entries[0]!;
+    let entry = entries[0];
+    if (entry === undefined) return true;
     let bBytes = entry.bytes;
     let bkStart = entry.keyStart;
     let bkEnd = entry.keyEnd;
@@ -302,7 +304,8 @@ function containsCompiledValue(
           return false;
         }
         if (++ei === n) return true;
-        entry = entries[ei]!;
+        entry = entries[ei];
+        if (entry === undefined) return true;
         bBytes = entry.bytes;
         bkStart = entry.keyStart;
         bkEnd = entry.keyEnd;
@@ -320,9 +323,7 @@ function containsCompiledValue(
     return false;
   }
   if (aFirst !== OPEN_ARRAY) return false;
-  const items = pattern.items;
-  for (let ii = 0; ii < items.length; ii++) {
-    const wanted = items[ii]!;
+  for (const wanted of pattern.items) {
     let found = false;
     let at = aStart + 1;
     while (at < aEnd) {

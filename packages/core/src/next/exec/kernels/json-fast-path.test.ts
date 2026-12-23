@@ -354,7 +354,14 @@ describe("synchronous JSON/JSONB extraction fast path", () => {
       TEXT,
       "json_get_text",
       [
-        { type: JSONB_TYPE, evaluate: (b) => b.columns[0]! },
+        {
+          type: JSONB_TYPE,
+          evaluate: (b) => {
+            const col = b.columns[0];
+            if (col === undefined) throw new Error("Missing JSONB input column");
+            return col;
+          },
+        },
         { type: TEXT, evaluate: () => texts(Array.from({ length: 20 }, () => "k")) },
       ],
       arena,

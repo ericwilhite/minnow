@@ -69,10 +69,7 @@ export function resolveRankingBound(
   return k > 0 ? k : undefined;
 }
 
-export function rankingBounds(
-  root: Rel,
-  placeholderCount = 0,
-): ReadonlyMap<number, RankingBound> {
+export function rankingBounds(root: Rel, placeholderCount = 0): ReadonlyMap<number, RankingBound> {
   const bounds = new Map<number, RankingBound>();
   const uses = new Map<number, number>();
   const visit = (rel: Rel): void => {
@@ -102,7 +99,12 @@ export function rankingBounds(
             : null;
       const strict = predicate.cmp === "<" || predicate.cmp === ">";
       const candidate = limit === null ? null : boundFrom(limit, strict, placeholderCount);
-      if ((left || right || equal) && column !== null && column.op === "column" && candidate !== null) {
+      if (
+        (left || right || equal) &&
+        column !== null &&
+        column.op === "column" &&
+        candidate !== null
+      ) {
         let input = rel.input,
           index = column.index;
         // Even an unrelated computed projection could throw or have an effect on discarded

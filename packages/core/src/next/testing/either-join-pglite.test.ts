@@ -375,11 +375,12 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
             const rowsT = shape === "wide" ? 60 : 600;
             const rowsS = shape === "wide" ? 60 : 400;
             const pad = shape === "wide" ? "w".repeat(400) : "v";
+            const s = String(salt);
             await runBoth(
-              `INSERT INTO mt SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE (g + ${salt}) % 120 END, CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 7 + ${salt}) % 120 END, CASE WHEN g % 13 = 0 THEN NULL ELSE '${pad}' || ((g + ${salt}) % 90) END, 0, '${pad}' FROM generate_series(1, ${rowsT}) AS x(g)`,
+              `INSERT INTO mt SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE (g + ${s}) % 120 END, CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 7 + ${s}) % 120 END, CASE WHEN g % 13 = 0 THEN NULL ELSE '${pad}' || ((g + ${s}) % 90) END, 0, '${pad}' FROM generate_series(1, ${String(rowsT)}) AS x(g)`,
             );
             await runBoth(
-              `INSERT INTO ms SELECT g, CASE WHEN g % 8 = 0 THEN NULL ELSE (g + ${salt}) % 120 END, CASE WHEN g % 10 = 0 THEN NULL ELSE (g * 7 + ${salt}) % 120 END, CASE WHEN g % 12 = 0 THEN NULL ELSE '${pad}' || ((g + ${salt}) % 90) END, 1 FROM generate_series(1, ${rowsS}) AS x(g)`,
+              `INSERT INTO ms SELECT g, CASE WHEN g % 8 = 0 THEN NULL ELSE (g + ${s}) % 120 END, CASE WHEN g % 10 = 0 THEN NULL ELSE (g * 7 + ${s}) % 120 END, CASE WHEN g % 12 = 0 THEN NULL ELSE '${pad}' || ((g + ${s}) % 90) END, 1 FROM generate_series(1, ${String(rowsS)}) AS x(g)`,
             );
           }
           let built = 0;
@@ -463,9 +464,7 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
       }
     };
     const errSql = "UPDATE mt t SET tag = 1 / (s.id - 10) FROM ms s WHERE t.a = s.a OR t.b = s.b";
-    expect(await outcome(() => core.execute(errSql))).toEqual(
-      await outcome(() => pg.exec(errSql)),
-    );
+    expect(await outcome(() => core.execute(errSql))).toEqual(await outcome(() => pg.exec(errSql)));
     reach.reach("error SQLSTATE");
 
     // Small memory cap: completes cleanly without raw errors under tight memory.
@@ -489,7 +488,11 @@ it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
     const aborted = new AbortController();
     aborted.abort(new Error("cancelled"));
     await expect(
-      core.execute("UPDATE mt t SET tag = 999 FROM ms s WHERE t.a = s.a OR t.b = s.b", [], aborted.signal),
+      core.execute(
+        "UPDATE mt t SET tag = 999 FROM ms s WHERE t.a = s.a OR t.b = s.b",
+        [],
+        aborted.signal,
+      ),
     ).rejects.toThrow();
     reach.reach("cancellation");
 

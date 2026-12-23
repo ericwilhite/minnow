@@ -907,8 +907,7 @@ class PageFirst {
               op: "filter",
               id: this.#builder.id(),
               input: keySource,
-              predicate:
-                extra.length === 1 ? at(extra, 0) : { op: "and", args: extra, type: BOOL },
+              predicate: extra.length === 1 ? at(extra, 0) : { op: "and", args: extra, type: BOOL },
               output: keySource.output,
             };
     }
@@ -1264,7 +1263,7 @@ function indexConditionsFor(
     const id = columnIds[indexAt];
     const def = table.columns.find((candidate) => candidate.id === id);
     if (def === undefined) return null;
-    if (def.nullable === false) continue;
+    if (!def.nullable) continue;
     const col = keyColumn(indexAt);
     if (col === null) return null;
     conditions.push({ op: "isNull", arg: col, negated: true, type: BOOL });

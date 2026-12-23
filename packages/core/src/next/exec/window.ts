@@ -2231,7 +2231,8 @@ class Evaluator implements Operator {
     if (this.context.stopped?.() !== true) yield* this.#deliver(packed.vectors(), packed.rows);
     emptyWideChunks(packed);
     packed.reset();
-    if (this.#packTarget < BATCH_ROWS) this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
+    if (this.#packTarget < BATCH_ROWS)
+      this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
   }
 
   /** One progress loan, after the gathered output went down and gave its memory back. */

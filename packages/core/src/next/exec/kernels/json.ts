@@ -668,9 +668,8 @@ export class JsonNode implements Compiled {
     };
     const { offsets } = this.#data;
     const varlenInputs: Vector[] = [];
-    for (let v = 0; v < vectors.length; v++) {
-      const vec = vectors[v];
-      if (vec !== undefined && flatOf(vec).data.layout === "varlen") varlenInputs.push(vec);
+    for (const vec of vectors) {
+      if (flatOf(vec).data.layout === "varlen") varlenInputs.push(vec);
     }
     let at = 0,
       filled = 0,
@@ -681,9 +680,8 @@ export class JsonNode implements Compiled {
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
-      for (let v = 0; v < varlenInputs.length; v++) {
-        const vec = varlenInputs[v];
-        if (vec !== undefined && isValidSlot(vec, row)) {
+      for (const vec of varlenInputs) {
+        if (isValidSlot(vec, row)) {
           const flat = flatOf(vec);
           if (flat.data.layout === "varlen") {
             const slot = slotIndex(vec, row);

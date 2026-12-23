@@ -4435,10 +4435,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             },
             downstream,
           );
-          const bound = resolveRankingBound(
-            windowBounds.get(rel.id),
-            runtime?.params.slots,
-          );
+          const bound = resolveRankingBound(windowBounds.get(rel.id), runtime?.params.slots);
           const windowSpec =
             rel.op === "window"
               ? {

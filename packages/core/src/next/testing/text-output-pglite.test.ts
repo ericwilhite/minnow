@@ -167,7 +167,10 @@ it("runs bounded NUMERIC(p,s)::text synchronously and matches PostgreSQL", async
     // Bounded NUMERIC(p, s)::text must stay out of jsonExpression; unbounded/negative-scale stay in.
     for (const [sql, expectJson] of [
       ["SELECT n12::text, n38::text, nfrac::text, nint::text FROM bdec", false],
-      ["SELECT sum((n12::text)::numeric) FROM bdec WHERE n12 IS NOT NULL AND n12 <> 'NaN'::numeric", false],
+      [
+        "SELECT sum((n12::text)::numeric) FROM bdec WHERE n12 IS NOT NULL AND n12 <> 'NaN'::numeric",
+        false,
+      ],
       ["SELECT nneg::text FROM bdec", true],
       ["SELECT nunb::text FROM bdec", true],
     ] as const) {

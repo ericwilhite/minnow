@@ -262,8 +262,8 @@ it.each(
                 : q.shape === "both extremes"
                   ? `SELECT min(${name})::text AS lo, max(${name})::text AS hi ${from}`
                   : q.shape === "counted"
-                  ? `SELECT count(*) AS n, sum(id) AS ids FROM (SELECT id ${from} ${order} ${cut}) q`
-                  : `SELECT id, ${name}::text AS v, k * 2 AS twice, t::text AS u ${from} ${order} ${cut}`;
+                    ? `SELECT count(*) AS n, sum(id) AS ids FROM (SELECT id ${from} ${order} ${cut}) q`
+                    : `SELECT id, ${name}::text AS v, k * 2 AS twice, t::text AS u ${from} ${order} ${cut}`;
         const bound = q.equal ? parameters : parameters.slice(1);
         const page = await paged(sql, q.budget, bound);
         const scan = await paged(sql, 0, bound);
@@ -577,14 +577,14 @@ it("reads only the page of a window's input when order matches and functions do 
   }
 
   // LIMIT 0 and empty table.
-  for (const sql of [
-    "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 0",
-  ]) {
+  for (const sql of ["SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 0"]) {
     const page = await paged(sql, Infinity);
     expect(text(page.rows)).toEqual(text((await pg.query<Record<string, unknown>>(sql)).rows));
   }
   await both("DELETE FROM wt");
   const emptySql = "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 10";
   const emptyPage = await paged(emptySql, Infinity);
-  expect(text(emptyPage.rows)).toEqual(text((await pg.query<Record<string, unknown>>(emptySql)).rows));
+  expect(text(emptyPage.rows)).toEqual(
+    text((await pg.query<Record<string, unknown>>(emptySql)).rows),
+  );
 });
