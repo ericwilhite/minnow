@@ -5,7 +5,7 @@ import {
   type Loan,
   type MemoryGovernor,
 } from "../memory/governor.js";
-import type { StepLoans } from "../memory/step-loans.js";
+import { StepLoans } from "../memory/step-loans.js";
 
 /**
  * A share of the plan's fixed reservation plus an ordinary, independent spillable grant for
@@ -34,8 +34,29 @@ export class ReservedGrant implements Grant {
     readonly bounded = false,
     readonly onClosed?: () => void,
     readonly closeFixed = false,
+    /** A `lease`: the reservation keeps its credit and lanes when this grant closes. */
+    readonly leased = false,
   ) {
     this.#credit = minimum;
+  }
+  /**
+   * This reservation for one run of a recipe that runs again (exec/recursive.ts). Closing the lease
+   * returns its buffers and growth and leaves the reservation whole for the next run; the
+   * reservation itself must stay unused, and closes at the end of the query as any other.
+   */
+  lease(): ReservedGrant {
+    if (this.#closed || this.#closing) throw new GrantClosedError(this.label);
+    const lane = this.progress;
+    return new ReservedGrant(
+      this.fixed,
+      this.extra,
+      this.#credit,
+      lane === null ? null : new StepLoans(lane.budget.owner, lane.capacity, lane.label),
+      this.bounded,
+      undefined,
+      false,
+      true,
+    );
   }
   /** A terminal result frame may move its ordinary fixed allocation to a retention cache.
    * Progress and mixed accounts remain nontransferable; a refusal changes no ownership. */
@@ -156,7 +177,7 @@ export class ReservedGrant implements Grant {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("nonnegative byte count required");
     if (this.#closed) return;
-    if (this.progress !== null) {
+    if (this.progress !== null || this.leased) {
       // The execution's whole minimum is immutable until this operator closes. Growth can
       // spill/release, but another execution cannot take its next step's fixed buffers.
       const returned = Math.min(bytes, this.extra.held - this.extra.allocated - this.extra.loaned);
@@ -272,6 +293,16 @@ export class ReservedGrant implements Grant {
     this.progress?.close();
     this.#loan = null;
     this.#loanExtra = 0;
+    if (this.leased) {
+      if (this.extra.allocated > 0) this.extra.free(this.extra.allocated);
+      const idle = this.extra.held - this.extra.loaned;
+      if (idle > 0) this.extra.release(idle);
+      if (this.#used > 0) this.fixed.free(this.#used);
+      this.#used = 0;
+      this.#credit = 0;
+      this.onClosed?.();
+      return;
+    }
     this.extra.close();
     if (this.#used > 0) this.fixed.free(this.#used);
     const returned = this.#credit + (this.closeFixed ? 0 : (this.progress?.capacity ?? 0));

@@ -484,15 +484,18 @@ There is no hidden row cap. PG materializes a FROM FunctionScan before LIMIT; th
 prefix check therefore uses a finite PG prefix witness, while >100,000-row counts use identical
 SQL against PG.
 
-UNION ALL recursion supports fixed-width work tables, simple VALUES/scan/series seeds and a
-linear filter/project step over its work-table scan. Two bounded staging buffers alternate
-between levels and spill wider frontiers through the shared pool. A fixed-size binary carry
-directory preserves FIFO page and row order without a resident page-reference list. The step
-frame is compiled once and reused; task yields, cancellation and demand continue across levels.
-All I/O/consumer borrows settle before cleanup. There is no recursion-depth cap.
+WITH RECURSIVE takes any query expression, split and checked as PostgreSQL does
+(`engine/recursive-cte.ts`: 42P19, 0A000) with columns of the non-recursive term's types (42804).
+`lower/recursive.ts` puts the work rows on the probe side of inner joins and names an index that
+covers a join's keys. The step runs once for all levels when the work rows only pass projections,
+filters and joins they probe, and once per level otherwise; build sides stay for the recursion.
+Two work queues of any column types alternate between levels and spill wider frontiers through the
+shared pool. A fixed-size binary carry directory preserves FIFO page and row order without a
+resident page-reference list. UNION keeps the rows seen in GROUP BY's hash table, which cannot
+spill (53200). Task yields, cancellation and demand continue across levels. All I/O/consumer
+borrows settle before cleanup. There is no recursion-depth cap.
 
-UNION DISTINCT recursion, variable-width/decimal work tables and nonlinear/join/aggregate steps
-remain explicit typed execution refusals. These are capability limits, not SQL row-count limits.
+A text or JSON aggregate inside a recursion remains an explicit typed execution refusal.
 The scratch backend's existing extent-directory bookkeeping remains outside this operator's
 fixed metadata proof. Real browser I/O and process RSS are not proved by the memory-service and
 ScratchSpillService/SimBackend properties. Under completely full ordinary memory, main's shared

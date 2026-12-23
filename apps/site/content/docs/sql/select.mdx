@@ -175,7 +175,27 @@ WITH RECURSIVE months(month) AS (
 SELECT month FROM months
 ```
 
-The recursive part can filter and compute from the rows of the previous step. These forms are not supported yet and fail with SQLSTATE `0A000`: a join in the recursive part (so a tree or graph cannot be walked in one query), `UNION` without `ALL`, and `TEXT`, `NUMERIC`, or other variable-width columns.
+The recursive part can also join the rows of the previous step with tables, subqueries, and other CTEs. That walks a tree or a graph in one query:
+
+```sql
+WITH RECURSIVE categories(id, parent_id, name) AS (
+  VALUES (1, NULL, 'Home'), (2, 1, 'Kitchen'), (3, 2, 'Knives'), (4, 1, 'Garden')
+),
+tree(id, path) AS (
+  SELECT id, name FROM categories WHERE parent_id IS NULL
+  UNION ALL
+  SELECT c.id, tree.path || ' > ' || c.name
+  FROM categories c JOIN tree ON c.parent_id = tree.id
+)
+SELECT path FROM tree ORDER BY path
+```
+
+- **Cycles:** use `UNION` instead of `UNION ALL` to drop rows that were already found. The query then ends even when the graph has a loop. An outer `LIMIT` also stops a recursion that never ends.
+- **Types:** the first part decides the column types. If the recursive part gives another type, the query fails with `42804`; add a cast.
+- **Speed:** add an index on the join column. A walk that reaches a few rows then reads only those rows. A larger walk reads the table once and keeps it in memory for every step.
+- **Memory:** `UNION` keeps every distinct row in memory. If they do not fit under the memory cap, the query fails with `53200`.
+
+As in PostgreSQL, the recursive part must name the CTE exactly once, outside subqueries, aggregates, and the optional side of an outer join (`42P19`). It cannot have its own `ORDER BY`, `LIMIT`, or `OFFSET` (`0A000`). `STRING_AGG`, `JSON_AGG`, and `JSONB_AGG` are not supported inside a recursive CTE or a subquery it joins (`0A000`); a scalar subquery that does not use the CTE's rows may use them.
 
 Or use `generate_series()` directly for numeric and timestamp ranges:
 

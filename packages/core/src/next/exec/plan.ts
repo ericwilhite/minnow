@@ -5,6 +5,7 @@ import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./bat
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
 import {
+  arrayLookupLimits,
   cursorMinimum,
   runIndexAccess,
   lookupSegments,
@@ -75,11 +76,15 @@ import {
   isJsonAggregate,
 } from "./agg/json.js";
 import {
-  RecursiveOperator,
-  recursiveLayout,
-  validateRecursive,
-  compileRecursiveStep,
+  Recursion,
+  recursesOverWideValues,
+  recursiveStep,
+  relay,
+  type RecursiveStep,
 } from "./recursive.js";
+import { RowSet } from "./row-set.js";
+import { WorkQueue, workLayout } from "./work-queue.js";
+import { JoinLookup, lookupMinimumBytes, lookupScan, lookupSide } from "./join-lookup.js";
 import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
@@ -1286,9 +1291,19 @@ function compileExpansion(
 ): Program {
   const sites = options.expansion !== undefined || plan.volatile ? [] : expansionSites(plan.root);
   const recipe = { ...options, controls: options };
-  if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
   const compile = (expansion: "direct" | "spooled", other: { readonly spooled?: Program } = {}) =>
     compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
+  // A phase's memory is sized from stored values, and a recursion's values grow with its levels.
+  if (options.expansion === undefined && !plan.volatile && recursesOverWideValues(plan.root)) {
+    try {
+      const direct = compile("direct");
+      return sites.length === 0 ? direct : chooseExpansion(plan, sites, direct, null);
+    } catch (error) {
+      // Some kernels exist only as a resumable phase.
+      if (!(error instanceof UnsupportedPlanError)) throw error;
+    }
+  }
+  if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
   let spooled: Program;
   try {
     spooled = compile("spooled");
@@ -1543,6 +1558,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   const shareIndexes = !plan.volatile && serialIndexes(plan.root);
   let sharedIndexWorkspace: IndexWorkspace | null = null;
+  /** Joins of a recursive step whose build side stays for the whole recursion. */
+  const recursiveJoins = new Map<
+    number,
+    { readonly rel: Extract<Rel, { op: "recursive" }>; readonly shape: RecursiveStep }
+  >();
+  /** Those of a step that runs once per level: opens the join, then runs every level. */
+  const keptJoinRecipes = new Map<
+    number,
+    (runtime: QueryRuntime, levels: () => MaybePromise<void>) => MaybePromise<void>
+  >();
+  const recursiveShares = new Map<number, { readonly owner: number; readonly columns: number }>();
+  /** The running recursions of an execution, by work table. */
+  const recursions = new WeakMap<QueryRuntime, Map<number, Recursion>>();
+  /** A kept join's build side for one key, by join (exec/join-lookup.ts). */
+  const recursiveLookups = new Map<number, Rel>();
+  /** Parameter slots past the plan's own, for the keys of those lookups. */
+  let localSlots = plan.parameters.length;
+  for (const { slot } of plan.initPlans) localSlots = Math.max(localSlots, slot + 1);
   const optionalIndexSorts = new Map<number, (runtime: QueryRuntime) => boolean>();
   const sortRows = new Map<
     number,
@@ -1853,6 +1886,49 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     terminalInput.exprs.every((expr, k) => expr.op === "column" && expr.index === k)
   )
     terminalInput = terminalInput.input;
+  /** The recipes of a kept join's index lookups, or null when it has none. */
+  const lookupRecipe = (rel: Extract<Rel, { op: "join" }>) => {
+    const { lookup } = rel,
+      scan = lookupScan(rel.right);
+    if (lookup === undefined || scan === null || plan.volatile) return null;
+    const slots = lookup.keys.map(() => localSlots++),
+      { side, found } = lookupSide(rel, slots, () => nextPhysicalId++),
+      find = prepare(side),
+      identity: OperatorIdentity = { id: nextPhysicalId++, op: "join", profileAs: rel },
+      minimum = lookupMinimumBytes(slots.length);
+    recursiveLookups.set(rel.id, side);
+    // Its keys have no value before the first level, so nothing narrows what a lookup may read.
+    lookupSizing.delete(found.id);
+    fixed(identity, minimum, rel.id);
+    return {
+      gate: (
+        runtime: QueryRuntime,
+        join: HashJoin,
+        build: Operator,
+        keys: { readonly indexes: readonly number[] },
+        whole: () => MaybePromise<void>,
+      ) =>
+        new JoinLookup({
+          join,
+          build,
+          whole,
+          keys: lookup.keys.map((key) => at(keys.indexes, key)),
+          admit: () => runtime.admit(`join#${String(identity.id)}`, minimum, true, identity),
+          limits: async (grant) =>
+            arrayLookupLimits((await runtime.table(scan.tableId, grant)).liveRowCount),
+          async find(key, sink) {
+            for (const [k, slot] of slots.entries()) runtime.setLocalParameter(slot, at(key, k));
+            const profile = runtime.profile(found),
+              before = profile.rowsOut;
+            await runtime.repeat(() => find(runtime, sink, []));
+            const rows = profile.rowsOut - before;
+            // They stand for the side's scan, which may never run.
+            runtime.profile(scan).rowsOut += rows;
+            return rows;
+          },
+        }),
+    };
+  };
   const prepare = (rel: Rel, pageScan = false): Recipe => {
     if (rel.op === "sort" && !rel.withTies && windowSuppliesOrder(rel.input, rel.keys))
       rel = { ...rel, op: "limit" };
@@ -2369,59 +2445,127 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         };
       }
       case "recursive": {
-        validateRecursive(rel);
         const input = types(rel),
-          layout = recursiveLayout(input),
+          shape = recursiveStep(rel),
           base = prepare(rel.base);
-        const stepMinimum = measureCompilerBuffers(
-          compilation,
-          input,
-          BATCH_ROWS,
-          (context) => compileRecursiveStep(rel.step, context, DISCARD),
-          (operator) => operator.abort(undefined),
-        );
-        const minimum = stepMinimum + layout.metadata + layout.pool;
-        fixed(rel, minimum);
+        for (const id of shape.keptJoins) recursiveJoins.set(id, { rel, shape });
+        const step = prepare(rel.step);
+        const layout = workLayout(input),
+          seenMinimum = rel.all ? 0 : RowSet.minimumBytes(input);
+        // A queue and the UNION set each lend their own grant, so none waits for another.
+        const share = (minimum: number): OperatorIdentity => {
+          const identity: OperatorIdentity = {
+            id: nextPhysicalId++,
+            op: "recursive",
+            profileAs: rel,
+          };
+          fixed(identity, minimum, rel.id);
+          recursiveShares.set(identity.id, { owner: rel.id, columns: variableColumns(input) });
+          return identity;
+        };
+        const queues = [share(layout.minimum), share(layout.minimum)] as const,
+          members = rel.all ? null : share(seenMinimum);
+        fixed(rel, Recursion.BYTES);
+        const admit = (runtime: QueryRuntime, identity: OperatorIdentity, minimum: number) =>
+          runtime.admit(`${identity.op}#${String(identity.id)}`, minimum, true, identity);
+        // Kept joins open once around the levels (exec/recursive.ts); a streaming step opens
+        // them itself, because it runs once.
+        const opened = (runtime: QueryRuntime, body: () => MaybePromise<void>) =>
+          shape.streaming
+            ? body()
+            : [...shape.keptJoins].reduceRight<() => MaybePromise<void>>(
+                (inner, id) => () => {
+                  const open = keptJoinRecipes.get(id);
+                  if (open === undefined) throw new TypeError("missing kept join recipe");
+                  return open(runtime, inner);
+                },
+                body,
+              )();
         return (runtime, downstream, stops, rowsNeeded) =>
           instantiate(
             runtime,
             rel,
             input,
-            minimum,
+            Recursion.BYTES,
             BATCH_ROWS,
-            (context, grant) =>
-              new RecursiveOperator(
-                rel,
-                context,
-                {
-                  grant,
-                  spill: runtime.request.spill,
-                  queryId: runtime.request.queryId,
-                  signal: runtime.signal,
-                  stopped: () => stops.some((stop) => stop()),
-                  ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+            (_, grant) => grant,
+            async () => {
+              const out = counted(runtime, rel, downstream),
+                live = recursions.get(runtime) ?? new Map<number, Recursion>();
+              recursions.set(runtime, live);
+              const limitBytes = Math.floor(runtime.governor.capBytes / 8);
+              let recursion: Recursion | null = null;
+              const check = () => {
+                  if (recursion === null) runtime.signal.throwIfAborted();
+                  else recursion.check();
                 },
-                counted(runtime, rel, downstream),
-                (node, sink) => counted(runtime, node, sink),
-              ),
-            (operator) => {
-              runtime.onAbort((reason) => operator.abort(reason));
-              runtime.dispose(() => operator.closed);
-              return (async () => {
-                try {
-                  await base(runtime, operator.base, stops, rowsNeeded);
-                  const profile = runtime.profile(rel);
-                  profile.spilledBytes = operator.profile.spilledBytes;
-                  profile.spillPasses = operator.profile.spillPasses;
-                } catch (error) {
-                  operator.abort(error);
-                  await operator.closed.catch(() => undefined);
-                  throw error;
-                }
-              })();
+                pace = () => recursion?.pace() ?? null;
+              const open: WorkQueue[] = [];
+              let seen: RowSet | null = null;
+              try {
+                for (const [index, identity] of queues.entries())
+                  open.push(
+                    new WorkQueue(input, index, {
+                      grant: await admit(runtime, identity, layout.minimum),
+                      spill: runtime.request.spill,
+                      queryId: runtime.request.queryId,
+                      signal: runtime.signal,
+                      limitBytes,
+                      check,
+                      pace,
+                    }),
+                  );
+                if (members !== null)
+                  seen = new RowSet(
+                    input,
+                    await admit(runtime, members, seenMinimum),
+                    seenMinimum,
+                    runtime.governor.capBytes,
+                    runtime.signal,
+                  );
+                const running = (recursion = new Recursion(
+                  {
+                    streaming: shape.streaming,
+                    queues: [at(open, 0), at(open, 1)],
+                    seen,
+                    signal: runtime.signal,
+                    stopped: () => stops.some((stop) => stop()),
+                    ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+                  },
+                  out,
+                ));
+                live.set(rel.workTable, running);
+                runtime.onAbort((reason) => running.abort(reason));
+                await base(runtime, running.base, stops, rowsNeeded);
+                if (!running.ended())
+                  await opened(runtime, () =>
+                    running.run(() =>
+                      shape.streaming
+                        ? step(runtime, running.step, stops)
+                        : runtime.repeat(() => step(runtime, running.step, stops)),
+                    ),
+                  );
+                const profile = runtime.profile(rel);
+                profile.spilledBytes += running.profile.spilledBytes;
+                profile.spillPasses += running.profile.spillPasses;
+                await out.finish();
+              } catch (error) {
+                recursion?.abort(error);
+                throw error;
+              } finally {
+                live.delete(rel.workTable);
+                seen?.close();
+                await Promise.all(open.map((queue) => queue.close()));
+              }
             },
           );
       }
+      case "workTableScan":
+        return (runtime, downstream) => {
+          const recursion = recursions.get(runtime)?.get(rel.workTable);
+          if (recursion === undefined) throw new TypeError("work table outside its recursion");
+          return recursion.scan(counted(runtime, rel, downstream));
+        };
       case "series": {
         const input = types(rel.input),
           child = prepare(rel.input);
@@ -4167,6 +4311,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
       case "join": {
         nativeParentIds.add(rel.id);
+        const kept = recursiveJoins.get(rel.id);
         if (
           rel.algorithm === "nestedLoop" &&
           (rel.leftKeys.length !== 0 || rel.rightKeys.length !== 0)
@@ -4209,6 +4354,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           { input: rel.left, exprs: lk.exprs, repeats: repeated(lk.indexes, lk.types) },
           { input: rel.right, exprs: rk.exprs, repeats: repeated(rk.indexes, rk.types) },
         ]);
+        const lookup = kept === undefined ? null : lookupRecipe(rel);
         const correlated = rel.correlated ?? 0;
         const encodedGroup =
           rel.kind === "mark" &&
@@ -4379,20 +4525,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   },
                 }
               : undefined;
-          const probe = new ProjectOperator(
-            lk.exprs,
-            {
-              ...context,
-              arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
-              input: lt,
-            },
-            join === null
-              ? (new ProjectOperator(output, { ...context, input: joinTypes }, downstream), DISCARD)
-              : join.probe(
-                  new ProjectOperator(output, { ...context, input: joinTypes }, downstream),
-                ),
-            hasVariableLeftKey ? keyProgress : undefined,
-          );
           const build = new ProjectOperator(
             rk.exprs,
             {
@@ -4403,7 +4535,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             join?.build ?? DISCARD,
             hasVariableRightKey ? keyProgress : undefined,
           );
-          return { join, build, probe, spec, keyArena, setKeyGrant, hasVariableKey };
+          const gate =
+            join === null || lookup === null || runtime === undefined
+              ? null
+              : lookup.gate(runtime, join, build, lk, () => right(runtime, build, []));
+          const joined = join?.probe(
+            new ProjectOperator(output, { ...context, input: joinTypes }, downstream),
+          );
+          const probe = new ProjectOperator(
+            lk.exprs,
+            {
+              ...context,
+              arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
+              input: lt,
+            },
+            joined === undefined
+              ? (new ProjectOperator(output, { ...context, input: joinTypes }, downstream), DISCARD)
+              : (gate?.before(joined) ?? joined),
+            hasVariableLeftKey ? keyProgress : undefined,
+          );
+          return { join, build, probe, gate, spec, keyArena, setKeyGrant, hasVariableKey };
         };
         let base = 0;
         const measured = measureCompilerBuffers(
@@ -4427,7 +4578,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const minimum = base + measured + joinCache.literalBytes;
         starCompilers.set(rel.id, measured);
         fixed(rel, minimum, rel.id, 0, arrayCacheParamExtra(joinCache));
-        return (runtime, downstream, stops) => {
+        // `levels`: a join of a recursive step that runs once per level. The build stays for all of
+        // them, and `levels` runs them.
+        const run = (
+          runtime: QueryRuntime,
+          downstream: Operator,
+          stops: Parameters<Recipe>[2],
+          levels: ((join: HashJoin, probe: Operator) => MaybePromise<void>) | null,
+        ): MaybePromise<void> => {
           const complete = starChoices.get(runtime)?.bound.joins.get(rel.id);
           return instantiate(
             runtime,
@@ -4436,7 +4594,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
             BATCH_ROWS,
             (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
-            ({ join, build, probe, keyArena, setKeyGrant, hasVariableKey }) => {
+            ({ join, build, probe, gate, keyArena, setKeyGrant, hasVariableKey }) => {
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));
               runtime.dispose(() => join.closed);
@@ -4474,9 +4632,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     await join.restore(saved);
                     if (state?.savedJoins.get(rel.id) === saved) state.savedJoins.delete(rel.id);
                   }
-                  if (!join.buildComplete) await right(runtime, build, []);
+                  if (gate !== null) await gate.open();
+                  else if (!join.buildComplete) await right(runtime, build, []);
                   if (runtime.handingOff) return;
-                  if (
+                  if (levels !== null) {
+                    await levels(join, probe);
+                    await probe.finish();
+                  } else if (
                     rel.skipEmptyProbe === true &&
                     (rel.kind === "inner" || rel.kind === "cross" || rel.kind === "semi") &&
                     join.buildComplete &&
@@ -4485,6 +4647,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     checkEmptyProbeConstants(rel, runtime, resolveCall);
                     await probe.finish();
                   } else {
+                    // Every level of a recursion streams through this one run.
+                    if (kept !== undefined)
+                      recursions
+                        .get(runtime)
+                        ?.get(kept.rel.workTable)
+                        ?.onRound(() => join.finishRound());
                     await left(runtime, probe, stops);
                   }
                   const p = join.profile,
@@ -4498,12 +4666,49 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 } finally {
                   state?.joins.delete(rel.id);
                   await Promise.allSettled([probe.closed, build.closed]);
+                  gate?.close();
                   keyArena?.close();
                   dedicatedKeyGrant?.close();
                 }
               })();
             },
             complete !== undefined,
+          );
+        };
+        if (kept === undefined || kept.shape.streaming)
+          return (runtime, downstream, stops) => run(runtime, downstream, stops, null);
+        const rounds = new WeakMap<
+          QueryRuntime,
+          { join: HashJoin; probe: Operator; output: ReturnType<typeof relay> }
+        >();
+        keptJoinRecipes.set(rel.id, (runtime, body) => {
+          const output = relay();
+          return run(runtime, output.sink, [], async (join, probe) => {
+            rounds.set(runtime, { join, probe, output });
+            try {
+              await body();
+            } finally {
+              rounds.delete(runtime);
+              output.to(null);
+            }
+          });
+        });
+        return (runtime, downstream, stops) => {
+          const round = rounds.get(runtime);
+          if (round === undefined) throw new TypeError("kept join outside its recursion");
+          const { join, probe, output } = round;
+          output.to(downstream);
+          return left(
+            runtime,
+            {
+              push: (batch, transfer) => probe.push(batch, transfer),
+              ready: () => probe.ready(),
+              finish: () => then(join.finishRound(), () => downstream.finish()),
+              abort: (reason) => {
+                probe.abort(reason);
+              },
+            },
+            stops,
           );
         };
       }
@@ -4898,6 +5103,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (rel.op === "join") {
         visit(rel.left);
         visit(rel.right);
+        const lookup = recursiveLookups.get(rel.id);
+        if (lookup !== undefined) visit(lookup);
       } else if ("inputs" in rel) {
         for (const input of rel.inputs) visit(input);
       } else if ("input" in rel) visit(rel.input);
@@ -4989,6 +5196,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
     for (const [id, columns] of compoundColumns)
       if (active.has(id)) runtime.operatorParameterColumns(id, columns, compoundCopies.get(id));
+    for (const [id, { owner, columns }] of recursiveShares)
+      if (active.has(owner)) {
+        runtime.operatorStepOwner(id);
+        runtime.operatorParameterColumns(id, columns);
+      }
     const singleValueSources = new Map<number, Set<number>>();
     // Source recipes may shrink to one row under pressure. Sort merge progress
     // still includes its encoded keys and retained WITH TIES boundary row.

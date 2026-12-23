@@ -225,8 +225,12 @@ export class QueryRuntime {
   }
   /** Nested recipes retire their own readers/operators before returning native credit.
    * The snapshot pin belongs to Execution and is deliberately outside these scopes. */
-  resource<T>(body: () => MaybePromise<T>, release: () => MaybePromise<void>): MaybePromise<T> {
-    const scope: ResourcePhase | null = this.#phaseCapable
+  resource<T>(
+    body: () => MaybePromise<T>,
+    release: () => MaybePromise<void>,
+    scoped = this.#phaseCapable,
+  ): MaybePromise<T> {
+    const scope: ResourcePhase | null = scoped
       ? { parent: this.#scope, jobs: [], aborters: [] }
       : null;
     if (scope) this.#scope = scope;
@@ -299,6 +303,24 @@ export class QueryRuntime {
     return done instanceof Promise ? done.then(() => result) : result;
   }
 
+  #repeating = false;
+  /**
+   * One run of a recipe that runs again, such as a recursive term once per level. What it opened
+   * closes at its end, and every share it takes from the reservation is a lease that returns
+   * there (`ReservedGrant.lease`), so the next run needs no new admission.
+   */
+  repeat(body: () => MaybePromise<void>): MaybePromise<void> {
+    const outer = this.#repeating;
+    this.#repeating = true;
+    return this.resource(
+      body,
+      () => {
+        this.#repeating = outer;
+      },
+      true,
+    );
+  }
+
   resolveCall: CallResolver | undefined;
   readonly params: ParameterSlots = { slots: [] };
   readonly profiles = new Map<number, MutableOperatorProfile>();
@@ -364,6 +386,10 @@ export class QueryRuntime {
       }
       (this.params.slots as FlatVector[])[slot] = vector;
     }
+  }
+  /** Sets a parameter a recipe made for itself, past the plan's own slots. */
+  setLocalParameter(slot: number, vector: FlatVector): void {
+    this.#writeParamSlot(slot, vector);
   }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
     (this.#pendingInitPlans ??= new Map()).set(slot, runner);
@@ -2112,7 +2138,7 @@ export class QueryRuntime {
   loan(rel: OperatorIdentity, slot: number): Grant {
     const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
     if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
-    return grant;
+    return this.#repeating ? grant.lease() : grant;
   }
 
   admit(
@@ -2124,12 +2150,12 @@ export class QueryRuntime {
     this.signal.throwIfAborted();
     const reserved = this.#reserved?.get(label);
     if (reserved !== undefined) {
-      this.#reserved?.delete(label);
+      if (!this.#repeating) this.#reserved?.delete(label);
       if (rel !== undefined) {
         const profile = this.profile(rel);
         profile.peakHeldBytes = Math.max(profile.peakHeldBytes, reserved.held);
       }
-      return reserved;
+      return this.#repeating ? reserved.lease() : reserved;
     }
     const governor = this.governor;
     const options = {

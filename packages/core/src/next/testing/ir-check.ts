@@ -580,6 +580,23 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         checkExpr(other, rel.right.output, where);
         if (!sameBase(key.type, other.type)) fail(where, `key ${String(index)} compares two types`);
       }
+      if (rel.lookup !== undefined) {
+        const { lookup } = rel;
+        let side = rel.right;
+        while ("input" in side) side = side.input;
+        if (side.op !== "scan") fail(where, "lookup over no table scan");
+        const { tableId } = side,
+          table = catalog.table(tableId),
+          index = table?.indexes.find(({ id }) => id === lookup.indexId);
+        if (table === undefined || index === undefined) fail(where, "lookup through no index");
+        if (lookup.keys.length === 0 || lookup.keys.length > index.columnIds.length)
+          fail(where, "lookup key width");
+        for (const [k, key] of lookup.keys.entries()) {
+          const type = table.columns.find(({ id }) => id === index.columnIds[k])?.type;
+          if (type === undefined || !sameBase(at(rel.leftKeys, key).type, type))
+            fail(where, `lookup key ${String(k)} of another type`);
+        }
+      }
       const both = [...rel.left.output, ...rel.right.output];
       if (rel.residual !== null) checkExpr(rel.residual, both, where);
       if (rel.filter !== undefined && rel.filter !== null) {

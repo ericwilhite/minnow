@@ -147,6 +147,7 @@ import {
   MAX_SQL_TOKENS,
 } from "./cache-limits.js";
 import { SqlCompileError } from "./errors.js";
+import { splitRecursiveBody } from "./recursive-cte.js";
 import { integerInput, numericTypmodError } from "../numeric-input.js";
 import {
   cachedQueryTerms,
@@ -11197,6 +11198,16 @@ function rewriteUpsertExpression(
   return rewrite(expression);
 }
 
+/** A recursive CTE whose query is being parsed. */
+interface RecursiveCandidate {
+  readonly name: string;
+  /** Null when a WITH inside the query declared the name again. */
+  readonly reference: string | null;
+  /** How often the query named the CTE so far (next/ only). */
+  references?: number;
+  readonly outer?: RecursiveCandidate | undefined;
+}
+
 class Parser {
   /** The statement text the tokens came from, for the clauses stored verbatim (CHECK bodies). */
   readonly text: string;
@@ -11243,7 +11254,8 @@ class Parser {
   #namedWindows = new Map<string, { start: number; end: number }>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
   readonly #recursiveUses = new Set<string>();
-  #recursiveCandidate: { name: string; reference: string } | undefined;
+  /** The recursive CTE whose query is being parsed; `outer` is the one around it (next/ only). */
+  #recursiveCandidate: RecursiveCandidate | undefined;
   #hasInvalidNumericTarget = false;
   #declarationScopes?: Map<object, readonly CompiledQuery[]>;
   #expressionDepth = 0;
@@ -11317,6 +11329,9 @@ class Parser {
         this.#recursiveCtes.delete(name);
         this.#ctes.set(name, block);
       }
+      // A WITH inside a recursive CTE's query may declare that CTE's own name again.
+      if (recordDeclaredTypes && this.#recursiveCandidate !== undefined)
+        this.#recursiveCandidate = { name, reference: null, outer: this.#recursiveCandidate };
       const recursiveBody = this.#recursiveCtes.get(name);
       const body = this.#ctes.get(name) ?? recursiveBody?.base;
       if (body !== undefined) {
@@ -11442,6 +11457,7 @@ class Parser {
       // restored afterwards and an inner CTE cannot leak out of the subquery that declared it.
       const outer = new Map(this.#ctes);
       const outerRecursive = new Map(this.#recursiveCtes);
+      const outerCandidate = this.#recursiveCandidate;
       try {
         const declarations = this.#withClause();
         const plan = this.#queryExpression(sql);
@@ -11452,6 +11468,7 @@ class Parser {
         for (const [name, block] of outer) this.#ctes.set(name, block);
         this.#recursiveCtes.clear();
         for (const [name, cte] of outerRecursive) this.#recursiveCtes.set(name, cte);
+        this.#recursiveCandidate = outerCandidate;
       }
     }
     // INTERSECT binds tighter than UNION and EXCEPT, matching PostgreSQL.
@@ -14339,6 +14356,10 @@ class Parser {
    * the CTE's own name. A body without a self-reference or UNION registers as a plain CTE.
    */
   #recursiveCte(name: string, columns?: readonly string[]): void {
+    if (recordDeclaredTypes) {
+      this.#nativeRecursiveCte(name, columns);
+      return;
+    }
     const candidate = {
       name,
       reference: mint("cte work table", name),
@@ -14385,6 +14406,36 @@ class Parser {
       this.#recursiveCtes.set(name, { reference: candidate.reference, base, step, all });
     } finally {
       this.#recursiveCandidate = undefined;
+    }
+  }
+
+  /** The same for next/: any query expression, split and checked as PostgreSQL does. */
+  #nativeRecursiveCte(name: string, columns?: readonly string[]): void {
+    const outer = this.#recursiveCandidate;
+    const reference = mint("cte work table", name, this.nextDerivedSequence());
+    const candidate = { name, reference, references: 0, outer };
+    this.#recursiveCandidate = candidate;
+    try {
+      const body = this.#queryExpression("(cte)");
+      this.#expectPunctuation(")");
+      if (candidate.references === 0) {
+        if (columns !== undefined) renameBlockOutputs(body, columns, name);
+        this.#ctes.set(name, body);
+        return;
+      }
+      const { base, step, all } = splitRecursiveBody(
+        name,
+        reference,
+        body,
+        candidate.references,
+        this.nextDerivedSequence,
+      );
+      if (columns !== undefined) renameBlockOutputs(base, columns, name);
+      const recursive = { name, reference, base, step, all };
+      if (!planHasPendingSelectShapes(base)) nameRecursiveColumns(recursive);
+      this.#recursiveCtes.set(name, recursive);
+    } finally {
+      this.#recursiveCandidate = outer;
     }
   }
 
@@ -14613,15 +14664,19 @@ class Parser {
         return this.#derivedSource(derived, alias);
       }
     }
-    const candidate = this.#recursiveCandidate;
-    if (candidate?.name === table) {
+    let candidate = this.#recursiveCandidate;
+    while (candidate !== undefined && candidate.name !== table) candidate = candidate.outer;
+    if (candidate !== undefined && candidate.reference !== null) {
       this.#recursiveUses.add(table);
+      if (candidate.references !== undefined) candidate.references++;
       const parsedAlias = this.#sourceAlias();
       const recSource: TableSource = {
         table: candidate.reference,
         alias: parsedAlias ?? table,
         ...(recordDeclaredTypes ? { workTable: true as const } : {}),
       };
+      if (recordDeclaredTypes && this.#punctuation("("))
+        recSource.workColumns = this.#columnAliases();
       if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
       return recSource;
     }
@@ -18871,11 +18926,32 @@ function sourceWildcardColumns(
     ].filter((name) => !isMinted(name));
   }
   if (source.recursive !== undefined) {
-    if (source.recursive.base.select.some((item) => item.expression.kind === "wildcard"))
-      return undefined;
-    return source.recursive.base.select.map((item) => item.alias).filter((name) => !isMinted(name));
+    return recursiveColumns(source.recursive);
   }
+  if (source.workTable === true) return source.workColumns;
   return columnsOf(source.table)?.filter((name) => !isMinted(name));
+}
+
+/** A recursive CTE's column names: its non-recursive term's, once that has no wildcard left. */
+function recursiveColumns(recursive: RecursiveCte): string[] | undefined {
+  const select = setOutputSelect(recursive.base);
+  if (select.some((item) => item.expression.kind === "wildcard")) return undefined;
+  return select.map((item) => item.alias).filter((name) => !isMinted(name));
+}
+
+/** Gives the recursive term's references to the work table the CTE's column names (next/). */
+function nameRecursiveColumns(recursive: RecursiveCte): void {
+  const columns = recursiveColumns(recursive);
+  if (columns === undefined) return;
+  const visit = (block: CompiledQuery): void => {
+    for (const source of [block.base, ...block.joins])
+      if (source.workTable === true && source.table === recursive.reference) {
+        const own = source.workColumns ?? [];
+        source.workColumns = [...own, ...columns.slice(own.length)];
+      }
+    forEachNestedBlock(block, visit);
+  };
+  visit(recursive.step);
 }
 
 /** A rewritten projection keeps declaration labels independently of its expression ids. */
@@ -19052,6 +19128,7 @@ function bindPendingSelectShapesInternal(
     }
     if (source.recursive !== undefined) {
       source.recursive.base = bindBlock(source.recursive.base);
+      nameRecursiveColumns(source.recursive);
       source.recursive.step = bindBlock(source.recursive.step);
     }
   };
@@ -19920,6 +19997,10 @@ function renameBlockOutputs(block: CompiledQuery, columns: readonly string[], na
     if (name === "derived table") {
       throw new TypeError("Column alias list must match the derived table's column count");
     }
+    if (recordDeclaredTypes && columns.length > block.select.length)
+      throw new TypeError(
+        `WITH query "${name}" has ${String(block.select.length)} columns available but ${String(columns.length)} columns specified`,
+      );
     throw new TypeError(
       `CTE ${name} declares ${String(columns.length)} columns but selects ${String(block.select.length)}`,
     );

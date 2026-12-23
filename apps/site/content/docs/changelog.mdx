@@ -94,6 +94,12 @@ for the semver and stored-format compatibility policy.
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
   on a protocol version they both support. A newer build replaces an older one only when they share
   none, and a tab whose version the broker does not support is told at once instead of timing out.
+- **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can now join the
+  rows of the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION`
+  without `ALL` drops rows already found, so a walk over a cyclic graph ends. Columns can be `TEXT`,
+  `NUMERIC`, `JSONB`, `BYTEA`, or arrays. Before, all three failed with `0A000`. An index on the join
+  column lets a small walk read only the rows it reaches. A recursive query that PostgreSQL refuses now
+  fails with the same SQLSTATE (`42P19`, `42804`). See [recursive queries](/docs/sql/select#common-table-expressions-ctes--series).
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 

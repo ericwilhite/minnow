@@ -62,8 +62,9 @@ export const SMALL_INDEX_IN_KEYS = 16;
 export const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 1800;
 export const ARRAY_LOOKUP_FETCH_ROWS_RATIO = 1800;
 
-/** Shared lockstep thresholds for both optional sizing (`readLookup`) and runtime (`runIndexAccess`). */
-function arrayLookupLimits(
+/** Shared lockstep thresholds for both optional sizing (`readLookup`) and runtime (`runIndexAccess`),
+ * and the budget of a recursion's lookups (join-lookup.ts). */
+export function arrayLookupLimits(
   liveRows: number,
   bound: number = BATCH_ROWS - 1,
 ): {

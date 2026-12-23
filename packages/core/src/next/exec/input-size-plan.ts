@@ -16,6 +16,8 @@ export interface InputSizes {
   input?(column: number): number;
   /** Bounds a call, cast or literal no rule here covers (exec/expansion.ts). */
   expanded?(expr: ScalarExpr, input: Rel, sizes: InputSizes): number;
+  /** The width to assume for a recursion's values, which have no bound. */
+  readonly recursive?: number;
 }
 const sum = (values: ReadonlyArray<number | null>): number | null =>
   values.some((value) => value === null)
@@ -166,6 +168,9 @@ export function columnInputBytes(
       return sizes.input === undefined ? null : coefficient * sizes.input(column);
     case "series":
       return 16 * coefficient;
+    case "recursive":
+    case "workTableScan":
+      return sizes.recursive === undefined ? null : coefficient * sizes.recursive;
     default:
       return null;
   }

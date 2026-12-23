@@ -315,6 +315,7 @@ function bindQuotedIdentifiers(
         : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
     }
     if (source.recursive !== undefined) return undefined;
+    if (source.workTable === true) return source.workColumns;
     if (source.noFrom === true) return [];
     return columnsOf(source.table);
   };
@@ -761,6 +762,7 @@ function sourceOutputColumns(
   }
   if (src.windowed !== undefined) return blockOutputColumns(src.windowed.block, columnsOf);
   if (src.recursive !== undefined) return undefined;
+  if (src.workTable === true) return src.workColumns;
   return columnsOf(src.table);
 }
 

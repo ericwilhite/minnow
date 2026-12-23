@@ -63,6 +63,10 @@ export function unsupported(construct: UnsupportedConstruct, detail: string): Un
  * with two faults may report the other one PostgreSQL would report first.
  */
 export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^recursive (reference to )?query ".*" (must not appear|does not have the form) /u, "42P19"],
+  [/^aggregate functions are not allowed in a recursive query's recursive term$/u, "42P19"],
+  [/^WITH query ".*" has \d+ columns available but \d+ columns specified$/u, "42P10"],
+  [/ in a recursive query is not implemented$/u, "0A000"],
   [/^Multiple ON .* clauses are not allowed$/u, "42601"],
   // X is the message snapshot's interpolation marker; runtime diagnostics name the operator.
   [

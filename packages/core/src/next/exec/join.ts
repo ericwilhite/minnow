@@ -9843,7 +9843,7 @@ export class HashJoin {
   cleanupError: unknown = undefined;
   readonly #shared: Shared;
   readonly #prober: Prober;
-  readonly #level: Level;
+  #level: Level;
   #built = false;
   #pending: Promise<void> | null = null;
   #closed = false;
@@ -10293,14 +10293,44 @@ export class HashJoin {
     );
   }
 
-  /** Emits `level`'s unmatched build rows (right/full) and joins its spilled partitions. */
-  async #finishLevel(level: Level): Promise<void> {
+  /**
+   * Ends one round of probe rows and keeps the build for the next (exec/recursive.ts: each level
+   * of a recursion probes the same build side). A resident build already emitted every row. A
+   * spilled one now joins the probe rows held back for its spilled partitions, reading those
+   * build partitions again each round.
+   */
+  finishRound(): MaybePromise<void> {
+    const level = this.#level;
+    if (level.matched !== null) throw new TypeError("A right or full join has no rounds");
+    if (level.parts === null) return;
+    return this.#finishLevel(level, true).catch((error: unknown) => this.#fail(error));
+  }
+
+  /** Ends a round and drops the build rows, so that another build can follow. */
+  async rebuild(): Promise<void> {
+    await this.finishRound();
+    const shared = this.#shared;
+    shared.checkAborted();
+    const parts = this.#level.parts;
+    this.#prober.release();
+    shared.closeProbeDicts();
+    this.#level.close();
+    if (parts !== null) for (const run of parts.build) await shared.files.release(run);
+    this.#level = new Level(shared, 0, true);
+    this.#built = false;
+  }
+
+  /**
+   * Emits `level`'s unmatched build rows (right/full) and joins its spilled partitions. With
+   * `keep`, the build stays and the probe side starts again empty.
+   */
+  async #finishLevel(level: Level, keep = false): Promise<void> {
     const shared = this.#shared;
     await level.flushStaging("probe");
-    await this.#emitUnmatchedBuild(level);
+    if (!keep) await this.#emitUnmatchedBuild(level);
     const parts = level.parts;
     const total = level.totalBuildRows;
-    level.close();
+    if (!keep) level.close();
     if (parts === null) return;
     for (let p = 0; p < parts.fanout; p++) {
       shared.checkAborted();
@@ -10318,8 +10348,9 @@ export class HashJoin {
         if (heavy) await this.#chunked(level.level + 1, build, probe);
         else await this.#subJoin(level.level + 1, build, probe);
       }
-      await shared.files.release(build);
+      if (!keep) await shared.files.release(build);
       await shared.files.release(probe);
+      if (keep) parts.probe[p] = new SpilledRun(null, parts.probeFile);
     }
   }
 

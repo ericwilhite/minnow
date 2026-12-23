@@ -14,9 +14,12 @@
  * the choice is made for each execution, before it admits anything: every expanding expression is
  * bounded from the widths of the values it will read. Direct is chosen only when each bound is
  * known and small beside the cap, and its operator admits room for the widest row up front. An
- * unknown bound (a recursive CTE's column, an aggregated text) keeps the spooled plan. The
+ * unknown bound (an aggregated text) keeps the spooled plan. The
  * operators above reserve a step for the widest row a direct projection delivers, as they do for
  * a spooled phase's measured row (`expansionProgressBytes`): their reads bound stored values only.
+ *
+ * A recursive CTE's values have no bound: each level can be wider than the one before, so a phase
+ * could not be sized either. A plan with one is always direct, and admits room for short values.
  *
  * The bounds decide between two correct plans. They are not limits: a value past its bound still
  * grows its operator's grant like any other.
@@ -237,6 +240,8 @@ function* rowBounds(
   runtime: QueryRuntime,
   plan: PhysicalPlan,
   sites: readonly Site[],
+  /** The plan is direct whatever its values are: assume a recursion's are short. */
+  only: boolean,
 ): SlicedJob<ReadonlyMap<number, number> | null> {
   const limit = runtime.sizingBytes / DIRECT_SHARE;
   const native = runtime.nativeParameters;
@@ -288,6 +293,7 @@ function* rowBounds(
       }
       return bytes;
     },
+    ...(only ? { recursive: LARGE_VALUE_BYTES } : {}),
     expanded: (expr, input, sizes) => {
       const bytesOf = (arg: ScalarExpr): number =>
         ["text", "bytes", "json", "array", "decimal", "enum"].includes(arg.type.kind)
@@ -441,7 +447,11 @@ export function chooseExpansion(
       chosen.set(runtime, { rows, delivered: deliveredBytes(plan.root, rows) });
       return direct(runtime, sink);
     };
-    const rows = runSliced(rowBounds(runtime, plan, sites), new Slice(Infinity), () => undefined);
+    const rows = runSliced(
+      rowBounds(runtime, plan, sites, spooled === null),
+      new Slice(Infinity),
+      () => undefined,
+    );
     return rows instanceof Promise ? rows.then(run) : run(rows);
   };
   // Admission is atomic for every compiled plan (`FtsPlan.wrap`).

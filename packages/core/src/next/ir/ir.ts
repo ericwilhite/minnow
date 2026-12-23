@@ -356,6 +356,12 @@ export type Rel =
        */
       readonly skipEmptyProbe?: true;
       /**
+       * A join of a recursive term whose build side (projections, filters and groups over one table
+       * scan) can be read through index `indexId`: `keys` are positions of `leftKeys`, in the order of
+       * the index's leading columns. Only a hint: it changes no row (exec/join-lookup.ts).
+       */
+      readonly lookup?: { readonly indexId: number; readonly keys: readonly number[] };
+      /**
        * Mark joins: how many leading keys are correlation keys (R20.1); absent is 0. Never set on
        * other kinds.
        */

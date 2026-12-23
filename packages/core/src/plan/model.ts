@@ -353,6 +353,8 @@ export interface TableSource {
   noFrom?: true;
   /** The self-reference in a recursive step (next/ only). */
   workTable?: true;
+  /** That reference's column names: those of `t AS x(a, b)`, then the CTE's (next/ only). */
+  workColumns?: string[];
   derived?: CompiledQuery;
   /**
    * A set operation of `blocks`. `values` marks the rows of one VALUES list (next/ only), which
@@ -424,6 +426,8 @@ export type SetOperator =
   "union" | "union all" | "intersect" | "intersect all" | "except" | "except all";
 
 export interface RecursiveCte {
+  /** Its name in the statement, for messages (next/ only). */
+  name?: string;
   reference: string;
   base: CompiledQuery;
   step: CompiledQuery;

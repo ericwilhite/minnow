@@ -41,8 +41,8 @@ import { viewSources } from "./view-sources.js";
 import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { isAggregateCall } from "../../engine/query.js";
-import { seriesArgumentCount } from "../../engine/series-sources.js";
 import { constantRows } from "./constant-rows.js";
+import { lowerRecursive, WORK_TABLE_ROWS } from "./recursive.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
@@ -69,7 +69,6 @@ import { evalActiveScalarConst } from "./const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
-  callFunction,
   lowerCondition,
   lowerPredicate,
   lowerExpression,
@@ -458,7 +457,11 @@ export function lowerFrom(
           workTable: work.id,
           output: outputColumns(work.columns),
         },
-        columns: work.columns,
+        columns: work.columns.map((col, index) => {
+          const name = source.workColumns?.[index];
+          return name === undefined ? col : { ...col, name, label: name };
+        }),
+        rows: WORK_TABLE_ROWS,
       });
     }
     if (source.noFrom === true)
@@ -4203,98 +4206,4 @@ export function lowerSetOperation(
         rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) },
         orderMeta,
       };
-}
-
-/** WITH RECURSIVE (and GENERATE_SERIES): base, then the step over the work table, to a fixpoint. */
-export function lowerRecursive(
-  recursive: NonNullable<TableSource["recursive"]>,
-  builder: PlanBuilder,
-  lowerInner: BlockLowerer,
-): LoweredRel {
-  if (recursive.series !== undefined) {
-    // Bind the original SRF arguments before unknowns/parameters settle in a SELECT list.
-    const arity = seriesArgumentCount(recursive);
-    if (arity !== 2 && arity !== 3)
-      throw unsupported("function", "GENERATE_SERIES without original-arity provenance");
-    const args = recursive.base.select.map((item) =>
-      lowerExpression(item.expression, { column: () => undefined }, builder.state),
-    );
-    const call = callFunction("generate_series", args.slice(0, arity), builder.state);
-    if (call.expr.op !== "call") throw new TypeError("Expected series overload");
-    if (call.expr.type.kind === "decimal") throw unsupported("function", "numeric GENERATE_SERIES");
-    const expressions = [...call.expr.args];
-    if (arity === 2) {
-      const step = args[2];
-      if (step === undefined) throw new TypeError("Missing default series step");
-      expressions.push(coerce(step, call.expr.type, "implicit", builder.parameters).expr);
-    }
-    const columns = expressions.map((expr, index) => ({
-      name: recursive.base.select[index]?.alias ?? "argument",
-      type: expr.type,
-      nullable: args[index]?.nullable ?? true,
-      big: expr.type.kind === "int64" && call.big,
-    }));
-    const input: Rel = {
-      op: "values",
-      id: builder.id(),
-      rows: [expressions],
-      output: outputColumns(columns),
-    };
-    return {
-      columns,
-      rel: {
-        op: "series",
-        id: builder.id(),
-        kind: recursive.series,
-        input,
-        output: outputColumns(columns),
-      },
-    };
-  }
-  const base = lowerInner(recursive.base, builder);
-  const workTable = builder.workTable();
-  // The work table's columns are the base's, nullable (a step may produce NULLs).
-  const columns = base.columns.map((col) => ({ ...col, nullable: true }));
-  builder.workTables.set(recursive.reference, { id: workTable, columns });
-  const step = lowerInner(recursive.step, builder);
-  builder.workTables.delete(recursive.reference);
-  if (step.columns.length !== columns.length)
-    throw new PlanningError(
-      "the recursive term must return as many columns as the non-recursive term",
-      "42601",
-    );
-  const casts = step.columns.map((col, position) =>
-    coerce(
-      { expr: column(position, col.type), nullable: col.nullable, big: col.big },
-      columns[position]?.type ?? col.type,
-      "implicit",
-      builder.parameters,
-    ),
-  );
-  const stepRel: Rel = casts.every((cast) => cast.expr.op === "column")
-    ? step.rel
-    : {
-        op: "project",
-        id: builder.id(),
-        input: step.rel,
-        exprs: casts.map((cast) => cast.expr),
-        output: outputColumns(columns),
-      };
-  return {
-    rel: {
-      op: "recursive",
-      id: builder.id(),
-      workTable,
-      all: recursive.all,
-      base: base.rel,
-      step: stepRel,
-      output: outputColumns(columns),
-    },
-    columns,
-    orderMeta: {
-      __recursive: recursive.all,
-      base: base.orderMeta ?? base.orderExprs,
-      step: step.orderMeta ?? step.orderExprs,
-    },
-  };
 }

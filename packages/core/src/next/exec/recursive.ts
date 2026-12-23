@@ -1,438 +1,331 @@
-/** Fixed-width UNION ALL fixpoint: two bounded FIFO work tables, spilling wide frontiers. */
-import type { Rel, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+/**
+ * WITH RECURSIVE: the non-recursive term's rows, then the recursive term over each level's rows
+ * until a level is empty (PostgreSQL's working-table iteration).
+ *
+ * ## Plan
+ * The recursive term (`rel.step`) is an ordinary plan over one `workTableScan` leaf, compiled by
+ * the ordinary recipes (exec/plan.ts). `recursiveStep` classifies it:
+ * - **Streaming**: from the work table to the step's output there are only projections, filters
+ *   and hash joins probed by the work rows. The step's operators are built once. The scan drives
+ *   every level through them, so a level costs its own rows: the build sides are read once, and
+ *   a chain of one-row levels allocates nothing per level.
+ * - **Repeated**: the work rows also reach an operator that needs a whole input (a correlated
+ *   subquery's groups, DISTINCT, a window, a set operation). The step runs once per level. A hash
+ *   join whose build side does not read the work table still keeps its table for every level.
+ *
+ * A join that spilled its build side holds back probe rows for the spilled partitions. At the end
+ * of a level each such join delivers them (`HashJoin.finishRound`), nearest the scan first, before
+ * the next level starts.
+ *
+ * ## Rows
+ * Each level is copied to a work queue (exec/work-queue.ts) and passed on at once, so a consumer
+ * that stops (LIMIT) ends an endless recursion. `UNION` keeps only rows not seen before
+ * (exec/row-set.ts), which also ends a cyclic one.
+ */
+import type { MaybePromise } from "../access/key-index.js";
+import type { Rel } from "../ir/ir.js";
 import { samePhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import { BATCH_ROWS } from "../vector/vector.js";
-import type { Grant } from "../memory/governor.js";
-import type { SpillService } from "../spill/contract.js";
 import { UnsupportedPlanError } from "./errors.js";
-import { ColumnStore } from "./column-store.js";
-import { Charge, Pool, SpillIo } from "./spill-pool.js";
-import { PageWriter, SpillFiles } from "./spill-pages.js";
-import { loanGuardedSpillCharge } from "./spill-charge.js";
-import { RecursiveTape } from "./recursive-tape.js";
-import { ProjectOperator, FilterOperator } from "./filter.js";
-import type { CompileContext } from "./kernels/compile.js";
+import { afterYield, isPromise, yieldTask, YIELD_INTERVAL_MS, type Operator } from "./pipeline.js";
+import type { RowSet } from "./row-set.js";
 import { Slice } from "./slices.js";
-import { afterYield, yieldTask, YIELD_INTERVAL_MS, type Operator } from "./pipeline.js";
+import type { WorkQueue } from "./work-queue.js";
 
 type RecursiveRel = Extract<Rel, { op: "recursive" }>;
-const WIDTH: Readonly<Record<string, number>> = {
-  bool: 1,
-  int32: 4,
-  int64: 8,
-  float32: 4,
-  float64: 8,
-  date: 4,
-  time: 8,
-  timestamp: 8,
-  interval: 16,
-  uuid: 16,
-};
-export function recursiveLayout(types: readonly PhysicalType[]): {
-  rows: number;
-  pool: number;
-  metadata: number;
-} {
-  if (types.length === 0 || types.some((type) => WIDTH[type.kind] === undefined))
-    throw new UnsupportedPlanError("recursive work tables require fixed-width columns", {
-      construct: "recursive",
-    });
-  const width = types.reduce((sum, type) => sum + (WIDTH[type.kind] ?? 0), 0);
-  let rows = 1;
-  while (rows * 2 <= BATCH_ROWS && rows * 2 * width <= 65536) rows *= 2;
-  // Includes typed page descriptors, validity, read/decode and promotion/copy overlap. No loans.
-  const page = 2 ** Math.ceil(Math.log2(4096 + 256 * types.length + rows * (width + 1)));
-  return { rows, pool: 8 * page + 65536, metadata: 8192 + 512 * types.length + 2 * BATCH_ROWS };
-}
-function fixedExpression(expr: ScalarExpr): boolean {
-  if (expr.type.kind === "text") return expr.op === "literal" || expr.op === "param";
-  if (WIDTH[expr.type.kind] === undefined) return false;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (child === null || typeof child !== "object") continue;
-      if ("op" in child && !fixedExpression(child as ScalarExpr)) return false;
-      if (
-        "then" in child &&
-        (!fixedExpression((child as { then: ScalarExpr }).then) ||
-          !fixedExpression((child as { when: ScalarExpr }).when))
-      )
-        return false;
-    }
-  }
-  return true;
-}
-function countWorkTableRefs(node: Rel, workTable: number): number {
-  let count = node.op === "workTableScan" && node.workTable === workTable ? 1 : 0;
-  if (node.op === "recursive") {
-    count += countWorkTableRefs(node.base, workTable) + countWorkTableRefs(node.step, workTable);
-  }
-  if ("input" in node) count += countWorkTableRefs(node.input, workTable);
-  if ("left" in node) count += countWorkTableRefs(node.left, workTable);
-  if ("right" in node) count += countWorkTableRefs(node.right, workTable);
-  if ("inputs" in node) {
-    for (const input of node.inputs) count += countWorkTableRefs(input, workTable);
-  }
-  return count;
+type JoinRel = Extract<Rel, { op: "join" }>;
+
+const inputsOf = (rel: Rel): readonly Rel[] =>
+  rel.op === "recursive"
+    ? [rel.base, rel.step]
+    : rel.op === "apply"
+      ? [rel.outer, rel.inner]
+      : "left" in rel
+        ? [rel.left, rel.right]
+        : "inputs" in rel
+          ? rel.inputs
+          : "input" in rel
+            ? [rel.input]
+            : [];
+
+/** Whether `rel` reads work table `workTable`. */
+export function readsWorkTable(rel: Rel, workTable: number): boolean {
+  return (
+    (rel.op === "workTableScan" && rel.workTable === workTable) ||
+    inputsOf(rel).some((input) => readsWorkTable(input, workTable))
+  );
 }
 
-export function validateRecursive(rel: RecursiveRel): void {
-  if (!rel.all)
-    throw new UnsupportedPlanError("recursive UNION DISTINCT membership", {
+/** Whether a recursion in `rel` carries values without a fixed width from level to level. */
+export function recursesOverWideValues(rel: Rel): boolean {
+  return (
+    (rel.op === "recursive" &&
+      rel.output.some(({ type }) => ["text", "bytes", "json", "array"].includes(type.kind))) ||
+    inputsOf(rel).some(recursesOverWideValues)
+  );
+}
+
+/** The joins whose build side can stay for the whole recursion: they probe with work rows. */
+const keepsBuild = (rel: JoinRel): boolean => rel.kind !== "right" && rel.kind !== "full";
+
+export interface RecursiveStep {
+  readonly streaming: boolean;
+  /** Joins that build once, and are probed by every level. */
+  readonly keptJoins: ReadonlySet<number>;
+}
+
+export function recursiveStep(rel: RecursiveRel): RecursiveStep {
+  if (readsWorkTable(rel.base, rel.workTable))
+    throw new UnsupportedPlanError("a non-recursive term that reads its own work table", {
       construct: "recursive",
     });
-  recursiveLayout(rel.output.map((col) => col.type));
-  const checkBase = (node: Rel): void => {
-    if (node.op === "workTableScan" && node.workTable === rel.workTable)
-      throw new UnsupportedPlanError("recursive seed references its own work table", {
-        construct: "recursive",
-      });
-    if (node.op === "recursive") {
-      checkBase(node.base);
-      checkBase(node.step);
-    }
-    if ("input" in node) checkBase(node.input);
-    if ("left" in node) checkBase(node.left);
-    if ("right" in node) checkBase(node.right);
-    if ("inputs" in node) for (const input of node.inputs) checkBase(input);
-  };
-  const checkStep = (node: Rel): void => {
-    if (node.output.some((col) => WIDTH[col.type.kind] === undefined))
-      throw new UnsupportedPlanError("variable-width recursive producer", {
-        construct: "recursive",
-      });
-    if (node.op === "project") {
-      if (!node.exprs.every(fixedExpression))
-        throw new UnsupportedPlanError("variable-width recursive expression", {
-          construct: "recursive",
-        });
-      checkStep(node.input);
-      return;
-    }
-    if (node.op === "filter") {
-      if (!fixedExpression(node.predicate))
-        throw new UnsupportedPlanError("variable-width recursive predicate", {
-          construct: "recursive",
-        });
-      checkStep(node.input);
-      return;
-    }
-    if (node.op === "workTableScan") {
-      if (node.workTable !== rel.workTable)
-        throw new UnsupportedPlanError("recursive step referencing an outer work table", {
-          construct: "recursive",
-        });
-      return;
-    }
-    if (countWorkTableRefs(node, rel.workTable) > 1)
-      throw new UnsupportedPlanError("nonlinear recursive step (multiple self-references)", {
-        construct: "recursive",
-      });
-    throw new UnsupportedPlanError(
-      `recursive step operator "${node.op}" (only project/filter over the recursive work table is supported)`,
-      { construct: "recursive" },
-    );
-  };
-  checkBase(rel.base);
-  checkStep(rel.step);
   for (const side of [rel.base, rel.step])
     if (
       side.output.length !== rel.output.length ||
       side.output.some((col, i) => !samePhysicalType(col.type, rel.output[i]?.type ?? col.type))
     )
       throw new TypeError("Recursive work-table types differ");
+  const keptJoins = new Set<number>();
+  const visit = (node: Rel): void => {
+    if (!readsWorkTable(node, rel.workTable)) return;
+    // Its joins are kept, or not, by the inner recursion.
+    if (node.op === "recursive") return;
+    if (node.op === "join" && keepsBuild(node) && !readsWorkTable(node.right, rel.workTable))
+      keptJoins.add(node.id);
+    for (const input of inputsOf(node)) visit(input);
+  };
+  visit(rel.step);
+  let node = rel.step;
+  for (;;) {
+    if (node.op === "project" || node.op === "filter") node = node.input;
+    else if (node.op === "join" && keptJoins.has(node.id)) node = node.left;
+    else break;
+  }
+  return { streaming: node.op === "workTableScan" && node.workTable === rel.workTable, keptJoins };
 }
-/** Reused once per execution, never rebuilt per iteration or added to runtime disposal lists. */
-export function compileRecursiveStep(
-  rel: Rel,
-  context: CompileContext,
-  sink: Operator,
-  wrap: (node: Rel, sink: Operator) => Operator = (_node, sink) => sink,
-): Operator {
-  if (rel.op === "workTableScan") return wrap(rel, sink);
-  if (rel.op === "project" || rel.op === "filter") {
-    const ctx = { ...context, input: rel.input.output.map((col) => col.type) },
-      output = wrap(rel, sink);
-    const operator =
-      rel.op === "project"
-        ? new ProjectOperator(rel.exprs, ctx, output)
-        : new FilterOperator(rel.predicate, ctx, output);
-    return compileRecursiveStep(rel.input, context, operator, wrap);
-  }
-  throw new UnsupportedPlanError(
-    `recursive step operator "${rel.op}" (only project/filter over the recursive work table is supported)`,
-    { construct: "recursive" },
-  );
+
+/** A sink whose target changes with every level; the end of a level never reaches it. */
+export function relay(): { readonly sink: Operator; readonly to: (next: Operator | null) => void } {
+  let target: Operator | null = null;
+  const current = (): Operator => {
+    if (target === null) throw new TypeError("A kept join has no level to write to");
+    return target;
+  };
+  return {
+    sink: {
+      push: (batch, transfer) => current().push(batch, transfer),
+      ready: () => current().ready(),
+      finish: () => undefined,
+      abort: (reason) => {
+        target?.abort(reason);
+      },
+    },
+    to: (next) => {
+      target = next;
+    },
+  };
 }
-class WorkQueue {
-  readonly store: ColumnStore;
-  #tape: RecursiveTape | null = null;
-  #writing = true;
-  #any = false;
-  constructor(
-    readonly types: readonly PhysicalType[],
-    readonly io: SpillIo,
-    readonly id: number,
-    rows: number,
-  ) {
-    this.store = new ColumnStore(types, io.pool, { chunkRows: rows, targetBytes: 65536 });
-    this.store.vectors();
-  }
-  get empty(): boolean {
-    return !this.#any;
-  }
-  get spilled(): boolean {
-    return this.#tape !== null;
-  }
-  async #flush(): Promise<void> {
-    if (this.store.rows === 0) return;
-    this.#tape ??= new RecursiveTape(this.io, this.id);
-    await this.#tape.append(this.store.vectors(), this.store.rows);
-    this.io.reset(this.store);
-  }
-  async append(batch: Batch): Promise<void> {
-    if (!this.#writing) throw new TypeError("Append to a sealed work table");
-    const count = batch.selection?.count ?? batch.length;
-    let at = 0;
-    while (at < count) {
-      this.io.checkAborted();
-      const paced = this.io.pace?.();
-      if (paced != null) await paced;
-      const copied = this.store.append(
-        batch.columns,
-        batch.selection?.rows ?? null,
-        at,
-        count - at,
-      );
-      at += copied;
-      if (copied > 0) this.#any = true;
-      if (at < count) {
-        if (this.store.rows === 0)
-          throw new RangeError("Recursive fixed row must fit its prepaid staging buffer");
-        await this.#flush();
-      }
-    }
-  }
-  async each(visit: (batch: Batch) => Promise<boolean>): Promise<void> {
-    this.#writing = false;
-    if (this.#tape !== null) {
-      await this.#flush();
-      await this.#tape.each(this.types, async (columns, rows) =>
-        visit({ length: rows, columns, selection: null }),
-      );
-    } else if (this.store.rows > 0)
-      await visit({ length: this.store.rows, columns: this.store.vectors(), selection: null });
-  }
-  async reset(): Promise<void> {
-    if (this.#tape !== null) {
-      await this.#tape.close();
-      this.#tape = null;
-    }
-    this.io.reset(this.store);
-    this.#any = false;
-    this.#writing = true;
-  }
-  async close(): Promise<void> {
-    try {
-      await this.#tape?.close();
-    } finally {
-      this.#tape = null;
-      this.store.close();
-    }
-  }
-}
-export interface RecursiveContext {
-  readonly grant: Grant;
-  readonly spill: SpillService;
-  readonly queryId: number;
-  readonly signal?: AbortSignal;
-  readonly stopped?: () => boolean;
+
+export interface RecursionContext {
+  readonly streaming: boolean;
+  readonly queues: readonly [WorkQueue, WorkQueue];
+  /** UNION without ALL. */
+  readonly seen: RowSet | null;
+  readonly signal: AbortSignal;
+  readonly stopped: () => boolean;
   readonly rowsNeeded?: () => number;
 }
-export class RecursiveOperator {
+
+export class Recursion {
+  /** The non-recursive term's sink. */
   readonly base: Operator;
-  readonly #step: Operator;
+  /** The recursive term's sink: its end is the end of a level, not of the output. */
+  readonly step: Operator;
+  readonly #selected = new Uint16Array(BATCH_ROWS);
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
-  readonly #charge: Charge;
-  readonly #pool: Pool;
-  readonly #files: SpillFiles;
-  readonly #pages: PageWriter;
-  readonly #queues: readonly [WorkQueue, WorkQueue];
-  readonly #selected: Uint16Array;
+  readonly #rounds: Array<() => MaybePromise<void>> = [];
   #current: WorkQueue;
   #next: WorkQueue;
-  #basePending: Promise<void> | null = null;
-  #stepPending: Promise<void> | null = null;
-  #finishPending: Promise<void> | null = null;
-  #closing: Promise<void> | null = null;
+  #pending: Promise<void> | null = null;
   #aborted = false;
   #reason: unknown;
-  #passes = 0;
+  #spilledLevels = 0;
+  levels = 0;
+
   constructor(
-    readonly rel: RecursiveRel,
-    context: CompileContext,
-    readonly options: RecursiveContext,
+    readonly context: RecursionContext,
     readonly downstream: Operator,
-    wrap?: (node: Rel, sink: Operator) => Operator,
   ) {
-    const types = rel.output.map((col) => col.type),
-      layout = recursiveLayout(types);
-    context.arena.take(layout.metadata);
-    this.#selected = new Uint16Array(BATCH_ROWS);
-    this.#charge = new Charge(options.grant);
-    this.#pool = new Pool(this.#charge, layout.pool);
-    this.#files = new SpillFiles(
-      options.spill,
-      options.queryId,
-      loanGuardedSpillCharge(options.grant, this.#charge),
-    );
-    this.#pages = new PageWriter(this.#pool, 16384);
-    const io = new SpillIo(
-      this.#pool,
-      this.#files,
-      this.#pages,
-      {
-        grant: options.grant,
-        queryId: options.queryId,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      },
-      () => this.#check(),
-      () => this.#pace(),
-    );
-    this.#current = new WorkQueue(types, io, 0, layout.rows);
-    this.#next = new WorkQueue(types, io, 1, layout.rows);
-    this.#queues = [this.#current, this.#next];
-    const stepSink: Operator = {
+    [this.#current, this.#next] = context.queues;
+    this.base = this.#sink(() => this.#current);
+    this.step = this.#sink(() => this.#next);
+  }
+
+  /** Bytes of `Recursion`'s own buffers. */
+  static readonly BYTES = BATCH_ROWS * 2 + 4096;
+
+  #sink(queue: () => WorkQueue): Operator {
+    return {
       push: (batch, transfer) => {
-        this.#stepPending = Promise.resolve()
-          .then(() => this.#accept(batch, this.#next))
-          .finally(() => transfer?.release());
+        const accepted = this.#accept(batch, queue());
+        if (!isPromise(accepted)) {
+          transfer?.release();
+          return "ready";
+        }
+        this.#pending = accepted.finally(() => transfer?.release());
         return "blocked";
       },
-      ready: () => this.#stepPending ?? Promise.resolve(),
+      ready: () => {
+        const pending = this.#pending ?? Promise.resolve();
+        this.#pending = null;
+        return pending;
+      },
       finish: () => undefined,
-      abort: () => undefined,
-    };
-    this.#step = compileRecursiveStep(rel.step, context, stepSink, wrap);
-    this.base = {
-      push: (batch, transfer) => {
-        this.#basePending = Promise.resolve()
-          .then(() => this.#accept(batch, this.#current))
-          .finally(() => transfer?.release());
-        return "blocked";
+      abort: (reason) => {
+        this.abort(reason);
       },
-      ready: () => this.#basePending ?? Promise.resolve(),
-      finish: () => this.#finish(),
-      abort: (reason) => this.abort(reason),
     };
   }
-  #check(): void {
-    this.options.signal?.throwIfAborted();
+
+  check(): void {
+    this.context.signal.throwIfAborted();
     if (this.#aborted) throw this.#reason;
   }
-  #pace(): Promise<void> | null {
-    this.#check();
+
+  pace(): Promise<void> | null {
+    this.check();
     return this.#slice.due()
       ? yieldTask().then(() => {
           afterYield(this.#slice.clock);
-          this.#check();
+          this.check();
         })
       : null;
   }
-  async #accept(batch: Batch, queue: WorkQueue): Promise<void> {
-    this.#check();
-    if (this.options.stopped?.()) return;
-    await queue.append(batch);
-    this.#check();
-    if (this.downstream.push(batch) === "blocked") await this.downstream.ready();
-    this.#check();
+
+  #accept(batch: Batch, queue: WorkQueue): MaybePromise<void> {
+    this.check();
+    if (this.context.stopped()) return;
+    const { seen } = this.context;
+    const fresh = seen === null ? batch : seen.add(batch);
+    if (isPromise(fresh)) return fresh.then((rows) => this.#keep(rows, queue));
+    return this.#keep(fresh, queue);
   }
-  #finish(): Promise<void> {
-    this.#finishPending ??= Promise.resolve().then(async () => {
-      await this.#basePending;
-      try {
-        while (!this.#current.empty && !this.options.stopped?.()) {
-          this.#check();
-          const paced = this.#pace();
-          if (paced !== null) await paced;
-          if (this.#current.spilled) this.#passes++;
-          await this.#current.each(async (batch) => {
-            let at = 0;
-            while (at < batch.length && !this.options.stopped?.()) {
-              this.#check();
-              const count = Math.min(
-                batch.length - at,
-                Math.max(1, this.options.rowsNeeded?.() ?? BATCH_ROWS),
-              );
-              for (let i = 0; i < count; i++) this.#selected[i] = at + i;
-              const selected =
-                at === 0 && count === batch.length
-                  ? batch
-                  : { ...batch, selection: { rows: this.#selected, count } };
-              if (this.#step.push(selected) === "blocked") await this.#step.ready();
-              at += count;
-              const pause = this.#pace();
-              if (pause !== null) await pause;
-            }
-            return !this.options.stopped?.();
-          });
-          await this.#current.reset();
-          const previous = this.#current;
-          this.#current = this.#next;
-          this.#next = previous;
-        }
-        this.#check();
-        await this.downstream.finish();
-      } finally {
-        await this.#close();
-      }
+
+  #keep(batch: Batch | null, queue: WorkQueue): MaybePromise<void> {
+    if (batch === null || (batch.selection?.count ?? batch.length) === 0) return;
+    const kept = queue.append(batch);
+    if (isPromise(kept)) return kept.then(() => this.#emit(batch));
+    return this.#emit(batch);
+  }
+
+  #emit(batch: Batch): MaybePromise<void> {
+    this.check();
+    if (this.downstream.push(batch) === "ready") return;
+    return this.downstream.ready().then(() => {
+      this.check();
     });
-    return this.#finishPending;
   }
+
+  /** A kept join joins the step: `round` delivers the rows it holds back at a level's end. */
+  onRound(round: () => MaybePromise<void>): void {
+    this.#rounds.push(round);
+  }
+
+  /** Runs the levels. `step` runs the recursive term once: all levels of it when streaming. */
+  async run(step: () => MaybePromise<void>): Promise<void> {
+    if (this.context.streaming) {
+      await step();
+      return;
+    }
+    while (!this.ended()) {
+      const paced = this.pace();
+      if (paced !== null) await paced;
+      await step();
+      const swapped = this.#swap();
+      if (isPromise(swapped)) await swapped;
+    }
+  }
+
+  /** Whether no further level runs. */
+  ended(): boolean {
+    this.check();
+    return this.#current.rows === 0 || this.context.stopped();
+  }
+
+  /** The step's work table scan. */
+  async scan(sink: Operator): Promise<void> {
+    if (!this.context.streaming) {
+      await this.#level(sink);
+      await sink.finish();
+      return;
+    }
+    while (!this.ended()) {
+      const paced = this.pace();
+      if (paced !== null) await paced;
+      const level = this.#level(sink);
+      if (isPromise(level)) await level;
+      // Later joins registered after the joins they feed: nearest the scan first.
+      for (let k = this.#rounds.length - 1; k >= 0; k--) {
+        const round = this.#rounds[k]?.();
+        if (isPromise(round)) await round;
+      }
+      const swapped = this.#swap();
+      if (isPromise(swapped)) await swapped;
+    }
+    await sink.finish();
+  }
+
+  #level(sink: Operator): MaybePromise<void> {
+    if (this.#current.spilled) this.#spilledLevels++;
+    return this.#current.each((batch) => this.#push(sink, batch, 0));
+  }
+
+  /** A batch of work rows, in slices no larger than the consumer still needs. */
+  #push(sink: Operator, batch: Batch, from: number): MaybePromise<boolean> {
+    const { stopped, rowsNeeded } = this.context;
+    let at = from;
+    while (at < batch.length) {
+      if (stopped()) return false;
+      const paced = this.pace();
+      if (paced !== null) {
+        const resume = at;
+        return paced.then(() => this.#push(sink, batch, resume));
+      }
+      const count = Math.min(batch.length - at, Math.max(1, rowsNeeded?.() ?? BATCH_ROWS));
+      let slice = batch;
+      if (count < batch.length) {
+        const rows = this.#selected;
+        for (let i = 0; i < count; i++) rows[i] = at + i;
+        slice = { ...batch, selection: { rows, count } };
+      }
+      at += count;
+      if (sink.push(slice) === "blocked") {
+        const resume = at;
+        return sink.ready().then(() => this.#push(sink, batch, resume));
+      }
+    }
+    return !stopped();
+  }
+
+  /** The next level becomes the current one. */
+  #swap(): MaybePromise<void> {
+    const done = this.#current;
+    this.#current = this.#next;
+    this.#next = done;
+    this.levels++;
+    return done.reset();
+  }
+
   abort(reason: unknown): void {
     if (this.#aborted) return;
     this.#aborted = true;
     this.#reason = reason;
-    try {
-      this.#step.abort(reason);
-    } finally {
-      this.downstream.abort(reason);
-    }
+    this.downstream.abort(reason);
   }
-  async #close(): Promise<void> {
-    this.#closing ??= (async () => {
-      let abortFailure: unknown,
-        abortFailed = false;
-      try {
-        this.#step.abort(undefined);
-      } catch (error) {
-        abortFailure = error;
-        abortFailed = true;
-      }
-      const results = await Promise.allSettled(this.#queues.map((queue) => queue.close()));
-      try {
-        await this.#files.closeAll();
-      } finally {
-        this.#pages.close();
-        this.#pool.close();
-      }
-      if (abortFailed) throw abortFailure;
-      const failure = results.find((result) => result.status === "rejected");
-      if (failure?.status === "rejected") throw failure.reason;
-    })();
-    return this.#closing;
-  }
+
   get profile(): { spilledBytes: number; spillPasses: number } {
-    return {
-      spilledBytes: this.#files.written,
-      spillPasses: this.#files.written === 0 ? 0 : this.#passes,
-    };
-  }
-  get closed(): Promise<void> {
-    return Promise.allSettled([this.#basePending, this.#stepPending, this.#finishPending]).then(
-      () => this.#close(),
-    );
+    const [a, b] = this.context.queues;
+    return { spilledBytes: a.spilledBytes + b.spilledBytes, spillPasses: this.#spilledLevels };
   }
 }

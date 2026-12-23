@@ -3988,11 +3988,26 @@ not require a home cache directory.
   intended extension (R24.2), checked against PostgreSQL's LEFT JOIN UNION ALL anti-join rewrite.
 - Integer and timestamp GENERATE_SERIES in FROM streams fixed prepaid batches with NULL/zero-step rules,
   task yields, cancellation and LIMIT demand. Numeric series remains a typed lowering refusal.
-  Fixed-width UNION ALL recursion reuses one compiled linear filter/project step and two bounded
-  FIFO work tables; wide levels spill through the shared pool with a fixed binary directory.
-  Level/input order is preserved, including float8 SUM order. No depth or row cap is imposed.
-  UNION DISTINCT, variable-width/decimal tables and nonlinear/join/aggregate recursive steps remain
-  typed execution refusals. Existing SQL literal syntax/range limits still apply. Native-only
+- **WITH RECURSIVE** (`exec/recursive.ts`, `lower/recursive.ts`, `engine/recursive-cte.ts`):
+  - The recursive term is an ordinary plan over a `workTableScan`. When the work rows only pass
+    projections, filters and joins they probe, one run of the term streams every level through it.
+    Otherwise (DISTINCT, a window, a set operation, a correlated count) the term runs once per level
+    (`QueryRuntime.repeat`), on leases of the shares the query reserved.
+  - Lowering puts the work rows on the probe side of every inner join. A build side that does not
+    read the work table is built once and kept for every level (`HashJoin.finishRound`). A build
+    side that spilled is read from its scratch files again at every level.
+  - A join whose keys an index covers names it (`ir.ts` `lookup`). While the keys are few, each batch
+    of work rows builds only the rows the index has for them (`exec/join-lookup.ts`); the budget is
+    the array lookup's, over the whole recursion. Past it the side is read once.
+  - Two FIFO work tables (`exec/work-queue.ts`) hold any column types. A level that outgrows an
+    eighth of the cap, or its grant, goes to scratch files. Level/input order is preserved,
+    including float8 SUM order. No depth or row cap is imposed.
+  - UNION keeps the rows it has seen in GROUP BY's hash table (`exec/row-set.ts`): the same equality
+    as DISTINCT. The table cannot spill, so past the cap the query is refused with 53200.
+  - PostgreSQL's 42P19, 42804 and 0A000 refusals are made on the parsed text, before any rewrite.
+    A text or JSON aggregate in either term, or in a subquery it joins, remains a typed 0A000
+    refusal: those aggregates pause and resume their parents, and a recursion cannot be resumed.
+- Existing SQL literal syntax/range limits still apply. Native-only
   private interval/arity provenance does not change shipped engine behavior or published types.
 - Windows, set operations, recursive CTEs and GENERATE_SERIES, UPDATE … FROM, DELETE … USING and
   MERGE lower too. Numeric ordered sets lower with constant/parameter scalar fractions.

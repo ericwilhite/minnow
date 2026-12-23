@@ -601,7 +601,25 @@
       "id": "cte.recursive",
       "status": "supported",
       "example": "WITH RECURSIVE n AS (SELECT MIN(amount) AS v FROM rows UNION ALL SELECT v + 1 FROM n WHERE v < 6) SELECT v FROM n",
-      "notes": "UNION ALL recursion whose step filters and computes from the previous step's rows, over fixed-width columns. UNION without ALL, a join in the step, and TEXT or NUMERIC columns are refused with 0A000. Plain WITH still rejects self-references."
+      "notes": "The first part decides the column types; a step of another type fails with 42804. A reference PostgreSQL refuses (in a subquery, an aggregate, the optional side of an outer join, or twice) fails with 42P19. An outer LIMIT stops an endless recursion. Plain WITH still rejects self-references."
+    },
+    {
+      "id": "cte.recursive-join",
+      "status": "supported",
+      "example": "WITH RECURSIVE t(amount, depth) AS (SELECT MIN(amount), 0 FROM rows UNION ALL SELECT r.amount, t.depth + 1 FROM t JOIN rows r ON r.amount = t.amount * 2) SELECT amount, depth FROM t",
+      "notes": "The step joins the previous step's rows with tables, subqueries, and CTEs: inner and left joins, EXISTS, IN, computed keys, and other conditions. The other side is read once, or through an index while few rows are reached."
+    },
+    {
+      "id": "cte.recursive-union",
+      "status": "supported",
+      "example": "WITH RECURSIVE n(v) AS (SELECT 1 UNION SELECT (v * 2) % 7 FROM n) SELECT v FROM n",
+      "notes": "UNION keeps each distinct row once, so a recursion over a cyclic graph ends. The rows seen stay in memory; past the memory cap the query fails with 53200."
+    },
+    {
+      "id": "cte.recursive-text",
+      "status": "supported",
+      "example": "WITH RECURSIVE p(path, n) AS (SELECT label, 1 FROM dims UNION ALL SELECT path || '/' || CAST(n AS TEXT), n + 1 FROM p WHERE n < 3) SELECT path FROM p",
+      "notes": "Columns may be TEXT, NUMERIC, BYTEA, JSONB, or arrays. Wide steps use scratch files when they outgrow memory."
     },
     {
       "id": "mutation.with-cte",

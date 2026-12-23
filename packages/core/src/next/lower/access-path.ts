@@ -107,7 +107,7 @@ function indexBaseType(type: PhysicalType): PhysicalType {
 }
 
 /** Whether two types share an exact persisted equality-key encoding (no widening mismatch). */
-function sameIndexKeyType(a: PhysicalType, b: PhysicalType): boolean {
+export function sameIndexKeyType(a: PhysicalType, b: PhysicalType): boolean {
   if (a.kind === "json" || a.kind === "array" || a.kind === "locator") return false;
   return samePhysicalType(indexBaseType(a), indexBaseType(b));
 }
