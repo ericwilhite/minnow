@@ -340,6 +340,13 @@ async function history(
         reach.reach("index dropped while a build is pending");
       const next = clone(model);
       const { publications } = store.path;
+      const named = new Set(store.path.state().root.tables.map((table) => table.tableId));
+      const unnamed = unit.steps.some(
+        ({ op, table }) =>
+          op === "drop" &&
+          (model.get(table)?.rows.size ?? 0) > 0 &&
+          !named.has(store.path.catalog.tableByName(table)?.id ?? 0),
+      );
       const seen = new Map<string, Set<string>>();
       const settle = () => {
         model = next;
@@ -369,6 +376,8 @@ async function history(
       if (unit.after === "quiesce" || unit.after === "other flush") await store.path.quiesce();
       if (held && store.path.pendingIndexBuilds > 0 && store.path.publications > publications)
         reach.reach("root published below a pending build");
+      if (builds > 0 && unnamed && store.path.publications > publications)
+        reach.reach("root published below the DROP of a table no root had");
       if (unit.after === "compact") await store.db.compact();
       if (unit.after === "reopen") {
         await store.close();
@@ -405,7 +414,8 @@ async function history(
       const crashed = FastSimDisk.crashedFrom(image.disk, k + 1);
       await survives(crashed, durability, image.allowed, image.why);
     } catch (error) {
-      throw new Error(`${String(error)}\n${JSON.stringify(units)}`, { cause: error });
+      const at = `${image.why}: ${String(error)}`;
+      throw new Error(`${at}\n${JSON.stringify(units)}`, { cause: error });
     }
   }
   return checked;
@@ -482,6 +492,12 @@ const EMPTIED: Record<string, readonly Unit[]> = {
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
     { steps: [index("a"), index("b")], after: "none" },
+    { steps: [on("drop", "a")], after: "other flush" },
+  ],
+  // (`a`'s rows, their DELETE and its DROP are all in the log above the first root.)
+  "dropped before any root had it": [
+    { steps: [rows("a", 5), rows("b", 6)], after: "none" },
+    { steps: [index("b"), on("delete", "a")], after: "none" },
     { steps: [on("drop", "a")], after: "other flush" },
   ],
   "truncated, its support index rebuilt": [

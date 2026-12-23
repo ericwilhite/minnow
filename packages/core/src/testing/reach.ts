@@ -98,6 +98,7 @@ export const INDEX_ROOT_REACH = [
   "truncated while a build is pending",
   "index dropped while a build is pending",
   "root published below a pending build",
+  "root published below the DROP of a table no root had",
   "builds in sorted pieces",
   "index builds replayed",
   "several builds in sorted pieces replayed",

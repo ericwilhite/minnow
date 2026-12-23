@@ -14310,11 +14310,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (state === undefined) {
         // Dropped after this root's LSN (an index build holds it back): replay starts before the
         // drop and its frames name the table, so the root keeps the table as the previous root
-        // had it, and its extents stay reachable until a root covers the drop.
+        // had it, and its extents stay reachable until a root covers the drop. One no root has had
+        // was made after the previous root, so all its rows are: its checkpoint is that root's
+        // LSN, and replay gives it every row the frames before the drop delete.
         const kept = this.#root.tables.find((previous) => previous.tableId === def.id);
         entryGenerations.set(def.id, this.#rootGenerations.get(def.id) ?? 0);
         if (kept !== undefined) tables.push(withCatalogIndexes(kept, def, true));
-        else tables.push(emptyTableRoot(def, 1, globalLsn, 0));
+        else tables.push(emptyTableRoot(def, 1, this.#root.globalLsn, 0));
         continue;
       }
       // First root to include the table: an empty group directory (nothing written).
