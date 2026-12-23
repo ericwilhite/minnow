@@ -590,7 +590,8 @@ it.each([false, true])(
           construct(target, args) {
             const caller = new Error().stack?.split("\n")[2] ?? "";
             if (caller.includes("/write/range-cursor.") || caller.includes("/write/range-input.")) {
-              nativeBytes += Number(args[0]);
+              // Views of a buffer are no allocation.
+              if (typeof args[0] === "number") nativeBytes += args[0];
               expect(
                 grant?.allocated,
                 "native payload is paid before allocation",

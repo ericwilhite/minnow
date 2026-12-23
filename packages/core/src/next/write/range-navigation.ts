@@ -87,6 +87,16 @@ function cached(
     ? index
     : null;
 }
+/** The navigation of a directory that is in the cache and parsed, else null. */
+export function readyDirectory(
+  space: SpaceReader,
+  ref: BlobRef,
+  kind: DirectoryKind,
+): DirectoryNavigation | null {
+  const bytes = space.peek(ref);
+  const index = bytes === null ? null : cached(space, ref, kind, bytes);
+  return index?.ready === true ? index : null;
+}
 function* fill(
   index: DirectoryNavigation,
   signal: AbortSignal,

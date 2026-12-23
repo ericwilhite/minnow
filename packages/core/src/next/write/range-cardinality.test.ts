@@ -189,7 +189,6 @@ for (const seed of seedsFor("next-write-range-cardinality", [0xb3cf]))
           const h = new Harness("strict", "memory");
           await h.open();
           const minima = new Map<string, number>(),
-            native = new Map<string, number>(),
             charge = new Map<string, number>();
           try {
             for (const n of rows) {
@@ -242,18 +241,18 @@ for (const seed of seedsFor("next-write-range-cardinality", [0xb3cf]))
                     expect(cold.directoryReads.every((reads) => reads === 1)).toBe(true);
                     expect(warm.directoryReads).toEqual([]);
                     expect(warm.cacheNative).toBe(0);
-                    expect(cold.privateNative).toBe(8192);
-                    expect(cold.privateCharge).toBeGreaterThanOrEqual(cold.privateNative);
-                    expect(cold.privateNative).toBe(warm.privateNative);
+                    // Two keys, and a block: a new buffer, or that of the last cursor that closed.
+                    expect([4096, 8192]).toContain(cold.privateNative);
+                    expect(warm.privateNative).toBe(4096);
+                    expect(cold.privateCharge).toBeGreaterThanOrEqual(8192);
                     if (!minima.has(mode)) {
                       minima.set(mode, cold.minimum);
-                      native.set(mode, cold.privateNative);
                       charge.set(mode, cold.privateCharge);
                     }
                     expect(cold.minimum).toBe(minima.get(mode));
                     expect(warm.minimum).toBe(minima.get(mode));
-                    expect(cold.privateNative).toBe(native.get(mode));
                     expect(cold.privateCharge).toBe(charge.get(mode));
+                    expect(warm.privateCharge).toBe(charge.get(mode));
                     const blocks = Math.ceil(n / Math.floor(4096 / (s.width + 14)));
                     expect(warm.varuints).toBeLessThanOrEqual(
                       name === "all" ? 8 : Math.ceil(Math.log2(blocks + 1)) + 8,

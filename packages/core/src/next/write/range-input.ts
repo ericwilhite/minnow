@@ -143,20 +143,32 @@ export class DeltaRangeInput implements RangeInput {
  * lookups stay resident); longer sequential index scans fall back to one-pass pooled buffers. */
 const CACHE_RUN_BLOCKS = 8;
 
+const MAX_BLOCK_BYTES = 4096;
+const NO_BYTES: Uint8Array = new Uint8Array(0);
+const NO_VIEW: DataView = new DataView(new ArrayBuffer(0));
+
+/**
+ * Block buffers of closed cursors, for the next ones: a lookup of many keys opens a cursor for
+ * each, and one buffer of this size takes longer to allocate than to fill. An open cursor's budget
+ * pays for its buffer (`rangeRunBytes`); these few, 128 KiB at most, are nobody's.
+ */
+const spareBuffers: DataView[] = [];
+const MAX_SPARE_BUFFERS = 32;
+
 /** One decoded block and scalar navigation, independent of the number of blocks. */
 export function rangeRunBytes(_ref: RunRef, _direction: number): number {
   void _direction;
-  return 4096 + 512 + ((_ref.encoding ?? 1) === 2 ? overflowKeyBytes(_ref) : 0);
+  return MAX_BLOCK_BYTES + 512 + ((_ref.encoding ?? 1) === 2 ? overflowKeyBytes(_ref) : 0);
 }
 export class RunRangeInput implements RangeInput {
   readonly #directory: RangeDirectory;
   readonly #keys: OverflowKeys | null;
-  #keyBytes: Uint8Array = new Uint8Array(0);
+  #keyBytes: Uint8Array = NO_BYTES;
   #extended = false;
   pending = true;
-  #buffer = new Uint8Array(4096);
-  #bytes = this.#buffer.subarray(0, 0);
-  #view = new DataView(this.#buffer.buffer);
+  // A copy of the loaded block: the cache may drop it while the cursor waits.
+  #bytes = NO_BYTES;
+  #view = NO_VIEW;
   #walk: Generator<Promise<unknown> | true, void, unknown> | null = null;
   #block = 0;
   #blocksRead = 0;
@@ -430,9 +442,11 @@ export class RunRangeInput implements RangeInput {
     return skipped;
   }
   #loaded(bytes: Uint8Array): void {
-    if (bytes.length > this.#buffer.length) throw new StoreCorruptionError("Oversized index block");
-    this.#buffer.set(bytes);
-    this.#bytes = this.#buffer.subarray(0, bytes.length);
+    if (bytes.length > MAX_BLOCK_BYTES) throw new StoreCorruptionError("Oversized index block");
+    if (this.#view === NO_VIEW)
+      this.#view = spareBuffers.pop() ?? new DataView(new Uint8Array(MAX_BLOCK_BYTES).buffer);
+    this.#bytes = new Uint8Array(this.#view.buffer, 0, bytes.length);
+    this.#bytes.set(bytes);
     const stored = bytes.length < 2 ? 0 : this.#view.getUint16(0, true);
     this.#extended = (stored & EXTENDED_KEY_BLOCK) !== 0;
     if (this.#extended && this.#keys === null)
@@ -495,9 +509,10 @@ export class RunRangeInput implements RangeInput {
   close(): void {
     this.#closed = true;
     this.#keys?.close();
-    this.#buffer = new Uint8Array(0);
-    this.#bytes = this.#keyBytes = this.#buffer;
-    this.#view = new DataView(this.#buffer.buffer);
+    this.#bytes = this.#keyBytes = NO_BYTES;
+    if (this.#view !== NO_VIEW && spareBuffers.length < MAX_SPARE_BUFFERS)
+      spareBuffers.push(this.#view);
+    this.#view = NO_VIEW;
     // Resume an in-flight read so its finally releases the lease. Otherwise discard the
     // suspended entry frame now, before the caller returns its workspace credit.
     if (!this.#waiting) {

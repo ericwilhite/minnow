@@ -11,6 +11,7 @@ import { StoreCorruptionError } from "../storage/contract.js";
 import { ByteReader, need } from "./bytes.js";
 import { rangeSide } from "./range-bound.js";
 import {
+  readyDirectory,
   runNavigation,
   skipDirectoryRecord,
   withDirectory as sharedWithDirectory,
@@ -44,7 +45,35 @@ export class RangeDirectory {
   ) {}
   open(): MaybePromise<void> {
     if (this.keys !== null) return this.#openOverflow();
+    if (this.#openReady()) return;
     return runNavigation(this.#open());
+  }
+  /** Seeks a bound over cached directories, as a lookup does for every key in every run. */
+  #openReady(): boolean {
+    this.signal.throwIfAborted();
+    if ((this.direction > 0 ? this.range.lower : this.range.upper) === null) return false;
+    const fences = readyDirectory(this.space, this.ref.fences, "fences");
+    const entries = readyDirectory(this.space, this.ref.entries, "entries");
+    if (fences === null || entries === null) return false;
+    this.#count = fences.count;
+    this.#block = this.#fenceBlock(fences.source, fences.positions, fences.count);
+    if (this.#block >= 0) this.#entryAt(entries.source, entries.positions, entries.count, true);
+    return true;
+  }
+  /** The block to start at by its fence: the last one that starts before the range. */
+  #fenceBlock(bytes: Uint8Array, positions: Uint32Array, count: number): number {
+    const r = new ByteReader(bytes);
+    let low = 0,
+      high = count;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      r.offset = positions[mid] ?? 0;
+      const length = r.varuint();
+      const side = rangeSide(this.range, bytes, r.offset, r.offset + length);
+      if (this.direction > 0 ? side < 0 : side <= 0) low = mid + 1;
+      else high = mid;
+    }
+    return this.direction > 0 ? Math.max(0, low - 1) : low - 1;
   }
   async #openOverflow(): Promise<void> {
     const keys = need(this.keys);
@@ -135,36 +164,23 @@ export class RangeDirectory {
           start: number,
         ) {
           this.#count = count;
+          if (positions !== null) return this.#fenceBlock(bytes, positions, count);
           let candidate = -1;
-          if (positions !== null) {
-            let low = 0,
-              high = count;
-            while (low < high) {
-              const mid = (low + high) >>> 1,
-                r = new ByteReader(bytes, positions[mid]),
-                length = r.varuint();
-              const side = rangeSide(this.range, bytes, r.offset, r.offset + length);
-              if (this.direction > 0 ? side < 0 : side <= 0) low = mid + 1;
-              else high = mid;
+          const r = new ByteReader(bytes, start);
+          for (let block = 0; block < count; block++) {
+            if ((block & 127) === 0) {
+              this.signal.throwIfAborted();
+              if (taskClock.due()) yield yieldTask();
+              this.signal.throwIfAborted();
             }
-            candidate = low - 1;
-          } else {
-            const r = new ByteReader(bytes, start);
-            for (let block = 0; block < count; block++) {
-              if ((block & 127) === 0) {
-                this.signal.throwIfAborted();
-                if (taskClock.due()) yield yieldTask();
-                this.signal.throwIfAborted();
-              }
-              const length = r.varuint(),
-                first = r.offset;
-              if (length > 2048 || first + length > bytes.length)
-                throw new StoreCorruptionError("Truncated run fence");
-              r.offset += length;
-              const side = rangeSide(this.range, bytes, first, r.offset);
-              if (this.direction > 0 ? side < 0 : side <= 0) candidate = block;
-              else break;
-            }
+            const length = r.varuint(),
+              first = r.offset;
+            if (length > 2048 || first + length > bytes.length)
+              throw new StoreCorruptionError("Truncated run fence");
+            r.offset += length;
+            const side = rangeSide(this.range, bytes, first, r.offset);
+            if (this.direction > 0 ? side < 0 : side <= 0) candidate = block;
+            else break;
           }
           return this.direction > 0 ? Math.max(0, candidate) : candidate;
         }.bind(this),
@@ -188,6 +204,25 @@ export class RangeDirectory {
       throw new StoreCorruptionError("A run index has trailing records");
     this.current = { extent: this.ref.entries.extent, offset, length, checksum };
   }
+  /** Moves to `#block` of a directory of `count`; true when its record is still to be found. */
+  #entryAt(
+    bytes: Uint8Array,
+    positions: Uint32Array | null,
+    count: number,
+    hasFenceCount: boolean,
+  ): boolean {
+    if (hasFenceCount && this.#count !== count)
+      throw new StoreCorruptionError("Run fence count differs");
+    this.#count = count;
+    if (count === 0) {
+      this.current = null;
+      return false;
+    }
+    if (this.#block >= count) throw new StoreCorruptionError("Run block outside its directory");
+    if (positions === null) return true;
+    this.#entry(bytes, positions[this.#block] ?? 0);
+    return false;
+  }
   #at(block: number, hasFenceCount = false): MaybePromise<void> {
     return withDirectory(
       this.space,
@@ -202,20 +237,9 @@ export class RangeDirectory {
         count: number,
         start: number,
       ) {
-        if (hasFenceCount && this.#count !== count)
-          throw new StoreCorruptionError("Run fence count differs");
-        this.#count = count;
-        if (count === 0) {
-          this.current = null;
-          return;
-        }
         if (block < 0) this.#block = count - 1;
+        if (!this.#entryAt(bytes, positions, count, hasFenceCount)) return;
         const wanted = this.#block;
-        if (wanted >= count) throw new StoreCorruptionError("Run block outside its directory");
-        if (positions !== null) {
-          this.#entry(bytes, positions[wanted] ?? start);
-          return;
-        }
         const r = new ByteReader(bytes, start);
         for (let k = 0; k < wanted; k++) {
           if ((k & 127) === 0) {
