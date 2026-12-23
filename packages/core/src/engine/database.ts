@@ -151,7 +151,7 @@ import {
   planAlignedWriteBlockRangesSliced as writeBlockRangesSliced,
   type WriteColumnValues,
 } from "./write-block-planner.js";
-import { MAX_CACHEABLE_TEXT_CHARACTERS, MAX_SQL_PARAMETERS } from "./cache-limits.js";
+import { MAX_CACHEABLE_TEXT_CHARACTERS } from "./cache-limits.js";
 import {
   PACKED_SEGMENT_MAX_BYTES,
   PackedMemberIndex,
@@ -1615,7 +1615,7 @@ type ScopeKeyLookup = (
  * contributes a comma token, so the parser's token cap is reached before its parameter cap; a
  * fixed 1,024-key window stays inside both limits, and the direct plan uses the same size.
  */
-const SCOPE_KEY_LOOKUP_WINDOW = Math.min(MAX_SQL_PARAMETERS, 1_024);
+const SCOPE_KEY_LOOKUP_WINDOW = 1_024;
 
 /**
  * A statement of this many rows or more stages directly instead of joining the write set. The
@@ -15211,7 +15211,7 @@ export class MinnowDatabase<TSchema extends AnySchema = UntypedSchema> {
       .map((column, index) => `${quoteSqlIdentifier(column.name)} AS c${String(index)}`)
       .join(", ");
     // The leading column narrows the read (and can use the index); the full tuple decides.
-    const chunk = Math.max(1, MAX_SQL_PARAMETERS - 1);
+    const chunk = SCOPE_KEY_LOOKUP_WINDOW;
     for (let start = 0; start < leading.length; start += chunk) {
       const params = leading.slice(start, start + chunk);
       const sql =

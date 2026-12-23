@@ -1,6 +1,6 @@
 import { compileFastPoint, tryFastPoint } from "./fast-point.js";
 import { resultFrameMetadataBytes } from "./result-sink.js";
-import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
@@ -152,7 +152,13 @@ import {
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
-import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import {
+  BATCH_ROWS,
+  type Batch,
+  type FlatVector,
+  type Selection,
+  type Vector,
+} from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { int64At } from "../vector/int64.js";
 import { HybridAggregateOperator, closeHybridPhase, type HybridPhase } from "./agg/hybrid.js";
@@ -523,6 +529,26 @@ function arrayQuantifiedCacheBytes(
   return total;
 }
 
+/** The NULLs a plan's expressions are measured with, made once: a plan has many expressions. */
+const measuredParameters = new WeakMap<object, readonly FlatVector[]>();
+function nullParameters(plan: {
+  readonly parameters: PhysicalPlan["parameters"];
+}): readonly FlatVector[] {
+  let slots = measuredParameters.get(plan);
+  if (slots === undefined) {
+    // One NULL per type: a statement can have tens of thousands of parameters.
+    const byType = new Map<string, FlatVector>();
+    slots = plan.parameters.map((type) => {
+      const key = JSON.stringify(type);
+      const known = byType.get(key) ?? nullParameter(type);
+      byType.set(key, known);
+      return known;
+    });
+    measuredParameters.set(plan, slots);
+  }
+  return slots;
+}
+
 /** Validate kernels with small compiler scratch, never constructing breaker pools or grants.
  * Kernel buffers are affine in capacity at multiples of 32 (validity words and power-of-two
  * decimal scratch included). Two small probes retain the fixed term and measure the per-row
@@ -552,7 +578,7 @@ export function measureCompilerBuffers<T>(
         {
           arena,
           input,
-          params: { slots: plan.parameters.map(nullParameter) },
+          params: { slots: nullParameters(plan) },
           resolveCall: plan.resolveCall,
           measuring: true,
         },
@@ -1602,6 +1628,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const compoundCopies = new Map<number, number>();
   const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
   const indexFetchOwners = new Set<number>();
+  /** At most this many rows a lookup's sizing found are kept for its execution (4 KiB). */
+  const MAX_REUSED_LOCATORS = 512;
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
   const arrayLookupLocators = new WeakMap<QueryRuntime, Map<number, Float64Array>>();
@@ -1614,6 +1642,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       (rel.arrayKeys.op === "param" &&
         !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
         rel.arrayKeys.slot < plan.parameters.length));
+  /** A lookup of several keys the query lists. */
+  const isListLookup = (rel: IndexRel): boolean =>
+    rel.op === "keyLookup" && rel.arrayKeys === undefined && rel.keys.length > 1;
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
@@ -2211,6 +2242,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     runtime.request.spill,
                     runtime.request.queryId,
                     { pool, grant },
+                    targetSetRoom(runtime.governor, runtime.request.queryId),
                   );
                   writer =
                     rel.kind === "upsert"
@@ -2489,15 +2521,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           indexFetchTarget(cap) +
           (trackLocators(runtime) ? MODIFY_TARGET_SET_BYTES : 0);
         const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
+        const scanOnly = (rel.op === "keyLookup" ? rel.scanOnly : undefined) ?? [];
+        const read = [...input, ...scanOnly.map(({ type }) => type)];
         readSources.set(rel.id, {
           id: rel.id,
           tableId: rel.tableId,
-          columns: rel.columns,
-          types: input,
-          stagingBytes: memoryScanBufferBytes(input),
+          columns: [...rel.columns, ...scanOnly.map(({ id }) => id)],
+          types: read,
+          stagingBytes: memoryScanBufferBytes(read),
           windowBytes: 0,
           rows: null,
-          ...(dynamicArrayLookup ? {} : { batchRows: 1, selectedRow: true }),
+          // Several keys may be scanned for, a batch at a time, unless sizing finds their rows.
+          ...(dynamicArrayLookup || isListLookup(rel) ? {} : { batchRows: 1, selectedRow: true }),
         });
         fixed(rel, minimum, rel.id);
         const sort =
@@ -6669,16 +6704,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         try {
           for (const source of sources) {
             const lookup = lookupSizing.get(source.id);
-            const sizeInterval = (
-              spanRows: number,
-              found?: WindowSegments,
-              selectedArrayLookup = false,
-            ) =>
+            const sizeInterval = (spanRows: number, found?: WindowSegments, selectedRows = false) =>
               sizeBound(
                 runtime.sourceView(),
                 {
                   ...source,
-                  ...(selectedArrayLookup && found?.locators !== undefined
+                  ...(selectedRows && found?.locators !== undefined
                     ? { batchRows: 1 as const, selectedRow: true as const }
                     : {}),
                   windowBytes: windows ? source.windowBytes : 0,
@@ -6706,10 +6737,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               );
             // A table scan of wide rows reads fewer of them at once, so its pages leave the
             // statement's other operators their memory. An export's whole windows come first.
-            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
+            const sizeMain = (found?: WindowSegments, selectedRows = false) =>
               scanRecipes.has(source.id) && !(windows && source.windowBytes > 0)
                 ? boundSpan(runtime.sizingBytes / 16, (span) => sizeInterval(span, found))
-                : sizeInterval(BATCH_ROWS, found, selectedArrayLookup);
+                : sizeInterval(BATCH_ROWS, found, selectedRows);
             // A lookup's keys name its segments. The list and the sizing that follows are
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
@@ -6742,7 +6773,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
-              if (pureArrayLookup && found.locators !== undefined && found.locators.length <= 64) {
+              // Execution reads a few rows found here without looking their keys up again.
+              if (
+                lookup?.rel.op === "keyLookup" &&
+                (pureArrayLookup || lookup.rel.arrayKeys === undefined) &&
+                found.locators !== undefined &&
+                found.locators.length <= MAX_REUSED_LOCATORS
+              ) {
                 let map = arrayLookupLocators.get(runtime);
                 if (map === undefined) {
                   map = new Map();
@@ -6782,7 +6819,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             const segments = selection(found ?? undefined);
             const bound: ReadBound = yield* readValue(
-              sizeMain(found ?? undefined, pureArrayLookup),
+              sizeMain(
+                found ?? undefined,
+                pureArrayLookup || (lookup !== undefined && isListLookup(lookup.rel)),
+              ),
             );
             bounds.set(source.id, bound);
             if (bound.batchRows === 1) {

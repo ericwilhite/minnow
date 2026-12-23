@@ -384,7 +384,8 @@ function mergeOrdered<T>(
                 const order = compare(interval.high.value, last.high.value);
                 if (order > 0) return interval.high;
                 if (order < 0) return last.high;
-                return interval.high.inclusive ? interval.high : last.high;
+                // A value listed twice stays one interval whose two ends are the same bytes.
+                return last.high.inclusive ? last.high : interval.high;
               })();
         out[out.length - 1] = { low: last.low, high };
         continue;
@@ -394,6 +395,15 @@ function mergeOrdered<T>(
   }
   return out;
 }
+
+/**
+ * A list as last compiled: sorting a long one for every chunk would cost more than reading the
+ * chunks. The chunks of a column only differ in how decimals are stored.
+ */
+const compiledLists = new WeakMap<
+  ColumnPredicate,
+  { readonly tag: number; readonly scale: number | null; readonly compiled: CompiledPredicate }
+>();
 
 /**
  * Compiles `predicate` for a chunk of `type` (`scale`: the directory's decimal scale, null for a
@@ -422,6 +432,10 @@ export function compilePredicate(
   if (family === null) return null;
   if (family === "enum" && predicate.op !== "=" && predicate.op !== "<>" && predicate.op !== "in")
     return null;
+  if (predicate.op === "in") {
+    const last = compiledLists.get(predicate);
+    if (last?.tag === tag && last.scale === scale) return last.compiled;
+  }
   const one = (op: Op, value: PredicateConstant): Part => {
     switch (family) {
       case "int":
@@ -501,7 +515,7 @@ export function compilePredicate(
       : domain === "float"
         ? floats.length === 1 && floats[0]?.low === null && floats[0].high === null
         : bytes.length === 1 && bytes[0]?.low === null && bytes[0].high === null;
-  return {
+  const compiled: CompiledPredicate = {
     tag,
     nulls: null,
     domain,
@@ -512,6 +526,8 @@ export function compilePredicate(
     empty: intervals === 0 && !specials.nan && !specials.positive && !specials.negative,
     all,
   };
+  if (predicate.op === "in") compiledLists.set(predicate, { tag, scale, compiled });
+  return compiled;
 }
 
 function intersectInts(
@@ -558,6 +574,45 @@ function highAfter<T>(
 
 // ── Pruning by statistics ────────────────────────────────────────────────────────────────────
 
+/** The first of `count` ascending, disjoint intervals that `reaches` a value, or `count`. */
+function firstOf(count: number, reaches: (interval: number) => boolean): number {
+  let from = 0;
+  let to = count;
+  while (from < to) {
+    const middle = (from + to) >>> 1;
+    if (reaches(middle)) to = middle;
+    else from = middle + 1;
+  }
+  return from;
+}
+
+/** The first integer interval that ends at `value` or past it, or their number. */
+export function firstReaching(ints: CompiledPredicate["ints"], value: bigint): number {
+  return firstOf(ints.length, (k) => {
+    const high = ints[k]?.[1] ?? null;
+    return high === null || high >= value;
+  });
+}
+
+/** Whether some value of `interval` is `value` or after it, by its end. */
+function endsAfter<T>(
+  interval: Interval<T> | undefined,
+  value: T,
+  compare: (x: T, y: T) => number,
+): boolean {
+  const high = interval?.high ?? null;
+  if (high === null) return true;
+  const order = compare(high.value, value);
+  return order > 0 || (order === 0 && high.inclusive);
+}
+
+/** Whether some value of `interval` is `value` or before it, by its start. */
+function startsBefore<T>({ low }: Interval<T>, value: T, compare: (x: T, y: T) => number): boolean {
+  if (low === null) return true;
+  const order = compare(low.value, value);
+  return order < 0 || (order === 0 && low.inclusive);
+}
+
 /** Whether `[min, max]` (the non-null values' bounds, in the domain's order) meets an interval. */
 function rangeMeets(compiled: CompiledPredicate, min: StatValue, max: StatValue): boolean {
   switch (compiled.domain) {
@@ -575,7 +630,8 @@ function rangeMeets(compiled: CompiledPredicate, min: StatValue, max: StatValue)
       const low = toBig(min);
       const high = toBig(max);
       if (low === null || high === null) return true; // not in the expected form
-      return compiled.ints.some(([a, b]) => (a === null || a <= high) && (b === null || b >= low));
+      const found = compiled.ints[firstReaching(compiled.ints, low)];
+      return found !== undefined && (found[0] === null || found[0] <= high);
     }
     case "float": {
       if (typeof min !== "number" || typeof max !== "number") return true;
@@ -583,32 +639,16 @@ function rangeMeets(compiled: CompiledPredicate, min: StatValue, max: StatValue)
       if (compiled.specials.nan && max !== max) return true;
       const top = max !== max ? Number.POSITIVE_INFINITY : max;
       if (min !== min) return false; // every value is NaN, and NaN does not match (above)
-      return compiled.floats.some(
-        ({ low, high }) =>
-          (low === null ||
-            (low.inclusive
-              ? compareFloat(low.value, top) <= 0
-              : compareFloat(low.value, top) < 0)) &&
-          (high === null ||
-            (high.inclusive
-              ? compareFloat(high.value, min) >= 0
-              : compareFloat(high.value, min) > 0)),
-      );
+      const { floats } = compiled;
+      const found = floats[firstOf(floats.length, (k) => endsAfter(floats[k], min, compareFloat))];
+      return found !== undefined && startsBefore(found, top, compareFloat);
     }
     case "bytes": {
       if (!(min instanceof Uint8Array) || !(max instanceof Uint8Array)) return true;
       // `min` ≤ every value and `max` ≥ every value (truncated bounds are conservative).
-      return compiled.bytes.some(
-        ({ low, high }) =>
-          (low === null ||
-            (low.inclusive
-              ? bytesCompare(low.value, max) <= 0
-              : bytesCompare(low.value, max) < 0)) &&
-          (high === null ||
-            (high.inclusive
-              ? bytesCompare(high.value, min) >= 0
-              : bytesCompare(high.value, min) > 0)),
-      );
+      const { bytes } = compiled;
+      const found = bytes[firstOf(bytes.length, (k) => endsAfter(bytes[k], min, bytesCompare))];
+      return found !== undefined && startsBefore(found, max, bytesCompare);
     }
   }
 }

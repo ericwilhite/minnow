@@ -25,11 +25,15 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
           ),
           { minLength: 40, maxLength: 180 },
         ),
-        async (cells) => {
+        // How often there is room for more leaves in memory.
+        fc.constantFrom(0, 1, 2, Infinity),
+        async (cells, rooms) => {
           reach.beginHistory();
           const spill = new MemorySpillService();
           let charged = 0,
-            peak = 0;
+            peak = 0,
+            granted = 0,
+            held = 0;
           const tracker = new ModifyTargetSet(
             {
               allocate: (n) => {
@@ -45,6 +49,12 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
             spill,
             1,
             new AbortController().signal,
+            (bytes) => {
+              if (granted === rooms) return null;
+              granted++;
+              held += bytes;
+              return { close: () => (held -= bytes) };
+            },
           );
           const seen = new Set<string>();
           const rows = [
@@ -61,7 +71,13 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
               expect(await tracker.testAndSet(table, row)).toBe(seen.has(key));
               seen.add(key);
             }
-            expect(spill.bytesInUse).toBeGreaterThan(0);
+            if (rooms === Infinity) {
+              expect(spill.bytesInUse).toBe(0);
+              reach.reach("all in memory");
+            } else {
+              expect(spill.bytesInUse).toBeGreaterThan(0);
+              if (rooms > 0) reach.reach("evicted from more leaves");
+            }
             expect(peak).toBe(MODIFY_TARGET_SET_BYTES);
             reach.reach("evicted leaf");
             reach.reach("repeated target");
@@ -72,11 +88,12 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
             await tracker.close();
           }
           expect(charged).toBe(0);
+          expect(held).toBe(0);
           expect(spill.bytesInUse).toBe(0);
           reach.reach("complete cleanup");
         },
       ),
-      { seed, numRuns: 12 },
+      { seed, numRuns: 24 },
     );
     reach.assertReached();
   },

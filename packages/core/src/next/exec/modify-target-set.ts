@@ -1,55 +1,89 @@
-/** Statement repeat tracking: eight charged bitmap leaves and a fixed-depth spilled radix directory.
+/** Statement repeat tracking: charged bitmap leaves in memory, eight at least and more while there
+ * is room, over a fixed-depth spilled radix directory.
  * Keys are (table ID, native row ID), so rekeys retain identity and tables never alias.
- * No resident directory or file is created per target, segment or parent event. */
+ * No spilled directory or file is created until a leaf has to leave memory. */
 import type { SpillFile, SpillPageRef, SpillService } from "../spill/contract.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { ExpressionMemoryError } from "./kernels/vectors.js";
+import type { MaybePromise } from "../access/key-index.js";
+import type { MemoryGovernor } from "../memory/governor.js";
 
 const LEVELS = 25,
   NODE_BYTES = 264,
   LEAF_BYTES = 128,
-  CACHE_LEAVES = 8;
+  LEAF_ROWS = LEAF_BYTES * 8,
+  CACHE_LEAVES = 8,
+  /** A leaf past the first eight, with its objects and its place in the index. */
+  EXTRA_LEAF_BYTES = LEAF_BYTES + 384;
 export const MODIFY_TARGET_SET_BYTES = 16384;
 const MAGIC = 0x4d544152;
 interface Leaf {
   table: number;
   block: number;
   dirty: boolean;
-  age: number;
-  bits: Uint8Array;
+  /** Read or written since the hand last passed it. */
+  recent: boolean;
+  readonly bits: Uint8Array;
 }
+/** Optional memory, held until it is closed. */
+interface Room {
+  close(): void;
+}
+
+/** Room for a statement's set: up to a sixteenth of the cap, of what is free at that moment. */
+export function targetSetRoom(governor: MemoryGovernor, queryId: number) {
+  return (bytes: number): Room | null =>
+    bytes > governor.capBytes / 32
+      ? null
+      : governor.tryAdmit({
+          label: `query#${String(queryId)}/repeat-tracker`,
+          minimumBytes: bytes,
+          spillable: false,
+        });
+}
+
+function newLeaf(): Leaf {
+  return { table: -1, block: -1, dirty: false, recent: false, bits: new Uint8Array(LEAF_BYTES) };
+}
+
 export class ModifyTargetSet {
   #path: Uint8Array | null;
   readonly #leaves: Leaf[] = [];
+  /** The leaves in use, by table and block. */
+  readonly #index = new Map<number, Map<number, Leaf>>();
+  /** The leaves `[0, #used)` are in use. */
+  #used = 0;
+  /** The next leaf to look at when one has to leave memory. */
+  #hand = 0;
+  readonly #rooms: Room[] = [];
+  #more: ((bytes: number) => Room | null) | null;
   #root: SpillPageRef | null = null;
   #file: SpillFile | null = null;
   #opening: Promise<SpillFile> | null = null;
   #pending: Promise<boolean> | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
-  #clock = 0;
   constructor(
     readonly charge: ByteCharge,
     readonly spill: SpillService,
     readonly queryId: number,
     readonly signal: AbortSignal,
+    /** Admits memory for more leaves, or returns null: some then go to the spill file. */
+    more: ((bytes: number) => Room | null) | null = null,
   ) {
     if (!charge.allocate(MODIFY_TARGET_SET_BYTES))
       throw new ExpressionMemoryError(MODIFY_TARGET_SET_BYTES);
     this.#path = new Uint8Array(LEVELS * NODE_BYTES);
-    for (let k = 0; k < CACHE_LEAVES; k++)
-      this.#leaves.push({
-        table: -1,
-        block: -1,
-        dirty: false,
-        age: 0,
-        bits: new Uint8Array(LEAF_BYTES),
-      });
+    this.#more = more;
+    for (let k = 0; k < CACHE_LEAVES; k++) this.#leaves.push(newLeaf());
   }
-  testAndSet(table: number, row: number): Promise<boolean> {
+  /** Whether the row was marked before; it is now. */
+  testAndSet(table: number, row: number): MaybePromise<boolean> {
     if (this.#closed) return Promise.reject(new TypeError("Repeat tracker is closed"));
     if (this.#pending) throw new TypeError("Concurrent repeat-tracker operation");
+    const leaf = this.#index.get(table)?.get(Math.floor(row / LEAF_ROWS));
+    if (leaf !== undefined && !this.signal.aborted) return this.#set(leaf, row);
     const work = this.#mark(table, row);
     this.#pending = work;
     void work
@@ -135,24 +169,54 @@ export class ModifyTargetSet {
     this.#check();
     if (!Number.isSafeInteger(table) || table < 0 || !Number.isSafeInteger(row) || row < 0)
       throw new RangeError("Repeat identity must be a nonnegative safe integer");
-    const block = Math.floor(row / (LEAF_BYTES * 8));
-    let leaf = this.#leaves.find((l) => l.table === table && l.block === block);
-    if (!leaf) {
-      leaf = this.#leaves.reduce((a, b) => (a.age <= b.age ? a : b));
-      await this.#flush(leaf);
-      const ref = await this.#walk(table, block);
-      if (ref) {
-        if (ref.length !== LEAF_BYTES || !this.#file)
-          throw new SpillCorruptionError("Invalid repeat bitmap page");
-        await this.#file.readInto(ref, leaf.bits);
-        this.#check();
-      } else leaf.bits.fill(0);
-      leaf.table = table;
-      leaf.block = block;
-      leaf.dirty = false;
+    const block = Math.floor(row / LEAF_ROWS);
+    const leaf = await this.#freeLeaf();
+    const ref = this.#root === null ? null : await this.#walk(table, block);
+    if (ref) {
+      if (ref.length !== LEAF_BYTES || !this.#file)
+        throw new SpillCorruptionError("Invalid repeat bitmap page");
+      await this.#file.readInto(ref, leaf.bits);
+      this.#check();
+    } else leaf.bits.fill(0);
+    leaf.table = table;
+    leaf.block = block;
+    leaf.dirty = false;
+    let blocks = this.#index.get(table);
+    if (blocks === undefined) this.#index.set(table, (blocks = new Map<number, Leaf>()));
+    blocks.set(block, leaf);
+    return this.#set(leaf, row);
+  }
+  /** A leaf that holds no block: an unused or a new one, else one whose block goes to the file. */
+  async #freeLeaf(): Promise<Leaf> {
+    if (this.#used === this.#leaves.length) {
+      const room = this.#more?.(this.#used * EXTRA_LEAF_BYTES) ?? null;
+      if (room === null) this.#more = null;
+      else {
+        this.#rooms.push(room);
+        for (let k = this.#used; k > 0; k--) this.#leaves.push(newLeaf());
+      }
     }
-    leaf.age = ++this.#clock;
-    const bit = row % (LEAF_BYTES * 8),
+    const unused = this.#leaves[this.#used];
+    if (unused !== undefined) {
+      this.#used++;
+      return unused;
+    }
+    for (;;) {
+      const leaf = this.#leaves[this.#hand];
+      if (leaf === undefined) throw new TypeError("Repeat tracker is closed");
+      this.#hand = (this.#hand + 1) % this.#leaves.length;
+      if (leaf.recent) {
+        leaf.recent = false;
+        continue;
+      }
+      await this.#flush(leaf);
+      this.#index.get(leaf.table)?.delete(leaf.block);
+      return leaf;
+    }
+  }
+  #set(leaf: Leaf, row: number): boolean {
+    leaf.recent = true;
+    const bit = row % LEAF_ROWS,
       at = bit >>> 3,
       mask = 1 << (bit & 7),
       previous = leaf.bits[at] ?? 0;
@@ -169,6 +233,8 @@ export class ModifyTargetSet {
       this.#root = null;
       this.#path = null;
       this.#leaves.length = 0;
+      this.#index.clear();
+      for (const room of this.#rooms.splice(0)) room.close();
       this.charge.free(MODIFY_TARGET_SET_BYTES);
     };
     if (!this.#pending && !this.#opening) {

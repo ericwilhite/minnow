@@ -76,6 +76,9 @@ const codecOps: Record<Codec, readonly Op[]> = {
 };
 for (const codec of CODECS) for (const op of codecOps[codec]) reachStates.push(`${codec}:${op}`);
 for (const op of OPS) reachStates.push(`pruned:${op}`, `kept:${op}`);
+for (const family of Object.keys(TYPES))
+  if (family !== "interval" && family !== "mixed" && family !== "bool")
+    reachStates.push(`long list, ${family}: found`, `long list, ${family}: not found`);
 for (const codec of CODECS)
   if (codec !== "allNull") reachStates.push(`sparse:${codec}`, `dense:${codec}`);
 const reach = createReach("next-predicate-pushdown", reachStates);
@@ -479,7 +482,14 @@ const scenario = fc
           )
         : base.op === "in"
           ? fc
-              .array(constant, { maxLength: 6 })
+              .oneof(
+                fc.array(constant, { maxLength: 6 }),
+                // Long lists are searched (select.ts, hash/byte-set.ts), with values listed twice.
+                fc.array(constant, { minLength: 7, maxLength: 60 }).map(([gone, ...list]) => {
+                  const listed = list.filter((value) => !Object.is(value, gone));
+                  return [...listed, ...listed.slice(0, 3)];
+                }),
+              )
               .map((list) => ({ op: "in" as const, values: list }))
           : base.op === "between"
             ? fc
@@ -559,6 +569,11 @@ describe.each(SEEDS)("predicate pushdown matches decode-then-filter (seed %i)", 
           reach.beginHistory();
           const op = predicate.op;
           const keptSet = new Set(kept);
+          if (predicate.op === "in" && predicate.values.length > 6 && family !== "bool") {
+            if (expected.length > 0) reach.reach(`long list, ${family}: found`);
+            if (values.some((value, row) => value !== null && !expected.includes(row)))
+              reach.reach(`long list, ${family}: not found`);
+          }
           reader.directory.pages.forEach((entry, page) => {
             const codec = codecOf(space, chunk, entry.offset);
             reach.reach(`${codec}:${op}`);
@@ -602,6 +617,40 @@ describe("predicate pushdown: fixed cases", () => {
       ).toEqual(rows);
     }
     reader.close();
+  });
+
+  it("uses one list for chunks whose decimals have different scales", async () => {
+    // Each chunk of a column keeps its own scale; the scan passes one predicate to all of them.
+    const predicate: ColumnPredicate = {
+      op: "in",
+      values: [
+        { coefficient: 15n, scale: 1 },
+        { coefficient: 300n, scale: 2 },
+      ],
+    };
+    for (const [scale, coefficients, rows] of [
+      [2, [150n, 15n, 300n], [0, 2]],
+      [1, [15n, 150n, 30n], [0, 2]],
+      [2, [30n, 300n, 150n], [1, 2]],
+      [0, [15n, 1n, 3n], [2]],
+    ] as const) {
+      const { space, group } = await writeGroup([
+        {
+          type: { kind: "decimal", precision: 18, scale },
+          values: coefficients.map((coefficient) => ({ coefficient, special: 0 as const })),
+          vector: { scale },
+        },
+      ]);
+      const reader = await ChunkReader.open(space, defined(group.columns[0]), {
+        budget: UNLIMITED,
+      });
+      const compiled = defined(reader.compilePredicate(predicate) ?? undefined);
+      await reader.load(reader.pagesMatching(compiled));
+      const out = new Uint16Array(3);
+      const count = reader.select(compiled, 0, 3, out);
+      expect(Array.from(out.subarray(0, count)), `scale ${String(scale)}`).toEqual(rows);
+      reader.close();
+    }
   });
 
   it("prefers a dense decode from DENSE_SELECTION of a span (the measured crossover)", () => {

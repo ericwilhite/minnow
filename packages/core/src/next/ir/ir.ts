@@ -331,6 +331,11 @@ export type Rel =
        */
       readonly nullArrayReadsAll?: true;
       readonly columns: readonly number[];
+      /**
+       * Key columns that are not output, but that the scan reads which execution may run instead
+       * of a lookup of many keys. Memory is reserved for them.
+       */
+      readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;
     })

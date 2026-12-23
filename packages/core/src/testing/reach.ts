@@ -9178,6 +9178,8 @@ export const MODIFY_TARGET_SET_REACH = [
   "wide row identity",
   "fixed charged envelope",
   "complete cleanup",
+  "all in memory",
+  "evicted from more leaves",
 ] as const;
 
 /** Large shared-scope inputs and native repeat policy; b5c7 includes20k target witness. */
@@ -15124,6 +15126,7 @@ export const QUERY_INDEX_COERCION_REACH = [
 /** A large unordered IN input deduplicates online without an unbounded locator set. */
 export const QUERY_INDEX_SEEN_REACH = [
   "sparse locator blocks",
+  "bitmap in free memory",
   "bitmap spill",
   "one file",
   "NULL and repeated keys",
@@ -16781,3 +16784,21 @@ export const STRUCTURAL_EQUALITY_REACH = [
   ),
   "refused 42883",
 ] as const;
+
+/** Lookups of many keys in an index (next/testing/in-list-pglite.test.ts). */
+export const IN_KEYS_REACH = [
+  ...["rows", "count", "limit", "update"].map((shape) => `${shape}: a key twice`),
+  ...["rows", "count", "limit"].flatMap((shape) =>
+    ["id", "v", "w"].map((column) => `${shape} of ${column}: from the index`),
+  ),
+  ...["rows", "count", "limit"].map((shape) => `${shape}: rows of keys gathered`),
+] as const;
+
+/** `IN` lists against PostgreSQL (next/testing/in-list-pglite.test.ts), by the list's length. */
+export const IN_LIST_REACH = ["short", "long"].flatMap((length) =>
+  [
+    ...["where", "output", "or", "values", "parameters"],
+    ...["i", "b", "f", "d", "w", "s", "u", "a", "t"],
+    ...["NULL listed", "NOT IN", "some rows"],
+  ].map((state) => `${length}: ${state}`),
+);

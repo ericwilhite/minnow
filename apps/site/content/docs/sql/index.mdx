@@ -35,7 +35,7 @@ const result = await db.query(
 );
 ```
 
-- Parameters are 1-indexed (`$1`, `$2`, …) and can be reused multiple times in the same query.
+- Parameters are 1-indexed (`$1`, `$2`, …) and can be reused multiple times in the same query. One statement can have up to 65,535, as in PostgreSQL.
 - Accepted parameter values (`Param`): `null`, `boolean`, `number`, `bigint`, `string`, `Date` (converted to UTC microsecond timestamp), `Uint8Array`, and nested arrays of these values.
 - Use `= ANY($1)` to match against an array parameter cleanly.
 

@@ -1,4 +1,8 @@
-/** Online query dedup keeps a fixed charged bitmap cache and spills sparse locators. */
+/**
+ * A lookup of many keys returns the row of a repeated key once. All the rows at once are sorted
+ * for that; a reader that may stop early (LIMIT) takes them in batches, and the bitmap of the rows
+ * it had grows in free memory, or else keeps a fixed charged cache and spills.
+ */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -29,6 +33,7 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
             armed = false;
           const controller = new AbortController();
           const create = core.spill.create.bind(core.spill);
+          const spies: Array<{ mockRestore(): void }> = [];
           const spy = vi.spyOn(core.spill, "create").mockImplementation(async (id) => {
             const file = await create(id);
             created++;
@@ -86,7 +91,8 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
             reach.reach("sparse locator blocks");
             created = 0;
             appended = 0;
-            const ids = Array.from({ length: n + 8 }, (_, i) => (i % 7 === 0 ? null : 1 + (i % n)));
+            // Past 500 keys a page of a few rows is looked up rather than scanned for.
+            const ids = Array.from({ length: 600 }, (_, i) => (i % 7 === 0 ? null : 1 + (i % n)));
             if (reverse) ids.reverse();
             const sql = `SELECT id,v FROM qseen WHERE id IN(${ids.map((_, i) => `$${String(i + 1)}`).join(",")})`;
             const lowered = core.lowerer.lower(sql, core.context());
@@ -99,9 +105,32 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
                   Number((a as Record<string, unknown>).id) -
                   Number((b as Record<string, unknown>).id),
               );
-            const result = await core.execute(sql, ids, AbortSignal.timeout(30000));
-            if (!("batches" in result)) throw Error("rows");
-            expect(bag(oracleRows(result))).toEqual(bag((await pg.query(sql, ids)).rows));
+            const run = async (text: string) => {
+              const result = await core.execute(text, ids, AbortSignal.timeout(30000));
+              if (!("batches" in result)) throw Error("rows");
+              return bag(oracleRows(result));
+            };
+            const all = bag((await pg.query(sql, ids)).rows);
+            expect(await run(sql)).toEqual(all);
+            // PostgreSQL may return any 16 of the rows, none of them twice.
+            const page = `${sql} LIMIT 16`;
+            const expectPage = (rows: readonly unknown[]) => {
+              expect(rows).toHaveLength(16);
+              expect(new Set(rows.map((row) => (row as { id: number }).id)).size).toBe(16);
+              expect(all).toEqual(expect.arrayContaining([...rows]));
+            };
+            expectPage(await run(page));
+            expect(created, "free memory holds the bitmap").toBe(0);
+            reach.reach("bitmap in free memory");
+            // Others hold the memory: the bitmap has only what the plan reserved.
+            const admit = governor.tryAdmit.bind(governor);
+            const refuse = vi
+              .spyOn(governor, "tryAdmit")
+              .mockImplementation((options) =>
+                options.label.endsWith("/repeat-tracker") ? null : admit(options),
+              );
+            spies.push(refuse);
+            expectPage(await run(page));
             expect(created, "bitmap overflow must spill").toBe(1);
             expect(appended).toBeGreaterThan(0);
             expect(files).toBe(0);
@@ -113,7 +142,7 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
             reach.reach(reverse ? "reverse keys" : "forward keys");
             armed = true;
             created = 0;
-            await expect(core.execute(sql, ids, controller.signal)).rejects.toBeInstanceOf(
+            await expect(core.execute(page, ids, controller.signal)).rejects.toBeInstanceOf(
               QueryCancelledError,
             );
             expect(controller.signal.aborted).toBe(true);
@@ -129,6 +158,7 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
             reach.reach("read after cancel");
           } finally {
             spy.mockRestore();
+            for (const other of spies) other.mockRestore();
             await core.close();
             expect(files).toBe(0);
             expect(governor.usedBytes).toBe(0);

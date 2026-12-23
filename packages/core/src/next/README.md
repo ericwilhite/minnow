@@ -191,6 +191,10 @@ histories beside PGlite) and `write/key-sort.test.ts` / `write/key-delta-batch.t
   in rows of a scan and gives up when the scan is cheaper. It takes memory only if some is free. Not
   covered: rows an index lacks (a NULL in one of its columns) that sort first, orders over a join,
   conditions on JSON or full text, `WITH TIES`, volatile statements, and row locks.
+- **A long list of constants costs one lookup per value** (`IN (…)`, also written as ORs of one
+  column). A list compiles once per scan into sorted intervals (`page/predicate.ts`); pages find a
+  value by binary search, or in a hash set of the bytes (`hash/byte-set.ts`), and so does the kernel
+  for rows in memory (`InLookup`, `exec/kernels/logic.ts`).
 - **An index read leaves out the columns only its own condition used** (`lower/narrow-reads.ts`). When
   none is left, as in `count(*) WHERE chat = 7`, the entries are counted and no row is read: by the
   point count (`exec/fast-point.ts`), which holds one cursor for as long as it takes, or as rows of no
@@ -2369,8 +2373,15 @@ Native `keyLookup` and `indexRange` inputs execute without a diagnostic option, 
 roots and beneath filters, projections, joins, sorts, LIMIT and modification inputs.
 The whole query funds separate cursor/key and selected-row fetch workspaces before either
 opens. IN lists materialize one key at a time: up to sixteen complete query keys use bounded
-encoded-key duplicate checks; larger complete query lists use a charged bitmap with one
-spill file. Partial probes and multi-key modifications sort and deduplicate locators with spill,
+encoded-key duplicate checks; larger complete query lists mark the rows they read in a charged
+bitmap, which grows in memory while there is room (up to a sixteenth of the cap) and then uses one
+spill file (`exec/modify-target-set.ts`). The rows of many keys gather into batches, so each page is
+decoded once. The planner has no count of distinct values, so execution decides between the index and
+a scan (`readKeys` in `exec/index-access.ts`), for `IN` and `= ANY(array)` alike: a list longer than
+one key per 1,800 rows is scanned for at once; otherwise, when the first batch of 2,048 rows says
+that the keys name more than one row in 100, that batch is dropped and one scan tests the keys. A
+scan reads the key column, which the lookup itself may not output: its plan says so (`scanOnly`).
+Partial probes and multi-key modifications sort and deduplicate locators with spill,
 retaining physical target order for writes. Serial join, aggregation and binary EXCEPT inputs reuse
 one prepaid cursor workspace after the preceding cursor has closed and repaid its loan; recursive,
 buffering-window and volatile plans retain independent workspaces. An aggregation phase never reads

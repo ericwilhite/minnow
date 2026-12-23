@@ -17,6 +17,7 @@
  */
 import type { PageEntry } from "../format/manifest.js";
 import { PageEncoding as IMPORTED_PageEncoding } from "../format/manifest.js";
+import { ByteSet } from "../hash/byte-set.js";
 import type { FlatVector } from "../vector/vector.js";
 import {
   checkDictionaryCodes,
@@ -31,7 +32,7 @@ import {
 } from "./decode.js";
 import { compareBytes } from "../vector/varlen.js";
 import { ValueTag as IMPORTED_ValueTag } from "./format.js";
-import { compareFloat, type CompiledPredicate } from "./predicate.js";
+import { type CompiledPredicate, firstReaching } from "./predicate.js";
 
 const PageEncoding = IMPORTED_PageEncoding;
 const ValueTag = IMPORTED_ValueTag;
@@ -90,8 +91,12 @@ function numberRanges(
 ): NumberRanges {
   const lows: number[] = [];
   const highs: number[] = [];
-  for (const [low, high] of compiled.ints) {
+  const { ints } = compiled;
+  // Of a long list, only what lies between `min` and `max`: the intervals ascend.
+  for (let k = firstReaching(ints, offset + min); k < ints.length; k++) {
+    const [low, high] = ints[k] ?? [null, null];
     const a = low === null ? min : low - offset;
+    if (a > max) break;
     const b = high === null ? max : high - offset;
     const from = a < min ? min : a;
     const to = b > max ? max : b;
@@ -153,18 +158,20 @@ function cachedWordRanges(compiled: CompiledPredicate): WordRanges {
   return cached;
 }
 
+/** Whether the value is in one of the ranges, which ascend: only the last to start at or before it. */
 function inWordRanges(high: number, low: number, ranges: WordRanges): boolean {
   const words = ranges.words;
-  for (let k = 0; k < ranges.count; k++) {
-    const aHigh = words[k * 4] ?? 0;
-    const aLow = words[k * 4 + 1] ?? 0;
-    const bHigh = words[k * 4 + 2] ?? 0;
-    const bLow = words[k * 4 + 3] ?? 0;
-    const atLeast = high > aHigh || (high === aHigh && low >= aLow);
-    const atMost = high < bHigh || (high === bHigh && low <= bLow);
-    if (atLeast && atMost) return true;
+  let from = 0;
+  let to = ranges.count;
+  while (from < to) {
+    const middle = (from + to) >>> 1;
+    const aHigh = words[middle * 4] ?? 0;
+    if (high > aHigh || (high === aHigh && low >= (words[middle * 4 + 1] ?? 0))) from = middle + 1;
+    else to = middle;
   }
-  return false;
+  if (from === 0) return false;
+  const bHigh = words[from * 4 - 2] ?? 0;
+  return high < bHigh || (high === bHigh && low <= (words[from * 4 - 1] ?? 0));
 }
 
 /**
@@ -211,31 +218,49 @@ function compareLimbs(limbs: Uint32Array, row: number, bounds: Float64Array, at:
   return 0;
 }
 
+/** As `inWordRanges`. */
 function inLimbRanges(limbs: Uint32Array, row: number, ranges: LimbRanges): boolean {
   const bounds = ranges.limbs;
-  for (let k = 0; k < ranges.count; k++)
-    if (
-      compareLimbs(limbs, row, bounds, k * 8) >= 0 &&
-      compareLimbs(limbs, row, bounds, k * 8 + 4) <= 0
-    )
-      return true;
-  return false;
+  let from = 0;
+  let to = ranges.count;
+  while (from < to) {
+    const middle = (from + to) >>> 1;
+    if (compareLimbs(limbs, row, bounds, middle * 8) >= 0) from = middle + 1;
+    else to = middle;
+  }
+  return from > 0 && compareLimbs(limbs, row, bounds, from * 8 - 4) <= 0;
 }
 
 function floatMatches(value: number, compiled: CompiledPredicate): boolean {
   if (value !== value) return compiled.specials.nan;
-  for (const { low, high } of compiled.floats) {
-    if (low !== null) {
-      const order = compareFloat(value, low.value);
-      if (order < 0 || (order === 0 && !low.inclusive)) continue;
-    }
-    if (high !== null) {
-      const order = compareFloat(value, high.value);
-      if (order > 0 || (order === 0 && !high.inclusive)) continue;
-    }
-    return true;
+  const { floats } = compiled;
+  let from = 0;
+  let to = floats.length;
+  while (from < to) {
+    const middle = (from + to) >>> 1;
+    const low = floats[middle]?.low;
+    if (low == null || value > low.value || (value === low.value && low.inclusive))
+      from = middle + 1;
+    else to = middle;
   }
-  return false;
+  if (from === 0) return false;
+  const high = floats[from - 1]?.high;
+  return high == null || value < high.value || (value === high.value && high.inclusive);
+}
+
+/** The values a predicate lists, or null when it is not a list of more than a few. */
+const listedBytes = new WeakMap<CompiledPredicate, ByteSet | null>();
+function byteList(compiled: CompiledPredicate): ByteSet | null {
+  if (compiled.bytes.length <= 2) return null;
+  let list = listedBytes.get(compiled);
+  if (list === undefined) {
+    const values: Uint8Array[] = [];
+    for (const { low, high } of compiled.bytes)
+      if (low !== null && low.value === high?.value) values.push(low.value);
+    list = values.length === compiled.bytes.length ? new ByteSet(values) : null;
+    listedBytes.set(compiled, list);
+  }
+  return list;
 }
 
 function bytesMatch(
@@ -297,11 +322,16 @@ export function dictionaryMatches(
   compiled: CompiledPredicate,
 ): Uint32Array {
   const bits = new Uint32Array((dictionary.size + 31) >>> 5);
+  const list = byteList(compiled);
   for (let code = 0; code < dictionary.size; code++) {
     const offsets = dictionary.offsets;
     const start = offsets === null ? code * 16 : (offsets[code] ?? 0);
     const end = offsets === null ? start + 16 : (offsets[code + 1] ?? 0);
-    if (bytesMatch(dictionary.bytes, start, end, compiled))
+    if (
+      list === null
+        ? bytesMatch(dictionary.bytes, start, end, compiled)
+        : list.has(dictionary.bytes, start, end)
+    )
       bits[code >>> 5] = (bits[code >>> 5] ?? 0) | (1 << (code & 31));
   }
   return bits;
@@ -387,7 +417,10 @@ export function selectPage(
       if (view.tag === ValueTag.fixed16) {
         const bytes = view.bytes;
         const base = view.start;
-        each((row) => bytesMatch(bytes, base + row * 16, base + row * 16 + 16, compiled));
+        const list = byteList(compiled);
+        if (list === null)
+          each((row) => bytesMatch(bytes, base + row * 16, base + row * 16 + 16, compiled));
+        else each((row) => list.has(bytes, base + row * 16, base + row * 16 + 16));
         return count;
       }
       return varlenPage(context, rows, from, to, out, at);
@@ -914,6 +947,7 @@ function varlenPage(
   let longest = 0;
   for (const { low, high } of compiled.bytes)
     longest = Math.max(longest, low?.value.length ?? 0, high?.value.length ?? 0);
+  const list = byteList(compiled);
   let count = 0;
   for (let k = from; k < to; k++) {
     const row = rows === null ? k : (rows[k] ?? 0) - first;
@@ -926,7 +960,11 @@ function varlenPage(
         if (parts === null) throw new ValueNotLoadedError();
         match = partsMatch(parts, compiled);
       }
-    } else match = bytesMatch(data, offsets[row] ?? 0, offsets[row + 1] ?? 0, compiled);
+    } else {
+      const start = offsets[row] ?? 0;
+      const end = offsets[row + 1] ?? 0;
+      match = list === null ? bytesMatch(data, start, end, compiled) : list.has(data, start, end);
+    }
     if (match) out[at + count++] = first + row;
   }
   return count;

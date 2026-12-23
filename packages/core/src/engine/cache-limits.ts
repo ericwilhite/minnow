@@ -6,10 +6,11 @@ export const MAX_CACHEABLE_TEXT_CHARACTERS = 16 * 1024;
  * allocations and recursion independently of the execution budget. They are intentionally much
  * larger than ordinary application SQL while remaining small enough for deterministic refusal.
  */
-export const MAX_SQL_TEXT_CHARACTERS = 1024 * 1024;
-export const MAX_SQL_TOKENS = 16_384;
+export const MAX_SQL_TEXT_CHARACTERS = 16 * 1024 * 1024;
+export const MAX_SQL_TOKENS = 1_048_576;
 export const MAX_SQL_NESTING_DEPTH = 128;
-export const MAX_SQL_PARAMETERS = 4_096;
+/** PostgreSQL's own limit: its protocol counts parameters in 16 bits. */
+export const MAX_SQL_PARAMETERS = 65_535;
 
 /**
  * Scalar functions that create a new string must not allocate an attacker-selected result before

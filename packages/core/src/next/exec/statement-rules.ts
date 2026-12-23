@@ -2,8 +2,9 @@
 import { statementRuleReach } from "./statement-reach.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { SpillService } from "../spill/contract.js";
-import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modify-target-set.js";
 import type { TableRules } from "../access/modify.js";
+import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
@@ -34,7 +35,7 @@ export class StatementRules {
   #targets: ModifyTargetSet | null = null;
   #closing: Promise<void> | null = null;
   readonly targets = {
-    testAndSet: (tableId: number, rowId: number): Promise<boolean> => {
+    testAndSet: (tableId: number, rowId: number): MaybePromise<boolean> => {
       if (!this.#targets)
         throw new UnsupportedPlanError("repeat tracking requires its admitted scope");
       return this.#targets.testAndSet(tableId, rowId);
@@ -140,6 +141,7 @@ export class StatementRules {
     spill: SpillService,
     queryId: number,
     retry?: { readonly pool: Pool; readonly grant: Grant },
+    more?: ReturnType<typeof targetSetRoom>,
   ): void {
     if (this.#charge) throw new TypeError("Statement row rules already bound");
     this.#metadata = this.#tables.length === 0 ? 0 : 4096 + this.#tables.length * 1024;
@@ -162,7 +164,7 @@ export class StatementRules {
       },
     };
     try {
-      this.#targets = new ModifyTargetSet(counted, spill, queryId, signal);
+      this.#targets = new ModifyTargetSet(counted, spill, queryId, signal, more);
       for (const id of this.#tables) {
         const table = this.catalog.table(id);
         if (!table) throw new TypeError("Missing row-rule table");

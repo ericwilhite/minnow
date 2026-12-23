@@ -212,6 +212,13 @@ for the semver and stored-format compatibility policy.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
+- **Long `IN` lists (`@minnowdb/core`).** A list of thousands of values no longer slows a scan down:
+  4,000 text values over 100,000 rows took 9 seconds and now take well under 0.1. A list on an indexed
+  column uses the index when that is sooner and one scan when it is not, also on `TEXT` keys and with
+  `= ANY($1)`. With 20 keys and a million rows that is about 5 ms, down from 60–100 ms.
+- **Bigger statements (`@minnowdb/core`).** A statement can have 65,535 parameters, as in PostgreSQL
+  (it was 4,096), so the multi-row `INSERT`s that ORMs write fit. SQL text can be 16 MiB (it was 1 MiB)
+  with about a million tokens (it was 16,384).
 - **Counts by index (`@minnowdb/core`).** `count(*)` whose only condition is on an index, such as the
   unread messages of one chat, now counts index entries and reads no row. 2,500 matches take 0.6 ms
   instead of 2 ms.

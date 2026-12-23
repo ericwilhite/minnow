@@ -3711,7 +3711,7 @@ function bindBlock(block: CompiledQuery, values: readonly QueryParameter[]): voi
  * structuredClone for that value, so the copy is exact whatever arrives.
  */
 /** Hard AST node ceiling for `clonePlanTree` so nested CTE self-joins cannot blow up O(2^k). */
-const MAX_CLONED_AST_NODES = 100_000;
+const MAX_CLONED_AST_NODES = 1_000_000;
 
 interface CloneBudget {
   remaining: number;

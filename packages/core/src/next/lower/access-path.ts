@@ -54,12 +54,14 @@ export const INDEX_RANGE_MAX_FRACTION = 0.05;
  * Non-unique `= ANY(array)` lookups fetch rows randomly per matched locator, so they only beat
  * a vectorized columnar scan when one key matches a tiny fraction of the table.
  */
-export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.005;
+export const ARRAY_LOOKUP_MAX_KEY_FRACTION = 0.01;
 /**
  * Static probe-count ceiling relative to table rows for literal `= ANY(array)` plans
  * (~75 µs/probe vs ~0.04–0.09 µs/row lazy-column scan; parameterized arrays use the same runtime gate).
  */
 const ARRAY_LOOKUP_PROBE_ROWS_RATIO = 1800;
+/** A list of this many keys or fewer is always looked up. */
+const SMALL_KEY_LIST = 16;
 
 const DEFAULT_EQ_SEL = 0.005;
 /**
@@ -875,6 +877,11 @@ export function accessPath(
     }
     if (tuples === null) continue;
     const keys = dedupe(tuples);
+    if (keys.length > SMALL_KEY_LIST) {
+      builder.dependsOnStatistics();
+      // One scan reads this many rows sooner than the index finds them one by one.
+      if (!arrayLookupCostOk(keys.length, null, knownTableRows, true)) continue;
+    }
     const lookup: Rel = {
       op: "keyLookup",
       id: builder.id(),
@@ -1234,7 +1241,8 @@ export function accessPath(
       const uniqueFull = full && index.unique;
       const fraction = Math.min(1, singleKeyFraction * keys.length);
       if (
-        fraction > INDEX_RANGE_MAX_FRACTION ||
+        // Unknown: execution looks the first keys up, and scans when they name too many rows.
+        (hasKnownDistinct && fraction > INDEX_RANGE_MAX_FRACTION) ||
         !arrayLookupCostOk(
           keys.length,
           hasKnownDistinct ? singleKeyFraction : null,
