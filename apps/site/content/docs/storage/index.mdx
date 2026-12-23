@@ -119,5 +119,6 @@ await db.compact({ tableName: "events" });
 `db.compact()` preserves MVCC isolation for concurrent readers and survives crashes or reopen cleanly. Note:
 
 - Rewriting a pass allocates replacement row-group extents (and replacement index runs on indexed tables) before retiring the old ones, reclaiming between passes. After many small scattered deletes, the new groups may not fit into the freed gaps, so the file can be larger after the first `db.compact()` than before it. That extra free space is reused by later writes. Calling `db.compact()` again with no writes in between rewrites nothing.
+- It never waits for a reader's memory. When open cursors or live queries leave too little, it fails with `MemoryAdmissionError` (SQLSTATE `53200`) and changes no rows: read or close them, then call it again.
 - Do not await `db.compact()` inside an open write transaction on the same client — like `db.migrate()` and `db.reindex()`, it waits for the writer slot.
 - **1.0 limit (FTS tables & journals):** tables with full-text search indexes reclaim 100%-deleted row groups only (sparse partial-delete row-group rewrites do not run on FTS tables in either background compaction or `db.compact()`), and retain their FTS checkpoint journal history; `db.compact()` moves full-text index data toward the start of the file only when there is one free gap large enough for it.

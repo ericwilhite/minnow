@@ -85,13 +85,13 @@ export async function productionOwner(memoryLimitBytes?: number) {
 }
 
 /**
- * Parks every byte an admission can take, as cursors waiting for their caller would: how much real
- * cursors hold changes with the engine's sizing. Each step also asks for idle credit and caches
- * that others give back. Returns the release.
+ * Parks every byte an admission can take, as cursors waiting for their caller would, down to steps
+ * of `least`: how much real cursors hold changes with the engine's sizing. Each step also asks for
+ * idle credit and caches that others give back. Returns the release.
  */
-export async function parkRest(governor: Governor): Promise<() => void> {
+export async function parkRest(governor: Governor, least = 64 << 10): Promise<() => void> {
   const releases: Array<() => void> = [];
-  for (let bytes = 128 * MiB; bytes >= 64 << 10;) {
+  for (let bytes = 128 * MiB; bytes >= least;) {
     try {
       const grant = await governor.admit({
         label: "parked result",

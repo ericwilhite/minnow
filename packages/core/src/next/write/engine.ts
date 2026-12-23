@@ -409,6 +409,16 @@ export const LOG_RECYCLE_BYTES = 8 * 1024 * 1024;
  */
 export const IDLE_GARBAGE_BYTES = 16 * 1024 * 1024;
 
+/** A row group with an extent past a tail relocation's cutoff. */
+interface TailGroup {
+  readonly tableId: number;
+  readonly at: number;
+  readonly group: GroupRef;
+  readonly maxEnd: number;
+  readonly maxExtent: number;
+  readonly storedBytes: number;
+}
+
 /** Index run pieces `compact()` merges at once, unless two sorted runs have more between them. */
 const COMPACT_MERGE_PIECES = 16;
 /** The write path's working memory admitted at open (scan buffer, key batches, metadata). */
@@ -11933,7 +11943,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return out;
   }
 
-  /** Publishes one reclaim root (if space has waitingBytes) and settles background reclaim. */
+  /**
+   * Publishes one reclaim root (if space has waitingBytes) and settles background reclaim. The
+   * caller of `compact()` awaits it, so memory a reader waiting for its caller keeps refuses it.
+   */
   async #reclaimWaitingOnce(signal?: AbortSignal): Promise<void> {
     if (this.#space.stats.waitingBytes > 0 && !this.#closed && this.failure === null) {
       await this.#metadataAsync(
@@ -11943,6 +11956,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             () => !this.#closed && this.#space.stats.waitingBytes > 0,
           ),
         signal,
+        true,
       );
     }
     if (this.#space.settled !== undefined && !this.#closed && this.failure === null) {
@@ -12661,53 +12675,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // 2. Relocate tail-resident row groups one writer at a time (highest tail offset first).
     //    Each group uses its own writer so a group that cannot land strictly lower aborts cleanly
     //    without ever leaving unreachable extents in a published extent list.
-    const tailCandidates: Array<{
-      readonly tableId: number;
-      readonly at: number;
-      readonly group: GroupRef;
-      readonly maxEnd: number;
-      readonly maxExtent: number;
-      readonly storedBytes: number;
-    }> = [];
-    for (const tableId of targetTableIds) {
-      this.#check();
-      signal?.throwIfAborted();
-      const state = this.#tables.get(tableId);
-      const def = this.#catalog.table(tableId);
-      if (
-        state === undefined ||
-        def === undefined ||
-        state.root === null ||
-        state.pendingTruncate !== null ||
-        state.stagings.size > 0
-      )
-        continue;
-      const before = state.view.groups;
-      before.retain();
-      try {
-        for (let at = 0; at < before.count; at++) {
-          this.#check();
-          signal?.throwIfAborted();
-          const group = before.get(at);
-          const held = await this.#metadata.groupRoot(group.root, this.#metadataBudget);
-          let maxEnd: number;
-          let maxExtent: number;
-          let storedBytes: number;
-          try {
-            maxEnd = groupMaxExtentEnd(group, held.value);
-            maxExtent = groupMaxExtentLength(group, held.value);
-            storedBytes = groupStoredBytes(group, held.value);
-          } finally {
-            held.release();
-          }
-          if (maxEnd > cutoff) {
-            tailCandidates.push({ tableId, at, group, maxEnd, maxExtent, storedBytes });
-          }
-        }
-      } finally {
-        before.release();
-      }
-    }
+    const tailCandidates = await this.#metadataAsync(
+      () => this.#tailGroups(targetTableIds, cutoff, signal),
+      signal,
+      true,
+    );
     tailCandidates.sort((a, b) => b.maxEnd - a.maxEnd);
 
     for (const candidate of tailCandidates) {
@@ -12776,6 +12748,58 @@ export class WritePathImpl implements WritePath, EngineHooks {
     for (const id of movedResult.tables) touched.add(id);
 
     return { groups: groupsMoved, runs: runsMoved, metadata: metadataMoved, tables: touched };
+  }
+
+  /**
+   * The row groups of `tableIds` with an extent past `cutoff`. Runs in the caller's metadata retry:
+   * a root read the budget refuses unwinds here and is listed again once credit is granted.
+   */
+  async #tailGroups(
+    tableIds: readonly number[],
+    cutoff: number,
+    signal?: AbortSignal,
+  ): Promise<TailGroup[]> {
+    const found: TailGroup[] = [];
+    for (const tableId of tableIds) {
+      this.#check();
+      signal?.throwIfAborted();
+      const state = this.#tables.get(tableId);
+      if (
+        state === undefined ||
+        this.#catalog.table(tableId) === undefined ||
+        state.root === null ||
+        state.pendingTruncate !== null ||
+        state.stagings.size > 0
+      )
+        continue;
+      const before = state.view.groups;
+      before.retain();
+      try {
+        for (let at = 0; at < before.count; at++) {
+          this.#check();
+          signal?.throwIfAborted();
+          const group = before.get(at);
+          const held = await this.#metadata.groupRoot(group.root, this.#metadataBudget);
+          try {
+            const maxEnd = groupMaxExtentEnd(group, held.value);
+            if (maxEnd <= cutoff) continue;
+            found.push({
+              tableId,
+              at,
+              group,
+              maxEnd,
+              maxExtent: groupMaxExtentLength(group, held.value),
+              storedBytes: groupStoredBytes(group, held.value),
+            });
+          } finally {
+            held.release();
+          }
+        }
+      } finally {
+        before.release();
+      }
+    }
+    return found;
   }
 
   /** Relocates a tail-resident FTS checkpoint chain in its own writer, aborting unless strictly lower. */

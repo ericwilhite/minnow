@@ -20,6 +20,12 @@
 /** Explicit whole-database and per-table compaction in the interaction simulator. */
 export const INTERACTION_COMPACT_REACH = ["compact-database", "compact-table"] as const;
 
+/** `compact()` beside a parked reader, by the memory the reader leaves (compaction-memory.test.ts). */
+export const COMPACTION_MEMORY_REACH = [
+  "compact() refused for memory",
+  "compact() ran beside the reader",
+] as const;
+
 /** next/testing/compaction-generated.test.ts: what the empty memtable an undone write leaves met. */
 export const COMPACTION_UNDO_REACH = [
   "rows rewritten after an undone insert",
