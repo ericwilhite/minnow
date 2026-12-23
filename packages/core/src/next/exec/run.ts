@@ -72,6 +72,7 @@ import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
+import { refusedReadBytes } from "../page/read-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
   aggregateLaneBytes,
@@ -3311,10 +3312,13 @@ export class QueryExecution implements Execution {
     if (this.#settling) return;
     this.#settling = true;
     const raw: unknown = this.#aborted ? this.#abortReason : reason;
+    const refused = refusedReadBytes(raw);
     const error =
       raw instanceof WindowError
         ? new ExecutionError(raw.message, "MINNOW_WINDOW_ERROR", raw.code, { cause: raw })
-        : raw;
+        : refused === null
+          ? raw
+          : new MemoryAdmissionError("table read", refused, 0, "found no room for one step");
     if (!this.#aborted) this.#abortSignal(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();

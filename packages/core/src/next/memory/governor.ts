@@ -4898,11 +4898,20 @@ export class Governor implements MemoryGovernor {
   }
 }
 
-/** Internal protocol violation: progress-backed input crossed a downstream memory request. */
+/**
+ * Progress-backed input crossed a downstream memory request: an internal protocol violation. With
+ * `bytes`, ordinary pressure instead: a finished read's lease of that size did not fit the account
+ * it moves to (exec/read-step.ts). A reader with a smaller step takes it (`readRefused`,
+ * page/read-ahead.ts); a statement without one ends with SQLSTATE 53200 (`exec/run.ts`).
+ */
 export class ReadStepBoundaryError extends Error {
   readonly code = "MINNOW_READ_STEP_BOUNDARY";
-  constructor() {
-    super("A read-step lease crossed a downstream memory request");
+  constructor(readonly bytes: number | null = null) {
+    super(
+      bytes === null
+        ? "A read-step lease crossed a downstream memory request"
+        : `A finished read of ${String(bytes)} bytes does not fit its reader's memory`,
+    );
     this.name = "ReadStepBoundaryError";
   }
 }
