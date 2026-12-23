@@ -10,6 +10,21 @@
     "state": "0A000"
   },
   {
+    "file": "correlated-sources.ts",
+    "message": "Correlated subqueries with outer-level aggregates are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "correlated-sources.ts",
+    "message": "Correlated subqueries with FULL JOIN are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "correlated-sources.ts",
+    "message": "Correlated subquery references an unavailable outer source: X",
+    "state": "42P01"
+  },
+  {
     "file": "database.ts",
     "message": "Declarative secondary indexes on X require MinnowDB 1.0 (not supported by 0.x migrate())",
     "state": "0A000"
@@ -41,6 +56,21 @@
   },
   {
     "file": "lateral-probes.ts",
+    "message": "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "This recursive query cannot use a column of the outer query (not supported)",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "A subquery in FROM of a recursive query cannot use a column of the outer query (not supported)",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
     "message": "Subqueries over the rows of an aggregate in a correlated LATERAL query are not supported",
     "state": "0A000"
   },
@@ -51,7 +81,7 @@
   },
   {
     "file": "lateral-probes.ts",
-    "message": "Correlated LATERAL queries with FULL JOIN are not supported",
+    "message": "Correlated subqueries with FULL JOIN are not supported",
     "state": "0A000"
   },
   {
@@ -62,6 +92,11 @@
   {
     "file": "lateral-probes.ts",
     "message": "SELECT * in a correlated LATERAL query with LIMIT or OFFSET is not supported here",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "The type of X is not known in this correlated query, which is not supported; CAST it to its type",
     "state": "0A000"
   },
   {
@@ -78,11 +113,6 @@
     "file": "lateral-probes.ts",
     "message": "Correlated LATERAL query references an unavailable outer source: X",
     "state": "42P01"
-  },
-  {
-    "file": "lateral-probes.ts",
-    "message": "The type of X is not known in this correlated LATERAL query, which is not supported; CAST it to its type",
-    "state": "0A000"
   },
   {
     "file": "optimizer.ts",
@@ -181,8 +211,23 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "An IN subquery must select exactly one column",
+    "state": "42601"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "An ANY/ALL subquery must select exactly one column",
+    "state": "42601"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
+    "message": "A scalar subquery must select exactly one column",
+    "state": "42601"
   },
   {
     "file": "optimizer.ts",
@@ -351,6 +396,21 @@
   },
   {
     "file": "query.ts",
+    "message": "A scalar subquery must select exactly one column",
+    "state": "42601"
+  },
+  {
+    "file": "query.ts",
+    "message": "An IN subquery must select exactly one column",
+    "state": "42601"
+  },
+  {
+    "file": "query.ts",
+    "message": "SQL plan exceeds maximum AST size (X nodes)",
+    "state": "54001"
+  },
+  {
+    "file": "query.ts",
     "message": "Unknown table alias: X",
     "state": "42P01"
   },
@@ -413,6 +473,11 @@
     "file": "query.ts",
     "message": "ON CONFLICT DO UPDATE expressions cannot contain aggregates",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "SQL nesting cannot exceed X levels",
+    "state": "54001"
   },
   {
     "file": "query.ts",
@@ -831,6 +896,26 @@
   },
   {
     "file": "query.ts",
+    "message": "UPDATE SET (columns) = (SELECT …) with a volatile or sequence function is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "SELECT DISTINCT orders by selected columns or output aliases only",
+    "state": "42P10"
+  },
+  {
+    "file": "query.ts",
+    "message": "subquery must return only one column",
+    "state": "42601"
+  },
+  {
+    "file": "query.ts",
+    "message": "number of columns does not match number of values",
+    "state": "42601"
+  },
+  {
+    "file": "query.ts",
     "message": "Full-text MATCH and BM25 are not supported inside OVER(...)",
     "state": "0A000"
   },
@@ -868,6 +953,16 @@
     "file": "recursive-cte.ts",
     "message": "X in a recursive query is not implemented",
     "state": "0A000"
+  },
+  {
+    "file": "repeated-columns.ts",
+    "message": "column reference \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "repeated-columns.ts",
+    "message": "common column name \"X\" appears more than once in right table",
+    "state": "42702"
   },
   {
     "file": "sql-casts.ts",
@@ -918,6 +1013,21 @@
     "file": "sql-semantics.ts",
     "message": "X requires a string argument",
     "state": "42883"
+  },
+  {
+    "file": "subquery-places.ts",
+    "message": "subquery uses ungrouped column \"X\" from outer query",
+    "state": "42803"
+  },
+  {
+    "file": "subquery-places.ts",
+    "message": "column \"X\" must appear in the GROUP BY clause or be used in an aggregate function",
+    "state": "42803"
+  },
+  {
+    "file": "subquery-places.ts",
+    "message": "A correlated subquery in the ON of an outer join can read one of its sources only (not supported)",
+    "state": "0A000"
   },
   {
     "file": "vector.ts",

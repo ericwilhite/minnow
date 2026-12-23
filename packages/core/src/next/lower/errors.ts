@@ -1,5 +1,5 @@
 import { UnsupportedPlanError } from "../errors.js";
-import { PlanningError } from "../planning-error.js";
+import { PlanningError, stackDepthError } from "../planning-error.js";
 import { EscapeStringError } from "../../engine/escape-strings.js";
 import { SqlTypeModifierError } from "../../engine/catalog-ddl-sources.js";
 
@@ -93,11 +93,19 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^IDENTITY sequence options /u, "0A000"],
   [/^IDENTITY requires ALWAYS or BY DEFAULT$/u, "42601"],
   [/^Conflicting identity declarations for column /u, "42601"],
+  [/^subquery (has too (few|many) columns|must return only one column)$/u, "42601"],
+  [/^An? (scalar|IN|ANY\/ALL) subquery must select exactly one column$/u, "42601"],
   [/column names must be unique/u, "42701"],
-  [/must appear in (?:the )?GROUP BY/u, "42803"],
+  [/must appear in (?:the )?GROUP BY|uses ungrouped column/u, "42803"],
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
   [/^column \S+ does not exist$/u, "42703"],
   [/^column reference \S+ is ambiguous$/u, "42702"],
+  [/^common column name \S+ appears more than once in /u, "42702"],
+  [/^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) /u, "54001"],
+  [/^number of columns does not match number of values$/u, "42601"],
+  [/^non-integer constant in (?:GROUP BY|ORDER BY|DISTINCT ON)$/u, "42601"],
+  [/^SELECT DISTINCT orders by selected columns or output aliases only$/u, "42P10"],
+  [/^(?:GROUP BY|ORDER BY|DISTINCT ON) position -?\d+ is not in select list$/u, "42P10"],
   [/^ORDER BY .+ is ambiguous$/u, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],
   [/^argument of (ROWS|GROUPS) must be type bigint, not type \S+$/u, "42804"],
@@ -139,7 +147,7 @@ export function frontEndSqlState(message: string, positioned: boolean): string {
 
 /** A front-end failure as a `PlanningError` (see FRONT_END_STATES); others are returned as is. */
 export function frontEndError(error: unknown): unknown {
-  if (!(error instanceof TypeError)) return error;
+  if (!(error instanceof TypeError)) return stackDepthError(error) ?? error;
   const message = error.message;
   if (message === "TIMESTAMP precision other than 6 is not supported")
     return unsupported("columnType", message);

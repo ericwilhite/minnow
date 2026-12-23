@@ -22,7 +22,7 @@ import { sameIndexKeyType } from "./access-path.js";
 import { coerce, commonType, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { callFunction, lowerExpression } from "./expressions.js";
-import type { BlockLowerer } from "./from.js";
+import type { BlockLowerer, OuterResolver } from "./from.js";
 import {
   column,
   mapColumns,
@@ -99,14 +99,15 @@ export function lowerRecursive(
   recursive: RecursiveSource,
   builder: PlanBuilder,
   lowerInner: BlockLowerer,
+  outer?: OuterResolver,
 ): LoweredRel {
   if (recursive.series !== undefined) return lowerSeries(recursive, recursive.series, builder);
-  const base = lowerInner(recursive.base, builder);
+  const base = lowerInner(recursive.base, builder, outer);
   const workTable = builder.workTable();
   // The work table's columns are the base's, nullable (a step may produce NULLs).
   const columns = base.columns.map((col) => ({ ...col, nullable: true }));
   builder.workTables.set(recursive.reference, { id: workTable, columns });
-  const step = lowerInner(recursive.step, builder, undefined, { setOperand: true });
+  const step = lowerInner(recursive.step, builder, outer, { setOperand: true });
   builder.workTables.delete(recursive.reference);
   if (step.columns.length !== columns.length)
     throw new PlanningError("each UNION query must have the same number of columns", "42601");

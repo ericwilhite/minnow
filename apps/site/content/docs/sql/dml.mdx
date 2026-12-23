@@ -28,6 +28,9 @@ FROM orders
 WHERE status = 'completed' AND placed_at < TIMESTAMP '2025-01-01'
 ```
 
+The query can be any [subquery form](/docs/sql/select#subqueries): `WITH`, `VALUES`, or a `UNION`,
+with or without parentheses.
+
 Omitted columns receive their `DEFAULT` expression, `IDENTITY` / `SERIAL` value, or `NULL`. Stored generated columns are computed automatically and cannot be assigned directly.
 
 ## Upsert (`ON CONFLICT`)
@@ -44,7 +47,8 @@ WHERE products.unit_price <> EXCLUDED.unit_price
 RETURNING product_id, name, unit_price
 ```
 
-Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows.
+Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows. The assignments and the condition of
+`DO UPDATE` cannot contain a subquery.
 
 ## Update
 
@@ -55,6 +59,17 @@ UPDATE products
 SET unit_price = ROUND(unit_price * 1.05, 2)
 WHERE category = 'Kitchen'
 RETURNING product_id, unit_price
+```
+
+A query can give several columns their values at once. No row sets them to `NULL`, and more than one
+row fails with `21000`:
+
+```sql
+UPDATE products
+SET (category, unit_price) = (
+  SELECT p.category, p.unit_price FROM products p WHERE p.product_id = 1
+)
+WHERE products.product_id = 2
 ```
 
 ```sql

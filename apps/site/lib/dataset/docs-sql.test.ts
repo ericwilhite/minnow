@@ -123,7 +123,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (10 blocks)
+  // sql/dml.mdx (11 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -160,6 +160,14 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     file: "sql/dml.mdx",
     block: 5,
     setup: [
+      "CREATE TABLE products (product_id INTEGER PRIMARY KEY, category TEXT, unit_price NUMERIC(12, 2))",
+      "INSERT INTO products VALUES (1, 'Kitchen', 24.00), (2, NULL, 1.00)",
+    ],
+  },
+  {
+    file: "sql/dml.mdx",
+    block: 6,
+    setup: [
       "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT)",
       "CREATE TABLE returns (return_id INTEGER PRIMARY KEY, order_id INTEGER)",
       "INSERT INTO orders VALUES (1, 'completed')",
@@ -168,7 +176,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 6,
+    block: 7,
     setup: [
       "CREATE TABLE order_items (order_item_id INTEGER PRIMARY KEY, order_id INTEGER)",
       "INSERT INTO order_items VALUES (1, 42)",
@@ -176,7 +184,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 7,
+    block: 8,
     setup: [
       "CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, active BOOLEAN)",
       "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER)",
@@ -186,7 +194,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 8,
+    block: 9,
     setup: [
       "CREATE TABLE products (product_id INTEGER PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT, category TEXT, unit_price NUMERIC(12, 2))",
       "CREATE TABLE staged_products (product_id INTEGER PRIMARY KEY, sku TEXT NOT NULL, name TEXT, category TEXT, unit_price NUMERIC(12, 2), discontinued BOOLEAN NOT NULL)",
@@ -196,7 +204,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 9,
+    block: 10,
     setup: [
       "CREATE TABLE staged_products (product_id INTEGER PRIMARY KEY)",
       "INSERT INTO staged_products VALUES (1)",
@@ -204,7 +212,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
   {
     file: "sql/dml.mdx",
-    block: 10,
+    block: 11,
     setup: [
       "CREATE TABLE orders (order_id TEXT PRIMARY KEY)",
       "INSERT INTO orders VALUES ('tmp:42')",
@@ -254,10 +262,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(28);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(29);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(28);
+    ).toBe(29);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

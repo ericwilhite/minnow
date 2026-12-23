@@ -118,11 +118,14 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
     expect((syntax.cause as Error).name).toBe("SqlCompileError");
     // Shapes the front end refuses though PostgreSQL accepts them: feature not supported.
     expect(
+      failure("SELECT id FROM a WHERE v > (SELECT max(b.v + random()) FROM b WHERE b.id = a.id)")
+        .sqlState,
+    ).toBe("0A000");
+    expect(
       failure(
-        "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
+        "SELECT id FROM a WHERE v > (SELECT count(*) FROM b FULL JOIN a c ON c.id = b.id WHERE b.v + 0 = a.v)",
       ).sqlState,
     ).toBe("0A000");
-    expect(failure("SELECT id FROM a WHERE id IN (SELECT a.id FROM b)").sqlState).toBe("0A000");
   });
 });
 

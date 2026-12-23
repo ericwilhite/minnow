@@ -42,6 +42,7 @@ import {
   correlationProbeAlias,
   isFallibleFreeExpression,
   outerProbeBlockWithMeta,
+  outsideReferenceKeys,
   rankLateralRows,
   replacePlanReferences,
   structuredRefKey,
@@ -56,7 +57,10 @@ import {
   forEachNestedBlock,
   hasAggregate,
   isAggregateCall,
+  isArrayAggregate,
   mapChildExpressions,
+  markScopedAliases,
+  scopedAliasesOf,
 } from "./query.js";
 
 function column(alias: string, name: string): Expression {
@@ -95,7 +99,7 @@ export function allOf(conditions: readonly Expression[]): Expression | undefined
   );
 }
 
-const asExpression = (predicate: Predicate): Expression =>
+export const asExpression = (predicate: Predicate): Expression =>
   predicate.operator === "IS TRUE"
     ? predicate.left
     : {
@@ -108,44 +112,45 @@ const asExpression = (predicate: Predicate): Expression =>
 
 /** The outer columns `block` reads as values: anywhere but as an operand of a comparison. */
 function valueReferences(block: CompiledQuery): ReadonlySet<string> {
-  const copy = clonePlanTree(block);
-  const compared = (node: Expression): Expression =>
-    node.kind === "column" ? { kind: "literal", value: null } : strip(node);
-  const strip = (node: Expression): Expression => {
-    if (node.kind === "subquery" || node.kind === "exists") {
-      stripBlock(node.block);
-      return node;
+  // A column expression can stand in two places of a plan, so each kind of place has its own set.
+  const compared = new Set<Expression>();
+  const read = new Set<Expression>();
+  const visitValue = (node: Expression): void => {
+    if (node.kind === "column") read.add(node);
+    else if (node.kind === "subquery" || node.kind === "exists") visitBlock(node.block);
+    else {
+      const visit =
+        node.kind === "condition" && COMPARISONS.has(node.operator) ? visitCompared : visitValue;
+      for (const child of childExpressions(node)) visit(child);
     }
-    if (node.kind === "condition" && COMPARISONS.has(node.operator)) {
-      node.left = compared(node.left);
-      node.right = compared(node.right);
-      return node;
-    }
-    return node.kind === "window" ? node : mapChildExpressions(node, strip);
   };
-  const stripBlock = (nested: CompiledQuery): void => {
+  const visitCompared = (node: Expression): void => {
+    if (node.kind === "column") compared.add(node);
+    else visitValue(node);
+  };
+  const visitBlock = (nested: CompiledQuery): void => {
     for (const predicate of [...nested.predicates, ...nested.having]) {
-      const take = COMPARISONS.has(predicate.operator) ? compared : strip;
-      predicate.left = take(predicate.left);
-      predicate.right = take(predicate.right);
+      const visit = COMPARISONS.has(predicate.operator) ? visitCompared : visitValue;
+      visit(predicate.left);
+      visit(predicate.right);
     }
-    for (const item of nested.select) item.expression = strip(item.expression);
-    for (const order of nested.orderBy) order.expression = strip(order.expression);
+    for (const item of nested.select) visitValue(item.expression);
+    for (const key of nested.groupBy) visitValue(key);
+    for (const order of nested.orderBy) visitValue(order.expression);
     for (const join of nested.joins) {
-      join.left = compared(join.left);
-      join.right = compared(join.right);
-      if (join.on !== undefined) join.on = strip(join.on);
+      visitCompared(join.left);
+      visitCompared(join.right);
+      if (join.on !== undefined) visitValue(join.on);
     }
-    forEachNestedBlock(nested, stripBlock);
+    forEachNestedBlock(nested, visitBlock);
   };
-  stripBlock(copy);
-  const found: StructuredOuterRef[] = [];
-  collectOutsideReferences(copy, new Set(), [], found);
-  return new Set(found.map((ref) => ref.key));
+  visitBlock(block);
+  for (const node of read) compared.delete(node);
+  return outsideReferenceKeys(block, compared);
 }
 
 /** An outer column the subquery reads. The probe source has one column for each. */
-interface OuterColumn {
+export interface OuterColumn {
   readonly ref: StructuredOuterRef;
   /** The probe column's value: the outer column, or its text. */
   readonly value: Expression;
@@ -153,8 +158,8 @@ interface OuterColumn {
   readonly target?: Expression;
 }
 
-/** What the rewrite of one LATERAL source needs at every level of it. */
-interface Probes {
+/** What the rewrite of one source needs at every level of it. */
+export interface Probes {
   readonly columns: readonly OuterColumn[];
   /** The outer sources the subquery reads. */
   readonly outerAliases: ReadonlySet<string>;
@@ -162,7 +167,7 @@ interface Probes {
   readonly source: () => TableSource;
   readonly nextAlias: () => string;
   /** The block whose LIMIT and OFFSET may be parameters: the caller has checked it. */
-  readonly parameterized: CompiledQuery;
+  readonly parameterized?: CompiledQuery;
   sequence: number;
 }
 
@@ -175,14 +180,14 @@ interface Keyed {
 const keyAliases = (probes: Probes): string[] =>
   probes.columns.map((_, index) => correlationKeyAlias(index));
 
-const probeColumns = (alias: string, probes: Probes): Expression[] =>
+export const probeColumns = (alias: string, probes: Probes): Expression[] =>
   probes.columns.map((_, index) => column(alias, correlationProbeAlias(index)));
 
-const sourceKeys = (alias: string, probes: Probes): Expression[] =>
+export const sourceKeys = (alias: string, probes: Probes): Expression[] =>
   keyAliases(probes).map((name) => column(alias, name));
 
 /** `left` equals `right` key by key, NULLs equal. */
-const sameKeys = (left: readonly Expression[], right: readonly Expression[]): Expression[] =>
+export const sameKeys = (left: readonly Expression[], right: readonly Expression[]): Expression[] =>
   left.map((key, index) => ({
     kind: "condition",
     operator: "IS NOT DISTINCT FROM",
@@ -190,7 +195,7 @@ const sameKeys = (left: readonly Expression[], right: readonly Expression[]): Ex
     right: clonePlanTree(right[index] ?? { kind: "literal", value: null }),
   }));
 
-function nestedBlocks(source: TableSource): CompiledQuery[] {
+export function nestedBlocks(source: TableSource): CompiledQuery[] {
   return [
     ...(source.derived === undefined ? [] : [source.derived]),
     ...(source.union?.blocks ?? []),
@@ -214,7 +219,7 @@ function readsOuter(source: TableSource, block: CompiledQuery, probes: Probes): 
 }
 
 /** Points `block`'s references to outer columns at `keys`. */
-function readKeys(block: CompiledQuery, keys: readonly Expression[], probes: Probes): void {
+export function readKeys(block: CompiledQuery, keys: readonly Expression[], probes: Probes): void {
   replacePlanReferences(
     block,
     new Map(
@@ -227,8 +232,18 @@ function readKeys(block: CompiledQuery, keys: readonly Expression[], probes: Pro
   );
 }
 
+/** Adds `alias` to the sources the conditions of `block` may name, where the parser recorded them. */
+export function seeSource(block: CompiledQuery, alias: string): void {
+  const conditions: object[] = [...block.joins, ...block.predicates];
+  for (const { on } of block.joins) if (on !== undefined) conditions.push(on);
+  for (const condition of conditions) {
+    const visible = scopedAliasesOf(condition);
+    if (visible !== undefined) markScopedAliases(condition, [...visible, alias]);
+  }
+}
+
 /** Adds the keys to what a FROM source returns. */
-function keySource(source: TableSource, probes: Probes): void {
+export function keySource(source: TableSource, probes: Probes): void {
   if (source.derived !== undefined) source.derived = keyedBlock(source.derived, probes, true);
   if (source.union !== undefined)
     // The members of a GROUPING SETS share their sources; each gets its own keys.
@@ -240,8 +255,42 @@ function keySource(source: TableSource, probes: Probes): void {
     for (const window of source.windowed.windows)
       window.partitionAliases = [...window.partitionAliases, ...keyAliases(probes)];
   }
-  if (source.recursive !== undefined || source.columnAliases !== undefined)
+  if (source.recursive !== undefined) keyRecursion(source.recursive, probes);
+  if (source.columnAliases !== undefined)
     throw new TypeError("Correlated LATERAL queries over recursive queries are not supported");
+}
+
+/** Runs a recursion for every probe at once: a row carries the keys of the probe it is for. */
+function keyRecursion(recursive: NonNullable<TableSource["recursive"]>, probes: Probes): void {
+  if (recursive.rows !== undefined)
+    throw new TypeError(
+      "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+    );
+  // GENERATE_SERIES runs as the recursion it stands for: its loop returns no keys.
+  delete recursive.series;
+  recursive.base = keyedBlock(recursive.base, probes, true);
+  const { step } = recursive;
+  const work = [step.base, ...step.joins].find(
+    (source) => source.workTable === true && source.table === recursive.reference,
+  );
+  const windowed = step.groupBy.length > 0 || blockHasRowWindow(step);
+  if (
+    work === undefined ||
+    windowed ||
+    step.select.some(({ expression }) => hasAggregate(expression))
+  )
+    throw new TypeError(
+      "This recursive query cannot use a column of the outer query (not supported)",
+    );
+  const inner = [step.base, ...step.joins].filter((source) => readsOuter(source, step, probes));
+  if (inner.length > 0)
+    throw new TypeError(
+      "A subquery in FROM of a recursive query cannot use a column of the outer query (not supported)",
+    );
+  const keys = sourceKeys(work.alias, probes);
+  work.workColumns = [...(work.workColumns ?? []), ...keyAliases(probes)];
+  readKeys(step, keys, probes);
+  selectKeys(step, keys);
 }
 
 /**
@@ -350,6 +399,7 @@ function perProbe(block: CompiledQuery, probes: Probes): readonly Expression[] {
     readKeys(block, keys, probes);
     placeConditions(block, probe, block.base.alias, keys);
   }
+  seeSource(block, source.alias);
   return keys;
 }
 
@@ -360,11 +410,11 @@ function perEveryProbe(block: CompiledQuery, probes: Probes): Keyed {
   const local = new Set([block.base, ...block.joins].map(({ alias }) => alias));
   const outerKeys = new Set(probes.columns.map(({ ref }) => ref.key));
   const above = (node: Expression): Expression => {
-    if (isAggregateCall(node)) {
+    if (isAggregateCall(node) || isArrayAggregate(node)) {
       const alias = mint("correlation input", aggregates.length);
       aggregates.push({ expression: node, alias });
       const value = column(groupsAlias, alias);
-      return node.name === "COUNT"
+      return node.kind === "call" && node.name === "COUNT"
         ? { kind: "call", name: "COALESCE", arguments: [value, { kind: "literal", value: 0 }] }
         : value;
     }
@@ -446,7 +496,7 @@ function selectKeys(block: CompiledQuery, keys: readonly Expression[]): void {
 }
 
 /** `*` over a set operation, by name: ranking and wrapping refer to columns by name. */
-function nameSetColumns(block: CompiledQuery): void {
+export function nameSetColumns(block: CompiledQuery): void {
   if (block.base.union === undefined || block.select[0]?.expression.kind !== "wildcard") return;
   let member = block.base.union.blocks[0];
   while (member?.base.union !== undefined && member.select[0]?.expression.kind === "wildcard")
@@ -465,7 +515,7 @@ function nameSetColumns(block: CompiledQuery): void {
 /** `block` with its rows computed per probe and the probe's keys in its select list. */
 function keyedBlock(block: CompiledQuery, probes: Probes, nested: boolean): CompiledQuery {
   if (block.joins.some((join) => join.full === true))
-    throw new TypeError("Correlated LATERAL queries with FULL JOIN are not supported");
+    throw new TypeError("Correlated subqueries with FULL JOIN are not supported");
   if (
     block !== probes.parameterized &&
     (block.limitParameter !== undefined || block.offsetParameter !== undefined)
@@ -578,6 +628,53 @@ function probePrefix(
 }
 
 /**
+ * Whether `reader` shows an outer column whose equal values print differently (1.0 and 1.00), so
+ * its rows belong to one spelling. Before names are resolved the types are not known: true then.
+ */
+export function readsSpellings(
+  block: CompiledQuery,
+  reader: CompiledQuery,
+  resolvedNames: boolean,
+): boolean {
+  const values = valueReferences(reader);
+  if (values.size === 0 || !resolvedNames) return values.size > 0;
+  const refs: StructuredOuterRef[] = [];
+  collectOutsideReferences(reader, new Set(), [], refs);
+  return refs.some((ref) => {
+    if (!values.has(ref.key)) return false;
+    const spelling = columnSpelling(block, columnOf(ref));
+    return spelling !== undefined && spelling !== "one";
+  });
+}
+
+function columnOf(ref: StructuredOuterRef): Expression {
+  const value: Expression = { kind: "column", reference: ref.reference };
+  if (ref.source !== undefined)
+    rememberIdentifierSource(value, ref.source.parts, ref.source.quoted);
+  return value;
+}
+
+/** The columns of a probe source for `refs`, the columns of `block` that `reader` reads. */
+export function outerColumns(
+  block: CompiledQuery,
+  reader: CompiledQuery,
+  refs: readonly StructuredOuterRef[],
+): OuterColumn[] {
+  const values = valueReferences(reader);
+  return refs.map((ref) => {
+    const value = columnOf(ref);
+    const spelling = columnSpelling(block, value);
+    if (spelling === "one") return { ref, value };
+    if (!values.has(ref.key) && spelling?.comparable !== false) return { ref, value };
+    if (spelling === undefined)
+      throw new TypeError(
+        `The type of ${ref.reference} is not known in this correlated query, which is not supported; CAST it to its type`,
+      );
+    return { ref, value: castTo(value, TEXT), target: spelling.target };
+  });
+}
+
+/**
  * Rewrites `block`'s join `index`, a correlated LATERAL source, over the distinct outer values it
  * reads. Returns the conditions that join each outer row to its own rows. `rewritten` holds the
  * LATERAL sources before it, and gains this one.
@@ -609,20 +706,7 @@ export function probeLateralSource(
       throw new TypeError(
         `Correlated LATERAL query references an unavailable outer source: ${reference}`,
       );
-  const values = valueReferences(derived);
-  const columns = refs.map<OuterColumn>((ref) => {
-    const value: Expression = { kind: "column", reference: ref.reference };
-    if (ref.source !== undefined)
-      rememberIdentifierSource(value, ref.source.parts, ref.source.quoted);
-    const spelling = columnSpelling(block, value);
-    if (spelling === "one") return { ref, value };
-    if (!values.has(ref.key) && spelling?.comparable !== false) return { ref, value };
-    if (spelling === undefined)
-      throw new TypeError(
-        `The type of ${ref.reference} is not known in this correlated LATERAL query, which is not supported; CAST it to its type`,
-      );
-    return { ref, value: castTo(value, TEXT), target: spelling.target };
-  });
+  const columns = outerColumns(block, derived, refs);
   const outer = columns.map(({ value }) => value);
   const { prefix, repeats } = probePrefix(block, index, refs, rewritten);
   const { probes: distinct } = outerProbeBlockWithMeta(prefix, outer, false);

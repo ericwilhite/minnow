@@ -201,12 +201,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query.",
   },
   {
-    id: "mutation.update-row-value-subquery",
-    error: "UPDATE SET (columns) = (SELECT …) is not supported",
-    notes:
-      "A row-value assignment from a sub-SELECT is not supported; assign each column from its own scalar subquery, or join the source with UPDATE … FROM.",
-  },
-  {
     id: "mutation.upsert-on-constraint",
     error: "ON CONFLICT ON CONSTRAINT is not supported",
     notes:
@@ -261,12 +255,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     error: "Expected SELECT, found VACUUM",
     notes:
       "VACUUM, ANALYZE, COMMENT ON, LISTEN, NOTIFY, and DISCARD are server commands with no meaning here; maintenance runs automatically and is driven from the API.",
-  },
-  {
-    id: "subquery.array-constructor",
-    error: "Expected )",
-    notes:
-      "ARRAY(subquery) is not supported; a scalar subquery with json_agg builds the same list as a JSON document.",
   },
   {
     id: "transaction.isolation-level",

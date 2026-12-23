@@ -23,8 +23,9 @@ afterAll(async () => {
 async function executeObjects(
   db: MinnowDatabase,
   sql: string,
+  parameters: number[] = [],
 ): Promise<Array<Record<string, unknown>>> {
-  const res = await db.execute(sql);
+  const res = await db.execute(sql, parameters);
   const rows: Array<Record<string, unknown>> = [];
   for (let r = 0; r < res.rowCount; r++) {
     const obj: Record<string, unknown> = {};
@@ -42,6 +43,7 @@ async function runDiff(
   mutation: string,
   verifyQueries: readonly string[],
   hasReturning = false,
+  parameters: number[] = [],
 ): Promise<void> {
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -51,8 +53,8 @@ async function runDiff(
       await pg.exec(stmt);
     }
     if (hasReturning) {
-      const minnowRet = await executeObjects(db, mutation);
-      const pgRet = (await pg.query(mutation)).rows as Array<Record<string, unknown>>;
+      const minnowRet = await executeObjects(db, mutation, parameters);
+      const pgRet = (await pg.query(mutation, parameters)).rows as Array<Record<string, unknown>>;
       const sortRows = (rows: Array<Record<string, unknown>>) =>
         [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
       expect(sortRows(minnowRet), `RETURNING mismatch for: ${mutation}`).toEqual(sortRows(pgRet));
@@ -255,7 +257,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("preserves LIMIT 0 and refuses unsupported LIMIT/OFFSET in correlated EXISTS/IN subqueries", async () => {
+  it("applies LIMIT and OFFSET in correlated EXISTS/IN subqueries for each outer row", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -288,36 +290,23 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    try {
-      for (const stmt of schema) await db.execute(stmt);
-      // Correlated EXISTS with OFFSET > 0 or parameterized LIMIT/OFFSET must refuse (0A000).
-      await expect(
-        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET 1)"),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      await expect(
-        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT $1)", [0]),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      await expect(
-        db.execute("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET $1)", [1]),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      // Correlated IN / NOT IN with LIMIT or OFFSET must refuse (0A000) rather than drop it.
-      await expect(
-        db.execute(
-          "DELETE FROM t WHERE v IN (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1)",
-        ),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      await expect(
-        db.execute("DELETE FROM t WHERE v NOT IN (SELECT x FROM u WHERE u.k = t.id LIMIT 0)"),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      // Verify no rows were mutated by any refused statement.
-      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
-        { id: 1, v: 10 },
-        { id: 2, v: 20 },
-      ]);
-    } finally {
-      await db.close();
-    }
+    const bounded: Array<[condition: string, parameters?: number[]]> = [
+      ["EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET 1)"],
+      ["EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT $1)", [0]],
+      ["EXISTS (SELECT 1 FROM u WHERE u.k = t.id LIMIT $1)", [1]],
+      ["EXISTS (SELECT 1 FROM u WHERE u.k = t.id OFFSET $1)", [1]],
+      ["v IN (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1)"],
+      ["v IN (SELECT x FROM u WHERE u.k = t.id ORDER BY x OFFSET $1)", [1]],
+      ["v NOT IN (SELECT x FROM u WHERE u.k = t.id LIMIT 0)"],
+    ];
+    for (const [condition, parameters] of bounded)
+      await runDiff(
+        schema,
+        `DELETE FROM t WHERE ${condition} RETURNING id`,
+        ["SELECT id, v FROM t ORDER BY id"],
+        true,
+        parameters,
+      );
   });
 
   it("validates EXISTS projection column names without evaluating runtime expressions like 1/0", async () => {
@@ -407,46 +396,46 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
   });
 
-  it("refuses LIMIT/OFFSET in top-level correlated ANY/ALL and correlated aggregate EXISTS", async () => {
+  it("applies LIMIT/OFFSET in correlated ANY/ALL and correlated aggregate EXISTS", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
       "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
       "INSERT INTO u VALUES (1, 1, 10), (2, 2, 99), (3, 3, 30)",
     ];
+    const bounded: Array<[condition: string, parameters?: number[]]> = [
+      ["v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT 0)"],
+      ["v = ALL (SELECT x FROM u WHERE u.k = t.id OFFSET 1)"],
+      ["v = ANY (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1)"],
+      ["v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT $1)", [0]],
+      ["v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT $1)", [1]],
+      ["EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1)", [0]],
+      ["EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1)", [1]],
+      ["EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id OFFSET $1)", [1]],
+    ];
+    for (const [condition, parameters] of bounded)
+      await runDiff(
+        schema,
+        `DELETE FROM t WHERE ${condition} RETURNING id`,
+        ["SELECT id, v FROM t ORDER BY id"],
+        true,
+        parameters,
+      );
+    // PostgreSQL still holds the tables of the last case.
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       for (const stmt of schema) await db.execute(stmt);
-      for (const [sql, params] of [
-        ["DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT 0) RETURNING id", []],
-        [
-          "DELETE FROM t WHERE v = ALL (SELECT x FROM u WHERE u.k = t.id OFFSET 1) RETURNING id",
-          [],
-        ],
-        [
-          "DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id ORDER BY x DESC LIMIT 1) RETURNING id",
-          [],
-        ],
-        [
-          "DELETE FROM t WHERE v = ANY (SELECT x FROM u WHERE u.k = t.id LIMIT $1) RETURNING id",
-          [0],
-        ],
-        [
-          "DELETE FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.k = t.id LIMIT $1) RETURNING id",
-          [-1],
-        ],
+      for (const [select, bound, state] of [
+        ["1", "LIMIT", "2201W"],
+        ["1", "OFFSET", "2201X"],
+        ["COUNT(*)", "LIMIT", "2201W"],
+        ["COUNT(*)", "OFFSET", "2201X"],
       ] as const) {
-        await expect(
-          db.execute(sql, [...params] as never),
-          `should refuse with 0A000: ${sql}`,
-        ).rejects.toMatchObject({ sqlState: "0A000" });
+        const sql = `DELETE FROM t WHERE EXISTS (SELECT ${select} FROM u WHERE u.k = t.id ${bound} $1) RETURNING id`;
+        await expect(pg.query(sql, [-1]), sql).rejects.toMatchObject({ code: state });
+        await expect(db.execute(sql, [-1]), sql).rejects.toMatchObject({ sqlState: state });
       }
-      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
-        { id: 1, v: 10 },
-        { id: 2, v: 20 },
-        { id: 3, v: 30 },
-        { id: 4, v: 40 },
-      ]);
+      expect(await executeObjects(db, "SELECT count(*)::int AS n FROM t")).toEqual([{ n: 4 }]);
     } finally {
       await db.close();
     }
@@ -3394,10 +3383,9 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       const ungroupedOrder =
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY x LIMIT 1) RETURNING id";
       await expect(pg.query(ungroupedOrder)).rejects.toMatchObject({ code: "42803" });
-      await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "0A000" });
+      await expect(db.execute(ungroupedOrder)).rejects.toMatchObject({ sqlState: "42803" });
 
-      // P0-2 (R5): aggregate EXISTS with ORDER BY refuses cleanly with 0A000 instead of
-      // stripping ORDER BY and suppressing runtime errors like 22012.
+      // P0-2 (R5): aggregate EXISTS keeps its ORDER BY, whose runtime errors PostgreSQL raises.
       for (const sql of [
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY sum(10 / (x - x))) RETURNING id",
         "DELETE FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE k = t.id ORDER BY 10 / (t.id - 2) LIMIT 1) RETURNING id",
@@ -3405,18 +3393,17 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         await expect(pg.query(sql), `pg should throw 22012: ${sql}`).rejects.toMatchObject({
           code: "22012",
         });
-        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
-          sqlState: "0A000",
-        });
+        await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "22012" });
       }
 
       const offsetOrder =
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x OFFSET 1) RETURNING id";
-      await expect(db.execute(offsetOrder)).rejects.toMatchObject({ sqlState: "0A000" });
+      await runDiff(schema, offsetOrder, ["SELECT id, v FROM t ORDER BY id"], true);
 
       const paramOrder =
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.id ORDER BY x LIMIT $1) RETURNING id";
-      await expect(db.execute(paramOrder, [0])).rejects.toMatchObject({ sqlState: "0A000" });
+      await runDiff(schema, paramOrder, ["SELECT id, v FROM t ORDER BY id"], true, [0]);
+      await runDiff(schema, paramOrder, ["SELECT id, v FROM t ORDER BY id"], true, [1]);
 
       expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
         { id: 1, v: 10 },
@@ -3429,7 +3416,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R4 gaps: derived sources in JOIN ON, join.left/right scope, and unsupported aggregate EXISTS forms", async () => {
+  it("closes R4 gaps: derived sources in JOIN ON, join.left/right scope, and aggregate EXISTS forms", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -3464,27 +3451,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await expect(pg.query(eqForwardRef)).rejects.toMatchObject({ code: "42703" });
       await expect(db.execute(eqForwardRef)).rejects.toMatchObject({ sqlState: "42703" });
 
-      // P0-2: multi-projection aggregate EXISTS refuses cleanly with 0A000 (never falsely 21000 or silent delete).
+      // P0-2, P0-3 and P1: an aggregate EXISTS computes all it selects, once for each outer row
+      // that asks, so its runtime errors are PostgreSQL's.
       for (const sql of [
         "DELETE FROM t WHERE EXISTS (SELECT count(*), 10 / (t.id - 2) FROM u WHERE k = t.id) RETURNING id",
-        "DELETE FROM t WHERE EXISTS (SELECT count(*), 1 FROM u WHERE k = t.id) RETURNING id",
+        "DELETE FROM t WHERE NOT EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id OFFSET 1) RETURNING id",
+        "DELETE FROM t WHERE CASE WHEN t.id = 1 THEN true ELSE EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id) END RETURNING id",
       ]) {
-        await expect(db.execute(sql), `should refuse 0A000: ${sql}`).rejects.toMatchObject({
-          sqlState: "0A000",
-        });
+        await expect(pg.query(sql), sql).rejects.toMatchObject({ code: "22012" });
+        await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "22012" });
       }
-
-      // P0-3: aggregate EXISTS with OFFSET > 0 refuses cleanly with 0A000 instead of skipping evaluation.
-      const aggOffset =
-        "DELETE FROM t WHERE NOT EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id OFFSET 1) RETURNING id";
-      await expect(pg.query(aggOffset)).rejects.toMatchObject({ code: "22012" });
-      await expect(db.execute(aggOffset)).rejects.toMatchObject({ sqlState: "0A000" });
-
-      // P1: conditional/expression-nested correlated aggregate EXISTS refuses cleanly with 0A000
-      // instead of eagerly evaluating the ELSE branch.
-      const caseAggExists =
-        "DELETE FROM t WHERE CASE WHEN t.id = 1 THEN true ELSE EXISTS (SELECT sum(10 / (x - x)) FROM u WHERE k = t.id) END RETURNING id";
-      await expect(db.execute(caseAggExists)).rejects.toMatchObject({ sqlState: "0A000" });
 
       // P0-1 (R5): wildcard `EXISTS (SELECT * ...)` and no-subquery USING joins still enforce
       // mutation-target exclusion (42P01) and forward-ref rejection (42703).
@@ -3518,6 +3494,19 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.close();
     }
 
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE EXISTS (SELECT count(*), 1 FROM u WHERE k = t.id) RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
+    // CASE computes nothing for a row whose branch does not ask.
+    await runDiff(
+      schema,
+      "DELETE FROM t WHERE CASE WHEN t.id = 1 THEN true ELSE EXISTS (SELECT sum(10 / (x - 5)) FROM u WHERE k = t.id) END RETURNING id",
+      ["SELECT id, v FROM t ORDER BY id"],
+      true,
+    );
     // P1 (R5): unambiguous bare column `v = 10` (`b.v`) inside USING JOIN ON works both with
     // and without a WHERE EXISTS subquery without colliding with target `t.v` (42702).
     await runDiff(
@@ -4101,7 +4090,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON, shadowed outer alias, and correlated derived FROM in EXISTS (0A000)", async () => {
+  it("closes R13 gaps: refuses direct mutation FULL JOIN, FULL JOIN after parenthesized ON and a shadowed outer alias (0A000), and reads the outer row in a derived FROM of EXISTS", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4126,6 +4115,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
+    // P1 Repro B: a derived FROM source of EXISTS reads the outer row.
+    for (const sql of [
+      "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+      "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
+    ])
+      await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
+
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     try {
@@ -4147,9 +4143,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT 1 AS z) u WHERE id = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) t WHERE v = 10) RETURNING id",
-        // P1 Repro B: correlated reference inside a derived FROM source of EXISTS refuses cleanly (0A000, never internal 42P01).
-        "DELETE FROM t USING (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
-        "UPDATE t SET v = t.v + 1 FROM (SELECT c.id FROM (SELECT 9 AS id) e CROSS JOIN (u LEFT JOIN u2 c USING (id) JOIN (SELECT 1 AS z) b ON EXISTS (SELECT 1 FROM (SELECT id AS x) d WHERE d.x = 1))) s WHERE t.id = s.id RETURNING t.id, t.v",
       ]) {
         await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
           sqlState: "0A000",
@@ -4166,7 +4159,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     }
   });
 
-  it("closes R14 gaps: preserves inner/derived alias shadowing in probe replacement and refuses correlated outer LEFT/FULL JOIN ON (0A000)", async () => {
+  it("closes R14 gaps: preserves inner/derived alias shadowing in probe replacement, takes a correlated LEFT JOIN ON and refuses a FULL JOIN (0A000)", async () => {
     const schema = [
       "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
       "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
@@ -4217,7 +4210,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    // P1 #2: correlated outer LEFT / FULL JOIN ON inside EXISTS refuses cleanly with 0A000 (never XX000).
+    // P1 #2: a LEFT JOIN ON inside EXISTS may read the outer row; a FULL JOIN is 0A000 (never XX000).
+    for (const sql of [
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+    ])
+      await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
+
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     try {
@@ -4227,8 +4226,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const sql of [
-        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
-        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
       ]) {
@@ -4277,6 +4274,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
+    for (const sql of [
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+    ])
+      await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
+
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     try {
@@ -4286,9 +4289,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
 
       for (const sql of [
-        // P1 #1: later `CROSS JOIN u2 t` must not bypass the outer LEFT/FULL JOIN ON 0A000 guard.
-        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
-        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+        // P1 #1: later `CROSS JOIN u2 t` must not bypass the FULL JOIN ON 0A000 guard.
         "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
         "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u FULL JOIN u2 c ON u.id = c.id AND t.id = u.id CROSS JOIN u2 t WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
         // P0 #2: correlated scalar / aggregate subquery with inner FULL JOIN refuses cleanly (0A000).
@@ -4380,32 +4381,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
     );
 
     // P0 #2 LEFT JOIN variant: preceding `u2 t CROSS JOIN (u LEFT JOIN u2 c ON ... AND t.id = u.id)`
-    // must still trigger the outer LEFT JOIN ON 0A000 guard (never bypass into XX000).
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-    try {
-      for (const stmt of schema) {
-        await db.execute(stmt);
-        await pg.exec(stmt);
-      }
-
-      for (const sql of [
-        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
-        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
-      ]) {
-        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
-          sqlState: "0A000",
-        });
-      }
-
-      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
-        { id: 1, v: 10 },
-        { id: 2, v: 20 },
-        { id: 3, v: 30 },
-      ]);
-    } finally {
-      await db.close();
-    }
+    // binds `t.id` to outer `t` too.
+    for (const sql of [
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON u.id = c.id AND t.id = u.id) WHERE c.id IS NOT NULL) RETURNING t.id, t.v",
+    ])
+      await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
   it("closes R17 P1: qualifyCorrelatedReferences honors scopedAliasesOf(join) when preceding alias shares outer table name", async () => {
@@ -4445,31 +4426,11 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       true,
     );
 
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
-    try {
-      for (const stmt of schema) {
-        await db.execute(stmt);
-        await pg.exec(stmt);
-      }
-
-      for (const sql of [
-        "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
-        "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
-      ]) {
-        await expect(db.execute(sql), `minnow should refuse 0A000: ${sql}`).rejects.toMatchObject({
-          sqlState: "0A000",
-        });
-      }
-
-      expect(await executeObjects(db, "SELECT id, v FROM t ORDER BY id")).toEqual([
-        { id: 1, v: 10 },
-        { id: 2, v: 20 },
-        { id: 3, v: 30 },
-      ]);
-    } finally {
-      await db.close();
-    }
+    for (const sql of [
+      "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+      "UPDATE t SET v = t.v + 1 WHERE EXISTS (SELECT 1 FROM u2 t CROSS JOIN (u LEFT JOIN u2 c ON t.v = 10) CROSS JOIN u2 b) RETURNING t.id, t.v",
+    ])
+      await runDiff(schema, sql, ["SELECT id, v FROM t ORDER BY id"], true);
   });
 
   it("closes R18 P1: validateBlockScope and validateBlockRecordedScopes honor parse-time scopedAliases in nested JOIN ON and hoisted predicates", async () => {
@@ -5671,23 +5632,7 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [],
         ],
         [
-          'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 FROM t b WHERE b.id = a.id LIMIT $1) s',
-          [1],
-        ],
-        [
-          'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s',
-          [1],
-        ],
-        [
           "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT b.v AS expression, 42 FROM t b WHERE b.id = a.id LIMIT $1) s",
-          [1],
-        ],
-        [
-          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.v FROM t b WHERE b.id = a.id LIMIT $1) s",
-          [1],
-        ],
-        [
-          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.* FROM t b WHERE b.id = a.id LIMIT $1) s",
           [1],
         ],
         [
@@ -5843,6 +5788,16 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           code = (error as { sqlState?: string }).sqlState ?? "ERR";
         }
         expect(code, `Expected 0A000 for ${sql}`).toBe("0A000");
+      }
+      // A name that two columns have, an unnamed expression being `?column?`.
+      for (const sql of [
+        "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.v FROM t b WHERE b.id = a.id LIMIT $1) s",
+        "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id AS v, b.* FROM t b WHERE b.id = a.id LIMIT $1) s",
+        'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 FROM t b WHERE b.id = a.id LIMIT $1) s',
+        'SELECT s."?column?" FROM t a CROSS JOIN LATERAL (SELECT b.v AS "?column?", 42 FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s',
+      ]) {
+        await expect(pg.query(sql, [1]), sql).rejects.toMatchObject({ code: "42702" });
+        await expect(db.execute(sql, [1]), sql).rejects.toMatchObject({ sqlState: "42702" });
       }
       // Verify the refused statements left w, mix_u, and seq completely intact.
       expect(await executeObjects(db, "SELECT id, v FROM w ORDER BY id")).toEqual([
@@ -6492,8 +6447,13 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       // outer-only aggregates inside correlated scalar subqueries (including nested catalog-backed
       // subquery arguments with shadowed column names), correlated subqueries over rolled-up
       // GROUPING SETS columns, and correlated quantified subqueries over aggregates must refuse with 0A000.
-      for (const refusedSql of [
+      for (const sql of [
         'SELECT (SELECT row_number() OVER () ORDER BY "o.id") FROM (SELECT 1 AS id) o',
+        'SELECT (SELECT max((SELECT o."o.id")+x) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o(id) ORDER BY 1',
+        "SELECT id, count(*) IN (SELECT i.x FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1,1),(1,2),(2,3)) o(id,n) GROUP BY id ORDER BY 1,2",
+      ])
+        await runPair(sql);
+      for (const refusedSql of [
         'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
         'SELECT (SELECT max(o.id) FROM (SELECT 10 AS x) i) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
         'SELECT (SELECT max("o.id") FROM (SELECT 10 AS x) o ORDER BY count(*)) FROM (VALUES (7,2),(2,7)) o(id,"o.id") ORDER BY 1',
@@ -6501,7 +6461,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         'SELECT (SELECT max((SELECT o."o.id")) FROM (SELECT 1) i) FROM (VALUES (2),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT o."o.id")) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT id)) FROM (SELECT id AS x FROM qv) i) FROM (VALUES (2,7),(7,2)) o(id,"o.id") ORDER BY 1',
-        'SELECT (SELECT max((SELECT o."o.id")+x) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (2),(7)) o(id) ORDER BY 1',
         'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (SELECT 1 AS x) i) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT count(*) FROM qv j WHERE k=o."o.id")) FROM (VALUES (1),(2)) i(x)) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
         'SELECT (SELECT max((SELECT count(*) FROM qk j WHERE k=o."o.id")) FROM (SELECT 1 AS k) i) FROM (VALUES (1),(7)) o("o.id") ORDER BY 1',
@@ -6510,7 +6469,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY ROLLUP(id) ORDER BY 1",
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY CUBE(id) ORDER BY 1",
         "SELECT id, (SELECT count(*) FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1),(1)) o(id) GROUP BY GROUPING SETS ((),(id)) ORDER BY 1",
-        "SELECT id, count(*) IN (SELECT i.x FROM (VALUES (1),(2)) i(x) WHERE i.x=o.id), count(*) FROM (VALUES (1,1),(1,2),(2,3)) o(id,n) GROUP BY id ORDER BY 1,2",
       ]) {
         await expect(
           db.execute(refusedSql),

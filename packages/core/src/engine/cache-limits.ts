@@ -8,6 +8,8 @@ export const MAX_CACHEABLE_TEXT_CHARACTERS = 16 * 1024;
  */
 export const MAX_SQL_TEXT_CHARACTERS = 1024 * 1024;
 export const MAX_SQL_TOKENS = 16_384;
+/** The same for next/, which plans a long list or chain of conditions without deep recursion. */
+export const MAX_NATIVE_SQL_TOKENS = 262_144;
 export const MAX_SQL_NESTING_DEPTH = 128;
 export const MAX_SQL_PARAMETERS = 4_096;
 

@@ -104,6 +104,10 @@ export type ScalarFunctionName =
   | "MINNOW_TUPLE_KEY"
   /** Parser-produced wrapper carrying one explicit collation through ordering/comparison. */
   | "MINNOW_COLLATE"
+  /** Parser-produced long `a + b - c …` or `a || b || …` as one flat call (query.ts). */
+  | "MINNOW_OPERATOR_CHAIN"
+  /** Optimizer-only: a number a group is joined to a float by, as a float (float-keys.ts). */
+  | "MINNOW_FLOAT_KEY"
   /**
    * Compiler-produced wrapper around a `timestamp without time zone` operand of a text or JSON
    * rendering: renders its Date without the `+00` a `timestamp with time zone` carries. The

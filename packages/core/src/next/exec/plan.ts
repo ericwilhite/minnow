@@ -207,6 +207,7 @@ import {
   OrderedSetOperator,
 } from "./agg/ordered-set.js";
 import { ExecutionError, UnsupportedPlanError } from "./errors.js";
+import { stackDepthError } from "../planning-error.js";
 import { conjuncts, FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
 import {
   HashJoin,
@@ -562,6 +563,8 @@ export function measureCompilerBuffers<T>(
       dispose(value);
       return retained;
     } catch (error) {
+      const tooDeep = stackDepthError(error);
+      if (tooDeep) throw tooDeep;
       if (error instanceof TypeError || error instanceof RangeError)
         throw new UnsupportedPlanError(error.message, { construct });
       throw error;
@@ -6396,22 +6399,28 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   // 7 review, P3: left unwalked, a table only a recursive CTE read lost its recipe
                   // at the phase change). Only `tablesRead`: walked into `remaining`, its inputs'
                   // entries joined the next phase's reservation and refused reads main served.
-                  readsIn(node.base);
-                  readsIn(node.step);
+                  // An operator that borrows (an aggregate) is the exception: it takes its loans
+                  // from that reservation alone.
+                  readsIn(node.base, borrowers);
+                  readsIn(node.step, borrowers);
                 } else if ("input" in node) visitRemaining(node.input);
               };
-              const readsIn = (node: Rel): void => {
+              const readsIn = (node: Rel, kept: ReadonlySet<number>): void => {
+                if (kept.has(node.id)) remaining.add(node.id);
                 if ("tableId" in node && typeof node.tableId === "number")
                   tablesRead.add(node.tableId);
-                if ("inputs" in node) for (const input of node.inputs) readsIn(input);
+                if ("inputs" in node) for (const input of node.inputs) readsIn(input, kept);
                 else if ("left" in node && "right" in node) {
-                  readsIn(node.left);
-                  readsIn(node.right);
+                  readsIn(node.left, kept);
+                  readsIn(node.right, kept);
                 } else if (node.op === "recursive") {
-                  readsIn(node.base);
-                  readsIn(node.step);
-                } else if ("input" in node) readsIn(node.input);
+                  readsIn(node.base, kept);
+                  readsIn(node.step, kept);
+                } else if ("input" in node) readsIn(node.input, kept);
               };
+              const borrowers = new Set(
+                entries.flatMap((entry) => (entry.loanSlots > 0 ? [entry.owner] : [])),
+              );
               visitRemaining(plan.root);
               await runtime.suspendProducer(sink, idle.pool, tablesRead);
               // The lookups still to come share a workspace of the next phase's reservation; the

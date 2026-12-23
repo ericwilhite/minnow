@@ -355,12 +355,17 @@ it("takes LIMIT and OFFSET from parameters", async () => {
 it("refuses what it cannot compute exactly", async () => {
   core = await new StorageCore().open();
   await load(13);
-  for (const sub of [
-    // One value per outer row in PostgreSQL; equal outer rows share one here.
-    "SELECT random() AS v FROM q WHERE q.at < o.at LIMIT 1",
-    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < o.id) SELECT count(*) AS v FROM r",
-  ])
-    expect(await inMinnow(`SELECT o.id, x.v FROM t o, LATERAL (${sub}) x`), sub).toBe("0A000");
+  // One value per outer row in PostgreSQL; equal outer rows share one here.
+  const sub = "SELECT random() AS v FROM q WHERE q.at < o.at LIMIT 1";
+  expect(await inMinnow(`SELECT o.id, x.v FROM t o, LATERAL (${sub}) x`), sub).toBe("0A000");
+}, 60_000);
+
+it("runs a recursive query to a bound of each outer row", async () => {
+  core = await new StorageCore().open();
+  await load(13);
+  await matches(
+    "SELECT o.id, x.v FROM t o, LATERAL (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < o.id) SELECT count(*) AS v FROM r) x",
+  );
 }, 60_000);
 
 it("reads the nearest rows only", async () => {

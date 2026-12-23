@@ -190,7 +190,7 @@ export class PlanBuilder {
     };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
-  existsInitPlan(inner: LoweredRel): Typed {
+  existsInitPlan(rows: Rel): Typed {
     const int8: PhysicalType = { kind: "int64" };
     const bool: PhysicalType = { kind: "bool" };
     const slot = this.slot(bool);
@@ -200,10 +200,10 @@ export class PlanBuilder {
       input: {
         op: "limit",
         id: this.id(),
-        input: inner.rel,
+        input: rows,
         limit: { kind: "const", value: 1 },
         offset: null,
-        output: inner.rel.output,
+        output: rows.output,
       },
       groupBy: [],
       groupingSets: null,

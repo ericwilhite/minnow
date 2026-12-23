@@ -20,6 +20,7 @@ import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
 import { columnSpellings, type ColumnTypes } from "./column-spelling.js";
+import { outsideColumns } from "../../engine/subquery-places.js";
 import {
   bindNativePendingSelectShapes,
   childExpressions,
@@ -49,6 +50,8 @@ import {
   replaceDiscardedExists,
   transparentProjectionSource,
 } from "../../engine/query.js";
+import { groupFloatKeysAsFloats } from "../../engine/float-keys.js";
+import { rejectRepeatedColumnReferences } from "../../engine/repeated-columns.js";
 import {
   blockReferencesOutside,
   optimizeDerivedAfterBinding,
@@ -525,6 +528,7 @@ function prepareTypedQuery(
     plan = expandViewSources(plan, viewBody);
   }
   bindQuotedIdentifiers(plan, columnsOf);
+  rejectRepeatedColumnReferences(plan, columnsOf);
   validateRecordedJoinScopes(plan, front.columns, true);
   // Compute row-locking intent only from live (non-dead-CASE / non-shadowed-COALESCE) view
   // references; dead expression arms still expand above for binding, but never acquire locks.
@@ -540,7 +544,12 @@ function prepareTypedQuery(
   ]);
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
   if (front.keys.size > 0)
-    plan = extendGroupByWithKeyDependents(plan, (name) => front.keys.get(name), columnsOf);
+    plan = extendGroupByWithKeyDependents(
+      plan,
+      (name) => front.keys.get(name),
+      columnsOf,
+      outsideColumns,
+    );
   const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
@@ -549,13 +558,15 @@ function prepareTypedQuery(
   plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
+  const spelling = columnSpellings(front.physicalTypes, typeOf);
   if (blockHasSubqueries(plan))
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,
-      spelling: columnSpellings(front.physicalTypes, typeOf),
+      spelling,
       ...nestedOption,
     });
+  groupFloatKeysAsFloats(plan, spelling);
   checkHavingNames(plan, columnsOf);
   plan = prepareColumnarShape(plan, columnsOf, typeOf);
   if (front.views.size > 0 || hadWildcards) {
@@ -643,8 +654,14 @@ function prepareNestedBlock(
   };
   if (front.views.size > 0) b = expandViewsDeep(b);
   bindQuotedIdentifiers(b, columnsOf, [], true);
+  rejectRepeatedColumnReferences(b, columnsOf);
   if (front.keys.size > 0) {
-    b = extendGroupByWithKeyDependents(b, (name) => front.keys.get(name), columnsOf);
+    b = extendGroupByWithKeyDependents(
+      b,
+      (name) => front.keys.get(name),
+      columnsOf,
+      outsideColumns,
+    );
   }
   const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);

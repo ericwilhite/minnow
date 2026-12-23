@@ -22,6 +22,32 @@ export type Collated = Typed & Collating;
 
 export const NO_COLLATION: Collating = {};
 
+/** The collations of `exec/sort-keys.ts` that compare bytes. */
+const BYTE_COLLATIONS: ReadonlySet<string> = new Set(["C", "POSIX", "ucs_basic"]);
+
+/**
+ * The collation a COLLATE clause names: one that compares bytes, or a locale of this runtime's
+ * Intl, written as PostgreSQL's ICU collations (`en-x-icu`) or bare. Any other name is an error,
+ * as it is in PostgreSQL; Intl would sort by the runtime's own locale.
+ */
+export function namedCollation(name: string): Collating {
+  if (name === "default") return { explicitCollation: true };
+  if (!BYTE_COLLATIONS.has(name) && !isLocale(name.replace(/-x-icu$/u, "")))
+    throw new PlanningError(`collation "${name}" for encoding "UTF8" does not exist`, "42704");
+  return { explicitCollation: true, collation: name };
+}
+
+function isLocale(tag: string): boolean {
+  // ICU's root collation has no locale of its own.
+  if (tag === "und") return true;
+  try {
+    return Intl.Collator.supportedLocalesOf([tag]).length > 0;
+  } catch (error) {
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}
+
 /** The collation two inputs of one expression give it. */
 export function joinCollations(a: Collating, b: Collating): Collating {
   if (a === b || b === NO_COLLATION) return a;

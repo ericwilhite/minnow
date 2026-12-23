@@ -28,3 +28,16 @@ export class PlanningError extends MinnowError {
     if (options?.position !== undefined) this.position = options.position;
   }
 }
+
+/**
+ * A JavaScript stack overflow as PostgreSQL's 54001, or undefined for any other failure. The
+ * parser bounds nesting and long flat chains are planned without recursion, so this is the net for
+ * a statement deep enough to end the stack a small worker has.
+ */
+export function stackDepthError(error: unknown): PlanningError | undefined {
+  // V8 and JavaScriptCore raise a RangeError; SpiderMonkey an InternalError.
+  return error instanceof Error &&
+    /^Maximum call stack size exceeded|^too much recursion/u.test(error.message)
+    ? new PlanningError("stack depth limit exceeded", "54001", { cause: error })
+    : undefined;
+}

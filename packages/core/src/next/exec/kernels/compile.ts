@@ -14,7 +14,7 @@ import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
 import { compileBoundedTextcat, compileConcat } from "./concat.js";
 import { ftsExpression } from "../../ir/fts-expression.js";
-import { VOLATILE_FUNCTIONS } from "../../ir/functions.js";
+import { LEFT_FOLD, VOLATILE_FUNCTIONS } from "../../ir/functions.js";
 import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
@@ -35,11 +35,13 @@ import {
   type Selection,
   type Vector,
 } from "../../vector/vector.js";
+import { decodeUtf8 } from "../../vector/varlen.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { SequenceSession } from "../executor.js";
 import { compileArithmetic, compileNegate, type ArithOp } from "./arith.js";
 import { bindCall } from "./bindings.js";
 import { compileCase, compileCoalesce } from "./case.js";
+import { compileFold } from "./fold.js";
 import { compileIntervalArithmetic } from "./interval-arithmetic.js";
 import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
@@ -660,10 +662,41 @@ function compileNode(expr: ScalarExpr, context: CompileContext): Compiled {
 }
 
 function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: CompileContext): Compiled {
-  const { arena } = context;
   const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context);
   if (fusedMonthIndex !== null) return fusedMonthIndex;
   const args = expr.args.map((arg) => compileExpr(arg, context));
+  return expr.fn === LEFT_FOLD
+    ? compileLeftFold(expr, args, context)
+    : bindKernel(expr, args, context);
+}
+
+function compileLeftFold(
+  expr: Extract<ScalarExpr, { op: "call" }>,
+  [, first, ...rest]: readonly Compiled[],
+  context: CompileContext,
+): Compiled {
+  const [steps, firstExpr, ...restExprs] = expr.args;
+  if (steps?.op !== "literal" || first === undefined || firstExpr === undefined)
+    throw new TypeError("Malformed operator chain");
+  const { data } = steps.value;
+  if (data.layout !== "varlen") throw new TypeError("Malformed operator chain");
+  const ops = decodeUtf8(data, 0).split(",");
+  return compileFold(expr.type, ops, first, rest, (fn, left, right) =>
+    bindKernel(
+      { ...expr, fn, args: [firstExpr, restExprs[0] ?? firstExpr] },
+      [left, right],
+      context,
+    ),
+  );
+}
+
+/** The kernel of a call whose arguments are compiled. */
+function bindKernel(
+  expr: Extract<ScalarExpr, { op: "call" }>,
+  args: readonly Compiled[],
+  context: CompileContext,
+): Compiled {
+  const { arena } = context;
   const binding = (context.resolveCall ?? bindCall)(
     expr.fn,
     args.map((arg) => arg.type),

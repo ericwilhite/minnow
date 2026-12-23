@@ -148,14 +148,14 @@ describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
     ]);
   });
 
-  it("10: a composite IN over a NULL is FALSE in PostgreSQL; lowering does not lower it yet", async () => {
-    // The mark-join law (ir.ts, R20.1) is the joins track's; lowering emits no mark join yet.
+  it("10: a composite IN over a NULL is FALSE where another field differs", async () => {
+    await check(BASE, [
+      { sql: "SELECT (1, 2) IN (SELECT 3, NULL::int) AS m" },
+      { sql: "SELECT (1, 2) IN (SELECT 1, NULL::int) AS m" },
+    ]);
     expect(await pgOutcome("SELECT (1, 2) IN (SELECT 3, NULL::int) AS m")).toMatchObject({
       rows: [[false]],
     });
-    expect(() =>
-      new LoweredDatabase().lower("SELECT (1, 2) IN (SELECT 3, NULL::int) AS m"),
-    ).toThrow();
   });
 
   it("TRUNCATE is its own statement; CREATE TABLE AS supports WITH [NO] DATA", async () => {

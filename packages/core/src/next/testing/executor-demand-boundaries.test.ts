@@ -20,6 +20,11 @@ const counts = [2047, 2048, 2049, 4097, 8193] as const;
 const coefficientWidths = [1, 19, 38] as const;
 const paths = ["native", "ties", "distinct", "sql-distinct"] as const;
 const utf8 = new TextEncoder();
+/** Whether an aggregate only makes its keys distinct (lower/key-spelling.ts). */
+const onlyKeys = ({ aggregates, groupBy }: Extract<Rel, { op: "aggregate" }>): boolean =>
+  aggregates.every(({ fn, args: [key] }) => {
+    return fn === "min" && key?.op === "column" && groupBy.includes(key.index);
+  });
 function varlen(type: FlatVector["type"], values: readonly Uint8Array[]): FlatVector {
   const offsets = new Int32Array(values.length + 1);
   for (let i = 0; i < values.length; i++)
@@ -189,7 +194,7 @@ it.each(seedsFor("next-demand-allocation-boundaries", [0xb9e71, 0xb9e72]))(
               const visit = (node: Rel): void => {
                 id = Math.max(id, node.id);
                 if (node.op === "distinct") sawDistinct = true;
-                if (node.op === "aggregate" && node.aggregates.length === 0) sawSqlDistinct = true;
+                if (node.op === "aggregate" && onlyKeys(node)) sawSqlDistinct = true;
                 if (node.op === "sort" && node.withTies) sawTies = true;
                 if ("input" in node) visit(node.input);
                 if ("left" in node && "right" in node) {
@@ -201,6 +206,9 @@ it.each(seedsFor("next-demand-allocation-boundaries", [0xb9e71, 0xb9e72]))(
               // SQL DISTINCT lowers to GROUP BY in engine/query.ts. Exercise its
               // equivalent native DISTINCT IR separately, without changing PG SQL.
               const distinct = (node: Rel): Rel => {
+                // Its NUMERIC keys are read back as min(key), in a projection of the keys.
+                if (node.op === "project" && node.input.op === "aggregate" && onlyKeys(node.input))
+                  return distinct({ ...node.input, aggregates: [], output: node.output });
                 if (node.op === "aggregate" && node.aggregates.length === 0) {
                   const projected: Rel = {
                     op: "project",
