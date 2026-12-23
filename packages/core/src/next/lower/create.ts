@@ -35,6 +35,7 @@ import {
   type ScalarConstEvaluator,
 } from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
+import { pageFirst } from "./page-first.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
@@ -179,24 +180,21 @@ function physicalPlan(
 ): PhysicalPlan {
   const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
   const nextId = () => plan.builder.id();
-  const optimized = (rel: Rel): Rel =>
-    markNearestRows(
-      eliminateCommonSubexpressions(
-        optimizePlannerRewrites(
-          pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
-          catalog,
-          nextId,
-          initSlots,
-        ),
-        nextId,
-        initSlots,
-      ),
-      plan.builder,
-    );
-  const optimizedRoot = optimized(root);
+  // Slots a join fills while the statement runs; like an init plan's, no expression may read one
+  // before its producer ran.
+  const lazySlots = new Set(initSlots);
+  const paged = root.op !== "modify" && !plan.state.volatile && !plan.state.sequences;
+  const optimized = (rel: Rel, main: boolean): Rel => {
+    let query = pushFilters(rel, { catalog, builder: plan.builder, initSlots });
+    query = optimizePlannerRewrites(query, catalog, nextId, initSlots);
+    if (main && paged) query = pageFirst(query, plan.builder, initSlots, lazySlots);
+    query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
+    return markNearestRows(query, plan.builder);
+  };
+  const optimizedRoot = optimized(root, true);
   const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({
     slot: entry.slot,
-    plan: optimized(entry.plan),
+    plan: optimized(entry.plan, false),
   }));
   return {
     root: optimizedRoot,

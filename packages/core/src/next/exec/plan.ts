@@ -215,7 +215,16 @@ import { bindCall } from "./kernels/bindings.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
 import { LimitOperator } from "./limit.js";
+import { numbersRows, RowOrdinalOperator, type RowCounter } from "./row-ordinal.js";
 import { nullParameter, integerParameterBytes } from "./parameters.js";
+import {
+  bindKeySlots,
+  fillKeySlots,
+  KeySlotTap,
+  keySetsOf,
+  keySlotBytes,
+  type KeySlotSource,
+} from "./key-slots.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
@@ -1407,6 +1416,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
       ? new Map(plan.ftsParameters.map((mapping) => [mapping.slot, mapping]))
       : null;
+  const keySlots = joinKeySlots(plan.root);
+  /** Bytes the scans and filters reading a key slot keep for its lookup table (`keySlotBytes`). */
+  const keySlotCache = (spec: ArrayQuantifiedCacheSpec, copies: number, cap: number): number =>
+    spec.paramSlots.filter((slot) => keySlots.has(slot)).length * 4 * copies * keySlotBytes(cap);
   const compiledInitPlans = plan.initPlans.map((entry) => {
     const referencedSet = new Set(collectRelParamSlots(entry.plan));
     if (ftsBySlot !== null) {
@@ -1515,6 +1528,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     return unused.length === 0 ? {} : { unusedProbe: unused };
   };
   const compoundCopies = new Map<number, number>();
+  const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
   const indexFetchOwners = new Set<number>();
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
@@ -1545,14 +1559,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const indexKeyPlans = new Map<number, IndexWorkspace>();
   const indexActive = new WeakMap<QueryRuntime, ReadonlySet<number>>();
   // These producers are serial: join builds its right input before probing its
-  // left, and every wrapper completes its child before another producer starts.
-  // Replay, recursion, windows and volatile plans retain independent workspaces.
+  // left, and every wrapper completes its child before another producer starts. An
+  // aggregation reads its input to the end before it emits, and a later phase of it reads
+  // what it spilled, not the input again; the row counter only passes batches on.
+  // Recursion, buffering windows and volatile plans retain independent workspaces.
   const serialIndexes = (rel: Rel): boolean => {
     if (["scan", "values", "input", "keyLookup", "indexRange"].includes(rel.op)) return true;
     if (rel.op === "join") return serialIndexes(rel.left) && serialIndexes(rel.right);
     if (rel.op === "setOp")
       return rel.kind === "except" && rel.inputs.length === 2 && rel.inputs.every(serialIndexes);
-    if (["filter", "project", "sort", "limit", "modify"].includes(rel.op) && "input" in rel)
+    if (rel.op === "window") return numbersRows(rel) && serialIndexes(rel.input);
+    if (
+      ["filter", "project", "aggregate", "sort", "limit", "modify"].includes(rel.op) &&
+      "input" in rel
+    )
       return serialIndexes(rel.input);
     return false;
   };
@@ -2860,6 +2880,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (_cap, runtime) =>
             kernelBytes * 2 +
             filterCache.literalBytes * 2 +
+            keySlotCache(filterCache, 2, runtime.governor.capBytes) +
             sourceTarget(runtime, rel.tableId, input) +
             BATCH_ROWS * 16,
           rel.id,
@@ -2912,7 +2933,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
                   budget: grant,
                   columns: rel.columns,
-                  filter: rel.filter,
+                  filter: bindKeySlots(rel.filter, keySlots, runtime.params.slots),
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
@@ -3360,8 +3381,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const least = Math.max(4096, minimum + exprCache.literalBytes);
         fixed(
           rel,
-          hasJsonExpr || computes
-            ? (_cap, runtime) => least + expansionStepBytes(runtime, rel.id, computes)
+          hasJsonExpr || computes || keySlots.size > 0
+            ? (_cap, runtime) =>
+                least +
+                (hasJsonExpr || computes ? expansionStepBytes(runtime, rel.id, computes) : 0) +
+                keySlotCache(exprCache, 1, runtime.governor.capBytes)
             : least,
           rel.id,
           0,
@@ -4112,6 +4136,46 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
       case "sort":
       case "window": {
+        if (rel.op === "window" && numbersRows(rel)) {
+          const child = prepare(rel.input),
+            input = types(rel.input);
+          // Its own identity: it needs none of the lanes a buffering window reserves.
+          const identity = { id: nextPhysicalId++, op: "limit" as const, profileAs: rel };
+          const minimum = measureCompilerBuffers(
+            compilation,
+            input,
+            BATCH_ROWS,
+            (context) => new RowOrdinalOperator(context.arena, { next: 1 }, DISCARD),
+            (operator) => operator.abort(undefined),
+          );
+          fixed(identity, minimum, rel.id);
+          return (runtime, downstream, stops, rowsNeeded) =>
+            instantiate(
+              runtime,
+              identity,
+              input,
+              minimum,
+              BATCH_ROWS,
+              (context) => {
+                let counters = rowCounters.get(runtime);
+                if (counters === undefined) {
+                  counters = new Map<number, RowCounter>();
+                  rowCounters.set(runtime, counters);
+                }
+                let counter = counters.get(rel.id);
+                if (counter === undefined) counters.set(rel.id, (counter = { next: 1 }));
+                return new RowOrdinalOperator(
+                  context.arena,
+                  counter,
+                  counted(runtime, rel, downstream),
+                );
+              },
+              (operator) => {
+                runtime.onAbort((reason) => operator.abort(reason));
+                return child(runtime, operator, stops, rowsNeeded);
+              },
+            );
+        }
         if (rel.op === "window") nativeParentIds.add(rel.id);
         if (rel.op === "sort" && options.groupTopN !== false) {
           const shape = groupTopNShape(rel);
@@ -4532,7 +4596,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
               input: rt,
             },
-            join?.build ?? DISCARD,
+            join === null
+              ? DISCARD
+              : runtime === undefined || rel.keySlots === undefined
+                ? join.build
+                : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build),
             hasVariableRightKey ? keyProgress : undefined,
           );
           const gate =
@@ -4572,6 +4640,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             value.keyArena?.close();
           },
         );
+        const slots: KeySlotSource[] = (rel.keySlots ?? []).map(({ slot, key }) => {
+          const column = at(rk.indexes, key);
+          return { slot, column, type: at(rk.types, column) };
+        });
         const joinCache = arrayQuantifiedCacheSpec([rel.residual, rel.filter]);
         // The operator helper already includes its constructor's fixed buffers. Add only
         // this recipe's kernel arena; adding all measured bytes would count pools twice.
@@ -4635,6 +4707,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   if (gate !== null) await gate.open();
                   else if (!join.buildComplete) await right(runtime, build, []);
                   if (runtime.handingOff) return;
+                  if (slots.length > 0)
+                    fillKeySlots(runtime, slots, keySetsOf(runtime, rel.id, slots.length));
                   if (levels !== null) {
                     await levels(join, probe);
                     await probe.finish();
@@ -6226,7 +6300,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               };
               visitRemaining(plan.root);
               await runtime.suspendProducer(sink, idle.pool, tablesRead);
-              const next = entries.filter((entry) => remaining.has(entry.owner));
+              // The lookups still to come share a workspace of the next phase's reservation; the
+              // retired phase closed the last one.
+              for (const group of indexKeyPlans.values()) group.grants.delete(runtime);
+              const next = entries.filter(
+                (entry) =>
+                  remaining.has(entry.owner) &&
+                  indexKeyPlans
+                    .get(entry.rel.id)
+                    ?.members.some((member) => remaining.has(member.owner)) !== false,
+              );
               if (cut.kind === "json") {
                 const target = next.find((entry) => entry.rel.id === cut.rel),
                   base = jsonPlanners.get(cut.rel);
@@ -6521,6 +6604,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               lookup === undefined ||
               !holdsAcrossAdmission(runtime.governor) ||
               compiledInitPlans.length > 0 ||
+              keySlots.size > 0 ||
               runtime.hasPendingInitPlans
                 ? null
                 : yield* readValue(
@@ -6979,7 +7063,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         return pushed === "blocked" ? sink.ready().then(() => sink.finish()) : sink.finish();
       });
     }
-    if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
+    if (
+      resultCopies > 1 ||
+      compiledInitPlans.length > 0 ||
+      keySlots.size > 0 ||
+      runtime.hasPendingInitPlans
+    )
       return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
     const { rel, scan, project } = ordered;
@@ -7149,9 +7238,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     });
   };
   const program: Program =
-    compiledInitPlans.length === 0 && !planHasVolatile
+    compiledInitPlans.length === 0 && !planHasVolatile && keySlots.size === 0
       ? runOuter
       : (runtime, sink) => {
+          for (const slot of keySlots)
+            runtime.registerPendingInitPlan(slot, () =>
+              Promise.reject(new Error(`Key slot ${String(slot)} read before its join filled it`)),
+            );
           for (const init of compiledInitPlans) {
             runtime.registerPendingInitPlan(
               init.slot,
@@ -7254,6 +7347,21 @@ function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
     if (node.op === "column") out.add(node.index);
     return false;
   });
+}
+
+/** The slots the joins under `root` fill (`JoinRel.keySlots`). */
+function joinKeySlots(root: Rel): ReadonlySet<number> {
+  const out = new Set<number>();
+  const visit = (node: Rel): void => {
+    if (node.op === "join") for (const { slot } of node.keySlots ?? []) out.add(slot);
+    for (const name of ["input", "left", "right", "base", "step", "outer", "inner"] as const) {
+      const child = (node as Partial<Record<typeof name, unknown>>)[name];
+      if (typeof child === "object" && child !== null && "op" in child) visit(child as Rel);
+    }
+    if (node.op === "setOp") for (const input of node.inputs) visit(input);
+  };
+  visit(root);
+  return out;
 }
 
 function visitRel(

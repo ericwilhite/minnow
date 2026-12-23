@@ -561,6 +561,8 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         checkExpr(rel.arrayKeys, [], where);
         if (rel.arrayKeys.type.kind !== "array") fail(where, "arrayKeys is not an array");
         if (rel.keys.length > 1) fail(where, "arrayKeys requires at most one prefix tuple");
+        if (rel.nullArrayReadsAll === true && rel.arrayKeys.op !== "param")
+          fail(where, "nullArrayReadsAll without a slot");
         const position = rel.keys[0]?.length ?? 0;
         const column = table.columns.find(
           (candidate) => candidate.id === index.columnIds[position],
@@ -571,8 +573,20 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
       return;
     }
     case "join": {
-      checkRel(rel.left, catalog);
+      // Key slots are filled between the two sides: the right side never reads one.
       checkRel(rel.right, catalog);
+      const filled = rel.keySlots ?? [];
+      if (filled.length > 0 && rel.algorithm !== "hash") fail(where, "key slots of a keyless join");
+      for (const { slot, key } of filled) {
+        const source = at(rel.rightKeys, key);
+        checkSlotType(slot, { kind: "array", element: source.type }, where);
+        context.bound.add(slot);
+      }
+      try {
+        checkRel(rel.left, catalog);
+      } finally {
+        for (const { slot } of filled) context.bound.delete(slot);
+      }
       if (rel.leftKeys.length !== rel.rightKeys.length) fail(where, "key counts differ");
       for (const [index, key] of rel.leftKeys.entries()) {
         checkExpr(key, rel.left.output, where);
@@ -752,8 +766,9 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       initSlots.add(init.slot);
       global.add(init.slot);
     }
-    // Every declared slot has exactly one producer: a placeholder, the clock, an init plan or
-    // an apply binding (which fills it for its inner relation only, checked where it is read).
+    // Every declared slot has exactly one producer: a placeholder, the clock, an init plan, a
+    // join's build keys or an apply binding (the last two for one relation only, checked where the
+    // slot is read).
     const producers = new Map<number, number>();
     for (const slot of global) producers.set(slot, 1);
     const visitApplies = (value: unknown): void => {
@@ -762,7 +777,14 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
         for (const item of value) visitApplies(item);
         return;
       }
-      const node = value as { op?: unknown; bindings?: ReadonlyArray<{ slot: number }> };
+      const node = value as {
+        op?: unknown;
+        bindings?: ReadonlyArray<{ slot: number }>;
+        keySlots?: ReadonlyArray<{ slot: number }>;
+      };
+      if (node.op === "join")
+        for (const { slot } of node.keySlots ?? [])
+          producers.set(slot, (producers.get(slot) ?? 0) + 1);
       if (node.op === "apply")
         for (const binding of node.bindings ?? [])
           producers.set(binding.slot, (producers.get(binding.slot) ?? 0) + 1);

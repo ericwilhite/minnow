@@ -329,6 +329,13 @@ export interface Environment {
    * keeps its value, so a query whose rows never reach the read never runs it.
    */
   readonly initPlans?: ReadonlyMap<number, () => Value>;
+  /** Join key slots in scope (`JoinRel.keySlots`): the distinct non-NULL build keys. */
+  readonly keySets?: ReadonlyMap<number, readonly Value[]>;
+}
+
+/** The keys behind a `param` that reads a join's key slot. */
+function keySetOf(expr: ScalarExpr | undefined, env: Environment): readonly Value[] | undefined {
+  return expr?.op === "param" ? env.keySets?.get(expr.slot) : undefined;
 }
 
 /** `env` with `plan`'s init plans evaluated lazily, once each, on the first read of their slot. */
@@ -423,6 +430,7 @@ export function evaluate(expr: ScalarExpr, row: readonly Value[], env: Environme
       return value === null ? null : !value;
     }
     case "isNull": {
+      if (keySetOf(expr.arg, env) !== undefined) return expr.negated;
       const value = evaluate(expr.arg, row, env);
       return expr.negated ? value !== null : value === null;
     }
@@ -453,6 +461,9 @@ export function evaluate(expr: ScalarExpr, row: readonly Value[], env: Environme
       return expr.negated ? !matched : matched;
     }
     case "call": {
+      const keySet = expr.fn === "array_any" ? keySetOf(expr.args[1], env) : undefined;
+      if (keySet !== undefined)
+        return quantify(evaluate(at(expr.args, 0), row, env), keySet, "=", "any");
       if (expr.fn === "coalesce") {
         for (const arg of expr.args) {
           const value = evaluate(arg, row, env);
@@ -631,7 +642,11 @@ export function run(rel: Rel, env: Environment): Row[] {
         const keyPositions =
           index?.columnIds.map((id) => table.columns.findIndex((column) => column.id === id)) ?? [];
         let tuples: Value[][];
-        if (rel.arrayKeys !== undefined) {
+        const keySet = keySetOf(rel.arrayKeys, env);
+        if (keySet !== undefined) {
+          const prefix = (rel.keys[0] ?? []).map((key) => evaluate(key, [], env));
+          tuples = keySet.map((key) => [...prefix, key]);
+        } else if (rel.arrayKeys !== undefined) {
           const prefix = (rel.keys[0] ?? []).map((key) => evaluate(key, [], env));
           if (
             rel.arrayKeys.op !== "literal" ||
@@ -993,8 +1008,16 @@ function keysMatch(
 }
 
 function joinRows(rel: Extract<Rel, { op: "join" }>, env: Environment): Row[] {
-  const left = run(rel.left, env);
   const right = run(rel.right, env);
+  const keySets = new Map(env.keySets);
+  for (const { slot, key } of rel.keySlots ?? []) {
+    const expr = at(rel.rightKeys, key);
+    keySets.set(
+      slot,
+      right.map((row) => evaluate(expr, row, env)).filter((value) => value !== null),
+    );
+  }
+  const left = run(rel.left, rel.keySlots === undefined ? env : { ...env, keySets });
   const keys = rel.leftKeys.length;
   const nullsLeft = (): Row => rel.left.output.map(() => null);
   const nullsRight = (): Row => rel.right.output.map(() => null);

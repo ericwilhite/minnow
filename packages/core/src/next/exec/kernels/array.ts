@@ -617,9 +617,40 @@ interface CachedConstantArray {
   readonly strSet?: ReadonlySet<string>;
   readonly decSet?: ReadonlySet<string>;
   readonly hasNaN?: boolean;
+  /** `numSet` of int32 elements close together (`denseBits`). */
+  readonly bits?: { readonly first: number; readonly last: number; readonly words: Uint32Array };
+  /** `bigSet`'s safe integers, for a column stored as safe integers. */
+  readonly safeSet?: ReadonlySet<number>;
   // O(1) extremum fast paths for `<` / `<=` / `>` / `>=` ANY / ALL.
   readonly minEl?: ArrayElement;
   readonly maxEl?: ArrayElement;
+}
+
+const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * int32 elements as one bit per value between the least and the greatest, when that is no larger
+ * than the encoded array (the lookup table's charge covers four times that).
+ */
+function denseBits(
+  elements: ReadonlySet<number>,
+  maxBytes: number,
+): { readonly first: number; readonly last: number; readonly words: Uint32Array } | undefined {
+  let first = Infinity,
+    last = -Infinity;
+  for (const value of elements) {
+    if (!Number.isInteger(value)) return undefined;
+    if (value < first) first = value;
+    if (value > last) last = value;
+  }
+  if (first > last || (last - first) / 8 + 4 > maxBytes) return undefined;
+  const words = new Uint32Array(((last - first) >>> 5) + 1);
+  for (const value of elements) {
+    const at = value - first;
+    words[at >>> 5] = (words[at >>> 5] ?? 0) | (1 << (at & 31));
+  }
+  return { first, last, words };
 }
 
 function bytesToKeyString(bytes: Uint8Array): string {
@@ -711,14 +742,17 @@ function buildConstantCache(
           else numSet.add(n === 0 ? 0 : n);
         }
       }
-      return { ...base, hasNull, numSet, hasNaN };
+      const bits = lk === ek && ek !== "bool" ? denseBits(numSet, bytes.byteLength) : undefined;
+      return { ...base, hasNull, numSet, hasNaN, ...(bits === undefined ? {} : { bits }) };
     }
     if ((lk === "int64" || lk === "int32") && (ek === "int64" || ek === "int32")) {
-      return {
-        ...base,
-        bigSet: collect((el) => (typeof el === "bigint" ? el : BigInt(el as number))),
-        hasNull,
-      };
+      const bigSet = collect((el) => (typeof el === "bigint" ? el : BigInt(el as number)));
+      // A column stored as safe integers holds no value outside them, so such an element is no
+      // match there.
+      const safeSet = new Set<number>();
+      for (const value of bigSet)
+        if (value >= MIN_SAFE && value <= MAX_SAFE) safeSet.add(Number(value));
+      return { ...base, bigSet, safeSet, hasNull };
     }
     if (
       (lk === "time" && ek === "time") ||
@@ -907,6 +941,50 @@ function compileArrayQuantified(
         }
 
         const hasNull = entry.hasNull;
+        if (entry.bits !== undefined && l.form === "flat" && l.data.layout === "i32") {
+          const { first, last, words } = entry.bits;
+          const lVals = l.data.values;
+          const lValid = l.validity;
+          // A miss beside a NULL element is NULL, not false.
+          if (hasNull) nulls = true;
+          for (let k = 0; k < count; k++) {
+            const row = idx[k] ?? 0;
+            const word = row >>> 5,
+              bit = 1 << (row & 31);
+            const v = lVals[row] ?? 0;
+            const at = v - first;
+            const hit =
+              v >= first && v <= last && ((words[at >>> 5] ?? 0) & (1 << (at & 31))) !== 0;
+            values[row] = hit ? hitVal : missVal;
+            const valid = lValid === null || ((lValid[word] ?? 0) & bit) !== 0;
+            if (!valid) nulls = true;
+            if (valid && (hit || !hasNull)) out.validity[word] = (out.validity[word] ?? 0) | bit;
+            else out.validity[word] = (out.validity[word] ?? 0) & ~bit;
+          }
+          return finish();
+        }
+
+        if (
+          entry.safeSet !== undefined &&
+          l.form === "flat" &&
+          l.data.layout === "int64" &&
+          l.data.values.repr === "safe"
+        ) {
+          const set = entry.safeSet;
+          const lVals = l.data.values.values;
+          for (let k = 0; k < count; k++) {
+            const row = idx[k] ?? 0;
+            if (!isValidSlot(l, row)) {
+              setValidity(out.validity, row, false);
+              nulls = true;
+              continue;
+            }
+            const v = lVals[row] ?? 0;
+            writeHit(row, set.has(v === 0 ? 0 : v), hasNull);
+          }
+          return finish();
+        }
+
         if (entry.numSet !== undefined) {
           const set = entry.numSet;
           const hasNaN = entry.hasNaN === true;

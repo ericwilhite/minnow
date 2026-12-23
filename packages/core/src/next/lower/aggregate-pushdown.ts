@@ -387,6 +387,26 @@ function coversAnyKey(
   return false;
 }
 
+/**
+ * Whether `rel` holds at most one row matching each row of the other side of a join: its key
+ * columns in `pairs` cover a unique key of `rel`. A key compared by IS NOT DISTINCT FROM needs a key
+ * that is unique counting NULL as a value.
+ */
+export function atMostOneMatch(
+  rel: Rel,
+  pairs: ReadonlyArray<{ readonly right: ScalarExpr; readonly nullSafe: boolean }>,
+  catalog: CatalogView,
+  initSlots: ReadonlySet<number>,
+): boolean {
+  const facts = analyzeFacts(rel, catalog, initSlots, new WeakMap());
+  const columnsOf = (keys: typeof pairs): Set<number> =>
+    new Set(keys.flatMap(({ right }) => (right.op === "column" ? [right.index] : [])));
+  return (
+    coversAnyKey(columnsOf(pairs), facts.strictUniqueKeys) ||
+    coversAnyKey(columnsOf(pairs.filter(({ nullSafe }) => !nullSafe)), facts.uniqueKeys)
+  );
+}
+
 function fdClosure(seed: ReadonlySet<number>, fds: readonly FunctionalDep[]): Set<number> {
   const closed = new Set<number>(seed);
   let changed = true;

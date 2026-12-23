@@ -59,7 +59,7 @@ include page metadata and the actual half-full byte-table growth boundary.
 | `access/`     | write path + key index           | Storage access contracts the write path implements: snapshots and segments, catalog, key-index probes and ranges, `modify` (rows, conflicts, RETURNING), transactions, group commit, sequences, delivery                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `testing/`    | all                              | Real-storage SQL differential adapter (`storage-core.ts`) over the query factory and write path; explicit protocol stand-ins (`owner-standins.ts`) for tests that need synthetic scheduling or persistence, an in-memory Web Locks for election tests (`fake-locks.ts`); the registry of intended divergences from the current engine (R21, `divergences.ts`); the write path's generated differential against PostgreSQL and the current engine                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `write/`      | write path + key index           | Implements `access/`: catalog and DDL, memtables (chunked columns, key deltas, deletions; memory charged before allocation, backpressure across tables), transactions with an undo log, modify and constraint checks, log appender and group commit, commit-body codec, flush to column groups and index runs, background index run merges (`merge.ts`: levels of fan-in 8, streamed, task-yield slices, published under the lock flushes share; writers wait only past 24 level-0 runs), log recycling past 8 MiB (the writer slot, every table flushed through the cut, a root naming a new incarnation, then the reset; frames appended meanwhile go to the new log), re-point, recovery (`openWritePath`), sequences; manifests through `format/`'s codecs (paged group directory) and metadata reader, per-table planning statistics stored with the root at every publish (an open reads one blob per table, never a group root), the resident group directory held as shared immutable typed-array chunks (charged exactly, refcounted by the generations that hold them; an append copies one chunk), each root charged until its last reader closes, on a grant of their own. Tested by a crash sweep over every simulated-disk step (and by the generated differential in `testing/`) |
-| `lower/`      | planner lowering                 | `Lowerer` (`lowerer.ts` contract, `create.ts`): front-end passes over the catalog, typing (`coerce.ts`, `expressions.ts`), queries (`query.ts`), FROM clauses, join order and subqueries (`from.ts`), access paths (`access-path.ts`), conditions moved toward the tables (`filter-pushdown.ts`), nearest-row joins (`nearest-rows.ts`), windows (`windows.ts`), plan building (`plan.ts`), DML and MERGE (`modify.ts`), DDL, table rules, result descriptors; an in-memory catalog; front-end inventory (`INVENTORY.md`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `lower/`      | planner lowering                 | `Lowerer` (`lowerer.ts` contract, `create.ts`): front-end passes over the catalog, typing (`coerce.ts`, `expressions.ts`), queries (`query.ts`), FROM clauses, join order and subqueries (`from.ts`), access paths (`access-path.ts`), conditions moved toward the tables (`filter-pushdown.ts`), the LIMIT below joins (`page-first.ts`), nearest-row joins (`nearest-rows.ts`), windows (`windows.ts`), plan building (`plan.ts`), DML and MERGE (`modify.ts`), DDL, table rules, result descriptors; an in-memory catalog; front-end inventory (`INVENTORY.md`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `owner/`      | ownership                        | Owner/client protocol (`protocol.ts`), wire payloads (re-exported from exec) and stream dictionaries (`frame.ts`), ledger routing (`outcomes.ts`), wire errors (`errors.ts`), client sequencing (`sequence.ts`), election, liveness and step-down (`election.ts`), public client API (`api.ts`), engine boundary and idle-transaction timer (`engine.ts`), planner port (`planner.ts`), the composed engine (`compose.ts`), the protocol server (`server.ts`) and client (`client.ts`), the owner worker runtime (`host.ts`), the port broker (`broker.ts`), the client-side election and lifecycle (`connector.ts`), Web Locks (`web-locks.ts`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 JSON extraction (`->`, `->>`) uses typed scalar kernels in a resumable project/filter frame.
@@ -2200,9 +2200,11 @@ The whole query funds separate cursor/key and selected-row fetch workspaces befo
 opens. IN lists materialize one key at a time: up to sixteen complete query keys use bounded
 encoded-key duplicate checks; larger complete query lists use a charged bitmap with one
 spill file. Partial probes and multi-key modifications sort and deduplicate locators with spill,
-retaining physical target order for writes. Serial join and binary EXCEPT inputs reuse one
-prepaid cursor workspace after the preceding cursor has closed and repaid its loan; replay,
-recursive, window and volatile plans retain independent workspaces. Deterministic key casts
+retaining physical target order for writes. Serial join, aggregation and binary EXCEPT inputs reuse
+one prepaid cursor workspace after the preceding cursor has closed and repaid its loan; recursive,
+buffering-window and volatile plans retain independent workspaces. An aggregation phase never reads
+its input again, so a phase change opens the shared workspace anew for the lookups still to come,
+and drops it when none is left. Deterministic key casts
 are validated before the first probe, so LIMIT cannot hide an invalid later IN-list key. NULL keys never match; key casts must
 produce the indexed physical type, while widening comparisons retain a scan. Cursor and
 fetch inputs use the same pinned snapshot through staging, publication and concurrent writes.
@@ -2970,6 +2972,13 @@ shipped-engine or stored-format change.
 - A step's extra room is not room for staging: `#ensureStagingRoom` flushes the other partitions
   until the step's bytes are back, and `Pool.free` returns lent bytes before ordinary overflow. A
   page write's loan is repaid before the next page needs one (`join-staging-loan.test.ts`).
+- `JoinRel.keySlots`: a right join may publish the distinct keys of its build side as an array in a
+  parameter slot (`exec/key-slots.ts`). `KeySlotTap` collects them as the build runs; the slot is
+  filled when the build is complete, before the probe side starts, so a scan or lookup there can
+  read `key = ANY(slot)`. Every reader accepts a NULL slot as "no filter": the slot stays NULL when
+  the keys pass `keySlotBytes` (64 KiB, or 1/4096 of a smaller cap) or memory for them is refused.
+  Scans decide the test when they open (`bindKeySlots`); a `keyLookup` marked `nullArrayReadsAll`
+  reads the whole table instead. The key set, like the build, survives a producer phase.
 - Inner, semi and right joins publish runtime filters (exact bitmap, split-block Bloom, bounds)
   when the build stays resident; a filter never drops a row that can match, and stops testing
   when it keeps over 90 % of probes.
@@ -3865,6 +3874,9 @@ not require a home cache directory.
   contract (`exec/fetch.ts`): an explicit, enforced output capacity, charged and bounded staging,
   and partial completion that may reread pages.
 - `apply` memoizes only when evaluation multiplicity is unobservable.
+- `JoinRel.keySlots` names slots a join fills with its build keys. They may hold NULL ("not
+  filtered"), so a reader must keep every row then; `testing/ir-check.ts` checks that the join is
+  their only producer and that only its probe side reads them.
 - `rules.ts` is a table's CHECK, generated and default expressions in IR form: lowering builds
   them, the executor compiles them (`compileTableRules`).
 
@@ -3973,6 +3985,28 @@ not require a home cache directory.
   with GROUP BY / HAVING inside them (INVENTORY.md "Still needed" 4). Typed preparation
   supports multiple FULL joins, FULL joins under windows, and NATURAL FULL JOIN; the shipped
   executor retains its separate sole-FULL-join rewrite and NATURAL FULL refusal.
+- Page first (`page-first.ts`, after the planner rewrites, before common subexpressions): a page of
+  parents with values from correlated subqueries costs what the page costs.
+  1. LIMIT / OFFSET, and an ORDER BY … LIMIT whose keys read the outer side only, move below
+     projections and joins that give exactly one row per outer row: a LEFT JOIN onto at most one
+     match per key (`atMostOneMatch`: a grouping, a unique index) or a single row, a mark join, and
+     a join without a condition to an ungrouped aggregate. A filter, DISTINCT, aggregate, window or
+     a sort key over the joined value stops it. Outer expressions that may raise stay below the
+     OFFSET and the sort, where PostgreSQL also evaluates them.
+  2. `page LEFT JOIN R` becomes `R RIGHT JOIN page`, whose key slots (`JoinRel.keySlots`) filter `R`:
+     as a scan filter, or a lookup when an index starts with the key. The filter goes below a
+     grouping or window partition by the key, below projections of it, and across the equality of an
+     inner join; a LEFT JOIN on the way is turned around too (`jsonArrayFrom` inside
+     `jsonArrayFrom`). The page rows carry their position, counted by the streaming
+     `row_number() OVER ()` (`exec/row-ordinal.ts`), and one sort by it restores the order.
+
+  A returned row's scalar subquery still raises 21000. One that only a row skipped by OFFSET would
+  raise is not raised, though PostgreSQL raises it. Volatile plans, writes, init plans and recursive
+  steps are never rewritten, and a constant LIMIT over 4,096 keeps its joins as they were. The two
+  extra sorts and the lookups raise such a plan's minimum memory by 4 to 25 MiB.
+  `testing/page-first-pglite.test.ts` compares generated pages with PostgreSQL and bounds the rows
+  the inner side reads.
+
 - Set operations resolve each pair's column types as PostgreSQL does: an unknown-typed constant
   (NULL, a string literal) takes the other arm's type, and two unknowns are text. UNION ALL runs
   each arm in order into one consumer, holding no rows of its own when no arm can cut a producer

@@ -16090,3 +16090,41 @@ export const FILTER_PUSHDOWN_REACH = [
   "below a set operation",
   "index read",
 ] as const;
+
+/**
+ * A page of parents with correlated values (next/testing/page-first-pglite.test.ts): what the outer
+ * order and the page bounds look like, which values each parent carries, and which routes the
+ * restricted inner side took.
+ */
+export const PAGE_FIRST_REACH = [
+  "limit without order",
+  "order with ties and null keys",
+  "with ties",
+  "offset",
+  "offset past the end",
+  "limit 0",
+  "bounds as parameters",
+  "null key matched by a null-safe equality",
+  "duplicate parent keys",
+  "correlated by an inequality",
+  "several values",
+  "nested values",
+  "lateral",
+  "left join on a unique key",
+  "exists",
+  "a returned row's subquery has two rows",
+  "only a skipped row's subquery has two rows",
+  "a parent's expression raises",
+  "no parent's expression raises",
+  "a filter on the value under the page",
+  "a join with several matches under the page",
+  "an inner join under the page",
+  "ordered by the value",
+  "filtered by the value",
+  "window above",
+  "aggregate above",
+  "distinct above",
+  "a page's keys reached a scan",
+  "a page's keys reached an index",
+  "more keys than a slot holds",
+] as const;

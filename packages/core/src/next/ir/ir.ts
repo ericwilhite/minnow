@@ -292,6 +292,12 @@ export type Rel =
        * A NULL or empty array matches nothing; duplicate elements emit each matching row once.
        */
       readonly arrayKeys?: ScalarExpr;
+      /**
+       * With `arrayKeys`: a NULL array matches every row (of the prefix in `keys[0]`) instead of
+       * nothing. Set when the array is a join's key slot (`keySlots`), whose NULL means "not
+       * known", never for a written `= ANY(...)`.
+       */
+      readonly nullArrayReadsAll?: true;
       readonly columns: readonly number[];
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;
@@ -387,6 +393,15 @@ export type Rel =
       readonly nearest?: { readonly end: "lowest" | "highest"; readonly rows: number };
       /** Filters this join's build side publishes into scans under `left`. */
       readonly publishes: readonly RuntimeFilter[];
+      /**
+       * Hash joins: parameter slots this join fills when its build side is complete, before it
+       * runs its probe side. `slot` (type: array of the key's type) gets the distinct non-NULL
+       * build values of key `key`, in no given order; or NULL when the join does not hold them all
+       * (too many, or no memory). Only relations under `left` may read the slot, and a NULL must
+       * keep every row there: the keys only narrow what the probe side reads, and the join still
+       * compares every row.
+       */
+      readonly keySlots?: ReadonlyArray<{ readonly slot: number; readonly key: number }>;
     })
   | (RelBase & {
       readonly op: "aggregate";

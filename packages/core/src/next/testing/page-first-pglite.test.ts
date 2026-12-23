@@ -1,0 +1,767 @@
+/**
+ * A page of parents whose rows carry values from correlated subqueries (lower/page-first.ts),
+ * against PostgreSQL (PGlite), the authority for rows and errors.
+ *
+ * The rewrite computes only the page, so the generator varies what decides a page (order, ties, NULL
+ * keys, bounds), what the rows carry, and what stands above the page and must stop the rewrite. Rows
+ * PostgreSQL does not define are compared for what it does define: without ORDER BY, any page of
+ * the right size whose rows are rows of the unlimited query; WITH TIES, the same rows in any order
+ * among peers.
+ *
+ * A scalar subquery with two rows raises 21000 for a returned row. PostgreSQL also evaluates it for
+ * the rows OFFSET skips; this engine does not, so there the expected rows are the page without it.
+ *
+ * The second half pins the work: the rows the inner side reads for a page.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createReach, PAGE_FIRST_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { JsonPhaseOperator } from "../exec/json-phase.js";
+import type { Rel } from "../ir/ir.js";
+import { Governor } from "../memory/governor.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { oracleRows } from "./differential-adapter.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+import { StorageCore } from "./storage-core.js";
+
+type State = (typeof PAGE_FIRST_REACH)[number];
+type Rows = ReadonlyArray<Record<string, unknown>>;
+
+const CARDINALITY: readonly State[] = [
+  "a returned row's subquery has two rows",
+  "only a skipped row's subquery has two rows",
+];
+
+const ROW_COUNT = [
+  "a filter on the value under the page",
+  "a join with several matches under the page",
+  "an inner join under the page",
+] as const satisfies readonly State[];
+
+const RAISING: readonly State[] = ["a parent's expression raises", "no parent's expression raises"];
+
+const PARENTS = 260;
+const CHILDREN = 1_500;
+/** The default cap of a 4 GB device. Its key slots hold 32 KiB: fewer than 240 `w` keys. */
+const TIGHT_CAP = 128 * 1024 * 1024;
+
+/** `t` and `ti` hold the same rows; `ti` has an index on each correlation column. */
+const childTable = (name: string): string[] => [
+  `CREATE TABLE ${name}(id INT PRIMARY KEY, grp INT, k BIGINT, s TEXT, u UUID, w TEXT, val INT, amt NUMERIC(8,2))`,
+  `INSERT INTO ${name} SELECT i,
+     CASE WHEN i % 11 = 0 THEN NULL ELSE i * 7 % 300 END,
+     CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 5 % 90)::bigint * 9007199254740 END,
+     CASE WHEN i % 17 = 0 THEN NULL ELSE 'k' || i * 3 % 70 END,
+     ('00000000-0000-0000-0000-' || lpad((i * 7 % 300)::text, 12, '0'))::uuid,
+     repeat('w', 300) || i * 7 % 300,
+     CASE WHEN i % 5 = 0 THEN NULL ELSE i % 23 END,
+     (i % 37) / 4.0
+   FROM generate_series(1, ${String(CHILDREN)}) AS x(i)`,
+];
+const SETUP = [
+  "CREATE TABLE g(id INT PRIMARY KEY, k BIGINT, s TEXT, u UUID, w TEXT, name TEXT, v INT)",
+  // Repeated and NULL keys and names, and keys no child has.
+  `INSERT INTO g SELECT i,
+     CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 100)::bigint * 9007199254740 END,
+     CASE WHEN i % 10 = 0 THEN NULL ELSE 'k' || i % 80 END,
+     ('00000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid,
+     repeat('w', 300) || i,
+     CASE WHEN i % 7 = 0 THEN NULL ELSE 'name ' || i * 31 % 40 END,
+     i % 6
+   FROM generate_series(1, ${String(PARENTS)}) AS x(i)`,
+  ...childTable("t"),
+  ...childTable("ti"),
+  ...["grp", "k", "s", "u", "w"].map((name) => `CREATE INDEX ti_${name} ON ti(${name})`),
+  "CREATE TABLE c(id INT PRIMARY KEY, tid INT, x INT)",
+  "INSERT INTO c SELECT i, i * 11 % 1600, i % 9 FROM generate_series(1, 2500) AS x(i)",
+];
+
+let pg: PGlite;
+let core: StorageCore;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+  core = await new StorageCore().open();
+  for (const statement of SETUP) {
+    await pg.exec(statement);
+    await core.execute(statement);
+  }
+  // Only to make PostgreSQL's plans quick; it has no such index in the engine's `t`.
+  for (const column of ["grp", "k", "s", "u", "w"])
+    await pg.exec(`CREATE INDEX t_${column} ON t(${column})`);
+  await pg.exec("CREATE INDEX c_tid ON c(tid); ANALYZE");
+}, 120_000);
+afterAll(async () => {
+  await core.close();
+  await pg.close();
+});
+
+const plain = (value: unknown): unknown =>
+  JSON.parse(
+    JSON.stringify(value ?? null, (_, inner: unknown) =>
+      typeof inner === "bigint" ? Number(inner) : inner,
+    ),
+  );
+/** JSON columns arrive as text from one engine and as values from the other. */
+const cell = (value: unknown): unknown => {
+  if (typeof value !== "string" || !/^[[{]/.test(value)) return plain(value);
+  return JSON.parse(value) as unknown;
+};
+const cells = (rows: Rows): string[] =>
+  rows.map((row) => JSON.stringify(Object.values(row).map(cell)));
+
+async function postgres(sql: string, params: readonly number[] = []): Promise<Rows> {
+  return (await pg.query<Record<string, unknown>>(sql, [...params])).rows;
+}
+async function engine(
+  sql: string,
+  params: readonly number[] = [],
+  governor?: Governor,
+): Promise<Rows> {
+  const result = await core.execute(sql, params, undefined, governor);
+  if (!("batches" in result)) throw new Error(`no rows: ${sql}`);
+  return oracleRows(result);
+}
+const codeOf = (error: unknown): unknown => {
+  for (let at = error; at instanceof Error; at = at.cause)
+    if ("sqlState" in at || "code" in at)
+      return "sqlState" in at ? at.sqlState : (at as { code: unknown }).code;
+  return error;
+};
+/** `run`'s rows, or the SQLSTATE it raised. */
+async function outcome(run: Promise<Rows>): Promise<Rows | string> {
+  try {
+    return await run;
+  } catch (error) {
+    const code = codeOf(error);
+    if (typeof code !== "string") throw error;
+    return code;
+  }
+}
+
+function rels(rel: Rel): Rel[] {
+  const children =
+    rel.op === "join"
+      ? [rel.left, rel.right]
+      : rel.op === "setOp"
+        ? rel.inputs
+        : "input" in rel
+          ? [rel.input]
+          : [];
+  return [rel, ...children.flatMap(rels)];
+}
+const planOf = (sql: string): Rel[] => rels(core.prepare(sql).plan.root);
+
+// ---- The generator ----
+
+/** A correlation column: the parent's expression, the child's, and whether a NULL can match. */
+const KEYS = {
+  id: ["g.id", "grp"],
+  bigint: ["g.k", "k"],
+  text: ["g.s", "s"],
+  uuid: ["g.u", "u"],
+  wide: ["g.w", "w"],
+} as const;
+type KeyName = keyof typeof KEYS;
+type Relation = "=" | "<" | "null-safe";
+interface Value {
+  readonly kind:
+    | "count"
+    | "sum"
+    | "avg"
+    | "max"
+    | "latest"
+    | "json"
+    | "text list"
+    | "nested"
+    | "lateral"
+    | "parent"
+    | "exists"
+    | "one";
+  readonly key: KeyName;
+  readonly relation: Relation;
+  readonly indexed: boolean;
+}
+const value = fc.record<Value>({
+  kind: fc.constantFrom(
+    "count",
+    "sum",
+    "avg",
+    "max",
+    "latest",
+    "json",
+    "text list",
+    "nested",
+    "lateral",
+    "parent",
+    "exists",
+    "one",
+  ),
+  key: fc.constantFrom("id", "bigint", "text", "uuid", "wide", "wide"),
+  relation: fc.constantFrom("=", "=", "=", "null-safe", "<"),
+  indexed: fc.boolean(),
+});
+
+interface Compiled {
+  readonly select: string;
+  readonly from: string;
+}
+function compile(at: number, { kind, key, relation, indexed }: Value): Compiled {
+  const [outer, column] = KEYS[key];
+  const t = `t${String(at)}`;
+  const table = `${indexed ? "ti" : "t"} AS ${t}`;
+  const on =
+    relation === "null-safe" && kind !== "lateral"
+      ? `${t}.${column} IS NOT DISTINCT FROM ${outer}`
+      : // A LATERAL aggregate is correlated by equality only (lower/INVENTORY.md).
+        `${t}.${column} ${relation === "<" && kind !== "lateral" ? "<" : "="} ${outer}`;
+  const scalar = (sql: string): Compiled => ({ select: `(${sql})`, from: "" });
+  switch (kind) {
+    case "count":
+      return scalar(`SELECT count(*)::int FROM ${table} WHERE ${on}`);
+    case "sum":
+      return scalar(`SELECT coalesce(sum(${t}.amt), 0)::text FROM ${table} WHERE ${on}`);
+    case "avg":
+      return scalar(
+        `SELECT round(avg(${t}.val), 3)::text FROM ${table} WHERE ${on} AND ${t}.id > 9`,
+      );
+    case "max":
+      return scalar(`SELECT max(${t}.val) + g.v FROM ${table} WHERE ${on}`);
+    case "latest":
+      return scalar(
+        `SELECT ${t}.val FROM ${table} WHERE ${on} ORDER BY ${t}.val DESC NULLS LAST, ${t}.id LIMIT 1`,
+      );
+    case "json":
+      return scalar(
+        `SELECT coalesce(json_agg(a), '[]') FROM
+         (SELECT ${t}.id, ${t}.val FROM ${table} WHERE ${on} AND ${t}.val < 9 ORDER BY ${t}.id DESC) AS a`,
+      );
+    case "text list":
+      return scalar(
+        `SELECT string_agg(${t}.id::text, ',' ORDER BY ${t}.id) FROM ${table} WHERE ${on} AND ${t}.val = 4`,
+      );
+    case "nested":
+      return scalar(
+        `SELECT coalesce(json_agg(a), '[]') FROM (SELECT ${t}.id,
+           (SELECT coalesce(json_agg(b), '[]') FROM
+             (SELECT c.id, c.x FROM c WHERE c.tid = ${t}.id ORDER BY c.id) AS b) AS cs
+         FROM ${table} WHERE ${on} AND ${t}.val > 17 ORDER BY ${t}.id) AS a`,
+      );
+    case "lateral":
+      return {
+        select: `l${String(at)}.n`,
+        from: ` LEFT JOIN LATERAL (SELECT count(${t}.val)::int AS n FROM ${table} WHERE ${on}) AS l${String(at)} ON true`,
+      };
+    case "parent":
+      // A LEFT JOIN on the child's primary key.
+      return {
+        select: `p${String(at)}.val`,
+        from: ` LEFT JOIN ${indexed ? "ti" : "t"} AS p${String(at)} ON p${String(at)}.id = g.id * 4`,
+      };
+    case "exists":
+      return scalar(`EXISTS (SELECT 1 FROM ${table} WHERE ${on} AND ${t}.val = 3)`);
+    case "one":
+      return scalar(`SELECT ${t}.val FROM ${table} WHERE ${t}.id = g.id * 3`);
+  }
+}
+
+const ORDERS = {
+  none: "",
+  total: "ORDER BY g.name DESC, g.id",
+  nullsFirst: "ORDER BY g.name NULLS FIRST, g.v + g.id DESC, g.id",
+  key: "ORDER BY g.id",
+  ties: "ORDER BY g.name",
+} as const;
+const ABOVE = [
+  "none",
+  "none",
+  "none",
+  "none",
+  "value order",
+  "value filter",
+  "window",
+  "aggregate",
+  "distinct",
+] as const;
+
+const page = fc.record({
+  values: fc.array(value, { minLength: 1, maxLength: 3 }),
+  order: fc.constantFrom(...(Object.keys(ORDERS) as Array<keyof typeof ORDERS>)),
+  limit: fc.constantFrom(0, 1, 2, 5, 17, 60, 240, 240),
+  offset: fc.constantFrom(null, null, 0, 3, 40, 400),
+  bound: fc.boolean(),
+  where: fc.constantFrom("", "", "WHERE g.v > 2", "WHERE g.name IS NULL"),
+  above: fc.constantFrom(...ABOVE),
+  tight: fc.boolean(),
+});
+
+/**
+ * Compares `sql` with PostgreSQL: row for row, or for a page PostgreSQL leaves `open`, that every
+ * row is one of the unlimited query's, each once, and that there are as many: `size` of them, or
+ * for WITH TIES the same names as PostgreSQL's page.
+ */
+async function check(
+  sql: string,
+  params: readonly number[],
+  compare: "exact" | { readonly open: string; readonly size: number | null },
+  tight: boolean,
+): Promise<void> {
+  const governor = tight ? new Governor(TIGHT_CAP) : undefined;
+  const actual = await engine(sql, params, governor);
+  const label = `${sql} ${JSON.stringify(params)}${tight ? " (tight)" : ""}`;
+  if (governor !== undefined) expect(governor.usedBytes, label).toBe(0);
+  const rows = cells(actual);
+  if (compare === "exact") {
+    expect(rows, label).toEqual(cells(await postgres(sql, params)));
+    return;
+  }
+  const all = new Set(cells(await postgres(compare.open)));
+  if (compare.size === null) {
+    const names = (from: Rows) => from.map((row) => row.name);
+    expect(names(actual), label).toEqual(names(await postgres(sql, params)));
+  } else expect(rows.length, label).toBe(Math.min(compare.size, all.size));
+  expect(new Set(rows).size, label).toBe(rows.length);
+  for (const row of rows) expect(all.has(row), `${label}: ${row}`).toBe(true);
+}
+
+describe("a page of parents with correlated values", () => {
+  it.each(seedsFor("next-page-first", [0x9a61, 0x9a62, 0x9a63]))(
+    "agrees with PostgreSQL (seed %i)",
+    { timeout: 180_000 },
+    async (seed) => {
+      const reach = createReach<State>(
+        "page first",
+        PAGE_FIRST_REACH.filter(
+          (state) => ![...CARDINALITY, ...ROW_COUNT, ...RAISING].includes(state),
+        ),
+      );
+      await fc.assert(
+        fc.asyncProperty(
+          page,
+          async ({ values, order, limit, offset: drawn, bound, where, above, tight }) => {
+            reach.beginHistory();
+            const parts = values.map((item, at) => compile(at, item));
+            const select = parts.map((part, at) => `${part.select} AS v${String(at)}`).join(", ");
+            const from = `FROM g${parts.map((part) => part.from).join("")} ${where}`;
+            const ties = order === "ties";
+            // Which peers OFFSET skips is open, so nothing above such a page is defined.
+            const offset = ties && above !== "none" ? null : drawn;
+            const params = bound ? [limit, ...(offset === null ? [] : [offset])] : [];
+            const count = bound ? "$1" : String(limit);
+            const skip = offset === null ? "" : ` OFFSET ${bound ? "$2" : String(offset)}`;
+            const bounds = ties
+              ? `${skip} FETCH FIRST ${bound ? "$1" : count} ROWS WITH TIES`
+              : ` LIMIT ${count}${skip}`;
+            const inner = `SELECT g.id, g.name, ${select} ${from}`;
+            let sql = `${inner} ${ORDERS[order]}${bounds}`;
+            let compare: Parameters<typeof check>[2] = ties ? { open: inner, size: null } : "exact";
+            if (ties && above !== "none") compare = "exact";
+            if (above === "value order") {
+              sql = `SELECT * FROM (${inner}) AS q ORDER BY v0::text DESC NULLS LAST, id LIMIT ${count}${skip}`;
+              compare = "exact";
+            } else if (order === "none") {
+              const size = Math.max(0, Math.min(limit, PARENTS - (offset ?? 0)));
+              compare = { open: inner, size };
+              if (where !== "") {
+                const all = (await postgres(`SELECT count(*)::int AS n FROM g ${where}`))[0]?.n;
+                compare = {
+                  open: inner,
+                  size: Math.max(0, Math.min(limit, Number(all) - (offset ?? 0))),
+                };
+              }
+            } else if (above === "value filter")
+              sql = `SELECT * FROM (${sql}) AS q WHERE v0 IS NOT NULL ORDER BY id`;
+            else if (above === "window")
+              sql = `SELECT id, v0, row_number() OVER (ORDER BY id DESC) AS n FROM (${sql}) AS q ORDER BY id`;
+            else if (above === "aggregate")
+              sql = `SELECT count(*)::int AS n, count(v0)::int AS m, min(id) AS a FROM (${sql}) AS q`;
+            else if (above === "distinct")
+              sql = `SELECT DISTINCT * FROM (SELECT g.v, ${select} ${from}) AS q ORDER BY 1, 2 LIMIT ${count}${skip}`;
+            // PostgreSQL has no equality for json, so none of these forms can hold one.
+            const hasJson = values.some(({ kind }) => kind === "json" || kind === "nested");
+            if (above === "distinct" && order !== "none" && (hasJson || values.length > 1)) return;
+            if (above === "value order" && values[0]?.kind === "sum") return;
+
+            if (above === "none") {
+              if (order === "none") reach.reach("limit without order");
+              if (order === "nullsFirst" || order === "ties")
+                reach.reach("order with ties and null keys");
+              if (ties) reach.reach("with ties");
+              for (const { kind, relation, key } of values) {
+                if (kind === "nested") reach.reach("nested values");
+                if (kind === "lateral") reach.reach("lateral");
+                if (kind === "parent") reach.reach("left join on a unique key");
+                if (kind === "exists") reach.reach("exists");
+                if (kind === "parent" || kind === "one" || limit < 17) continue;
+                if (relation === "<") reach.reach("correlated by an inequality");
+                if (relation === "null-safe" && (key === "bigint" || key === "text"))
+                  reach.reach("null key matched by a null-safe equality");
+                if (key === "bigint" || key === "text") reach.reach("duplicate parent keys");
+              }
+              if (values.length > 1) reach.reach("several values");
+            } else if (order !== "none" || above === "value order")
+              reach.reach(
+                (
+                  {
+                    "value order": "ordered by the value",
+                    "value filter": "filtered by the value",
+                    window: "window above",
+                    aggregate: "aggregate above",
+                    distinct: "distinct above",
+                  } as const
+                )[above],
+              );
+            if (offset !== null && offset > 0) reach.reach("offset");
+            if (offset === 400) reach.reach("offset past the end");
+            if (limit === 0) reach.reach("limit 0");
+            if (bound) reach.reach("bounds as parameters");
+
+            await check(sql, params, compare, tight);
+            const profile = core.lastProfile;
+            const plan = planOf(sql);
+            for (const rel of plan) {
+              const read = profile?.operators.find((op) => op.relId === rel.id)?.rowsOut ?? 0;
+              if (rel.op === "keyLookup" && rel.nullArrayReadsAll === true) {
+                reach.reach("a page's keys reached an index");
+                if (tight && read >= CHILDREN) reach.reach("more keys than a slot holds");
+              }
+              if (rel.op !== "scan" || rel.filter === null) continue;
+              if (
+                !JSON.stringify(rel.filter, (_, inner: unknown) =>
+                  typeof inner === "bigint" ? 0 : inner,
+                ).includes("array_any")
+              )
+                continue;
+              reach.reach("a page's keys reached a scan");
+              if (tight && limit === 240 && read >= CHILDREN)
+                reach.reach("more keys than a slot holds");
+            }
+          },
+        ),
+        { seed, numRuns: 220 },
+      );
+      reach.assertReached();
+    },
+  );
+
+  // What must keep the LIMIT where it is: rows that a filter or an inner join drops below it, and
+  // rows that a join repeats.
+  it.each(seedsFor("next-page-first-row-count", [0x9a81, 0x9a82]))(
+    "keeps a page above what changes the row count (seed %i)",
+    { timeout: 60_000 },
+    async (seed) => {
+      const reach = createReach<State>("page first row count", ROW_COUNT);
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            below: fc.constantFrom(...ROW_COUNT),
+            value,
+            ordered: fc.boolean(),
+            limit: fc.constantFrom(1, 5, 30, 90),
+            offset: fc.constantFrom(0, 0, 4, 60),
+          }),
+          async ({ below, value: drawn, ordered, limit, offset }) => {
+            reach.beginHistory();
+            reach.reach(below);
+            const { select, from } = compile(0, drawn);
+            const table = drawn.indexed ? "ti" : "t";
+            const all =
+              below === "a filter on the value under the page"
+                ? `SELECT id, 0 AS m, v0 FROM
+                     (SELECT g.id, ${select} AS v0, (SELECT count(*) FROM ${table} AS t9 WHERE t9.grp = g.id) AS n FROM g${from}) AS q
+                   WHERE n % 2 = 0`
+                : below === "a join with several matches under the page"
+                  ? `SELECT g.id, m.id AS m, ${select} AS v0 FROM g LEFT JOIN ${table} AS m ON m.grp = g.id${from}`
+                  : `SELECT g.id, m.id AS m, ${select} AS v0 FROM g JOIN ${table} AS m ON m.id = g.id * 8${from}`;
+            const sql = `${all}${ordered ? " ORDER BY id" : ""} LIMIT ${String(limit)} OFFSET ${String(offset)}`;
+            const rows = await engine(sql);
+            const every = await postgres(all);
+            expect(rows.length, sql).toBe(Math.max(0, Math.min(limit, every.length - offset)));
+            // PostgreSQL leaves the order of one parent's rows open; their parents are decided.
+            if (ordered)
+              expect(
+                rows.map((row) => row.id),
+                sql,
+              ).toEqual((await postgres(sql)).map((row) => row.id));
+            const known = new Set(cells(every));
+            const returned = cells(rows);
+            expect(new Set(returned).size, sql).toBe(returned.length);
+            for (const row of returned) expect(known.has(row), `${sql}: ${row}`).toBe(true);
+          },
+        ),
+        { seed, numRuns: 60 },
+      );
+      reach.assertReached();
+    },
+  );
+
+  // PostgreSQL computes a cheap select list before it sorts, so an outer expression that raises for
+  // any parent fails the statement, also for one OFFSET skips or LIMIT cuts.
+  it.each(seedsFor("next-page-first-raising", [0x9aa1]))(
+    "raises what a skipped row's own expressions raise (seed %i)",
+    { timeout: 60_000 },
+    async (seed) => {
+      const reach = createReach<State>("page first raising", RAISING);
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            // Half of them name no parent.
+            zero: fc.integer({ min: 1, max: 2 * PARENTS }),
+            value: value.filter(({ kind }) => kind !== "one"),
+            limit: fc.constantFrom(1, 5, 30),
+            offset: fc.constantFrom(null, 0, 40, 200),
+          }),
+          async ({ zero, value: drawn, limit, offset }) => {
+            reach.beginHistory();
+            const { select, from } = compile(0, drawn);
+            const skip = offset === null ? "" : ` OFFSET ${String(offset)}`;
+            const sql = `SELECT g.id, 1000 / (g.id - ${String(zero)}) AS q, ${select} AS v0
+               FROM g${from} ORDER BY g.name DESC, g.id LIMIT ${String(limit)}${skip}`;
+            const expected = await outcome(postgres(sql));
+            const actual = await outcome(engine(sql));
+            expect(typeof actual === "string" ? actual : cells(actual), sql).toEqual(
+              typeof expected === "string" ? expected : cells(expected),
+            );
+            reach.reach(
+              expected === "22012"
+                ? "a parent's expression raises"
+                : "no parent's expression raises",
+            );
+          },
+        ),
+        { seed, numRuns: 40 },
+      );
+      reach.assertReached();
+    },
+  );
+
+  it.each(seedsFor("next-page-first-cardinality", [0x9a71, 0x9a72]))(
+    "raises 21000 for a returned row only (seed %i)",
+    { timeout: 60_000 },
+    async (seed) => {
+      const reach = createReach<State>("page first cardinality", CARDINALITY);
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            // Children up to here: most parents have one, some two.
+            last: fc.integer({ min: 200, max: 420 }),
+            order: fc.constantFrom("ORDER BY g.name DESC, g.id", "ORDER BY g.id"),
+            limit: fc.constantFrom(1, 2, 5, 30),
+            offset: fc.constantFrom(0, 0, 1, 7, 100),
+            indexed: fc.boolean(),
+          }),
+          async ({ last, order, limit, offset, indexed }) => {
+            reach.beginHistory();
+            const of = (value: string) =>
+              `SELECT g.id, (SELECT ${value} FROM ${indexed ? "ti" : "t"} AS t
+                 WHERE t.grp = g.id AND t.id <= ${String(last)}) AS v
+               FROM g ${order} LIMIT ${String(limit)} OFFSET ${String(offset)}`;
+            const returned = await postgres(of("count(*)::int"));
+            const actual = await outcome(engine(of("t.val")));
+            if (returned.some((row) => Number(row.v) > 1)) {
+              reach.reach("a returned row's subquery has two rows");
+              expect(await outcome(postgres(of("t.val"))), of("t.val")).toBe("21000");
+              expect(actual, of("t.val")).toBe("21000");
+              return;
+            }
+            expect(typeof actual === "string" ? actual : cells(actual), of("t.val")).toEqual(
+              cells(await postgres(of("max(t.val)"))),
+            );
+            const skipped = await postgres(
+              `SELECT count(*)::int AS n FROM (SELECT g.id FROM g ${order} LIMIT ${String(offset)}) AS s
+               WHERE (SELECT count(*) FROM t WHERE t.grp = s.id AND t.id <= ${String(last)}) > 1`,
+            );
+            if (Number(skipped[0]?.n) > 0)
+              reach.reach("only a skipped row's subquery has two rows");
+          },
+        ),
+        { seed, numRuns: 80 },
+      );
+      reach.assertReached();
+    },
+  );
+});
+
+describe("a live page", () => {
+  it.each(seedsFor("next-page-first-live", [0x9a91]))(
+    "follows writes to every table its subqueries read (seed %i)",
+    { timeout: 60_000 },
+    async (seed) => {
+      const random = mulberry32(seed);
+      const below = (n: number) => Math.floor(random() * n);
+      const owner = await publicOwner();
+      const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      const both = async (sql: string) => {
+        await pg.exec(sql);
+        await db.execute(sql);
+      };
+      try {
+        await both("CREATE TABLE lp(id INT PRIMARY KEY, name TEXT)");
+        await both("CREATE TABLE lt(id INT PRIMARY KEY, pid INT, v INT)");
+        await both("CREATE TABLE lc(id INT PRIMARY KEY, tid INT)");
+        await both("CREATE INDEX lt_pid ON lt(pid)");
+        await both("INSERT INTO lp SELECT i, 'p' || i % 7 FROM generate_series(1, 40) AS x(i)");
+        await both("INSERT INTO lt SELECT i, i % 40, i % 5 FROM generate_series(1, 200) AS x(i)");
+        await both("INSERT INTO lc SELECT i, i % 200 FROM generate_series(1, 300) AS x(i)");
+        const sql = `SELECT lp.id, (SELECT count(*)::int FROM lt WHERE lt.pid = lp.id) AS n,
+            (SELECT coalesce(json_agg(a), '[]') FROM (SELECT lt.id, lt.v,
+               (SELECT count(*)::int FROM lc WHERE lc.tid = lt.id) AS m
+             FROM lt WHERE lt.pid = lp.id ORDER BY lt.id) AS a) AS items
+          FROM lp ORDER BY lp.name, lp.id LIMIT 12`;
+        const live = db.liveQuery<Record<string, unknown>>(sql);
+        const stop = live.subscribe(() => undefined);
+        const seen = () => {
+          const snapshot = live.getSnapshot();
+          if (snapshot.status === "error") throw snapshot.error;
+          return snapshot.status === "ready" ? cells(snapshot.rows) : null;
+        };
+        let next = 1_000;
+        for (let step = 0; step < 40; step++) {
+          if (step > 0) {
+            next++;
+            const parent = String(1 + below(40)),
+              child = String(1 + below(200));
+            await both(
+              [
+                `INSERT INTO lt VALUES (${String(next)}, ${parent}, ${String(below(9))})`,
+                `UPDATE lt SET pid = ${parent} WHERE id = ${child}`,
+                `DELETE FROM lt WHERE id = ${child}`,
+                `INSERT INTO lc VALUES (${String(next)}, ${child})`,
+                `DELETE FROM lc WHERE tid = ${child}`,
+                `UPDATE lp SET name = 'p${String(below(9))}' WHERE id = ${parent}`,
+              ][below(6)] ?? "",
+            );
+          }
+          const expected = cells(await postgres(sql));
+          await vi.waitFor(() => {
+            expect(seen(), `step ${String(step)}`).toEqual(expected);
+          }, 5_000);
+        }
+        stop();
+        await live.close();
+      } finally {
+        await db.close();
+        await owner.close();
+      }
+    },
+  );
+});
+
+describe("a page under memory pressure", () => {
+  // The first list is on the build side's way, the second on the probe side: an aggregation that
+  // runs out of memory is cut and goes on in another phase, whose scans read the slots again.
+  it("keeps its keys across the phases of its aggregations", { timeout: 60_000 }, async () => {
+    const store = await new StorageCore().open();
+    try {
+      for (const statement of [
+        "CREATE TABLE pp(id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO pp SELECT i, 'p' || i * 7 % 50 FROM generate_series(1, 200) AS x(i)",
+        "CREATE TABLE pc(id INT PRIMARY KEY, pid INT, pad TEXT)",
+        "INSERT INTO pc SELECT i, i % 200, repeat(chr(97 + i % 26), 6000) FROM generate_series(1, 6000) AS x(i)",
+        "CREATE INDEX pc_pid ON pc(pid)",
+      ]) {
+        await pg.exec(statement);
+        await store.execute(statement);
+      }
+      const list = (test: string) =>
+        `(SELECT coalesce(json_agg(a), '[]') FROM
+           (SELECT pc.id, pc.pad FROM pc WHERE pc.pid = pp.id AND ${test} ORDER BY pc.id) AS a)`;
+      const sql = `SELECT pp.id, ${list("pc.id > 0")} AS a, ${list("pc.id % 2 = 0")} AS b,
+           (SELECT count(*)::int FROM pc WHERE pc.pid = pp.id) AS n
+         FROM pp ORDER BY pp.name, pp.id LIMIT 60 OFFSET 3`;
+      const expected = cells(await postgres(sql));
+      const resumed = vi.spyOn(JsonPhaseOperator.prototype, "resume");
+      let phases = 0;
+      for (const mib of [60, 64, 96]) {
+        resumed.mockClear();
+        const governor = new Governor(mib * 1024 * 1024);
+        const result = await store.execute(sql, [], undefined, governor);
+        if (!("batches" in result)) throw new Error("no rows");
+        expect(cells(oracleRows(result)), `${String(mib)} MiB`).toEqual(expected);
+        expect(governor.usedBytes).toBe(0);
+        phases += resumed.mock.calls.length;
+      }
+      resumed.mockRestore();
+      expect(phases).toBeGreaterThan(0);
+      expect(store.spill.bytesInUse).toBe(0);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("the work of a page", () => {
+  /** Rows each read of a child table produced for `sql`. */
+  async function childReads(sql: string): Promise<number[]> {
+    const plan = planOf(sql);
+    await engine(sql);
+    const catalog = core.harness.path.catalog;
+    return plan.flatMap((rel) => {
+      if (rel.op !== "scan" && rel.op !== "keyLookup" && rel.op !== "indexRange") return [];
+      if (catalog.table(rel.tableId)?.name === "g") return [];
+      return [core.lastProfile?.operators.find((op) => op.relId === rel.id)?.rowsOut ?? 0];
+    });
+  }
+  const json = (sql: string) => `(SELECT coalesce(json_agg(a), '[]') FROM (${sql}) AS a)`;
+
+  // Each parent has five children by `grp`, so ten parents read fifty of 1,500.
+  for (const t of ["t", "ti"])
+    it.each([
+      ["a count", `SELECT g.id, (SELECT count(*) FROM ${t} WHERE ${t}.grp = g.id) FROM g LIMIT 10`],
+      [
+        "a page behind an OFFSET",
+        `SELECT g.id, (SELECT sum(val) FROM ${t} WHERE ${t}.grp = g.id) FROM g ORDER BY g.name, g.id LIMIT 10 OFFSET 20`,
+      ],
+      [
+        "a json list",
+        `SELECT g.id, ${json(`SELECT x.id FROM ${t} AS x WHERE x.grp = g.id ORDER BY x.id`)} FROM g ORDER BY g.id LIMIT 10`,
+      ],
+      [
+        "several values and a LATERAL",
+        `SELECT g.id, (SELECT count(*) FROM ${t} WHERE ${t}.grp = g.id), (SELECT max(${t}.val) FROM ${t} WHERE ${t}.grp = g.id), l.n
+         FROM g LEFT JOIN LATERAL (SELECT count(*) AS n FROM ${t} WHERE ${t}.grp = g.id) AS l ON true
+         WHERE g.v < 5 ORDER BY g.name DESC, g.id LIMIT 10`,
+      ],
+      [
+        "the latest child",
+        `SELECT g.id, (SELECT x.val FROM ${t} AS x WHERE x.grp = g.id ORDER BY x.id DESC LIMIT 1) FROM g ORDER BY g.id LIMIT 10`,
+      ],
+      ["EXISTS", `SELECT g.id, EXISTS (SELECT 1 FROM ${t} WHERE ${t}.grp = g.id) FROM g LIMIT 10`],
+    ])(`reads the page's children only: %s over ${t}`, async (_, sql) => {
+      const reads = await childReads(sql);
+      expect(reads.length).toBeGreaterThan(0);
+      expect(Math.max(...reads), sql).toBeLessThanOrEqual(50);
+    });
+
+  it("reads only the page's rows at both levels of nested lists", async () => {
+    const reads = await childReads(
+      `SELECT g.id, ${json(
+        `SELECT t.id, ${json("SELECT c.id FROM c WHERE c.tid = t.id ORDER BY c.id")} AS cs
+         FROM t WHERE t.grp = g.id ORDER BY t.id`,
+      )} FROM g LIMIT 10`,
+    );
+    // 50 rows of `t`, with one or two of `c` each; `t` is read twice (rows and keys).
+    expect(reads).toHaveLength(3);
+    expect(Math.max(...reads)).toBeLessThanOrEqual(120);
+  });
+
+  it("joins an inequality for the page's parents only", async () => {
+    const sql = "SELECT g.id, (SELECT count(*) FROM t WHERE t.grp < g.id) FROM g LIMIT 10";
+    const plan = planOf(sql);
+    await engine(sql);
+    const inner = plan.find((rel) => rel.op === "join" && rel.kind === "inner");
+    const joined = core.lastProfile?.operators.find((op) => op.relId === inner?.id)?.rowsOut;
+    // Below ten parents' `grp < id`; every parent would join 170,000 pairs.
+    expect(joined).toBeGreaterThan(0);
+    expect(joined).toBeLessThan(10 * 60);
+  });
+
+  it("looks up a unique parent's rows by the page's keys", async () => {
+    const reads = await childReads(
+      "SELECT c.id, t.val FROM c LEFT JOIN t ON t.id = c.tid ORDER BY c.id DESC LIMIT 10",
+    );
+    expect(Math.min(...reads)).toBeLessThanOrEqual(10);
+  });
+});

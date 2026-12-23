@@ -21,6 +21,7 @@ import { compileTableRules } from "../exec/rules.js";
 import type { LoweringContext } from "../lower/lowerer.js";
 import { createLowerer } from "../lower/create.js";
 import { directChunkReads } from "../exec/scan.js";
+import type { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { Harness } from "../write/test-support.js";
@@ -96,7 +97,13 @@ export class StorageCore implements NextCore {
     return this.executor.prepare(lowered.plan);
   }
   /** Caller consumes results concurrently with execution and releases this pin after executed. */
-  start(prepared: PreparedPlan, params: readonly ParameterValue[] = [], signal?: AbortSignal) {
+  start(
+    prepared: PreparedPlan,
+    params: readonly ParameterValue[] = [],
+    signal?: AbortSignal,
+    /** Another governor than the store's, such as one with a small cap. */
+    governor: Governor = this.harness.governor,
+  ) {
     signal?.throwIfAborted();
     const snapshot = this.harness.path.pin();
     let execution: Execution;
@@ -107,7 +114,7 @@ export class StorageCore implements NextCore {
         parameters: params,
         statementTime: 0n,
         ...(signal === undefined ? {} : { signal }),
-        governor: this.harness.governor,
+        governor,
         spill: this.spill,
         queryId: ++this.#queryId,
         reads: directChunkReads,
@@ -125,6 +132,8 @@ export class StorageCore implements NextCore {
     sql: string,
     params: readonly ParameterValue[] = [],
     signal?: AbortSignal,
+    /** The governor a query runs under (`start`). */
+    governor?: Governor,
   ): Promise<NextStatementResult> {
     signal?.throwIfAborted();
     this.lastProfile = null;
@@ -197,7 +206,7 @@ export class StorageCore implements NextCore {
     if (lowered.kind !== "query")
       throw new UnsupportedPlanError(`the adapter's ${lowered.kind}`, { construct: lowered.kind });
     const prepared = this.executor.prepare(lowered.plan);
-    const run = this.start(prepared, params, signal);
+    const run = this.start(prepared, params, signal, governor);
     try {
       const batches = await this.collect(run.execution, prepared);
       this.lastProfile = (await run.execution.executed).profile;

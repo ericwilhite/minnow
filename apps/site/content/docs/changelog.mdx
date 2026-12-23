@@ -145,6 +145,9 @@ for the semver and stored-format compatibility policy.
   work. `UNION`, `INTERSECT`, and `EXCEPT` without `ALL` are about ten times faster, and
   `string_agg`, `array_agg`, and the JSON aggregates with `ORDER BY` about twice as fast over many
   groups. The packages also ship less unused code.
+- **A page computes its own values (`@minnowdb/core`).** A page of rows with values from correlated
+  subqueries (`ORDER BY ... LIMIT 50` beside a `count(*)` or a `json_agg` list per row) now computes
+  them for that page only, not for the whole table.
 - **Queries that compared every pair of rows (`@minnowdb/core`).** These grew with the product of two
   table sizes, and could take from seconds to minutes. They now grow with the rows they match:
   - Joins, `EXISTS`, and per-row counts on a range, such as

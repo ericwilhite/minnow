@@ -105,7 +105,11 @@ type NativeKind =
   | "sort"
   | "returning parameter"
   /** An index next/ builds to check a foreign key (write/catalog.ts); PostgreSQL makes none. */
-  | "foreign key index";
+  | "foreign key index"
+  /** A page row's sort key or early computed value beside its columns (lower/page-first.ts). */
+  | "page value"
+  /** A page row's position, to restore the page's order above its joins. */
+  | "page position";
 
 export type MintKind = keyof typeof LEGACY | NativeKind;
 

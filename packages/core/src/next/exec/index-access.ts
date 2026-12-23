@@ -121,18 +121,17 @@ function varlenLiteralVector(
   };
 }
 
-/** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback.
- * For small `text`/`bytes` arrays (<= 4 elements), emits `inList` so `TableScan` evaluates on
- * encoded/dictionary pages without decoding non-matching strings; numeric/temporal/other scalar
- * types and larger arrays stay on `array_any`'s O(1) hash set (which beats linear interval checks). */
-function buildArrayFallbackFilter(
+function conjunction(conjuncts: readonly ScalarExpr[]): ScalarExpr | null {
+  const [first, ...more] = conjuncts;
+  if (first === undefined) return null;
+  return more.length === 0 ? first : { op: "and", args: conjuncts, type: { kind: "bool" } };
+}
+
+/** The lookup's leading equalities as scan conjuncts; null when a key column is not read. */
+function prefixConjuncts(
   rel: Extract<Rel, { op: "keyLookup" }>,
   indexColumnIds: readonly number[],
-  elemType: PhysicalType,
-  arrayBytes: Uint8Array,
-  arrayCount: number,
-): { readonly filter: ScalarExpr; readonly usesInList: boolean } | null {
-  if (rel.arrayKeys === undefined) return null;
+): ScalarExpr[] | null {
   const prefixTuple = rel.keys[0] ?? [];
   const conjuncts: ScalarExpr[] = [];
   for (let i = 0; i < prefixTuple.length; i++) {
@@ -151,6 +150,24 @@ function buildArrayFallbackFilter(
       type: { kind: "bool" },
     });
   }
+  return conjuncts;
+}
+
+/** Reconstructs the exact scan filter (`prefix = k AND col = ANY(array)`) for adaptive fallback.
+ * For small `text`/`bytes` arrays (<= 4 elements), emits `inList` so `TableScan` evaluates on
+ * encoded/dictionary pages without decoding non-matching strings; numeric/temporal/other scalar
+ * types and larger arrays stay on `array_any`'s O(1) hash set (which beats linear interval checks). */
+function buildArrayFallbackFilter(
+  rel: Extract<Rel, { op: "keyLookup" }>,
+  indexColumnIds: readonly number[],
+  elemType: PhysicalType,
+  arrayBytes: Uint8Array,
+  arrayCount: number,
+): { readonly filter: ScalarExpr; readonly usesInList: boolean } | null {
+  if (rel.arrayKeys === undefined) return null;
+  const prefixTuple = rel.keys[0] ?? [];
+  const conjuncts = prefixConjuncts(rel, indexColumnIds);
+  if (conjuncts === null) return null;
   const arrayColId = indexColumnIds[prefixTuple.length];
   if (arrayColId === undefined) return null;
   const arrayPos = rel.columns.indexOf(arrayColId);
@@ -203,12 +220,8 @@ function buildArrayFallbackFilter(
       type: { kind: "bool" },
     });
   }
-  const first = conjuncts[0];
-  if (first === undefined) return null;
-  return {
-    filter: conjuncts.length === 1 ? first : { op: "and", args: conjuncts, type: { kind: "bool" } },
-    usesInList,
-  };
+  const filter = conjunction(conjuncts);
+  return filter === null ? null : { filter, usesInList };
 }
 export const indexFetchTarget = (cap: number) => Math.min(64 * 1024, batchTargetFor(cap, 4));
 export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
@@ -1488,7 +1501,7 @@ export async function runIndexAccess(
   };
   const runArrayFallbackScan = async (
     table: TableSnapshot,
-    fallbackFilter: ScalarExpr,
+    fallbackFilter: ScalarExpr | null,
     filterCacheBytes: number,
     abortSinkOnCancel: boolean,
   ): Promise<boolean> => {
@@ -1813,10 +1826,33 @@ export async function runIndexAccess(
         }
       };
       try {
-        if (
-          (prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null) &&
-          evaluated.bytes !== null
-        ) {
+        const prefixMatches =
+          prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null;
+        if (prefixMatches && evaluated.bytes === null && rel.nullArrayReadsAll === true) {
+          const table = await runtime.table(rel.tableId, grant);
+          const conjuncts = prefixConjuncts(rel, index.def.columnIds);
+          const scanned =
+            conjuncts !== null &&
+            (await runArrayFallbackScan(
+              table,
+              conjunction(conjuncts),
+              BATCH_ROWS * 32 + 65_536,
+              false,
+            ));
+          if (!scanned) {
+            // No memory for a scan's filter workspace: the whole index range, through the fetch.
+            const range: KeyRange =
+              prefix === null
+                ? { lower: null, upper: null }
+                : {
+                    lower: { kind: "atLeast", key: prefix },
+                    upper: { kind: "through", key: prefix },
+                  };
+            const plan = index.planRange?.(range, "asc");
+            if (!plan) throw new TypeError("Native index has no range plan");
+            await run(plan);
+          }
+        } else if (prefixMatches && evaluated.bytes !== null) {
           const arrayBytes = evaluated.bytes;
           const arrayCount = arrayValueCount(elemType, arrayBytes);
           if (arrayCount > 0) {
