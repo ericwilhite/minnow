@@ -242,6 +242,8 @@ function insertDirectI32Linked(
 }
 /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
+const EMPTY_SLOT_SCRATCH = new Int32Array(0);
+
 export class JoinTable {
   readonly kind: "direct" | "words" | "bytes";
   readonly rows: number;
@@ -307,6 +309,7 @@ export class JoinTable {
     level: number,
     charge: ByteCharge,
     scratchRows: number,
+    slotScratch?: Int32Array,
   ) {
     this.kind = kind;
     this.rows = store.rows;
@@ -315,7 +318,14 @@ export class JoinTable {
     this.#layout = layout;
     this.#level = level;
     this.#charge = charge;
-    this.#slotScratch = new Int32Array(scratchRows);
+    this.#slotScratch =
+      kind === "direct"
+        ? EMPTY_SLOT_SCRATCH
+        : slotScratch !== undefined && slotScratch.length >= scratchRows
+          ? slotScratch
+          : scratchRows === 0
+            ? EMPTY_SLOT_SCRATCH
+            : new Int32Array(scratchRows);
   }
 
   #allocate(bytes: number): boolean {
@@ -352,6 +362,7 @@ export class JoinTable {
       readonly direct?: boolean;
       readonly existenceOnly?: boolean;
       readonly countOnly?: boolean;
+      readonly slotScratch?: Int32Array;
     } = {},
   ): JoinTable | null {
     return runToEnd(
@@ -384,6 +395,7 @@ export class JoinTable {
       readonly direct?: boolean;
       readonly existenceOnly?: boolean;
       readonly countOnly?: boolean;
+      readonly slotScratch?: Int32Array;
     } = {},
     /** The key-byte budget (tests pass one to read the work per step). */
     work: KeyWork = new KeyWork(),
@@ -403,7 +415,16 @@ export class JoinTable {
       if (direct !== undefined) return direct;
     }
     const kind = layout.family === "words" ? "words" : "bytes";
-    const table = new JoinTable(kind, store, keyColumns, layout, level, charge, scratch.capacity);
+    const table = new JoinTable(
+      kind,
+      store,
+      keyColumns,
+      layout,
+      level,
+      charge,
+      scratch.capacity,
+      options.slotScratch,
+    );
     let capacity = 2;
     while (capacity * MAX_LOAD < Math.max(1, rows)) capacity *= 2;
     const shortOnly =

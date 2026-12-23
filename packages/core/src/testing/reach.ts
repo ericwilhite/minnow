@@ -17405,3 +17405,13 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "rows staged",
   "refused beside a flush that waits for it",
 ] as const;
+
+/** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
+export const JOIN_SPILL_PRESSURE_REACH = [
+  "more than one spill level",
+  "chunked single-key partitions",
+  "NULL keys spilled",
+  "build side swapped",
+  "zero-growth spill",
+  "cancelled spill",
+] as const;
