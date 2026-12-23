@@ -2069,9 +2069,14 @@ it("does not charge a split UPDATE's tombstones for a future oversized secondary
   }
 });
 
+/**
+ * The smallest cap (within 8 KiB) at which the UPDATE below completes. The writer's room for its
+ * sequence log (`SEQUENCE_LOG_BYTES`) is part of it, with the 1/16 of a cap that is the reserve.
+ */
+const ONLY_THE_WRITE_FITS = 21_948_032 + 18 * 1024;
 it("completes a wide UPDATE with a change feed open at a cap that only fits the write", async () => {
   const h = new Harness("strict", "memory", undefined, undefined, { merges: { mode: "off" } });
-  Object.defineProperty(h, "governor", { value: new Governor(21_948_032) });
+  Object.defineProperty(h, "governor", { value: new Governor(ONLY_THE_WRITE_FITS) });
   const path = await h.open();
   try {
     void path.changes;

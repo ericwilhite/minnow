@@ -458,7 +458,13 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       await core.execute(`UPDATE t SET s = '${"q".repeat(48)}'`);
       await core.harness.path.quiesce();
       const mine = checkRow(seen, row("complete grow"));
-      for (const request of mine) expect(request.report).toBe("owner work");
+      expect(mine.map((request) => request.report)).toContain("owner work");
+      // A commit's growth is its session's: with no statement open it keeps only the writer's.
+      for (const request of mine)
+        if (request.report !== "owner work") {
+          expect([...(request.holdings?.grants ?? [])]).toEqual([]);
+          sameGrants(request.holdings?.lent?.grants, writerOf(core.harness.path));
+        }
       expect(steps.length, "a statement step's growth").toBeGreaterThan(0);
       for (const { holdings, lent, writer } of steps) {
         expect(holderReportOf({ holdings: () => holdings })).toBe("held grants and a lent owner");

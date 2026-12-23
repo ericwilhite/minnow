@@ -129,7 +129,13 @@ import type { Statement } from "../access/modify.js";
 import type { SequenceAccess } from "../access/write-path.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, PhysicalPlan } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
+import type {
+  CallerHoldings,
+  Grant,
+  LentHoldings,
+  MemoryGovernor,
+  StatementHoldings,
+} from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -308,6 +314,9 @@ export interface Execution {
   /** Grants and pins this execution holds until delivered/cancelled (used by autocommit
    * `tx.commit()` so commit-buffer growth never deadlocks behind an `atCommit` RETURNING statement). */
   waitingHoldings?(): StatementHoldings;
+  /** What this execution holds while it waits for something outside it that may wait for that
+   * memory: its caller, or the transaction its `nextval` waits for (`waitForCaller`). */
+  callerHoldings?(): CallerHoldings;
   /** True if this execution observed or advanced any sequence LSN (`nextval`/`setval`). */
   usedSequence?(): boolean;
   /** Cancels (see "Cancellation"). Idempotent; a no-op once `delivered` settled. */

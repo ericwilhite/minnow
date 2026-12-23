@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { SEQUENCE_LOG_BYTES } from "../write/commit-buffers.js";
 import { WriteCredits } from "../write/credits.js";
 import { StorageCore } from "./storage-core.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -12,7 +13,7 @@ afterEach(() => vi.restoreAllMocks());
  * meanwhile, its growth asks again; refused then, the commit must give the funding up. Otherwise no
  * reclaim returns the 6 MiB window from the idle writer, and the safety order, which counts an idle
  * writer's credit as finite, lets a later statement wait for it without end (found beside parked
- * cursors at a 24 MiB cap).
+ * cursors at a 24 MiB cap). Only the room the writer always keeps to log sequences stays.
  */
 it("gives back the window of a commit refused after it was funded", async () => {
   const owner = await publicOwner({ core: new StorageCore() });
@@ -41,7 +42,7 @@ it("gives back the window of a commit refused after it was funded", async () => 
     credits.reclaimIdleForecasts();
     return credits.commits.held - credits.commits.allocated;
   };
-  expect(idleWindow()).toBe(0);
+  expect(idleWindow()).toBe(SEQUENCE_LOG_BYTES);
 
   const METADATA = 64 * 1024;
   let rounds = 0;
@@ -66,7 +67,7 @@ it("gives back the window of a commit refused after it was funded", async () => 
   expect(rounds).toBeGreaterThan(1);
   vi.restoreAllMocks();
   credits.metadata.free(METADATA);
-  expect(idleWindow()).toBe(0);
+  expect(idleWindow()).toBe(SEQUENCE_LOG_BYTES);
 
   await db.execute("INSERT INTO t VALUES (3, 'c')");
   expect((await db.query("SELECT id FROM t ORDER BY id")).rows()).toEqual([{ id: 1 }, { id: 3 }]);

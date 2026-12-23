@@ -213,7 +213,26 @@ it.each(seedsFor("next-cte-rows", [0xc7e1, 0xc7e2]))(
           expect(spill.bytesInUse).toBe(0);
         },
       ),
-      { seed, numRuns: 120 },
+      {
+        seed,
+        numRuns: 120,
+        // Wide pages and no memory left: whether a drawn case has both, and a reader that asks
+        // while no other gives its page back, is up to the scheduler.
+        examples: [
+          [
+            [TEXT],
+            [{ rows: 700, skip: 0 }],
+            400_000,
+            3 * MIB,
+            [
+              { start: 0, pauses: 3, limit: Infinity, failAt: Infinity },
+              { start: 1, pauses: 3, limit: Infinity, failAt: Infinity },
+              { start: 2, pauses: 3, limit: Infinity, failAt: Infinity },
+            ],
+            true,
+          ],
+        ],
+      },
     );
     reach.assertReached();
   },

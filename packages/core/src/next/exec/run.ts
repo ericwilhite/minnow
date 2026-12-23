@@ -2887,14 +2887,15 @@ export class QueryExecution implements Execution {
     if (this.#unpark !== null) return;
     const governor = this.request.governor;
     if (governor.waitForCaller === undefined) return;
-    this.#unpark = governor.waitForCaller(() => this.#callerHoldings());
+    this.#unpark = governor.waitForCaller(() => this.callerHoldings());
   }
 
   /**
-   * What this execution holds while it waits for its caller: its runtime's accounted grants, its
-   * result grant, and what its snapshot keeps from release (its pins, by identity).
+   * What this execution holds while it waits for its caller, or for the transaction a `nextval`
+   * waits for: its runtime's accounted grants, its result grant, and what its snapshot keeps from release (its pins, by
+   * identity).
    */
-  #callerHoldings(): CallerHoldings {
+  callerHoldings(): CallerHoldings {
     const runtime = this.#runtime;
     const held = runtime?.waitingHoldings() ?? null;
     const view = this.request.statement?.view ?? this.request.snapshot ?? undefined;

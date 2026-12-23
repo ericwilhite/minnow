@@ -1,5 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
-import { ownedController, ownedOrNone, sharedSignal } from "../signals.js";
+import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 import { idleGarbageOverBound } from "./idle-garbage.js";
 import { RetrySpinError, retryGuard } from "../memory/retry-guard.js";
 import { StagedExtents, EMPTY_STAGED_EXTENTS } from "./staged-extents.js";
@@ -255,6 +255,7 @@ import { missingVector } from "./missing-value.js";
 import { decodeBody, encodeBody } from "./body.js";
 import {
   COMMIT_MINIMUM_BYTES,
+  SEQUENCE_LOG_BYTES,
   CommitBuffers,
   SMALL_COMMIT_BYTES,
   StreamCommit,
@@ -673,6 +674,9 @@ function minSeq(memtable: Memtable): number {
 
 /** The commit credit recovery keeps: the log appender's header buffer, built when it ends. */
 const RECOVERY_COMMIT_BYTES = LOG_HEADER_BYTES + COMMIT_BUFFER_OVERHEAD;
+/** The objects one sequence reservation makes while it is encoded, and the longest body it has. */
+const SEQUENCE_WORKSPACE_BYTES = 1024;
+const SEQUENCE_BODY_BYTES = 64;
 
 /**
  * Opening needs more memory than the cap allows for the rows it must replay from the log: they
@@ -812,12 +816,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #commitBuffers: CommitBuffers;
   readonly #commitRuns = new Set<Promise<unknown>>();
   /**
-   * Commit runs carrying a statement's holdings (`#trackCommit`). While such a commit is actively
-   * awaiting governor admission (`#statementCommitWaits > 0`), it is never independent owner work
-   * that could free credit for itself (`#ownWorkIdle`); during non-wait phases (such as FTS scans)
-   * `#statementCommitWaits` is 0 so concurrent readers still see active work.
+   * The commit waits in the governor. Every commit is a statement's or a session's own work
+   * (`commit`), so while it waits there it is never independent owner work that could free credit
+   * for itself (`#ownWorkIdle`); in its other phases (such as FTS scans) this is 0, so concurrent
+   * readers still see active work.
    */
-  readonly #statementCommits = new Set<Promise<unknown>>();
   #statementCommitWaits = 0;
   #commitEncoding = 0;
   #metadataWriters = 0;
@@ -1253,13 +1256,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #logSequence(sequenceId: number, reservedThrough: bigint): MaybePromise<number> {
-    const ready = this.#credits.prepareCommit(this.#commitAbort.signal);
-    if (ready instanceof Promise)
-      return ready.then(() => {
+    // Never a wait in the governor: the statement that asks holds its memory meanwhile, and may
+    // be what the wait would be for. The commit account always keeps this room
+    // (`SEQUENCE_LOG_BYTES`); while queued frames use it, their drain gives it back. A recycle
+    // that itself waits in the governor defers no frame (`#yieldRecycle`).
+    if (this.#credits.queuedOwnWork > 0) this.#yieldRecycle();
+    const { held, allocated, loaned } = this.#commitBuffers.grant;
+    const free = held - allocated - loaned;
+    const needs = SEQUENCE_WORKSPACE_BYTES + this.#appender.appendNeeds(SEQUENCE_BODY_BYTES);
+    if (free < needs) {
+      const drained = this.#appender.drain();
+      if (drained === null) throw new MemoryAdmissionError("sequence log", needs, free);
+      return drained.then(() => {
         this.#check();
         return this.#logSequence(sequenceId, reservedThrough);
       });
-    if (!this.#commitBuffers.grant.allocate(1024))
+    }
+    if (!this.#commitBuffers.grant.allocate(SEQUENCE_WORKSPACE_BYTES))
       throw new Error("Bounded sequence workspace was exhausted");
     try {
       const lsn = this.#appender.append(
@@ -1282,7 +1295,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#afterAppend();
       return lsn;
     } finally {
-      this.#commitBuffers.grant.free(1024);
+      this.#commitBuffers.grant.free(SEQUENCE_WORKSPACE_BYTES);
     }
   }
 
@@ -1382,9 +1395,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
             // replay may need it.
             commits: engine.#recovering
               ? engine.#commitBuffers.grant.allocated + RECOVERY_COMMIT_BYTES
-              : engine.#commitEncoding > 0 || engine.#appender.hasPendingWork
+              : engine.#commitEncoding > 0
                 ? COMMIT_MINIMUM_BYTES
-                : 0,
+                : // The window of a commit whose frames are not written yet, or the smaller room
+                  // that logged a sequence reservation (`#logSequence`): what is held stays, and
+                  // no growth asks for a whole window on its account.
+                  engine.#appender.hasPendingWork
+                  ? Math.min(COMMIT_MINIMUM_BYTES, engine.#commitBuffers.grant.held)
+                  : 0,
           },
     );
     const reclaimWriter = (requestedBytes?: number) => {
@@ -1597,7 +1615,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // The open's own signal ends with the open: the path keeps only its lifetime signal.
       engine.#recoverySignal = engine.#signal;
       // scanLogIncremental has returned its buffer. Its open-only reservation
-      // cannot remain ahead of an independently admitted query after readiness.
+      // cannot remain ahead of an independently admitted query after readiness. The log of
+      // sequences takes its room from it first.
+      credits.keepSequenceLog(SEQUENCE_LOG_BYTES);
       credits.retireRowsMinimum(MINIMUM_BYTES - RECOVERY_SCAN_BYTES);
       // Lifetime holdings (GOVERNOR-WAIT-POLICY): the page cache's fixed slabs, permanent
       // storage and the resident metadata stay charged until close, whatever reclaim asks, so
@@ -4658,7 +4678,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Admit the proposed schema before DDL mutates synchronous state/pins. */
   prepareCatalog(catalog: Catalog): MaybePromise<void> {
-    return this.#prepareMinimum(catalog, undefined, false, undefined, true);
+    const wait = this.#holder?.memoryWait();
+    return this.#prepareMinimum(catalog, wait?.signal, false, wait?.holdings, true);
   }
 
   /** Charges (or returns) resident metadata bytes; async owners handle temporary pressure. */
@@ -5804,11 +5825,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // These operations own only committed data/log work. They remain owned by the
           // write path when this command cancels; no command buffer/undo is abandoned.
           await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
-          await waitCommandMaintenance(this.#flushes, signal);
-        } else {
-          await this.#appender.flush();
-          await this.#flushes;
-        }
+        } else await this.#appender.flush();
+        await this.#awaitFlushes(signal);
       } finally {
         observe?.(need(step), null);
       }
@@ -5824,6 +5842,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
       bytes + (growth?.() ?? 0),
       Math.max(0, this.#grant.held - this.#grant.allocated),
     );
+  }
+
+  /**
+   * Waits for the running flushes on behalf of the statement holding the writer turn. A flush may
+   * have to grow its metadata, and the statement keeps its query's memory through this wait: when
+   * the governor says that growth can never be served beside it (`ownerWorkBlocked`), for
+   * `QUIET_TICKS` ticks without progress, the statement is refused (53200) rather than left
+   * waiting for a flush that waits for it. The flush stays queued and runs once the statement
+   * unwinds. The ticks let a flush that is only writing end first: another growth of the owner's
+   * (a merge's) may be the one that is blocked.
+   */
+  async #awaitFlushes(signal: AbortSignal | undefined): Promise<void> {
+    const holdings = this.#holder?.memoryWait()?.holdings;
+    const governor = this.#credits.governor;
+    if (holdings === undefined || governor.ownerWorkBlocked === undefined) {
+      if (signal === undefined) await this.#flushes;
+      else await waitCommandMaintenance(this.#flushes, signal);
+      return;
+    }
+    const refused = ownedController();
+    const linked = linkSignals(signal === undefined ? [refused.signal] : [signal, refused.signal]);
+    let stamp = governor.progressStamp,
+      quiet = 0;
+    const timer = setInterval(() => {
+      const last = stamp;
+      stamp = governor.progressStamp;
+      try {
+        const error =
+          stamp === last
+            ? governor.ownerWorkBlocked?.(this.#credits.holderChain, holdings())
+            : null;
+        if (error == null) quiet = 0;
+        else if (++quiet >= QUIET_TICKS) refused.abort(error);
+      } catch (error) {
+        refused.abort(error);
+      }
+    }, QUIET_TICK_MS);
+    (timer as { unref?: () => void }).unref?.();
+    try {
+      await waitCommandMaintenance(this.#flushes, linked.signal);
+    } finally {
+      clearInterval(timer);
+      linked.release();
+    }
   }
 
   // ── Public API ───────────────────────────────────────────────────────────────────────────
@@ -6448,17 +6510,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
   }
 
-  /** The resident commit writers and log buffers charged to the commit account (part of
-   * `#lifetimeBytes`). */
+  /** The resident commit writers and log buffers charged to the commit account, and the room it
+   * keeps for sequence reservations (part of `#lifetimeBytes`). */
   #commitsLifetimeBytes(): number {
     const writer = (bytes: ByteWriter) =>
       bytes.bytes.byteLength === 0 ? 0 : bytes.bytes.byteLength + COMMIT_BUFFER_OVERHEAD;
-    return (
+    const resident =
       writer(this.#columns) +
       writer(this.#body) +
       writer(this.#sequenceBody) +
-      this.#appender.residentBytes
-    );
+      this.#appender.residentBytes;
+    return resident + this.#credits.sequenceLogBytes(resident);
   }
 
   /** The lifetime controls charged to the row account (part of `#lifetimeBytes`). */
@@ -6584,9 +6646,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#credits.hasMergeStep &&
       this.#commitEncoding === 0 &&
       !this.#appender.hasPendingWork &&
-      (this.#commitRuns.size === 0 ||
-        (this.#commitRuns.size === this.#statementCommits.size &&
-          this.#statementCommitWaits > 0)) &&
+      (this.#commitRuns.size === 0 || this.#statementCommitWaits > 0) &&
       this.#minimumRuns.size === this.#statementMinimums.size &&
       this.#flushing.size === 0 &&
       !this.#flushScheduled &&
@@ -6635,7 +6695,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         tx.catalog,
         signal,
         tx.nativeCommands,
-        undefined,
+        tx.memoryWait()?.holdings,
         true,
       );
       return admission instanceof Promise ? admission.catch(refused) : admission;
@@ -6658,29 +6718,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
     request: CommitRequest | null,
     holdings?: () => StatementHoldings,
   ): Promise<CommitReceipt> {
-    const commitHoldings =
-      holdings === undefined
-        ? undefined
-        : (): StatementHoldings => {
-            const extra = holdings();
-            return {
-              grants: extra.grants,
-              lent: extra.lent ?? this.writerHoldings(),
-              ...(extra.pins === undefined ? {} : { pins: extra.pins }),
-            };
-          };
+    // A session waits for every commit, whether or not a statement still keeps memory beside it
+    // (a COMMIT, DDL and CREATE TABLE AS keep none): its growth is always a statement's. Named as
+    // the owner's own it was never refused, and waited for good for what only the writer holds.
+    const commitHoldings = (): StatementHoldings => {
+      const extra = holdings?.();
+      return {
+        grants: extra?.grants ?? [],
+        lent: extra?.lent ?? this.writerHoldings(),
+        ...(extra?.pins === undefined ? {} : { pins: extra.pins }),
+      };
+    };
     this.#changes?.prepare(tx, tx.undo);
     if (hasFtsWrites(tx))
-      return this.#trackCommit(
-        this.#commitFts(tx, request, commitHoldings),
-        tx,
-        commitHoldings !== undefined,
-      );
+      return this.#trackCommit(this.#commitFts(tx, request, commitHoldings), tx);
     const staging = this.#txStaging.get(tx);
     if (staging === undefined)
       return this.#commitNow(tx, request, () => null, false, commitHoldings);
     // A large transaction: its staging is made exact first, then its frame names that root.
-    return this.#restage(tx, staging).then(
+    return this.#restage(tx, staging, commitHoldings).then(
       (names) =>
         this.#commitNow(
           tx,
@@ -6708,11 +6764,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
   async #commitFts(
     tx: TransactionImpl,
     request: CommitRequest | null,
-    holdings?: () => StatementHoldings,
+    holdings: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     const minimum = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
     if (minimum instanceof Promise) {
-      await (holdings === undefined ? minimum : this.#withStatementCommitWait(minimum));
+      await this.#withStatementCommitWait(minimum);
     }
     let reservation: FtsMutationCommit | null = null;
     const keyed = await hasFtsKeyedWrites(tx, { signal: this.#commitAbort.signal });
@@ -6730,7 +6786,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#ftsMutationCommit = { tx, reservation };
       }
       const staging = this.#txStaging.get(tx);
-      const names = staging === undefined ? null : await this.#restage(tx, staging);
+      const names = staging === undefined ? null : await this.#restage(tx, staging, holdings);
       if (await hasFtsInserts(tx, { signal: this.#commitAbort.signal })) {
         const previous = this.#ftsPending;
         if (previous && previous.lsn > 0) await this.#appender.durable(previous.lsn);
@@ -6937,8 +6993,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
-    preflighted = false,
-    holdings?: () => StatementHoldings,
+    preflighted: boolean,
+    holdings: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     try {
       this.#check();
@@ -6950,21 +7006,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
         return this.#commitAfterMinimum(commit, tx, request, staged, preflighted, holdings);
       const workspace = tx.commitWorkspaceBytes();
       if (workspace > SMALL_COMMIT_BYTES)
-        return this.#trackCommit(
-          this.#streamCommit(tx, request, staged, holdings),
-          tx,
-          holdings !== undefined,
-        );
+        return this.#trackCommit(this.#streamCommit(tx, request, staged, holdings), tx);
       if (
         !preflighted &&
         (tx.needsCommitPreflight() ||
           (request !== null && jsonBound(request.counts, SMALL_COMMIT_BYTES) > SMALL_COMMIT_BYTES))
       )
-        return this.#trackCommit(
-          this.#preflightCommit(tx, request, staged, holdings),
-          tx,
-          holdings !== undefined,
-        );
+        return this.#trackCommit(this.#preflightCommit(tx, request, staged, holdings), tx);
       let body: Uint8Array;
       if (!this.#commitBuffers.grant.allocate(workspace))
         throw new Error("Bounded commit workspace was exhausted");
@@ -6979,11 +7027,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         body = encodeBody({ request, effects }, this.#body);
       } catch (error) {
         if (!(error instanceof StreamCommit)) throw error;
-        return this.#trackCommit(
-          this.#streamCommit(tx, request, staged, holdings),
-          tx,
-          holdings !== undefined,
-        );
+        return this.#trackCommit(this.#streamCommit(tx, request, staged, holdings), tx);
       } finally {
         for (const buffer of temporaries) this.#commitBuffers.release(buffer);
         temporaries.length = 0;
@@ -7015,13 +7059,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
     preflighted: boolean,
-    holdings?: () => StatementHoldings,
+    holdings: () => StatementHoldings,
   ): Promise<CommitReceipt> {
-    const waited = holdings === undefined ? minimum : this.#withStatementCommitWait(minimum);
+    const waited = this.#withStatementCommitWait(minimum);
     return this.#trackCommit(
       waited.then(() => this.#commitNow(tx, request, staged, preflighted, holdings)),
       tx,
-      holdings !== undefined,
     );
   }
 
@@ -7029,7 +7072,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
-    holdings?: () => StatementHoldings,
+    holdings: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     let length: number;
     this.#commitEncoding++;
@@ -7063,22 +7106,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
-  #trackCommit(
-    run: Promise<CommitReceipt>,
-    tx: TransactionImpl,
-    statement = false,
-  ): Promise<CommitReceipt> {
+  #trackCommit(run: Promise<CommitReceipt>, tx: TransactionImpl): Promise<CommitReceipt> {
     const settled = run.catch((error: unknown) => {
       tx.undoTo(0);
       this.release(tx);
       throw error;
     });
     this.#commitRuns.add(settled);
-    if (statement) this.#statementCommits.add(settled);
     void settled
       .finally(() => {
         this.#commitRuns.delete(settled);
-        this.#statementCommits.delete(settled);
         if (this.#commitRuns.size === 0) this.#credits.dropCommitFunding();
         this.#nativeProgress();
         this.#reclaimable();
@@ -7092,7 +7129,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     tx: TransactionImpl,
     request: CommitRequest | null,
     staged: (tableId: number) => PublishedRows | null,
-    holdings?: () => StatementHoldings,
+    holdings: () => StatementHoldings,
   ): Promise<CommitReceipt> {
     // Keyed FTS mutations enter here directly. A preceding read may have
     // reclaimed the dormant WAL forecast; fund it again before any codec buffer.
@@ -7102,12 +7139,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       guard.retry();
       const metadata = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
       if (metadata instanceof Promise) {
-        await (holdings === undefined ? metadata : this.#withStatementCommitWait(metadata));
+        await this.#withStatementCommitWait(metadata);
         continue;
       }
       const ready = this.#credits.prepareCommit(this.#commitAbort.signal, holdings);
       if (!(ready instanceof Promise)) break;
-      await (holdings === undefined ? ready : this.#withStatementCommitWait(ready));
+      await this.#withStatementCommitWait(ready);
     }
     this.#commitEncoding++;
     try {
@@ -9977,7 +10014,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return Promise.reject(error);
     }
     return this.#trackStaging(
-      this.#metadataAsync(() => this.#stageNow(candidates, signal), signal, true),
+      this.#metadataAsync(
+        () => this.#stageNow(candidates, signal),
+        signal,
+        true,
+        this.#holder?.memoryWait()?.holdings,
+      ),
     );
   }
 
@@ -10004,8 +10046,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * what each table's `publishedRows` names. The rows' only durable form is then exactly the
    * committed rows.
    */
-  #restage(tx: TransactionImpl, id: number): Promise<Map<number, PublishedRows>> {
-    return this.#trackStaging(this.#metadataAsync(() => this.#restageNow(tx, id), undefined, true));
+  #restage(
+    tx: TransactionImpl,
+    id: number,
+    holdings: () => WaitingHoldings,
+  ): Promise<Map<number, PublishedRows>> {
+    return this.#trackStaging(
+      this.#metadataAsync(() => this.#restageNow(tx, id), undefined, true, holdings),
+    );
   }
 
   async #restageNow(tx: TransactionImpl, id: number): Promise<Map<number, PublishedRows>> {
@@ -10860,6 +10908,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       });
   }
 
+  /** The recycle has begun its root: its deferred frames belong to the new log from here on. */
+  #recycleSwitching = false;
+
+  /**
+   * Gives the frames a running recycle deferred to the log it was to replace, while the owner's
+   * work waits in the governor for memory. The recycle flushes every table first, and that growth
+   * may be what waits: for memory of the very statement whose sequence reservation was deferred,
+   * and which waits for the reservation to be durable before its rows are delivered. The recycle
+   * goes on flushing, then gives up, and a later append starts another. Not once its root is being
+   * prepared: nothing waits in the governor from there on.
+   */
+  #yieldRecycle(): void {
+    if (this.#appender.recycling && !this.#recycleSwitching) this.#appender.abandonRecycle();
+  }
+
   /** Recycles the log now (tests); resolves when it is done or was not possible. */
   recycleLog(): Promise<void> {
     this.#maybeRecycle();
@@ -10879,7 +10942,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    *    deferred frames.
    * A crash before 4 resolves recovers from the old root and log; after it, from the new root with
    * an empty (or old-salt) log. An index build whose entries are not yet in runs keeps the global
-   * checkpoint below it; then the recycle gives up and the deferred frames go to the old log.
+   * checkpoint below it; then the recycle gives up and the deferred frames go to the old log. They
+   * go there too when the owner's work waits for memory before step 4 (`#yieldRecycle`).
    */
   async #recycleLog(): Promise<void> {
     this.#publicationSwitch?.("started", "recycle");
@@ -10904,6 +10968,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#pinBudget,
     );
     let writer: ExtentWriter | null = null;
+    // The other order: frames are deferred already when the growth queues.
+    const unsubscribe = this.#credits.onQueuedGrowth(() => {
+      if (this.#appender.deferredCount > 0) this.#yieldRecycle();
+    });
     try {
       this.#check();
       const bytes = this.#appender.end;
@@ -11042,10 +11110,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#tables.get(pending.tableId)?.flushedThroughLsn ??
             0) < pending.lsn,
       );
-      if (unbuilt || uncovered) {
+      if (unbuilt || uncovered || !this.#appender.recycling) {
         this.maintenance.recyclesAbandoned += 1;
         return;
       }
+      this.#recycleSwitching = true;
       for (const [tableId, prepared] of quiet) {
         const state = this.#tables.get(tableId);
         const atCut = this.#catalogAt(cut).table(tableId);
@@ -11117,6 +11186,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         // Before the switch the deferred frames go to the old log; a failure after it (the reset,
         // the new incarnation) fails the appender, so nothing waits on the deferred frames forever.
+        unsubscribe();
+        this.#recycleSwitching = false;
         if (!switched) this.#appender.abandonRecycle();
         else if (this.#appender.recycling)
           this.#appender.failRecycle(new Error("The log reset after a recycle's publish failed"));

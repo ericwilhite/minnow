@@ -398,6 +398,11 @@ for the semver and stored-format compatibility policy.
   cursor, and a write after a refused commit could wait for memory that would never be freed, and
   block later statements. They now fail promptly with `MemoryAdmissionError` (`53200`), and the
   database stays usable.
+- **`nextval()` under a small memory cap (`@minnowdb/core`).** A query that held most of the memory,
+  such as a large sort or join, never finished when it called `nextval()` or filled a `SERIAL` column.
+  It now completes. A `CREATE TABLE ... AS` or `COMMIT` that has no room for its own rows, and a
+  transaction that needs the memory of a query waiting for its `TRUNCATE ... RESTART IDENTITY`, also
+  waited without end; they now fail with `MemoryAdmissionError` (`53200`).
 - **Cursors (`@minnowdb/core`).** A `for await` loop that runs a statement for every frame no longer
   fails at the 256th statement. Closing a cursor early inside a transaction no longer aborts the
   transaction, as with PostgreSQL's `CLOSE`; before, the next statement failed with `25P02` and

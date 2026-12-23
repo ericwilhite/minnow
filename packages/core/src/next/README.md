@@ -683,8 +683,9 @@ use the worker's shared task clock and check cancellation after task yields. Clo
 writer before releasing its inputs and grants, including a commit still counting before append.
 
 `SequenceAccess.next/set` returns a number synchronously while the queue fits, or a Promise under
-pressure or behind a streamed commit. Callers await it before reading sequence output. The testing
-interpreter does this inside every row of a batched INSERT as well as standalone calls. It checks
+pressure or behind a streamed commit. It waits only for the log to drain, never for memory: the
+statement that asks may hold all of it (memory/README.md "Waiting for the caller"). Callers await
+it before reading sequence output. The testing interpreter does this inside every row of a batched INSERT as well as standalone calls. It checks
 cancellation before resuming the input walk after a pressure wait. Strict
 value delivery still waits for the returned LSN's durability. Changing the sequence reservation
 policy is separate work; the existing adaptive blocks remain unchanged.
