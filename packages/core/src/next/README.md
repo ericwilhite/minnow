@@ -67,7 +67,9 @@ Raw JSON prepays an input-sized workspace and retains its spelling. JSONB text c
 extraction preserve exact decimal scale, PostgreSQL key ordering and last-duplicate semantics.
 Expanding expressions (`||`, casts to TEXT, JSON constructors) have two plans, chosen for each
 execution from the widths of the values it reads (`exec/expansion.ts`): small known widths run in
-the ordinary batch operators, wide or unknown ones in the spooled phase described next.
+the ordinary batch operators, wide or unknown ones in the spooled phase described next. A phase
+must bound a JSON document before it parses it, so a document computed from other values
+(`('{"a":' || x || '}')::jsonb`) always runs in the batch operators and grows with its value.
 Expanding JSON uses bounded native spill fragments, retires its producer, then waits cancellably
 for complete re-admission through the shared idle pool. Completed rows are delivered once from
 files using a separately funded row buffer. JSON and eligible hybrid-aggregate producers use

@@ -6,11 +6,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createReach, EXPANSION_CHOICE_REACH } from "../../testing/reach.js";
+import { createReach, EXPANSION_CHOICE_REACH, SINGLE_ROW_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillFile } from "../spill/memory-spill.js";
+import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { spooledCore, StorageCore } from "./storage-core.js";
 
@@ -48,6 +49,7 @@ type Kind =
   | "JSON constructor"
   | "numeric text"
   | "array text"
+  | "computed document"
   | "function of an expansion"
   | "parameter operand";
 interface Expression {
@@ -70,6 +72,9 @@ const leaf = fc.constantFrom<Expression>(
   text("(j->>'none')", "JSON text"),
   text("json_build_object('id',id,'v',v)::text", "JSON constructor"),
   text("jsonb_build_array(k,b)::text", "JSON constructor"),
+  // PostgreSQL parses a document made from other values; only the batch plan can.
+  text(`(('{"k":' || k || ',"a":"' || v || '"}')::jsonb)::text`, "computed document"),
+  text(`(('["' || b || '", 1.50]')::json->>1)`, "computed document"),
   text("$1::text", "parameter operand"),
 );
 /** TEXT expressions; `||` nests to at most four operands so no value passes a megabyte. */
@@ -102,6 +107,7 @@ const SHAPES = [
   "GROUP BY",
   "DISTINCT",
   "aggregate argument",
+  "HAVING",
   "join key",
   "UNION ALL",
   "scalar subquery",
@@ -128,6 +134,8 @@ function statement(shape: Shape, e: string, f: string): string {
       return `SELECT ${seen("e")} FROM (SELECT DISTINCT ${e} e FROM docs) q ORDER BY h`;
     case "aggregate argument":
       return `SELECT k,count(${e})::int c,count(DISTINCT ${f})::int d,md5(max((${e}) COLLATE "C")) m FROM docs GROUP BY k ORDER BY k`;
+    case "HAVING":
+      return `SELECT k,max((${f}) COLLATE "C")||'-' u FROM docs GROUP BY k HAVING md5(max((${e}) COLLATE "C"))||'x'<>'x' ORDER BY k`;
     case "join key":
       return `SELECT l.id,r.id r FROM (SELECT id,${e} e FROM docs) l JOIN (SELECT id,${e} e FROM docs) r ON l.e=r.e ORDER BY l.id,r.id`;
     case "UNION ALL":
@@ -255,6 +263,67 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
 });
 
 /**
+ * A kernel may answer a one-row batch from the buffers the full batch before it used. The last
+ * row of a table one longer than a whole number of batches arrives alone.
+ */
+describe.each(seedsFor("next-expansion-single", [0xc220, 0xc221]))("lone row, seed %i", (seed) => {
+  it("answers a one-row batch after full ones as PostgreSQL does", async () => {
+    const reach = createReach<string>("one-row batches", SINGLE_ROW_REACH);
+    const document = fc.constantFrom("NULL", "'{}'", `'{"k":null}'`, `'{"k":"x"}'`, `'{"k":""}'`);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 2 }),
+        document,
+        document,
+        fc.boolean(),
+        fc.array(expression, { minLength: 2, maxLength: 4 }),
+        async (batches, full, last, stored, expressions) => {
+          reach.beginHistory();
+          const { core, governor } = await openCore(256);
+          const end = batches * BATCH_ROWS;
+          const fill = `INSERT INTO docs SELECT g,'a'||g%4,CASE WHEN g=${String(end)} THEN NULL ELSE 'b' END,
+            CASE WHEN g%7=1 THEN NULL ELSE 'v' END,g,
+            (CASE WHEN g=${String(end)} THEN ${last} ELSE ${full} END)::jsonb,g%3
+            FROM generate_series(0,${String(end)}) g`;
+          try {
+            for (const sql of [DDL, fill]) await core.execute(sql);
+            await pg.exec(`DROP TABLE IF EXISTS docs; ${DDL}; ${fill}`);
+            if (stored) {
+              await core.harness.path.recycleLog();
+              await core.harness.path.quiesce();
+            }
+            const all: Expression[] = [
+              { sql: "j->>'k'", kinds: new Set() },
+              { sql: "(j->'k')::text", kinds: new Set() },
+              ...expressions,
+            ];
+            for (const { sql: e } of all)
+              for (const sql of [
+                `SELECT count(${e})::int c,md5(string_agg(coalesce(${e},'~'),',' ORDER BY id)) h FROM docs`,
+                `SELECT id,${e} e FROM docs WHERE id=1 OR id>=${String(end - 1)} ORDER BY id`,
+                `SELECT id,k FROM docs WHERE (${e}) IS NULL ORDER BY id DESC LIMIT 3`,
+              ]) {
+                const params = sql.includes("$1") ? ["p"] : [];
+                const actual = await core.execute(sql, params);
+                if (!("batches" in actual)) throw new Error("Expected rows");
+                expect(oracleRows(actual), sql).toEqual((await pg.query(sql, params)).rows);
+                expect(governor.usedBytes, sql).toBe(0);
+              }
+            reach.reach(stored ? "stored groups" : "memtable");
+            if (full !== "NULL") reach.reach(last === "NULL" ? "NULL last" : "document last");
+            if (last === "'{}'" && full !== last) reach.reach("missing key last");
+          } finally {
+            await core.close();
+          }
+        },
+      ),
+      { seed, numRuns: 25 },
+    );
+    reach.assertReached();
+  }, 240000);
+});
+
+/**
  * The defect this suite guards: every expanding expression ran one row at a time through scratch
  * files, tens of microseconds and several records a row. Over small values a statement writes no
  * more scratch than the same statement over a plain column.
@@ -337,4 +406,68 @@ it.each([
       await core.close();
     }
   }
+});
+
+/** Every operator of a direct plan is admitted room for one row it makes, however full the cap. */
+it.each([
+  `SELECT k,count(coalesce(a||a||a||(j->>'k'),v,'none'))::int c,
+     count(DISTINCT a||(j->>'none')||jsonb_build_array(k,b)::text)::int d,
+     md5(max((coalesce(a||a||a||(j->>'k'),v,'none')) COLLATE "C")) m FROM docs GROUP BY k ORDER BY k`,
+  `UPDATE docs SET a=a,b=(j::text||(('["'||v||'", 1.50]')::json->>1)||a) WHERE k<>5`,
+])("runs over one small row at 32 MiB: %s", async (sql) => {
+  const { core } = await openCore(32);
+  try {
+    const row = [0, "a0", "b0", "v0", "1.50", '{"k":"t1"}', 0];
+    await pg.exec(`DROP TABLE IF EXISTS docs; ${DDL}`);
+    await pg.query(INSERT, row);
+    await core.execute(DDL);
+    await core.execute(INSERT, row);
+    for (const statement of [sql, "SELECT id,a,b,v,k FROM docs"]) {
+      const actual = await core.execute(statement);
+      const expected = (await pg.query(statement)).rows;
+      if ("batches" in actual) expect(oracleRows(actual)).toEqual(expected);
+    }
+  } finally {
+    await core.close();
+  }
+});
+
+it("parses a computed document at any cap that holds it, or refuses with 53200", async () => {
+  const sql = `SELECT id, md5((('{"b": "' || a || '", "a": ' || k || '}')::jsonb)::text) AS h FROM docs ORDER BY id`;
+  await pg.exec(`DROP TABLE IF EXISTS docs; ${DDL}`);
+  const rows = [1, 2, 3].map((id) => [id, "x".repeat(id * 900_000), null, null, null, null, id]);
+  for (const row of rows) await pg.query(INSERT, row);
+  const expected = (await pg.query(sql)).rows;
+  const outcomes = new Set<string>();
+  for (const mib of [16, 32, 64, 128, 256]) {
+    const { core, governor } = await openCore(mib);
+    try {
+      await core.execute(DDL);
+      const refused: unknown[] = [];
+      for (const row of rows)
+        await core.execute(INSERT, row).catch((error: unknown) => {
+          expect(error).toMatchObject({ sqlState: "53200" });
+          refused.push(error);
+        });
+      if (refused.length > 0) continue;
+      const outcome = await core.execute(sql).then(
+        (result) => {
+          if (!("batches" in result)) throw new Error("Expected rows");
+          expect(oracleRows(result)).toEqual(expected);
+          return "rows";
+        },
+        (error: unknown) => {
+          expect(error).toMatchObject({ sqlState: "53200" });
+          return "refused";
+        },
+      );
+      outcomes.add(outcome);
+      if (mib === 256) expect(outcome).toBe("rows");
+      expect(governor.usedBytes, `${String(mib)} MiB`).toBe(0);
+      expect(core.spill.bytesInUse).toBe(0);
+    } finally {
+      await core.close();
+    }
+  }
+  expect([...outcomes].sort()).toEqual(["refused", "rows"]);
 });

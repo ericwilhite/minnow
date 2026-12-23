@@ -62,6 +62,8 @@ export function installJsonHost(arena: OutputArena, host: JsonHost): void {
 
 const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
+/** `#dirtyWord` after `run`: any validity word may hold set bits. */
+const ANY_WORD = -2;
 
 export class JsonNode implements Compiled {
   readonly #output: FlatVector;
@@ -103,6 +105,12 @@ export class JsonNode implements Compiled {
     this.#validity = out.validity;
     this.#memory = host.memory(this);
   }
+  /** Clears the bits the last result set: the fast path writes one word, `run` any of them. */
+  #clearValidity(): void {
+    if (this.#dirtyWord === ANY_WORD) this.#validity.fill(0);
+    else if (this.#dirtyWord >= 0) this.#validity[this.#dirtyWord] = 0;
+    this.#dirtyWord = -1;
+  }
   discard(job: SlicedJob<Vector>): void {
     job.return(this.#output);
   }
@@ -120,10 +128,7 @@ export class JsonNode implements Compiled {
     const key = keyArg.evaluate(batch, rows);
     const row = rows !== null ? (rows.rows[0] ?? 0) : 0;
     if (!isValidSlot(first, row) || !isValidSlot(key, row)) {
-      if (this.#dirtyWord >= 0) {
-        this.#validity[this.#dirtyWord] = 0;
-        this.#dirtyWord = -1;
-      }
+      this.#clearValidity();
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
       this.#data.offsets[row] = 0;
@@ -173,10 +178,7 @@ export class JsonNode implements Compiled {
       span,
     );
     if (status < 0) return null;
-    if (this.#dirtyWord >= 0) {
-      this.#validity[this.#dirtyWord] = 0;
-      this.#dirtyWord = -1;
-    }
+    this.#clearValidity();
     if (status === 0) {
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
@@ -242,10 +244,7 @@ export class JsonNode implements Compiled {
     return this.host.evaluate(this, batch, rows);
   }
   reset(): void {
-    if (this.#dirtyWord >= 0) {
-      this.#validity[this.#dirtyWord] = 0;
-      this.#dirtyWord = -1;
-    }
+    if (this.#dirtyWord >= 0) this.#clearValidity();
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);
     this.#bytes = 0;
     this.#rawBytes = 0;
@@ -567,6 +566,7 @@ export class JsonNode implements Compiled {
     const indexes = rowsIn(ascending),
       count = countIn(ascending, batch.length);
     this.#validity.fill(0);
+    this.#dirtyWord = ANY_WORD;
     const counter = new JsonOutput(null, this.host.slice);
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;

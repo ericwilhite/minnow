@@ -200,6 +200,11 @@ for the semver and stored-format compatibility policy.
     failed with an internal error.
   - A quoted table name or alias used as a value, such as `json_agg("customers")`, is the whole row
     as a JSON object, as it already was without the quotes. Before, it failed with `42703`.
+  - `->` and `->>` on a `NULL` document now always return `NULL`. Before, a row that the engine
+    reached on its own after a larger group of rows, such as row 2,049 of a table, could return an
+    empty string and be missed by `IS NULL`.
+  - A document put together from text can be cast to `JSON` or `JSONB`, as in
+    `('{"id":' || id || '}')::jsonb`. Before, it was refused with `0A000`.
   - Extremely deep or large SQL is refused with an error instead of exhausting the engine.
 - **PostgreSQL compatibility notes (`@minnowdb/core`).** The notes in `sql-feature-matrix.json`, shown
   on the [compatibility page](/docs/sql/feature-matrix), described 0.x in about 55 places, such as

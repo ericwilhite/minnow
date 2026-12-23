@@ -3938,7 +3938,7 @@ export const JSON_PARAMETER_ENVELOPE_REACH = [
   "VALUES text",
   "SQL NULL",
   "decimal spelling",
-  "typed bound refusal",
+  "computed document",
 ] as const;
 
 /** Literal JSON can be larger than the default result-progress allowance in UTF-8. */
@@ -7248,6 +7248,7 @@ export const SPILL_COST_REACH = [
 
 /** next/testing/expansion-choice.test.ts: both plans of an expanding expression. */
 export const EXPANSION_CHOICE_REACH = [
+  "computed document",
   "direct plan",
   "spooled plan",
   "small values",
@@ -7268,6 +7269,7 @@ export const EXPANSION_CHOICE_REACH = [
   "GROUP BY",
   "DISTINCT",
   "aggregate argument",
+  "HAVING",
   "join key",
   "UNION ALL",
   "scalar subquery",
@@ -7277,6 +7279,15 @@ export const EXPANSION_CHOICE_REACH = [
   "memtable",
   "32 MiB",
   "256 MiB",
+] as const;
+
+/** One-row batches that follow full ones (`expansion-choice.test.ts`). */
+export const SINGLE_ROW_REACH = [
+  "stored groups",
+  "memtable",
+  "NULL last",
+  "document last",
+  "missing key last",
 ] as const;
 
 export const CONCAT_SLICE_REACH = ["complete", "cancel", "bitmap yield", "zero"] as const;

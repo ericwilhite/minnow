@@ -86,6 +86,16 @@ export function expansionSites(root: Rel): readonly Site[] {
   return sites;
 }
 
+/** Whether `site` computes a text, bytes, JSON or array value: as wide as what it reads. */
+export function makesValues(site: Site): boolean {
+  const visit = (expr: ScalarExpr): boolean =>
+    (expr.op !== "column" &&
+      expr.op !== "literal" &&
+      ["text", "bytes", "json", "array"].includes(expr.type.kind)) ||
+    childrenOf(expr).some(visit);
+  return siteExprs(site).some(visit);
+}
+
 /** An integer literal's value; null for any other expression. */
 function literalNumber(expr: ScalarExpr | undefined): number | null {
   if (expr?.op !== "literal") return null;
@@ -367,13 +377,16 @@ const chosen = new WeakMap<
 >();
 
 /**
- * Bytes a direct projection or filter admits (0 for any other operator): its widest row, and room
+ * Bytes a direct projection or filter admits (0 in any other plan): its widest row, and room
  * for a batch of them while that is small beside the cap. An operator above that retains its
  * input may take every other free byte. With room for one row only, the projection would then
- * deliver one-row batches for the rest of the query.
+ * deliver one-row batches for the rest of the query. An operator that only reads an expanded value
+ * (`md5(max(a || b))`) needs room for its own result for the same reason: `computes` admits it one
+ * delivered row.
  */
-export function expansionStepBytes(runtime: QueryRuntime, rel: number): number {
+export function expansionStepBytes(runtime: QueryRuntime, rel: number, computes = false): number {
   const row = chosen.get(runtime)?.rows.get(rel) ?? 0;
+  if (row === 0) return computes ? expansionDeliveredBytes(runtime) : 0;
   return Math.max(
     row,
     Math.min(BATCH_ROWS * row, Math.floor(runtime.sizingBytes / DIRECT_SHARE), STEP_BYTES),
@@ -411,17 +424,20 @@ export function expansionMinimumBytes(
 
 /**
  * The program of a plan with expanding expressions: `direct` when this execution's values are
- * known to be small, else `spooled`.
+ * known to be small, else `spooled`. `spooled` is null for a plan no phase can evaluate; its
+ * wide values run in `direct` too, admitted as the widest small ones and grown from there.
  */
 export function chooseExpansion(
   plan: PhysicalPlan,
   sites: readonly Site[],
   direct: Program,
-  spooled: Program,
+  spooled: Program | null,
 ): Program {
   const program: Program = (runtime, sink): MaybePromise<void> => {
-    const run = (rows: ReadonlyMap<number, number> | null): MaybePromise<void> => {
-      if (rows === null) return spooled(runtime, sink);
+    const run = (bounds: ReadonlyMap<number, number> | null): MaybePromise<void> => {
+      if (bounds === null && spooled !== null) return spooled(runtime, sink);
+      const limit = Math.floor(runtime.sizingBytes / DIRECT_SHARE);
+      const rows = bounds ?? new Map(sites.map((site) => [site.id, limit]));
       chosen.set(runtime, { rows, delivered: deliveredBytes(plan.root, rows) });
       return direct(runtime, sink);
     };

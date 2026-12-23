@@ -56,6 +56,7 @@ import {
   expansionMinimumBytes,
   expansionProgressBytes,
   expansionStepBytes,
+  makesValues,
   expansionSites,
 } from "./expansion.js";
 import { KeyLayout } from "./join-keys.js";
@@ -1285,10 +1286,23 @@ function compileExpansion(
   const sites = options.expansion !== undefined || plan.volatile ? [] : expansionSites(plan.root);
   const recipe = { ...options, controls: options };
   if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
-  // Compiled first: it serves every width, so what it refuses is refused at prepare.
-  const spooled = compileRecipe(plan, { ...recipe, expansion: "spooled" }, inputOnly);
+  const compile = (expansion: "direct" | "spooled", other: { readonly spooled?: Program } = {}) =>
+    compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
+  let spooled: Program;
   try {
-    const direct = compileRecipe(plan, { ...recipe, expansion: "direct", spooled }, inputOnly);
+    spooled = compile("spooled");
+  } catch (error) {
+    if (!(error instanceof UnsupportedPlanError)) throw error;
+    // A phase must bound a JSON document before it parses it, so it refuses a computed one
+    // (`('{"a":' || x || '}')::jsonb`). The batch operators grow for the document they get.
+    try {
+      return chooseExpansion(plan, sites, compile("direct"), null);
+    } catch (refusal) {
+      throw refusal instanceof UnsupportedPlanError ? error : refusal;
+    }
+  }
+  try {
+    const direct = compile("direct", { spooled });
     return chooseExpansion(plan, sites, direct, spooled);
   } catch (error) {
     // Some kernels exist only as a resumable phase.
@@ -3103,6 +3117,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               },
             );
         }
+        const computes = rel.op !== "limit" && makesValues(rel);
         let minimum = 4096;
         const setup = (
           context: CompileContext,
@@ -3129,7 +3144,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   releaseIdle: () => {
                     const effectiveMinimum = Math.max(
                       4096,
-                      minimum + fts.extra(runtime, rel.id) + expansionStepBytes(runtime, rel.id),
+                      minimum +
+                        fts.extra(runtime, rel.id) +
+                        expansionStepBytes(runtime, rel.id, computes),
                     );
                     const idle =
                       grant.held - Math.max(effectiveMinimum, grant.allocated) - grant.loaned;
@@ -3198,7 +3215,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const least = Math.max(4096, minimum + exprCache.literalBytes);
         fixed(
           rel,
-          hasJsonExpr ? (_cap, runtime) => least + expansionStepBytes(runtime, rel.id) : least,
+          hasJsonExpr || computes
+            ? (_cap, runtime) => least + expansionStepBytes(runtime, rel.id, computes)
+            : least,
           rel.id,
           0,
           arrayCacheParamExtra(exprCache),
@@ -3239,7 +3258,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             minimum +
               arrayQuantifiedCacheBytes(exprCache, runtime.params) +
               fts.extra(runtime, rel.id) +
-              expansionStepBytes(runtime, rel.id),
+              expansionStepBytes(runtime, rel.id, computes),
             BATCH_ROWS,
             (context, grant) =>
               rel.op === "limit"

@@ -195,12 +195,9 @@ it("retains document bytes through stored, VALUES, view and CASE sources", async
     if (!("batches" in paramResult)) throw new Error(`Expected JSON parameter rows: ${sql}`);
     expect(oracleRows(paramResult), sql).toEqual((await pg.query(sql, ['{"n":42.00}'])).rows);
   }
-  expect(
-    () => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source"),
-    "unbounded concat document",
-  ).toThrow(
-    expect.objectContaining({ sqlState: "0A000", stage: "execute", construct: "function" }),
-  );
+  const computed = "SELECT (doc || doc)::json ->> 'n' AS j FROM json_source";
+  await expect(pg.query(computed)).rejects.toMatchObject({ code: "22P02" });
+  await expect(core.execute(computed)).rejects.toMatchObject({ sqlState: "22P02" });
   const binarySql = "SELECT '{\"n\":1}'::jsonb ->> 'n' AS j";
   const binaryResult = await core.execute(binarySql);
   if (!("batches" in binaryResult)) throw new Error("Expected JSONB rows");
@@ -406,7 +403,7 @@ it.each(seedsFor("next-json-key-types", [0xb64e, 0xb64f]))(
 );
 
 it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
-  "evaluates bound document parameters through projection aliases and keeps unbounded sources refused (seed %i)",
+  "evaluates bound document parameters through projection aliases, and computed documents (seed %i)",
   async (seed) => {
     const reach = createReach<string>("JSON parameter provenance", JSON_PARAMETER_ENVELOPE_REACH);
     const examples: Array<[number, number, boolean]> = [
@@ -437,18 +434,15 @@ it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
           const result = await core.execute(source, [document]);
           if (!("batches" in result)) throw new Error(`Expected JSON parameter rows: ${source}`);
           expect(oracleRows(result), source).toEqual(expected);
-          // Unbounded expanding expressions (text concat cast to raw JSON) remain refused.
-          expect(() => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source")).toThrow(
-            expect.objectContaining({
-              name: "UnsupportedPlanError",
-              stage: "execute",
-              construct: "function",
-              sqlState: "0A000",
-            }),
-          );
+          // A document computed from stored text has no bound before it runs; it parses all the same.
+          const computed = `SELECT ('[' || doc || ',' || doc || ']')::json -> 1 ->> 'n' AS n
+            FROM json_source ORDER BY id`;
+          const rows = await core.execute(computed);
+          if (!("batches" in rows)) throw new Error(`Expected rows: ${computed}`);
+          expect(oracleRows(rows)).toEqual((await pg.query(computed)).rows);
           reach.reach(["direct", "derived text", "CTE text", "VALUES text"][scope] ?? "");
           reach.reach(isNull ? "SQL NULL" : "decimal spelling");
-          reach.reach("typed bound refusal");
+          reach.reach("computed document");
         },
       ),
       { seed, numRuns: 40 + examples.length, examples },
