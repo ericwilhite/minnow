@@ -137,6 +137,66 @@ inputs retain their selected-row semantics. Admission still splits at 2,048 rows
 are copied before the insertion borrow ends. `write/row-plan.test.ts` checks selection, validity,
 ownership, index keys and reopen, including offsets across partial memtables and admission chunks.
 
+## Bulk writes
+
+What a statement that changes many rows pays once a step instead of once a row. The counts are held
+by `testing/bulk-write-work.test.ts`, the results by `testing/bulk-write-pglite.test.ts` (generated
+histories beside PGlite) and `write/key-sort.test.ts` / `write/key-delta-batch.test.ts`.
+
+- **A DELETE of every row drops the storage** (`exec/modify-truncate.ts` `clearTable`): the
+  catalog's TRUNCATE operation, with its isolation, rollback and replay. It reads no row and logs no
+  key. The rows are visited instead when something is owed each one: RETURNING, a trigger, a foreign
+  key that names the table, a full-text index, or a change feed (a live query was opened). They are
+  also visited inside an explicit transaction, and below `CLEAR_TABLE_ROWS` (8,192). A whole row
+  group of a larger table is still deleted row by row: the log has no record for a range of rows.
+- **Other deletes read keys only.** A step reads the columns of the table's indexes
+  (`readRowColumns`), writes each index's tombstones as one batch, and leaves one undo record
+  (`write/deleted-rows.ts`: row ids, positions, and each index's keys packed in one buffer). The
+  commit body, restamping, FTS notes and the change feed read that record.
+- **Steps follow bytes.** UPDATE and DELETE collect up to 2,048 rows where the rows are narrow
+  (`stepSpoolRows`), else 256. A step holds about `BATCH_TARGET_BYTES` of old rows (`#inSteps`); where
+  a column has no fixed width a first step of 256 rows shows how wide they are. A read the memory cap
+  refuses is done in halves, down to 256 rows (`#readStep`).
+- **Index keys go in as a batch** (`KeyDelta.addBatch`). A slice of up to 2,048 entries is sorted as
+  numbers (five key bytes after the slice's shared prefix, then the entry's place), ties compare
+  whole keys, and the slice merges into the ordered leaves (`mergeSortedBatch`). A refused slice adds
+  nothing. A flush reads the kept order (`#slotsInOrder`) and sorts nothing.
+- **An index build sorts by prefix** (`write/key-sort.ts`): four key bytes and the slot in one
+  double, sorted natively; only ties go another four bytes deeper. Its scratch is 8 bytes a key,
+  charged with the order it builds (`bulkOrderBytes`).
+- **An index range is read by page** (`exec/index-access.ts` `#readSelection`), for every statement:
+  each batch of locators is sorted and read by one `TableScan` of the picked positions, so a page
+  decodes once a batch. The room beside the cursor's own step is never waited for; where a page needs
+  more, the rest is read one row at a time.
+- **MERGE writes a batch's rows by clause** (`MergeWriter.#writeTogether`) when the target has no
+  trigger, full-text index, generated column or closed text set (`allowedValues`) and no clause calls a sequence. Every
+  value is computed and checked before the first write; if one is refused, the batch is done again
+  one row at a time, so the first bad row in row order is the one reported. Two refusals of one batch
+  that only a write can find (a key too long, a target matched twice) come in clause order.
+- **Staging asks the undo log only when it matters** (`#frozenPastBound`), and keeps the answer until
+  a rollback or a staging rewrites the log (`undoRewrites`).
+- **A scan skips a group whose every row is deleted**, so the first read after a bulk write does not
+  walk its marks.
+
+Measured in Node 24 on an M-series laptop with memory storage, each engine in its own process, in ms;
+"first" is the first run in a new process and pays compilation, "best" is the least of 3 to 10 runs.
+`p` has 2,000 rows, `o` 100,000 (indexes on `cid` and `at`), `l` 300,000 (index on `oid`).
+
+| Statement                                                       | Before, first / best | Now, first / best | PGlite, first / best |
+| --------------------------------------------------------------- | -------------------- | ----------------- | -------------------- |
+| UPDATE of 2,020 scattered rows by index range                   | 88 / 30              | 52 / 13           | 19 / 5.3             |
+| The same rows updated again and again                           | 95 / 47              | 84 / 25           | 19 / 15              |
+| `DELETE FROM l`                                                 | 668 / 635            | 4.0 / 1.6         | 96 / 94              |
+| `DELETE FROM l WHERE id % 2 = 0`                                | 363 / 289            | 168 / 128         | 61 / 57              |
+| `CREATE INDEX` over 36-byte random text, 100,000 rows           | 96 / 73              | 104 / 53          | 50 / 45              |
+| `MERGE` of 1,001 rows (501 updates, 500 inserts)                | 91 / 19              | 62 / 6.5          | 4.0 / 2.8            |
+| `UPDATE o SET total = total + 1`                                | 939 / 828            | 545 / 410         | 849 / 847            |
+| `INSERT` of 2,000 rows with md5, a NUMERIC division, a document | 85 / 70              | 80 / 67           | 8.7 / 8.2            |
+
+The INSERT's time is the document: the same statement without it takes 3 to 6 ms, as PGlite's does.
+The page read after an UPDATE (`ORDER BY at DESC, id LIMIT 25`, a scan) costs what it did before: 5 ms
+once warm, 20 to 40 ms for the first one, which is planned again and shares the thread with the flush.
+
 ## Write-memory pressure
 
 Column appends copy into the chunk's charged arrays and clear their borrowed source slot on
@@ -4992,7 +5052,7 @@ exists; this is not an upgrade path for 0.x. The public/shipped engine remains u
 
 ### Accepted keyed FTS mutation history (stage4)
 
-Native `memDelete`/`groupDelete` undo independently invalidates every binding on its table,
+The native `deletes` undo record independently invalidates every binding on its table,
 including direct writers and referential actions. `Statement.noteFtsMutation` is the accepted
 DML seam: it marks an existing accepted row range for upsert (including the insert arm),
 update or delete. Zero accepted rows do nothing. An embedded notification slot is charged

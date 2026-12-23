@@ -160,6 +160,9 @@ for the semver and stored-format compatibility policy.
   index when there is one. Before, every group was computed first. The same goes for `HAVING` on a
   group column, for `UNION` subqueries, and for `LATERAL` and per-row subqueries when the outer query
   selects a few rows by key.
+- **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
+  three times faster, and `DELETE` of every row of a large table no longer visits the rows when
+  nothing needs them.
 - **Reading part of a table by index (`@minnowdb/core`).** A query that reads many rows through a
   secondary index reads each stored page once instead of once per row.
 - **Snapshot import writes in larger units (`@minnowdb/core`).** An import used to write separate row
