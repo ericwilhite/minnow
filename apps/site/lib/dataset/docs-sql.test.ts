@@ -228,7 +228,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     ],
     ...(block === 2 ? { split: (sql: string) => splitBefore(sql, "SELECT") } : {}),
   })),
-  // sql/triggers.mdx (3 blocks)
+  // sql/triggers.mdx (4 blocks)
   {
     file: "sql/triggers.mdx",
     block: 1,
@@ -248,6 +248,12 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   {
     file: "sql/triggers.mdx",
     block: 3,
+    // One statement a paragraph, except the two tables; the trigger's body has its own semicolon.
+    split: (sql) => sql.split(/\n\n|\n(?=CREATE TABLE note_audit)/),
+  },
+  {
+    file: "sql/triggers.mdx",
+    block: 4,
     setup: [
       "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT)",
       "CREATE TABLE order_audit (order_id INTEGER, old_status TEXT, new_status TEXT, changed_at TIMESTAMPTZ)",
@@ -262,10 +268,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(29);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(30);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(29);
+    ).toBe(30);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {
