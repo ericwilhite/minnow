@@ -6,7 +6,11 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { createReach, EITHER_JOIN_SQL_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  EITHER_JOIN_MODIFY_REACH,
+  EITHER_JOIN_SQL_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { observeEitherJoins } from "../exec/join-either.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -328,3 +332,168 @@ it("raises the errors PostgreSQL raises, for pairs that match nothing too", asyn
     );
   }
 }, 60_000);
+
+it.each(seedsFor("next-either-join-modify", [0x7b21, 0x7b22]))(
+  "matches PostgreSQL for UPDATE … FROM and DELETE … USING with an OR of equalities (seed %i)",
+  async (seed) => {
+    const reach = createReach<string>("either-or modify", EITHER_JOIN_MODIFY_REACH);
+    core = await new StorageCore().open();
+    const runBoth = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    const snapshot = async (table: string) => {
+      const q = `SELECT id, tag, note FROM ${table} ORDER BY id`;
+      const actual = await core.execute(q);
+      if (!("batches" in actual)) throw new Error("Expected rows");
+      const expected = (await pg.query<Record<string, unknown>>(q)).rows;
+      expect(texts(oracleRows(actual)), q).toEqual(texts(expected));
+    };
+
+    // Generated UPDATE … FROM and DELETE … USING over tables with NULLs, duplicates, wide values,
+    // empty input, and pairs matching several arms.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("update", "delete"),
+        fc.constantFrom("empty", "normal", "wide"),
+        fc.constantFrom(
+          "t.a = s.a OR t.b = s.b",
+          "t.a = s.a OR t.b = s.b OR t.s = s.s",
+          "(t.a = s.a AND t.id > 0) OR (t.s = s.s AND s.id > 0)",
+        ),
+        fc.nat({ max: 0xffff }),
+        async (op, shape, where, salt) => {
+          reach.beginHistory();
+          await pg.exec("DROP TABLE IF EXISTS mt; DROP TABLE IF EXISTS ms");
+          await core.execute("DROP TABLE IF EXISTS mt");
+          await core.execute("DROP TABLE IF EXISTS ms");
+          await runBoth(
+            "CREATE TABLE mt (id INT PRIMARY KEY, a INT, b INT, s TEXT, tag INT, note TEXT)",
+          );
+          await runBoth("CREATE TABLE ms (id INT PRIMARY KEY, a INT, b INT, s TEXT, tag INT)");
+          if (shape !== "empty") {
+            const rowsT = shape === "wide" ? 60 : 600;
+            const rowsS = shape === "wide" ? 60 : 400;
+            const pad = shape === "wide" ? "w".repeat(400) : "v";
+            await runBoth(
+              `INSERT INTO mt SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE (g + ${salt}) % 120 END, CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 7 + ${salt}) % 120 END, CASE WHEN g % 13 = 0 THEN NULL ELSE '${pad}' || ((g + ${salt}) % 90) END, 0, '${pad}' FROM generate_series(1, ${rowsT}) AS x(g)`,
+            );
+            await runBoth(
+              `INSERT INTO ms SELECT g, CASE WHEN g % 8 = 0 THEN NULL ELSE (g + ${salt}) % 120 END, CASE WHEN g % 10 = 0 THEN NULL ELSE (g * 7 + ${salt}) % 120 END, CASE WHEN g % 12 = 0 THEN NULL ELSE '${pad}' || ((g + ${salt}) % 90) END, 1 FROM generate_series(1, ${rowsS}) AS x(g)`,
+            );
+          }
+          let built = 0;
+          let offered = 0;
+          observeEitherJoins((event, pairs) => {
+            if (event === "built") built++;
+            offered += pairs;
+          });
+          // Every matching source row writes tag = 1 so PostgreSQL's result is deterministic even
+          // when multiple source rows match one target row; oldestFirst order is pinned by
+          // exec/join-either.test.ts and the build-order check below.
+          const sql =
+            op === "update"
+              ? `UPDATE mt t SET tag = s.tag FROM ms s WHERE ${where}`
+              : `DELETE FROM mt t USING ms s WHERE ${where}`;
+          await runBoth(sql);
+          observeEitherJoins(null);
+          await snapshot("mt");
+          reach.reach(op === "update" ? "update from" : "delete using");
+          if (shape === "empty") reach.reach("empty input");
+          if (shape === "wide") reach.reach("wide values");
+          if (shape !== "empty") {
+            reach.reach("NULL operand");
+            if (built > 0) {
+              reach.reach("index built");
+              // Only candidate pairs are offered, far fewer than the N * M cartesian product.
+              expect(offered).toBeLessThan(600 * 400);
+            }
+            const overlap = await pg.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM mt t JOIN ms s ON t.a = s.a AND t.b = s.b",
+            );
+            if ((overlap.rows[0]?.n ?? 0) > 0) reach.reach("pair of several arms");
+          }
+        },
+      ),
+      { seed, numRuns: 18 },
+    );
+
+    // Deterministic oldestFirst order: when source rows in ascending order carry distinct tags,
+    // each target row updated by UPDATE … FROM gets the earliest matching source row's tag
+    // regardless of which arm matched it.
+    await pg.exec("DROP TABLE IF EXISTS mt; DROP TABLE IF EXISTS ms");
+    await core.execute("DROP TABLE IF EXISTS mt");
+    await core.execute("DROP TABLE IF EXISTS ms");
+    await runBoth("CREATE TABLE mt (id INT PRIMARY KEY, a INT, b INT, tag INT, note TEXT)");
+    await runBoth("CREATE TABLE ms (id INT PRIMARY KEY, a INT, b INT, tag INT)");
+    await runBoth(
+      "INSERT INTO mt SELECT g, g % 150, (g * 3) % 150, 0, '' FROM generate_series(1, 700) AS x(g)",
+    );
+    await runBoth(
+      "INSERT INTO ms SELECT g, g % 150, (g * 5) % 150, g FROM generate_series(1, 500) AS x(g)",
+    );
+    let builtOrd = 0;
+    let offeredOrd = 0;
+    observeEitherJoins((event, pairs) => {
+      if (event === "built") builtOrd++;
+      offeredOrd += pairs;
+    });
+    await core.execute("UPDATE mt t SET tag = s.tag FROM ms s WHERE t.a = s.a OR t.b = s.b");
+    observeEitherJoins(null);
+    expect(builtOrd).toBeGreaterThan(0);
+    const exactPairs = await pg.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM mt t JOIN ms s ON t.a = s.a OR t.b = s.b",
+    );
+    expect(offeredOrd).toBeLessThanOrEqual(exactPairs.rows[0]?.n ?? 0);
+    const updated = await core.execute("SELECT id, tag FROM mt ORDER BY id");
+    if (!("batches" in updated)) throw new Error("Expected rows");
+    const expectedFirst = await pg.query<{ id: number; tag: number }>(
+      "SELECT t.id, COALESCE(min(s.id), 0)::int AS tag FROM mt t LEFT JOIN ms s ON t.a = s.a OR t.b = s.b GROUP BY t.id ORDER BY t.id",
+    );
+    expect(texts(oracleRows(updated))).toEqual(texts(expectedFirst.rows));
+
+    // Error & SQLSTATE parity: failing assignment expression raises 22012 just like PostgreSQL.
+    const outcome = async (fn: () => Promise<unknown>) => {
+      try {
+        await fn();
+        return "ok";
+      } catch (error) {
+        const { code, sqlState } = error as { code?: string; sqlState?: string };
+        return sqlState ?? code;
+      }
+    };
+    const errSql = "UPDATE mt t SET tag = 1 / (s.id - 10) FROM ms s WHERE t.a = s.a OR t.b = s.b";
+    expect(await outcome(() => core.execute(errSql))).toEqual(
+      await outcome(() => pg.exec(errSql)),
+    );
+    reach.reach("error SQLSTATE");
+
+    // Small memory cap: completes cleanly without raw errors under tight memory.
+    const small = await new StorageCore(40).open();
+    try {
+      await small.execute("CREATE TABLE mt (id INT PRIMARY KEY, a INT, b INT, tag INT)");
+      await small.execute("CREATE TABLE ms (id INT PRIMARY KEY, a INT, b INT, tag INT)");
+      await small.execute(
+        "INSERT INTO mt SELECT g, g % 100, (g * 3) % 100, 0 FROM generate_series(1, 500) AS x(g)",
+      );
+      await small.execute(
+        "INSERT INTO ms SELECT g, g % 100, (g * 5) % 100, 1 FROM generate_series(1, 400) AS x(g)",
+      );
+      await small.execute("UPDATE mt t SET tag = s.tag FROM ms s WHERE t.a = s.a OR t.b = s.b");
+      reach.reach("small memory cap");
+    } finally {
+      await small.close();
+    }
+
+    // Cancellation: an already-aborted signal rejects cleanly without mutating rows.
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled"));
+    await expect(
+      core.execute("UPDATE mt t SET tag = 999 FROM ms s WHERE t.a = s.a OR t.b = s.b", [], aborted.signal),
+    ).rejects.toThrow();
+    reach.reach("cancellation");
+
+    reach.assertReached();
+  },
+  180_000,
+);

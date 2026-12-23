@@ -16617,6 +16617,24 @@ export const EITHER_JOIN_OPERATOR_REACH = [
   "a pair of several arms",
   "resumed group",
   "oldest rows first",
+  "oldest rows first with index",
+] as const;
+
+/**
+ * Either-or joins in UPDATE … FROM and DELETE … USING against PostgreSQL
+ * (next/testing/either-join-pglite.test.ts).
+ */
+export const EITHER_JOIN_MODIFY_REACH = [
+  "update from",
+  "delete using",
+  "index built",
+  "empty input",
+  "NULL operand",
+  "pair of several arms",
+  "wide values",
+  "small memory cap",
+  "error SQLSTATE",
+  "cancellation",
 ] as const;
 
 /**

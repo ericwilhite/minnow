@@ -1769,8 +1769,6 @@ class Level {
       policy !== "never" &&
       (spec.range ?? spec.either ?? null) !== null &&
       kind !== "mark" &&
-      // An either-or index offers the rows of one arm after the other's.
-      (spec.oldestFirst !== true || (spec.either ?? null) === null) &&
       this.table?.multiplicity === false &&
       next !== null &&
       rows > 0;
@@ -1811,7 +1809,13 @@ class Level {
           chunkVector: (c: number, k: number) => this.chunkVector(c, k),
         };
         if (either !== null)
-          this.#rangeJob = EitherIndex.buildJob(either, build, shared.charge, slice);
+          this.#rangeJob = EitherIndex.buildJob(
+            either,
+            build,
+            shared.charge,
+            slice,
+            shared.spec.oldestFirst === true,
+          );
         else if (range !== null)
           this.#rangeJob = RangeIndex.buildJob(
             range,
