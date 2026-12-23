@@ -17428,3 +17428,13 @@ export const BATCHED_LOAD_REACH = [
   "batch ReadDeniedError fell back to single-blob reads",
   "corrupted statistics mid-chunk rolled back metadata charges",
 ] as const;
+
+/** Lazy per-partition Bloom loading in RunReader (`run-lookup-validation.test.ts`). */
+export const LAZY_RUN_BLOOM_REACH = [
+  "cold open skipped Bloom partitions",
+  "cold lookup read only probed Bloom partition",
+  "warm miss checked cached Bloom synchronously",
+  "cursor read zero Bloom partitions",
+  "corrupt cold Bloom partition refused on lookup",
+  "lookupBounded fell back to block on Bloom ReadDeniedError",
+] as const;
