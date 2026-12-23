@@ -174,6 +174,7 @@ export function streamedField(
       stream: true,
       type,
       length: seen ? bytes.length : null,
+      parts: [bytes],
       read: (visit) => visit(bytes),
     };
   return stream.finish().then((blob) => ({

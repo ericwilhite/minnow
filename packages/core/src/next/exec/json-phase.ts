@@ -144,7 +144,7 @@ export class JsonPhaseOperator implements Operator {
     this.#write = create();
     this.#directory = new TapeDirectory(this.#write, this.#write.pool);
     this.#constructionCleanup.push(() => this.#directory.detach());
-    this.#prefix = new JsonRecords(this.#write, shared.spill, output, shared.deliveryCopies);
+    this.#prefix = new JsonRecords(this.#write, shared.spill, output, shared.deliveryCopies, true);
     this.#constructionCleanup.push(() => this.#prefix.close());
     this.#suffix = new JsonRecords(this.#write, shared.spill, context.input);
     this.#constructionCleanup.push(() => this.#suffix.close());

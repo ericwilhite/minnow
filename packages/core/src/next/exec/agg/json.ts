@@ -32,6 +32,7 @@ import { PageWriter, SpillFiles } from "../spill-pages.js";
 import { ColumnStore } from "../column-store.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
+import { ROW_BATCH_BYTES } from "../row-batch.js";
 import { JsonRecords, type StreamedJsonField } from "../json-records.js";
 import type { JsonPhaseContext, JsonPhase } from "../json-phase.js";
 import { ParameterCheckpoint } from "../parameter-checkpoint.js";
@@ -55,7 +56,8 @@ const ordinaryJsonSortMinimum = (call: AggregateCall): number => {
   const types = ordinaryJsonSortTypes(call);
   return types ? sortMinimumBytes(types) : 0;
 };
-const ownMinimum = (rel: AggregateRel) => (512 << 10) + rel.aggregates.length * (256 << 10);
+const ownMinimum = (rel: AggregateRel) =>
+  (512 << 10) + ROW_BATCH_BYTES + rel.aggregates.length * (256 << 10);
 export const isJsonAggregate = (call: AggregateCall): boolean =>
   isSequenceAggregate(call) ||
   ["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"].includes(call.fn);
@@ -248,6 +250,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
       shared.spill,
       rel.output.map((c) => c.type),
       shared.deliveryCopies,
+      true,
     );
     this.#suffix = new JsonRecords(this.io, shared.spill, context.input);
     this.#keyTypes = rel.groupBy.map((i) => {

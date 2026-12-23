@@ -6562,6 +6562,28 @@ export const JSON_RECORD_WIDTH_REACH = [
   "zero resources",
 ] as const;
 
+/** Finished rows on their way to a checkpoint, alone or in batches (next/exec/row-batch.test.ts). */
+export const JSON_ROW_BATCH_REACH = [
+  "batched",
+  "not batched",
+  "many columns",
+  "copied, then more rows",
+  "small rows and others",
+  "streamed from memory",
+  "streamed from a file",
+  "NULL",
+  "wide number",
+  "large value",
+  "no rows",
+] as const;
+
+/** Finished groups handed on in batches (next/exec/row-batch.test.ts). */
+export const ROW_OUTPUT_REACH = [
+  "batches",
+  "no room for a batch",
+  "a large row between small ones",
+] as const;
+
 /** Actual grouping consumers own key operands; unrelated lanes and delivery do not. */
 export const JSON_GROUP_SCOPED_REACH = [
   "one key",

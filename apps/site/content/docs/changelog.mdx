@@ -261,7 +261,9 @@ for the semver and stored-format compatibility policy.
   times faster.
 - **Faster aggregates (`@minnowdb/core`).** Aggregates with `DISTINCT` or their own `ORDER BY`, such
   as `STRING_AGG(DISTINCT name, ',')` and `SUM(DISTINCT price)`, are two to thirty times faster over
-  many small groups. `MODE`, `PERCENTILE_CONT`, and `PERCENTILE_DISC` are two to four times faster over
+  many small groups. `STRING_AGG`, `ARRAY_AGG`, and the JSON aggregates over thousands of groups are
+  two to four times faster again, because their results no longer travel one group at a time.
+  `MODE`, `PERCENTILE_CONT`, and `PERCENTILE_DISC` are two to four times faster over
   a whole table, and twenty times or more over many small groups, such as a median per customer.
 - **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
   column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times

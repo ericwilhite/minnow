@@ -339,6 +339,9 @@ export class SequenceTransition implements JsonTransition {
       stream: true as const,
       type,
       length,
+      ...(payload.parts && (bitmap === null || bitmap.parts)
+        ? { parts: [header, ...(bitmap?.parts ?? []), ...payload.parts] }
+        : {}),
       read: async (visit: (bytes: Uint8Array) => Promise<void>) => {
         await visit(header);
         if (bitmap) await bitmap.read(visit);

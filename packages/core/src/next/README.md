@@ -2785,6 +2785,11 @@ shipped-engine or stored-format change.
   (`json-stream.ts`); its spill log opens only when a value outgrows the buffer. `jsonb_object_agg`
   holds a group's members in memory (`json-members.ts`, 1,024 members and 24 KiB of keys) and sorts
   them there; a larger group goes through the external sort by key and ordinal.
+  Finished groups wait for each other (`exec/row-batch.ts`): up to 256 rows and 10 KiB of text, JSON
+  and arrays go to the checkpoint as one page, and on to the result as one batch. A row over 2 KiB,
+  or with a `NUMERIC` past 128 bits, goes alone, after the rows before it. The external percentile
+  and restored aggregates hand their groups on the same way (`RowOutput`). The batch never uses
+  bytes a step borrowed; without room for it every group goes alone.
   Growing output streams into charged bounded spill fragments. Once measured, the complete
   native result row is admitted before reconstruction; direct output aliases reserve their
   extra independent copies from the same measured row. Cancellation closes every fragment.

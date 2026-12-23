@@ -24,6 +24,7 @@ import {
   type PushResult,
 } from "../pipeline.js";
 import { Slice } from "../slices.js";
+import { ROW_BATCH_BYTES, RowOutput } from "../row-batch.js";
 import { keysEqual, needsOperands, type SortColumn } from "../sort-keys.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { Charge, Pool } from "../spill-pool.js";
@@ -54,7 +55,7 @@ const ORDERABLE = new Set([
   "enum",
 ]);
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
-const POOL_BASE = 1024 * 1024;
+const POOL_BASE = 1024 * 1024 + ROW_BATCH_BYTES;
 /** Two sets of row numbers and a batch of float8, for one call. */
 const SCRATCH_BYTES = 12 * BATCH_ROWS;
 
@@ -363,6 +364,7 @@ export class OrderedSetOperator implements Operator {
   readonly #sort: SortOperator;
   readonly #accumulators: OrderedSetAccumulator[] = [];
   readonly #keys: ColumnStore;
+  readonly #output: RowOutput;
   readonly #keyTypes: readonly PhysicalType[];
   readonly #keyOrder: readonly SortColumn[];
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
@@ -414,6 +416,11 @@ export class OrderedSetOperator implements Operator {
         ),
       );
     }
+    this.#output = new RowOutput(
+      rel.output.map(({ type }) => type),
+      this.pool,
+      downstream,
+    );
     const sink: Operator = {
       push: (batch) => {
         this.#pending = this.#groups(batch);
@@ -512,14 +519,14 @@ export class OrderedSetOperator implements Operator {
     const columns: Vector[] = this.rel.groupBy.length === 0 ? [] : this.#keys.vectors();
     for (const a of this.#accumulators) columns.push(await a.emit());
     if (restart) for (const a of this.#accumulators) a.restart();
-    if (this.downstream.push({ length: 1, columns, selection: null }) === "blocked")
-      await this.downstream.ready();
+    await this.#output.push(columns);
     this.check();
     this.#started = false;
   }
   async #finishGroups(): Promise<void> {
     this.resetGrant(this.#sortGrant);
     if (this.#started || this.rel.groupBy.length === 0) await this.#emitGroup(false);
+    await this.#output.flush();
     await this.downstream.finish();
   }
   async finish(): Promise<void> {
@@ -550,6 +557,7 @@ export class OrderedSetOperator implements Operator {
         await Promise.allSettled(this.#accumulators.map((a) => a.close())),
       );
       this.#keys.close();
+      this.#output.close();
       this.pool.free(8);
       this.pool.close();
       this.#grants.close();
