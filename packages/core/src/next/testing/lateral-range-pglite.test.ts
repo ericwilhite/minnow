@@ -415,3 +415,28 @@ it("plans a list of sources in proportion to its length", async () => {
   ])
     expect(nodes(16, sub), sub).toBeLessThanOrEqual(2.2 * nodes(8, sub));
 });
+
+it("shares repeated outer-key distinct subplans across many LATERAL range joins", async () => {
+  core = await new StorageCore().open();
+  for (const table of ["t", "q"]) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+  await both("CREATE TABLE t (id INT PRIMARY KEY, lim INT)");
+  await both("CREATE TABLE q (id INT PRIMARY KEY, v INT)");
+  await both("INSERT INTO t SELECT g, (g % 15) * 5 FROM generate_series(1, 30) AS s(g)");
+  await both("INSERT INTO t VALUES (31, NULL)");
+  await both("INSERT INTO q SELECT g, g FROM generate_series(1, 200) AS s(g)");
+  await both("INSERT INTO q VALUES (201, NULL)");
+  const count = 8;
+  const joins = Array.from(
+    { length: count },
+    (_, i) =>
+      `LEFT JOIN LATERAL (SELECT count(*) AS c${String(i)} FROM q WHERE q.v <= t.lim + ${String(i)}) l${String(i)} ON true`,
+  ).join(" ");
+  const cols = Array.from({ length: count }, (_, i) => `l${String(i)}.c${String(i)}`).join(", ");
+  const sql = `SELECT t.id, ${cols} FROM t ${joins} ORDER BY t.id`;
+  const lowered = core.lowerer.lower(sql, core.context());
+  expect(lowered.kind === "query" ? (lowered.plan.sharedPlans?.length ?? 0) : 0).toBeGreaterThan(0);
+  await matches(sql);
+  // Empty inner table stays identical to PostgreSQL.
+  await both("DELETE FROM q");
+  await matches(sql);
+}, 60_000);

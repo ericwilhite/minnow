@@ -165,6 +165,10 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Share repeated subplans with three or more uses even on small tables (`@minnowdb/core`).**
+  Repeated aggregates, `DISTINCT`s, and windows referenced three or more times now share one
+  `SharedRows` subplan regardless of estimated row count, avoiding redundant evaluations in
+  multi-use CTEs and multi-LATERAL range queries.
 - **Faster JSONB containment (`@>`) (`@minnowdb/core`).** `jsonb_contains` now precompiles constant
   right-hand patterns once per batch, walks outer documents without per-row allocations, and exits
   early once canonical key order passes the target key.
