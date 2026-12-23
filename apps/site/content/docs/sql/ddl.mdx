@@ -87,6 +87,7 @@ CREATE UNIQUE INDEX idx_customers_email ON customers (email)
 ```
 
 - Multi-column indexes support mixed `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST` directions.
+- You can add an index to a table of any size. Keys that do not fit in memory are [sorted in parts on storage](/docs/engine/memory#automatic-spilling-to-storage), so the index can be larger than the memory cap.
 - An indexed text key can hold about 13,000 characters (16,384 for a single-column primary key). If a value in a non-unique secondary index is longer, Minnow keeps your write succeeding and marks only that index invalid (`checkIntegrity()` reports it; once the oversized value is fixed, `db.reindex()` rebuilds it online). Primary keys and unique indexes refuse a key that is too long with `IndexKeyLimitError` (SQLSTATE `54000`).
 
 ## Views

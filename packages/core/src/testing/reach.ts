@@ -59,6 +59,31 @@ export const BULK_WRITE_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/index-build-pglite.test.ts: how an index of existing rows was built, and what met it. */
+export const INDEX_BUILD_REACH = [
+  "built in memory",
+  "built as sorted pieces",
+  "pieces merged",
+  "pieces of the cap's own bound",
+  "unique build of distinct keys",
+  "duplicate within a piece",
+  "duplicate across pieces",
+  "foreign key's support index rebuilt",
+  "two builds in one transaction",
+  "rows written before the build in its transaction",
+  "rows written after the build in its transaction",
+  "build undone with its savepoint",
+  "build undone with its transaction",
+  "built index dropped in its transaction",
+  "built table truncated in its transaction",
+  "built table dropped in its transaction",
+  "written before the build's flush",
+  "older reader beside the build",
+  "power lost before the build's flush",
+  "rebuilt as sorted pieces at open",
+  "reopened under a smaller cap",
+] as const;
+
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
 export const TRIGGER_DEFAULT_REACH = [
   "INSERT VALUES",

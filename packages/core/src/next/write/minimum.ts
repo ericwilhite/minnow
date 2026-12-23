@@ -29,6 +29,8 @@ export function writeStepMinimum(
   fanIn: number,
   merging: boolean,
   known: WeakMap<RunRef, RunReader>,
+  /** The most resident run metadata a merge opens: past it, it streams its inputs. */
+  mergeReaders: number,
   check: () => void,
 ): MaybePromise<WriteStepMinimum> {
   function* calculate(): Generator<void, WriteStepMinimum> {
@@ -71,9 +73,14 @@ export function writeStepMinimum(
           keyBytes = Math.max(keyBytes, indexMaximumKeyBytes(index, definition));
         const refs = view.runs.get(index.id) ?? [];
         let missing = 0,
+          largestRun = 0,
           pending = 0;
         for (const ref of refs) {
-          if (!known.has(ref)) missing += RunReader.residentBound(ref);
+          if (!known.has(ref)) {
+            const resident = RunReader.residentBound(ref);
+            missing += resident;
+            largestRun = Math.max(largestRun, resident);
+          }
           mergeBytes = Math.max(mergeBytes, mergeInputBytes(ref));
           keyBytes = Math.max(keyBytes, runKeyBytes(ref));
           yield;
@@ -82,7 +89,11 @@ export function writeStepMinimum(
           pending++; // A delta run, in addition to any already published staged runs.
           for (const ref of memtable.staged?.runs.get(index.id) ?? []) {
             pending++;
-            if (!known.has(ref)) missing += RunReader.residentBound(ref);
+            if (!known.has(ref)) {
+              const resident = RunReader.residentBound(ref);
+              missing += resident;
+              largestRun = Math.max(largestRun, resident);
+            }
             mergeBytes = Math.max(mergeBytes, mergeInputBytes(ref));
             keyBytes = Math.max(keyBytes, runKeyBytes(ref));
             yield;
@@ -90,7 +101,8 @@ export function writeStepMinimum(
           yield;
         }
         runs = Math.max(runs, refs.length + pending);
-        runMetadata = Math.max(runMetadata, missing);
+        // One lookup opens one run at a time; a merge opens its inputs together, up to its bound.
+        runMetadata = Math.max(runMetadata, largestRun, Math.min(missing, mergeReaders));
         yield;
       }
       yield;

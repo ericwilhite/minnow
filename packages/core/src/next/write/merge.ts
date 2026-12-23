@@ -93,6 +93,21 @@ export function mergeWorkingBytes(refs: readonly RunRef[]): number {
   return bytes + (longest > 2048 ? 8 * longest : 0);
 }
 
+/** `mergeWorkingBytes` of `mergeSortedRuns`: each list is one sorted run, one piece open at a time. */
+export function sortedMergeWorkingBytes(lists: ReadonlyArray<readonly RunRef[]>): number {
+  let inputs = 0,
+    longest = 2048;
+  for (const pieces of lists) {
+    let most = 0;
+    for (const ref of pieces) {
+      most = Math.max(most, mergeInputBytes(ref));
+      longest = Math.max(longest, runKeyBytes(ref));
+    }
+    inputs += most;
+  }
+  return MERGE_FIXED_BYTES + inputs + (longest > 2048 ? 8 * longest : 0);
+}
+
 export interface MergePolicy {
   readonly fanIn: number;
   readonly splitBytes: number;
@@ -481,6 +496,21 @@ export interface SortedMergeInput extends Omit<MergeInput, "readers"> {
   /** Each list is ONE sorted run, continuation pieces in order; borrowed until settlement. */
   readonly runs: ReadonlyArray<readonly RunRef[]>;
 }
+/** `runs` (one index's, newest first) as `mergeSortedRuns` takes them: a list per sorted run. */
+export function sortedRunLists(runs: readonly RunRef[]): RunRef[][] {
+  const lists: RunRef[][] = [];
+  for (const run of runs) {
+    const last = lists[lists.length - 1];
+    if (run.continues === true && last !== undefined) last.push(run);
+    else if (run.continues === true) {
+      // A merge that starts inside a sorted run: its first piece here begins the list.
+      const { continues: _continues, ...first } = run;
+      void _continues;
+      lists.push([first]);
+    } else lists.push([run]);
+  }
+  return lists;
+}
 /** Bounded directory/block work: one current piece per logical input, never resident indexes. */
 class PieceCursor implements MergeHead {
   #next = 0;
@@ -561,6 +591,80 @@ export async function mergeSortedRuns(input: SortedMergeInput): Promise<MergeOut
     }
   } finally {
     input.grant.free(control);
+  }
+}
+/**
+ * Whether no two of `lists` (each one sorted run, in key order) can hold a common key: their key
+ * ranges do not meet. It says nothing of a key one list holds twice. False for keys stored out of line, whose bounds may be prefixes.
+ */
+export function runsDisjoint(lists: ReadonlyArray<readonly RunRef[]>): boolean {
+  const ranges: Array<{ readonly min: Uint8Array; readonly max: Uint8Array }> = [];
+  for (const pieces of lists) {
+    const first = pieces[0],
+      last = pieces[pieces.length - 1];
+    if (first === undefined || last === undefined) continue;
+    if (pieces.some((run) => (run.encoding ?? 1) !== 1)) return lists.length < 2;
+    ranges.push({ min: first.minKey, max: last.maxKey });
+  }
+  const order = (a: Uint8Array, b: Uint8Array) => compareBytes(a, 0, a.length, b, 0, b.length);
+  ranges.sort((a, b) => order(a.min, b.min));
+  return ranges.every((range, k) => k === 0 || order(need(ranges[k - 1]).max, range.min) < 0);
+}
+
+/**
+ * The lowest key two entries of `runs` hold (each list is one sorted run), or null: one ordered
+ * pass holding one entry a run. The runs hold no tombstones (an index build's).
+ */
+export async function repeatedKey(input: {
+  readonly space: SpaceReader;
+  readonly budget: ByteBudget;
+  readonly runs: ReadonlyArray<readonly RunRef[]>;
+  /** Called at each slice; it throws to stop the pass. */
+  readonly check: () => void;
+  readonly signal: AbortSignal;
+}): Promise<Uint8Array | null> {
+  const { signal } = input;
+  const cursors: PieceCursor[] = [];
+  const heap = new Heap();
+  let last: Uint8Array = new Uint8Array(0),
+    length = -1,
+    held = 0;
+  try {
+    for (const [k, runs] of input.runs.entries()) {
+      signal.throwIfAborted();
+      const cursor = new PieceCursor(runs, k, input.space, input.budget, signal);
+      cursors.push(cursor);
+      if (await cursor.load()) heap.push(cursor);
+    }
+    for (let read = 1; heap.items.length > 0; read++) {
+      const top = need(heap.items[0]);
+      const { bytes, keyStart, keyEnd } = top;
+      if (length >= 0 && compareBytes(last, 0, length, bytes, keyStart, keyEnd) === 0)
+        return last.slice(0, length);
+      length = keyEnd - keyStart;
+      if (length > last.length) {
+        const capacity = Math.max(256, 2 * length);
+        charged(input.budget, capacity);
+        input.budget.free(held);
+        held = capacity;
+        last = new Uint8Array(capacity);
+      }
+      last.set(bytes.subarray(keyStart, keyEnd));
+      if (top.advance()) heap.down();
+      else {
+        heap.pop();
+        if (await top.load()) heap.push(top);
+      }
+      if ((read & 255) === 0) {
+        input.check();
+        signal.throwIfAborted();
+        if (taskClock.due()) await yieldTask();
+      }
+    }
+    return null;
+  } finally {
+    for (const cursor of cursors) cursor.release();
+    input.budget.free(held);
   }
 }
 async function mergeHeads(

@@ -21,8 +21,8 @@
  * The block index holds about 9 bytes per block and the fences each block's first key, so a run of
  * short keys holds tens of thousands of blocks before either passes the blob cap, and one of 2 KiB
  * keys about 500 (about 1,000 entries). A writer splits its output before then: a merge past
- * `SPLIT_BYTES` (merge.ts), a flush, staging or index build past `RUN_SPLIT_BYTES` (`RunBuilder`
- * `splitBytes`); each piece after the first is marked `RunRef.continues`. An encoder past the
+ * `SPLIT_BYTES` (merge.ts), a flush, staging or a part of an index build (index-build.ts) past
+ * `RUN_SPLIT_BYTES` (`RunBuilder` `splitBytes`); each piece after the first is marked `RunRef.continues`. An encoder past the
  * cap still refuses at finish (`RangeError`): no writer reaches it.
  *
  * ## Reading

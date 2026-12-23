@@ -1,3 +1,4 @@
+import type { IndexBuild } from "./index-build.js";
 import type { StagedExtents } from "./staged-extents.js";
 /**
  * A memtable: one table's rows in memory, at most 65,536 of them (one locator segment), in row-id
@@ -25,6 +26,13 @@ import type { StagedExtents } from "./staged-extents.js";
  * rollback truncates the marks only (`rowCount` drops; `storedRows` keeps the group's count). At
  * commit the marks are restamped like any memtable's; a later flush folds the staged group and
  * runs into the table's directory instead of writing them again.
+ *
+ * ## Built (an index built past its memory bound: write/index-build.ts)
+ * A rowless frozen memtable with `built` holds no rows and no deltas: it is the place of a build's
+ * unpublished runs among the table's memtables, at the build's sequence. The rows before it are in
+ * the runs, every later entry of the index is in a memtable after it, and the flush that publishes
+ * it names the runs in the table's root.
+ *
  * An emptied staging can still hold delta entries from before the rolled-back rows (including
  * committed tombstones). It stays frozen with an empty visible prefix until a rowless flush
  * publishes those entries; rollback must not remove that unrelated state.
@@ -72,6 +80,35 @@ class Counter implements Charge {
   free(bytes: number): void {
     this.grant.free(bytes);
     this.bytes -= bytes;
+    residentChanged();
+  }
+}
+
+/**
+ * What a key delta outside any memtable is charged to (an index build's, while its rows are read):
+ * the write path's grant, counted here until a memtable takes the delta (`Memtable.adoptDelta`).
+ */
+export class DetachedCharge implements Charge {
+  bytes = 0;
+  #owner: Charge;
+  constructor(readonly grant: Charge) {
+    this.#owner = grant;
+  }
+  allocate(bytes: number): boolean {
+    if (!this.#owner.allocate(bytes)) return false;
+    this.bytes += bytes;
+    return true;
+  }
+  free(bytes: number): void {
+    this.#owner.free(bytes);
+    this.bytes -= bytes;
+  }
+  /** `counter` counts these bytes, and every later one, from now on. */
+  moveTo(counter: Counter): void {
+    if (counter.grant !== this.grant || this.#owner !== this.grant)
+      throw new TypeError("A detached charge moves once, within its grant");
+    counter.bytes += this.bytes;
+    this.#owner = counter;
     residentChanged();
   }
 }
@@ -234,6 +271,8 @@ export class Memtable {
   published: Published | null = null;
   /** Set once staged (see "Staged"); kept after a fold for its runs. */
   staged: StagedPart | null = null;
+  /** The index build whose unpublished runs this rowless memtable stands for (see "Built"). */
+  built: IndexBuild | null = null;
   /** Rows the staged group stores (≥ `rowCount`: a rollback truncates the marks only). */
   storedRows = 0;
   readonly #counter: Counter;
@@ -363,6 +402,17 @@ export class Memtable {
     const delta = new KeyDelta(this.#counter, this.deltaObjects);
     this.deltas.set(indexId, delta);
     return delta;
+  }
+
+  /**
+   * Takes a delta filled outside the memtable, with its charge, in place of the index's own. That
+   * one is empty: the index is new, and ids are never reused (replay refuses a log that does).
+   */
+  adoptDelta(indexId: number, delta: KeyDelta, charge: DetachedCharge): void {
+    const own = this.deltas.get(indexId);
+    charge.moveTo(this.#counter);
+    this.deltas.set(indexId, delta);
+    own?.releaseCharge();
   }
 
   /** Removes an index's delta (a rolled back CREATE INDEX), returning its memory. */

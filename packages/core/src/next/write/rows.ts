@@ -1061,6 +1061,8 @@ export async function scanProjectedSegments(
     const segFirstRowId = table.rowId(segment.index * 65_536);
     if (segment.kind === "memory") {
       const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+      /** Rows read from the memtable: a flush may publish it while a chunk's caller waits. */
+      let scanned = 0;
       if (memtable.published === null) {
         const chunkCount = Math.ceil(segment.rowCount / MEMORY_CHUNK_ROWS);
         const colMap = wantedIndices.map((c) => {
@@ -1070,8 +1072,10 @@ export async function scanProjectedSegments(
             : memtable.columns.findIndex((stored) => stored.id === column.id);
         });
         for (let chunk = 0; chunk < chunkCount; chunk++) {
+          if ((memtable.published as Memtable["published"]) !== null) break;
           const basePos = chunk * MEMORY_CHUNK_ROWS;
           const chunkLen = Math.min(MEMORY_CHUNK_ROWS, segment.rowCount - basePos);
+          scanned = basePos + chunkLen;
           let deletedCount = 0;
           if (deletions !== null) {
             for (let p = 0; p < chunkLen; p++) {
@@ -1111,7 +1115,8 @@ export async function scanProjectedSegments(
             memtable.unborrow(chunk);
           }
         }
-        continue;
+        // The rest of a memtable published meanwhile is in its group, at the same positions.
+        if (scanned >= segment.rowCount) continue;
       }
       const root = await readWithBudget(() =>
         groupRootOf(need(memtable.published).groupRoot, budget),
@@ -1126,6 +1131,7 @@ export async function scanProjectedSegments(
         directories,
         readWithBudget,
         onChunk,
+        scanned,
       );
       continue;
     }
@@ -1159,6 +1165,8 @@ async function scanDurableGroup(
     rowIds: readonly number[] | number,
     count: number,
   ) => MaybePromise<void>,
+  /** The first row to read (chunk-aligned). */
+  first = 0,
 ): Promise<void> {
   const columns = table.columns;
   const shared = table.snapshot.shared;
@@ -1182,7 +1190,7 @@ async function scanDurableGroup(
       );
       readers.push({ colIdx, column, stored, reader });
     }
-    for (let from = 0; from < rowCount; from += BACKFILL_CHUNK_ROWS) {
+    for (let from = first; from < rowCount; from += BACKFILL_CHUNK_ROWS) {
       const end = Math.min(rowCount, from + BACKFILL_CHUNK_ROWS);
       const span = end - from;
       let deletedCount = 0;
