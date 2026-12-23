@@ -6,10 +6,15 @@
  * column page, dictionary, or memory admission would wait or exceed the small-result envelope,
  * all temporary state is closed and `tryFastPoint` returns `false` so `genericProgram` runs
  * unchanged with zero side effects.
+ *
+ * One case goes on in later tasks: a `COUNT(*)` of more index entries than that, or of index blocks
+ * that have to be read (`countOn`). It reads no row and holds one cursor, so the generic program
+ * could only add to its work.
  */
 import { ownedSignal } from "../signals.js";
 import {
   IndexUnavailableError,
+  type IndexCursor,
   type IndexRangePlan,
   type KeyRange,
   type MaybePromise,
@@ -43,12 +48,13 @@ import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { isValid, setValid } from "../vector/validity.js";
 import { allocateFlat, type FlatVector, type Vector } from "../vector/vector.js";
+import { pauseIfDue } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import { isPromise, type Operator } from "./pipeline.js";
 import type { QueryRuntime } from "./run.js";
 import { bindParameter } from "./parameters.js";
 import { ExecutionError, ParameterBindError, QueryCancelledError } from "./errors.js";
-import { cursorMinimum, LOOKUP_SIZING_LABEL } from "./index-access.js";
+import { cursorMinimum, LOOKUP_SIZING_LABEL, noteCounted } from "./index-access.js";
 import { PreparationWouldWait } from "./preparation.js";
 import { bigAt } from "./kernels/numeric.js";
 import { isValidSlot } from "./kernels/vectors.js";
@@ -64,6 +70,8 @@ type ProjectRel = Extract<Rel, { op: "project" }>;
 type AggRel = Extract<Rel, { op: "aggregate" }>;
 
 const FAST_MAX_ROWS = 64;
+/** Index entries a longer count reads at a time: their 16 KiB are in `FAST_SCRATCH_BASE_BYTES`. */
+const COUNT_STEP_ROWS = 2048;
 const FAST_MAX_KEYS = 16;
 const FAST_MAX_VARLEN_BYTES = 32 * 1024;
 const FAST_SCRATCH_BASE_BYTES = 128 * 1024;
@@ -1625,23 +1633,17 @@ function tryFastCount(
   const windowBytes = runtime.request.resultWindowBytes ?? 4 * 1024 * 1024;
   let preRangePlan: IndexRangePlan | null = null;
   let scratchBytes = plan.parameters.length === 0 ? 4096 : FAST_SCRATCH_BASE_BYTES;
-  if (
-    spec.leaf.op === "indexRange" &&
-    spec.preEncoded !== null &&
-    spec.preEncoded.kind === "range" &&
-    !spec.preEncoded.empty &&
-    !isExactFullRangeEq(spec.leaf, indexWidth, spec.preEncoded.lower, spec.preEncoded.upper)
-  ) {
-    const planned = planFastRange(
-      spec,
-      spec.leaf,
-      index,
-      spec.preEncoded.lower,
-      spec.preEncoded.upper,
-    );
-    if (planned === null) return false;
-    preRangePlan = planned.plan;
-    scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, preRangePlan.minimumBytes + 65536);
+  const { leaf, preEncoded } = spec;
+  if (leaf.op === "indexRange" && preEncoded?.kind === "range" && !preEncoded.empty) {
+    const { lower, upper } = preEncoded;
+    const planned = planFastRange(spec, leaf, index, lower, upper);
+    if (planned !== null) preRangePlan = planned.plan;
+    else if (!isExactFullRangeEq(leaf, indexWidth, lower, upper)) return false;
+  }
+  if (leaf.op === "indexRange" && index.planRange !== undefined) {
+    // A cursor's room does not depend on bounds that are still parameters.
+    const cursor = preRangePlan?.minimumBytes ?? cursorMinimum(runtime, leaf);
+    scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, cursor + FAST_SCRATCH_BASE_BYTES / 2);
   }
   const resultBytes = Math.min(windowBytes, 4096);
   if (scratchBytes + resultBytes > runtime.sizingBytes) return false;
@@ -1664,6 +1666,10 @@ function tryFastCount(
     const onCommit = () => {
       transfer.committed = true;
     };
+    const bail = (): MaybePromise<void> => {
+      if (!transfer.transferred) grants.result?.close();
+      return transfer.committed ? undefined : fallback();
+    };
     let outcome: EmitOutcome;
     try {
       outcome = executeFastCountBody(
@@ -1679,6 +1685,7 @@ function tryFastCount(
         onCommit,
         transfer,
         preRangePlan,
+        bail,
       );
     } catch (error) {
       if (!transfer.transferred) grants.result?.close();
@@ -1686,12 +1693,24 @@ function tryFastCount(
     }
     if (outcome === "ok") return;
     if (outcome instanceof Promise) return outcome;
-    if (!transfer.transferred) grants.result?.close();
-    if (transfer.committed) return;
-    return fallback();
+    return bail();
   };
 
   return isPromise(reserved) ? reserved.then(runAfterReserve) : runAfterReserve();
+}
+
+/** The entries `cursor` has left, `counted` before them included. */
+async function countOn(cursor: IndexCursor, counted: number, signal: AbortSignal): Promise<number> {
+  const entries = new Float64Array(COUNT_STEP_ROWS);
+  for (;;) {
+    const pause = pauseIfDue({ signal });
+    if (pause !== undefined) await pause;
+    const next = cursor.next(entries);
+    const read = isPromise(next) ? await next : next;
+    signal.throwIfAborted();
+    if (read === 0) return counted;
+    counted += read;
+  }
 }
 
 function executeFastCountBody(
@@ -1705,9 +1724,15 @@ function executeFastCountBody(
   resultGrant: Grant | null,
   onTransfer: () => void,
   onCommit: () => void,
-  state: { readonly committed: boolean },
+  state: { readonly transferred: boolean; readonly committed: boolean },
   preRangePlan: IndexRangePlan | null,
+  /** Ends a count that went on in later tasks and could not finish. */
+  bail: () => MaybePromise<void>,
 ): EmitOutcome {
+  const emit = (count: number) => {
+    noteCounted(count, true);
+    return emitFastCount(runtime, sink, plan, spec, count, true, resultGrant, onTransfer, onCommit);
+  };
   if (
     plan.parameters.length === 0 &&
     spec.preEncoded !== null &&
@@ -1716,18 +1741,7 @@ function executeFastCountBody(
   ) {
     try {
       const locatorCount = probeKeysSync(index, spec.preEncoded.keys);
-      if (locatorCount < 0) return "bail";
-      return emitFastCount(
-        runtime,
-        sink,
-        plan,
-        spec,
-        locatorCount,
-        true,
-        resultGrant,
-        onTransfer,
-        onCommit,
-      );
+      return locatorCount < 0 ? "bail" : emit(locatorCount);
     } finally {
       if (scratchGrant.allocated > 0) scratchGrant.free(scratchGrant.allocated);
       scratchGrant.close();
@@ -1737,6 +1751,35 @@ function executeFastCountBody(
   let keyBatch: KeyBatch | null = null;
   let auxKeyBatch: KeyBatch | null = null;
   let activeCursor: { close(): void } | null = null;
+  const { signal } = runtime;
+  /** Set when the count goes on after this call, which then releases what it uses. */
+  let held = false;
+  const release = () => {
+    activeCursor?.close();
+    auxKeyBatch?.close();
+    keyBatch?.close();
+    if (scratchGrant.allocated > 0) scratchGrant.free(scratchGrant.allocated);
+    scratchGrant.close();
+  };
+  const finishCount = async (cursor: IndexCursor, first: MaybePromise<number>) => {
+    let outcome: EmitOutcome;
+    try {
+      try {
+        const read = await first;
+        outcome = emit(read === 0 ? 0 : await countOn(cursor, read, signal));
+      } finally {
+        release();
+      }
+      if (outcome instanceof Promise) await outcome;
+    } catch (error) {
+      if (state.committed || isFatalFastError(error, signal)) {
+        if (!state.transferred) resultGrant?.close();
+        throw error;
+      }
+      outcome = "bail";
+    }
+    if (outcome === "bail") await bail();
+  };
   try {
     const slots = bindFastParams(plan, runtime, scratchGrant);
     if (slots === null) return "bail";
@@ -1780,53 +1823,32 @@ function executeFastCountBody(
           upperKey = enc;
         }
       }
-      if (isExactFullRangeEq(leaf, indexWidth, lowerKey, upperKey) && lowerKey !== null) {
-        locatorCount = probeKeysSync(index, [lowerKey]);
-        if (locatorCount < 0) return "bail";
-      } else {
+      let probed = -1;
+      if (isExactFullRangeEq(leaf, indexWidth, lowerKey, upperKey) && lowerKey !== null)
+        probed = probeKeysSync(index, [lowerKey]);
+      if (probed >= 0) locatorCount = probed;
+      else {
         const rangePlan =
           preRangePlan ?? planFastRange(spec, leaf, index, lowerKey, upperKey)?.plan ?? null;
         if (rangePlan === null) return "bail";
         if (scratchGrant.held - scratchGrant.allocated < rangePlan.minimumBytes) return "bail";
         const cursor = rangePlan.open({ budget: scratchGrant, signal: runtime.signal });
         activeCursor = cursor;
-        const locBuf = new Float64Array(FAST_MAX_ROWS + 1);
-        let filled = 0;
-        while (filled < FAST_MAX_ROWS + 1) {
-          const n = cursor.next(locBuf.subarray(filled, FAST_MAX_ROWS + 1));
-          if (isPromise(n)) {
-            n.catch(() => undefined);
-            return "bail";
-          }
-          if (n === 0) break;
-          filled += n;
+        const first = cursor.next(new Float64Array(FAST_MAX_ROWS + 1));
+        if (first !== 0) {
+          held = true;
+          return finishCount(cursor, first);
         }
         cursor.close();
         activeCursor = null;
-        if (filled > FAST_MAX_ROWS) return "bail";
-        locatorCount = filled;
       }
     }
-    return emitFastCount(
-      runtime,
-      sink,
-      plan,
-      spec,
-      locatorCount,
-      true,
-      resultGrant,
-      onTransfer,
-      onCommit,
-    );
+    return emit(locatorCount);
   } catch (error) {
     if (state.committed || isFatalFastError(error, runtime.signal)) throw error;
     return "bail";
   } finally {
-    activeCursor?.close();
-    auxKeyBatch?.close();
-    keyBatch?.close();
-    if (scratchGrant.allocated > 0) scratchGrant.free(scratchGrant.allocated);
-    scratchGrant.close();
+    if (!held) release();
   }
 }
 

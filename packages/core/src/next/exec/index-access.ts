@@ -804,11 +804,16 @@ export interface IndexReadObserver {
   take(rows: number): number;
   /** One scan read `rows` rows. */
   read(rows: number): void;
+  /** `entries` were counted and their rows left unread, by a point count (fast-point.ts) or not. */
+  counted?(entries: number, point: boolean): void;
 }
 let observer: IndexReadObserver | null = null;
 /** Test seam: see `IndexReadObserver`. */
 export function observeIndexReads(to: IndexReadObserver | null): void {
   observer = to;
+}
+export function noteCounted(entries: number, point: boolean): void {
+  observer?.counted?.(entries, point);
 }
 
 interface ExtraBudget {
@@ -1357,10 +1362,29 @@ class IndexFetch implements Operator {
       budget.free(scratch);
     }
   }
+  /** Rows of no columns: the index's entries are the visible rows, so none has to be read. */
+  async #count(batch: Batch, values: Float64Array): Promise<void> {
+    const count = batch.selection?.count ?? batch.length;
+    let length = 0;
+    for (let k = 0; k < count; k++) {
+      const locator = values[batch.selection?.rows[k] ?? k] ?? -1;
+      if (this.unique && locator === this.#last) continue;
+      if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
+      this.#last = locator;
+      length++;
+    }
+    this.runtime.signal.throwIfAborted();
+    noteCounted(length, false);
+    if (length === 0 || this.stopped()) return;
+    this.#checkPin();
+    await pushAndWait(this.sink, { length, columns: [], selection: null });
+  }
   async #read(batch: Batch): Promise<void> {
     const input = batch.columns[0];
     if (input?.form !== "flat" || input.data.layout !== "f64")
       throw new TypeError("Index locator layout");
+    if (this.rel.columns.length === 0 && this.rel.emitLocator !== true)
+      return this.#count(batch, input.data.values);
     this.#table ??= await this.runtime.table(this.rel.tableId, this.grant);
     const table = this.#table;
     const directories = directoryCacheFor(this.runtime.view.pages);

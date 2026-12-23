@@ -172,6 +172,9 @@ for the semver and stored-format compatibility policy.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
+- **Counts by index (`@minnowdb/core`).** `count(*)` whose only condition is on an index, such as the
+  unread messages of one chat, now counts index entries and reads no row. 2,500 matches take 0.6 ms
+  instead of 2 ms.
 - **Pages by index (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order now reads the
   page's rows from the end of the index instead of the whole table. With an index on `(chat_id, sent_at)`,
   the newest 50 messages of a chat take about 3 ms in a table of a million rows, from 50 to 70 ms

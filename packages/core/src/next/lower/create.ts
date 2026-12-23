@@ -37,6 +37,7 @@ import {
 import { ParameterTypes } from "./coerce.js";
 import { markEitherJoins } from "./either-joins.js";
 import { orderedPages } from "./ordered-page.js";
+import { narrowReads } from "./narrow-reads.js";
 import { pageFirst } from "./page-first.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
@@ -194,7 +195,7 @@ function physicalPlan(
     if (main && paged) query = pageFirst(query, plan.builder, initSlots, lazySlots);
     if (repeatable) query = orderedPages(query, plan.builder);
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
-    return markEitherJoins(markNearestRows(query, plan.builder), initSlots);
+    return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
   };
   const optimizedRoot = optimized(root, true);
   const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({

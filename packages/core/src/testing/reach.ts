@@ -16484,3 +16484,31 @@ export const ORDERED_PAGE_REACH = [
   "gave up",
   "gave up after testing rows",
 ] as const;
+
+/** Index reads without the columns only their own condition used (narrow-reads-pglite.test.ts). */
+export const NARROW_READ_REACH = [
+  "counted: none",
+  "counted: at once",
+  "counted: in a second read",
+  "counted: in several steps",
+  "counted as rows of no columns",
+  "counted several values",
+  "read what is left of the columns",
+  "index: a",
+  "index: b",
+  "index: b, a",
+  "index: s",
+  "index: id",
+  "keys from parameters",
+  "keys from the statement",
+  "condition: null",
+  "condition: one value",
+  "condition: values",
+  "condition: many values",
+  "condition: any of an array",
+  "condition: range",
+  "condition: prefix and range",
+  "beside: none",
+  "beside: same column",
+  "beside: other column",
+] as const;
