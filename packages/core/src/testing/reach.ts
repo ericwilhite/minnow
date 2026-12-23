@@ -105,6 +105,13 @@ export const INDEX_ROOT_REACH = [
   "power lost at a storage step",
 ] as const;
 
+/** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
+export const MANY_TABLES_REACH = [
+  "tables' metadata moved together",
+  "tables flushed together",
+  "tables imported together",
+] as const;
+
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
 export const TRIGGER_DEFAULT_REACH = [
   "INSERT VALUES",

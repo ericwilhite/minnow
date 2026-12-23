@@ -336,6 +336,8 @@ for the semver and stored-format compatibility policy.
 - **`DROP` undone by a power loss (`@minnowdb/core`).** With relaxed durability, a power loss just after
   `DROP TABLE` or `DROP SEQUENCE` can undo the `DROP`. The table could then come back without its rows
   or with empty indexes, and the sequence could repeat values. Both now come back as they were.
+- **`db.compact()` with many tables (`@minnowdb/core`).** It no longer fails with
+  `WriterInventoryRequiredError` in a database with about a hundred or more tables.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
   fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now

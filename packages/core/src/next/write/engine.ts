@@ -13578,10 +13578,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
             return { metadata: false, tables: new Set() };
           }
           // Enforce strict lower landing across every extent written by this metadata relocation.
+          // Many tables write more extents than the writer keeps resident: read its inventory.
           let newMetaMaxEnd = 0;
-          for (const ext of writer.extents) {
-            const end = ext.offset + ext.length;
-            if (end > newMetaMaxEnd) newMetaMaxEnd = end;
+          const written = await captureWriterExtents(writer, this.#metadataBudget);
+          try {
+            for await (const ext of capturedWriterReferences(written, this.#metadataBudget))
+              newMetaMaxEnd = Math.max(newMetaMaxEnd, ext.offset + ext.length);
+          } finally {
+            await written.release();
           }
           if (newMetaMaxEnd >= oldMetaMaxEnd) {
             await writer.abort();
