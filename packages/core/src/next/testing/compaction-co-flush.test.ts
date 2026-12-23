@@ -6,12 +6,15 @@
  * in memory, rewrites sparse groups, recycles the log and changes no rows, and a second call with
  * no writes in between rewrites nothing. A crash at any step of it loses no committed row.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { SimDisk } from "../storage/sim-disk.js";
 import { Harness, powerLossImage } from "../write/test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 const ROWS = 40;
 const KEPT = 10;
@@ -167,7 +170,7 @@ it("loses no row to a power cut at any step of the shared flush, or before any l
       await close();
     }
   }
-}, 60_000);
+});
 
 it("rewrites in the background a table that another table's index build holds back", async () => {
   const memtableRows = 8;

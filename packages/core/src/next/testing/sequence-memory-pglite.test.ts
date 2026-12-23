@@ -10,13 +10,16 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, SEQUENCE_MEMORY_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { watchGrants } from "../write/test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(180_000) });
 
 const MIB = 1024 * 1024;
 /** Far above any statement here (each is well under a second), far below the test's own limit. */
@@ -33,7 +36,7 @@ beforeAll(async () => {
   await pg.waitReady;
   for (const width of WIDTHS)
     for (const sql of load(`t${String(width)}`, width)) await pg.exec(sql);
-}, 60_000);
+}, heavyTestTimeout(60_000));
 afterAll(() => pg.close());
 
 /** A statement over `t`, whose sequence `s` starts anew; `made` holds what a write leaves. */
@@ -270,7 +273,6 @@ it.each(seedsFor("next-sequence-memory", [0x5e91, 0x5e92]))(
     );
     reach.assertReached();
   },
-  180_000,
 );
 
 /**
@@ -319,7 +321,7 @@ it("completes or refuses a commit that has no room beside its own rows", async (
     }
   }
   expect([...seen].sort()).toEqual(["53200", "completes"]);
-}, 60_000);
+});
 
 /**
  * A read's `nextval` waits for a transaction that restarted the sequence, with all the read holds.
@@ -349,7 +351,8 @@ it("refuses a transaction the memory of a read that waits for it", async () => {
               .execute("SELECT nextval('made_id_seq') n,w FROM (SELECT * FROM t ORDER BY w,id) q")
               .then((result) => result.rows().length);
             // Until the read has sorted its rows and waits for this transaction.
-            for (let turn = 0; turn < 200 && held < MIB; turn += 1) {
+            const until = Date.now() + DEADLINE_MS / 2;
+            while (held < MIB && Date.now() < until) {
               await new Promise((resolve) => setTimeout(resolve, 5));
               held = governor.callerHeldBytes;
             }
@@ -378,4 +381,4 @@ it("refuses a transaction the memory of a read that waits for it", async () => {
     }
   }
   expect([...seen].sort()).toEqual(["53200", "completes"]);
-}, 60_000);
+});

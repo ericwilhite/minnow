@@ -7,9 +7,12 @@
  * trigger-batches-pglite.test.ts's.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 const MiB = 1 << 20;
 let owner: Awaited<ReturnType<typeof publicOwner>>;
@@ -179,7 +182,7 @@ it("a batch given up part way is undone, and its rows then fire one at a time", 
   } finally {
     triggerBatchTuning.rows = 2048;
   }
-}, 60_000);
+});
 
 it("fires row by row, without a batch tried for nothing, where memory is short", async () => {
   await trigger("INSERT", CASES[0][2]);
