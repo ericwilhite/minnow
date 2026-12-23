@@ -4098,6 +4098,19 @@ not require a home cache directory.
   with GROUP BY / HAVING inside them (INVENTORY.md "Still needed" 4). Typed preparation
   supports multiple FULL joins, FULL joins under windows, and NATURAL FULL JOIN; the shipped
   executor retains its separate sole-FULL-join rewrite and NATURAL FULL refusal.
+- Repeated subplans (`shared-rows.ts`, last): a CTE, view or subquery is lowered once per use. Where
+  uses need the same aggregation, DISTINCT or window (one with an order or partitions), each keeps
+  its own operator with a `shared` mark, and `PhysicalPlan.sharedPlans` has one plan that computes
+  the rows of all. Aggregations over the same input and groups share even if each use reads other aggregates: the plan computes
+  every one. Not shared: a use that a pushed filter narrowed, volatile functions, slots an `apply`
+  or a join binds, aggregates whose values grow (STRING_AGG, ARRAY_AGG, JSON), and plans that read
+  fewer than 1,000 rows. So a CTE with a volatile function still runs once per use, where
+  PostgreSQL runs it once.
+  At execution (`exec/shared-rows.ts`) the first operator to run computes the plan and the rows are
+  kept for all, in at most a sixteenth of the cap for one statement. A window over a whole table
+  that statistics say takes more (`leastBytes`) is not tried. Keeping is optional: it never
+  waits for memory, the rows go when anyone needs the room and nobody reads them, and an error in
+  the plan ends it. Then every operator runs its own copy, which raises that error if it gets there.
 - Page first (`page-first.ts`, after the planner rewrites, before common subexpressions): a page of
   parents with values from correlated subqueries costs what the page costs.
   1. LIMIT / OFFSET, and an ORDER BY … LIMIT whose keys read the outer side only, move below

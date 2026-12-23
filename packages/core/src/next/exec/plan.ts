@@ -227,6 +227,7 @@ import {
   keySlotBytes,
   type KeySlotSource,
 } from "./key-slots.js";
+import { rowsBudget, runSharedPlan } from "./shared-rows.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
@@ -1431,7 +1432,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   /** Bytes the scans and filters reading a key slot keep for its lookup table (`keySlotBytes`). */
   const keySlotCache = (spec: ArrayQuantifiedCacheSpec, copies: number, cap: number): number =>
     spec.paramSlots.filter((slot) => keySlots.has(slot)).length * 4 * copies * keySlotBytes(cap);
-  const compiledInitPlans = plan.initPlans.map((entry) => {
+  const compileInner = (entry: { readonly slot: number; readonly plan: Rel }) => {
     const referencedSet = new Set(collectRelParamSlots(entry.plan));
     if (ftsBySlot !== null) {
       for (const slot of [...referencedSet]) {
@@ -1482,7 +1483,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       program: compilePlan(subPlan, options.controls),
       referencedSlots,
     };
-  });
+  };
+  const compiledInitPlans = plan.initPlans.map(compileInner);
+  const compiledSharedPlans = (plan.sharedPlans ?? []).map((entry) => ({
+    ...compileInner(entry),
+    leastBytes: entry.leastBytes,
+  }));
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -1961,6 +1967,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     };
   };
   const prepare = (rel: Rel, pageScan = false): Recipe => {
+    const own = prepareOwn(rel, pageScan);
+    // A window bounded by the ranks its filter keeps is computed no further than those. And values
+    // that grow are computed in phases, whose order counts on each producer to run (`jsonFrontier`).
+    if (!("shared" in rel) || windowBounds.has(rel.id) || jsonDescendants.has(rel.id)) return own;
+    const { slot, columns } = rel.shared;
+    return (runtime, downstream, stops, rowsNeeded) =>
+      then(runtime.sharedRows(slot), (rows) =>
+        rows === null
+          ? own(runtime, downstream, stops, rowsNeeded)
+          : rows.read(
+              columns,
+              counted(runtime, rel, downstream),
+              () => stops.some((stop) => stop()),
+              runtime.signal,
+            ),
+      );
+  };
+  const prepareOwn = (rel: Rel, pageScan: boolean): Recipe => {
     if (rel.op === "sort" && !rel.withTies && windowSuppliesOrder(rel.input, rel.keys))
       rel = { ...rel, op: "limit" };
 
@@ -7260,7 +7284,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     });
   };
   const program: Program =
-    compiledInitPlans.length === 0 && !planHasVolatile && keySlots.size === 0
+    compiledInitPlans.length === 0 &&
+    compiledSharedPlans.length === 0 &&
+    !planHasVolatile &&
+    keySlots.size === 0
       ? runOuter
       : (runtime, sink) => {
           for (const slot of keySlots)
@@ -7273,6 +7300,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               () => runInitPlan(runtime, init.plan, init.program, init.slot, init.referencedSlots),
               init.originalRoot,
             );
+          }
+          if (compiledSharedPlans.length > 0) {
+            const budget = rowsBudget(runtime.request.governor.capBytes);
+            for (const shared of compiledSharedPlans)
+              runtime.registerSharedPlan(shared.slot, () => runSharedPlan(runtime, shared, budget));
           }
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
@@ -7396,6 +7428,7 @@ function visitRel(
     expr !== null && expr !== undefined && onExpr(expr);
   const checkAll = (list: readonly ScalarExpr[] | null | undefined): boolean =>
     list?.some(onExpr) === true;
+  if ("shared" in node) onSlot?.(node.shared.slot);
   switch (node.op) {
     case "scan":
       return check(node.filter);
@@ -7553,6 +7586,10 @@ function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number
 }
 
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
+  if ("shared" in node) {
+    const { slot, columns } = node.shared;
+    node = { ...node, shared: { slot: slotMap.get(slot) ?? slot, columns } };
+  }
   const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
   const mapR = (rel: Rel) => remapRelParamSlots(rel, slotMap);
   switch (node.op) {

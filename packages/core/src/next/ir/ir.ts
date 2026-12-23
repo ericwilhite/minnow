@@ -235,6 +235,15 @@ interface RelBase {
   readonly output: readonly OutputColumn[];
 }
 
+/**
+ * On an operator whose rows other parts of the statement need too: the plan that computes them
+ * once (`PhysicalPlan.sharedPlans`), and its columns that are this operator's output. Only a hint.
+ * The operator and its inputs are complete, and run whenever the executor does not hold the rows.
+ */
+interface Shareable {
+  readonly shared?: { readonly slot: number; readonly columns: readonly number[] };
+}
+
 /** A snapshot-corpus BM25 scan pass. Input is unfiltered; appended columns are scores. */
 export interface FtsScanCall {
   readonly columns: readonly number[];
@@ -403,22 +412,24 @@ export type Rel =
        */
       readonly keySlots?: ReadonlyArray<{ readonly slot: number; readonly key: number }>;
     })
-  | (RelBase & {
-      readonly op: "aggregate";
-      readonly input: Rel;
-      /** Group keys as input column indexes (lowering projects expressions first). */
-      readonly groupBy: readonly number[];
-      /** GROUPING SETS as subsets of `groupBy` positions; null is one set of all keys. */
-      readonly groupingSets: ReadonlyArray<readonly number[]> | null;
-      readonly aggregates: readonly AggregateCall[];
-    })
-  | (RelBase & {
-      readonly op: "window";
-      readonly input: Rel;
-      readonly partitionBy: readonly number[];
-      readonly orderBy: readonly SortKey[];
-      readonly functions: readonly WindowCall[];
-    })
+  | (RelBase &
+      Shareable & {
+        readonly op: "aggregate";
+        readonly input: Rel;
+        /** Group keys as input column indexes (lowering projects expressions first). */
+        readonly groupBy: readonly number[];
+        /** GROUPING SETS as subsets of `groupBy` positions; null is one set of all keys. */
+        readonly groupingSets: ReadonlyArray<readonly number[]> | null;
+        readonly aggregates: readonly AggregateCall[];
+      })
+  | (RelBase &
+      Shareable & {
+        readonly op: "window";
+        readonly input: Rel;
+        readonly partitionBy: readonly number[];
+        readonly orderBy: readonly SortKey[];
+        readonly functions: readonly WindowCall[];
+      })
   | (RelBase & {
       readonly op: "sort";
       readonly input: Rel;
@@ -434,7 +445,7 @@ export type Rel =
       readonly limit: Bound | null;
       readonly offset: Bound | null;
     })
-  | (RelBase & { readonly op: "distinct"; readonly input: Rel })
+  | (RelBase & Shareable & { readonly op: "distinct"; readonly input: Rel })
   | (RelBase & {
       readonly op: "setOp";
       readonly kind: "union" | "intersect" | "except";
@@ -626,6 +637,17 @@ export interface PhysicalPlan {
    * per query (see the module comment, R24.1). An init plan may read the slots of others.
    */
   readonly initPlans: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }>;
+  /**
+   * Plans several operators of the statement would each compute (lower/shared-rows.ts). The first
+   * operator that names `slot` and runs computes `plan` once, and all of them read its rows.
+   * Absent when there are none. `slot` is no value: no expression reads it. Keeping the rows takes
+   * at least `leastBytes`, an estimate from statistics: 0 when nothing is known.
+   */
+  readonly sharedPlans?: ReadonlyArray<{
+    readonly slot: number;
+    readonly plan: Rel;
+    readonly leastBytes: number;
+  }>;
   /** Catalog version the plan was lowered against; a mismatch means re-lower. */
   readonly catalogVersion: number;
   /**

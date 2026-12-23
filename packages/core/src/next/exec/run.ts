@@ -66,6 +66,7 @@ import type { ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
 import { ReservedGrant } from "./admission.js";
+import type { SharedRows } from "./shared-rows.js";
 import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
@@ -131,6 +132,8 @@ export type Program = ((runtime: QueryRuntime, sink: ProgramSink) => MaybePromis
 export interface InitPlanSlot {
   readonly vector: FlatVector;
   readonly bytes: number;
+  /** The rows of a shared plan (exec/shared-rows.ts), when they are kept. */
+  readonly rows?: SharedRows;
 }
 
 interface ResourcePhase {
@@ -403,6 +406,25 @@ export class QueryRuntime {
       (this.#initPlanRels ??= new Map()).set(slot, rel);
     }
     this.params.pendingInitSlots = pendingSet;
+  }
+  /** A plan several operators share: `run` computes it, once one of them asks (`sharedRows`). */
+  registerSharedPlan(slot: number, run: () => Promise<void>): void {
+    (this.#pendingInitPlans ??= new Map()).set(slot, run);
+  }
+  /** The rows of shared plan `slot`, computed on the first call; null when they are not kept. */
+  sharedRows(slot: number): MaybePromise<SharedRows | null> {
+    const kept = (): SharedRows | null => {
+      const rows = this.initPlanValue(slot)?.rows;
+      return rows?.kept === true ? rows : null;
+    };
+    if (this.initPlanValue(slot) !== undefined || !this.#hasPlanFor(slot)) return kept();
+    return this.resolveInitPlan(slot).then(kept);
+  }
+  #hasPlanFor(slot: number): boolean {
+    if (this.#pendingInitPlans?.has(slot) === true) return true;
+    const parent = this.#parentInitRuntime,
+      parentSlot = this.#inheritedSlotMap[slot];
+    return parent !== null && parentSlot !== undefined && parent.#hasPlanFor(parentSlot);
   }
   initPlanRelEntry(slot: number): { readonly rel: Rel; readonly owner: QueryRuntime } | undefined {
     const local = this.#initPlanRels?.get(slot);
@@ -3259,23 +3281,18 @@ function scopedProgress(ordinary: number, scoped: number | { complete: number })
  * outer initPlan holds memory. The outer `runInitPlan` releases its buffers, resolves `slot`
  * while holding nothing, and restarts cleanly without deadlocking the governor.
  */
-class NestedInitPlanWouldWait extends Error {
+export class NestedInitPlanWouldWait extends Error {
   constructor(readonly slot: number) {
     super(`Nested initPlan slot ${String(slot)} requires outer initPlan memory release`);
     this.name = "NestedInitPlanWouldWait";
   }
 }
 
-export async function runInitPlan(
+/** The request of a plan that runs inside `parent`'s execution, over the slots it reads. */
+export function initPlanRequest(
   parent: QueryRuntime,
-  subPlan: PhysicalPlan,
-  subProgram: Program,
-  slot: number,
-  referencedSlots: readonly number[] = [],
-): Promise<void> {
-  parent.signal.throwIfAborted();
-  const type = parent.plan.parameters[slot];
-  if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
+  referencedSlots: readonly number[],
+): ExecuteRequest {
   const {
     rowRules: _dropRowRules,
     input: _dropInput,
@@ -3294,13 +3311,26 @@ export async function runInitPlan(
       if (value !== undefined) subParameters.push(value);
     }
   }
-  const subRequest: ExecuteRequest = {
+  return {
     ...baseRequest,
     parameters: subParameters,
     snapshot: parent.view,
     statement: null,
     signal: parent.signal,
   };
+}
+
+export async function runInitPlan(
+  parent: QueryRuntime,
+  subPlan: PhysicalPlan,
+  subProgram: Program,
+  slot: number,
+  referencedSlots: readonly number[] = [],
+): Promise<void> {
+  parent.signal.throwIfAborted();
+  const type = parent.plan.parameters[slot];
+  if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
+  const subRequest = initPlanRequest(parent, referencedSlots);
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
   let deferred = new DeferredGrant(`${label}/result`);
   const makePreparation = () => {

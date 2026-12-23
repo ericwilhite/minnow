@@ -30,6 +30,7 @@ What to look for in the plan:
 - **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
 - **Range and nearest-row joins:** Conditions such as `o.placed_at BETWEEN d.start AND d.end`, and subqueries that pick the row just before or after a time, sort one side and search it instead of comparing every pair.
 - **Filter pushdown:** A filter on a subquery's `PARTITION BY` or `GROUP BY` column runs before the grouping, and can use an index there.
+- **Shared subqueries:** When a query uses a CTE, a view, or the same subquery more than once, its groups, distinct rows, and windows are computed once if the rows fit in a sixteenth of the memory cap. The operators that read them carry the same `once=` number in the plan.
 - **Top-N & bounded window fast paths:** `ORDER BY ... LIMIT k` and `ROW_NUMBER() / RANK() / DENSE_RANK() <= k` keep only the top `k` candidates instead of sorting the entire table.
 
 ## Practical tips for fast queries

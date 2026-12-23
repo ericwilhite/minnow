@@ -16430,3 +16430,31 @@ export const PAGE_FIRST_REACH = [
   "a page's keys reached an index",
   "more keys than a slot holds",
 ] as const;
+
+/**
+ * Subqueries a statement names several times (next/testing/shared-rows-pglite.test.ts): how they
+ * are written, what their uses do, which rows were kept for all uses, and how the keeping ended.
+ */
+export const SHARED_ROWS_REACH = [
+  "a CTE",
+  "a view",
+  "subqueries",
+  "scalar subqueries",
+  "compared with its own average",
+  "joined with itself",
+  "set operation",
+  "one use narrowed",
+  "a use per row",
+  "stops early",
+  "a CTE over the CTE",
+  "correlated",
+  "groups kept",
+  "grouping sets kept",
+  "distinct rows kept",
+  "windows kept",
+  "growing values",
+  "an error",
+  "refused part way",
+  "given back between uses",
+  "stops and resumes",
+] as const;

@@ -51,6 +51,7 @@ function detail(node: Rel): string {
   if ("indexId" in node) text += ` index=${String(node.indexId)}`;
   if ("kind" in node) text += ` kind=${node.kind}`;
   if (node.op === "join") text += ` algorithm=${node.algorithm}`;
+  if ("shared" in node) text += ` once=${String(node.shared.slot)}`;
   return text;
 }
 export function describeExplain(statement: PlannedStatement): ExplainDescription {

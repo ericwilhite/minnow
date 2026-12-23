@@ -193,6 +193,10 @@ for the semver and stored-format compatibility policy.
   faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
   PostgreSQL does.
+- **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
+  subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
+  by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three
+  times faster. Several aggregates of one table in separate scalar subqueries read the table once too.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under

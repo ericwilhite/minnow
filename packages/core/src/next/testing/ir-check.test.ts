@@ -126,6 +126,33 @@ describe("checkPlan traverses init plans and checks slot wiring", () => {
   });
 });
 
+describe("checkPlan checks shared plans", () => {
+  const sql =
+    "WITH m AS (SELECT id, sum(v) AS s, count(*) AS n FROM a GROUP BY id) SELECT x.s, y.n FROM m x JOIN m y ON x.id = y.n";
+  const sharers = (plan: PhysicalPlan) =>
+    all(plan.root).filter(
+      (rel): rel is Mutable<Extract<Rel, { op: "aggregate" }>> =>
+        rel.op === "aggregate" && rel.shared !== undefined,
+    );
+
+  it("rejects a mark without a plan, for another plan, and a plan of one operator", () => {
+    const { plan, check } = setup();
+    const missing = plan(sql);
+    expect(sharers(missing)).toHaveLength(2);
+    (missing as Mutable<PhysicalPlan>).sharedPlans = [];
+    expect(check(missing)).toThrow("nothing fills it");
+
+    const other = plan(sql);
+    const [rel] = sharers(other);
+    if (rel?.shared === undefined) throw new Error("Expected a shared aggregation");
+    // The sum in the place of the count.
+    rel.shared = { ...rel.shared, columns: [...rel.shared.columns.slice(0, -1), 0] };
+    expect(check(other)).toThrow("its shared plan is another plan");
+    delete (rel as { shared?: unknown }).shared;
+    expect(check(other)).toThrow("fewer than two operators need it");
+  });
+});
+
 describe("checkPlan checks window calls and work tables", () => {
   const windowOf = (plan: PhysicalPlan) => {
     const found = all(plan.root).find((rel) => rel.op === "window");
