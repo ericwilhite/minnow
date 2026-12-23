@@ -34,6 +34,7 @@ import { ColumnStore } from "./column-store.js";
 import { drive, type Operator } from "./pipeline.js";
 import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
+import { KeptCharge } from "./spill-pool.js";
 import { WindowOwner } from "./window-owner.js";
 import { GroupedRows } from "./window-sort.js";
 import { SortOperator } from "./sort.js";
@@ -645,6 +646,21 @@ function observeGrant(grant: Grant, observed?: number[]): Grant {
   });
 }
 
+let windows = 0;
+/** What this grant's window takes out of the room it keeps, which the grant does not see. */
+function observeKept(grant: Grant, observed?: number[]): { mockRestore(): void } | null {
+  if (observed === undefined) return null;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own receiver.
+  const allocate = KeptCharge.prototype.allocate;
+  return vi.spyOn(KeptCharge.prototype, "allocate").mockImplementation(function (
+    this: KeptCharge,
+    bytes,
+  ) {
+    if (this.grant.label === grant.label) observed.push(bytes);
+    return allocate.call(this, bytes);
+  });
+}
+
 export async function runWindow(
   spec: WindowSpec,
   rows: readonly Row[],
@@ -667,23 +683,29 @@ export async function runWindow(
         );
   const governor = new Governor(cap);
   const spill = new MemorySpillService();
-  const grant = await governor.admit({ label: "window", minimumBytes: minimum, spillable: true });
+  const label = `window ${String(++windows)}`;
+  const grant = await governor.admit({ label, minimumBytes: minimum, spillable: true });
   // Observe only this history's grant. An abandoned body cannot capture another test's
   // allocations or restore over its observer (unlike a shared Charge.prototype spy).
   const ownedGrant = observeGrant(grant, options.allocations);
+  const kept = observeKept(ownedGrant, options.allocations);
   const sink = new CollectSink(options.blockEvery ?? 0);
   const op = new WindowOperator(spec, { grant: ownedGrant, spill, queryId: 6 }, sink);
-  await drive(
-    new ArraySource(
-      batchesOf(spec.types, rows, {
-        batchRows: options.batchRows ?? 2048,
-        dictionary: options.dictionary ?? false,
-        ...(options.int64 === undefined ? {} : { int64: options.int64 }),
-      }),
-    ),
-    op,
-  );
-  await op.closed;
+  try {
+    await drive(
+      new ArraySource(
+        batchesOf(spec.types, rows, {
+          batchRows: options.batchRows ?? 2048,
+          dictionary: options.dictionary ?? false,
+          ...(options.int64 === undefined ? {} : { int64: options.int64 }),
+        }),
+      ),
+      op,
+    );
+    await op.closed;
+  } finally {
+    kept?.mockRestore();
+  }
   expect(sink.finished).toBe(true);
   expect(governor.usedBytes).toBe(0);
   expect(spill.bytesInUse).toBe(0);
@@ -1465,14 +1487,18 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
       }
       release.call(this);
     };
-    const allocate = grant.allocate.bind(grant);
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own receiver.
+    const allocate = KeptCharge.prototype.allocate;
     let refused = false;
-    const allocation = vi.spyOn(grant, "allocate").mockImplementation((bytes) => {
-      if (!refused && bytes === 64 + bigintBytes(7n)) {
+    const allocation = vi.spyOn(KeptCharge.prototype, "allocate").mockImplementation(function (
+      this: KeptCharge,
+      bytes,
+    ) {
+      if (this.grant.label === grant.label && !refused && bytes === 64 + bigintBytes(7n)) {
         refused = true;
         return false;
       }
-      return allocate(bytes);
+      return allocate.call(this, bytes);
     });
     let retained: number | undefined;
     const spill = new MemorySpillService();

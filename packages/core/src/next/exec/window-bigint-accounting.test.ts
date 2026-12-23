@@ -3,7 +3,7 @@ import { afterAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import * as frames from "./window-frames.js";
-import { Charge } from "./spill-pool.js";
+import { KeptCharge } from "./spill-pool.js";
 import type { PhysicalType } from "../types.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -55,10 +55,11 @@ async function run(
   const allocations: number[] = [];
   // Forwarding spy restores the original receiver with .call(this, ...).
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const allocate = Charge.prototype.allocate;
+  const allocate = KeptCharge.prototype.allocate;
   let denied = false;
-  const allocation = vi.spyOn(Charge.prototype, "allocate").mockImplementation(function (
-    this: Charge,
+  let inUse = 0;
+  const allocation = vi.spyOn(KeptCharge.prototype, "allocate").mockImplementation(function (
+    this: KeptCharge,
     bytes,
   ) {
     allocations.push(bytes);
@@ -66,23 +67,26 @@ async function run(
       denied = true;
       return false;
     }
-    return allocate.call(this, bytes);
+    if (!allocate.call(this, bytes)) return false;
+    inUse += bytes;
+    return true;
   });
   const atKernel: number[] = [];
   const owners: Array<{ big: Array<bigint[] | null> }> = [];
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const free = Charge.prototype.free;
-  const refund = vi.spyOn(Charge.prototype, "free").mockImplementation(function (
-    this: Charge,
+  const free = KeptCharge.prototype.free;
+  const refund = vi.spyOn(KeptCharge.prototype, "free").mockImplementation(function (
+    this: KeptCharge,
     bytes,
   ) {
     if (bytes === (2 * count + 1) * 48)
       for (const owner of owners) expect(owner.big.every((x) => x === null)).toBe(true);
-    return free.call(this, bytes);
+    inUse -= bytes;
+    free.call(this, bytes);
   });
   const kernel = frames.aggregate;
   const aggregate = vi.spyOn(frames, "aggregate").mockImplementation(function* (...args) {
-    atKernel.push(grant.allocated);
+    atKernel.push(inUse);
     if (args[9] !== null && args[9] !== undefined)
       owners.push(args[9] as frames.AggregateScratch & { big: Array<bigint[] | null> });
     yield* kernel(...args);

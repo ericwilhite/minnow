@@ -41,6 +41,34 @@ export class Charge implements ByteCharge {
 }
 
 /**
+ * The charge of an operator that shares its grant with one that feeds it, such as a window with
+ * its sort: `keep` holds the room it was admitted to work in, which the other, taking what the
+ * grant has, would leave none of.
+ */
+export class KeptCharge extends Charge {
+  #kept = 0;
+  #used = 0;
+  /** Holds `bytes`, those in use included, from now on. */
+  keep(bytes: number): boolean {
+    return this.#set(bytes, this.#used);
+  }
+  override allocate(bytes: number): boolean {
+    return this.#set(this.#kept, this.#used + bytes);
+  }
+  override free(bytes: number): void {
+    this.#set(this.#kept, this.#used - bytes);
+  }
+  #set(kept: number, used: number): boolean {
+    const more = Math.max(kept, used) - Math.max(this.#kept, this.#used);
+    if (more > 0 && !super.allocate(more)) return false;
+    if (more < 0) super.free(-more);
+    this.#kept = kept;
+    this.#used = used;
+    return true;
+  }
+}
+
+/**
  * The pool: a sub-budget for transient buffers, allocated from the grant inside the admitted
  * minimum. Past it, allocations try the grant. When the grant refuses, `need` makes room for one
  * bounded step (one row, one bounded page) with a progress loan (memory/governor.ts rule 5) that

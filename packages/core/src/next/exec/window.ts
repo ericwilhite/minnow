@@ -70,7 +70,7 @@ import {
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
-import { Charge, Pool, SpillIo } from "./spill-pool.js";
+import { Charge, KeptCharge, Pool, SpillIo } from "./spill-pool.js";
 import {
   WindowError,
   DEFAULT_ROW,
@@ -435,6 +435,7 @@ export class WindowOperator implements Operator {
 
   #makeSort(ordinals: boolean): SortOperator {
     const spec = this.spec;
+    this.#evaluator.keepRoom();
     const keys: SortColumn[] = [
       ...spec.partitionBy.map((column): SortColumn => ({
         column,
@@ -1054,7 +1055,7 @@ interface Output {
  */
 class Evaluator implements Operator {
   readonly spec: WindowSpec;
-  readonly charge: Charge;
+  readonly charge: KeptCharge;
   readonly pool: Pool;
   readonly files: SpillFiles;
   readonly pages: PageWriter;
@@ -1148,7 +1149,7 @@ class Evaluator implements Operator {
       nulls: "last",
       collation: null,
     }));
-    this.charge = new Charge(context.grant);
+    this.charge = new KeptCharge(context.grant);
     // Flags, remembered keys, staging and output coexist in one prepaid step envelope.
     this.pool = new Pool(this.charge, POOL_BYTES, true);
     this.files = new SpillFiles(
@@ -1271,6 +1272,16 @@ class Evaluator implements Operator {
     );
     for (const { limbs, f32, i32, validity, ids } of this.#outputs.value ?? [])
       this.#outputs.own(limbs, f32, i32, validity, ids);
+  }
+
+  /**
+   * Holds what a partition needs besides the sort that feeds it: that sort may stay in memory, and
+   * then keeps what it took until its last batch.
+   */
+  keepRoom(): void {
+    const { types, functions } = this.spec;
+    const room = windowMinimumBytes(types, functions.length) - sortMinimumBytes(types);
+    if (!this.charge.keep(room)) throw new RangeError("A window's minimum must be admitted");
   }
 
   checkAborted(): void {
@@ -3079,6 +3090,7 @@ class Evaluator implements Operator {
     this.#defaultBatch = null;
     this.pages.close();
     this.pool.close();
+    this.charge.keep(0);
     this.profile.spilledBytes = this.files.written;
     this.#closing = this.files.closeAll().finally(() => {
       this.grant.close();
