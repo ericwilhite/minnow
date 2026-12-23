@@ -163,6 +163,10 @@ for the semver and stored-format compatibility policy.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
+- **Row triggers on large writes (`@minnowdb/core`).** A statement that changes many rows of a table
+  with a trigger used to spend 2 to 5 ms per row on it. Triggers that insert a row, or update or
+  delete rows by key, now run for many rows at once and add about 0.01 ms per row. See
+  [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Reading part of a table by index (`@minnowdb/core`).** A query that reads many rows through a
   secondary index reads each stored page once instead of once per row.
 - **Snapshot import writes in larger units (`@minnowdb/core`).** An import used to write separate row

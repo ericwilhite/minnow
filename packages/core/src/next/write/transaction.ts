@@ -1002,6 +1002,17 @@ export class StatementImpl implements Statement {
   #touchedMap: Map<number, Set<number>> | null = null;
   readonly targets: StatementOptions["targets"];
   readonly readOnly: boolean;
+  /** Row triggers run in batches (access/modify.ts `TableRowTriggers`). */
+  readonly triggers: StatementOptions["triggers"];
+
+  get firesTriggers(): boolean {
+    return this.triggers !== undefined;
+  }
+
+  /** Between two writes: runs the triggers of the rows so far once there are enough of them. */
+  fireTriggers(): MaybePromise<void> {
+    return this.triggers?.due === true ? this.triggers.run() : undefined;
+  }
 
   get touched(): Map<number, Set<number>> {
     return (this.#touchedMap ??= new Map());
@@ -1023,7 +1034,7 @@ export class StatementImpl implements Statement {
     const writer = this.writerHoldings();
     const query = this.waitHoldings?.();
     const lent = query?.lent ?? writer ?? undefined;
-    const grants = query?.grants ?? [];
+    const grants = [...(query?.grants ?? []), ...(this.triggers?.grants ?? [])];
     // Every live view of the statement keeps its pin while it waits: its view, its `current()`
     // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
     // executing query's, each held object once (#71 r6 P2: only the statement view counted).
@@ -1218,6 +1229,7 @@ export class StatementImpl implements Statement {
     this.#signal = options.signal;
     this.targets = options.targets;
     this.readOnly = options.readOnly === true;
+    this.triggers = options.triggers;
     this.#start = tx.undo.length;
     this.#startCatalog = tx.catalog;
   }
@@ -1837,7 +1849,8 @@ export class StatementImpl implements Statement {
     if (
       this.suspects.length === 0 &&
       this.childChecks.length === 0 &&
-      this.parentChecks.length === 0
+      this.parentChecks.length === 0 &&
+      this.triggers?.pending !== true
     ) {
       // Nothing to re-verify: end now (no check view, no promise chain).
       if (this.#state !== "open")
@@ -1940,7 +1953,8 @@ export class StatementImpl implements Statement {
    * replace the state, and a later action must see the rows it wrote.
    */
   async #actions(): Promise<void> {
-    while (this.parentChecks.length > 0) {
+    while (this.parentChecks.length > 0 || this.triggers?.pending === true) {
+      if (this.triggers?.pending === true) await this.triggers.run();
       const round = this.parentChecks.splice(0);
       const follows = round.filter((check) => check.next !== null);
       if (follows.length > 0) await this.#follow(follows);
@@ -2624,7 +2638,12 @@ export class TableWriterImpl implements TableWriter {
           else written.rows.set(rows);
           written.count = count;
         }
-        return settle(pending, () => count);
+        const { triggers } = this.statement;
+        if (triggers === undefined) return settle(pending, () => count);
+        return this.statement.after(pending, () => {
+          triggers.capture(this.tableId, "insert", null, batch.columns, rows, count);
+          return this.statement.after(this.statement.fireTriggers(), () => count);
+        });
       });
     });
   }
@@ -3437,7 +3456,9 @@ export class TableWriterImpl implements TableWriter {
                 sources.map(({ vector }) => ({ vector, rows: rows.slice(from, to) })),
                 false,
               );
-        return settle(this.#inSteps(rowIds.length, this.def.columns, update), () => rowIds.length);
+        return this.statement.after(this.#inSteps(rowIds.length, this.def.columns, update), () =>
+          this.statement.after(this.statement.fireTriggers(), () => rowIds.length),
+        );
       });
     });
   }
@@ -3526,6 +3547,7 @@ export class TableWriterImpl implements TableWriter {
       });
       const done = this.statement.guard(() => this.#update(ids, columnIds, sources, generate));
       if (done instanceof Promise) await done;
+      await this.statement.fireTriggers();
     }
   }
 
@@ -3550,6 +3572,7 @@ export class TableWriterImpl implements TableWriter {
       });
       const done = this.statement.guard(() => this.#update(ids, columnIds, sources, generate));
       if (done instanceof Promise) await done;
+      await this.statement.fireTriggers();
     }
   }
 
@@ -3560,6 +3583,7 @@ export class TableWriterImpl implements TableWriter {
       const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
       const done = this.statement.guard(() => this.#delete(ids));
       if (done instanceof Promise) await done;
+      await this.statement.fireTriggers();
     }
   }
 
@@ -3709,6 +3733,14 @@ export class TableWriterImpl implements TableWriter {
             );
             return this.statement.after(added, () => {
               if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
+              this.statement.triggers?.capture(
+                this.tableId,
+                "update",
+                old,
+                columns,
+                null,
+                rowIds.length,
+              );
             });
           }),
         );
@@ -3760,9 +3792,9 @@ export class TableWriterImpl implements TableWriter {
         if (rowIds.length === 0) return 0;
         const remove = (from: number, to: number) =>
           this.#delete(to - from === rowIds.length ? rowIds : rowIds.slice(from, to));
-        return settle(
-          this.#inSteps(rowIds.length, this.#keyColumnDefs(), remove),
-          () => rowIds.length,
+        return this.statement.after(
+          this.#inSteps(rowIds.length, this.#deleteColumnDefs(), remove),
+          () => this.statement.after(this.statement.fireTriggers(), () => rowIds.length),
         );
       });
     });
@@ -3849,12 +3881,20 @@ export class TableWriterImpl implements TableWriter {
     );
   }
 
+  /** What a delete reads of its old rows: index keys, and the columns its triggers take. */
+  #deleteColumnDefs(): ColumnDef[] {
+    const fired = this.statement.triggers?.oldColumns(this.tableId, "delete");
+    const keys = this.#keyColumnDefs();
+    if (fired == null) return keys;
+    return this.def.columns.filter((column) => fired.has(column.id) || keys.includes(column));
+  }
+
   /** Deletes current rows `rowIds` (≤ a chunk) and queues the keys they free for FK actions. */
   #delete(rowIds: readonly number[]): MaybePromise<void> {
     const current = this.statement.current();
     // Only what it uses of the old rows: every index's key (the referenced and the primary one's
     // are among them). A wide table's other columns are neither read nor copied.
-    const read = new Set(this.#keyColumnDefs().map((column) => column.id));
+    const read = new Set(this.#deleteColumnDefs().map((column) => column.id));
     return this.#readStep(
       rowIds.length,
       () => this.statement.readRowColumns(current.internalTable(this.tableId), rowIds, read),
@@ -3867,7 +3907,7 @@ export class TableWriterImpl implements TableWriter {
         };
         const liveStart = this.statement.tx.undo.length;
         const slices = this.#deleteSlices(removal);
-        return this.#deleteSteps(removal, rowIds, slices, (plan, k) => {
+        const removed = this.#deleteSteps(removal, rowIds, slices, (plan, k) => {
           this.#deleteRows(
             this.statement.current().internalTable(this.tableId),
             rowIds,
@@ -3904,6 +3944,12 @@ export class TableWriterImpl implements TableWriter {
           }
           if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
         });
+        const { triggers } = this.statement;
+        return triggers === undefined
+          ? removed
+          : this.statement.after(removed, () => {
+              triggers.capture(this.tableId, "delete", old, null, null, rowIds.length);
+            });
       },
     );
   }

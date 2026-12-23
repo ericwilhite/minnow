@@ -5,7 +5,10 @@ import { evalConstScalar } from "./const-eval.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
 import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
-import { executeNativeCommand } from "./native-command.js";
+import { checkPlan, executeNativeCommand, qualify } from "./native-command.js";
+import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
+import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "./trigger-batches.js";
+import { StatementImpl } from "../write/transaction.js";
 import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
@@ -22,7 +25,7 @@ import {
 } from "../exec/kernels/vectors.js";
 import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
-import type { TriggerDef, TriggerEvent } from "../access/trigger-def.js";
+import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { StreamDictionaries, type WireDictionary } from "./frame.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
@@ -625,6 +628,66 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   nextQueryId(): number {
     return ++this.#queryId;
+  }
+
+  /** Per plan, for the catalog it last ran against; the stored bodies' plans, per catalog. */
+  readonly #triggerBatches = new WeakMap<
+    PhysicalPlan,
+    { readonly catalog: CatalogView; readonly plan: TriggerBatchPlan | null }
+  >();
+  readonly #triggerBodies = new WeakMap<CatalogView, Map<TriggerBody, PhysicalPlan | null>>();
+
+  /** How the row triggers of `plan` run in batches, or null when it runs row by row. */
+  triggerBatchPlan(
+    plan: PhysicalPlan,
+    catalog: CatalogView,
+    rules: (tableId: number) => TableRules,
+  ): TriggerBatchPlan | null {
+    if (!triggerBatchTuning.enabled) return null;
+    const known = this.#triggerBatches.get(plan);
+    if (known?.catalog === catalog) return known.plan;
+    const batches = this.#planTriggerBatches(plan, catalog, rules);
+    this.#triggerBatches.set(plan, { catalog, plan: batches });
+    return batches;
+  }
+
+  #planTriggerBatches(
+    plan: PhysicalPlan,
+    catalog: CatalogView,
+    rules: (tableId: number) => TableRules,
+  ): TriggerBatchPlan | null {
+    let bodies = this.#triggerBodies.get(catalog);
+    if (bodies === undefined) {
+      bodies = new Map<TriggerBody, PhysicalPlan | null>();
+      this.#triggerBodies.set(catalog, bodies);
+    }
+    const plans = bodies;
+    try {
+      checkPlan(plan);
+      const batches = triggerBatchPlan(plan, {
+        catalog,
+        rules,
+        lower: (body) => {
+          let lowered = plans.get(body);
+          if (lowered === undefined) {
+            const result = this.#options.planner.lower(body.sql, {
+              ...this.#context(catalog),
+              parameterTypes: body.bindings.map((binding) => binding.type),
+            });
+            lowered = result.kind === "modify" ? result.plan : null;
+            if (lowered !== null) checkPlan(lowered);
+            plans.set(body, lowered);
+          }
+          return lowered;
+        },
+      });
+      // Row rules the row path refuses are refused here too, by that path.
+      for (const id of batches?.tables ?? [])
+        if (catalog.table(id)?.checks.length !== 0) qualify(rules(id));
+      return batches;
+    } catch {
+      return null; // Whatever it is, the row path meets it again and says so.
+    }
   }
 
   nextSessionId(): number {
@@ -1997,6 +2060,8 @@ class ComposedSession implements EngineSession {
     tx: WriteTransaction,
     batchInput?: BatchInput,
   ) {
+    const batched = await this.#executeTriggerBatches(lowered, params, context, tx, batchInput);
+    if (batched !== null) return batched;
     const options = this.#engine.options,
       queryId = this.#engine.nextQueryId();
     const result = await executeNativeCommand({
@@ -2033,6 +2098,78 @@ class ComposedSession implements EngineSession {
       counts: countsOf(result, lowered, tx.catalog),
       tables: result.tables,
     };
+  }
+
+  /**
+   * The statement on the ordinary write path, with its row triggers run for many rows at a time
+   * (trigger-batches.ts). Null where that is not proven the same, or where anything went wrong: it
+   * left nothing behind, and `#executeNativeOnTx` runs the statement row by row, which is what
+   * decides its result, its error or its refusal.
+   */
+  async #executeTriggerBatches(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    const plan = this.#engine.triggerBatchPlan(
+      lowered.plan,
+      tx.catalog,
+      this.#rules(() => tx.catalog),
+    );
+    if (plan === null || root.op !== "modify") return null;
+    const triggers = TriggerBatches.start({
+      plan,
+      governor: this.#engine.options.governor,
+      label: `triggers#${String(this.#engine.nextQueryId())}`,
+      statementTime: this.#statementTime(),
+      signal: context.signal,
+    });
+    if (triggers === null) return null;
+    const rowRules = new StatementRules(
+      tx.catalog,
+      root.tableId,
+      this.#rules(() => tx.catalog),
+      root,
+    );
+    const statement = tx.statement({
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+      triggers,
+    });
+    let execution: Execution | null = null;
+    try {
+      if (!(statement instanceof StatementImpl))
+        throw new TypeError("Trigger batches need the native statement");
+      triggers.attach(statement);
+      execution = this.#execute(
+        lowered.plan,
+        params,
+        context,
+        { snapshot: null, statement, rowRules },
+        "atExecuted",
+        batchInput,
+      );
+      const summary = await execution.executed;
+      return {
+        command: lowered.command,
+        rowCount: summary.rowCount,
+        counts: countsOf(summary, lowered, tx.catalog),
+        tables: plan.tables,
+      };
+    } catch (error) {
+      execution?.cancel(error);
+      statement.rollback();
+      await execution?.settled?.().catch(() => undefined);
+      context.signal.throwIfAborted();
+      triggerBatchWork.fallbacks++;
+      return null;
+    } finally {
+      await triggers.close();
+    }
   }
 
   /** Same SQL/session/commit boundary as ordinary modifications; no public guard override. */

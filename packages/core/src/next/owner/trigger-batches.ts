@@ -1,0 +1,776 @@
+/**
+ * Runs the row triggers of one statement for many rows at a time (`TriggerBatchPlan`).
+ *
+ * The table writer hands over the rows it wrote (`capture`); their OLD and NEW columns are copied,
+ * and the bodies run over a batch of them (`run`): at most `BATCH_ROWS` events per batch, between
+ * two writes of the statement and before its deferred checks.
+ *
+ * An INSERT body becomes one insert of a batch. An UPDATE or DELETE body looks up the targets of
+ * every event at once and then applies the events in order: those that reach the same target one
+ * after the other, each reading what the one before it left ("waves": the k-th event of every
+ * target), and each target is written once, with its last values.
+ *
+ * Nothing here reports an error to the user. A value a constraint refuses, an expression that
+ * fails, memory that is not there: whatever goes wrong, the caller rolls the statement back and
+ * runs it row by row, which finds the error PostgreSQL's order gives, or none.
+ */
+import type { TableRowTriggers } from "../access/modify.js";
+import type { TriggerEvent } from "../access/trigger-def.js";
+import { clockParameter } from "../exec/parameters.js";
+import { ColumnStore } from "../exec/column-store.js";
+import { compileExpr, type CompileContext } from "../exec/kernels/compile.js";
+import {
+  flatOf,
+  isValidSlot,
+  OutputArena,
+  slotIndex,
+  type Compiled,
+} from "../exec/kernels/vectors.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
+import type { ScalarExpr } from "../ir/ir.js";
+import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import type { Grant, MemoryGovernor } from "../memory/governor.js";
+import { pauseIfDue } from "../task.js";
+import type { PhysicalType } from "../types.js";
+import type { ByteCharge } from "../vector/varlen.js";
+import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import type { StatementImpl } from "../write/transaction.js";
+import { ViewIndex } from "../write/view.js";
+import type {
+  EventBatch,
+  InsertTarget,
+  KeyedTarget,
+  TriggerBatchPlan,
+} from "./trigger-batch-plan.js";
+
+/** Tests run bodies in small batches, or not in batches at all. */
+export const triggerBatchTuning = { enabled: true, rows: BATCH_ROWS };
+/** Work done in batches since a test last reset it: none of it may grow with the rows. */
+export const triggerBatchWork = { statements: 0, batches: 0, events: 0, writes: 0, fallbacks: 0 };
+
+/** Captured bytes past which bodies run before the batch is full. */
+const CAPTURE_BYTES = 4 << 20;
+const GROWTH_BYTES = 256 << 10;
+/**
+ * What a statement takes before its first write, or an eighth of a small cap: most need no more. A
+ * batch that runs out later was tried for nothing, and its rows stay in the memtable until the
+ * next flush, so batches are not started where memory is short.
+ */
+const START_BYTES = 8 << 20;
+/** Matches one batch may hold: row positions are 16-bit. */
+const MATCH_ROWS = 32_768;
+
+class BatchRefusedError extends Error {
+  constructor(reason: string) {
+    super(`Trigger bodies run row by row: ${reason}`);
+    this.name = "BatchRefusedError";
+  }
+}
+
+function need<T>(value: T | null | undefined): T {
+  if (value == null) throw new TypeError("Missing trigger batch state");
+  return value;
+}
+
+/** Memory of its own, taken only when free: a refusal means the rows go one by one. */
+class FreeMemory implements ByteCharge {
+  constructor(public grant: Grant | null) {}
+  allocate(bytes: number): boolean {
+    const { grant } = this;
+    if (grant === null) return false;
+    const missing = bytes - (grant.held - grant.allocated);
+    if (missing > 0 && !grant.tryGrow(Math.max(missing, GROWTH_BYTES)) && !grant.tryGrow(missing))
+      return false;
+    return grant.allocate(bytes);
+  }
+  free(bytes: number): void {
+    this.grant?.free(bytes);
+  }
+  close(): void {
+    const { grant } = this;
+    this.grant = null;
+    if (grant === null) return;
+    if (grant.allocated > 0) grant.free(grant.allocated);
+    grant.close();
+  }
+}
+
+function powerOfTwo(atLeast: number, minimum: number): number {
+  let size = minimum;
+  while (size < atLeast) size *= 2;
+  return size;
+}
+
+interface CompiledBody {
+  readonly eventFilter: Compiled | null;
+  readonly keys: readonly Compiled[];
+  readonly filter: Compiled | null;
+  readonly values: ReadonlyArray<Compiled | null>;
+}
+
+interface CompiledTarget {
+  readonly tuples: ReadonlyArray<readonly Compiled[]>;
+  readonly bodies: readonly CompiledBody[];
+  readonly checks: readonly Compiled[];
+  /** Event columns the target's own expressions do not read (nothing copies them). */
+  readonly unused: ReadonlySet<number>;
+}
+
+/** Expressions compiled for batches of `capacity` rows, with their output buffers. */
+interface Kernels {
+  readonly capacity: number;
+  readonly arena: OutputArena;
+  readonly host: RowExpressionHost;
+  readonly targets: ReadonlyMap<InsertTarget | KeyedTarget, CompiledTarget>;
+}
+
+interface Capture {
+  readonly batch: EventBatch;
+  readonly store: ColumnStore;
+  readonly oldAt: readonly number[];
+  readonly nextAt: readonly number[];
+}
+
+export interface TriggerBatchOptions {
+  readonly plan: TriggerBatchPlan;
+  readonly governor: MemoryGovernor;
+  readonly label: string;
+  readonly statementTime: bigint;
+  readonly signal: AbortSignal;
+}
+
+export class TriggerBatches implements TableRowTriggers {
+  readonly #options: TriggerBatchOptions;
+  readonly #memory: FreeMemory;
+  readonly #captures = new Map<string, Capture>();
+  readonly #events = new Map<string, EventBatch>();
+  readonly #old = new Map<string, ReadonlySet<number>>();
+  #statement: StatementImpl | null = null;
+  #kernels: Kernels | null = null;
+  #keys: KeyBatch | null = null;
+  #running: Promise<void> | null = null;
+
+  /** Null when its memory is not free at once. */
+  static start(options: TriggerBatchOptions): TriggerBatches | null {
+    const { governor, label } = options;
+    const grant = governor.tryAdmit({
+      label,
+      minimumBytes: Math.min(START_BYTES, Math.floor(governor.capBytes / 8)),
+      spillable: true,
+    });
+    return grant === null ? null : new TriggerBatches(options, grant);
+  }
+
+  private constructor(options: TriggerBatchOptions, grant: Grant) {
+    this.#options = options;
+    this.#memory = new FreeMemory(grant);
+    for (const batch of options.plan.events) {
+      const key = `${String(batch.tableId)}:${batch.event}`;
+      this.#events.set(key, batch);
+      this.#old.set(key, new Set(batch.old));
+    }
+    triggerBatchWork.statements++;
+  }
+
+  attach(statement: StatementImpl): void {
+    this.#statement = statement;
+  }
+
+  get grants(): readonly Grant[] {
+    return this.#memory.grant === null ? [] : [this.#memory.grant];
+  }
+
+  oldColumns(tableId: number, event: TriggerEvent): ReadonlySet<number> | null {
+    return this.#old.get(`${String(tableId)}:${event}`) ?? null;
+  }
+
+  get pending(): boolean {
+    for (const { store } of this.#captures.values()) if (store.rows > 0) return true;
+    return false;
+  }
+
+  get due(): boolean {
+    if (this.#running !== null) return false;
+    for (const { store } of this.#captures.values())
+      if (store.rows >= triggerBatchTuning.rows || store.retainedBytes > CAPTURE_BYTES) return true;
+    return false;
+  }
+
+  capture(
+    tableId: number,
+    event: TriggerEvent,
+    old: readonly Vector[] | null,
+    next: readonly Vector[] | null,
+    rows: Uint16Array | null,
+    count: number,
+  ): void {
+    const key = `${String(tableId)}:${event}`;
+    const batch = this.#events.get(key);
+    if (batch === undefined || count === 0) return;
+    let capture = this.#captures.get(key);
+    if (capture === undefined) {
+      const columns = need(this.#statement?.catalog.table(tableId)).columns;
+      const at = (id: number) => columns.findIndex((column) => column.id === id);
+      capture = {
+        batch,
+        store: new ColumnStore(batch.types, this.#memory, { chunkRows: triggerBatchTuning.rows }),
+        oldAt: batch.old.map(at),
+        nextAt: batch.next.map(at),
+      };
+      this.#captures.set(key, capture);
+    }
+    const vectors = [
+      ...capture.oldAt.map((at) => need(old?.[at])),
+      ...capture.nextAt.map((at) => need(next?.[at])),
+    ];
+    if (capture.store.append(vectors, rows, 0, count) !== count)
+      throw new BatchRefusedError("no memory for the rows");
+  }
+
+  /** Runs every body for the rows captured so far. */
+  async run(): Promise<void> {
+    // The bodies' own writes come back here: they fire nothing (`triggerBatchPlan`).
+    if (this.#running !== null) return;
+    const running = this.#runBodies();
+    this.#running = running;
+    try {
+      await running;
+    } finally {
+      this.#running = null;
+    }
+  }
+
+  async #runBodies(): Promise<void> {
+    for (const { batch, store } of this.#captures.values()) {
+      for (let k = 0; k * store.chunkRows < store.rows; k++) {
+        const count = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
+        const events = batch.types.map((_, c) => store.chunk(c, k));
+        triggerBatchWork.batches++;
+        triggerBatchWork.events += count;
+        for (const target of batch.targets) {
+          this.#options.signal.throwIfAborted();
+          const kernels = this.#compile(count);
+          const compiled = need(kernels.targets.get(target));
+          if (target.kind === "insert")
+            await this.#insert(target, compiled, kernels, events, count);
+          else await this.#keyed(target, compiled, kernels, batch, events, count);
+          kernels.arena.retireVarlen();
+        }
+      }
+      store.reset(true);
+    }
+  }
+
+  /** After the statement ended or was rolled back; waits for a batch that was under way. */
+  async close(): Promise<void> {
+    await this.#running?.catch(() => undefined);
+    for (const { store } of this.#captures.values()) store.close();
+    this.#captures.clear();
+    this.#keys?.close();
+    this.#keys = null;
+    this.#kernels?.arena.close();
+    this.#kernels = null;
+    this.#memory.close();
+    this.#statement = null;
+  }
+
+  #compile(rows: number): Kernels {
+    if (this.#kernels !== null && rows <= this.#kernels.capacity) return this.#kernels;
+    this.#kernels?.arena.close();
+    this.#kernels = null;
+    const capacity = powerOfTwo(rows, 16);
+    const arena = new OutputArena(this.#memory, capacity);
+    const host = new RowExpressionHost(arena, { signal: this.#options.signal });
+    const params = {
+      slots: [clockParameter({ kind: "timestamp", zoned: true }, this.#options.statementTime)],
+    };
+    const targets = new Map<InsertTarget | KeyedTarget, CompiledTarget>();
+    for (const batch of this.#options.plan.events)
+      for (const target of batch.targets) {
+        const typeOf = (id: number): PhysicalType =>
+          need(target.table.columns.find((column) => column.id === id)).type;
+        const input =
+          target.kind === "insert"
+            ? batch.types
+            : [...batch.types, ...target.fixed.map(typeOf), ...target.state.map(typeOf)];
+        const used = new Set<number>();
+        const context: CompileContext = { arena, params, input };
+        const compile = (expr: ScalarExpr): Compiled => compileExpr(expr, context);
+        const row = (expr: ScalarExpr): Compiled => {
+          eventColumns(expr, batch.types.length, used);
+          return compile(expr);
+        };
+        const optional = <T>(expr: ScalarExpr | null, use: (expr: ScalarExpr) => T): T | null =>
+          expr === null ? null : use(expr);
+        targets.set(target, {
+          tuples: target.kind === "insert" ? target.tuples.map((cells) => cells.map(compile)) : [],
+          bodies:
+            target.kind === "insert"
+              ? []
+              : target.bodies.map((body) => ({
+                  eventFilter: optional(body.eventFilter, compile),
+                  keys: body.keys.map(compile),
+                  filter: optional(body.filter, row),
+                  values: body.values.map((value) => optional(value, row)),
+                })),
+          checks: target.kind === "insert" ? [] : target.checks.map(row),
+          unused: new Set(batch.types.map((_, c) => c).filter((c) => !used.has(c))),
+        });
+      }
+    this.#kernels = { capacity, arena, host, targets };
+    return this.#kernels;
+  }
+
+  /** Synchronous unless an expression needs the cooperative host (JSON, concatenation). */
+  #evaluate(
+    kernels: Kernels,
+    kernel: Compiled,
+    batch: Batch,
+    rows: Selection | null,
+  ): Vector | Promise<Vector> {
+    return kernels.host.nodeCount === 0
+      ? kernel.evaluate(batch, rows)
+      : kernels.host.evalAsync(() => kernel.evaluate(batch, rows));
+  }
+
+  /** The rows of `batch` (within `rows`) where `kernel` is true. */
+  async #matching(
+    kernels: Kernels,
+    kernel: Compiled,
+    batch: Batch,
+    rows: Selection | null,
+  ): Promise<Selection> {
+    return trueRows(await this.#evaluate(kernels, kernel, batch, rows), batch.length, rows);
+  }
+
+  async #insert(
+    target: InsertTarget,
+    compiled: CompiledTarget,
+    kernels: Kernels,
+    events: readonly Vector[],
+    count: number,
+  ): Promise<void> {
+    const statement = need(this.#statement);
+    const batch: Batch = { length: count, selection: null, columns: events };
+    const tuples: Vector[][] = [];
+    for (const cells of compiled.tuples) {
+      const columns: Vector[] = [];
+      for (const cell of cells) columns.push(await this.#evaluate(kernels, cell, batch, null));
+      tuples.push(columns);
+    }
+    const writer = statement.table(target.table.id);
+    const write = async (columns: readonly Vector[], length: number): Promise<void> => {
+      triggerBatchWork.writes++;
+      await writer.insert({ length, selection: null, columns }, null);
+    };
+    const [only] = tuples;
+    if (only !== undefined && tuples.length === 1) {
+      await write(only, count);
+      return;
+    }
+    // Several rows per event: event by event, each event's in the order its bodies insert them.
+    const rows = new ColumnStore(
+      target.table.columns.map((column) => column.type),
+      this.#memory,
+      { chunkRows: powerOfTwo(Math.min(BATCH_ROWS, count * tuples.length), 16) },
+    );
+    try {
+      for (let row = 0; row < count; row++)
+        for (const columns of tuples) {
+          if (rows.append(columns, null, row, 1) !== 1)
+            throw new BatchRefusedError("no memory for the inserted rows");
+          if (rows.rows < rows.chunkRows) continue;
+          await write(rows.vectors(), rows.rows);
+          rows.reset(true);
+        }
+      if (rows.rows > 0) await write(rows.vectors(), rows.rows);
+    } finally {
+      rows.close();
+    }
+  }
+
+  async #keyed(
+    target: KeyedTarget,
+    compiled: CompiledTarget,
+    kernels: Kernels,
+    batch: EventBatch,
+    events: readonly Vector[],
+    count: number,
+  ): Promise<void> {
+    const statement = need(this.#statement);
+    const { signal } = this.#options;
+    const pin = statement.readOwn();
+    const stores: ColumnStore[] = [];
+    const storeOf = (
+      types: readonly PhysicalType[],
+      rows: number,
+      skipped?: ReadonlySet<number>,
+    ): ColumnStore => {
+      const store = new ColumnStore(types, this.#memory, {
+        chunkRows: powerOfTwo(rows, 16),
+        ...(skipped === undefined ? {} : { skipped }),
+      });
+      stores.push(store);
+      return store;
+    };
+    let scratch = 0;
+    try {
+      const view = pin.internalTable(target.table.id);
+      const found = await this.#matches(target, compiled, kernels, view, events, count);
+      if (found.rows.length === 0) return;
+      const matches = found.rows.length;
+      // The lists below: at most nine numbers per match.
+      if (!this.#memory.allocate(72 * matches)) throw new BatchRefusedError("no memory to match");
+      scratch = 72 * matches;
+
+      // Each distinct target row is a slot.
+      const slotOf = new Map<number, number>();
+      const locators: number[] = [];
+      const slots = Int32Array.from(found.locators, (locator) => {
+        let slot = slotOf.get(locator);
+        if (slot === undefined) {
+          slot = locators.length;
+          slotOf.set(locator, slot);
+          locators.push(locator);
+        }
+        return slot;
+      });
+      const typeOf = (id: number): PhysicalType =>
+        need(target.table.columns.find((column) => column.id === id)).type;
+      const fixedTypes = target.fixed.map(typeOf);
+      const stateTypes = target.state.map(typeOf);
+      const fixed = storeOf(fixedTypes, locators.length);
+      // Rows are only ever added: one per target, then one per update.
+      const state = storeOf(stateTypes, locators.length + matches);
+      if (target.fixed.length + target.state.length > 0) {
+        const read = new Set([...target.fixed, ...target.state]);
+        const position = (id: number) =>
+          target.table.columns.findIndex((column) => column.id === id);
+        const variable = [...fixedTypes, ...stateTypes].some(
+          ({ kind }) => kind === "text" || kind === "bytes" || kind === "json" || kind === "array",
+        );
+        const step = variable ? 256 : BATCH_ROWS;
+        for (let from = 0; from < locators.length; from += step) {
+          const ids = locators.slice(from, from + step).map((locator) => view.rowId(locator));
+          const old = await statement.readRowColumns(view, ids, read);
+          signal.throwIfAborted();
+          for (const [store, columns] of [
+            [fixed, target.fixed],
+            [state, target.state],
+          ] as const)
+            if (
+              store.append(
+                columns.map((id) => need(old[position(id)])),
+                null,
+                0,
+                ids.length,
+              ) !== ids.length
+            )
+              throw new BatchRefusedError("no memory for the target rows");
+        }
+      }
+
+      /** Per slot: its current row in `state`, the last event that wrote it, whether it is gone. */
+      const at = Int32Array.from(locators, (_, slot) => slot);
+      const last = new Int32Array(locators.length).fill(-1);
+      const gone = new Uint8Array(locators.length);
+
+      // Events by wave: the k-th event of its target, in event order.
+      const seen = new Int32Array(locators.length);
+      const waves: number[] = [];
+      const waveOf = Int32Array.from(slots, (slot) => {
+        const wave = seen[slot] ?? 0;
+        seen[slot] = wave + 1;
+        waves[wave] = (waves[wave] ?? 0) + 1;
+        return wave;
+      });
+      const starts = new Int32Array(waves.length + 1);
+      for (const [wave, size] of waves.entries()) starts[wave + 1] = (starts[wave] ?? 0) + size;
+      const next = starts.slice();
+      const ordered = new Int32Array(matches);
+      for (let e = 0; e < matches; e++) {
+        const wave = waveOf[e] ?? 0;
+        const place = next[wave] ?? 0;
+        ordered[place] = e;
+        next[wave] = place + 1;
+      }
+
+      const capacity = Math.min(
+        kernels.capacity,
+        powerOfTwo(
+          waves.reduce((most, size) => Math.max(most, size), 0),
+          16,
+        ),
+      );
+      const eventRows = storeOf(batch.types, capacity, compiled.unused);
+      const fixedRows = storeOf(fixedTypes, capacity);
+      const stateRows = storeOf(stateTypes, capacity);
+      const readsEvents = compiled.unused.size < batch.types.length;
+      const stateColumns = target.state.map((_, c) => c);
+      const ids = new Int32Array(capacity);
+      const eventIds = new Int32Array(capacity);
+      const slotIds = new Int32Array(capacity);
+      const stateIds = new Int32Array(capacity);
+
+      const apply = async (body: number, length: number): Promise<void> => {
+        const kernelsOf = need(compiled.bodies[body]);
+        const { kind } = need(target.bodies[body]);
+        for (let i = 0; i < length; i++) {
+          const e = ids[i] ?? 0;
+          const slot = slots[e] ?? 0;
+          eventIds[i] = found.rows[e] ?? 0;
+          slotIds[i] = slot;
+          stateIds[i] = at[slot] ?? 0;
+        }
+        let rows: Selection | null = null;
+        let columns: Vector[] = [];
+        const load = (store: ColumnStore, taken: number): Vector[] => {
+          if (taken !== length) throw new BatchRefusedError("no memory for a step");
+          return store.types.map((_, c) => store.chunkVector(c, 0));
+        };
+        if (kernelsOf.filter !== null || kind === "update") {
+          let input = events;
+          if (readsEvents && !(length === count && isSequence(eventIds, length))) {
+            eventRows.reset(true);
+            input = load(eventRows, eventRows.append(events, eventIds, 0, length));
+          }
+          columns = [...input];
+          if (fixedTypes.length > 0) {
+            fixedRows.reset(true);
+            const vectors = fixedTypes.map((_, c) => fixed.chunk(c, 0));
+            columns = columns.concat(
+              load(fixedRows, fixedRows.append(vectors, slotIds, 0, length)),
+            );
+          }
+          if (stateTypes.length > 0) {
+            stateRows.reset(true);
+            columns = columns.concat(
+              load(stateRows, stateRows.appendFrom(state, stateColumns, stateIds, 0, length)),
+            );
+          }
+        }
+        const input: Batch = { length, selection: null, columns };
+        if (kernelsOf.filter !== null) {
+          const result = this.#evaluate(kernels, kernelsOf.filter, input, null);
+          rows = trueRows(result instanceof Promise ? await result : result, length, null);
+          if (rows.count === 0) return;
+        }
+        const written = rows?.count ?? length;
+        const row = (k: number) => (rows === null ? k : (rows.rows[k] ?? 0));
+        if (kind === "delete") {
+          for (let k = 0; k < written; k++) {
+            const slot = slotIds[row(k)] ?? 0;
+            gone[slot] = 1;
+            last[slot] = ids[row(k)] ?? 0;
+          }
+          return;
+        }
+        const base = batch.types.length + fixedTypes.length;
+        const after = columns.slice();
+        for (const [c, kernel] of kernelsOf.values.entries()) {
+          if (kernel === null) continue;
+          const value = this.#evaluate(kernels, kernel, input, rows);
+          const vector = value instanceof Promise ? await value : value;
+          after[base + c] = vector;
+          const column = need(target.table.columns.find(({ id }) => id === target.state[c]));
+          if (!column.nullable)
+            for (let k = 0; k < written; k++)
+              if (!isValidSlot(vector, row(k))) throw new BatchRefusedError("a null value");
+        }
+        for (const check of compiled.checks) {
+          const value = this.#evaluate(
+            kernels,
+            check,
+            { length, selection: null, columns: after },
+            rows,
+          );
+          const vector = value instanceof Promise ? await value : value;
+          for (let k = 0; k < written; k++)
+            if (isFalse(vector, row(k))) throw new BatchRefusedError("a failed check");
+        }
+        const first = state.rows;
+        if (state.append(after.slice(base), rows?.rows ?? null, 0, written) !== written)
+          throw new BatchRefusedError("no memory for the new values");
+        for (let k = 0; k < written; k++) {
+          const slot = slotIds[row(k)] ?? 0;
+          at[slot] = first + k;
+          last[slot] = ids[row(k)] ?? 0;
+        }
+      };
+
+      const several = target.bodies.length > 1;
+      for (let wave = 0; wave < waves.length; wave++) {
+        const from = starts[wave] ?? 0;
+        const to = starts[wave + 1] ?? 0;
+        for (let body = 0; body < target.bodies.length; body++) {
+          let length = 0;
+          for (let place = from; place < to; place++) {
+            const e = ordered[place] ?? 0;
+            if (several && found.bodies[e] !== body) continue;
+            if (gone[slots[e] ?? 0] === 1) continue;
+            ids[length++] = e;
+            if (length < capacity) continue;
+            await apply(body, length);
+            length = 0;
+          }
+          if (length > 0) await apply(body, length);
+        }
+        if (kernels.host.nodeCount > 0) kernels.arena.retireVarlen();
+        const pause = pauseIfDue({ signal });
+        if (pause !== undefined) await pause;
+      }
+
+      // One write per target, in the order of the last event that wrote each.
+      const touched = locators.map((_, slot) => slot).filter((slot) => (last[slot] ?? -1) >= 0);
+      touched.sort((a, b) => (last[a] ?? 0) - (last[b] ?? 0));
+      const updated = touched.filter((slot) => gone[slot] === 0);
+      const deleted = touched.filter((slot) => gone[slot] === 1);
+      const options = { inputView: pin, uniqueTargets: true };
+      const locatorsOf = (part: readonly number[]): Vector => ({
+        form: "flat",
+        type: { kind: "locator", tableId: target.table.id },
+        length: part.length,
+        validity: null,
+        data: { layout: "f64", values: Float64Array.from(part, (slot) => locators[slot] ?? 0) },
+      });
+      if (updated.length > 0) {
+        const writer = statement.table(target.table.id, { ...options, assigned: target.state });
+        const rows = storeOf(stateTypes, Math.min(BATCH_ROWS, updated.length));
+        for (let from = 0; from < updated.length; from += BATCH_ROWS) {
+          const part = updated.slice(from, from + BATCH_ROWS);
+          rows.reset(true);
+          const final = Int32Array.from(part, (slot) => at[slot] ?? 0);
+          if (rows.appendFrom(state, stateColumns, final, 0, part.length) !== part.length)
+            throw new BatchRefusedError("no memory for the final rows");
+          triggerBatchWork.writes++;
+          await writer.update(
+            {
+              length: part.length,
+              selection: null,
+              columns: [locatorsOf(part), ...rows.vectors()],
+            },
+            null,
+          );
+        }
+      }
+      for (let from = 0; from < deleted.length; from += BATCH_ROWS) {
+        const part = deleted.slice(from, from + BATCH_ROWS);
+        triggerBatchWork.writes++;
+        await statement
+          .table(target.table.id, options)
+          .delete({ length: part.length, selection: null, columns: [locatorsOf(part)] }, null);
+      }
+    } finally {
+      for (const store of stores) store.close();
+      if (scratch > 0) this.#memory.free(scratch);
+      pin.release();
+    }
+  }
+
+  /** Every (event, body, target row), by event, then by body in firing order. */
+  async #matches(
+    target: KeyedTarget,
+    compiled: CompiledTarget,
+    kernels: Kernels,
+    view: ConstructorParameters<typeof ViewIndex>[1],
+    events: readonly Vector[],
+    count: number,
+  ): Promise<{ readonly rows: number[]; readonly bodies: number[]; readonly locators: number[] }> {
+    const rows: number[] = [];
+    const bodies: number[] = [];
+    const locators: number[] = [];
+    const out = { probes: new Int32Array(1024), locators: new Float64Array(1024), count: 0 };
+    const batch: Batch = { length: count, selection: null, columns: events };
+    this.#keys ??= new KeyBatch(this.#memory);
+    const keys = this.#keys;
+    for (const [at, body] of target.bodies.entries()) {
+      const kernel = need(compiled.bodies[at]);
+      const active =
+        kernel.eventFilter === null
+          ? null
+          : await this.#matching(kernels, kernel.eventFilter, batch, null);
+      if (active?.count === 0) continue;
+      const columns = [];
+      for (const key of kernel.keys)
+        columns.push({
+          vector: await this.#evaluate(kernels, key, batch, active),
+          direction: "asc" as const,
+          nulls: "last" as const,
+        });
+      const index = new ViewIndex(body.index, view);
+      const total = active?.count ?? count;
+      for (let from = 0; from < total;) {
+        const encoded = encodeKeyBatch(
+          "equality",
+          columns,
+          { length: count, selection: active },
+          keys,
+          from,
+        );
+        if (encoded.encoded === 0) throw new BatchRefusedError("no memory for the keys");
+        let probe = await index.probe(keys, out);
+        for (;;) {
+          for (let m = 0; m < out.count; m++) {
+            const k = from + (out.probes[m] ?? 0);
+            rows.push(active === null ? k : (active.rows[k] ?? 0));
+            bodies.push(at);
+            locators.push(out.locators[m] ?? 0);
+          }
+          if (rows.length > MATCH_ROWS) throw new BatchRefusedError("too many target rows");
+          if (probe.done) break;
+          probe = await index.probe(keys, out, probe.resume);
+        }
+        from += encoded.encoded;
+        const pause = pauseIfDue({ signal: this.#options.signal });
+        if (pause !== undefined) await pause;
+      }
+    }
+    if (target.bodies.length === 1) return { rows, bodies, locators };
+    const order = rows.map((_, k) => k);
+    order.sort(
+      (a, b) => (rows[a] ?? 0) - (rows[b] ?? 0) || (bodies[a] ?? 0) - (bodies[b] ?? 0) || a - b,
+    );
+    const pick = (values: readonly number[]) => order.map((k) => values[k] ?? 0);
+    return { rows: pick(rows), bodies: pick(bodies), locators: pick(locators) };
+  }
+}
+
+/** Adds the event columns `expr` reads (those below `width`) to `out`. */
+function eventColumns(expr: unknown, width: number, out: Set<number>): void {
+  if (Array.isArray(expr)) {
+    for (const item of expr) eventColumns(item, width, out);
+    return;
+  }
+  if (expr === null || typeof expr !== "object" || ArrayBuffer.isView(expr)) return;
+  const node = expr as { readonly op?: unknown; readonly index?: unknown };
+  if (node.op === "literal") return;
+  if (node.op === "column" && typeof node.index === "number") {
+    if (node.index < width) out.add(node.index);
+    return;
+  }
+  for (const child of Object.values(expr)) eventColumns(child, width, out);
+}
+
+function isSequence(ids: Int32Array, length: number): boolean {
+  for (let k = 0; k < length; k++) if (ids[k] !== k) return false;
+  return true;
+}
+
+function isFalse(vector: Vector, row: number): boolean {
+  if (!isValidSlot(vector, row)) return false;
+  const { data } = flatOf(vector);
+  if (data.layout !== "bool") throw new TypeError("A condition is not BOOLEAN");
+  return data.values[slotIndex(vector, row)] === 0;
+}
+
+function trueRows(vector: Vector, length: number, rows: Selection | null): Selection {
+  const { data } = flatOf(vector);
+  if (data.layout !== "bool") throw new TypeError("A condition is not BOOLEAN");
+  const kept = new Uint16Array(rows?.count ?? length);
+  let count = 0;
+  for (let k = 0; k < kept.length; k++) {
+    const row = rows === null ? k : (rows.rows[k] ?? 0);
+    if (isValidSlot(vector, row) && data.values[slotIndex(vector, row)] === 1) kept[count++] = row;
+  }
+  return { rows: kept, count };
+}

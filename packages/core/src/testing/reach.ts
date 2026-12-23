@@ -53,6 +53,40 @@ export const BULK_WRITE_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/trigger-batches-pglite.test.ts: what rows with batched trigger bodies met. */
+export const TRIGGER_BATCH_REACH = [
+  "bodies run in batches",
+  "several batches in one statement",
+  "statement with triggers run row by row",
+  "several bodies in one statement",
+  "INSERT body",
+  "INSERT body with several rows",
+  "UPDATE body",
+  "DELETE body",
+  "one row updated by many events",
+  "one row updated and deleted",
+  "several rows found by one event",
+  "text key",
+  "NULL key",
+  "condition on the event alone",
+  "condition on the target",
+  "BEFORE body",
+  "INSERT event",
+  "UPDATE event",
+  "DELETE event",
+  "rows a CASCADE deletes",
+  "rows a SET NULL updates",
+  "batch refused by a CHECK",
+  "batch refused by NOT NULL",
+  "batch refused by a foreign key",
+  "batch refused by a division by zero",
+  "db.insert of rows",
+  "savepoint rolled back",
+  "transaction rolled back",
+  "live query",
+  "reopened",
+] as const;
+
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
 export const KEY_DELTA_BATCH_REACH = [
   "key already there",

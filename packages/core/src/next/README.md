@@ -197,6 +197,53 @@ The INSERT's time is the document: the same statement without it takes 3 to 6 ms
 The page read after an UPDATE (`ORDER BY at DESC, id LIMIT 25`, a scan) costs what it did before: 5 ms
 once warm, 20 to 40 ms for the first one, which is planned again and shares the thread with the flush.
 
+## Row triggers in batches
+
+A FOR EACH ROW trigger used to cost a nested command for every row and body: its own command
+context, plan binding, memory admission, savepoint and task turns, 2 to 5 ms in all. The definitions
+often prove that nothing can tell many rows' firings from one after the other. Then the statement
+runs on the ordinary write path, and its bodies run for up to 2,048 rows at a time.
+
+- **What may** (`owner/trigger-batch-plan.ts`, whose header has the whole list): `INSERT ... VALUES`
+  bodies, and `UPDATE`/`DELETE` bodies that find their rows by equality on every column of an index,
+  beside any other condition. Each target is written by bodies of one table, event and timing only,
+  and by nothing else in the statement. The plan is kept with the statement's plan, per catalog.
+- **What may not**, each because a later row could see it: a target with triggers of its own, BEFORE
+  and AFTER bodies writing one target, a body that moves a key, a deleted row others reference,
+  subqueries, sequences, generated columns. Those run row by row ("Ordinary native SQL row
+  triggers").
+- **How** (`owner/trigger-batches.ts`): the table writer copies the OLD and NEW columns the bodies
+  read (`TableRowTriggers`, access/modify.ts). INSERT bodies become one insert, in the order of
+  events, then of bodies. UPDATE and DELETE bodies look up every target at once and apply the events
+  of one target one after the other, each on what the one before it left, with NOT NULL and CHECK
+  asked at every step. A target is written once, in the place its last event gives it.
+- **Errors.** A batch reports none. Whatever goes wrong, short of a cancellation, the statement is
+  rolled back and run again row by row in the same transaction, and that run decides the result or
+  the error. So a statement that fails costs both.
+- **Memory.** A statement takes 8 MiB (an eighth of a smaller cap) before its first write, only when
+  it is free at once, and grows only without waiting. Where memory is short no batch is tried.
+
+`testing/trigger-batches-pglite.test.ts` compares generated triggers and statements with PostgreSQL
+and with the row by row path; `testing/trigger-batches-work.test.ts` bounds plans, admissions and
+writes, and covers cancellation and refused memory.
+
+CPU of one statement over 2,000 rows, per row in ms, best of 6 (Node 24, M-series laptop, memory
+storage, each engine in its own process):
+
+| Trigger                                            | Before | Now   | PGlite |
+| -------------------------------------------------- | ------ | ----- | ------ |
+| `INSERT INTO audit` after INSERT                   | 2.75   | 0.007 | 0.006  |
+| the same after UPDATE                              | 2.51   | 0.005 | 0.007  |
+| the same after DELETE                              | 1.94   | 0.002 | 0.004  |
+| a counter row by key, after INSERT                 | 3.45   | 0.008 | 0.011  |
+| the same, every row to one counter                 | 4.77   | 0.011 | 0.026  |
+| `INSERT INTO audit` before INSERT                  | 1.71   | 0.002 | 0.005  |
+| a condition on NEW that one row in a hundred meets | 2.32   | 0.003 | 0.012  |
+| three statements a row                             | 4.58   | 0.005 | 0.013  |
+| an audit row per row ON DELETE CASCADE deletes     | 2.48   | 0.023 | 0.010  |
+
+"Before" is over 400 rows.
+
 ## Write-memory pressure
 
 Column appends copy into the chunk's charged arrays and clear their borrowed source slot on
@@ -6073,6 +6120,9 @@ cancellation and cleanup on the real native boundary. The ordinary owner's SQL d
 uses this controller.
 
 ### Ordinary native SQL row triggers
+
+This path runs a trigger body once per row, as a command of its own. It serves every statement that
+"Row triggers in batches" does not, and it is the reference for that path.
 
 The internal ordinary owner dispatches qualified INSERT/UPDATE/DELETE commands through
 `owner/native-command.ts`, the real graph, writer, governor and spill service. Root/image

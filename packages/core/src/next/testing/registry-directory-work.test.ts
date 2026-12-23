@@ -8,8 +8,12 @@
  * about 3.9, about half of them re-reads of evicted blocks (1.9), and pays about 112 reads and 62
  * appends. The bounds below sit just above the 16-leaf counts, so a working set that outgrows the
  * resident leaves again fails here, not only in a benchmark.
+ *
+ * The trigger here would run in batches (next/README.md, "Row triggers in batches"), which need no
+ * registry; the test keeps it on the row by row path, whose work this bounds.
  */
 import { expect, it } from "vitest";
+import { triggerBatchTuning } from "../owner/trigger-batches.js";
 import { REGISTRY_DIRECTORY_WORK } from "../owner/registry-directory.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -21,6 +25,7 @@ const BOUNDS = { leafMisses: 4.5, leafRereads: 2.3, pageReads: 130, appends: 70 
 it("a trigger UPDATE's registry work per row stays within the resident leaves", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  triggerBatchTuning.enabled = false;
   try {
     await db.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
     await db.execute("CREATE TABLE mirror(id INT PRIMARY KEY, v TEXT)");
@@ -52,6 +57,7 @@ it("a trigger UPDATE's registry work per row stays within the resident leaves", 
         bound,
       );
   } finally {
+    triggerBatchTuning.enabled = true;
     await db.close();
     await owner.close();
   }

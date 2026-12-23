@@ -16,9 +16,12 @@
  * (the public signal too). An abort a turn later reached only the call, which had returned, so
  * every such statement committed and the property took that as a pass: with the statement's
  * signal, an abort before the transaction's commit began must roll it back.
+ *
+ * The gates are the row by row path's: batches (next/README.md, "Row triggers in batches") would
+ * serve these statements without them, and their cancellation is trigger-batches-work.test.ts's.
  */
 import fc from "fast-check";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, STOPPED_CALLER_GATES_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -30,6 +33,7 @@ import { RegistryFollowing } from "../owner/registry-following.js";
 import { RegistryImages } from "../owner/registry-images.js";
 import { NativeWriteSteps } from "../write/native-step.js";
 import { TransactionImpl } from "../write/transaction.js";
+import { triggerBatchTuning } from "../owner/trigger-batches.js";
 import { NativeCommandExecution } from "../owner/command-execution.js";
 import { NativePrefixImages } from "../owner/prefix-images.js";
 import { NativeChildInputs } from "../owner/child-inputs.js";
@@ -60,7 +64,11 @@ const GATES = [
 ] as const;
 
 const reach = createReach("stopped caller gates", STOPPED_CALLER_GATES_REACH);
+beforeAll(() => {
+  triggerBatchTuning.enabled = false;
+});
 afterAll(() => {
+  triggerBatchTuning.enabled = true;
   reach.assertReached();
 });
 
