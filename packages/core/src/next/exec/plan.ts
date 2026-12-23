@@ -676,21 +676,6 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
 }
 
-/**
- * Whether `rel`'s rows reach an UPDATE or DELETE through filters and projections only, with
- * nothing on the way (or in RETURNING) that shows their order: they may come in physical order.
- */
-function physicalOrder(root: Rel, rel: Rel): boolean {
-  if (root.op !== "modify" || root.returning !== null) return false;
-  if (root.kind !== "update" && root.kind !== "delete") return false;
-  let input = root.input;
-  while (input !== rel) {
-    if (input.op !== "filter" && input.op !== "project") return false;
-    input = input.input;
-  }
-  return !relContainsVolatile(root.input);
-}
-
 function retryInitPlan(
   runtime: QueryRuntime,
   initialSlot: number,
@@ -2450,7 +2435,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // One complete-key probe is already in row-id/locator order, including
         // non-unique matches. Multiple probes, dynamic array probes, and composite-key
         // prefixes still need the bounded merge/dedup sort before a modification consumes them.
-        const physical = physicalOrder(plan.root, rel);
         const needsSort = (runtime: QueryRuntime) => {
           if (rel.op !== "keyLookup") return false;
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
@@ -2487,7 +2471,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               : indexFetchTarget(runtime.sizingBytes),
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
-            physical && rowsNeeded === undefined,
           );
         };
       }

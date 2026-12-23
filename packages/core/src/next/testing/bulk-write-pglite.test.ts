@@ -17,7 +17,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { BULK_WRITE_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import type * as Batches from "../exec/index-batch-fetch.js";
+import { observeIndexReads } from "../exec/index-access.js";
 import { CLEAR_TABLE_ROWS, clearTableTuning } from "../exec/modify-truncate.js";
 import type * as Truncate from "../exec/modify-truncate.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -36,17 +36,6 @@ vi.mock("../exec/modify-truncate.js", async (original) => {
       const cleared = await real.clearTable(...args);
       if (cleared !== null) took.clear++;
       return cleared;
-    },
-  };
-});
-vi.mock("../exec/index-batch-fetch.js", async (original) => {
-  const real = await original<typeof Batches>();
-  return {
-    ...real,
-    fetchLocatorBatch: async (batch: Batches.LocatorBatch) => {
-      const rows = await real.fetchLocatorBatch(batch);
-      took.fetched += rows;
-      return rows;
     },
   };
 });
@@ -73,8 +62,15 @@ beforeEach(() => {
     if (count > 1) took[tombstone ? "tombstones" : "puts"] += count;
     addBatch.apply(this, args);
   });
+  observeIndexReads({
+    take: (rows) => rows,
+    read: (rows) => {
+      took.fetched += rows;
+    },
+  });
 });
 afterEach(() => {
+  observeIndexReads(null);
   vi.restoreAllMocks();
   clearTableTuning.rows = CLEAR_TABLE_ROWS;
 });

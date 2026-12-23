@@ -4,7 +4,7 @@
  * Row and count correctness is bulk-write-pglite.test.ts's.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type * as Batches from "../exec/index-batch-fetch.js";
+import { observeIndexReads } from "../exec/index-access.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -43,18 +43,6 @@ vi.mock("../write/rows.js", async (original) => {
     },
   };
 });
-vi.mock("../exec/index-batch-fetch.js", async (original) => {
-  const real = await original<typeof Batches>();
-  return {
-    ...real,
-    fetchLocatorBatch: async (batch: Batches.LocatorBatch) => {
-      const locators = batch.locators.subarray(0, Math.floor(batch.locators.length * work.lasts));
-      const rows = await real.fetchLocatorBatch({ ...batch, locators });
-      work.fetched += rows;
-      return rows;
-    },
-  };
-});
 
 let db: MinnowDatabase;
 /** Entries the index deltas took, and the calls that brought them. */
@@ -85,8 +73,15 @@ beforeEach(async () => {
     entries.batched += args[2];
     addBatch.apply(this, args);
   });
+  observeIndexReads({
+    take: (rows) => Math.floor(rows * work.lasts),
+    read: (rows) => {
+      work.fetched += rows;
+    },
+  });
 });
 afterEach(async () => {
+  observeIndexReads(null);
   vi.restoreAllMocks();
   await db.close();
 });
