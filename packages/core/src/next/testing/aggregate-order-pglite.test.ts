@@ -6,6 +6,7 @@
 import fc from "fast-check";
 import { it } from "vitest";
 import {
+  AGGREGATE_COLLATION_REACH,
   AGGREGATE_ORDER_REACH,
   createReach,
   ORDERED_SET_FILTER_REACH,
@@ -64,11 +65,12 @@ const call = fc
           ? `${c.column} + 0`
           : c.column,
   }));
+const COLLATED = ['t COLLATE "C"', 't COLLATE "und-x-icu"'];
 const key = fc.record({
   sql: fc.oneof(
     {
       weight: 6,
-      arbitrary: fc.constantFrom("id", "f", "n", "i", "t", 't COLLATE "C"', "q", "g + i"),
+      arbitrary: fc.constantFrom("id", "f", "n", "i", "t", ...COLLATED, "q", "g + i"),
     },
     {
       weight: 1,
@@ -146,6 +148,67 @@ it.each(seeds)(
     }
   },
   240_000,
+);
+
+/** What collects its input in order, so that the order shows. */
+const COLLECTORS = {
+  string_agg: "id::text, ','",
+  array_agg: "id::text",
+  json_agg: "id",
+  jsonb_agg: "id",
+  json_object_agg: "id, t",
+};
+it.each(seedsFor("next-aggregate-order-collation", [0x8b21, 0x8b22]))(
+  "collects values in the order of the collation asked for (seed %i)",
+  async (seed) => {
+    const pair = await PostgresPair.open(seed % 2 === 0 ? 16 : undefined);
+    const reach = createReach<string>("aggregate order collation", AGGREGATE_COLLATION_REACH);
+    try {
+      await pair.run("CREATE TABLE a(id INT PRIMARY KEY, g INT, t TEXT)");
+      const texts = fc.sample(
+        fc.tuple(fc.nat(3), fc.constantFrom(...TEXTS, "'A'", "'É'", "'z'", "'Z'", "NULL")),
+        { seed, numRuns: 60 },
+      );
+      await pair.run(
+        `INSERT INTO a VALUES ${texts.map(([g, t], id) => `(${String(id)}, ${String(g)}, ${t})`).join(", ")}`,
+      );
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom(...(Object.keys(COLLECTORS) as Array<keyof typeof COLLECTORS>)),
+          fc.constantFrom("C", "POSIX", "ucs_basic", "und-x-icu"),
+          fc.constantFrom("written", "column's", "distinct"),
+          fc.boolean(),
+          fc.constantFrom("", " NULLS FIRST", " NULLS LAST"),
+          fc.boolean(),
+          async (fn, collation, from, descending, nulls, grouped) => {
+            reach.beginHistory();
+            const by = direction({ descending, nulls });
+            const call =
+              from === "distinct"
+                ? `string_agg(DISTINCT c, ',' ORDER BY c${by})`
+                : from === "written"
+                  ? `${fn}(${COLLECTORS[fn]} ORDER BY t COLLATE "${collation}"${by}, id)`
+                  : `${fn}(${COLLECTORS[fn]} ORDER BY c${by}, id)`;
+            const source = `(SELECT id, g, t, t COLLATE "${collation}" AS c FROM a) AS s`;
+            await pair.compare(
+              grouped
+                ? `SELECT g, ${call} FROM ${source} GROUP BY g ORDER BY g`
+                : `SELECT ${call} FROM ${source}`,
+            );
+            reach.reach(from === "distinct" ? "string_agg" : fn);
+            reach.reach(collation);
+            reach.reach(from);
+            if (grouped) reach.reach("grouped");
+          },
+        ),
+        { seed, numRuns: 200, endOnFailure: true },
+      );
+      reach.assertReached();
+    } finally {
+      await pair.close();
+    }
+  },
+  120_000,
 );
 
 it("adds floats in the order asked for, over batches and groups", async () => {

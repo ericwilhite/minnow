@@ -1647,7 +1647,7 @@
       "id": "collation.explicit",
       "status": "supported",
       "example": "SELECT region FROM rows ORDER BY region COLLATE \"C\"",
-      "notes": "C, POSIX, and host Intl locale names are accepted. Collated ordering does not use a plain string index."
+      "notes": "C, POSIX, and host Intl locale names are accepted, also in the ORDER BY of an aggregate. Collated ordering does not use a plain string index."
     },
     {
       "id": "collation.case-functions",

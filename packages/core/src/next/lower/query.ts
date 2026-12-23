@@ -899,7 +899,7 @@ class Grouping {
                 : argumentColumn(filteredArgument(order.typed, draft.filter)),
             direction: order.direction,
             nulls: order.nulls,
-            collation: null,
+            collation: sortCollation(order.typed),
           };
         }),
         type: draft.type,

@@ -129,6 +129,9 @@ for the semver and stored-format compatibility policy.
   - `UPPER`, `LOWER`, and `INITCAP` of text under `COLLATE "C"` now change only ASCII letters, also
     when the text comes from an aggregate, a subquery, or a function. Text whose two collations
     disagree is refused with `42P21` or `42P22`.
+  - `ORDER BY … COLLATE` inside an aggregate, such as
+    `STRING_AGG(name, ',' ORDER BY name COLLATE "und-x-icu")`, now orders by that collation. Before,
+    it was ignored.
 
 ### Changed
 

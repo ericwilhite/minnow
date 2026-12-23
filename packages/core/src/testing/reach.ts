@@ -16070,6 +16070,13 @@ export const AGGREGATE_ORDER_REACH = [
 
 /** next/testing/aggregate-order-pglite.test.ts: FILTER on percentile_cont, percentile_disc, mode. */
 export const ORDERED_SET_FILTER_REACH = [
+/** next/testing/aggregate-order-pglite.test.ts: COLLATE in the ORDER BY of a collecting aggregate. */
+export const AGGREGATE_COLLATION_REACH = [
+  ...["string_agg", "array_agg", "json_agg", "jsonb_agg", "json_object_agg"],
+  ...["C", "POSIX", "ucs_basic", "und-x-icu"],
+  ...["written", "column's", "distinct", "grouped"],
+] as const;
+
   ...["percentile_cont", "percentile_disc", "mode", "grouped"],
   ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
   "EXISTS (SELECT 1)",
