@@ -94,6 +94,33 @@ for (const seed of seedsFor("next-window-partition-demand", [0xb7a8, 0xb7a9]))
                 .join(",")},id ${direction}`,
             );
           }
+      // Whole partitions before the one that overflows: LIMIT takes only the rows it needs of
+      // them, however the operator gathers small partitions' rows into batches.
+      const later = "CREATE TABLE later(id INTEGER PRIMARY KEY,p INTEGER,x DOUBLE PRECISION)";
+      await pg.exec(later);
+      await core.execute(later);
+      const bad = 2 + Math.floor(random() * 4);
+      const size = 1 + Math.floor(random() * 3);
+      const wide = Array.from({ length: (bad + 2) * (size + 1) }, (_, id) => {
+        const partition = Math.floor(id / (size + 1));
+        return { id, p: partition, x: partition === bad ? 1e308 : id };
+      });
+      await core.writeBatch("insertBatch", "later", wide);
+      for (const r of wide) await pg.query("INSERT INTO later VALUES($1,$2,$3)", [r.id, r.p, r.x]);
+      const before = bad * (size + 1);
+      for (const [frame, output, order] of [
+        ["", "p", "p"],
+        [" ORDER BY id", "p,id", "p,id"],
+      ] as const)
+        for (const limit of [1, before - 1, before, before + 1, before + 2, wide.length]) {
+          reach.beginHistory();
+          reach.reach(
+            limit <= before ? "earlier partitions meet the limit" : "a later partition overflows",
+          );
+          await compare(
+            `SELECT ${output},sum(x) OVER(PARTITION BY p${frame}) s FROM later ORDER BY ${order} LIMIT ${String(limit)}`,
+          );
+        }
       reach.assertReached();
     } finally {
       await core.close();

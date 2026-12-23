@@ -1166,7 +1166,10 @@ function setupWindow(
               : { amount: { column: at(keys.indexes, amountAt) } }),
         ...(lazyDefault === null
           ? {}
-          : { defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection) }),
+          : {
+              defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection),
+              ...(fallback?.op === "column" ? { plainDefault: true as const } : {}),
+            }),
         fallback:
           fallback === undefined || lazyDefault !== null
             ? null

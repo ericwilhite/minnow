@@ -5763,6 +5763,22 @@ export const WINDOW_PARTITION_DEMAND_REACH = [
   "mismatching order",
   "full ordered result",
   "multiple partition keys",
+  "earlier partitions meet the limit",
+  "a later partition overflows",
+] as const;
+
+/** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */
+export const WINDOW_PACKING_REACH = [
+  "a streamed partition",
+  "one row per partition",
+  "small partitions only",
+  "small and large partitions",
+  "rows from the sort operator",
+  "rows from the grouped sort",
+  "the grant at its minimum",
+  "a blocked consumer",
+  "a lazy default",
+  "a column default",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
