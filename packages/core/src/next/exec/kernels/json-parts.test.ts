@@ -39,6 +39,7 @@ import {
   TS,
   UNCHARGED,
 } from "./test-support.js";
+import { coefficientAt, scaleAt } from "./numeric.js";
 import { isValidSlot, slotOf } from "./vectors.js";
 
 const encoder = new TextEncoder(),
@@ -117,6 +118,20 @@ const numeric: fc.Arbitrary<DecimalValue> = fc.oneof(
   { weight: 2, arbitrary: fc.tuple(fc.bigInt(-9999n, 9999n), fc.nat(15)) },
   { weight: 1, arbitrary: fc.constantFrom<DecimalValue>("NaN", "Infinity", "-Infinity") },
 );
+/** Both sides of ±2^53, and of each 32-bit part of it. */
+const coefficient = fc.oneof(
+  fc.bigInt(-(2n ** 40n), 2n ** 40n),
+  fc
+    .tuple(
+      fc.constantFrom(0n, 2n ** 32n, 2n ** 53n, -(2n ** 32n), -(2n ** 53n)),
+      fc.bigInt(-3n, 3n),
+    )
+    .map(([edge, step]) => edge + step),
+  fc.bigInt(-(2n ** 63n), 2n ** 63n - 1n),
+);
+const past64 = fc
+  .tuple(fc.constantFrom(2n ** 64n, -(2n ** 64n), 2n ** 96n, -(2n ** 96n)), fc.bigInt(-9n, 9n))
+  .map(([edge, step]) => edge + step);
 const interval = fc
   .tuple(
     fc.integer({ min: -1000, max: 1000 }),
@@ -133,6 +148,16 @@ const vectors: fc.Arbitrary<FlatVector> = fc.oneof(
       NUMERIC,
       values.map((value) => (value === null ? null : ([value, 3] as const))),
       "wide",
+    ),
+  ),
+  // Recent rows keep every coefficient in 128 bits, however small.
+  ...(["int64", "int128"] as const).map((tier) =>
+    column(tier === "int64" ? coefficient : fc.oneof(coefficient, past64), (values) =>
+      decimals(
+        NUMERIC,
+        values.map((value) => (value === null ? null : ([value, 2] as const))),
+        tier,
+      ),
     ),
   ),
   column(fc.integer({ min: -(2 ** 31), max: 2 ** 31 - 1 }), (values) => numbers(I32, values)),
@@ -193,39 +218,42 @@ it.each(seedsFor("next-json-parts", [0xb720, 0xb721]))(
           const [{ data }] = slotOf(value, 0),
             { kind } = value.type;
           const wide = data.layout === "decimal" && data.coefficients.repr !== "safe";
-          // Only a coefficient a double cannot hold has no writer.
-          expect(part === null).toBe(wide);
+          if (part === null) throw new Error(`No writer for ${kind}`);
           for (const row of rows) {
             const expected = reference(value, row, binary),
               text = decoder.decode(expected);
-            if (part !== null) {
-              const out = new Uint8Array(3 * expected.length + 200).fill(255),
-                end = part.write(row, out, 5);
-              if (end === DECLINED) {
-                const scale =
-                  data.layout === "decimal" ? (data.scales?.[slotOf(value, row)[1]] ?? 0) : 0;
-                expect(scale, text).toBeGreaterThan(15);
-                reach.reach("numeric declined");
-              } else {
-                expect(decoder.decode(out.subarray(5, end)), kind).toBe(text);
-                expect(out.subarray(0, 5).every((byte) => byte === 255)).toBe(true);
-                // Never past the end of a short output: a refusal, then the same bytes with room.
-                const short = new Uint8Array(expected.length - 1);
-                expect(part.write(row, short, 0)).toBe(NO_ROOM);
-                reach.reach("no room, then room");
-                if (kind === "float64" && Number.isFinite(Number(text)))
-                  reach.reach(text.includes("e") ? "float with an exponent" : "short float");
-                if (kind === "float32") reach.reach("single float");
-                if (kind === "float64" && text.startsWith('"')) reach.reach("special float");
-                if (kind === "decimal")
-                  reach.reach(text.startsWith('"') ? "special numeric" : "small numeric");
-                if (kind === "text" && text.includes("\\")) reach.reach("escaped text");
-                if (kind === "text" && expected.length > 70) reach.reach("long text");
-                if (kind === "int64" && data.layout === "int64" && data.values.repr === "int64")
-                  reach.reach("wide integer");
-                if (value.type.kind === "json")
-                  reach.reach(value.type.binary ? "JSONB document" : "JSON document");
-              }
+            const out = new Uint8Array(3 * expected.length + 200).fill(255),
+              end = part.write(row, out, 5);
+            if (end === DECLINED) {
+              // Only a scale or a coefficient a double cannot print.
+              if (data.layout !== "decimal") throw new Error(`${kind} declined ${text}`);
+              const slot = slotOf(value, row)[1],
+                size = coefficientAt(data, slot);
+              expect(
+                scaleAt(data, slot) > 15 || size >= 2n ** 53n - 1n || size <= -(2n ** 53n) + 1n,
+                text,
+              ).toBe(true);
+              reach.reach("numeric declined");
+            } else {
+              expect(decoder.decode(out.subarray(5, end)), kind).toBe(text);
+              expect(out.subarray(0, 5).every((byte) => byte === 255)).toBe(true);
+              // Never past the end of a short output: a refusal, then the same bytes with room.
+              const short = new Uint8Array(expected.length - 1);
+              expect(part.write(row, short, 0)).toBe(NO_ROOM);
+              reach.reach("no room, then room");
+              if (kind === "float64" && Number.isFinite(Number(text)))
+                reach.reach(text.includes("e") ? "float with an exponent" : "short float");
+              if (kind === "float32") reach.reach("single float");
+              if (kind === "float64" && text.startsWith('"')) reach.reach("special float");
+              if (wide && isValidSlot(value, row)) reach.reach("small numeric in a wide column");
+              if (kind === "decimal")
+                reach.reach(text.startsWith('"') ? "special numeric" : "small numeric");
+              if (kind === "text" && text.includes("\\")) reach.reach("escaped text");
+              if (kind === "text" && expected.length > 70) reach.reach("long text");
+              if (kind === "int64" && data.layout === "int64" && data.values.repr === "int64")
+                reach.reach("wide integer");
+              if (value.type.kind === "json")
+                reach.reach(value.type.binary ? "JSONB document" : "JSON document");
             }
             if (!isValidSlot(value, row)) {
               reach.reach("NULL value");
@@ -235,11 +263,11 @@ it.each(seedsFor("next-json-parts", [0xb720, 0xb721]))(
             const element = new ArrayElementBytes(value, row, UNCHARGED),
               native = Buffer.concat(element.parts);
             element.close();
-            const out = new Uint8Array(native.length + 20),
-              end = writeArrayElement(value, row, out, 3);
-            if (end === DECLINED) expect(wide).toBe(true);
+            const stored = new Uint8Array(native.length + 20),
+              stop = writeArrayElement(value, row, stored, 3);
+            if (stop === DECLINED) expect(wide).toBe(true);
             else {
-              expect(Buffer.from(out.subarray(3, end)).equals(native), kind).toBe(true);
+              expect(Buffer.from(stored.subarray(3, stop)).equals(native), kind).toBe(true);
               reach.reach("array element");
             }
             expect(writeArrayElement(value, row, new Uint8Array(native.length), 1)).toBeLessThan(0);

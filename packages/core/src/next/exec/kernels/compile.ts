@@ -12,7 +12,7 @@
  */
 import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
-import { compileBoundedTextcat, compileConcat } from "./concat.js";
+import { compileBoundedTextcat, compileConcat, textcatOperands } from "./concat.js";
 import { ftsExpression } from "../../ir/fts-expression.js";
 import { VOLATILE_FUNCTIONS } from "../../ir/functions.js";
 import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
@@ -659,6 +659,12 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
   const { arena } = context;
   const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context);
   if (fusedMonthIndex !== null) return fusedMonthIndex;
+  if (expr.fn === "textcat") {
+    const operands = textcatOperands(expr).map((arg) => compileExpr(arg, context));
+    return boundedTextcat(expr)
+      ? compileBoundedTextcat(expr.type, operands, arena)
+      : compileConcat(expr.fn, expr.type, operands, arena);
+  }
   const args = expr.args.map((arg) => compileExpr(arg, context));
   const binding = (context.resolveCall ?? bindCall)(
     expr.fn,
@@ -672,9 +678,7 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         });
       return compileFtsMatch(args, arena);
     case "concat":
-      return boundedTextcat(expr)
-        ? compileBoundedTextcat(expr.type, args, arena)
-        : compileConcat(expr.fn, expr.type, args, arena);
+      return compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
     case "sqlJson":

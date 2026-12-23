@@ -2658,7 +2658,12 @@ shipped-engine or stored-format change.
   until transition errors (including NULL array inputs) have been considered. Row-local
   data and value-size errors preserve the cursor's complete earlier rows, including under
   pressure and through grouped aggregate delivery.
-- Text `||` is strict. Array `||` supports concatenation and typed element append/prepend,
+- Text `||` is strict. A whole `a || b || c` tree is one call, whatever its nesting, and an operand
+  cast to TEXT is read as the value itself. `text-parts.ts` prints a batch of joined values (`||`,
+  casts to TEXT, `concat`, `concat_ws` with a constant separator, `format` with plain `%s`) from
+  column bytes to result bytes, with one writer a column and constants encoded once; `digits.ts`
+  writes dates and timestamps of years 1 to 9999. As for JSON, what a writer declines goes to the
+  resumable kernel, which stays the definition of the text. Array `||` supports concatenation and typed element append/prepend,
   including PostgreSQL's non-strict NULL-array behavior. These kernels copy native array
   headers, bitmaps and payload views without a growing decoded element list. Expanding
   projection output uses the existing resumable complete-row phase; copying and NULL-bitmap

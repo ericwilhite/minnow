@@ -18,15 +18,17 @@ import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import {
   ascendingSelection,
   countIn,
-  flatOf,
   isValidSlot,
   rowsIn,
-  slotIndex,
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
 import { compileJson, type ByteRowWriter } from "./json.js";
-import { writeSelectedVarlenOffsets } from "./text.js";
+import { IS_NULL } from "./json-parts.js";
+import { fillVarlenOffsetGap } from "./text.js";
+import { sqlText } from "./text-output.js";
+import { strictTextWriter } from "./text-parts.js";
+import type { ScalarExpr } from "../../ir/ir.js";
 interface Part {
   readonly count: number;
   readonly nulls: Uint8Array | null;
@@ -113,35 +115,71 @@ function arrayPlan(
   const parts = a?.count ? (append ? [a, part] : [part, a]) : [part];
   return { dimensions: [(a?.count ?? 0) + 1], lowerBounds: [a?.lowerBounds[0] ?? 1], parts };
 }
+/** Kinds `text-parts.ts` prints itself, so `x::text` in a concatenation needs no text of its own. */
+const PRINTED_KINDS: ReadonlySet<string> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+]);
+/**
+ * The operands of `a || b || c`, in order: `||` is associative over TEXT, NULL when any operand
+ * is, and evaluates each once, so the whole tree is one call. An operand cast to TEXT is the value
+ * itself where the writers print its kind.
+ */
+export function textcatOperands(expr: Extract<ScalarExpr, { op: "call" }>): ScalarExpr[] {
+  const operands: ScalarExpr[] = [],
+    // The next operand is on top: a chain of thousands nests as deep, on the left.
+    rest: ScalarExpr[] = [expr];
+  for (let next = rest.pop(); next !== undefined; next = rest.pop()) {
+    if (next.op === "call" && next.fn === "textcat")
+      for (let k = next.args.length - 1; k >= 0; k--) rest.push(next.args[k] ?? next);
+    else if (
+      next.op === "cast" &&
+      next.type.kind === "text" &&
+      next.type.maxLength === undefined &&
+      next.type.fixed !== true &&
+      PRINTED_KINDS.has(next.input.type.kind)
+    )
+      operands.push(next.input);
+    else operands.push(next);
+  }
+  return operands;
+}
+const writeText: ByteRowWriter = function* (vectors, row, output, memory) {
+  for (const value of vectors) if (!isValidSlot(value, row)) return false;
+  for (const value of vectors) yield* sqlText(value, row, output, memory);
+  return true;
+};
+
 export function compileConcat(
   fn: string,
   type: PhysicalType,
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  const [left, right] = args;
-  if (!left || !right || args.length !== 2)
-    throw new TypeError("Concatenation takes two arguments");
-  if (fn !== "textcat" && type.kind !== "array")
+  if (fn === "textcat") return compileJson(type, fn, args, arena, writeText, strictTextWriter);
+  if (args.length !== 2) throw new TypeError("Concatenation takes two arguments");
+  if (type.kind !== "array")
     throw new UnsupportedPlanError("array concatenation requires array operands", {
       construct: "function",
     });
-  if (type.kind === "array") {
-    try {
-      const tag = arrayElementTag(type.element);
-      for (const arg of args) {
-        const element = arg.type.kind === "array" ? arg.type.element : arg.type;
-        if (
-          arrayElementTag(element) !== tag ||
-          (element.kind === "enum" && !samePhysicalType(element, type.element))
-        )
-          throw new Error("element cast required");
-      }
-    } catch {
-      throw new UnsupportedPlanError("array concatenation element cast or element type", {
-        construct: "function",
-      });
+  try {
+    const tag = arrayElementTag(type.element);
+    for (const arg of args) {
+      const element = arg.type.kind === "array" ? arg.type.element : arg.type;
+      if (
+        arrayElementTag(element) !== tag ||
+        (element.kind === "enum" && !samePhysicalType(element, type.element))
+      )
+        throw new Error("element cast required");
     }
+  } catch {
+    throw new UnsupportedPlanError("array concatenation element cast or element type", {
+      construct: "function",
+    });
   }
   // Counting and copying share the existing expression runner. No synchronous
   // bitmap scan or full-width copy can bypass the worker task clock. Volatile
@@ -149,13 +187,6 @@ export function compileConcat(
   const write: ByteRowWriter = function* (vectors, row, output, memory) {
     const [a, b] = vectors;
     if (!a || !b) throw new TypeError("Missing concatenation operand");
-    if (fn === "textcat") {
-      if (!isValidSlot(a, row) || !isValidSlot(b, row)) return false;
-      yield* output.copy(valueBytes(a, row));
-      yield* output.copy(valueBytes(b, row));
-      return true;
-    }
-    if (type.kind !== "array") throw new TypeError("Array result");
     const scratch =
       fn === "array_cat" ? 0 : arrayElementScratch(fn === "array_append" ? b : a, row);
     yield* memory.take(scratch);
@@ -211,11 +242,9 @@ export function compileConcat(
 const EMPTY = new Uint8Array(0);
 
 /**
- * `a || b` over TEXT operands whose rows the plan bounds (ir/json-expression.ts
- * `boundedTextcat`): one synchronous pass per batch that measures the selected rows, charges the
- * output buffer to the arena before allocating it, and copies the operand bytes. NULL in either
- * operand is NULL. The bound keeps every batch far below the text output limit, so no value
- * PostgreSQL produces is refused.
+ * `a || b || c` whose rows the plan bounds (ir/json-expression.ts `boundedTextcat`): one
+ * synchronous pass per batch into a buffer charged to the arena before it is allocated. The bound
+ * keeps every batch far below the text output limit, so no value PostgreSQL produces is refused.
  */
 class BoundedTextcat implements Compiled {
   readonly #arena: OutputArena;
@@ -225,8 +254,7 @@ class BoundedTextcat implements Compiled {
   #bytes: Uint8Array = EMPTY;
   constructor(
     readonly type: PhysicalType,
-    readonly left: Compiled,
-    readonly right: Compiled,
+    readonly args: readonly Compiled[],
     arena: OutputArena,
   ) {
     this.#arena = arena;
@@ -243,30 +271,13 @@ class BoundedTextcat implements Compiled {
     });
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
-    const a = this.left.evaluate(batch, selection),
-      b = this.right.evaluate(batch, selection);
-    const ad = flatOf(a).data,
-      bd = flatOf(b).data;
-    if (ad.layout !== "varlen" || bd.layout !== "varlen")
-      throw new TypeError("Concatenation expects TEXT operands");
+    const vectors = this.args.map((arg) => arg.evaluate(batch, selection));
     const ascending = ascendingSelection(selection);
     const rows = rowsIn(ascending),
       count = countIn(ascending, batch.length);
-    const validity = this.#validity;
-    validity.fill(0);
-    let total = 0;
-    for (let k = 0; k < count; k++) {
-      const row = rows[k] ?? 0;
-      if (!isValidSlot(a, row) || !isValidSlot(b, row)) continue;
-      const as = slotIndex(a, row),
-        bs = slotIndex(b, row);
-      total +=
-        (ad.offsets[as + 1] ?? 0) -
-        (ad.offsets[as] ?? 0) +
-        (bd.offsets[bs + 1] ?? 0) -
-        (bd.offsets[bs] ?? 0);
-      validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-    }
+    const writer = strictTextWriter(vectors, rows, count);
+    if (writer === null) throw new TypeError("Concatenation expects bounded TEXT operands");
+    const total = writer.bound;
     if (this.#bytes.length < total) {
       const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
       this.#arena.take(size);
@@ -274,34 +285,29 @@ class BoundedTextcat implements Compiled {
       this.#bytes = new Uint8Array(size);
       this.#data.bytes = this.#bytes;
     }
-    const out = this.#bytes;
-    writeSelectedVarlenOffsets(this.#data.offsets, batch.length, rows, count, (row, at) => {
-      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
-        at = copyRange(ad.bytes, ad.offsets, slotIndex(a, row), out, at);
-        at = copyRange(bd.bytes, bd.offsets, slotIndex(b, row), out, at);
-      }
-      return at;
-    });
+    const out = this.#bytes,
+      validity = this.#validity,
+      { offsets } = this.#data;
+    validity.fill(0);
+    let at = 0,
+      filled = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, at);
+      const next = writer.write(row, out, at);
+      if (next >= 0) {
+        at = next;
+        validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      } else if (next !== IS_NULL) throw new RangeError("A bounded concatenation passed its bound");
+      offsets[row + 1] = at;
+      filled = row + 1;
+    }
+    fillVarlenOffsetGap(offsets, filled, batch.length, at);
     this.#out.length = batch.length;
     this.#out.validity = validity;
     return this.#out;
   }
-}
-
-/** Copies varlen slot `slot` to `out` at `at`; returns the position after it. */
-function copyRange(
-  bytes: Uint8Array,
-  offsets: Int32Array,
-  slot: number,
-  out: Uint8Array,
-  at: number,
-): number {
-  const start = offsets[slot] ?? 0,
-    end = offsets[slot + 1] ?? 0,
-    n = end - start;
-  if (n <= 32) for (let i = 0; i < n; i++) out[at + i] = bytes[start + i] ?? 0;
-  else out.set(bytes.subarray(start, end), at);
-  return at + n;
 }
 
 /** `textcat` the plan bounds (`boundedTextcat`): no resumable frame needed. */
@@ -310,8 +316,5 @@ export function compileBoundedTextcat(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  const [left, right] = args;
-  if (args.length !== 2 || left === undefined || right === undefined)
-    throw new TypeError("Concatenation takes two arguments");
-  return new BoundedTextcat(type, left, right, arena);
+  return new BoundedTextcat(type, args, arena);
 }

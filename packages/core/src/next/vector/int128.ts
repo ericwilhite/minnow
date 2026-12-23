@@ -16,6 +16,19 @@ export function int128At(limbs: Uint32Array, index: number): bigint {
   return BigInt.asIntN(128, unsigned);
 }
 
+/** The integer when it is within ±2^53, without a bigint; else NaN. */
+export function smallInt128(limbs: Uint32Array, index: number): number {
+  const base = index * 4,
+    low = limbs[base] ?? 0,
+    high = limbs[base + 1] ?? 0,
+    sign = limbs[base + 3] ?? 0;
+  if (limbs[base + 2] !== sign) return NaN;
+  if (sign === 0) return high < 0x20_0000 ? high * 0x1_0000_0000 + low : NaN;
+  return sign === 0xffff_ffff && high >= 0xffe0_0000
+    ? (high - 0x1_0000_0000) * 0x1_0000_0000 + low
+    : NaN;
+}
+
 export function setInt128(limbs: Uint32Array, index: number, value: bigint): void {
   if (value < INT128_MIN || value > INT128_MAX) throw new RangeError("Value is outside 128 bits");
   const unsigned = BigInt.asUintN(128, value);
