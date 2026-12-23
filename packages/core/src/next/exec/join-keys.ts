@@ -209,6 +209,8 @@ export class KeyScratch {
   unmatchable = 0;
   /** When `extractKeys` stopped early: the bytes the encoder was refused (else 0). */
   requiredBytes = 0;
+  /** Bytes of one buffer for the `enc` keys of every row asked for, when the last call fell short. */
+  batchBytes = 0;
   count = 0;
 
   constructor(
@@ -568,6 +570,7 @@ function* encodeJob(
   }
   let n = count;
   out.requiredBytes = 0;
+  out.batchBytes = 0;
   const parts = out.encodedParts;
   if (parts !== null) {
     const result = encodeKeyBatch(
@@ -622,6 +625,7 @@ function* encodeJob(
       writer.bytes = new Uint8Array(total);
       break;
     }
+    out.batchBytes = Math.max(out.batchBytes, total);
     if (n === 1) {
       out.requiredBytes = total;
       return 0;

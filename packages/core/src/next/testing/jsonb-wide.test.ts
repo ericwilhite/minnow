@@ -13,11 +13,11 @@ import { MemorySpillFile } from "../spill/memory-spill.js";
 import type { Execution } from "../exec/executor.js";
 import { jsonbByteProgress, jsonbWideDeadline } from "./jsonb-wide-deadline.test.fixture.js";
 import { texts } from "../exec/kernels/test-support.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let core: StorageCore, pg: PGlite;
 beforeAll(async () => {
-  core = await new StorageCore().open();
+  core = await spooledCore().open();
   pg = new PGlite();
   await pg.waitReady;
   await core.execute("CREATE TABLE jsonb_dummy(id INTEGER PRIMARY KEY)");

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import {
   OwnershipLostError,
@@ -76,6 +76,48 @@ describe("scratch spill service", () => {
     const next = await service.create(2, charge);
     expect((await next.append(page(10, 1))).offset).toBe(0);
     await expect(file.append(page(1, 1))).rejects.toThrow(TypeError);
+  });
+
+  it("takes a batch once the budget has room, and none after seal", async () => {
+    const scratch = new FileScratch(fresh(), () => undefined, fresh());
+    const writes = vi.spyOn(scratch, "write");
+    const service = new ScratchSpillService(scratch, { budget: budget(Infinity) });
+    let limit = 0;
+    const charge = {
+      used: 0,
+      allocate(bytes: number) {
+        if (charge.used + bytes > limit) return false;
+        charge.used += bytes;
+        return true;
+      },
+      free(bytes: number) {
+        charge.used -= bytes;
+      },
+    };
+    const file = await service.create(1, charge);
+    const refs = [await file.append(page(1000, 0)), await file.append(page(1000, 1))];
+    expect(charge.used).toBe(0);
+    const direct = writes.mock.calls.length;
+    expect(direct).toBeGreaterThanOrEqual(2);
+    // Room for the smallest batch, then for the largest when a page needs it.
+    limit = 16 * 1024;
+    for (let i = 2; i < 10; i++) refs.push(await file.append(page(1000, i)));
+    expect(charge.used).toBe(16 * 1024);
+    expect(writes.mock.calls.length).toBe(direct);
+    limit = SPILL_BATCH_BYTES + 16 * 1024;
+    refs.push(await file.append(page(100_000, 10)));
+    expect(charge.used).toBe(SPILL_BATCH_BYTES);
+    for (let i = 11; i < 20; i++) refs.push(await file.append(page(1000, i)));
+    expect(writes.mock.calls.length).toBe(direct + 1);
+    await file.seal?.();
+    expect(charge.used).toBe(0);
+    refs.push(await file.append(page(1000, 20)));
+    expect(charge.used).toBe(0);
+    for (const [i, ref] of refs.entries())
+      expectBytes(await file.read(ref), page(i === 10 ? 100_000 : 1000, i), `page ${String(i)}`);
+    await file.close();
+    expect(charge.used).toBe(0);
+    expect(service.bytesInUse).toBe(0);
   });
 
   it("writes each page directly when the budget refuses the batch, and oversized pages alone", async () => {
@@ -286,13 +328,14 @@ describe("scratch spill service", () => {
     const a = await service.create(1, budget(1 << 20));
     const b = await service.create(2, budget(1 << 20));
     const rounds = 600;
+    const data = page(100 * 1024, 0);
     const perRound: number[] = [];
     for (let round = 0; round < rounds; round++) {
       const before = reads;
-      await a.append(page(100 * 1024, round));
-      await b.append(page(100 * 1024, round + 1));
-      await a.append(page(100 * 1024, round + 2));
-      await b.append(page(100 * 1024, round + 3));
+      await a.append(data);
+      await b.append(data);
+      await a.append(data);
+      await b.append(data);
       perRound.push(reads - before);
     }
     // Quadratic scanning reads every free-list page per allocation; the bound keeps late rounds

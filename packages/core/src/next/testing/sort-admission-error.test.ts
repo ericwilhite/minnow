@@ -27,7 +27,7 @@ for (const seed of seedsFor("next-sort-admission-error", [0xb761, 0xb762]))
       fc.asyncProperty(
         fc.record({
           aliases: fc.integer({ min: 5, max: 6 }),
-          chars: fc.integer({ min: 360000, max: 360010 }),
+          chars: fc.integer({ min: 900000, max: 900010 }),
           desc: fc.boolean(),
           many: fc.boolean(),
           split: fc.boolean(),
@@ -140,12 +140,15 @@ for (const seed of seedsFor("next-sort-admission-error", [0xb761, 0xb762]))
             }
             expect(textSlots).toBe(split ? 2 : 1);
             expect(pushed).toBe(true);
-            if (!topn) expect(spilledBytes?.()).toBeGreaterThan(0);
+            // One row fits its own step; several do not fit beside each other.
+            const spilled = (spilledBytes?.() ?? 0) > 0;
+            if (many && !topn) expect(spilled).toBe(true);
             expect(requests.length).toBeGreaterThan(0);
             expect(requests.every((request) => request.bytes <= request.capacity)).toBe(true);
             expect(requests.every((request) => request.live === 0)).toBe(true);
             reach.reach("repeated SQL projection");
-            reach.reach(topn ? "bounded topN succeeds" : "bounded spill and merge succeed");
+            if (topn) reach.reach("bounded topN succeeds");
+            else if (spilled) reach.reach("bounded spill and merge succeed");
             if (markers) reach.reach("computed fields preserved");
             if (split) reach.reach("separate variable sources preserved");
             reach.reach(aliases === 5 ? "five aliases" : "six aliases");
@@ -198,7 +201,7 @@ for (const seed of seedsFor("next-sort-admission-error", [0xb761, 0xb762]))
           [
             {
               aliases: 5,
-              chars: 360000,
+              chars: 900000,
               desc: false,
               many: false,
               split: false,
@@ -210,7 +213,7 @@ for (const seed of seedsFor("next-sort-admission-error", [0xb761, 0xb762]))
           [
             {
               aliases: 6,
-              chars: 360000,
+              chars: 900000,
               desc: true,
               many: true,
               split: true,
@@ -222,7 +225,7 @@ for (const seed of seedsFor("next-sort-admission-error", [0xb761, 0xb762]))
           [
             {
               aliases: 6,
-              chars: 360000,
+              chars: 900000,
               desc: false,
               many: true,
               split: true,

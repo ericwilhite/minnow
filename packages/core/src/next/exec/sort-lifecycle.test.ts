@@ -756,12 +756,12 @@ describe("top-N under a full grant compacts instead of spilling", () => {
 });
 
 describe("top-N whose grant cannot hold the compaction reserve", () => {
-  it("spills about as before (byte keys, 12 MiB)", async () => {
-    // A reserve of ~12 MB does not fit beside the rows: compacting early, then letting the store
-    // fill, ends in runs as without the reserve (a9ef41a: 24; this: 25; a reserve that blocked
-    // appends regardless would write ~700).
+  it("spills in a few runs (byte keys, 6 MiB)", async () => {
+    // The compaction's reserve does not fit beside the rows: compacting early, then letting the
+    // store fill, ends in runs as without the reserve (a reserve that blocked appends regardless
+    // would write ~700).
     const types = [INT, TEXT];
-    const { context: ctx, governor, spill } = await context(types, 12 << 20);
+    const { context: ctx, governor, spill } = await context(types, 6 << 20);
     const sink = new CollectSink();
     const op = new SortOperator(
       { types, keys: [asc(0), asc(1)], limit: 1000, offset: 0, withTies: false },

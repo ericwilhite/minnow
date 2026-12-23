@@ -17,7 +17,7 @@ import { WindowCheckpoint } from "../exec/window-checkpoint.js";
 import { QueryRuntime } from "../exec/run.js";
 import { MemorySpillFile } from "../spill/memory-spill.js";
 import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 
 const ddl = [
   "CREATE TABLE t(k INTEGER,doc TEXT,x DOUBLE PRECISION)",
@@ -87,7 +87,7 @@ it.each(seedsFor("next-retaining-lifecycle", [0xb6a4, 0xb6a5]))(
         fc.integer({ min: 1, max: 3 }),
         async (producer, edge, outcome, concurrent, large, limit) => {
           reach.beginHistory();
-          const core = await new StorageCore().open();
+          const core = await spooledCore().open();
           const governor = new Governor(128 << 20),
             scope = new AsyncLocalStorage<number>();
           for (const sql of ddl) await core.execute(sql);

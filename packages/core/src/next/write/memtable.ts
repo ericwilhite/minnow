@@ -243,10 +243,11 @@ export class Memtable {
    * largest and the summed value bytes (write/memory-output.ts memoryValueBytes) of every row ever
    * appended to that chunk, at `[column × chunks + chunk]`. Appends only raise them. A rollback that
    * keeps a chunk keeps them: its dropped rows were appended, so the summary still covers every row
-   * the chunk holds. Only a dropped chunk resets them: a rollback past it, or publication
-   * (`release`), which drops every chunk and frees the summaries with the rows, so re-pointed
-   * readers size row by row. Rows that did not arrive through `append` (a recovered staged group)
-   * leave the memtable without summaries (`valueSummary` answers null).
+   * the chunk holds. Only a chunk a rollback drops resets them. They outlive the rows at
+   * publication (`release`): readers older than it read the same positions from the group, where
+   * measuring rows reads their pages, so the summaries stay until `dropDeltas`. Rows that did not
+   * arrive through `append` (a recovered staged group) leave the memtable without summaries
+   * (`valueSummary` answers null).
    */
   /** Column → summary index, maxima and sums; allocated (and charged) with the first row. */
   #summary: { columns: Int32Array; max: Float64Array; sum: Float64Array } | null = null;
@@ -627,7 +628,7 @@ export class Memtable {
   /**
    * Frees the rows once published: re-pointed readers read them from the group. The key deltas
    * stay (sequence-qualified, cancelled pairs intact) for readers older than the publication,
-   * until `dropDeltas` (ruling 2).
+   * until `dropDeltas` (ruling 2), and so do the sizing summaries.
    */
   release(): void {
     const chunkCount = this.chunks[0]?.length ?? 0;
@@ -637,10 +638,9 @@ export class Memtable {
       else for (const column of stored) this.#releaseChunk(column);
     }
     this.chunks = this.columns.map(() => []);
-    this.#dropSummaries();
   }
 
-  /** Every chunk is gone (publication or teardown): so are its summaries and their charge. */
+  /** No reader sizes the rows any more: gives back the summaries and their charge. */
   #dropSummaries(): void {
     this.#summarized = false;
     this.#summary = null;
@@ -650,8 +650,9 @@ export class Memtable {
     }
   }
 
-  /** Frees the key deltas once no reader older than the publication remains. */
+  /** Frees the key deltas and summaries once no reader older than the publication remains. */
   dropDeltas(): void {
+    this.#dropSummaries();
     for (const delta of this.deltas.values()) delta.releaseCharge();
     this.deltas.clear();
     this.deltasDropped = true;

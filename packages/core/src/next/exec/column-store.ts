@@ -235,20 +235,37 @@ export interface ColumnStoreOptions {
   readonly varlenBytes?: number;
   /** Columns that are never read (allocated zero bytes, omitted on append, read as NULL constants). */
   readonly skipped?: ReadonlySet<number>;
+  /**
+   * Take fewer rows per chunk when the first rows are wide, so one arena stays near
+   * `FITTED_ARENA_BYTES`: an arena grows by copying, so the old and the new one are charged
+   * together, and a store of a few very large arenas could fill only half of its memory.
+   * `chunkRows` is then fixed by the first append, not by the constructor.
+   */
+  readonly fitWidth?: boolean;
 }
+
+/** The arena size a store with `fitWidth` aims for. */
+const FITTED_ARENA_BYTES = 512 << 10;
+/** The fewest rows per chunk `fitWidth` picks. */
+const FITTED_MIN_ROWS = 64;
 
 export class ColumnStore {
   readonly types: readonly PhysicalType[];
-  readonly chunkRows: number;
-  readonly chunkShift: number;
-  readonly chunkMask: number;
+  /** Rows per chunk. Fixed once the store holds a row (see `fitWidth`). */
+  chunkRows = 0;
+  chunkShift = 0;
+  chunkMask = 0;
   readonly targetBytes: number;
   rows = 0;
   /** Bytes allocated from the charge. */
   retainedBytes = 0;
   readonly #columns: Column[];
   readonly #charge: ByteCharge;
-  readonly #varlenInitial: number;
+  #varlenInitial = 0;
+  readonly #mostChunkRows: number;
+  readonly #mostVarlenInitial: number;
+  /** True while the first append still picks the rows per chunk. */
+  #unfitted: boolean;
   /** Wide decimal values held (charged per value). */
   #wideBytes = 0;
   #chunkCount = 0;
@@ -266,16 +283,37 @@ export class ColumnStore {
     if (!(chunkRows > 0 && chunkRows <= 65_536 && (chunkRows & (chunkRows - 1)) === 0))
       throw new RangeError("Store chunks are a power of two rows up to 65,536");
     this.types = types;
-    this.chunkRows = chunkRows;
-    this.chunkShift = Math.log2(chunkRows);
-    this.chunkMask = chunkRows - 1;
+    this.#mostChunkRows = chunkRows;
+    this.#mostVarlenInitial = options.varlenBytes ?? 16_384;
+    this.#unfitted = options.fitWidth ?? false;
+    this.#setChunkRows(chunkRows);
     this.targetBytes = options.targetBytes ?? Infinity;
     this.#charge = charge;
-    this.#varlenInitial = Math.max(64, Math.min(options.varlenBytes ?? 16_384, chunkRows * 32));
     const skipped = options.skipped;
     this.#columns = types.map(
       (type, c) => new Column(type, layoutOf(type), skipped?.has(c) ?? false),
     );
+  }
+
+  #setChunkRows(rows: number): void {
+    this.chunkRows = rows;
+    this.chunkShift = Math.log2(rows);
+    this.chunkMask = rows - 1;
+    this.#varlenInitial = Math.max(64, Math.min(this.#mostVarlenInitial, rows * 32));
+  }
+
+  /** `fitWidth`: picks the rows per chunk from the widest column's average over `rows` rows. */
+  #fit(rows: number, varlenNeed: (c: number, n: number) => number): void {
+    this.#unfitted = false;
+    let width = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column === undefined || column.skipped || column.layout !== "varlen") continue;
+      width = Math.max(width, varlenNeed(c, rows) / rows);
+    }
+    let fitted = this.#mostChunkRows;
+    while (fitted > FITTED_MIN_ROWS && fitted * width > FITTED_ARENA_BYTES) fitted >>= 1;
+    if (fitted !== this.chunkRows) this.#setChunkRows(fitted);
   }
 
   get chunkCount(): number {
@@ -681,6 +719,8 @@ export class ColumnStore {
       this.rows += taken;
       return taken;
     }
+    if (this.#unfitted && count > 0)
+      this.#fit(Math.min(count, this.#mostChunkRows), (c, n) => varlenNeed(c, n, 0));
     let done = 0;
     while (done < count) {
       if (this.rows === this.chunkCount * this.chunkRows) {
@@ -990,6 +1030,7 @@ export class ColumnStore {
    */
   appendNeed(vectors: readonly Vector[], row: number): number {
     const sources = vectors.map(resolve);
+    if (this.#unfitted) this.#fit(1, (c) => this.#varlenNeedVector(sources[c], [row], 0, 1));
     let bytes = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
     const k = this.chunkCount - 1;
@@ -1007,6 +1048,12 @@ export class ColumnStore {
 
   /** `appendNeed` for one row `id` of another store. */
   appendFromNeed(source: ColumnStore, columns: readonly number[], id: number): number {
+    if (this.#unfitted)
+      this.#fit(1, (c) =>
+        (columns[c] ?? 0) < 0
+          ? 0
+          : this.#varlenNeedStore(source, columns[c] ?? 0, { ids: [id], from: 0, count: 1 }),
+      );
     let bytes = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
     const k = this.chunkCount - 1;
@@ -1076,6 +1123,27 @@ export class ColumnStore {
     return true;
   }
 
+  /**
+   * Frees chunk k once its rows were read for the last time, front to back, where `truncate` goes
+   * back to front. The store takes no more rows and is only closed afterwards; chunk k is gone.
+   */
+  dropChunk(k: number): void {
+    this.#draining = true;
+    let bytes = 0;
+    for (const column of this.#columns) {
+      const chunk = column.chunks[k];
+      if (chunk === undefined) continue;
+      bytes += this.#chunkBytes(column);
+      if (column.layout === "varlen")
+        bytes += (chunk.data as Varlen).bytes.length - this.#varlenInitial;
+      column.chunks[k] = undefined;
+      column.arrays[k] = undefined;
+      column.bitmaps[k] = undefined;
+      column.used[k] = 0;
+    }
+    if (bytes > 0) this.#free(bytes);
+  }
+
   /** Drops rows past `rows`, freeing whole chunks beyond it. */
   truncate(rows: number): void {
     if (this.#draining) throw new TypeError("Cannot truncate after a terminal chunk transfer");
@@ -1111,11 +1179,12 @@ export class ColumnStore {
   }
 
   /**
-   * Single-chunk mode: empties the chunk, keeping buffers but shrinking an arena past the target
+   * Empties the store, keeping its first chunk's buffers but shrinking an arena past the target
    * (with `shrink`, every arena past its initial size: give a progress loan back).
    */
   reset(shrink = false): void {
     if (this.#draining) throw new TypeError("Cannot reset after a terminal chunk transfer");
+    if (this.#chunkCount > 1) this.truncate(this.chunkRows);
     this.rows = 0;
     for (const column of this.#columns) {
       const bitmap = column.bitmaps[0];

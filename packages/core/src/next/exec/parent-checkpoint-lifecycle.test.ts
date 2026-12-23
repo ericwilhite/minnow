@@ -206,7 +206,8 @@ for (const seed of seedsFor("next-parent-checkpoint-close", [0xb7b1, 0xb7b2]))
         close = file.close.bind(file);
       file.close = async () => {
         closes.set(id, (closes.get(id) ?? 0) + 1);
-        if (armed && id === 2 + (seed % 2)) {
+        // Each checkpoint is one file: one owner fails while the other is still closing.
+        if (armed && id === 1 - (seed % 2)) {
           entered.resolve();
           await release.promise;
         }

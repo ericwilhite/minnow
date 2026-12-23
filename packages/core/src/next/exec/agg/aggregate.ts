@@ -536,7 +536,8 @@ export class AggregateOperator implements Operator {
   get groupCount(): number {
     return this.#groups?.groupCount ?? 1;
   }
-  keyGrowthBytes(batch: Batch): number {
+  /** `tight`: one key-byte buffer of the size asked, for a grant that refused a geometric step. */
+  keyGrowthBytes(batch: Batch, tight = false): number {
     if (this.#groups === null) return 0;
     for (let c = 0; c < this.#keys.length; c++) {
       const vector = batch.columns[this.#keys[c] ?? 0];
@@ -547,6 +548,7 @@ export class AggregateOperator implements Operator {
       this.#keyVectors,
       countIn(batch.selection, batch.length),
       batch.selection,
+      tight,
     );
   }
   stateGrowthBytes(batch: Batch, groups: number, scratch = 4096): number {
@@ -1155,7 +1157,11 @@ export class AggregateOperator implements Operator {
     let peak = 0;
     for (let from = 0; from < groups; from += BATCH_ROWS)
       peak = Math.max(peak, 2 * this.#outputBytes(from, Math.min(BATCH_ROWS, groups - from)));
-    return peak;
+    if (peak <= 2 * this.#target) return peak;
+    // Emission halves a batch until it fits the target: past it, only a wider single group counts.
+    let widest = this.#target;
+    for (let g = 0; g < groups; g++) widest = Math.max(widest, this.#outputBytes(g, 1));
+    return Math.min(peak, 2 * widest);
   }
 
   /** An upper bound of the bytes the output batch of selected single-key group ids allocates. */

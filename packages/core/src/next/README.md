@@ -65,6 +65,9 @@ include page metadata and the actual half-full byte-table growth boundary.
 JSON extraction (`->`, `->>`) uses typed scalar kernels in a resumable project/filter frame.
 Raw JSON prepays an input-sized workspace and retains its spelling. JSONB text casts and
 extraction preserve exact decimal scale, PostgreSQL key ordering and last-duplicate semantics.
+Expanding expressions (`||`, casts to TEXT, JSON constructors) have two plans, chosen for each
+execution from the widths of the values it reads (`exec/expansion.ts`): small known widths run in
+the ordinary batch operators, wide or unknown ones in the spooled phase described next.
 Expanding JSON uses bounded native spill fragments, retires its producer, then waits cancellably
 for complete re-admission through the shared idle pool. Completed rows are delivered once from
 files using a separately funded row buffer. JSON and eligible hybrid-aggregate producers use
@@ -1738,8 +1741,14 @@ and the owner import it directly.
 - Logically emptied on open, never named by the root, catalog or log.
 - No per-query caps.
 - Write batching is charged to the operator's budget and is skipped when it refuses. The owner
-  first admits the shared allocator's fixed 20 KiB workspace through the constructor's `budget`.
-  Metadata growth then pages to scratch without another operator allocation or a refusal.
+  first admits the shared allocator's fixed 20 KiB workspace and sixteen metadata pages (84 KiB
+  in all) through the constructor's `budget`. Metadata growth then pages to scratch without
+  another operator allocation or a refusal.
+- An operator writes in blocks. The partitions of one pass share one file and its 256 KiB batch
+  (`SharedSpillFile`); `seal` gives the batch back once a side is written; a file refused a batch
+  at creation takes one when the budget has room later. `testing/spill-cost.test.ts` bounds the
+  scratch operations and bytes per input byte, `testing/spill-differential.test.ts` compares the
+  answers with PostgreSQL.
 - `scratch-spill.ts` keeps ownership and exact, coalesced free ranges in checksummed 4 KiB pages.
   Files hold scalar chain coordinates; no resident range vector or per-page batch map grows with
   append count. One cached page, two I/O frames, native-response credit and sixteen pooled release
@@ -2312,8 +2321,6 @@ Existing join/sort/window spilling remains active. Eligible ordinary aggregation
 fast paths and otherwise starts hybrid hash, spilling new groups under pressure. Variable-state
 checkpoints retire the producer before a larger restore admission waits; the integration limits
 are listed in the aggregation section below.
-Hash-join spill staging also has a known large-row defect: 600 kB build payloads at an 8 MiB
-budget can request a second progress loan. This is a bug, not an intended size limit.
 The result sink copies selected/dictionary/constant input into owned flat frames, with credit and
 charges retained until release; it currently emits no dictionary deltas. It bounds total frame
 capacity across columns, honors requested row caps, and permits one oversized row per frame.

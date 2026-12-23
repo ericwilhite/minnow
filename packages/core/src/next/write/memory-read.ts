@@ -1321,7 +1321,8 @@ export class MemoryReads {
     rows: number,
     context: RoutedRead,
     check: () => void,
-    each: (row: number, bytes: number) => void,
+    /** False ends the scan: no later row is wanted, and no later page is read. */
+    each: (row: number, bytes: number) => boolean,
   ): Generator<Promise<unknown>, number, unknown> {
     const resident = this.#residentLengths(columnId, request, rows, each);
     if (resident) return 0;
@@ -1331,7 +1332,7 @@ export class MemoryReads {
         const bytes = memoryValueBytes(reader.missing, 0);
         for (let row = 0; row < rows; row++) {
           yield* pause(check);
-          each(row, bytes);
+          if (!each(row, bytes)) break;
         }
         return 0;
       }
@@ -1340,7 +1341,8 @@ export class MemoryReads {
       if (dictionary !== null && (dictionary.encoding & PageEncoding.gzip) !== 0)
         gzip += GZIP_MAX_PAGE_BYTES - MAX_BLOB_BYTES;
       const [first, end] = reader.pagesInRange(from, from + rows);
-      for (let page = first; page < end; page++) {
+      let wanted = true;
+      for (let page = first; page < end && wanted; page++) {
         yield* pause(check);
         yield* loadPage(reader, page, check);
         const entry = reader.directory.pages[page];
@@ -1356,10 +1358,10 @@ export class MemoryReads {
           );
         for (
           let row = Math.max(from, entry.firstRow);
-          row < Math.min(from + rows, entry.firstRow + entry.rowCount);
+          wanted && row < Math.min(from + rows, entry.firstRow + entry.rowCount);
           row++
         )
-          each(row - from, reader.varlenBytes(row, row + 1));
+          wanted = each(row - from, reader.varlenBytes(row, row + 1));
         releasePage(reader, page);
       }
       return gzip;
@@ -1369,17 +1371,17 @@ export class MemoryReads {
     columnId: number,
     r: MemoryReadRequest,
     rows: number,
-    each: (row: number, bytes: number) => void,
+    each: (row: number, bytes: number) => boolean,
   ): boolean {
     const missing = this.source.missing?.(columnId);
     if (missing) {
       const bytes = memoryValueBytes(missing, 0);
-      for (let row = 0; row < rows; row++) each(row, bytes);
+      for (let row = 0; row < rows && each(row, bytes); row++);
       return true;
     }
     const vector = this.source.resident(columnId, r.chunk);
     if (vector === null) return false;
-    for (let row = 0; row < rows; row++) each(row, memoryValueBytes(vector, r.startRow + row));
+    for (let row = 0; row < rows && each(row, memoryValueBytes(vector, r.startRow + row)); row++);
     return true;
   }
 
@@ -1581,6 +1583,10 @@ export class MemoryReads {
         exactColumnTotals = true;
       } else {
         const widths = new Float64Array(rows);
+        // One column past the target already ends the prefix: neither it nor a later column needs
+        // the rows beyond, whose pages a published chunk would read again at every step.
+        let within = rows,
+          measured = 0;
         for (let c = 0; c < colCount; c++) {
           if (colIsVarlen[c] === 0) continue;
           yield* pause(check);
@@ -1589,15 +1595,19 @@ export class MemoryReads {
           let colSum = 0;
           gzip = Math.max(
             gzip,
-            yield* this.#lengths(id, request, rows, context, check, (row, bytes) => {
+            yield* this.#lengths(id, request, within, context, check, (row, bytes) => {
               widths[row] = (widths[row] ?? 0) + bytes;
               colSum += bytes;
+              if (colSum <= request.targetBytes) return true;
+              within = Math.max(1, row);
+              return false;
             }),
           );
           colVarlenBytes[c] = colSum;
+          measured++;
         }
         let payload = 0;
-        for (let n = 1; n <= rows; n++) {
+        for (let n = 1; n <= within; n++) {
           payload += widths[n - 1] ?? 0;
           const bytes = payload + n * rowBytes + offsetBytes + colCount * Math.ceil(n / 32) * 4;
           if (!Number.isSafeInteger(bytes))
@@ -1608,6 +1618,13 @@ export class MemoryReads {
           if (bytes > request.targetBytes) break;
         }
         exactColumnTotals = count === rows;
+        if (measured === 1) {
+          // The rows' widths are the one column's.
+          let bytes = 0;
+          for (let row = 0; row < count; row++) bytes += widths[row] ?? 0;
+          for (let c = 0; c < colCount; c++) if (colIsVarlen[c] === 1) colVarlenBytes[c] = bytes;
+          exactColumnTotals = true;
+        }
       }
       const outputs: MemoryOutputNeed[] = [];
       for (let c = 0; c < colCount; c++) {
@@ -1622,6 +1639,7 @@ export class MemoryReads {
           } else {
             yield* this.#lengths(id, request, count, context, check, (_, n) => {
               bytes += n;
+              return true;
             });
           }
         }

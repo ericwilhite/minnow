@@ -784,6 +784,7 @@ export const SORT_ADMISSION_ERROR_REACH = [
 
 /** Full numeric sorts preserve SQL order and budget/borrow lifetimes on both physical paths. */
 export const COLUMNAR_SORT_REACH = [
+  "memory handed over with the rows",
   "small stable merge",
   "large LSD",
   "stable ties",
@@ -1833,6 +1834,11 @@ export const COLUMN_STORE_REACH = [
   "varlen null constant",
   "null constant spans a whole word",
   "selected null constant",
+  "narrow rows keep full chunks",
+  "wide rows take fewer rows per chunk",
+  "very wide rows take the smallest chunk",
+  "chunk dropped behind the reader",
+  "reset with several chunks",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */
@@ -4253,6 +4259,7 @@ export const SCRATCH_METADATA_REACH = [
   "metadata namespace isolation",
   "allocator fence",
   "unsettled native metadata retains charge",
+  "metadata pages kept in memory",
 ] as const;
 
 /** Independent checksum and retained-object guards for scratch allocator metadata. */
@@ -6953,6 +6960,100 @@ export const SEQUENCE_PREFIX_REACH = [
   "prefix",
   "first row",
   "zero",
+] as const;
+
+/** next/spill/scratch-pages.test.ts: allocator pages kept in memory, with a full disk. */
+export const SCRATCH_PAGES_REACH = [
+  "page read from memory",
+  "page read back after eviction",
+  "eviction refused by quota",
+  "append refused by quota",
+  "service usable after a refusal",
+  "no metadata written",
+] as const;
+
+/** next/testing/scan-interval.test.ts: scans of wide rows that read fewer rows at once. */
+export const SCAN_INTERVAL_REACH = [
+  "shorter interval",
+  "whole interval",
+  "stored groups",
+  "recent rows",
+  "updated rows",
+  "deleted rows",
+  "every row",
+  "range of rows",
+  "scattered rows",
+  "no row",
+  "LIMIT",
+  "GROUP BY",
+  "join",
+] as const;
+
+/** Answers of queries that spill, over row width, key repeats and cap (spill-differential). */
+export const SPILL_DIFFERENTIAL_REACH = [
+  "GROUP BY",
+  "ordered aggregate",
+  "DISTINCT",
+  "ORDER BY",
+  "join",
+  "semi join",
+  "window",
+  "set operation",
+  "spilled",
+  "in memory",
+  "narrow rows spilled",
+  "wide rows spilled",
+  "different keys spilled",
+  "repeated keys spilled",
+  "recent rows",
+  "stored rows",
+  "refused below its minimum",
+] as const;
+
+/** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */
+export const SPILL_COST_REACH = [
+  "GROUP BY",
+  "DISTINCT",
+  "ORDER BY",
+  "join",
+  "window",
+  "wide rows",
+  "narrow rows",
+  "settled load",
+  "right after the load",
+] as const;
+
+/** next/testing/expansion-choice.test.ts: both plans of an expanding expression. */
+export const EXPANSION_CHOICE_REACH = [
+  "direct plan",
+  "spooled plan",
+  "small values",
+  "out-of-line values",
+  "values past the direct limit",
+  "NULL operand",
+  "parameter operand",
+  "concat",
+  "JSON text",
+  "JSON constructor",
+  "numeric text",
+  "array text",
+  "function of an expansion",
+  "SELECT",
+  "WHERE",
+  "ORDER BY",
+  "top-k",
+  "GROUP BY",
+  "DISTINCT",
+  "aggregate argument",
+  "join key",
+  "UNION ALL",
+  "scalar subquery",
+  "INSERT SELECT",
+  "UPDATE",
+  "stored groups",
+  "memtable",
+  "32 MiB",
+  "256 MiB",
 ] as const;
 
 export const CONCAT_SLICE_REACH = ["complete", "cancel", "bitmap yield", "zero"] as const;

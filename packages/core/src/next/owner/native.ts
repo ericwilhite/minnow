@@ -15,7 +15,7 @@ import type { ExtentSpace } from "../storage/extents.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
-import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { SCRATCH_OWNER_BYTES, SCRATCH_OWNER_PAGES } from "../spill/scratch-ranges.js";
 import { WritePathImpl, type EngineInput } from "../write/engine.js";
 import { exportSnapshot } from "../write/snapshot-capture.js";
 import { loadSnapshot, validateSnapshotScope } from "../write/snapshot-load.js";
@@ -55,7 +55,7 @@ export async function openNativeOwnerEngine(
   let closed = false;
   const spillCredit = await governor.admit({
     label: "owner scratch control",
-    minimumBytes: SCRATCH_CONTROL_BYTES,
+    minimumBytes: SCRATCH_OWNER_BYTES,
     spillable: false,
   });
   // Held for the owner's lifetime and never released on a reclaim request: a permanent holding,
@@ -337,7 +337,11 @@ export async function openNativeOwnerEngine(
     },
   };
   try {
-    spill = new ScratchSpillService(scratch, { budget: spillCredit, memory: scratchMemory });
+    spill = new ScratchSpillService(scratch, {
+      budget: spillCredit,
+      memory: scratchMemory,
+      metadataPages: SCRATCH_OWNER_PAGES,
+    });
     await spill.sweep();
     const opened = await reopen();
     engine = composeEngine({

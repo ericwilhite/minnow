@@ -62,7 +62,7 @@ import {
   type ParameterBinding,
 } from "./parameters.js";
 import { RESULT_FRAME_TARGET_BYTES, RESULT_WINDOW_BYTES, ResultChannel } from "./result.js";
-import type { ResultAllocator } from "./result-buffer.js";
+import { ResultBuffers, type ResultAllocator } from "./result-buffer.js";
 import { ResultSink, resultFrameMetadataBytes, resultRowOverheadBytes } from "./result-sink.js";
 import type { ParameterSlots, CallResolver } from "./kernels/compile.js";
 import { ReservedGrant } from "./admission.js";
@@ -1070,6 +1070,9 @@ export class QueryRuntime {
   sourceBatchRows(id: number): number | undefined {
     return this.#readBounds?.get(id)?.batchRows;
   }
+  sourceSpanRows(id: number): number | undefined {
+    return this.#readBounds?.get(id)?.spanRows;
+  }
   sourceRetains(id: number): boolean {
     return this.#readBounds?.get(id)?.retain !== false;
   }
@@ -1442,11 +1445,12 @@ export class QueryRuntime {
       : next(binding);
   }
 
-  #reserveBound(
-    entries: readonly Reservation[],
-    binding: ParameterBinding,
-    idleCredit?: Grant,
-  ): MaybePromise<void> {
+  /** A binding's widths with the scalar subqueries' values this execution has already read. */
+  #effectiveWidths(binding: Omit<ParameterBinding, "bind">): {
+    readonly slotBytes: readonly number[] | undefined;
+    readonly largest: number;
+    readonly logical: number;
+  } {
     let effectiveSlotBytes = binding.slotBytes;
     let effectiveLargest = binding.largestSlot;
     let effectiveLogical = binding.logicalBytes ?? binding.bytes;
@@ -1485,6 +1489,30 @@ export class QueryRuntime {
       }
       if (touched) effectiveSlotBytes = slots;
     }
+    return {
+      slotBytes: effectiveSlotBytes,
+      largest: effectiveLargest,
+      logical: effectiveLogical,
+    };
+  }
+  /** `minimumBytes` with the bytes `binding` adds when the reservation installs it. */
+  boundMinimumBytes(
+    entries: Parameters<QueryRuntime["minimumBytes"]>[0],
+    binding: Omit<ParameterBinding, "bind">,
+  ): number {
+    const widths = this.#effectiveWidths(binding);
+    return this.minimumBytes(entries, widths.logical, widths.largest, widths.slotBytes);
+  }
+
+  #reserveBound(
+    entries: readonly Reservation[],
+    binding: ParameterBinding,
+    idleCredit?: Grant,
+  ): MaybePromise<void> {
+    const widths = this.#effectiveWidths(binding);
+    const effectiveSlotBytes = widths.slotBytes,
+      effectiveLargest = widths.largest,
+      effectiveLogical = widths.logical;
     this.#parameterSlotBytes = effectiveSlotBytes;
     const jsonSizing = this.#jsonDocumentSizing;
     const jsonParams = this.#jsonParameterWidth(effectiveSlotBytes, effectiveLargest);
@@ -3189,6 +3217,22 @@ function scopedProgress(ordinary: number, scoped: number | { complete: number })
 }
 
 /**
+ * Result buffers for a plan whose rows its own sink copies out at once (a scalar subquery's value,
+ * a native statement's input), lent from the result grant until the sink releases them.
+ */
+export function loanedResults(grant: Grant, signal: AbortSignal): ResultAllocator {
+  return async (bytes) => {
+    const loan = await grant.borrow(bytes, signal);
+    try {
+      return new ResultBuffers(grant, bytes, () => loan.repay());
+    } catch (error) {
+      loan.repay();
+      throw error;
+    }
+  };
+}
+
+/**
  * Evaluates one uncorrelated initPlan scalar subquery before the outer operator starts,
  * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
  * and charging the buffered scalar value to the memory governor with zero leaked bytes.
@@ -3342,6 +3386,7 @@ export async function runInitPlan(
       subRuntime.inheritInitPlans(parent, referencedSlots);
       subRuntime.atomicResult(deferred, 0);
       subRuntime.resultGrant(deferred);
+      subRuntime.resultAllocator(loanedResults(deferred, parent.signal));
       try {
         parent.enterInitPlan();
         try {

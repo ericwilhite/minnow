@@ -19,7 +19,7 @@ import type { ProgramSink } from "./run.js";
 import { validateParameterCount } from "./parameters.js";
 import type { TableScan } from "./table-scan.js";
 import type { ProjectOperator } from "./filter.js";
-import { drive, isPromise, type Operator, type BatchSource } from "./pipeline.js";
+import { drive, isPromise, type Operator, type BatchSource, type SourceItem } from "./pipeline.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 
 export function configurePlanFtsArena(runtime: QueryRuntime, arena: OutputArena): void {
@@ -131,6 +131,8 @@ export class FtsPlan {
     scan: TableScan,
     downstream: Operator,
     stops: ReadonlyArray<() => boolean>,
+    /** Called when the source has ended and the scan has released every buffer. */
+    ended?: () => void,
   ): MaybePromise<void> {
     let borrowed: Promise<void> | undefined;
     const abortScan = () => {
@@ -145,8 +147,21 @@ export class FtsPlan {
         .then(() => scan.abort());
     };
     runtime.onAbort(abortScan);
+    // Asking for the item after the last ends that one's borrow. What runs from here on (a
+    // breaker's passes, the next pipeline) can use the bytes the scan was admitted with.
+    const last = (item: SourceItem | null): SourceItem | null => {
+      if (item === null && !this.plan.ftsQueries?.length) {
+        scan.abort();
+        ended?.();
+      }
+      return item;
+    };
     const source: BatchSource = {
-      next: () => (stops.some((stop) => stop()) ? (scan.abort(), null) : scan.next()),
+      next: () => {
+        if (stops.some((stop) => stop())) return (scan.abort(), null);
+        const item = scan.next();
+        return isPromise(item) ? item.then(last) : last(item);
+      },
       abort: abortScan,
     };
     runtime.pipeline();

@@ -1,0 +1,433 @@
+/**
+ * Chooses how a query evaluates expressions whose output can be larger than their input
+ * (`ir/json-expression.ts` `expandingJsonExpression`): `a || b`, `data->>'key'`, a NUMERIC,
+ * array or bytes cast to TEXT, a JSON constructor.
+ *
+ * - **Direct** (`CompileOptions.expansion: "direct"`): the ordinary batch operators, the same as
+ *   every other expression. Each evaluates whole batches and splits one under memory pressure.
+ * - **Spooled**: `JsonPhaseOperator` (json-phase.ts). It evaluates one row at a time and writes
+ *   the finished rows to scratch files, so it can give its memory back and be admitted again with
+ *   more. It serves values up to the whole cap, at tens of microseconds and several scratch
+ *   records a row.
+ *
+ * The plan alone cannot tell them apart (`a || b` over two TEXT columns has no static bound), so
+ * the choice is made for each execution, before it admits anything: every expanding expression is
+ * bounded from the widths of the values it will read. Direct is chosen only when each bound is
+ * known and small beside the cap, and its operator admits room for the widest row up front. An
+ * unknown bound (a recursive CTE's column, an aggregated text) keeps the spooled plan. The
+ * operators above reserve a step for the widest row a direct projection delivers, as they do for
+ * a spooled phase's measured row (`expansionProgressBytes`): their reads bound stored values only.
+ *
+ * The bounds decide between two correct plans. They are not limits: a value past its bound still
+ * grows its operator's grant like any other.
+ */
+import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
+import { expandingJsonExpression } from "../ir/json-expression.js";
+import { LARGE_VALUE_BYTES } from "../page/large-value.js";
+import { boundSource, readValue } from "../page/read-bounds.js";
+import { utf8Length } from "../utf8.js";
+import {
+  columnInputBytes,
+  expressionInputBytes,
+  FIXED_TEXT_BYTES,
+  type InputSizes,
+} from "./input-size-plan.js";
+import { BATCH_ROWS } from "../vector/vector.js";
+import type { ParameterValue } from "./executor.js";
+import type { Program, QueryRuntime } from "./run.js";
+import { runSliced, Slice, type SlicedJob } from "./slices.js";
+
+type MaybePromise<T> = T | Promise<T>;
+type Site = Extract<Rel, { op: "project" | "filter" }>;
+
+/** A direct expression's widest value is at most this share of the cap (4 MiB of 256 MiB). */
+const DIRECT_SHARE = 64;
+/** The most room a batch of short values is admitted. */
+const STEP_BYTES = 1 << 20;
+/** PostgreSQL's longest NUMERIC text: 131,072 digits, 16,383 decimals, a sign and a point. */
+const NUMERIC_TEXT_BYTES = 131_072 + 16_383 + 2;
+
+const siteExprs = (site: Site): readonly ScalarExpr[] =>
+  site.op === "project" ? site.exprs : [site.predicate];
+
+function childrenOf(value: object, out: ScalarExpr[] = []): ScalarExpr[] {
+  for (const child of Object.values(value)) {
+    if (child === null || typeof child !== "object" || ArrayBuffer.isView(child)) continue;
+    for (const item of Array.isArray(child) ? (child as unknown[]) : [child as unknown]) {
+      if (item === null || typeof item !== "object") continue;
+      if ("op" in item) out.push(item as ScalarExpr);
+      else if ("then" in item) childrenOf(item, out);
+    }
+  }
+  return out;
+}
+
+/** The projections and filters of `root` that evaluate an expanding expression. */
+export function expansionSites(root: Rel): readonly Site[] {
+  const sites: Site[] = [];
+  const visit = (rel: Rel): void => {
+    if (
+      (rel.op === "project" || rel.op === "filter") &&
+      siteExprs(rel).some(expandingJsonExpression)
+    )
+      sites.push(rel);
+    if ("input" in rel) visit(rel.input);
+    if ("left" in rel && "right" in rel) {
+      visit(rel.left);
+      visit(rel.right);
+    }
+    if ("inputs" in rel) for (const input of rel.inputs) visit(input);
+    if (rel.op === "recursive") {
+      visit(rel.base);
+      visit(rel.step);
+    }
+  };
+  visit(root);
+  return sites;
+}
+
+/** An integer literal's value; null for any other expression. */
+function literalNumber(expr: ScalarExpr | undefined): number | null {
+  if (expr?.op !== "literal") return null;
+  const data = expr.value.data;
+  if (data.layout === "i32") return data.values[0] ?? 0;
+  if (data.layout === "int64") return Number(data.values.values[0] ?? 0);
+  return null;
+}
+
+/**
+ * The most bytes a call or cast can produce where `input-size-plan.ts` has no rule (its null
+ * selects other admission recipes, so those rules stay as they are). Infinity when unknown.
+ */
+function expandedBytes(expr: ScalarExpr, bytesOf: (expr: ScalarExpr) => number): number {
+  if (expr.op === "literal") return NUMERIC_TEXT_BYTES;
+  if (expr.op === "cast") {
+    const from = expr.input.type;
+    if (from.kind === "decimal") return NUMERIC_TEXT_BYTES;
+    const input = bytesOf(expr.input);
+    // `\x` and two digits a byte; an array's element, comma and quotes (a stored element takes
+    // at least a quarter of its text); JSON's canonical spaces.
+    if (from.kind === "bytes") return 2 * input + 2;
+    if (from.kind === "array") return from.element.kind === "decimal" ? Infinity : 8 * input + 64;
+    if (from.kind === "json" || expr.type.kind === "json") return 2 * input;
+    return expr.type.kind === "decimal" ? NUMERIC_TEXT_BYTES : 8 * input + 64;
+  }
+  if (expr.op !== "call") return Infinity;
+  const at = (index: number): number => {
+    const arg = expr.args[index];
+    return arg === undefined ? 0 : bytesOf(arg);
+  };
+  const total = (factor: number, each: number): number =>
+    expr.args.reduce((sum, arg) => sum + factor * bytesOf(arg) + each, 0);
+  if (expr.type.kind === "decimal") return NUMERIC_TEXT_BYTES;
+  switch (expr.fn) {
+    case "substr":
+    case "btrim":
+    case "ltrim":
+    case "rtrim":
+    case "left":
+    case "right":
+    case "reverse":
+    case "split_part":
+    case "regexp_substr":
+    case "json_query":
+    case "json_value":
+    case "array_at":
+      return at(0);
+    case "greatest":
+    case "least":
+      return expr.args.reduce((most, arg) => Math.max(most, bytesOf(arg)), 0);
+    case "initcap":
+      return 3 * at(0);
+    case "translate":
+      return 4 * at(0);
+    case "overlay":
+      return at(0) + at(1);
+    case "replace":
+      // At worst every byte of the subject is a match.
+      return at(0) * Math.max(1, at(2));
+    case "quote_literal":
+    case "quote_ident":
+      return 2 * at(0) + 3;
+    case "md5":
+    case "chr":
+    case "to_hex":
+      return 32;
+    case "to_char":
+      return 64 * at(1) + 256;
+    case "lpad":
+    case "rpad": {
+      const length = literalNumber(expr.args[1]);
+      return length === null ? Infinity : 4 * Math.max(0, length);
+    }
+    case "repeat": {
+      const times = literalNumber(expr.args[1]);
+      return times === null ? Infinity : Math.max(0, times) * at(0);
+    }
+    case "concat_ws":
+      return total(1, at(0));
+    case "array_cat":
+    case "array_append":
+    case "array_prepend":
+    case "array_construct":
+      return total(2, 64);
+    case "json_object":
+    case "json_record":
+    case "json_record_value":
+    case "json_build_object":
+    case "jsonb_build_object":
+    case "json_build_array":
+    case "jsonb_build_array":
+    case "json_array":
+    case "to_json":
+    case "to_jsonb":
+      return total(2, 8) + 8;
+    default:
+      return Infinity;
+  }
+}
+
+/** A client value's bytes as UTF-8 text or JSON, or a bound on them, without encoding it. */
+function parameterBytes(value: ParameterValue, depth = 0): number {
+  if (value === null) return 0;
+  if (typeof value === "string")
+    return value.length > 1 << 20 ? 3 * value.length : utf8Length(value);
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (typeof value !== "object" || value instanceof Date) return FIXED_TEXT_BYTES;
+  // A long list costs more to walk than it can save.
+  if (value.length > 1024 || depth > 4) return Infinity;
+  let bytes = 16;
+  for (const item of value) bytes += 8 + parameterBytes(item, depth + 1);
+  return bytes;
+}
+
+/** The widest value of a client batch column. */
+function batchColumnBytes(
+  column: NonNullable<QueryRuntime["request"]["input"]>["columns"][number] | undefined,
+): number {
+  if (column === undefined) return Infinity;
+  let bytes = 0;
+  if (column.kind === "utf8") {
+    const { offsets } = column;
+    for (let row = 1; row < offsets.length; row++)
+      bytes = Math.max(bytes, (offsets[row] ?? 0) - (offsets[row - 1] ?? 0));
+  } else if (column.kind === "values") {
+    for (const value of column.values) bytes = Math.max(bytes, parameterBytes(value));
+  } else bytes = FIXED_TEXT_BYTES;
+  return bytes;
+}
+
+type TableRel = Extract<Rel, { op: "scan" | "keyLookup" | "indexRange" | "fetch" }>;
+
+/**
+ * The bytes of the widest row each site's expressions can produce, or null when an expanding
+ * expression has no bound or one above this execution's limit.
+ */
+function* rowBounds(
+  runtime: QueryRuntime,
+  plan: PhysicalPlan,
+  sites: readonly Site[],
+): SlicedJob<ReadonlyMap<number, number> | null> {
+  const limit = runtime.sizingBytes / DIRECT_SHARE;
+  const native = runtime.nativeParameters;
+  const wanted = new Map<TableRel, Set<number>>();
+  const widths = new Map<TableRel, Map<number, number>>();
+  const tables = new Map<number, TableRel>();
+  const register = (rel: Rel): void => {
+    if ("tableId" in rel && "columns" in rel) tables.set(rel.id, rel);
+    if ("input" in rel) register(rel.input);
+    if ("left" in rel && "right" in rel) {
+      register(rel.left);
+      register(rel.right);
+    }
+    if ("inputs" in rel) for (const input of rel.inputs) register(input);
+    if (rel.op === "recursive") {
+      register(rel.base);
+      register(rel.step);
+    }
+  };
+  register(plan.root);
+  let measured = false;
+  const batch = new Map<number, number>();
+  const sizesIn = (slots: ReadonlySet<number>): InputSizes => ({
+    parameter: (slot) => {
+      if (slot < plan.placeholderCount)
+        return native !== null
+          ? (native.slotBytes[slot] ?? native.largestSlot)
+          : parameterBytes(runtime.request.parameters[slot] ?? null);
+      // A scalar subquery's value is as wide as the column it returns.
+      const init = plan.initPlans.find((entry) => entry.slot === slot);
+      if (init === undefined || slots.has(slot)) return Infinity;
+      register(init.plan);
+      return columnInputBytes(init.plan, 0, sizesIn(new Set([...slots, slot]))) ?? Infinity;
+    },
+    source: (id, column) => {
+      const rel = tables.get(id);
+      if (rel === undefined) return Infinity;
+      if (measured) return widths.get(rel)?.get(column) ?? Infinity;
+      const columns = wanted.get(rel) ?? new Set<number>();
+      columns.add(column);
+      wanted.set(rel, columns);
+      return 0;
+    },
+    input: (column) => {
+      let bytes = batch.get(column);
+      if (bytes === undefined) {
+        bytes = batchColumnBytes(runtime.request.input?.columns[column]);
+        batch.set(column, bytes);
+      }
+      return bytes;
+    },
+    expanded: (expr, input, sizes) => {
+      const bytesOf = (arg: ScalarExpr): number =>
+        ["text", "bytes", "json", "array", "decimal", "enum"].includes(arg.type.kind)
+          ? (expressionInputBytes(arg, input, sizes) ?? Infinity)
+          : FIXED_TEXT_BYTES;
+      return expandedBytes(expr, bytesOf);
+    },
+  });
+  const sizes = sizesIn(new Set());
+  const size = (): Map<number, number> | null => {
+    const rows = new Map<number, number>();
+    for (const site of sites) {
+      // Infinite once an expression has no bound or a large one.
+      let row = 0;
+      const visit = (expr: ScalarExpr): void => {
+        if (row === Infinity || !expandingJsonExpression(expr)) return;
+        // Every expanding part holds its own output until the row is delivered.
+        const bytes = expressionInputBytes(expr, site.input, sizes) ?? Infinity;
+        row = bytes <= limit ? row + bytes : Infinity;
+        for (const child of childrenOf(expr)) visit(child);
+      };
+      siteExprs(site).forEach(visit);
+      if (row > 2 * limit) return null;
+      rows.set(site.id, row);
+    }
+    return rows;
+  };
+  // First which columns the expressions read; an unknown bound ends it before any is measured.
+  if (size() === null) return null;
+  for (const [rel, columns] of wanted) {
+    const found = new Map<number, number>();
+    widths.set(rel, found);
+    for (const column of columns) {
+      const id = rel.columns[column];
+      const output = rel.op === "fetch" ? rel.input.output.length + column : column;
+      const type = rel.output[output]?.type;
+      if (id === undefined || type === undefined) return null;
+      if (type.kind === "text" && type.maxLength !== undefined) {
+        found.set(column, 4 * type.maxLength);
+        continue;
+      }
+      const bound = yield* readValue(
+        boundSource(
+          runtime.sourceView(),
+          {
+            id: rel.id,
+            tableId: rel.tableId,
+            columns: [id],
+            types: [type],
+            // One row's values: a memtable reports its widest row, a stored group its widest
+            // out-of-line value. Neither reads a value.
+            batchRows: 1,
+            stagingBytes: 0,
+            windowBytes: 0,
+            rows: null,
+          },
+          runtime.governor,
+          runtime.signal,
+          1,
+          1,
+        ),
+      );
+      // `progress` is four copies of that value. A stored group keeps values up to
+      // `LARGE_VALUE_BYTES` in its pages without recording how wide they are.
+      found.set(column, Math.max(bound.progress / 4, LARGE_VALUE_BYTES));
+    }
+  }
+  measured = true;
+  return size();
+}
+
+/** Expanded bytes in the widest row `rel` delivers, beyond the values its sources read. */
+function deliveredBytes(rel: Rel, rows: ReadonlyMap<number, number>): number {
+  const own = rel.op === "project" ? (rows.get(rel.id) ?? 0) : 0;
+  if ("left" in rel && "right" in rel)
+    return deliveredBytes(rel.left, rows) + deliveredBytes(rel.right, rows);
+  if ("inputs" in rel)
+    return rel.inputs.reduce((most, input) => Math.max(most, deliveredBytes(input, rows)), 0);
+  if (rel.op === "recursive")
+    return Math.max(deliveredBytes(rel.base, rows), deliveredBytes(rel.step, rows));
+  return own + ("input" in rel ? deliveredBytes(rel.input, rows) : 0);
+}
+
+const chosen = new WeakMap<
+  QueryRuntime,
+  { readonly rows: ReadonlyMap<number, number>; readonly delivered: number }
+>();
+
+/**
+ * Bytes a direct projection or filter admits (0 for any other operator): its widest row, and room
+ * for a batch of them while that is small beside the cap. An operator above that retains its
+ * input may take every other free byte. With room for one row only, the projection would then
+ * deliver one-row batches for the rest of the query.
+ */
+export function expansionStepBytes(runtime: QueryRuntime, rel: number): number {
+  const row = chosen.get(runtime)?.rows.get(rel) ?? 0;
+  return Math.max(
+    row,
+    Math.min(BATCH_ROWS * row, Math.floor(runtime.sizingBytes / DIRECT_SHARE), STEP_BYTES),
+  );
+}
+
+/** Expanded bytes in the widest row a direct plan's projections deliver (0 for other plans). */
+export function expansionDeliveredBytes(runtime: QueryRuntime): number {
+  return chosen.get(runtime)?.delivered ?? 0;
+}
+
+/**
+ * The step a direct plan's operators and result need for one delivered row: four copies, the
+ * measure `ReadBound.progress` (`sourceProgress`) uses for stored values. 0 for any other plan.
+ */
+export function expansionProgressBytes(runtime: QueryRuntime, sourceProgress: number): number {
+  const delivered = expansionDeliveredBytes(runtime);
+  return delivered === 0 ? 0 : sourceProgress + 4 * delivered;
+}
+
+/** The least a direct plan's reservation asks for, with this execution's parameters. */
+export function expansionMinimumBytes(
+  runtime: QueryRuntime,
+  entries: Parameters<QueryRuntime["boundMinimumBytes"]>[0],
+): number {
+  if (runtime.nativeParameters !== null)
+    return runtime.boundMinimumBytes(entries, runtime.nativeParameters);
+  const slotBytes = runtime.request.parameters.map((value) => parameterBytes(value));
+  return runtime.boundMinimumBytes(entries, {
+    bytes: slotBytes.reduce((sum, bytes) => sum + bytes, 0),
+    largestSlot: slotBytes.reduce((most, bytes) => Math.max(most, bytes), 0),
+    slotBytes,
+  });
+}
+
+/**
+ * The program of a plan with expanding expressions: `direct` when this execution's values are
+ * known to be small, else `spooled`.
+ */
+export function chooseExpansion(
+  plan: PhysicalPlan,
+  sites: readonly Site[],
+  direct: Program,
+  spooled: Program,
+): Program {
+  const program: Program = (runtime, sink): MaybePromise<void> => {
+    const run = (rows: ReadonlyMap<number, number> | null): MaybePromise<void> => {
+      if (rows === null) return spooled(runtime, sink);
+      chosen.set(runtime, { rows, delivered: deliveredBytes(plan.root, rows) });
+      return direct(runtime, sink);
+    };
+    const rows = runSliced(rowBounds(runtime, plan, sites), new Slice(Infinity), () => undefined);
+    return rows instanceof Promise ? rows.then(run) : run(rows);
+  };
+  // Admission is atomic for every compiled plan (`FtsPlan.wrap`).
+  return Object.assign(program, { atomic: direct.atomic === true });
+}

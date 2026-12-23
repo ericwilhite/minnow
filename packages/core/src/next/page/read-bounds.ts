@@ -124,6 +124,11 @@ function run<T>(
 export interface ReadSource {
   /** Pressure-only unfiltered scan step. The executor enforces this row bound. */
   readonly batchRows?: 1;
+  /**
+   * Rows of a stored group whose pages the scan holds together, and the most it emits at once: a
+   * power of two, a whole batch by default. The scan is given the same bound (`intervalRows`).
+   */
+  readonly spanRows?: number;
   /** A physical locator is selected before decoding, with no pushed predicates.
    * At most one data page per column is live, rather than a whole scan interval. */
   readonly selectedRow?: true;
@@ -162,6 +167,8 @@ export interface ReadSource {
 }
 export interface ReadBound {
   readonly batchRows?: 1;
+  /** The read interval `bytes` was sized for, when shorter than a batch (`ReadSource.spanRows`). */
+  readonly spanRows?: number;
   readonly retain?: boolean;
   readonly bytes: number;
   readonly io: number;
@@ -317,8 +324,9 @@ function groupBoundKey(
   columnsKey: string,
   typesKey: string,
   copies: number,
+  spanRows: number,
 ): string {
-  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}`;
+  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}|${String(spanRows)}`;
 }
 
 export function boundSource(
@@ -335,6 +343,7 @@ export function boundSource(
   const directoryCache = directoryCacheFor(view.pages);
   const single = source.singleValueBound === true;
   const copies = source.compactValues === true ? LARGE_VALUE_COPIES : ENVELOPE_VALUE_COPIES;
+  const spanRows = source.spanRows ?? BATCH_ROWS;
   if (single && source.columns.length !== 1)
     throw new TypeError("Single-value sizing needs one column");
   let floatColsMask = 0;
@@ -409,6 +418,7 @@ export function boundSource(
             columnsKey,
             typesKey,
             copies,
+            spanRows,
           );
           const hit = groupBounds.get(key);
           if (
@@ -431,6 +441,7 @@ export function boundSource(
           if (totalRows > SAFE_FLOAT_MAX_ROWS) safeFloatMask = 0;
           return {
             ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
+            ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
             bytes: maximum,
             io,
             progress: Math.max(65536, 4 * largestValue),
@@ -578,10 +589,12 @@ export function boundSource(
                 const pause = pauseIfDue(task);
                 if (pause) yield pause;
               }
-              // One-row sizing reads one summary of every sized row instead of one hint per
-              // row: the same terms, as upper bounds, at a cost independent of the rows.
-              const summary =
-                selected === null && source.batchRows === 1 && segment.readSummary !== undefined
+              // One summary of every sized row instead of one hint per step: the same terms, as
+              // upper bounds, at a cost independent of the rows. The hints of a published chunk
+              // read its pages to measure each step; those of a retained one read nothing.
+              const oneRow = source.batchRows === 1;
+              const read =
+                selected === null && (oneRow || prefixRows > 1) && segment.readSummary !== undefined
                   ? yield* readValue(
                       segment.readSummary(
                         { columns: source.columns, chunk: 0, rows },
@@ -589,13 +602,19 @@ export function boundSource(
                       ),
                     )
                   : null;
+              const summary = oneRow || (read?.residentBytes ?? 0) > 0 ? read : null;
               if (summary !== null) {
                 totalOutput += Math.min(summary.totalBytes, Math.max(0, target - totalOutput));
                 largestOutput = Math.max(largestOutput, summary.rowBytes);
                 resident = Math.max(resident, summary.residentBytes);
-                scratch = Math.max(scratch, summary.scratchBytes);
+                // The scan reads a batch at a step within the output counted below.
+                scratch = Math.max(scratch, summary.scratchBytes + 8 * Math.min(spanRows, rows));
                 io = Math.max(io, summary.ioBytes);
-                valueBytes = Math.max(valueBytes, summary.rowBytes);
+                valueBytes = Math.max(
+                  valueBytes,
+                  summary.rowBytes,
+                  oneRow ? 0 : Math.min(summary.totalBytes, target),
+                );
               }
               for (
                 let first = 0;
@@ -610,7 +629,10 @@ export function boundSource(
                         columns: source.columns,
                         chunk: first / BATCH_ROWS,
                         startRow: start,
-                        maxRows: Math.min(source.batchRows ?? prefixRows, end - start),
+                        maxRows: Math.min(
+                          source.batchRows ?? Math.min(prefixRows, spanRows),
+                          end - start,
+                        ),
                         targetBytes: target,
                       },
                       { budget, pages: sizingPages, signal },
@@ -731,6 +753,7 @@ export function boundSource(
               columnsKey,
               typesKey,
               copies,
+              spanRows,
             )
           : null;
       if (segCacheKey !== null && groupBounds !== null) {
@@ -852,7 +875,7 @@ export function boundSource(
           const span = source.selectedRow
             ? Math.max(1, rows)
             : windowBytes === 0
-              ? BATCH_ROWS
+              ? spanRows
               : Math.max(
                   BATCH_ROWS,
                   Math.floor((windowBytes * segment.rowCount) / Math.max(1, stored) / BATCH_ROWS) *
@@ -1328,6 +1351,7 @@ export function boundSource(
     if (totalRows > SAFE_FLOAT_MAX_ROWS) safeFloatMask = 0;
     return {
       ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
+      ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
       bytes: maximum,
       io,
       progress: Math.max(65536, 4 * largestValue),
@@ -1342,6 +1366,34 @@ export function boundSource(
       ...(hasMemorySegment ? { hasMemorySegment: true as const } : {}),
     };
   }
+}
+
+/** The shortest read interval worth its per-interval work. */
+const MIN_SPAN_ROWS = 16;
+
+/**
+ * `boundSource` with a read interval that holds about `most` bytes, where a whole batch of the
+ * source's rows holds more. 2,048 rows of 1.6 KB hold 6.7 MB of pages: two such scans at a 32 MiB
+ * cap left a join no memory for one build row, and out-of-line values put the read over the cap,
+ * which then went one row at a time. Sizing repeats only for sources over `most`, and each stored
+ * group's result is cached.
+ */
+export function boundSpan(
+  most: number,
+  size: (spanRows: number) => MaybePromise<ReadBound>,
+): MaybePromise<ReadBound> {
+  const shrink = (bound: ReadBound): MaybePromise<ReadBound> => {
+    const span = bound.spanRows ?? BATCH_ROWS;
+    if (bound.bytes <= most || span <= MIN_SPAN_ROWS) return bound;
+    const fits = 2 ** Math.floor(Math.log2((span * most) / bound.bytes));
+    const next = size(Math.max(MIN_SPAN_ROWS, Math.min(span / 2, fits)));
+    // What does not shrink with the interval (directories, one large value) ends the search.
+    const take = (shorter: ReadBound): MaybePromise<ReadBound> =>
+      4 * shorter.bytes > 3 * bound.bytes ? bound : shrink(shorter);
+    return next instanceof Promise ? next.then(take) : take(next);
+  };
+  const first = size(BATCH_ROWS);
+  return first instanceof Promise ? first.then(shrink) : shrink(first);
 }
 
 /** Distinct page indices holding ascending `rows` (mirrors `ChunkReader.pagesForRows`). */

@@ -12,6 +12,10 @@ export interface InputSizes {
   parameter(slot: number): number;
   source(id: number, column: number, coefficient: number): number | null;
   saved?(id: number, column: number): number | undefined;
+  /** The widest value of a client batch's column (an `input` relation). */
+  input?(column: number): number;
+  /** Bounds a call, cast or literal no rule here covers (exec/expansion.ts). */
+  expanded?(expr: ScalarExpr, input: Rel, sizes: InputSizes): number;
 }
 const sum = (values: ReadonlyArray<number | null>): number | null =>
   values.some((value) => value === null)
@@ -33,6 +37,8 @@ export function expressionInputBytes(
   sizes: InputSizes,
   coefficient = 1,
 ): number | null {
+  const unknown = (): number | null =>
+    sizes.expanded === undefined ? null : coefficient * sizes.expanded(expr, input, sizes);
   if (!variable(expr.type.kind)) return 16 * coefficient;
   switch (expr.op) {
     case "column":
@@ -42,14 +48,14 @@ export function expressionInputBytes(
     case "literal": {
       if (expr.value.validity && ((expr.value.validity[0] ?? 0) & 1) === 0) return 0;
       const data = expr.value.data;
-      if (data.layout === "decimal" && data.coefficients.repr === "wide") return null;
+      if (data.layout === "decimal" && data.coefficients.repr === "wide") return unknown();
       return (
         coefficient *
         (data.layout === "varlen" ? (data.offsets[1] ?? 0) - (data.offsets[0] ?? 0) : 16)
       );
     }
     case "cast":
-      return castBytes(expr.input, expr.type, input, sizes, coefficient);
+      return castBytes(expr.input, expr.type, input, sizes, coefficient) ?? unknown();
     case "case": {
       const values: Array<number | null> = [];
       let otherwise = true;
@@ -83,7 +89,7 @@ export function expressionInputBytes(
       }
       if (["concat", "textcat"].includes(expr.fn))
         return sum(expr.args.map((arg) => expressionInputBytes(arg, input, sizes, coefficient)));
-      return variable(expr.type.kind) ? null : 16 * coefficient;
+      return unknown();
     }
     default:
       return 16 * coefficient;
@@ -156,6 +162,8 @@ export function columnInputBytes(
         : variable(rel.output[column]?.type.kind ?? "")
           ? null
           : 16 * coefficient;
+    case "input":
+      return sizes.input === undefined ? null : coefficient * sizes.input(column);
     case "series":
       return 16 * coefficient;
     default:

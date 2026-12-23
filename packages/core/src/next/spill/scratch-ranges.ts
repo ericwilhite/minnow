@@ -4,10 +4,16 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import type { ByteBudget } from "../storage/extents.js";
 import type { ScratchMetadata } from "../storage/contract.js";
 import { SpillCorruptionError } from "./contract.js";
+import { ScratchPages } from "./scratch-pages.js";
 
 export const SCRATCH_CONTROL_BYTES = 20 * 1024;
 export const SCRATCH_META_PAGE_BYTES = 4096;
 export const SCRATCH_RELEASE_BATCH = 16;
+/** Allocator pages an owner's spill service keeps in memory (`metadataPages`). */
+export const SCRATCH_OWNER_PAGES = 16;
+/** What an owner's spill service holds for its lifetime: the workspace and those pages. */
+export const SCRATCH_OWNER_BYTES =
+  SCRATCH_CONTROL_BYTES + SCRATCH_OWNER_PAGES * SCRATCH_META_PAGE_BYTES;
 const MAGIC = 0x524e534d,
   HEADER = 32,
   PAIRS = (SCRATCH_META_PAGE_BYTES - HEADER) / 16;
@@ -59,15 +65,23 @@ export class ScratchRanges {
     return this.#buffers.view;
   }
   readonly store: ScratchMetadata;
+  readonly #pages: ScratchPages | null;
+  /** The bytes charged to the budget until `close`. */
+  readonly #charged: number;
   constructor(
     openMetadata: () => ScratchMetadata,
     readonly budget: ByteBudget,
+    /** Pages kept in memory in front of the metadata backing (0: none). */
+    pages = 0,
   ) {
+    this.#charged = SCRATCH_CONTROL_BYTES + pages * SCRATCH_META_PAGE_BYTES;
     // Fixed minimum is admitted by the service owner before any operator starts spilling.
-    if (!budget.allocate(SCRATCH_CONTROL_BYTES))
+    if (!budget.allocate(this.#charged))
       throw new RangeError("Scratch allocator workspace must be prepaid by its owner");
     try {
-      this.store = openMetadata();
+      const backing = openMetadata();
+      this.#pages = pages > 0 ? new ScratchPages(backing, pages, SCRATCH_META_PAGE_BYTES) : null;
+      this.store = this.#pages ?? backing;
       const frame = new Uint8Array(SCRATCH_META_PAGE_BYTES);
       this.#buffers = {
         frame,
@@ -77,7 +91,7 @@ export class ScratchRanges {
       };
       this.free = new RangeChain(0);
     } catch (error) {
-      budget.free(SCRATCH_CONTROL_BYTES);
+      budget.free(this.#charged);
       throw error;
     }
   }
@@ -424,7 +438,8 @@ export class ScratchRanges {
     if (!this.#closed) {
       this.#closed = true;
       this.#buffers = null;
-      this.budget.free(SCRATCH_CONTROL_BYTES);
+      this.#pages?.close();
+      this.budget.free(this.#charged);
     }
   }
 }

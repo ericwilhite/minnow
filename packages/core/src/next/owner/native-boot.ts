@@ -33,7 +33,7 @@ import { evalConstScalar } from "./const-eval.js";
 import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
-import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { SCRATCH_OWNER_BYTES, SCRATCH_OWNER_PAGES } from "../spill/scratch-ranges.js";
 import type { SpillService } from "../spill/contract.js";
 import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { OwnerEngine } from "./engine.js";
@@ -569,7 +569,7 @@ async function openResources(
           holdsCredit: boot,
           // What it keeps: the open write path's holdings, by the writer's one figure.
           holdings: () => ({ grants: [], lent: openedPath.writerHoldings() }),
-          minimumBytes: SCRATCH_CONTROL_BYTES,
+          minimumBytes: SCRATCH_OWNER_BYTES,
           spillable: false,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
@@ -584,6 +584,7 @@ async function openResources(
       spill = new ScratchSpillService(persistentScratch, {
         budget: scratchControl,
         memory: scratchMemory,
+        metadataPages: SCRATCH_OWNER_PAGES,
       });
       // Permanent beside the write engine: part of every write growth step's complete minimum.
       const control = scratchControl;

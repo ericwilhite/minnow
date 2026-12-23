@@ -61,6 +61,7 @@ import {
   sumN,
   TRANSIENT,
   DETERMINISTIC,
+  parkRest,
   productionOwner,
   fillWide,
   fillNarrow,
@@ -397,7 +398,7 @@ async function parkedBeyond(governor: Governor, before: number) {
 
 /**
  * Fable P1, the two-client form: two clients each park one `SELECT * FROM u ORDER BY id` over
- * 60,000 rows of 5 KB (each sorts and holds about 120 MB while it waits for its caller), and a
+ * 60,000 rows of 5 KB (each sorts, and holds memory while it waits for its caller), and a
  * third client runs 100-row UPDATEs. Each settles at once, under the stall detector: the first is
  * refused at its commit's preparation, the next ones at their metadata minimum (which waited 43 s).
  * Refused transient, naming open cursors; the cursors read on, and once they close the UPDATE
@@ -421,6 +422,7 @@ it("100-row UPDATEs beside two other clients' parked wide cursors settle at once
       cursors.push(cursor);
     }
     const writer = (await opened.connect()).db;
+    const rest = await parkRest(opened.governor);
     for (let k = 0; k < 4; k++) {
       const update = await timed(
         "UPDATE",
@@ -432,6 +434,7 @@ it("100-row UPDATEs beside two other clients' parked wide cursors settle at once
       expect(update.error).toMatchObject(TRANSIENT);
       expect((update.error as Error).message).toMatch(/open cursors/u);
     }
+    rest();
     for (const cursor of cursors) {
       const next = await timed("cursor read", cursor.next());
       expect(next.error).toBeNull();
@@ -448,8 +451,8 @@ it("100-row UPDATEs beside two other clients' parked wide cursors settle at once
 });
 
 /**
- * Fable P1, the many-cursor form: 13 clients park a default cursor over 50,000 narrow rows (a 14th
- * is refused: they keep the cap), then a 1-row UPDATE or INSERT. It settles at once, refused
+ * Fable P1, the many-cursor form: clients park a default cursor over 50,000 narrow rows until one
+ * is refused (they keep the cap), then a 1-row UPDATE or INSERT. It settles at once, refused
  * transient, naming open cursors, with and without the liveness lock (which exempts the cursors
  * from the abandoned-stream sweep, so nothing else could end the wait); every cursor reads on.
  */
@@ -459,7 +462,7 @@ describe.each([
   { statement: "UPDATE u SET v = v + 1 WHERE id = 1", liveness: true },
   { statement: "INSERT INTO u VALUES (50001, 0, 'x')", liveness: true },
 ])(
-  "$statement beside 13 parked cursors (liveness lock held: $liveness)",
+  "$statement beside parked cursors that fill the cap (liveness lock held: $liveness)",
   ({ statement, liveness }) => {
     it("settles at once, and every cursor reads on", async () => {
       Governor.stallAfterMs = null;
@@ -468,7 +471,7 @@ describe.each([
         await fillNarrow(opened.db);
         const cursors: Array<AsyncIterator<unknown>> = [];
         let refused: unknown = null;
-        for (let i = 0; i < 14 && refused === null; i++) {
+        for (let i = 0; i < 64 && refused === null; i++) {
           const before = opened.governor.callerHeldBytes;
           const reader = await opened.connect();
           if (liveness) reader.port.postMessage({ t: "liveness", held: true });
@@ -486,11 +489,13 @@ describe.each([
         expect(cursors.length).toBeGreaterThan(1);
         const writer = await opened.connect();
         if (liveness) writer.port.postMessage({ t: "liveness", held: true });
+        const rest = await parkRest(opened.governor);
         const write = await timed("write", writer.db.execute(statement));
         expect(write.ms, "the write took too long").toBeLessThan(QUICK_MS);
         expect(write.error).toMatchObject(TRANSIENT);
         expect((write.error as Error).message).toMatch(/open cursors/u);
         expect(classifyError(write.error)).toMatchObject({ kind: "transient", retryable: true });
+        rest();
         for (const cursor of cursors) {
           const next = await timed("cursor read", cursor.next());
           expect(next.error).toBeNull();

@@ -4,6 +4,7 @@ import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
 import { createExecutor } from "../exec/create.js";
+import type { CompileOptions } from "../exec/plan.js";
 import {
   EXECUTOR_COSTS,
   type Execution,
@@ -29,7 +30,7 @@ export class StorageCore implements NextCore {
   lastProfile: ExecutionProfile | null = null;
   readonly harness: Harness;
   readonly lowerer = createLowerer();
-  readonly executor = createExecutor();
+  readonly executor: ReturnType<typeof createExecutor>;
   readonly spill = new MemorySpillService();
   #queryId = 0;
 
@@ -38,7 +39,10 @@ export class StorageCore implements NextCore {
     tuning?: ConstructorParameters<typeof Harness>[4],
     /** An open harness to run SQL over instead of a new one (its `open` is not called again). */
     harness?: Harness,
+    /** Compiler controls, such as one fixed plan where the executor would choose. */
+    controls: CompileOptions = {},
   ) {
+    this.executor = createExecutor(controls);
     this.harness = harness ?? new Harness("strict", "memory", memtableRows, undefined, tuning);
   }
   async open(): Promise<this> {
@@ -359,3 +363,11 @@ export function expandTextDictionary(column: WireDictionary, parts: readonly Wir
     data: { layout: "varlen", bytes, offsets },
   };
 }
+
+/**
+ * A core that always evaluates expanding expressions in the spooled plan (exec/expansion.ts), for
+ * a suite about that plan's own phases, checkpoints and scratch files. The ordinary executor
+ * chooses it only for wide or unbounded values.
+ */
+export const spooledCore = (memtableRows?: number): StorageCore =>
+  new StorageCore(memtableRows, undefined, undefined, { expansion: "spooled" });

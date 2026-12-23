@@ -1,5 +1,6 @@
 /** PostgreSQL order is the authority; the physical path must not change values or borrows. */
 import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { COLUMNAR_SORT_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -304,6 +305,62 @@ for (const seed of seedsFor("next-sort-columnar", [0x12c0, 0x6a31]))
       reach.reach("external spill");
       if (direct) reach.reach("eligible direct input spills");
     }, 60000);
+
+// Rows that outgrow their memory move to the external sort, which builds its runs in the memory they
+// leave. Law: a run holds what the memory holds, so their number follows the input's size over the
+// budget's, never the number of batches.
+it.each(seedsFor("next-sort-columnar-overflow", [0x12c4, 0x6a35]))(
+  "an overflowing sort hands its memory over with its rows (seed %i)",
+  async (seed) => {
+    const types = [INT, INT, TEXT];
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          mib: fc.integer({ min: 24, max: 32 }),
+          width: fc.integer({ min: 600, max: 900 }),
+          peers: fc.integer({ min: 1, max: 5000 }),
+          batchRows: fc.constantFrom(64, 232, 997, 2048),
+        }),
+        async ({ mib, width, peers, batchRows }) => {
+          const rows = Math.ceil((1.3 * mib * 1_048_576) / width),
+            text = "x".repeat(width - 8);
+          const data: Row[] = Array.from({ length: rows }, (_, id) => [
+            id,
+            (id * 7919) % peers,
+            `${text}${String(id).padStart(8, "0")}`,
+          ]);
+          const { governor, spill, context } = await setup(types, mib << 20),
+            sink = new CollectSink();
+          const op = new SortOperator({ ...full(types), keys: [asc(1)] }, context, sink);
+          await drive(new ArraySource(batchesOf(types, data, { batchRows })), op);
+          await op.closed;
+          // Every row once, by key; peers may come in any order.
+          expect(new Set(sink.rows.map((row) => row[0])).size).toBe(rows);
+          expect(sink.rows.length).toBe(rows);
+          const wrong = sink.rows.findIndex((row, at) => {
+            const source = data[Number(row[0])],
+              before = sink.rows[at - 1];
+            return (
+              row[1] !== source?.[1] ||
+              row[2] !== source?.[2] ||
+              (before !== undefined && Number(before[1]) > Number(row[1]))
+            );
+          });
+          expect(wrong, "first row out of order or changed").toBe(-1);
+          expect(op.profile.columnarRows).toBe(0);
+          expect(op.profile.runs).toBeGreaterThan(0);
+          expect(op.profile.runs).toBeLessThanOrEqual(8);
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+          reach.beginHistory();
+          reach.reach("memory handed over with the rows");
+        },
+      ),
+      { seed, numRuns: 3, endOnFailure: true },
+    );
+  },
+  120000,
+);
 
 it("reclamation replays every row before using the general sorter", async () => {
   const types = [INT, DBL],

@@ -5,7 +5,7 @@ import type { Rel } from "../ir/ir.js";
 import { HashJoin } from "../exec/join.js";
 import { WindowOperator } from "../exec/window.js";
 import { I32 } from "../exec/kernels/test-support.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore } from "./storage-core.js";
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
@@ -17,7 +17,7 @@ afterAll(async () => {
 it.each(["inner", "left", "right", "full", "semi", "anti", "mark", "window"] as const)(
   "executes expanding JSON below retaining %s",
   async (parent) => {
-    const core = await new StorageCore().open();
+    const core = await spooledCore().open();
     const joins = vi.spyOn(HashJoin.prototype, "checkpoint");
     const windows = vi.spyOn(WindowOperator.prototype, "checkpoint");
     try {

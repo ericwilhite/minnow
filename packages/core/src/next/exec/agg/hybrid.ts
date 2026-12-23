@@ -5,6 +5,7 @@
 import { ownedController, ownedOrNone } from "../../signals.js";
 import type { MaybePromise } from "../../access/key-index.js";
 import type { Grant } from "../../memory/governor.js";
+import type { ByteCharge } from "../../vector/varlen.js";
 import type { Rel } from "../../ir/ir.js";
 import type { SpillService } from "../../spill/contract.js";
 import {
@@ -35,7 +36,7 @@ import { GroupCheckpoint } from "./checkpoint.js";
 import { ParameterCheckpoint } from "../parameter-checkpoint.js";
 import { ColumnStore } from "../column-store.js";
 import { FrozenGroups } from "./frozen-groups.js";
-import { HashPartitions } from "./hash-partitions.js";
+import { FANOUT, HashPartitions } from "./hash-partitions.js";
 import { TapeDirectory, HashTape } from "./hash-tape.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
@@ -57,6 +58,30 @@ export interface HybridContext {
   readonly progressBytes?: number;
 }
 
+/** An output batch's size: a pass keeps twice this free for it, so the rest can hold groups. */
+const OUTPUT_TARGET_BYTES = 256 << 10;
+/** Pool room the write buffers leave: one step's keys, staging page, encoder and directory. */
+const STEP_ROOM_BYTES = 1 << 20;
+
+/**
+ * The write buffers of the files this phase opens, charged to its I/O pool while that keeps a
+ * step's room. The files outlive the phase, so each buffer is written out before the pool closes
+ * (`SpillFiles.sealAll`) and a later phase's appends to the same file go straight to scratch.
+ */
+class WriteBuffers implements ByteCharge {
+  #pool: Pool | null = null;
+  attach(pool: Pool | null): void {
+    this.#pool = pool;
+  }
+  allocate(bytes: number): boolean {
+    const pool = this.#pool;
+    return pool !== null && pool.lastingRoom - bytes >= STEP_ROOM_BYTES && pool.allocate(bytes);
+  }
+  free(bytes: number): void {
+    if (this.#pool === null) throw new Error("A write buffer outlived its phase");
+    this.#pool.free(bytes);
+  }
+}
 const PASS_SLOTS = 64;
 const PASS_METADATA_BYTES = PASS_SLOTS * 512;
 
@@ -68,6 +93,8 @@ interface Pass {
  * input vector, old compile arena or native grant is retained by this record. */
 export interface HybridPhase {
   readonly files: SpillFiles;
+  /** What `files` charges its write buffers to; absent when the files have none. */
+  readonly buffers?: WriteBuffers;
   readonly directory: TapeDirectory;
   readonly checkpoint: GroupCheckpoint;
   readonly parameters: ParameterCheckpoint;
@@ -91,6 +118,7 @@ export class HybridAggregateOperator implements Operator {
   readonly #hashGrant: Grant;
   readonly #ioPool: Pool;
   readonly #files: SpillFiles;
+  readonly #buffers: WriteBuffers;
   readonly #pages: PageWriter;
   readonly #io: SpillIo;
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
@@ -122,6 +150,13 @@ export class HybridAggregateOperator implements Operator {
   #transferred = false;
   #restore: Promise<void> | null = null;
   #savedParameters: ParameterCheckpoint | null = null;
+  /** Rows this pass reads in all when known (a spilled run's), and those it has read. */
+  #passRows = Infinity;
+  #passRead = 0;
+  /** This pass was refused a geometric growth: key bytes grow by what they need from here on. */
+  #tight = false;
+  /** A frozen tight pass's room for its output batches, charged until they are written. */
+  #outputRoom = 0;
   readonly #stack: Pass[] = [];
   readonly profile = {
     spilledBytes: 0,
@@ -143,14 +178,9 @@ export class HybridAggregateOperator implements Operator {
     this.#hashGrant = this.#grants.fork(shared.hashMinimum, 0);
     const ioGrant = this.#grants.fork(shared.ioMinimum, 1);
     this.#ioPool = new Pool(new Charge(ioGrant), shared.ioMinimum);
+    this.#buffers = shared.resume?.buffers ?? new WriteBuffers();
     this.#files =
-      shared.resume?.files ??
-      new SpillFiles(shared.spill, shared.queryId, {
-        allocate: () => false,
-        free: () => {
-          throw new Error("Unbuffered tape freed a batching buffer");
-        },
-      });
+      shared.resume?.files ?? new SpillFiles(shared.spill, shared.queryId, this.#buffers);
     this.#pages = new PageWriter(this.#ioPool);
     this.#io = new SpillIo(
       this.#ioPool,
@@ -162,6 +192,7 @@ export class HybridAggregateOperator implements Operator {
     );
     if (!this.#ioPool.allocate(8 * BATCH_ROWS + PASS_METADATA_BYTES))
       throw new Error("Hybrid row routing was not admitted");
+    this.#buffers.attach(this.#ioPool);
     this.#workspace = new HashWorkspace(this.#hashGrant, shared.hashMinimum, () =>
       this.#grants.stateCapacity(this.#hashGrant),
     );
@@ -171,6 +202,7 @@ export class HybridAggregateOperator implements Operator {
     } catch (error) {
       this.#arena.close();
       this.#workspace.close();
+      this.#buffers.attach(null);
       this.#pages.close();
       this.#ioPool.free(8 * BATCH_ROWS + PASS_METADATA_BYTES);
       this.#ioPool.close();
@@ -209,6 +241,7 @@ export class HybridAggregateOperator implements Operator {
       sink,
       {
         ...this.options,
+        targetBytes: OUTPUT_TARGET_BYTES,
         signal: this.#controller.signal,
         ...(this.shared.fixed ? { outputCharge: this.#ioPool } : {}),
         typedLayout: false,
@@ -246,6 +279,7 @@ export class HybridAggregateOperator implements Operator {
   }
   async #evict(batch: Batch | null, minimum: number): Promise<void> {
     if (!this.shared.handoff) throw new Error("Variable hash state requires a phase handoff");
+    await this.#parts?.drain();
     this.#checkpoint = new GroupCheckpoint(this.#dir(), this.rel.groupBy.length);
     await this.#checkpoint.save(
       this.#hash,
@@ -260,6 +294,7 @@ export class HybridAggregateOperator implements Operator {
     this.#frozen = null;
     this.#hash.abort(undefined);
     this.#arena.close();
+    this.#releaseOutputRoom();
     this.#workspace.close();
     if (batch) await this.#write(this.#suffix, batch);
   }
@@ -319,6 +354,7 @@ export class HybridAggregateOperator implements Operator {
     this.#check();
     const count = batch.selection?.count ?? batch.length;
     if (count === 0) return "ready";
+    this.#passRead += count;
     if (!this.#evicted && this.#frozen === null && !this.#slice.due()) {
       const previous = this.#resident;
       const keys = this.#workspace.used + this.#hash.keyGrowthBytes(batch);
@@ -338,9 +374,7 @@ export class HybridAggregateOperator implements Operator {
           return "ready";
         }
         const groups = this.#hash.groupCount;
-        const state =
-          this.#workspace.used +
-          this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096);
+        const state = this.#statePeak(batch, groups);
         if (this.#workspace.tryPrepareSync(state, this.#controller.signal)) {
           this.#hash.pushPrepared(batch, ids, groups);
           this.#resident = groups;
@@ -416,7 +450,7 @@ export class HybridAggregateOperator implements Operator {
     }
     const previous = this.#resident;
     const keys = this.#workspace.used + this.#hash.keyGrowthBytes(batch);
-    if (!(yield* readValue(this.#workspace.prepare(keys, this.#controller.signal)))) {
+    if (!(yield* readValue(this.#prepareKeys(batch, keys)))) {
       if (previous === 0) {
         yield* this.#split(batch);
         return;
@@ -447,9 +481,7 @@ export class HybridAggregateOperator implements Operator {
       return;
     }
     const groups = this.#hash.groupCount;
-    const state =
-      this.#workspace.used +
-      this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096);
+    const state = this.#statePeak(batch, groups);
     if (!(yield* readValue(this.#workspace.prepare(state, this.#controller.signal)))) {
       if (this.rel.groupBy.length === 0) {
         yield* readValue(this.#evict(batch, state));
@@ -467,6 +499,34 @@ export class HybridAggregateOperator implements Operator {
     this.#hash.pushPrepared(batch, ids, groups);
     this.#resident = groups;
     this.profile.residentRows += batch.selection?.count ?? batch.length;
+  }
+  /** The whole allocation once `batch`'s transitions ran, and a tight pass's room for its output. */
+  #statePeak(batch: Batch, groups: number): number {
+    return (
+      this.#workspace.used +
+      this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096) +
+      (this.#tight ? 2 * OUTPUT_TARGET_BYTES : 0)
+    );
+  }
+  /**
+   * Funds `batch`'s keys. A geometric step asks up to eight times the bytes it adds, so a grant
+   * with megabytes left can refuse it while the pass holds almost no group; then one buffer of
+   * the size needed is asked, beside the room this pass's output batches take.
+   */
+  async #prepareKeys(batch: Batch, geometric: number): Promise<boolean> {
+    if (!this.#tight) {
+      if (await this.#workspace.prepare(geometric, this.#controller.signal)) return true;
+      if (this.shared.fixed || this.rel.groupBy.length === 0) return false;
+      this.#tight = true;
+    }
+    return this.#workspace.prepare(
+      this.#workspace.used + this.#hash.keyGrowthBytes(batch, true) + 2 * OUTPUT_TARGET_BYTES,
+      this.#controller.signal,
+    );
+  }
+  #releaseOutputRoom(): void {
+    if (this.#outputRoom > 0) this.#workspace.free(this.#outputRoom);
+    this.#outputRoom = 0;
   }
   *#split(batch: Batch): SlicedJob<void> {
     const count = batch.selection?.count ?? batch.length;
@@ -510,6 +570,16 @@ export class HybridAggregateOperator implements Operator {
     this.#frozen = new FrozenGroups(this.#ioPool, groups);
     this.#frozen.build(table, () => this.#check());
     this.#hash.sealGroups(groups);
+    // Everything after this pass may take the bytes it left free. Without room for its own
+    // output batches the finished groups would have to be saved and restored by a sort.
+    const room = 2 * OUTPUT_TARGET_BYTES;
+    if (
+      this.#tight &&
+      (await this.#workspace.prepare(this.#workspace.used + room, this.#controller.signal))
+    ) {
+      this.#workspace.allocate(room);
+      this.#outputRoom = room;
+    }
     this.#output ??= new HashTape(this.#dir());
     this.#parts = new HashPartitions(
       this.context.input,
@@ -519,7 +589,18 @@ export class HybridAggregateOperator implements Operator {
       this.#level,
       this.#dir(),
       runs,
+      this.#fanout(),
     );
+  }
+  /**
+   * Partitions for the rows this pass leaves. A pass holds the groups of the rows it has read by
+   * now, so the rest needs about as many passes as it is times longer: half again for uneven
+   * partitions. More would only cut the rest into short pages.
+   */
+  #fanout(): number {
+    const passes = (1.5 * (this.#passRows - this.#passRead)) / Math.max(1, this.#passRead);
+    if (!(passes < FANOUT)) return FANOUT;
+    return 2 ** Math.ceil(Math.log2(Math.max(1, passes)));
   }
   async #routeFrozen(batch: Batch): Promise<void> {
     const frozen = this.#frozen,
@@ -610,6 +691,8 @@ export class HybridAggregateOperator implements Operator {
     this.#stack.push({ run: merged, level });
   }
   async #endPass(): Promise<HashTape[]> {
+    const runs = (await this.#parts?.finish()) ?? [];
+    this.#releaseOutputRoom();
     const peak = this.#workspace.used + this.#hash.outputGrowthBytes();
     if (!this.shared.fixed && !(await this.#workspace.prepare(peak, this.#controller.signal))) {
       await this.#evict(null, peak);
@@ -621,13 +704,15 @@ export class HybridAggregateOperator implements Operator {
     this.#hash.abort(undefined);
     this.#arena.close();
     this.#workspace.close();
-    const runs = this.#parts?.runs.filter((run) => run.rows > 0) ?? [];
     this.#parts?.close();
     this.#parts = null;
     return runs;
   }
-  #newPass(level: number): void {
+  #newPass(level: number, rows: number): void {
     this.#level = level;
+    this.#tight = false;
+    this.#passRows = rows;
+    this.#passRead = 0;
     this.profile.maxLevel = Math.max(this.profile.maxLevel, level);
     this.#resident = 0;
     this.#workspace = new HashWorkspace(
@@ -663,7 +748,7 @@ export class HybridAggregateOperator implements Operator {
       this.#check();
       const item = this.#stack.pop();
       if (!item) break;
-      this.#newPass(item.level);
+      this.#newPass(item.level, item.run.rows);
       for await (const batch of item.run.read(this.context.input)) {
         if (this.push(batch) === "blocked") await this.ready();
       }
@@ -678,9 +763,11 @@ export class HybridAggregateOperator implements Operator {
         throw new Error("Incomplete aggregate checkpoint");
       const parameters = this.#savedParameters ?? new ParameterCheckpoint(this.#dir());
       if (!this.#savedParameters) await parameters.save(this.context.params.slots);
+      await this.#files.sealAll();
       this.profile.spilledBytes = this.#files.written;
       const phase: HybridPhase = {
         files: this.#files,
+        buffers: this.#buffers,
         directory: this.#dir(),
         checkpoint: this.#checkpoint,
         parameters,
@@ -755,8 +842,10 @@ export class HybridAggregateOperator implements Operator {
       clean(() => this.#staging?.close());
       clean(() => this.#hash.abort(this.#reason));
       clean(() => this.#arena.close());
+      clean(() => this.#releaseOutputRoom());
       clean(() => this.#workspace.close());
       clean(() => this.#directory?.detach());
+      clean(() => this.#buffers.attach(null));
       clean(() => this.#pages.close());
       clean(() => this.#ioPool.free(8 * BATCH_ROWS + PASS_METADATA_BYTES));
       clean(() => this.#ioPool.close());

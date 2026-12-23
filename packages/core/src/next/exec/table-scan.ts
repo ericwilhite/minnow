@@ -337,6 +337,14 @@ export interface TableScanOptions {
    * payload decode; predicates/deletions inspect vectorized ranges first. Zero ends the source.
    * Update between batches. A breaker or separate filter starts a new domain. Default: full batches. */
   readonly rowsNeeded?: () => number;
+  /**
+   * Out-of-line values are read one row at a time: the scan was admitted for one row's
+   * (`ReadBound.batchRows`). Rows whose values are all in their pages, and recent rows, come in
+   * batches: the same bound admits a read interval of those pages and `targetBytes` of output.
+   */
+  readonly singleRows?: boolean;
+  /** Rows whose pages are read and held together, and the most a batch has (`ReadBound.spanRows`). */
+  readonly intervalRows?: number;
   /** Synchronous work between the scan's task yields (default `YIELD_INTERVAL_MS`). */
   readonly yieldIntervalMs?: number;
   /** The clock in ms (default `performance.now`); injectable for tests. */
@@ -617,6 +625,7 @@ export class TableScan implements BatchSource {
   readonly #placeholder: Vector;
   readonly #target: number;
   readonly #interval: number;
+  readonly #intervalRows: number;
   /** The worker's task clock, or a test's (R23.5): no slice start of its own. */
   readonly #clock: TaskClock;
   readonly #readTask: TaskWork | undefined;
@@ -754,6 +763,7 @@ export class TableScan implements BatchSource {
     this.#placeholder = SHARED_PLACEHOLDER;
     this.#target = options.targetBytes ?? BATCH_TARGET_BYTES;
     this.#interval = options.yieldIntervalMs ?? YIELD_INTERVAL_MS;
+    this.#intervalRows = Math.min(BATCH_ROWS, options.intervalRows ?? BATCH_ROWS);
     this.#clock = clockFor(options.now);
     this.#readTask = Number.isFinite(this.#interval)
       ? { clock: this.#clock, signal: this.#readAbort.signal }
@@ -982,7 +992,11 @@ export class TableScan implements BatchSource {
     const rows = this.#options.rowsNeeded?.() ?? BATCH_ROWS;
     if (rows !== Infinity && (!Number.isSafeInteger(rows) || rows < 0))
       throw new RangeError("nonnegative scan row demand required");
-    return Math.min(BATCH_ROWS, rows);
+    const single =
+      this.#options.singleRows === true &&
+      this.#group !== null &&
+      (this.#group.anyLarge || !this.#group.allOpen);
+    return Math.min(single ? 1 : this.#intervalRows, rows);
   }
 
   *#next(): Step<SourceItem | null> {
@@ -1721,20 +1735,20 @@ export class TableScan implements BatchSource {
           if (item !== null) return item;
         } catch (error) {
           // Tight budget refused loading pages across multiple windows at once: release partial
-          // page loads and fall back to one BATCH_ROWS window starting at `from`.
+          // page loads and fall back to one interval starting at `from`.
           if (
             !(
               error instanceof Error &&
               "code" in error &&
               (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
             ) ||
-            to - from <= BATCH_ROWS
+            to - from <= this.#intervalRows
           )
             throw error;
           for (const column of group.columns) column.pages?.release();
           group.releasedThrough.fill(0);
           group.releaseAt.fill(-1);
-          const limit = from + BATCH_ROWS;
+          const limit = from + this.#intervalRows;
           let windowCount = 1;
           while (windowCount < count && (picked[startAt + windowCount] ?? limit) < limit)
             windowCount++;
@@ -1784,7 +1798,7 @@ export class TableScan implements BatchSource {
           ? 1
           : this.#options.filter === null && group.deletions === null
             ? this.#rowsNeeded()
-            : BATCH_ROWS;
+            : this.#intervalRows;
       let to = Math.min(from + rangeRows, end);
       if (this.#locatorRun !== undefined && to - from > 1) {
         // Selected-row sizing funds at most one data page per column. Stay within the single page
@@ -1876,7 +1890,7 @@ export class TableScan implements BatchSource {
                 !this.#clock.due(this.#interval)
               ) {
                 const nextFrom = coalescedTo;
-                const nextTo = Math.min(nextFrom + BATCH_ROWS, end);
+                const nextTo = Math.min(nextFrom + this.#intervalRows, end);
                 let nextCount: number;
                 let nextAll = false;
                 if (group.deletions !== null) {

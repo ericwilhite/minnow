@@ -251,7 +251,7 @@ const validityBytes = (count: number): number => 4 * ((count + 31) >>> 5);
 /** One key column → dense value ids. */
 interface KeyColumn {
   readonly count: number;
-  growthBytes(key: Vector, rows: number, selection?: Selection | null): number;
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight?: boolean): number;
   lookup(key: Vector, row: number, encode: (key: Vector, row: number) => Uint8Array): number;
   /** What an int32 key column did (diagnostics, tests): its modes and moves between them. */
   readonly history?: ReadonlySet<Int32KeyEvent>;
@@ -2315,12 +2315,20 @@ class Int64Keys implements KeyColumn {
 /** Bytes per id in one arena: id i is `bytes[starts[i] … starts[i + 1])`. */
 /** Variable-length key bytes by id (exported for its direct test). */
 export class ByteArena {
-  growthBytes(groups: number, bytes: number): number {
+  /** `tight`: the next growth is one buffer of what is asked and a quarter, not a 2-4x step. */
+  growthBytes(groups: number, bytes: number, tight = false): number {
+    this.#fit = tight && bytes > this.bytes.length ? bytes + Math.ceil(bytes / 4) : 0;
     return (
       arrayGrowth(this.starts.length, groups + 1, 4) +
-      (bytes > this.bytes.length ? arrayGrowth(this.bytes.length, Math.max(4096, bytes), 1) : 0)
+      (bytes <= this.bytes.length
+        ? 0
+        : this.#fit > 0
+          ? this.#fit
+          : arrayGrowth(this.bytes.length, Math.max(4096, bytes), 1))
     );
   }
+  /** The size the next growth takes when the last bound asked for was tight, else 0. */
+  #fit = 0;
 
   bytes: Uint8Array;
   starts: Int32Array;
@@ -2345,7 +2353,9 @@ export class ByteArena {
       // 2× while small, 4× from LARGE_ARRAY bytes: fewer copies of a large arena.
       const next = this.memory.make(
         Uint8Array,
-        Math.max(4096, grownCapacity(this.bytes.length, at + length)),
+        this.#fit > 0
+          ? Math.max(this.#fit, at + length)
+          : Math.max(4096, grownCapacity(this.bytes.length, at + length)),
       );
       next.set(this.bytes.subarray(0, at));
       this.memory.give(this.bytes.byteLength);
@@ -2437,7 +2447,7 @@ class ByteKeys implements KeyColumn {
     }
   }
 
-  growthBytes(key: Vector, rows: number): number {
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight = false): number {
     if (key.form === "dictionary") {
       const sameId = this.#dictionaryId === key.dictionaryId;
       const dictLen = key.dictionary.length;
@@ -2451,7 +2461,11 @@ class ByteKeys implements KeyColumn {
       return (
         arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
         arrayGrowth(this.#hashes.length, groups, 4, true) +
-        this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + addedPayload) +
+        this.#arena.growthBytes(
+          groups,
+          (this.#arena.starts[this.count] ?? 0) + addedPayload,
+          tight,
+        ) +
         transGrowth
       );
     }
@@ -2459,7 +2473,11 @@ class ByteKeys implements KeyColumn {
     return (
       arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
       arrayGrowth(this.#hashes.length, groups, 4, true) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key))
+      this.#arena.growthBytes(
+        groups,
+        (this.#arena.starts[this.count] ?? 0) + payloadBytes(key, selection),
+        tight,
+      )
     );
   }
 
@@ -3377,14 +3395,14 @@ class EncodedKeys implements KeyColumn {
     }
   }
 
-  growthBytes(key: Vector, rows: number): number {
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight = false): number {
     const groups = this.count + rows,
-      payload = payloadBytes(key),
+      payload = payloadBytes(key, selection),
       encoded = 64 * (payload + rows * 16);
     return (
       this.#slots.growthBytes(groups) +
       this.#idColumns.growthBytes(groups) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + encoded) +
+      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + encoded, tight) +
       this.#values.growthBytes(groups, payload) +
       arrayGrowth(this.#batch.writer.bytes.length, encoded, 1, true) +
       arrayGrowth(this.#batch.offsets.length, rows + 1, 4, true)
@@ -5484,13 +5502,18 @@ export class GroupTable {
   }
 
   /** Includes all new buffers and within-batch geometric resize overlap. */
-  growthBytes(keys: readonly Vector[], rows: number, selection?: Selection | null): number {
+  growthBytes(
+    keys: readonly Vector[],
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
     let bytes = 4096 + (this.#tuple?.growthBytes(rows) ?? 0);
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c],
         key = keys[c];
       if (!column || !key) throw new RangeError("Missing growth key");
-      bytes += column.growthBytes(key, rows, selection);
+      bytes += column.growthBytes(key, rows, selection, tight);
     }
     return bytes;
   }

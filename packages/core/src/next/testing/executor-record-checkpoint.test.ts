@@ -15,6 +15,7 @@ import { texts } from "../exec/kernels/test-support.js";
 import { PageWriter, SpillFiles } from "../exec/spill-pages.js";
 import { Charge, Pool, SpillIo } from "../exec/spill-pool.js";
 import { RecordCheckpoint } from "../exec/record-checkpoint.js";
+import { CHUNK_REFS } from "../exec/agg/hash-tape.js";
 
 it.each(seedsFor("next-binary-record-checkpoint", [0xb4d1, 0xb4d2]))(
   "restores parent records after releasing every old native buffer (seed %i)",
@@ -156,7 +157,8 @@ it.each(seedsFor("next-binary-record-checkpoint", [0xb4d1, 0xb4d2]))(
               });
               expect(at).toBe(rows);
               expect(checkpoint.tape.pages).toHaveLength(0);
-              expect(checkpoint.tape.retainedPageRefs).toBe(1);
+              // One chunk of references and the last directory record, whatever the row count.
+              expect(checkpoint.tape.retainedPageRefs).toBeLessThanOrEqual(CHUNK_REFS + 1);
               reach.reach("float bits");
               reach.reach("wide counts");
               reach.reach("rows");

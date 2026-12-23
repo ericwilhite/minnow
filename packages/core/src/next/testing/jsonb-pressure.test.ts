@@ -6,7 +6,7 @@ import { createReach, JSONB_PRESSURE_REACH } from "../../testing/reach.js";
 import { PGlite } from "@electric-sql/pglite";
 import { Governor, type Grant } from "../memory/governor.js";
 import type { Execution } from "../exec/executor.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let pg: PGlite;
 beforeAll(async () => {
@@ -39,7 +39,7 @@ it.each(seedsFor("next-jsonb-pressure", [0xb686, 0xb687]))(
           reach.beginHistory();
           // Every native history still owns a fresh core and governor. The PG authority
           // runs only read-only SELECTs, so it needs no database reset or repeated WASM boot.
-          const core = await new StorageCore().open();
+          const core = await spooledCore().open();
           const governor = new Governor(32 << 20),
             native = governor.admitGroup.bind(governor);
           const reached = deferred();

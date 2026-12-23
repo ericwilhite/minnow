@@ -530,6 +530,16 @@ function decodeViews(
   return { rows, columns };
 }
 
+/**
+ * One file for runs written together, such as the partitions of one pass. Sixteen files with a
+ * write buffer each would hold 4 MiB of the operator's memory, and without buffers every page is
+ * its own scratch write with its own extent. The runs' pages join one buffer instead. The space
+ * returns when the last run that wrote to the file is released; a later append opens another.
+ */
+export class SharedSpillFile {
+  file: SpillFile | null = null;
+}
+
 /** One side (build or probe) of one partition: its pages on spill. */
 export class SpilledRun {
   /** Optional bounded-directory sink. Ordinary sort/join runs retain their existing page list. */
@@ -545,7 +555,11 @@ export class SpilledRun {
   rows = 0;
   bytes = 0;
   file: SpillFile | null = null;
-  constructor(readonly rowIndexCharge: ByteCharge | null = null) {
+  constructor(
+    readonly rowIndexCharge: ByteCharge | null = null,
+    /** The file this run shares with others; null for a file of its own. */
+    readonly shared: SharedSpillFile | null = null,
+  ) {
     this.#rowIndex =
       rowIndexCharge === null
         ? null
@@ -592,7 +606,8 @@ export class SpillClosedError extends Error {
 }
 
 /**
- * Lazily created spill files for a partitioned operator: one file per run, closed together.
+ * Lazily created spill files for a partitioned operator: one file per run, or per
+ * `SharedSpillFile`, closed together.
  *
  * Every operation that can still close a file (a creation that resolves after the close began,
  * a `release`, `closeAll` itself) is tracked; appends and reads retain their borrowed pages through settlement; `closed` settles only when all of them
@@ -608,6 +623,8 @@ export class SpillFiles {
   readonly #appends = new Set<Promise<void>>();
   readonly #reads = new Set<Promise<void>>();
   readonly #borrows = new WeakMap<SpillFile, Set<Promise<void>>>();
+  /** Runs that hold each shared file. */
+  readonly #holders = new Map<SpillFile, number>();
   readonly #failures: unknown[] = [];
   /** Each file's one close operation: a failed file contributes one failure, however many paths close it. */
   readonly #closes = new WeakMap<SpillFile, Promise<void>>();
@@ -711,6 +728,11 @@ export class SpillFiles {
     let borrowed: Set<Promise<void>> | undefined;
     try {
       if (this.#closing) throw new SpillClosedError();
+      const shared = run.shared;
+      if (run.file === null && shared?.file != null) {
+        run.file = shared.file;
+        this.#holders.set(run.file, (this.#holders.get(run.file) ?? 0) + 1);
+      }
       if (run.file === null) {
         // The creation and, if the close began meanwhile, the late file's close are one tracked
         // operation, so `closed` waits for that close and sees its failure.
@@ -728,6 +750,10 @@ export class SpillFiles {
         }
         run.file = file;
         this.#open.add(file);
+        if (shared !== null) {
+          shared.file = file;
+          this.#holders.set(file, 1);
+        }
       }
       borrowed = this.#borrows.get(run.file) ?? new Set<Promise<void>>();
       this.#borrows.set(run.file, borrowed);
@@ -746,13 +772,51 @@ export class SpillFiles {
     }
   }
 
-  /** Closes a run's file (its pages are gone); the close is tracked until it settles. */
+  /** The run (or every run of a shared file) is written: the file gives back its write buffer. */
+  async seal(run: SpilledRun | SharedSpillFile): Promise<void> {
+    const file = run.file;
+    if (file?.seal === undefined) return;
+    const release = this.beginRead(file);
+    try {
+      await file.seal();
+    } finally {
+      release();
+    }
+    if (this.isClosed) throw new SpillClosedError();
+  }
+
+  /** Seals every open file: none keeps a buffer charged to the budget. */
+  async sealAll(): Promise<void> {
+    for (const file of [...this.#open]) {
+      if (file.seal === undefined || this.#closes.has(file)) continue;
+      const release = this.beginRead(file);
+      try {
+        await file.seal();
+      } finally {
+        release();
+      }
+    }
+  }
+
+  /**
+   * Closes a run's file (its pages are gone), or leaves a shared one to the runs that still hold
+   * it. The close is tracked until it settles.
+   */
   async release(run: SpilledRun): Promise<void> {
     const file = run.file;
     run.file = null;
     run.pages.length = 0;
     run.closeRowIndex();
     if (file === null) return;
+    if (run.shared !== null) {
+      const others = (this.#holders.get(file) ?? 1) - 1;
+      if (others > 0) {
+        this.#holders.set(file, others);
+        return;
+      }
+      this.#holders.delete(file);
+      if (run.shared.file === file) run.shared.file = null;
+    }
     this.#open.delete(file);
     await this.#close(file);
   }

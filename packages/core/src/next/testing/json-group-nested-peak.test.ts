@@ -23,6 +23,7 @@ afterAll(async () => {
   await pg.close();
 });
 // Finite historical controls retain their original seeds, 18runs and all12examples.
+// They freeze the spooled plan's own peaks: a direct plan may use more of a cap that has room.
 // The independent campaign below explores widths, key counts, nesting and NULL layouts.
 it.each(seedsFor("next-json-group-nested-peak", [0xb746, 0xb747]))(
   "keeps frozen fitting nested-key peaks at or below main (seed %i)",
@@ -36,7 +37,7 @@ it.each(seedsFor("next-json-group-nested-peak", [0xb746, 0xb747]))(
           reach.beginHistory();
           const sql = nestedPeakSql(data);
           const expected = (await pg.query<{ j: string }>(sql)).rows.map((row) => row.j).sort();
-          const history = await campaign.history(16 << 20);
+          const history = await campaign.history(16 << 20, true);
           try {
             const prepare = history.core.executor.prepare.bind(history.core.executor);
             history.core.executor.prepare = (plan) => history.wrap(prepare(plan));

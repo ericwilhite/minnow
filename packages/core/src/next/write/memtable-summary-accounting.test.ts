@@ -2,7 +2,8 @@
  * Sizing summaries are charged before they exist (write/memtable.ts: "every array is charged
  * before it is allocated"). Law: a memtable that has no row allocates nothing for summaries, even
  * when its charge refuses everything; with its first row every summary byte is inside
- * `memtable.bytes`; publication's `release` returns them, leaving nothing charged. Measured by
+ * `memtable.bytes`; they outlive the rows at publication, whose readers still size by them, and go
+ * with the key deltas (`dropDeltas`), leaving nothing charged. Measured by
  * counting the bytes of every Int32Array and Float64Array constructed (the summary's types; a
  * chunk's offsets are Int32Arrays too, and those are charged as well).
  */
@@ -51,7 +52,7 @@ it("allocates nothing for summaries before the first row, even with a refusing c
   memtable.releaseAll();
 });
 
-it("charges every summary byte with the first row and returns them at release", () => {
+it("charges every summary byte with the first row and returns them with the key deltas", () => {
   let charged = 0;
   const charge = {
     allocate: (n: number) => {
@@ -78,8 +79,13 @@ it("charges every summary byte with the first row and returns them at release", 
   expect(memtable.valueSummary(2, 0)).toEqual({ max: 2, sum: 3 });
   expect(memtable.bytes).toBeGreaterThanOrEqual(summaryBytes);
   memtable.release();
-  expect(memtable.valueSummary(1, 0), "released rows have no summary").toBeNull();
-  expect(memtable.bytes, "nothing stays charged after release").toBe(0);
+  // Readers older than the publication size the same positions without reading their pages.
+  expect(memtable.valueSummary(1, 0)).toEqual({ max: 1, sum: 1 });
+  expect(memtable.valueSummary(2, 0)).toEqual({ max: 2, sum: 3 });
+  expect(memtable.bytes, "only the summaries stay charged").toBe(summaryBytes);
+  memtable.dropDeltas();
+  expect(memtable.valueSummary(1, 0), "no reader is left to size").toBeNull();
+  expect(memtable.bytes, "nothing stays charged").toBe(0);
   expect(charged).toBe(0);
   memtable.releaseAll();
 });

@@ -78,6 +78,12 @@ export interface SpillFile {
   /** Reads and verifies the page into a caller-owned, caller-charged `target` of `ref.length`
    * bytes. The caller may mutate or detach the target after the read settles. */
   readInto(ref: SpillPageRef, target: Uint8Array): Promise<void>;
+  /**
+   * The writer is done: writes what is batched and returns the batch buffer to the budget. A file
+   * kept for reading otherwise holds up to 256 KiB of its operator's memory. A later append
+   * still works, unbatched. Absent where a file has no buffer.
+   */
+  seal?(): Promise<void>;
   /** Frees the file's extents for reuse. Idempotent. */
   close(): Promise<void>;
 }
@@ -101,5 +107,8 @@ export class SpillCorruptionError extends MinnowError {
 
 /** Defined once in next/storage-errors.ts (re-exported via storage/contract.ts to satisfy layer rules). */
 export { SpillQuotaError } from "../storage/contract.js";
+
+/** What a file's write batch holds when its budget has the room (see "Files and pages"). */
+export const SPILL_BATCH_BYTES = 256 * 1024;
 
 export const SPILL_PAGE_MAGIC = 0x50534e4d; // "MNSP"

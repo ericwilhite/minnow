@@ -562,6 +562,9 @@ export class ColumnarSortOperator implements Operator {
       // Even immediately-ready replay is part of the shared worker task.
       const pause = this.#run(this.#pause());
       if (isPromise(pause)) await pause;
+      // The rows are in the external sort now: their memory is what its next run is built in.
+      // Kept to the end, it left the sort no room, and every arriving batch became a run.
+      this.#store.dropChunk(k);
     }
     this.#store.close();
     this.#dropDictionaries();

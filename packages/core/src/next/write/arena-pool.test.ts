@@ -97,12 +97,13 @@ it.each([
       const input = defs.map(() => texts(["3".repeat(4096)]));
       first.append(input, null, 0, 1);
       first.release();
-      expect(first.bytes).toBe(0);
+      // Its values' sizes stay readable until `releaseAll` (memtable-summary-accounting.test.ts).
+      expect(first.bytes).toBe(20 * columns);
       expect(pool.bytes).toBe(expected);
-      expect(charged).toBe(pool.bytes + ArenaPool.overhead);
+      expect(charged).toBe(pool.bytes + first.bytes + ArenaPool.overhead);
       next.append(input, null, 0, 1);
       expect(pool.bytes).toBe(0);
-      expect(charged).toBe(next.bytes + ArenaPool.overhead);
+      expect(charged).toBe(first.bytes + next.bytes + ArenaPool.overhead);
     } finally {
       first.releaseAll();
       next.releaseAll();

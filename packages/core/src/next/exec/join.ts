@@ -89,7 +89,7 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  */
 import type { JoinKind, ScalarExpr } from "../ir/ir.js";
 import type { Grant } from "../memory/governor.js";
-import type { SpillService } from "../spill/contract.js";
+import { SPILL_BATCH_BYTES, type SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import {
@@ -127,7 +127,13 @@ import {
   keyStepRows,
   levelHash,
 } from "./join-keys.js";
-import { PageWriter, SpillFiles, SpilledRun, type DecodedPage } from "./spill-pages.js";
+import {
+  PageWriter,
+  SharedSpillFile,
+  SpillFiles,
+  SpilledRun,
+  type DecodedPage,
+} from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { ColumnStore, columnStoreFixedBytes, nullConstant } from "./column-store.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
@@ -925,6 +931,14 @@ class Shared {
     this.io.reset(store);
   }
 
+  /** Bytes of the output buffers that the next output batch creates and the stores then keep. */
+  uncreatedOutputBytes(): number {
+    let bytes = 0;
+    for (const store of [this.probeOut, this.buildOut, this.buildPart])
+      if (store.chunkCount === 0) bytes += store.fixedBytes(1);
+    return bytes;
+  }
+
   readPage(run: SpilledRun, index: number): Promise<{ bytes: Uint8Array; charged: number }> {
     return this.io.readPage(run, index);
   }
@@ -999,6 +1013,9 @@ const setBit = (bits: Uint32Array, i: number) => {
 
 interface Partitions {
   readonly fanout: number;
+  /** The files the partitions of each side share. */
+  readonly buildFile: SharedSpillFile;
+  readonly probeFile: SharedSpillFile;
   readonly build: SpilledRun[];
   readonly probe: SpilledRun[];
   readonly buildStaging: Array<ColumnStore | null>;
@@ -1042,6 +1059,8 @@ class Level {
   csrPending = false;
   /** Candidates the pre-filtered linked walk has scanned on this level while `csrPending`. */
   csrScanned = 0;
+  /** What the build rows held when they stopped fitting. */
+  #fittedBytes = 0;
   #csrJob: SlicedJob<void> | null = null;
   #csrBytes = 0;
   /** Optional low-cardinality text dictionaries for `shared.gatherColumns` (indexed by gather pos). */
@@ -1071,14 +1090,13 @@ class Level {
     /** What its store and table are charged to (the pool for a chunk of chunk mode). */
     readonly charge: ByteCharge = shared.charge,
   ) {
-    const storeOpts: { skipped?: ReadonlySet<number>; varlenBytes?: number } | undefined =
-      shared.droppedBuild.size > 0 || (level === 0 && shared.allBuildVarlenCaptured)
-        ? {
-            ...(shared.droppedBuild.size > 0 ? { skipped: shared.droppedBuild } : {}),
-            ...(level === 0 && shared.allBuildVarlenCaptured ? { varlenBytes: 64 } : {}),
-          }
-        : undefined;
-    this.store = new ColumnStore(shared.buildTypes, charge, storeOpts);
+    const captured = level === 0 && shared.allBuildVarlenCaptured;
+    this.store = new ColumnStore(shared.buildTypes, charge, {
+      // Captured text is appended as empty slots, so its width says nothing about the store.
+      fitWidth: !captured,
+      ...(shared.droppedBuild.size > 0 ? { skipped: shared.droppedBuild } : {}),
+      ...(captured ? { varlenBytes: 64 } : {}),
+    });
     this.#tableCharge = charge;
     if (level === 0 && shared.dictCaptureCols.size > 0) {
       const n = shared.gatherColumns.length;
@@ -1278,16 +1296,21 @@ class Level {
   async #overflow(): Promise<void> {
     const shared = this.shared;
     const fanout = this.partitionable && shared.kind !== "mark" ? FANOUT : 1;
+    const buildFile = new SharedSpillFile();
+    const probeFile = new SharedSpillFile();
     this.parts = {
       fanout,
-      build: Array.from({ length: fanout }, () => new SpilledRun()),
-      probe: Array.from({ length: fanout }, () => new SpilledRun()),
+      buildFile,
+      probeFile,
+      build: Array.from({ length: fanout }, () => new SpilledRun(null, buildFile)),
+      probe: Array.from({ length: fanout }, () => new SpilledRun(null, probeFile)),
       buildStaging: new Array<ColumnStore | null>(fanout).fill(null),
       probeStaging: new Array<ColumnStore | null>(fanout).fill(null),
       resident: new Array<boolean>(fanout).fill(false),
     };
     // Spill the resident rows chunk by chunk from the end, freeing each chunk as it goes.
     const store = this.store;
+    this.#fittedBytes = store.retainedBytes;
     for (let k = store.chunkCount - 1; k >= 0; k--) {
       const vectors = store.types.map((_, c) => this.chunkVector(c, k));
       const count = vectors[0]?.length ?? 0;
@@ -1499,6 +1522,8 @@ class Level {
       staging.close();
       list[p] = null;
     }
+    // The side is written: its buffer's memory goes to the table or the replay.
+    await this.shared.files.seal(side === "build" ? parts.buildFile : parts.probeFile);
   }
 
   /** Ends the build: builds the table (spilling if refused), reloads partitions that fit. */
@@ -1993,7 +2018,41 @@ class Level {
     const parts = this.parts;
     if (parts === null) return;
     await this.flushStaging("build");
-    // Hybrid: read partitions back while they fit, then build one table over them.
+    const release = this.#reserveProbeRoom(parts);
+    try {
+      await this.#buildResident(parts);
+    } finally {
+      release();
+    }
+    for (let p = 0; p < parts.fanout; p++) {
+      const run = parts.build[p];
+      if (parts.resident[p] === true && run !== undefined) {
+        const rows = run.rows;
+        await this.shared.files.release(run);
+        run.rows = rows;
+      }
+    }
+  }
+
+  /**
+   * Holds what the probe will need to spill in full pages: a staging page for each partition and
+   * the file's write buffer. A table that took all the memory would leave each probe batch to
+   * write a small page to every partition. At most a quarter of the room the build rows had.
+   */
+  #reserveProbeRoom(parts: Partitions): () => void {
+    const shared = this.shared;
+    const wanted =
+      parts.fanout * (stagingBytes(shared.spec.probeTypes) + STAGING_TARGET_BYTES) +
+      SPILL_BATCH_BYTES;
+    const bytes = Math.min(wanted, this.#fittedBytes >> 2);
+    if (parts.fanout === 1 || !shared.charge.allocate(bytes)) return () => undefined;
+    return () => {
+      shared.charge.free(bytes);
+    };
+  }
+
+  /** Hybrid: reads partitions back while they fit, then builds one table over them. */
+  async #buildResident(parts: Partitions): Promise<void> {
     const store = this.store;
     store.truncate(0);
     if (parts.fanout > 1)
@@ -2021,14 +2080,6 @@ class Level {
       }
       parts.resident[last] = false;
       store.truncate(store.rows - (parts.build[last]?.rows ?? 0));
-    }
-    for (let p = 0; p < parts.fanout; p++) {
-      const run = parts.build[p];
-      if (parts.resident[p] === true && run !== undefined) {
-        const rows = run.rows;
-        await this.shared.files.release(run);
-        run.rows = rows;
-      }
     }
   }
 
@@ -2087,8 +2138,9 @@ async function extractAll(
     return isPromise(done) ? await done : done;
   };
   if ((await extract()) === count) return;
-  // The batch's keys are one bounded step (≤ 2,048 keys): room for what the encoder asked.
-  await shared.need(2 * scratch.requiredBytes);
+  // The batch's keys are one bounded step (≤ 2,048 keys): room for all of them at once. The last
+  // size refused is only that of the rows it had halved down to.
+  await shared.need(Math.max(2 * scratch.requiredBytes, scratch.batchBytes));
   if ((await extract()) !== count) throw new RangeError("Join keys could not be encoded");
 }
 
@@ -10163,8 +10215,11 @@ export class HashJoin {
         const keep = Math.max(probePage, keyPage) + probePage + outputReserve;
         // For a single-row chunk (`borrowBuild`), an oversized (> 64 KiB) 1-row probe page is also
         // borrowed (`borrowProbe`), so replay needs only `probeStep` without multi-row output growth.
+        // The output stores keep the fixed buffers their first batch creates, so a step pinned
+        // across the replay owns those as well.
         const singleRowReplay =
-          probePage > STAGING_TARGET_BYTES ? probeStep : Math.max(probeStep, keep);
+          (probePage > STAGING_TARGET_BYTES ? probeStep : Math.max(probeStep, keep)) +
+          shared.uncreatedOutputBytes();
         // Only a reserved single-row load may use replay headroom temporarily.
         let loadingFirst = false;
         const chunkCharge: ByteCharge = {

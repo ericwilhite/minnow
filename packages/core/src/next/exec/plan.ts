@@ -50,6 +50,14 @@ import {
   projectedInputBytes,
   sourceValueBytes,
 } from "./input-size-plan.js";
+import {
+  chooseExpansion,
+  expansionDeliveredBytes,
+  expansionMinimumBytes,
+  expansionProgressBytes,
+  expansionStepBytes,
+  expansionSites,
+} from "./expansion.js";
 import { KeyLayout } from "./join-keys.js";
 import { byteArrayGroupKey } from "./agg/json-array-key.js";
 import {
@@ -94,6 +102,7 @@ import { UnionAllOperator, unionAllMinimumBytes, type UnionAllCheckpoint } from 
 import {
   readValue,
   boundSource,
+  boundSpan,
   trackSizing,
   type ReadSource,
   type ReadBound,
@@ -329,7 +338,8 @@ type Recipe = (
   stops: readonly Stop[],
   rowsNeeded?: () => number,
 ) => MaybePromise<void>;
-type Setup<T> = (context: CompileContext, grant: Grant) => T;
+/** `retire` closes the operator's buffers and grant before its pipeline ends. */
+type Setup<T> = (context: CompileContext, grant: Grant, retire: () => void) => T;
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
 const DISCARD: Operator = {
   push: (_batch, transfer) => {
@@ -623,6 +633,7 @@ function instantiate<T>(
               recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
             },
             grant,
+            () => void resources.close(),
           );
           return use(value);
         },
@@ -1197,6 +1208,17 @@ export interface CompileOptions {
   readonly windowInputDeduplication?: boolean;
   /** Parent control for literal-amount gather benchmarks. */
   readonly windowScalarArguments?: boolean;
+  /**
+   * How expanding expressions run (exec/expansion.ts). Unset: chosen for each execution.
+   * `direct` and `spooled` compile only that plan.
+   */
+  readonly expansion?: "direct" | "spooled";
+}
+interface RecipeOptions extends CompileOptions {
+  /** The controls as given: each init plan chooses for itself. */
+  readonly controls: CompileOptions;
+  /** A direct plan's other plan, for an execution whose cap cannot hold the direct one. */
+  readonly spooled?: Program;
 }
 // Page capability is selected at the aggregate recipe, then propagated only
 // through its proved direct-column projections. No ordinary scan/project
@@ -1245,13 +1267,33 @@ function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boole
 }
 
 export function compilePlan(plan: PhysicalPlan, options: CompileOptions = {}): Program {
-  return compileRecipe(plan, options, false);
+  return compileExpansion(plan, options, false);
 }
 /** Private native body/root producer: retain the complete MODIFY descriptor for source
  * admission, but construct no writer, rules, RETURNING or statement-end continuation. */
 export function compileModificationInput(plan: PhysicalPlan): Program {
   if (plan.root.op !== "modify") throw new TypeError("Expected complete modification input");
-  return compileRecipe(plan, {}, true);
+  return compileExpansion(plan, {}, true);
+}
+/** Expanding expressions keep two plans; each execution picks one from its values' widths. */
+function compileExpansion(
+  plan: PhysicalPlan,
+  options: CompileOptions,
+  inputOnly: boolean,
+): Program {
+  const sites = options.expansion !== undefined || plan.volatile ? [] : expansionSites(plan.root);
+  const recipe = { ...options, controls: options };
+  if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
+  // Compiled first: it serves every width, so what it refuses is refused at prepare.
+  const spooled = compileRecipe(plan, { ...recipe, expansion: "spooled" }, inputOnly);
+  try {
+    const direct = compileRecipe(plan, { ...recipe, expansion: "direct", spooled }, inputOnly);
+    return chooseExpansion(plan, sites, direct, spooled);
+  } catch (error) {
+    // Some kernels exist only as a resumable phase.
+    if (error instanceof UnsupportedPlanError) return spooled;
+    throw error;
+  }
 }
 interface FastConstantPlan {
   readonly batch: Batch;
@@ -1305,7 +1347,9 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
   return { batch: { length: 1, columns: vectors, selection: null }, resultBytes };
 }
 
-function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: boolean): Program {
+function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
+  // Volatile plans always run the ordinary batch operators.
+  const direct = plan.volatile || options.expansion === "direct";
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
   const fastPoint = inputOnly ? null : compileFastPoint(plan);
@@ -1378,7 +1422,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       slot: entry.slot,
       originalRoot: entry.plan,
       plan: subPlan,
-      program: compilePlan(subPlan, options),
+      program: compilePlan(subPlan, options.controls),
       referencedSlots,
     };
   });
@@ -1618,7 +1662,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const hybridDescendants = new Set<number>();
   const findPhases = (rel: Rel): { readonly json: boolean; readonly hybrid: boolean } => {
     let json =
-      (!plan.volatile &&
+      (!direct &&
         ((rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
           (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
@@ -2670,8 +2714,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             input,
             kernelBytes * 2 + arrayCache + target + BATCH_ROWS * 16,
             BATCH_ROWS,
-            (context, grant) => ({ context, grant }),
-            ({ context, grant }) =>
+            (context, grant, retire) => ({ context, grant, retire }),
+            ({ context, grant, retire }) =>
               then(runtime.table(rel.tableId, grant), (table) => {
                 const terminalFull =
                   terminal &&
@@ -2691,16 +2735,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const countedSink = count(runtime, rel, outputSink);
                 const pageConsumer =
                   pageScan && !fts.enabled && !books ? countedSink.pageConsumer : undefined;
-                const oneRow = runtime.sourceBatchRows(rel.id) !== undefined;
-                const demand = oneRow
-                  ? () => Math.min(rowsNeeded?.() ?? BATCH_ROWS, 1)
-                  : rowsNeeded;
                 const scanDemand = pageConsumer
                   ? () => {
                       for (const stop of stops) if (stop()) return 0;
-                      return demand?.() ?? BATCH_ROWS;
+                      return rowsNeeded?.() ?? BATCH_ROWS;
                     }
-                  : demand;
+                  : rowsNeeded;
                 const scan = new Scan({
                   table,
                   pages: runtime.readPages(runtime.view.pages),
@@ -2782,8 +2822,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         borrowOutputOnRefusal: true,
                       }),
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),
+                  singleRows: runtime.sourceBatchRows(rel.id) !== undefined,
+                  intervalRows: runtime.sourceSpanRows(rel.id) ?? BATCH_ROWS,
                 });
-                return fts.scan(runtime, rel, scan, countedSink, stops);
+                return fts.scan(runtime, rel, scan, countedSink, stops, retire);
               }),
           );
         };
@@ -2867,7 +2909,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const hasJsonExpr =
           rel.op !== "limit" &&
           (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
-        if (hasJsonExpr && !plan.volatile) {
+        if (hasJsonExpr && !direct) {
           const paramSlots = new Set<number>();
           if (
             rel.op === "project"
@@ -2944,7 +2986,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       nativeTextOutput,
                       ...(deliveryCopies === undefined ? {} : { deliveryCopies }),
                       grant,
-                      allocateResult: (bytes) => runtime.allocateResultOwned(bytes),
+                      allocateResult: (bytes: number) => runtime.allocateResultOwned(bytes),
                       spill: runtime.request.spill,
                       queryId: runtime.request.queryId,
                       capacity,
@@ -3081,7 +3123,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   available: () => runtime.projectionAvailable(grant),
                   ...(rowHost !== null ? { host: rowHost } : {}),
                   releaseIdle: () => {
-                    const effectiveMinimum = Math.max(4096, minimum + fts.extra(runtime, rel.id));
+                    const effectiveMinimum = Math.max(
+                      4096,
+                      minimum + fts.extra(runtime, rel.id) + expansionStepBytes(runtime, rel.id),
+                    );
                     const idle =
                       grant.held - Math.max(effectiveMinimum, grant.allocated) - grant.loaned;
                     if (idle > 0) grant.release(idle);
@@ -3146,9 +3191,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (operator) => operator.abort(undefined),
         );
         const exprCache = arrayQuantifiedCacheSpec(exprs);
+        const least = Math.max(4096, minimum + exprCache.literalBytes);
         fixed(
           rel,
-          Math.max(4096, minimum + exprCache.literalBytes),
+          hasJsonExpr ? (_cap, runtime) => least + expansionStepBytes(runtime, rel.id) : least,
           rel.id,
           0,
           arrayCacheParamExtra(exprCache),
@@ -3188,7 +3234,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             input,
             minimum +
               arrayQuantifiedCacheBytes(exprCache, runtime.params) +
-              fts.extra(runtime, rel.id),
+              fts.extra(runtime, rel.id) +
+              expansionStepBytes(runtime, rel.id),
             BATCH_ROWS,
             (context, grant) =>
               rel.op === "limit"
@@ -5250,7 +5297,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           !jsonGroups.some((p) => p.rel.id === id))
       )
         return 0;
-      let fallback = Math.max(largest, jsonConstants);
+      // An unresolved width is a source's value, a literal's, or an expression's output.
+      let fallback = Math.max(largest, jsonConstants, expansionDeliveredBytes(runtime));
       for (const bound of bounds.values()) fallback = Math.max(fallback, bound.progress / 4);
       const sizes = {
         parameter: (slot: number) => slots[slot] ?? largest,
@@ -5975,7 +6023,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   io = Math.max(io, bound.io);
                   progress = Math.max(progress, bound.progress);
                 }
-              runtime.readMinimum(io, progress, Math.max(cut.phase.progressBytes, parentProgress));
+              runtime.readMinimum(
+                io,
+                progress,
+                Math.max(
+                  cut.phase.progressBytes,
+                  parentProgress,
+                  expansionProgressBytes(runtime, progress),
+                ),
+              );
               if (jsonPlanners.size > 0) {
                 const frontier = jsonFrontier.get(runtime) !== null;
                 const suppressResult = frontier && !hasUnionLimit;
@@ -6058,13 +6114,26 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           }
         })();
       });
+    /** The most admission can grant this statement now: the cap less lifetime holdings. */
+    const servableCap = (): number =>
+      Math.min(
+        runtime.sizingBytes,
+        runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
+      );
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
+      runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
+      if (options.spooled !== undefined && expansionMinimumBytes(runtime, entries) > servableCap())
+        return options.spooled(runtime, sink);
       if (!hasJson) return execute();
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
-      runtime.readMinimum(0, hasInputSizedJson ? 4 * jsonConstants * jsonProgressColumns : 0);
+      runtime.readMinimum(
+        0,
+        hasInputSizedJson ? 4 * jsonConstants * jsonProgressColumns : 0,
+        expansionProgressBytes(runtime, 0),
+      );
       jsonWidths.set(runtime, width);
       if (hasInputSizedJson && activeJsonParamSlots.size > 0)
         runtime.jsonDocumentSizing(
@@ -6148,7 +6217,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         try {
           for (const source of sources) {
             const lookup = lookupSizing.get(source.id);
-            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
+            const sizeInterval = (
+              spanRows: number,
+              found?: WindowSegments,
+              selectedArrayLookup = false,
+            ) =>
               sizeBound(
                 runtime.sourceView(),
                 {
@@ -6162,6 +6235,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ? { retain: false }
                     : {}),
                   rows: demand.get(source.id) ?? null,
+                  ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
                   ...selection(found),
                 },
                 runtime.governor,
@@ -6178,6 +6252,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   sources,
                 ),
               );
+            // A table scan of wide rows reads fewer of them at once, so its pages leave the
+            // statement's other operators their memory. An export's whole windows come first.
+            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
+              scanRecipes.has(source.id) && !(windows && source.windowBytes > 0)
+                ? boundSpan(runtime.sizingBytes / 16, (span) => sizeInterval(span, found))
+                : sizeInterval(BATCH_ROWS, found, selectedArrayLookup);
             // A lookup's keys name its segments. The list and the sizing that follows are
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
@@ -6457,6 +6537,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           hasInputSizedJson
             ? Math.max(progress, 4 * jsonConstants) * jsonProgressColumns
             : progress,
+          expansionProgressBytes(runtime, progress),
         );
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.
@@ -6582,18 +6663,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // The optional recipe must fit what admission can ever grant this statement
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.
-      if (
-        fallback !== null &&
-        aggregatePlanners.size === 0 &&
-        runtime.minimumBytes(entries) >
-          Math.min(
-            runtime.sizingBytes,
-            runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
-          )
-      ) {
+      const smaller = options.spooled ?? (aggregatePlanners.size === 0 ? fallback : null);
+      const least =
+        options.spooled === undefined
+          ? runtime.minimumBytes(entries)
+          : expansionMinimumBytes(runtime, entries);
+      if (smaller !== null && least > servableCap()) {
         runtime.sourceBounds(new Map());
         runtime.readMinimum(0, 0);
-        return yield* readValue(fallback(runtime, sink));
+        return yield* readValue(smaller(runtime, sink));
       }
       return yield* readValue(execute());
     };

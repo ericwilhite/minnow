@@ -9,7 +9,7 @@ import {
   WRITE_RECOVERY_HOLDINGS_REACH,
 } from "../../testing/reach.js";
 import { openOwner } from "../owner/native-boot.js";
-import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { SCRATCH_CONTROL_BYTES, SCRATCH_OWNER_BYTES } from "../spill/scratch-ranges.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { WriteCredits } from "../write/credits.js";
@@ -54,10 +54,10 @@ it("binds the storage floor and the owner's scratch control into write growth", 
     memoryLimitBytes: 64 << 20,
   });
   try {
-    expect(owners.map((source) => source())).toEqual([SCRATCH_CONTROL_BYTES]);
+    expect(owners.map((source) => source())).toEqual([SCRATCH_OWNER_BYTES]);
     const total = holdings.at(-1)?.() ?? 0;
     // Fixed slabs, the space's retained storage and the registered scratch control.
-    expect(total).toBeGreaterThan(FIXED_CACHE_BYTES + SCRATCH_CONTROL_BYTES);
+    expect(total).toBeGreaterThan(FIXED_CACHE_BYTES + SCRATCH_OWNER_BYTES);
   } finally {
     await owner.close();
   }

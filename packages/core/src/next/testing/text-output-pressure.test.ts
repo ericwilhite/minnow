@@ -7,7 +7,7 @@ import { createReach, TEXT_OUTPUT_PRESSURE_REACH } from "../../testing/reach.js"
 import { Governor } from "../memory/governor.js";
 import { QueryRuntime } from "../exec/run.js";
 import { arrayHeader } from "../exec/array-data.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { outputVector } from "./text-output-cases.test.fixture.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked with supplied receiver
@@ -17,7 +17,7 @@ const restore = QueryRuntime.prototype.restorePhase;
 const ARRAY = { kind: "array", element: { kind: "text" } } as const;
 for (const seed of seedsFor("text-output-pressure", [47069, 47070]))
   it(`funds full native TEXT and retires phases seed${String(seed)}`, async () => {
-    const core = await new StorageCore().open(),
+    const core = await spooledCore().open(),
       pg = new PGlite(),
       reach = createReach("text output pressure", TEXT_OUTPUT_PRESSURE_REACH);
     let history = 0;

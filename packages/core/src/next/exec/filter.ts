@@ -656,15 +656,15 @@ export class ProjectOperator implements Operator {
     try {
       arena.borrowVarlen = true;
       arena.exactVarlenGrowth = true;
+      // The whole batch was refused. Each part takes the size the one before it fitted.
+      let most = Math.max(1, Math.floor(n / 2));
       for (let start = 0; start < n;) {
         this.#check();
         let count = n - start;
         if (step) {
           while (count > 1 && step(batch, start, count) > progress.available())
             count = Math.max(1, Math.floor(count / 2));
-        } else if (count > 1) {
-          count = Math.max(1, Math.floor(count / 2));
-        }
+        } else count = Math.min(count, most);
         const guard = progress.grow ? retryGuard("projection expression") : null;
         let need = 0;
         let part: Batch;
@@ -738,6 +738,7 @@ export class ProjectOperator implements Operator {
           progress.releaseIdle?.();
         }
         start += count;
+        most = count;
         if (!preciseDone && this.#slice.due()) {
           await yieldTask();
           afterYield(this.#slice.clock);

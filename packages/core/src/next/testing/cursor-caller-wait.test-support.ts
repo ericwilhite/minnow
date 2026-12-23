@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, vi } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
@@ -81,6 +81,37 @@ export async function productionOwner(memoryLimitBytes?: number) {
       for (const close of closers) close();
       await owner.close();
     },
+  };
+}
+
+/**
+ * Parks every byte an admission can take, as cursors waiting for their caller would: how much real
+ * cursors hold changes with the engine's sizing. Each step also asks for idle credit and caches
+ * that others give back. Returns the release.
+ */
+export async function parkRest(governor: Governor): Promise<() => void> {
+  const releases: Array<() => void> = [];
+  for (let bytes = 128 * MiB; bytes >= 64 << 10;) {
+    try {
+      const grant = await governor.admit({
+        label: "parked result",
+        minimumBytes: bytes,
+        spillable: false,
+        signal: AbortSignal.timeout(100),
+      });
+      const resume = governor.waitForCaller(() => ({ grants: [grant] }));
+      releases.push(() => {
+        resume();
+        grant.close();
+      });
+    } catch (error) {
+      // Refused, or it waits for something else to finish: ask for less.
+      if (!(error instanceof MemoryAdmissionError || error instanceof DOMException)) throw error;
+      bytes >>= 1;
+    }
+  }
+  return () => {
+    for (const release of releases) release();
   };
 }
 

@@ -51,7 +51,7 @@ export class Pool implements ByteCharge {
   #used = 0;
   #overflow = 0;
   #size: number;
-  readonly #base: number;
+  #base: number;
   #loan: Loan | null = null;
   /** Bytes added to the pool for the current step (from the grant or the loan). */
   #extra = 0;
@@ -90,6 +90,22 @@ export class Pool implements ByteCharge {
   /** Bytes of the pool's own room not in use. */
   get room(): number {
     return this.#size - this.#used;
+  }
+
+  /**
+   * Room left without the current step's extra bytes: what a buffer kept past the step may use,
+   * so the step can still give its loan back.
+   */
+  get lastingRoom(): number {
+    return this.#base - this.#used;
+  }
+
+  /** Adds `bytes` of the grant's room to the pool for the rest of its life, if the grant has them. */
+  grow(bytes: number): boolean {
+    if (!this.charge.allocate(bytes)) return false;
+    this.#size += bytes;
+    this.#base += bytes;
+    return true;
   }
 
   /**
@@ -447,7 +463,11 @@ export class SpillIo {
         this.onFlush === null &&
         staging.appendNeed(vectors, row) > Math.max(staging.targetBytes, 64 * 1024)
       ) {
-        await this.flush(staging, run, header);
+        if (staging.rows > 0) {
+          // It may be the arena's next doubling that is large, not the row: ask again once empty.
+          await this.flush(staging, run, header);
+          continue;
+        }
         // The input's payload is already owned. One loan funds the borrowed-row
         // views and page replacement together; no staging arena is copied first.
         const metadata = staging.types.length * SORT_ROW_VIEW_BYTES;

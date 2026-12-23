@@ -107,8 +107,9 @@ it.each(seedsFor("next-aggregation-handoff-await-cancel", [0xb4e3, 0xb4e4]))(
             const cancelAt = (at: Stage) => {
               if (at !== stage || selected) return;
               selected = true;
+              // Read now: a microtask cancel at the last close runs once its bytes are free.
+              bytesAtCancel = spill.bytesInUse;
               const cancel = () => {
-                bytesAtCancel = spill.bytesInUse;
                 expect(snapshot.released).toBe(false);
                 if (!execution) throw new Error("Cancellation preceded execution creation");
                 execution.cancel(new Error(`cancel at ${at}`));
@@ -188,7 +189,8 @@ it.each(seedsFor("next-aggregation-handoff-await-cancel", [0xb4e3, 0xb4e4]))(
                 close = file.close.bind(file);
               file.append = async (page) => {
                 const ref = await append(page);
-                cancelAt("spool");
+                // A file's first batch stays in memory: cancel once scratch bytes are owned.
+                if (spill.bytesInUse > 0) cancelAt("spool");
                 return ref;
               };
               file.close = () => {

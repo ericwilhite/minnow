@@ -24,6 +24,7 @@ import {
 import type { ByteBudget, CacheMemory } from "../storage/extents.js";
 import { RangeChain, ScratchRanges, SCRATCH_RELEASE_BATCH } from "./scratch-ranges.js";
 import {
+  SPILL_BATCH_BYTES,
   SpillCorruptionError,
   SpillQuotaError,
   type SpillFile,
@@ -31,8 +32,7 @@ import {
   type SpillService,
 } from "./contract.js";
 
-/** The preferred batch buffer a file asks its budget for. */
-export const SPILL_BATCH_BYTES = 256 * 1024;
+export { SPILL_BATCH_BYTES };
 /** Stepped fallback batch sizes when a tight or bounded budget refuses 256 KiB. */
 const SPILL_BATCH_FALLBACKS = [SPILL_BATCH_BYTES, 64 * 1024, 16 * 1024] as const;
 
@@ -81,14 +81,24 @@ export class ScratchSpillService implements SpillService {
 
   constructor(
     scratch: ScratchSpace,
-    options: { readonly budget: ByteBudget; readonly memory?: CacheMemory },
+    options: {
+      readonly budget: ByteBudget;
+      readonly memory?: CacheMemory;
+      /** Allocator pages kept in memory, charged to `budget` (default 0). */
+      readonly metadataPages?: number;
+    },
   ) {
     this.#scratch = scratch;
-    this.#ranges = new ScratchRanges(() => {
-      const metadata = scratch.metadata?.();
-      if (metadata === undefined) throw new TypeError("Scratch allocator needs a metadata backing");
-      return metadata;
-    }, options.budget);
+    this.#ranges = new ScratchRanges(
+      () => {
+        const metadata = scratch.metadata?.();
+        if (metadata === undefined)
+          throw new TypeError("Scratch allocator needs a metadata backing");
+        return metadata;
+      },
+      options.budget,
+      options.metadataPages,
+    );
     this.#pool = Array.from({ length: SCRATCH_RELEASE_BATCH }, () => ({ offset: 0, length: 0 }));
     this.#release = [];
     try {
@@ -458,6 +468,8 @@ class ScratchSpillFile implements SpillFile {
   #batch: Uint8Array | null;
   /** Exact byte charge held on `#budget` for `#batch` (0 when `#batch` is null). */
   #batchBytes = 0;
+  /** The writer said it is done: a later append takes no new batch. */
+  #sealed = false;
   /** Valid bytes currently buffered inside `#batch`. */
   #batchLength = 0;
   /** True while batch 0 stays in RAM without an allocated scratch extent yet. */
@@ -483,15 +495,15 @@ class ScratchSpillFile implements SpillFile {
     this.queryId = queryId;
     this.#budget = budget;
     this.generation = generation;
-    let allocated = 0;
-    for (const candidate of SPILL_BATCH_FALLBACKS) {
-      if (budget.allocate(candidate)) {
-        allocated = candidate;
-        break;
-      }
-    }
-    this.#batchBytes = allocated;
-    this.#batch = allocated > 0 ? new Uint8Array(allocated) : null;
+    this.#batchBytes = this.#reserve(1);
+    this.#batch = this.#batchBytes > 0 ? new Uint8Array(this.#batchBytes) : null;
+  }
+
+  /** Charges the largest batch of at least `least` bytes the budget has room for; else 0. */
+  #reserve(least: number): number {
+    for (const candidate of SPILL_BATCH_FALLBACKS)
+      if (candidate >= least && this.#budget.allocate(candidate)) return candidate;
+    return 0;
   }
 
   get length(): number {
@@ -520,6 +532,22 @@ class ScratchSpillFile implements SpillFile {
   append(page: Uint8Array): Promise<SpillPageRef> {
     return this.#serial(async () => {
       const checksum = xxHash32(page);
+      if (!this.#sealed && page.length > this.#batchBytes) {
+        // The budget refused a batch when the file was made, often because the operator was
+        // full and had only just begun to spill. It may have the room by now.
+        const larger = this.#reserve(page.length);
+        if (larger > 0) {
+          try {
+            await this.#flush();
+          } catch (error) {
+            this.#budget.free(larger);
+            throw error;
+          }
+          this.#dropBatch();
+          this.#batchBytes = larger;
+          this.#batch = new Uint8Array(larger);
+        }
+      }
       const batch = this.#batch;
       if (batch !== null && page.length <= batch.length) {
         if (this.#batchLength + page.length > batch.length) await this.#flush();
@@ -634,9 +662,15 @@ class ScratchSpillFile implements SpillFile {
     this.#batchLength = 0;
     this.#batchDeferred = false;
     this.#batchExtent = null;
-    this.#deferredDiskOffset = 0;
-    this.#deferredSize = 0;
     if (charged > 0) this.#budget.free(charged);
+  }
+
+  seal(): Promise<void> {
+    return this.#serial(async () => {
+      await this.#flush();
+      this.#dropBatch();
+      this.#sealed = true;
+    });
   }
 
   /** Every caller shares one cleanup (review B1-p2b finding 4): all resolve when it is done. */
@@ -649,6 +683,8 @@ class ScratchSpillFile implements SpillFile {
     this.#state = "closed";
     await this.#queue;
     this.#dropBatch();
+    this.#deferredDiskOffset = 0;
+    this.#deferredSize = 0;
     this.#extentBytes = 0;
     this.#length = 0;
     try {

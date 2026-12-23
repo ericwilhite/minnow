@@ -116,6 +116,11 @@ for the semver and stored-format compatibility policy.
 - **Request bursts (`@minnowdb/core`).** More than 256 requests at once now wait in a queue (up to
   4,096) instead of failing with `RangeError`. While a cursor is open, the limit of 256 unfinished
   requests still applies.
+- **Queries that do not fit in memory (`@minnowdb/core`).** `ORDER BY`, `GROUP BY`, `DISTINCT`, joins,
+  and window functions over more data than the memory limit now write to storage in large blocks.
+  Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
+  tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
+  under smaller memory limits than before.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
@@ -173,6 +178,7 @@ for the semver and stored-format compatibility policy.
   `MATCH` and `BM25` for its whole column. That value is skipped.
 - **Storage (`@minnowdb/core`).** Reading a table with many values over 64 KiB no longer fails while
   memory is free. Large sorts no longer crash when they spill to storage under a small memory cap.
+  A join over wide text keys no longer fails with `RangeError` when memory is tight.
   Temporary OPFS failures in Safari and Chrome are retried. `listDatabases()` and `deleteDatabase()`
   check that an IndexedDB database belongs to Minnow 1.0 before they list or delete it. An OPFS
   database whose log file is missing or cut short is refused, not opened as if it were complete.

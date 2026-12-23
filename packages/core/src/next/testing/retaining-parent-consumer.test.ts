@@ -18,10 +18,10 @@ import { JsonPhaseOperator } from "../exec/json-phase.js";
 import { HashJoin } from "../exec/join.js";
 import { WindowOperator } from "../exec/window.js";
 import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 let core: StorageCore, pg: PGlite;
 beforeAll(async () => {
-  core = await new StorageCore().open();
+  core = await spooledCore().open();
   pg = new PGlite();
   await pg.waitReady;
   for (const ddl of [

@@ -29,6 +29,7 @@ import {
 } from "../owner/errors.js";
 import { parseClientMessage, ProtocolError } from "../owner/protocol.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { parkRest } from "./cursor-caller-wait.test-support.js";
 
 describe("Round 1 adversarial userland QA regressions", () => {
   it("P1-1: rejects non-string SQL and non-array params with TypeError without wedging transactions", async () => {
@@ -401,8 +402,17 @@ describe("Round 1 adversarial userland QA regressions", () => {
       }
       expect(hitCap).toBe(true);
       expect(parked.length).toBeGreaterThan(0);
+      // Rows that wait for a flush: opening a cursor may have flushed the ones before.
+      for (const cur of parked.splice(1)) await cur.close();
+      for (let from = 5000; from < 5400; from += 50)
+        await db.insert(
+          "big_idx",
+          Array.from({ length: 50 }, (_, i) => ({ id: from + i, k: "late", pad })),
+        );
+      const rest = await parkRest(owner.core.harness.governor);
 
       await expect(db.compact()).rejects.toThrow(MemoryAdmissionError);
+      rest();
 
       for (const cur of parked.splice(0)) await cur.close();
       await db.execute("UPDATE big_idx SET k = 'done' WHERE id = 1");

@@ -738,7 +738,7 @@ class Sorter {
       while (rows < keep * 2 && rows < BATCH_ROWS) rows <<= 1;
       return new ColumnStore(this.storeTypes, this.charge, { chunkRows: rows, varlenBytes: 512 });
     }
-    return new ColumnStore(this.storeTypes, this.charge);
+    return new ColumnStore(this.storeTypes, this.charge, { fitWidth: true });
   }
 
   get keyColumn(): number {
@@ -2186,6 +2186,7 @@ class Sorter {
         }
       }
       await this.io.flush(staging, run, header);
+      await this.files.seal(run);
     } finally {
       staging.close();
     }
@@ -2238,11 +2239,17 @@ class Sorter {
     // room allows.
     let page = 0;
     for (const run of this.runs) for (const ref of run.pages) page = Math.max(page, ref.length);
-    const input = 2 * page + this.#pageOperands;
+    const input = Math.max(1, 2 * page + this.#pageOperands);
+    if (this.#wideOutputBytes === 0) {
+      // The rows are on disk now, so the grant that held them can hold pages: with one for every
+      // run a single pass merges them all, where a small fan-in rewrites every row per pass.
+      const missing = Math.min(MAX_FAN_IN, this.runs.length) * input - this.pool.room;
+      for (let more = missing; more > input && !this.pool.grow(more);) more >>>= 1;
+    }
     const fanIn =
       this.#wideOutputBytes > 0
         ? 2
-        : Math.max(2, Math.min(MAX_FAN_IN, Math.floor(this.pool.room / Math.max(1, input))));
+        : Math.max(2, Math.min(MAX_FAN_IN, Math.floor(this.pool.room / input)));
     if (this.#wideOutputBytes > 0 && this.#mergeStep === null) {
       this.#mergeStep = this.pool.pinStep();
       // Two input pages plus the larger of a spill page or one output row. No later buffer
@@ -2276,6 +2283,7 @@ class Sorter {
             await this.io.stage(staging, run, header, part.columns, null, part.from, part.count);
         }
         await this.io.flush(staging, run, header);
+        await this.files.seal(run);
       } finally {
         staging.close();
       }
