@@ -109,6 +109,9 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `INSERT INTO log(n, note) VALUES ${Array.from({ length: n }, (_, i) => `(${String(i)}, DEFAULT)`).join(", ")}`,
   "correlated select items": (n) =>
     `SELECT ${Array.from({ length: n }, () => "(SELECT max(u.w) FROM u WHERE u.k = t.id)").join(" + ")} FROM t`,
+  // Outer columns, one probe column each, read by a LATERAL whose correlation is a range.
+  "range LATERAL conditions": (n) =>
+    `SELECT x.w FROM t, LATERAL (SELECT u.w FROM u WHERE ${Array.from({ length: n }, (_, i) => `u.k + ${String(i)} <= t.id`).join(" AND ")} ORDER BY u.k DESC LIMIT 1) x`,
 };
 
 /** Nesting stays under the parser's 128-level limit at 8N. */

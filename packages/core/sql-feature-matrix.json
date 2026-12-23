@@ -1583,7 +1583,7 @@
       "id": "from.lateral",
       "status": "supported",
       "example": "SELECT x.amount FROM rows r, LATERAL (SELECT amount FROM dims WHERE dims.region = r.region) x",
-      "notes": "Equality and range-correlated derived sources become set-at-a-time joins. Grouping, aggregates, and per-row ORDER BY ... LIMIT are supported for equality correlations; a range correlation keeps the plain join."
+      "notes": "Equality and range-correlated derived sources become set-at-a-time joins. Grouping, aggregates, DISTINCT, and per-row ORDER BY ... LIMIT are supported for both; the subquery may not call volatile functions."
     },
     {
       "id": "from.lateral-aggregate",
@@ -1595,7 +1595,7 @@
       "id": "from.lateral-limit",
       "status": "supported",
       "example": "SELECT r.amount, x.label FROM rows r LEFT JOIN LATERAL (SELECT d.label FROM dims d WHERE d.region = r.region ORDER BY d.label DESC LIMIT 1) x ON TRUE ORDER BY r.amount",
-      "notes": "ORDER BY ... LIMIT/OFFSET inside an equality-correlated lateral query ranks rows per outer row (ROW_NUMBER partitioned by the key, RANK for WITH TIES) instead of running the query once per row."
+      "notes": "ORDER BY ... LIMIT/OFFSET inside a correlated lateral query ranks rows per outer row (ROW_NUMBER partitioned by the key, RANK for WITH TIES) instead of running the query once per row. The correlation may be a range, as in an as-of join: WHERE q.symbol = t.symbol AND q.at <= t.at ORDER BY q.at DESC LIMIT 1."
     },
     {
       "id": "from.lateral-non-equi",

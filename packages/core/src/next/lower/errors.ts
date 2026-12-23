@@ -76,6 +76,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^SELECT \* requires known columns for: /u, "42P01"],
   [/^Unknown table alias: /u, "42P01"],
   [/^Unknown table for \S+: /u, "42P01"],
+  [/^aggregate functions are not allowed in FROM clause /u, "42803"],
   [/references an unavailable outer source: /u, "42P01"],
   // Grammar constructs, not functions: a wrong argument count is a syntax error in PostgreSQL.
   [/^(COALESCE|NULLIF|GREATEST|LEAST) requires /u, "42601"],

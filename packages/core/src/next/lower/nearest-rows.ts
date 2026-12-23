@@ -10,11 +10,13 @@
  * says so (`JoinRel.nearest`, ir.ts): the executor's sorted range index then hands over the ends
  * of each run instead of all of it.
  *
- * Two operators need no other pairs. Both group by probe columns, so a group's extreme is the
- * extreme of one of its probe rows' extremes:
+ * Two operators need no other pairs. Both group by columns that all pairs of a probe row share
+ * (probe columns, and the build side of an equality), so a group's extreme is the extreme of one
+ * of its probe rows' extremes:
  * - `min(b)` (or `max(b)`) as the only aggregates;
- * - `row_number()` or `rank()` ordered first by `b`, kept up to a constant. Every pair that ties
- *   with the last one stays, for the later sort keys to order.
+ * - `row_number()` or `rank()` ordered by `b`, kept up to a constant. Columns shared per probe row
+ *   may come first (`ORDER BY q.sym, q.at DESC`): they leave each probe row's pairs in `b`'s order.
+ *   Every pair that ties with the last one stays, for the later sort keys to order.
  *
  * The index sorts the join's build side, so that has to be the side with `b`. Join ordering
  * builds on the smaller side; where the pairs would far outnumber the rows, the sides change
@@ -137,15 +139,47 @@ interface Tagged {
   readonly moved: ((index: number) => number) | null;
 }
 
+/** One sort key of the pairs: a column, and the end of it that comes first. */
+interface OrderKey {
+  readonly index: number;
+  readonly end: Nearest["end"];
+}
+
+/** Whether output column `index` of `node` has one value in all pairs of a row of its left side. */
+function sharedByPairs(node: JoinRel, index: number): boolean {
+  const width = node.left.output.length;
+  return (
+    (index >= 0 && index < width) ||
+    node.rightKeys.some(
+      (key, position) =>
+        key.op === "column" &&
+        node.leftKeys[position]?.op === "column" &&
+        sameColumn(node.right, key.index, index - width),
+    )
+  );
+}
+
+/** `node` marked, when its pairs, grouped by `group` and in `order`, only matter at one end. */
+function markedFor(
+  node: JoinRel,
+  order: readonly OrderKey[],
+  group: readonly number[],
+  rows: number,
+): JoinRel | null {
+  if (!group.every((index) => sharedByPairs(node, index))) return null;
+  const first = order.find(({ index }) => !sharedByPairs(node, index));
+  return first === undefined ? null : marked(node, first.index, { end: first.end, rows });
+}
+
 /**
- * `node` with its join told that only the `nearest` pairs per row matter, by the build column that
- * `key` shows, when `group` are all columns of the join's other input; or null.
+ * `node` with its join told that only the first `rows` pairs per left row matter in `order`, when
+ * `group` are columns its pairs share; or null.
  */
 function tagged(
   node: Rel,
-  key: number,
+  order: readonly OrderKey[],
   group: readonly number[],
-  nearest: Nearest,
+  rows: number,
   builder: PlanBuilder,
 ): Tagged | null {
   if (node.op === "project") {
@@ -153,31 +187,40 @@ function tagged(
       const expr = node.exprs[index];
       return expr?.op === "column" ? expr.index : -1;
     };
-    const input = tagged(node.input, from(key), group.map(from), nearest, builder);
+    const input = tagged(
+      node.input,
+      order.map(({ index, end }) => ({ index: from(index), end })),
+      group.map(from),
+      rows,
+      builder,
+    );
     if (input === null) return null;
     const { rel, moved } = input;
     const exprs = moved === null ? node.exprs : node.exprs.map((expr) => mapColumns(expr, moved));
     return { rel: { ...node, input: rel, exprs }, moved: null };
   }
   if (node.op !== "join" || (node.kind !== "inner" && node.kind !== "left")) return null;
+  if (node.residual === null) return null;
+  const join = markedFor(node, order, group, rows);
+  if (join !== null) return { rel: join, moved: null };
+  if (node.kind !== "inner") return null;
   const width = node.left.output.length;
-  if (key < 0 || node.residual === null) return null;
-  const grouped = (from: number, to: number) => group.every((index) => index >= from && index < to);
-  if (key < width) {
-    if (node.kind !== "inner" || !grouped(width, node.output.length)) return null;
-    const right = node.right.output.length;
-    const moved = (index: number) => (index < width ? index + right : index - width);
-    const join = marked(swapped(node), moved(key), nearest);
-    return join === null || !manyPairs(node, builder) ? null : { rel: join, moved };
-  }
-  if (!grouped(0, width)) return null;
-  const join = marked(node, key, nearest);
-  return join === null ? null : { rel: join, moved: null };
+  const right = node.right.output.length;
+  const moved = (index: number) =>
+    index < 0 ? index : index < width ? index + right : index - width;
+  const other = markedFor(
+    swapped(node),
+    order.map(({ index, end }) => ({ index: moved(index), end })),
+    group.map(moved),
+    rows,
+  );
+  return other === null || !manyPairs(node, builder) ? null : { rel: other, moved };
 }
 
 /** `node` marked, when its whole residual bounds its output column `key` of the build side. */
 function marked(node: JoinRel, key: number, nearest: Nearest): JoinRel | null {
   const width = node.left.output.length;
+  if (key < width) return null;
   const shape = node.residual === null ? null : joinRangeShape(node.residual, width);
   if (shape?.whole !== true || shape.key.op !== "column") return null;
   // Lowering may project the compared column and the selected one apart.
@@ -188,12 +231,12 @@ function marked(node: JoinRel, key: number, nearest: Nearest): JoinRel | null {
 /** As `tagged`, with `node`'s own column order. */
 function taggedInput(
   node: Rel,
-  key: number,
+  order: readonly OrderKey[],
   group: readonly number[],
-  nearest: Nearest,
+  rows: number,
   builder: PlanBuilder,
 ): Rel | null {
-  const found = tagged(node, key, group, nearest, builder);
+  const found = tagged(node, order, group, rows, builder);
   if (found === null) return null;
   const { rel, moved } = found;
   if (moved === null) return rel;
@@ -235,8 +278,8 @@ function ofAggregate(node: Extract<Rel, { op: "aggregate" }>, builder: PlanBuild
     )
   )
     return node;
-  const nearest: Nearest = { end: first.fn === "min" ? "lowest" : "highest", rows: 1 };
-  const input = taggedInput(node.input, arg.index, node.groupBy, nearest, builder);
+  const order: OrderKey = { index: arg.index, end: first.fn === "min" ? "lowest" : "highest" };
+  const input = taggedInput(node.input, [order], node.groupBy, 1, builder);
   return input === null ? node : { ...node, input };
 }
 
@@ -251,14 +294,16 @@ function ofRank(node: Extract<Rel, { op: "filter" }>, builder: PlanBuilder): Rel
   while (window.op === "project") window = window.input;
   if (window.op !== "window" || window.functions.length !== 1) return node;
   const [call] = window.functions;
-  const [order] = window.orderBy;
-  if ((call?.fn !== "row_number" && call?.fn !== "rank") || order?.expr.op !== "column")
-    return node;
+  if (call?.fn !== "row_number" && call?.fn !== "rank") return node;
+  const order: OrderKey[] = [];
+  for (const { expr, direction } of window.orderBy) {
+    if (expr.op !== "column") break;
+    order.push({ index: expr.index, end: direction === "asc" ? "lowest" : "highest" });
+  }
   const rank = window.input.output.length;
   const limit = rankLimit(node.predicate, (index) => trace(node.input, index) === rank);
   if (limit === null || limit < 1) return node;
-  const nearest: Nearest = { end: order.direction === "asc" ? "lowest" : "highest", rows: limit };
-  const input = taggedInput(window.input, order.expr.index, window.partitionBy, nearest, builder);
+  const input = taggedInput(window.input, order, window.partitionBy, limit, builder);
   if (input === null) return node;
   const replaced = { ...window, input };
   const rebuild = (below: Rel): Rel => (below === window ? replaced : mapInputs(below, rebuild));

@@ -100,6 +100,12 @@ for the semver and stored-format compatibility policy.
   `NUMERIC`, `JSONB`, `BYTEA`, or arrays. Before, all three failed with `0A000`. An index on the join
   column lets a small walk read only the rows it reaches. A recursive query that PostgreSQL refuses now
   fails with the same SQLSTATE (`42P19`, `42804`). See [recursive queries](/docs/sql/select#common-table-expressions-ctes--series).
+- **`LATERAL` with any condition (`@minnowdb/core`).** A `LATERAL` subquery with `ORDER BY`, `LIMIT`,
+  `OFFSET`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON`, or an aggregate may now compare with the
+  outer row in any way, not only with `=`. So an as-of join
+  (`WHERE q.symbol = t.symbol AND q.at <= t.at ORDER BY q.at DESC LIMIT 1`) can return several columns.
+  Before, these failed with `0A000`. `LIMIT` in a `LATERAL` subquery also works over views now. See
+  [joins](/docs/sql/select#joins).
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 

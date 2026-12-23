@@ -4535,6 +4535,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
       "INSERT INTO u VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)",
       "INSERT INTO null_t VALUES (1, NULL), (2, 1)",
+      "CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t",
+      "CREATE VIEW v_ids AS SELECT id FROM t",
     ];
     const cases: ReadonlyArray<readonly [string, ReadonlyArray<number | string | boolean | null>]> =
       [
@@ -4633,6 +4635,40 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           "SELECT n.id, s.x FROM null_t n LEFT JOIN LATERAL (SELECT x FROM u WHERE u.k = n.k ORDER BY x LIMIT $1) s ON TRUE ORDER BY n.id",
           [1],
         ],
+        // Views: the rows are ranked after the view's own query is in place. LIMIT 0 reads no row,
+        // so a view row that would fail does not.
+        [
+          "SELECT s.* FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id ORDER BY b.id LIMIT 0) s",
+          [],
+        ],
+        [
+          "SELECT a.id, s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id ORDER BY b.id LIMIT 1) s WHERE a.id > 1 ORDER BY a.id",
+          [],
+        ],
+        [
+          "SELECT a.id, s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id ORDER BY b.id LIMIT 1) s",
+          [],
+        ],
+        [
+          "SELECT a.id, s.v FROM v_ids a LEFT JOIN LATERAL (SELECT b.v FROM t b WHERE b.id = a.id ORDER BY b.v LIMIT 1) s ON TRUE ORDER BY a.id",
+          [],
+        ],
+        [
+          "SELECT a.id, s.k FROM t a LEFT JOIN LATERAL (SELECT b.id AS k FROM v_ids b WHERE b.id < a.id ORDER BY b.id DESC LIMIT 1) s ON TRUE ORDER BY a.id",
+          [],
+        ],
+        [
+          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",
+          [],
+        ],
+        [
+          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id OFFSET 1) s",
+          [],
+        ],
+        [
+          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 1) s ORDER BY t.id",
+          [],
+        ],
       ];
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -4688,8 +4724,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       await db.execute("INSERT INTO mix_t VALUES (1, 9007199254740992)");
       await db.execute("INSERT INTO mix_u VALUES (1, 9007199254740992), (2, 9007199254740993)");
       await db.execute("CREATE VIEW v_seq AS SELECT id, nextval('seq') AS x FROM t");
-      await db.execute("CREATE VIEW v_div AS SELECT id, 1 / (id - 1) AS x FROM t");
-      await db.execute("CREATE VIEW v_ids AS SELECT id FROM t");
       await db.execute("CREATE TABLE qv (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)");
       await db.execute("INSERT INTO qv VALUES (1, 1, 20), (2, 1, 10)");
       await db.execute("CREATE TABLE qe (id INTEGER PRIMARY KEY, expression INTEGER, x INTEGER)");
@@ -5597,10 +5631,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [0],
         ],
         [
-          "SELECT s.* FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id ORDER BY b.id LIMIT 0) s",
-          [],
-        ],
-        [
           "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
           [1],
         ],
@@ -5791,14 +5821,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT t.id, s.x FROM t LEFT JOIN LATERAL (SELECT x FROM (SELECT * FROM u ORDER BY x OFFSET $2) a WHERE a.k = t.id ORDER BY x LIMIT $1) s ON TRUE",
           [0, -1],
-        ],
-        [
-          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id LIMIT 0) s",
-          [],
-        ],
-        [
-          "SELECT t.id, s.c FROM t CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM u WHERE u.k = t.id OFFSET 1) s",
-          [],
         ],
         [
           "SELECT t.id, s.x FROM t CROSS JOIN w CROSS JOIN LATERAL (SELECT x FROM u WHERE u.k = t.id AND u.id = w.id ORDER BY x LIMIT $1) s",

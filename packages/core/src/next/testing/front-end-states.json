@@ -35,6 +35,56 @@
     "state": "0A000"
   },
   {
+    "file": "lateral-probes.ts",
+    "message": "Correlated LATERAL queries over recursive queries are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "Subqueries over the rows of an aggregate in a correlated LATERAL query are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "column \"X\" must appear in the GROUP BY clause or be used in an aggregate function",
+    "state": "42803"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "Correlated LATERAL queries with FULL JOIN are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "Nested parameterized LIMIT or OFFSET inside a correlated LATERAL query is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "SELECT * in a correlated LATERAL query with LIMIT or OFFSET is not supported here",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "Volatile or sequence expressions are not supported in correlated LATERAL queries",
+    "state": "0A000"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "aggregate functions are not allowed in FROM clause of their own query level",
+    "state": "42803"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "Correlated LATERAL query references an unavailable outer source: X",
+    "state": "42P01"
+  },
+  {
+    "file": "lateral-probes.ts",
+    "message": "The type of X is not known in this correlated LATERAL query, which is not supported; CAST it to its type",
+    "state": "0A000"
+  },
+  {
     "file": "optimizer.ts",
     "message": "column reference \"X\" is ambiguous",
     "state": "42702"
@@ -692,6 +742,31 @@
   {
     "file": "query.ts",
     "message": "Unsupported SQL character: X",
+    "state": "0A000"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "recursive reference to query \"X\" must not appear within X",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "aggregate functions are not allowed in a recursive query's recursive term",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "recursive query \"X\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "recursive reference to query \"X\" must not appear more than once",
+    "state": "42P19"
+  },
+  {
+    "file": "recursive-cte.ts",
+    "message": "X in a recursive query is not implemented",
     "state": "0A000"
   },
   {

@@ -3838,7 +3838,9 @@ function orderInner(
       open.push({ conjunct, position, units });
     }
     const expr = conjunct.typed.expr;
-    const equality = expr.op === "compare" && expr.cmp === "=";
+    // `IS NOT DISTINCT FROM` is a hash key as `=` is, and what a rewritten LATERAL joins by.
+    const equality =
+      (expr.op === "compare" && expr.cmp === "=") || (expr.op === "distinctFrom" && expr.negated);
     planned.push({
       units,
       selectivity: equality
@@ -4066,7 +4068,8 @@ function greedyOrder(
       const cost =
         stepCost(rows, at(ready, index).rows, out, keyed, costs) +
         (keyed ? 0 : Number.MAX_SAFE_INTEGER / 4);
-      if (cost < choiceCost) {
+      // The estimate of a long enough cross product is infinite.
+      if (choice === -1 || cost < choiceCost) {
         choice = index;
         choiceCost = cost;
         choiceRows = out;
