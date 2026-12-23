@@ -191,6 +191,15 @@ histories beside PGlite) and `write/key-sort.test.ts` / `write/key-delta-batch.t
   (`Memtable.built`) holds the build's place, so ordinary flush order, rollback and snapshots apply.
   The log has only the catalog change: an open that finds it builds the index again, within the same
   bound, and finds the runs of the build before it free.
+- **`checkIntegrity` compares an index with its rows by a sort-merge** (`write/index-check.ts`). The
+  rows are read once in storage order, their keys encoded again and put through an index build's
+  external sort (fan-in 32, in extents no root names); one merge against the index's cursor counts
+  missing and orphan entries exactly. Nothing is written for an index that fits its piece, or while
+  the rows come in key order. A sort refused memory or space falls back to comparing each batch of
+  index entries with its rows, which finds the same and rereads pages. The sort tries for its memory
+  for about a second and never queues for it: a queued request stops every other grant from growing.
+  One check runs at a time, so two never wait for memory the other holds. Memory refused to the check
+  itself is a refusal (53200), never a finding.
 - **An index range is read by page** (`exec/index-access.ts` `#readSelection`), for every statement:
   each batch of locators is sorted and read by one `TableScan` of the picked positions, so a page
   decodes once a batch. The room beside the cursor's own step is never waited for; where a page needs

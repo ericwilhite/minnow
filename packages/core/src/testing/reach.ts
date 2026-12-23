@@ -38,6 +38,20 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/write/index-check.test.ts: the indexes compared with their rows, and how. */
+export const INDEX_CHECK_REACH = [
+  "a sound index",
+  "missing entries",
+  "orphan entries",
+  "entries of deleted rows",
+  "over 1,000 rows in flushed groups",
+  "rows in memtables",
+  "in order, nothing written",
+  "sorted in pieces",
+  "pieces merged",
+  "damage of both kinds, sorted in pieces",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",

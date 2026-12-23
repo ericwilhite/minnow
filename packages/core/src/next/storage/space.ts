@@ -1820,11 +1820,10 @@ class Space implements ExtentSpace {
       try {
         await this.#auditNow(epoch, signal);
       } catch (error) {
-        if (signal?.aborted === true || !this.#sameEpoch(epoch)) {
-          if (signal?.aborted === true) throw error;
-          continue;
-        }
-        throw error;
+        // Beside a mutation, what it found may be that mutation half done.
+        signal?.throwIfAborted();
+        if (this.#sameEpoch(epoch)) throw error;
+        continue;
       }
       if (this.#sameEpoch(epoch)) return;
       const pause = pauseIfDue();

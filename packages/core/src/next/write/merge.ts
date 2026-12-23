@@ -612,6 +612,55 @@ export function runsDisjoint(lists: ReadonlyArray<readonly RunRef[]>): boolean {
 }
 
 /**
+ * `runs` (each list is one sorted run) read as one, in (key, row id) order, holding one entry a
+ * run. `advance` moves to the first entry too; `head` is the current one until the next call.
+ */
+export class SortedRuns {
+  readonly #cursors: PieceCursor[] = [];
+  readonly #heap = new Heap();
+  #opened = false;
+  constructor(
+    readonly input: {
+      readonly space: SpaceReader;
+      readonly budget: ByteBudget;
+      readonly runs: ReadonlyArray<readonly RunRef[]>;
+      readonly signal: AbortSignal;
+    },
+  ) {}
+  get head(): Pick<MergeHead, "bytes" | "keyStart" | "keyEnd" | "rowId"> {
+    return need(this.#heap.items[0]);
+  }
+  /** False at the end. */
+  advance(): boolean | Promise<boolean> {
+    const top = this.#heap.items[0];
+    if (!this.#opened) return this.#open();
+    if (top === undefined) return false;
+    if (!top.advance()) return this.#load(top);
+    this.#heap.down();
+    return true;
+  }
+  async #open(): Promise<boolean> {
+    this.#opened = true;
+    const { runs, space, budget, signal } = this.input;
+    for (const [k, pieces] of runs.entries()) {
+      signal.throwIfAborted();
+      const cursor = new PieceCursor(pieces, k, space, budget, signal);
+      this.#cursors.push(cursor);
+      if (await cursor.load()) this.#heap.push(cursor);
+    }
+    return this.#heap.items.length > 0;
+  }
+  async #load(top: MergeHead): Promise<boolean> {
+    this.#heap.pop();
+    if (await top.load()) this.#heap.push(top);
+    return this.#heap.items.length > 0;
+  }
+  close(): void {
+    for (const cursor of this.#cursors) cursor.release();
+  }
+}
+
+/**
  * The lowest key two entries of `runs` hold (each list is one sorted run), or null: one ordered
  * pass holding one entry a run. The runs hold no tombstones (an index build's).
  */
@@ -624,21 +673,15 @@ export async function repeatedKey(input: {
   readonly signal: AbortSignal;
 }): Promise<Uint8Array | null> {
   const { signal } = input;
-  const cursors: PieceCursor[] = [];
-  const heap = new Heap();
+  const entries = new SortedRuns(input);
   let last: Uint8Array = new Uint8Array(0),
     length = -1,
     held = 0;
   try {
-    for (const [k, runs] of input.runs.entries()) {
-      signal.throwIfAborted();
-      const cursor = new PieceCursor(runs, k, input.space, input.budget, signal);
-      cursors.push(cursor);
-      if (await cursor.load()) heap.push(cursor);
-    }
-    for (let read = 1; heap.items.length > 0; read++) {
-      const top = need(heap.items[0]);
-      const { bytes, keyStart, keyEnd } = top;
+    for (let read = 1; ; read++) {
+      const next = entries.advance();
+      if (!(next instanceof Promise ? await next : next)) return null;
+      const { bytes, keyStart, keyEnd } = entries.head;
       if (length >= 0 && compareBytes(last, 0, length, bytes, keyStart, keyEnd) === 0)
         return last.slice(0, length);
       length = keyEnd - keyStart;
@@ -650,20 +693,14 @@ export async function repeatedKey(input: {
         last = new Uint8Array(capacity);
       }
       last.set(bytes.subarray(keyStart, keyEnd));
-      if (top.advance()) heap.down();
-      else {
-        heap.pop();
-        if (await top.load()) heap.push(top);
-      }
       if ((read & 255) === 0) {
         input.check();
         signal.throwIfAborted();
         if (taskClock.due()) await yieldTask();
       }
     }
-    return null;
   } finally {
-    for (const cursor of cursors) cursor.release();
+    entries.close();
     input.budget.free(held);
   }
 }

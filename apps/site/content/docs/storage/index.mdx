@@ -81,6 +81,12 @@ if (!report.ok) {
 
 `checkIntegrity()` verifies storage health — including streaming checksum verification of live table data blobs — and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
 
+- The check reads each table and index page a small, fixed number of times, even when only a few of them fit in memory. Its time grows with the amount of stored data.
+- To check a large index, Minnow sorts its keys and may write temporary data to the database's own storage: up to about twice the size of that index. The space is free again when the check ends. If there is no room for the sort, the check takes longer but finds the same problems.
+- Checks asked for at the same time run one after another.
+- If other queries hold the memory the check needs, it waits. If it cannot get the memory, it fails with `53200`; run it again later. That error does not mean the data is damaged.
+- Pass a `signal` to stop the check early: `db.checkIntegrity({ signal })`.
+
 ## Rebuilding secondary indexes online (`reindex()`)
 
 If a non-unique secondary index was invalidated (for example, by one value longer than the [index key limit](/docs/sql/ddl)) or you want to rebuild standalone secondary indexes after fixing data, call `db.reindex()`:
