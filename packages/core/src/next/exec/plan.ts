@@ -6694,6 +6694,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Single values are first bounded by their pages' lengths, which needs no page read.
         exactValues = false,
         coarseValues = false as boolean,
+        // Skip the full indexRange sizing pre-scan when OrderedPage will read only a page from the
+        // same index; enable it on retry if whole-table sizing exceeds budgetRoom.
+        probePagedLookups = false,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
       const sizeBound: typeof boundSource = (
@@ -6808,6 +6811,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             // the facade (a native body's prepaid shares) the source is sized whole.
             const found =
               lookup === undefined ||
+              (!probePagedLookups &&
+                lookup.rel.page !== undefined &&
+                lookup.rel.page.instead !== true) ||
               !holdsAcrossAdmission(runtime.governor) ||
               compiledInitPlans.length > 0 ||
               keySlots.size > 0 ||
@@ -7132,6 +7138,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // recipe or wait for memory the statement does not need: measure the values first.
         if (coarseValues && !exactValues && 2 * (minimum + progress) > budgetRoom) {
           exactValues = true;
+          continue;
+        }
+        if (
+          (overCap || tightHeadroom) &&
+          !probePagedLookups &&
+          sources.some((source) => {
+            const rel = lookupSizing.get(source.id)?.rel;
+            return rel?.page !== undefined && rel.page.instead !== true;
+          })
+        ) {
+          probePagedLookups = true;
           continue;
         }
         if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {

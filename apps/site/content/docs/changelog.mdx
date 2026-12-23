@@ -165,6 +165,10 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Faster filtered ordered-page queries (`@minnowdb/core`).** `WHERE prefix = … ORDER BY … LIMIT`
+  and `SELECT min(x), max(x) WHERE prefix = …` queries no longer pre-scan up to 2,048 index entries
+  during sizing when `OrderedPage` already probes the same index (still falling back to segment
+  probing under tight memory caps).
 - **Index-end reads for `SELECT min(x), max(x)` together (`@minnowdb/core`).** Queries asking for
   both `min(x)` and `max(x)` on the same indexed column now probe both ends of the index instead of
   scanning the table, turning `O(N)` scans into `O(1)` index probes.

@@ -8,10 +8,12 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, ORDERED_PAGE_REACH, PAGE_INSTEAD_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { LOOKUP_SIZING_LABEL } from "../exec/index-access.js";
 import { observeOrderedPages } from "../exec/ordered-page.js";
+import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -417,3 +419,35 @@ it.each(
   },
   240_000,
 );
+
+it("skips the full index-range sizing pre-scan when OrderedPage reads the same index", async () => {
+  core = await new StorageCore().open();
+  await load(900, 0x0b01, false);
+  let sizingCursors = 0;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+  const planRange = ViewIndex.prototype.planRange;
+  const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+    this: ViewIndex,
+    range,
+    direction,
+  ) {
+    const plan = planRange.call(this, range, direction);
+    return {
+      minimumBytes: plan.minimumBytes,
+      open(options) {
+        if (options.budget.label === LOOKUP_SIZING_LABEL) sizingCursors++;
+        return plan.open(options);
+      },
+    };
+  });
+  try {
+    const sql = "SELECT id, i::text AS v FROM r WHERE k = 2 ORDER BY i, id LIMIT 10";
+    const page = await paged(sql, Infinity);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows)).toEqual(text(expected));
+    expect(page.found).toBeGreaterThanOrEqual(10);
+    expect(sizingCursors).toBe(0);
+  } finally {
+    spy.mockRestore();
+  }
+});
