@@ -38,6 +38,16 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
+export const COMPACTION_TYPES_REACH = [
+  "rows rewritten",
+  "a row group moved to a lower place",
+  "a column added after its rows",
+  "a dropped column",
+  "every type indexed",
+  "reopened after the rewrite",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",
