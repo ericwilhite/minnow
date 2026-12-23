@@ -376,7 +376,7 @@ export class JsonScan {
 
 /** Synchronous fast-path helpers for small/medium JSON/JSONB values (zero generator allocations). */
 
-function skipSpaceSync(bytes: Uint8Array, at: number, end: number): number {
+export function skipSpaceSync(bytes: Uint8Array, at: number, end: number): number {
   while (at < end) {
     const c = bytes[at] ?? -1;
     if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
@@ -385,7 +385,7 @@ function skipSpaceSync(bytes: Uint8Array, at: number, end: number): number {
   return at;
 }
 
-function skipStringSync(bytes: Uint8Array, at: number, end: number): number {
+export function skipStringSync(bytes: Uint8Array, at: number, end: number): number {
   if (at >= end || bytes[at] !== 34) return -1;
   at++;
   while (at < end) {
@@ -399,7 +399,7 @@ function skipStringSync(bytes: Uint8Array, at: number, end: number): number {
   return -1;
 }
 
-function skipValueSync(bytes: Uint8Array, at: number, end: number): number {
+export function skipValueSync(bytes: Uint8Array, at: number, end: number): number {
   if (at >= end) return -1;
   const c = bytes[at] ?? -1;
   if (c === 34) return skipStringSync(bytes, at, end);
@@ -639,7 +639,7 @@ export function validateJsonSync(
   }
 }
 
-function matchStringKeySync(
+export function matchStringKeySync(
   bytes: Uint8Array,
   start: number,
   end: number,

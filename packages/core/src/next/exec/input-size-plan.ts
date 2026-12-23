@@ -78,7 +78,7 @@ export function expressionInputBytes(
       const first = expr.args[0];
       if (["upper", "lower"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, 3 * coefficient) : 0;
-      if (["nullif", "json_get", "json_get_text"].includes(expr.fn))
+      if (["nullif", "json_get", "json_get_text", "upper_c", "lower_c"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, coefficient) : 0;
       if (expr.fn === "coalesce") {
         const values: Array<number | null> = [];
@@ -171,6 +171,11 @@ export function columnInputBytes(
     case "recursive":
     case "workTableScan":
       return sizes.recursive === undefined ? null : coefficient * sizes.recursive;
+    // A member is a part of its document, and decoding a string never makes it longer.
+    case "jsonRows": {
+      const document = rel.input.output.length - 1;
+      return columnInputBytes(rel.input, Math.min(column, document), sizes, coefficient);
+    }
     default:
       return null;
   }

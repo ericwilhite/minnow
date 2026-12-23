@@ -143,7 +143,7 @@ function bindingOf(fn: string, overload: Overload): Binding | undefined {
   return "overloads" in entry ? entry.overloads[overloadKey(overload)] : entry;
 }
 
-function refusedWith(run: () => unknown, construct: string): void {
+function refusedWith(run: () => unknown, construct: string | null): void {
   try {
     run();
   } catch (error) {
@@ -154,6 +154,11 @@ function refusedWith(run: () => unknown, construct: string): void {
   }
   throw new Error("expected a refusal");
 }
+
+/** Functions that take a type by its equality or its order. */
+const COMPARES = new Set(["nullif", "greatest", "least"]);
+const JSONB: PhysicalType = { kind: "json", binary: true };
+const INT_ARRAY: PhysicalType = { kind: "array", element: { kind: "int32", bits: 32 } };
 
 const ENTRIES = Object.entries(FUNCTIONS).flatMap(([fn, overloads]) =>
   overloads.map((overload) => [`${fn}(${overloadKey(overload)})`, fn, overload] as const),
@@ -273,6 +278,8 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
       : [BOOL];
     for (const variable of variables) {
       const types = argumentTypes(overload, variable);
+      if ("kernel" in binding && binding.kernel === "arrayInspect")
+        types[0] = { kind: "array", element: variable };
       const run = () => {
         const compiled = compileFor(callOf(fn, overload, types), types);
         const output = compiled.evaluate(
@@ -317,6 +324,19 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
                 if (index === 0 && type.kind === "text") return texts(['{"a":1}', '{"a":2}']);
                 if (index === 1) return texts(["$.a", "$.a"]);
               }
+              if ("kernel" in binding && ["jsonInspect", "jsonEdit"].includes(binding.kernel)) {
+                // PostgreSQL refuses a scalar document in most of these, and an object where a
+                // position is asked for. Their "any" is a list of keys: text[].
+                if (type.kind === "json")
+                  return texts(
+                    fn.endsWith("array_length") || types[1]?.kind === "int32"
+                      ? ["[]", "[1]"]
+                      : ["{}", "[1]"],
+                    type,
+                  );
+                if (overload.args[index] === "any")
+                  return sample({ kind: "array", element: { kind: "text" } });
+              }
               if (fn === "is_json" && index === 1) return texts(["object", "value"]);
               return sample(type);
             }),
@@ -341,6 +361,9 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
       else if ("refused" in binding) refusedWith(run, binding.construct);
       else if (binding.kinds !== undefined && !binding.kinds.has(variable.kind))
         refusedWith(run, "function");
+      // PostgreSQL has no `json = json`: only JSONB compares.
+      else if (COMPARES.has(fn) && variable.kind === "json" && !variable.binary)
+        refusedWith(run, fn === "nullif" ? null : "function");
       else expect(run).not.toThrow();
     }
   });
@@ -430,10 +453,10 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
   });
 
   it.each([...COMPARABLE_KINDS])("compare over %s", (kind) => {
-    const type =
-      kind === "enum"
-        ? ENUM
-        : (SQL_TYPES.map(physicalTypeOfSql).find((candidate) => candidate.kind === kind) ?? ENUM);
+    const type = [JSONB, INT_ARRAY, ...SQL_TYPES.map(physicalTypeOfSql)].find(
+      (candidate) => candidate.kind === kind,
+    );
+    if (type === undefined) throw new Error(`No type of kind ${kind}`);
     const input = sample(type);
     const compiled = compileFor(cmp("<", col(0, input.type), col(1, input.type)), [
       input.type,

@@ -471,27 +471,33 @@ describe("R23.2/R23.3: the abort signal", () => {
   });
 });
 
-describe("compare mode's decoded operands are charged", () => {
-  const types = [INT, JSONB];
-  const rows: Row[] = Array.from({ length: 3000 }, (_, i) => [
+/**
+ * Text keys of an ICU collation, compared by value as when its ranks do not fit: the one kind of
+ * key whose operands are decoded.
+ */
+const icuKeys: SortColumn[] = [{ ...asc(1), collation: "en-US" }, asc(0)];
+const icuRows = (count: number, padding: (i: number) => string): Row[] =>
+  Array.from({ length: count }, (_, i) => [
     i,
-    JSON.stringify({ k: (i * 7919) % 3000, pad: "q".repeat(200 + (i % 300)) }),
+    String((i * 7919) % count).padStart(5, "0") + padding(i),
   ]);
-  const keys = [asc(1), asc(0)];
-  const expected = [...rows]
-    .sort((a, b) => {
-      const x = (JSON.parse(a[1] as string) as { k: number }).k;
-      const y = (JSON.parse(b[1] as string) as { k: number }).k;
-      return x - y;
-    })
+const inKeyOrder = (rows: readonly Row[]): unknown[] =>
+  [...rows]
+    .sort((a, b) => Number((a[1] as string).slice(0, 5)) - Number((b[1] as string).slice(0, 5)))
     .map((row) => row[0]);
+
+describe("compare mode's decoded operands are charged", () => {
+  const types = [INT, TEXT];
+  const rows = icuRows(3000, (i) => "q".repeat(200 + (i % 300)));
+  const keys = icuKeys;
+  const expected = inKeyOrder(rows);
 
   it("the governor's peak includes the operands held for a resident sort", async () => {
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
     const op = new SortOperator(
       { types, keys, limit: null, offset: 0, withTies: false },
-      ctx,
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows)), op);
@@ -505,12 +511,12 @@ describe("compare mode's decoded operands are charged", () => {
   });
 
   it("rows whose operands do not fit spill, and merge in order", async () => {
-    // A grant that holds the rows but not their decoded trees: the operands force the runs.
+    // A grant that holds the rows but not their decoded strings: the operands force the runs.
     const { context: ctx, governor, spill } = await context(types, 2 << 20);
     const sink = new CollectSink(3);
     const op = new SortOperator(
       { types, keys, limit: null, offset: 0, withTies: false },
-      ctx,
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows, { batchRows: 97 })), op);
@@ -524,32 +530,22 @@ describe("compare mode's decoded operands are charged", () => {
 
 describe("compare mode's merge holds every input's operands within the pool", () => {
   it("a tight grant: many runs merge in passes whose fan-in counts page operands", async () => {
-    // Rows of a few hundred bytes decode to trees of ~24 bytes per byte: a fan-in counted by
-    // page bytes alone would hold far more than the pool and the grant have.
-    const types = [INT, JSONB];
-    const rows: Row[] = Array.from({ length: 3000 }, (_, i) => [
-      i,
-      JSON.stringify({ k: (i * 7919) % 3000, pad: "w".repeat(i % 900) }),
-    ]);
+    // Strings take two bytes for each stored one: a fan-in counted by page bytes alone would
+    // hold far more than the pool and the grant have.
+    const types = [INT, TEXT];
+    const rows = icuRows(30_000, (i) => "w".repeat(i % 900));
     const { context: ctx, governor, spill } = await context(types, 0);
     const sink = new CollectSink(2);
     const op = new SortOperator(
-      { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
-      ctx,
+      { types, keys: icuKeys, limit: null, offset: 0, withTies: false },
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows, { batchRows: 64 })), op);
     await op.closed;
     expect(op.profile.runs).toBeGreaterThan(MAX_INPUTS_AT_PAGE_BYTES);
     expect(op.profile.mergePasses).toBeGreaterThan(1);
-    const expected = [...rows]
-      .sort((x, y) => {
-        const p = (JSON.parse(x[1] as string) as { k: number }).k;
-        const q = (JSON.parse(y[1] as string) as { k: number }).k;
-        return p - q || (x[0] as number) - (y[0] as number);
-      })
-      .map((row) => row[0]);
-    expect(sink.rows.map((row) => row[0])).toEqual(expected);
+    expect(sink.rows.map((row) => row[0])).toEqual(inKeyOrder(rows));
     expect(governor.usedBytes).toBe(0);
     expect(spill.bytesInUse).toBe(0);
   }, 60_000);

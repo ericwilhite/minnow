@@ -172,7 +172,27 @@ export type ScalarFunctionName =
   | "TO_TIMESTAMP"
   | "MAKE_DATE"
   | "MAKE_TIMESTAMP"
-  | "AGE";
+  | "AGE"
+  /** next/ only (engine/next-functions.ts). */
+  | "JSON_TYPEOF"
+  | "JSONB_TYPEOF"
+  | "JSON_ARRAY_LENGTH"
+  | "JSONB_ARRAY_LENGTH"
+  | "JSONB_SET"
+  | "CARDINALITY"
+  | "ARRAY_NDIMS"
+  | "ARRAY_LENGTH"
+  | "ARRAY_LOWER"
+  | "ARRAY_UPPER"
+  | "ARRAY_POSITION"
+  | "MINNOW_JSON_PATH"
+  | "MINNOW_JSON_PATH_TEXT"
+  | "MINNOW_JSONB_CONTAINS"
+  | "MINNOW_JSONB_CONTAINED"
+  | "MINNOW_JSONB_EXISTS"
+  | "MINNOW_JSONB_EXISTS_ANY"
+  | "MINNOW_JSONB_EXISTS_ALL"
+  | "MINNOW_JSON_ROWS";
 
 /** PostgreSQL's name of a declared numeric type (engine/query.ts `compileWithDeclaredTypes`). */
 export type DeclaredNumericTypeName =
@@ -439,6 +459,16 @@ export interface RecursiveCte {
    * the definition.
    */
   series?: "integer" | "timestamp";
+  /**
+   * Set when this source is a set-returning JSON function (next/ only): `base` only names its
+   * columns, and nothing recurses (engine/json-row-sources.ts).
+   */
+  rows?: {
+    binary: boolean;
+    rows: "elements" | "members" | "keys";
+    text: boolean;
+    ordinality: boolean;
+  };
 }
 
 export type PredicateOperator =

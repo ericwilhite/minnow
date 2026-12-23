@@ -20,8 +20,8 @@
  *   need: review B7-p2c-3 #4). The batch's keys get one buffer of their exact size (every part's
  *   length is known first), charged before it exists, and each value is copied into it once in
  *   pieces of key work: no regrowth copies a written prefix (review B7-p2c-4).
- * - JSON, arrays and locators are not join keys here (`UnsupportedPlanError`): their equality is
- *   semantic (exec/semantic.ts), so lowering must not plan a hash join on them.
+ * - JSONB and arrays take that encoding too (keys/structural-key.ts). JSON, arrays of JSON values and
+ *   locators are not join keys here (`UnsupportedPlanError`).
  * - NULL: a key column compared with `=` makes the row unmatched (`nulls` bit set). With
  *   `IS NOT DISTINCT FROM` (`nullSafe`) a null is a value: its words are 0 and the extra mask word
  *   (or the encoding's null header) tells it apart from every non-null value.
@@ -73,7 +73,11 @@ function partOf(type: PhysicalType): KeyPart {
     case "interval":
       return "enc";
     case "json":
+      if (type.binary) return "enc";
+      throw new UnsupportedPlanError("a hash-join key of type json");
     case "array":
+      if (type.element.kind !== "json") return "enc";
+      throw new UnsupportedPlanError("a hash-join key of type json[]");
     case "locator":
       throw new UnsupportedPlanError(`a hash-join key of type ${type.kind}`);
   }

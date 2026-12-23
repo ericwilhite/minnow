@@ -64,6 +64,7 @@ import {
   volatileScalarFunctionNames,
   type ComparisonOperator,
   type CompiledQuery,
+  expressionColumns,
   type Expression,
   type JoinPlan,
   type Predicate,
@@ -72,7 +73,9 @@ import {
   transparentProjectionSource,
 } from "./query.js";
 import { isMinted, mint, NUL } from "./minted-names.js";
+import { rowsCondition, rowsOf, takeRowsDocument } from "./json-row-sources.js";
 import { probeLateralSource, type RewrittenLateral } from "./lateral-probes.js";
+import { isNextFunction } from "./next-functions.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
 /**
@@ -642,7 +645,7 @@ function runJoinScopeAndCorrelation(
     const replacement = scope.byColumnExpr.get(node.reference)?.[0];
     if (replacement !== undefined && replacement.kind !== "column") {
       delete (node as { reference?: string }).reference;
-      Object.assign(node, clonePlanTree(replacement));
+      Object.assign(node, columnValue(replacement));
     } else {
       node.reference =
         replacement?.kind === "column"
@@ -915,7 +918,8 @@ function runJoinScopeAndCorrelation(
             }
             return;
           }
-          if (allKnown) {
+          // The alias of a source in scope is its whole row (`expandRowReferences`).
+          if (allKnown && findScopeByAlias(chain, node.reference) === undefined) {
             throw new TypeError(`column "${node.reference}" does not exist`);
           }
         }
@@ -2169,14 +2173,14 @@ function replaceOuterReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(expression.reference);
-      if (replacement !== undefined) return clonePlanTree(replacement);
+      if (replacement !== undefined) return columnValue(replacement);
       const idSource = identifierSource(expression);
       const isUnqualified =
         idSource !== undefined ? idSource.parts.length === 1 : !expression.reference.includes(".");
       if (isUnqualified) {
         const unqualified = replacements.get(`${alias}.${expression.reference}`);
         if (unqualified !== undefined && uniqueToJoin(expression.reference)) {
-          return clonePlanTree(unqualified);
+          return columnValue(unqualified);
         }
       }
       return expression;
@@ -3250,8 +3254,11 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           }
         }
       }
-      block.predicates.push(...splitAndConditionToPredicates(join.on));
-      delete join.on;
+      // The document of a JSON function in FROM stays with its join.
+      const { document, on } = takeRowsDocument(join.on);
+      if (on !== undefined) block.predicates.push(...splitAndConditionToPredicates(on));
+      if (document === undefined) delete join.on;
+      else join.on = rowsCondition(document, undefined);
     }
     const rewritten: Predicate[] = [];
     for (const predicate of block.predicates) {
@@ -4803,7 +4810,7 @@ function inlineDerivedProjection(
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
       const matches = derived.select.filter((item) => derivedOutputLabel(item.alias) === name);
-      if (matches.length === 1) return clonePlanTree(matches[0]?.expression ?? node);
+      if (matches.length === 1) return columnValue(matches[0]?.expression ?? node);
       if (matches.length > 1) {
         throw new TypeError(`column reference "${name}" is ambiguous`);
       }
@@ -7115,7 +7122,7 @@ function replaceExpressionReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(structuredRefKey(expression));
-      return replacement == null ? expression : clonePlanTree(replacement);
+      return replacement == null ? expression : columnValue(replacement);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       replacePlanReferences(expression.block, replacements);
@@ -8781,7 +8788,10 @@ function probeSafeExpression(
     case "fts":
       return false;
     case "call":
-      if (!scalarFunctionNames.has(expression.name) || isStatementScopedCall(expression.name)) {
+      if (
+        (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) ||
+        isStatementScopedCall(expression.name)
+      ) {
         return false;
       }
       return expression.arguments.every((argument) =>
@@ -8844,13 +8854,34 @@ function mirrorPredicatesThroughKeys(
   return mirrored;
 }
 
+/**
+ * A copy of `expression` to stand where a column that carries its value stood. A column's
+ * collation yields to a COLLATE clause around it, so for next/ one written inside `expression`
+ * must too: MINNOW_COLLATE with one argument keeps its operand's collation as a column's.
+ */
+function columnValue(expression: Expression): Expression {
+  const copy = clonePlanTree(expression);
+  return declaredTypesActive() && copy.kind !== "column" && writesCollation(copy)
+    ? { kind: "call", name: "MINNOW_COLLATE", arguments: [copy] }
+    : copy;
+}
+
+function writesCollation(expression: Expression): boolean {
+  return (
+    (expression.kind === "call" &&
+      expression.name === "MINNOW_COLLATE" &&
+      expression.arguments.length > 1) ||
+    childExpressions(expression).some(writesCollation)
+  );
+}
+
 function substituteColumns(
   expression: Expression,
   substitutions: ReadonlyMap<string, Expression>,
 ): Expression | undefined {
   if (expression.kind === "column") {
     const replacement = substitutions.get(expression.reference);
-    return replacement === undefined ? undefined : clonePlanTree(replacement);
+    return replacement === undefined ? undefined : columnValue(replacement);
   }
   if (expression.kind === "literal" || expression.kind === "parameter") {
     return clonePlanTree(expression);
@@ -9140,10 +9171,41 @@ function blockHasUnresolvedNestedAggSubquery(block: CompiledQuery): boolean {
 }
 
 function blockNeedsCatalogDeferral(block: CompiledQuery): boolean {
-  return blockHasUnresolvedQuotedDottedRef(block) || blockHasUnresolvedNestedAggSubquery(block);
+  return (
+    blockHasUnresolvedQuotedDottedRef(block) ||
+    blockHasUnresolvedNestedAggSubquery(block) ||
+    jsonRowsReadOutside(block)
+  );
+}
+
+/**
+ * Whether a JSON function in the FROM clause of `block` reads the enclosing query, as in
+ * `EXISTS (SELECT 1 FROM jsonb_array_elements_text(p.tags) AS tag WHERE …)`. No join on
+ * correlation keys can stand for such a subquery: its rows come out of the outer row itself.
+ */
+function jsonRowsReadOutside(block: CompiledQuery): boolean {
+  const sources = [block.base, ...block.joins];
+  const refs: string[] = [];
+  return sources.some((source, index) => {
+    const rows = rowsOf(source);
+    if (rows === undefined) return false;
+    // A document with its own source reads nothing beside it: any column is the outer query's.
+    if (rows.base.select.some((item) => expressionColumns(item.expression).length > 0)) return true;
+    collectOutsideReferences(rows.base, new Set(), refs);
+    const { document } = takeRowsDocument(block.joins[index - 1]?.on);
+    if (document !== undefined) {
+      const left = new Set(sources.slice(0, index).map((entry) => entry.alias));
+      collectExpressionOutsideReferences(document, left, refs);
+    }
+    return refs.length > 0;
+  });
 }
 
 function deferUnresolvedQuotedDotted(block: CompiledQuery, nextAlias: NextAlias): boolean {
+  if (declaredTypesActive() && nextAlias.resolvedNames && jsonRowsReadOutside(block))
+    throw new TypeError(
+      "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+    );
   return declaredTypesActive() && !nextAlias.resolvedNames && blockNeedsCatalogDeferral(block);
 }
 
@@ -10362,7 +10424,7 @@ function rewriteForInner(
         return undefined;
       }
     }
-    return clonePlanTree(item.expression);
+    return columnValue(item.expression);
   }
   if (expression.kind === "binary") {
     const left = rewriteForInner(expression.left, source, derived, singleSource);
@@ -10439,7 +10501,7 @@ function rewriteForInner(
 function containsAggregateOrWindow(expression: Expression): boolean {
   if (expression.kind === "window") return true;
   if (expression.kind === "call") {
-    if (!scalarFunctionNames.has(expression.name)) return true;
+    if (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) return true;
     return expression.arguments.some(containsAggregateOrWindow);
   }
   if (expression.kind === "binary") {

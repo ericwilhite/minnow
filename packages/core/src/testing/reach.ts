@@ -1729,7 +1729,7 @@ export const RANGE_KEY_STATES = [
   "numeric special",
   "float infinite",
   "float NaN",
-  "temporal refused",
+  "temporal",
 ] as const;
 
 /** Frame offset errors against PostgreSQL (review B6-p2b-3 finding 3). */
@@ -1737,7 +1737,9 @@ export const FRAME_OFFSET_STATES = [
   "accepted",
   "null offset",
   "negative offset",
-  "refused",
+  // A constant string takes the type its unit or key wants; an INTERVAL suits no numeric key.
+  "string offset accepted",
+  "interval offset refused",
   // Review B6-p2b-4: a minus sign on zero is zero; ROWS / GROUPS round decimals to bigint; a
   // decimal on an integer RANGE key is PostgreSQL's 0A000.
   "signed zero accepted",
@@ -6711,6 +6713,8 @@ export const JSON_GROUP_NESTED_GENERATED_REACH = [
   "multiple NULL groups",
   "ASCII",
   "UTF8",
+  "ICU aggregate order",
+  "numeric aggregate order",
   "observed resident cache",
   "decoded cache retired",
   "unused growth returned",
@@ -7493,6 +7497,8 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "wide rows spilled",
   "different keys spilled",
   "repeated keys spilled",
+  "JSONB keys spilled",
+  "array keys spilled",
   "recent rows",
   "stored rows",
   "refused below its minimum",
@@ -7626,7 +7632,7 @@ export const TEXT_OPERATOR_REACH = [
   "left text",
   "right text",
   "unknown text",
-  "JSONB stays unsupported",
+  "JSONB concatenation",
   "undefined operator",
   "zero",
 ] as const;
@@ -16511,4 +16517,267 @@ export const NARROW_READ_REACH = [
   "beside: none",
   "beside: same column",
   "beside: other column",
+] as const;
+
+/** next/testing/bool-int-cast-pglite.test.ts. */
+export const BOOL_INT_CAST_REACH = [
+  "small",
+  "last_null",
+  "last_value",
+  "select",
+  "sum",
+  "filter",
+  "group",
+  "round trip",
+] as const;
+
+/** next/testing/typed-constants-pglite.test.ts: type names, shapes and outcomes. */
+export const TYPED_CONSTANTS_REACH = [
+  "TIMESTAMPTZ",
+  "TIMESTAMP WITH TIME ZONE",
+  "TIMESTAMP(6) WITH TIME ZONE",
+  "TIMESTAMP WITHOUT TIME ZONE",
+  "TIMESTAMP",
+  "DATE",
+  "TIME",
+  "TIME WITHOUT TIME ZONE",
+  "INTERVAL",
+  "UUID",
+  "JSONB",
+  "JSON",
+  "NUMERIC",
+  "DECIMAL",
+  "NUMERIC(6,1)",
+  "BOOLEAN",
+  "bool",
+  "INTEGER",
+  "int",
+  "INT4",
+  "SMALLINT",
+  "BIGINT",
+  "int8",
+  "DOUBLE PRECISION",
+  "FLOAT8",
+  "REAL",
+  "FLOAT(10)",
+  "TEXT",
+  "VARCHAR",
+  "VARCHAR(2)",
+  "CHARACTER VARYING(2)",
+  "CHARACTER VARYING",
+  "mood",
+  '"mood"',
+  "nosuchtype",
+  "select",
+  "text",
+  "case",
+  "comparison",
+  "argument",
+  "postfix",
+  "a value",
+  "22P02",
+  "22003",
+  "22007",
+  "22008",
+  "42704",
+] as const;
+
+/** next/testing/json-rows-pglite.test.ts: each function's outcomes, and how its rows were read. */
+export const JSON_ROWS_REACH = [
+  ...["array_elements", "array_elements_text", "each", "each_text", "object_keys"].flatMap((name) =>
+    ["json", "jsonb"].flatMap((type) => [
+      `${type}_${name} rows`,
+      `${type}_${name} no rows`,
+      `${type}_${name} 22023`,
+    ]),
+  ),
+  "constant",
+  "parameter",
+  "lateral",
+  "left",
+  "on",
+  "chain",
+  "group",
+  "limit",
+  "count",
+  "derived",
+  "subquery",
+  "after a join",
+  "ordinality",
+  "column names",
+  "left without a match",
+] as const;
+
+/**
+ * next/testing/predicate-precedence-pglite.test.ts: each written form in a predicate PostgreSQL
+ * accepts, in one it refuses, and the statements the predicates stand in.
+ */
+export const PREDICATE_PRECEDENCE_REACH = [
+  ...[
+    "compare",
+    "is",
+    "distinct",
+    "postfix",
+    "in",
+    "between",
+    "any",
+    "like",
+    "arithmetic",
+    "concat",
+    "not",
+    "and",
+    "or",
+    "row",
+  ].map((form) => `${form} accepted`),
+  ...["compare", "distinct", "between", "like"].map((form) => `${form} refused`),
+  "select",
+  "where",
+  "case",
+  "join",
+] as const;
+
+/** next/testing/window-interval-pglite.test.ts: each key, direction and spelling of an offset. */
+export const WINDOW_INTERVAL_REACH = [
+  ...["d", "ts", "tz", "t"].flatMap((column) =>
+    ["PRECEDING", "FOLLOWING"].flatMap((kind) => [`${column} ${kind}`, `${column} ${kind} DESC`]),
+  ),
+  "INTERVAL '$'",
+  "'$'",
+  "'$'::interval",
+  "CAST('$' AS INTERVAL)",
+  "months",
+  "infinite offset",
+  "exclude",
+  "partitioned",
+  "22008",
+  "22013",
+  "42P20",
+] as const;
+
+/** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */
+export const COLLATION_REACH = [
+  ...["value", "filter", "group", "aggregate", "mode", "string", "window", "order", "union"],
+  ...["upper", "lower", "initcap", "stored", "inlined"],
+  ...["42P21", "42P22"],
+] as const;
+
+/** next/testing/row-count-pglite.test.ts: each clause with each constant it takes, and refusals. */
+export const ROW_COUNT_REACH = [
+  ...["LIMIT", "FETCH", "TIES", "OFFSET"].flatMap((clause) =>
+    [
+      ...(clause === "TIES" ? [] : ["NULL"]),
+      ...["0", "1", "2", "5", "+3", "0.4", "0.5", "1.5", "2.5", "1e1", "100001"],
+      ...["250000000", "9223372036854775807", "-0", "-0.4"],
+    ].map((count) => `${clause} ${count}`),
+  ),
+  ...["LIMIT ALL", "LIMIT $1", "FETCH $1", "OFFSET $2", "OFFSET first", "TIES $1"],
+  ...["2201W", "2201X", "22003"],
+] as const;
+
+/** next/testing/aggregate-order-pglite.test.ts: each aggregate over each kind of input. */
+export const AGGREGATE_ORDER_REACH = [
+  ...["sum", "avg", "min", "max", "count", "stddev", "var_pop"].flatMap((fn) =>
+    ["f", "r", "n", "i", "b"].map((column) => `${fn} ${column}`),
+  ),
+  ...["min t", "max t", "count t", "bool_and q", "every q", "bool_or q"],
+  ...["distinct", "filter", "grouped", "two aggregates"],
+  // A failing key, a variance out of range, an unknown column, a nested aggregate, a window call.
+  ...["22012", "22003", "42703", "42803", "0A000"],
+] as const;
+
+/** next/testing/aggregate-order-pglite.test.ts: COLLATE in the ORDER BY of a collecting aggregate. */
+export const AGGREGATE_COLLATION_REACH = [
+  ...["string_agg", "array_agg", "json_agg", "jsonb_agg", "json_object_agg"],
+  ...["C", "POSIX", "ucs_basic", "und-x-icu"],
+  ...["written", "column's", "distinct", "grouped"],
+] as const;
+
+/** next/testing/aggregate-order-pglite.test.ts: FILTER on percentile_cont, percentile_disc, mode. */
+export const ORDERED_SET_FILTER_REACH = [
+  ...["percentile_cont", "percentile_disc", "mode", "grouped"],
+  ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
+  "EXISTS (SELECT 1)",
+  ...["22012", "42883", "42804", "42803", "42P20", "0A000"],
+] as const;
+
+/** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
+export const INTERVAL_ARITHMETIC_REACH = [
+  ...["+", "-", "* double", "* integer", "* numeric", "/ double", "/ integer", "/ numeric"].flatMap(
+    (form) => [`${form} value`, `${form} null`, `${form} 22008`],
+  ),
+  "negate value",
+  "negate null",
+  "negate 22008",
+  "number first value",
+  "number first null",
+  "number first 22008",
+  "/ double 22012",
+  "/ integer 22012",
+  "/ numeric 22012",
+  "date and time value",
+  "date and time null",
+  "infinite",
+  "table",
+] as const;
+
+/**
+ * next/testing/array-functions-pglite.test.ts: each function with a value and with NULL,
+ * array_position over every element type, and the refusals.
+ */
+export const ARRAY_FUNCTIONS_REACH = [
+  ...["array_length", "array_ndims", "array_lower", "array_upper", "cardinality", "at"].flatMap(
+    (form) => [`${form} value`, `${form} null`],
+  ),
+  ...["i", "t", "m", "f", "r", "v", "d", "z", "u", "b", "g"].flatMap((column) => [
+    `position ${column} value`,
+    `position ${column} null`,
+  ]),
+  "position start",
+  "position mixed types",
+  "position 0A000",
+  "position 22004",
+  "row",
+  "table",
+  "filter",
+] as const;
+
+/** next/testing/jsonb-functions-pglite.test.ts: each form's outcomes, and how its row was read. */
+export const JSONB_FUNCTIONS_REACH = [
+  ...["@>", "<@", "?", "?|", "?&", "||", "typeof"].flatMap((form) => [
+    `${form} value`,
+    `${form} null`,
+  ]),
+  ...[
+    "#>",
+    "#>>",
+    "- key",
+    "- position",
+    "- keys",
+    "jsonb_set",
+    "jsonb_set at an end",
+    "array_length",
+  ].flatMap((form) => [`${form} value`, `${form} null`]),
+  ...["- key", "- position", "- keys", "jsonb_set", "jsonb_set at an end", "array_length"].map(
+    (form) => `${form} 22023`,
+  ),
+  "jsonb_set 22004",
+  "jsonb_set 22P02",
+  "row",
+  "table",
+  "filter",
+  "text",
+  "case",
+] as const;
+
+/** next/testing/structural-equality-pglite.test.ts: each form, over JSONB and each element type. */
+export const STRUCTURAL_EQUALITY_REACH = [
+  ...[
+    ...["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "in list"],
+    ...["in subquery", "exists", "join", "group", "distinct", "distinct on", "count distinct"],
+    ...["set operation", "nullif", "case", "extremum", "row", "order", "window"],
+  ].flatMap((form) => [`${form} jsonb`, `${form} array`]),
+  ...["i", "g", "t", "m", "f", "r", "v", "z", "u", "b"].flatMap((element) =>
+    ["=", "in list", "join", "group"].map((form) => `${form} ${element}`),
+  ),
+  "refused 42883",
 ] as const;

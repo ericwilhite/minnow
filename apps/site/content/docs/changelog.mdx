@@ -108,6 +108,46 @@ for the semver and stored-format compatibility policy.
   [joins](/docs/sql/select#joins).
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
+- **More of PostgreSQL's SQL (`@minnowdb/core`).** Each of these returns PostgreSQL's values, types,
+  and errors:
+  - Casts between `BOOLEAN` and `INTEGER`: `flag::int`, `n::boolean`, `SUM(done::int)`.
+  - A type name before a string constant, for every type Minnow has: `TIMESTAMPTZ '2026-01-01 00:00+00'`,
+    `TIMESTAMP WITH TIME ZONE '...'`, `UUID '...'`, `JSONB '...'`, `NUMERIC(6, 1) '1.5'`,
+    `BOOLEAN 'true'`, and your own enums. A `DATE` or `TIMESTAMP` constant with an invalid value now
+    fails with PostgreSQL's code, `22007` or `22008`.
+  - JSONB operators: `@>` and `<@` (containment), `?`, `?|`, and `?&` (a key exists), `||` (merge), and
+    `-` (delete a key, a position, or a list of keys). `#>` and `#>>` read a path in `JSON` and
+    `JSONB`. New functions: `jsonb_set`, `jsonb_typeof`, `json_typeof`, `jsonb_array_length`, and
+    `json_array_length`. A `?` after a value is the operator, and any other `?` is still a
+    placeholder.
+  - JSON functions in `FROM`: `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_each`,
+    `jsonb_each_text`, `jsonb_object_keys`, and their `json_` forms. They read constants, parameters,
+    and columns of the tables before them (`FROM p, jsonb_array_elements_text(p.tags) AS tag`), with
+    `LATERAL`, `LEFT JOIN … ON true`, `WITH ORDINALITY`, and column aliases.
+  - Array functions: `array_length`, `cardinality`, `array_position`, `array_lower`, `array_upper`,
+    and `array_ndims`.
+  - Interval arithmetic: `INTERVAL '1 day' * n`, `n * INTERVAL '1 day'`, `INTERVAL '1 month' / 4`,
+    `interval + interval`, `interval - interval`, `-interval`, and `INTERVAL '1 day' + placed_at`.
+  - `IS` after a comparison without parentheses: `a > 3 IS NULL`, `t LIKE 'a%' IS NOT TRUE`,
+    `x IN (1, 2) IS NULL`. `ISNULL` and `NOTNULL` are accepted. `~~` and its variants now bind as
+    tightly as `||`, as in PostgreSQL.
+  - Window frames over time: `RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW` with one
+    `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` key. A frame offset can be a string (`'1 month'`) or
+    any expression without columns. `OVER (w ORDER BY … ROWS …)` and `WINDOW w2 AS (w …)` extend a
+    named window.
+  - `ORDER BY` in any aggregate (`SUM(x ORDER BY y)`), and `FILTER` on `PERCENTILE_CONT`,
+    `PERCENTILE_DISC`, and `MODE`.
+  - `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and row counts above 100,000.
+  - `UPPER`, `LOWER`, and `INITCAP` of text under `COLLATE "C"` now change only ASCII letters, also
+    when the text comes from an aggregate, a subquery, or a function. Text whose two collations
+    disagree is refused with `42P21` or `42P22`.
+  - `ORDER BY … COLLATE` inside an aggregate, such as
+    `STRING_AGG(name, ',' ORDER BY name COLLATE "und-x-icu")`, now orders by that collation. Before,
+    it was ignored.
+  - Equality and order of `JSONB` and arrays: `=`, `<>`, `<`, `IS [NOT] DISTINCT FROM`, `IN`, joins,
+    `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT …)`, `UNION`, `INTERSECT`, `EXCEPT`, `NULLIF`,
+    `GREATEST`, and `LEAST`. `'1.0'::jsonb` equals `'1'::jsonb`, and the order of keys does not
+    matter. `JSON` has no equality, as in PostgreSQL (`42883`).
 
 ### Changed
 

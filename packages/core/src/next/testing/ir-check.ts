@@ -698,6 +698,23 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         fail(where, "series argument types");
       return;
     }
+    case "jsonRows": {
+      checkRel(rel.input, catalog);
+      const carried = rel.input.output.length - 1;
+      const document = at(rel.input.output, carried).type;
+      if (document.kind !== "json") fail(where, "JSON rows of another type");
+      const text: PhysicalType = { kind: "text" };
+      const value = rel.text ? text : document;
+      const types = [
+        ...rel.input.output.slice(0, carried).map((column) => column.type),
+        ...(rel.rows === "elements" ? [value] : rel.rows === "keys" ? [text] : [text, value]),
+        ...(rel.ordinality ? [{ kind: "int64" } as const] : []),
+      ];
+      if (types.length !== rel.output.length) fail(where, "JSON rows width");
+      for (const [index, type] of types.entries())
+        if (!sameBase(at(rel.output, index).type, type)) fail(where, "JSON rows column type");
+      return;
+    }
     case "recursive": {
       if (context.workTables.has(rel.workTable)) fail(where, "work table bound twice");
       checkRel(rel.base, catalog);

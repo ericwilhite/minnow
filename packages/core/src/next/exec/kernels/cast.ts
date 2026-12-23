@@ -48,6 +48,7 @@ import {
 } from "../errors.js";
 import { compileJson } from "./json.js";
 import { compileArrayElementCast } from "./array.js";
+import { compileBoolIntCast } from "./bool-cast.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
 import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
@@ -1025,6 +1026,11 @@ export function compileCast(
       type.kind === "uuid")
   )
     return compileTextInputCast(type, input, arena);
+  if (
+    (from.kind === "bool" && type.kind === "int32") ||
+    (from.kind === "int32" && type.kind === "bool")
+  )
+    return compileBoolIntCast(type, input, arena);
   if (from.kind === "date" && type.kind === "timestamp")
     return new DateToTimestamp(type, input, arena);
   if (from.kind === "timestamp" && type.kind === "date")

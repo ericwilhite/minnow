@@ -82,6 +82,23 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   ],
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
+  ["SELECT 1 FROM jsonb_array_elements('[1]') AS x(a, b)", 'table "x" has 1 columns available but'],
+  [
+    "SELECT 1 FROM a RIGHT JOIN jsonb_array_elements(to_jsonb(a.id)) AS x ON true",
+    "invalid reference to FROM-clause entry for table in the arguments of x",
+  ],
+  [
+    "SELECT 1 FROM jsonb_array_elements(to_jsonb(count(*))) AS x",
+    "aggregate functions are not allowed in functions in FROM",
+  ],
+  [
+    "SELECT 1 FROM jsonb_array_elements(to_jsonb(row_number() OVER ())) AS x",
+    "window functions are not allowed in functions in FROM",
+  ],
+  [
+    "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(to_jsonb(ARRAY[a.id])) AS x)",
+    "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+  ],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],
   ["SELECT z.* FROM a", "Unknown table for z.*: "],
   [
@@ -141,6 +158,16 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   [
     "SELECT count(*) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM a",
     "GROUPS frames require ORDER BY inside",
+  ],
+  ["SELECT count(*) OVER w FROM a", "Unknown window name: w"],
+  ["SELECT count(*) OVER w FROM a WINDOW w AS (), w AS ()", "Duplicate window name: w"],
+  [
+    "SELECT count(*) OVER (w PARTITION BY id) FROM a WINDOW w AS (ORDER BY id)",
+    'cannot override PARTITION BY clause of window "w"',
+  ],
+  [
+    "SELECT count(*) OVER (w) FROM a WINDOW w AS (ORDER BY id ROWS 1 PRECEDING)",
+    'cannot copy window "w" because it has a frame clause',
   ],
   // Review B6-p2b-3 finding 3: an unknown HAVING name, and invalid frame offsets.
   ["SELECT id FROM a GROUP BY id HAVING nope > 0", 'column "nope" does not exist'],
@@ -229,6 +256,20 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT s.n FROM a, LATERAL (SELECT max(a.v) AS n FROM b WHERE b.id < a.id) s",
     "aggregate functions are not allowed in FROM clause of their own query level",
   ],
+  ["SELECT id FROM a LIMIT -1", "LIMIT must not be negative"],
+  [
+    "SELECT id FROM a ORDER BY id FETCH FIRST NULL ROWS WITH TIES",
+    "row count cannot be null in FETCH FIRST",
+  ],
+  ["SELECT id FROM a OFFSET -1", "OFFSET must not be negative"],
+  [
+    "SELECT upper(id::text ORDER BY id) FROM a",
+    "ORDER BY specified, but upper is not an aggregate function",
+  ],
+  [
+    "SELECT sum(id ORDER BY row_number() OVER ()) FROM a",
+    "aggregate function calls cannot contain window function calls",
+  ],
   // Refusals of SQL PostgreSQL runs.
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
@@ -248,6 +289,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   [
     "SELECT count(*) OVER (ORDER BY id RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) FROM a",
     "Window frame offsets other than numeric literals are not supported",
+    "published",
   ],
 ];
 

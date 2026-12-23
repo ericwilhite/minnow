@@ -20,13 +20,14 @@ import {
   type ParameterTypes,
   type Typed,
 } from "./coerce.js";
+import { columnCollation, type Collating } from "./collation.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
 import type { OuterResolver } from "./from.js";
 
 /** An output column of a lowered relation, with what result descriptors need. */
-export interface RelColumn {
+export interface RelColumn extends Collating {
   readonly record?: true;
   /** PostgreSQL `varchar` (OID 1043) vs `text` (OID 25) distinction for ORDER BY cast matching. */
   readonly varchar?: true;
@@ -39,7 +40,6 @@ export interface RelColumn {
   readonly nullable: boolean;
   /** Renders as a JS bigint (R17.1). */
   readonly big: boolean;
-  readonly collation?: string;
 }
 
 /** Normalized block metadata for PostgreSQL `ORDER BY` duplicate-alias / subquery equivalence. */
@@ -186,6 +186,7 @@ export class PlanBuilder {
       nullable: true,
       big: only.big,
       ...(only.varchar ? { varchar: true as const } : {}),
+      ...columnCollation(only),
     };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
@@ -363,7 +364,7 @@ export function relationScope(columns: readonly RelColumn[], qualifiers: readonl
         nullable: found.nullable,
         big: found.big,
         ...(found.record ? { record: true as const } : {}),
-        ...(found.collation === undefined ? {} : { collation: found.collation }),
+        ...columnCollation(found),
       };
     },
   };

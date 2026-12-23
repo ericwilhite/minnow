@@ -19,6 +19,8 @@ export interface GeneratedNestedCase {
   readonly nullGroups: number;
   readonly unicode: boolean;
   readonly descending: boolean;
+  /** Orders the aggregate by ICU text, the one key a sort decodes. */
+  readonly collated: boolean;
 }
 export function generatedNestedSql(data: GeneratedNestedCase): string {
   const total = data.widths.reduce((sum, width) => sum + width, 0);
@@ -32,7 +34,10 @@ export function generatedNestedSql(data: GeneratedNestedCase): string {
     const literal = "'" + JSON.stringify(value).replaceAll("'", "''") + "'::jsonb";
     return `CASE WHEN n>${String(4 - data.nullGroups)} AND (n-${String(5 - data.nullGroups)})%${String(widths.length)}=${String(index)} THEN NULL ELSE ${literal} END`;
   });
-  return `SELECT json_agg(n ORDER BY n ${data.descending ? "DESC" : "ASC"})::text j FROM(VALUES(1),(2),(3),(4))q(n) GROUP BY ${group.join(",")}`;
+  const order = data.collated
+    ? `(repeat('k', ${String(widths[0] ?? 1)}) || n) COLLATE "und-x-icu"`
+    : "n";
+  return `SELECT json_agg(n ORDER BY ${order} ${data.descending ? "DESC" : "ASC"})::text j FROM(VALUES(1),(2),(3),(4))q(n) GROUP BY ${group.join(",")}`;
 }
 export function observeNestedLifetime(history: JsonHistory) {
   const native = new Map<string, Grant>();

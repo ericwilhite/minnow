@@ -92,6 +92,10 @@ Canonical traversal is iterative and charged. It writes an object's members in k
 sorted window of the next ones (`jsonb-key-window.ts`), as large as the grant has room for: an
 object that fits is scanned twice, a wider one once more for each half window, and without room for
 16 members once for each member.
+`@>`, `<@`, `?`, `?|`, `?&`, `#>`, `#>>`, `jsonb || jsonb`, `jsonb - …`, `jsonb_set`, `json[b]_typeof`
+and `json[b]_array_length` do not use that frame: they are synchronous batch kernels over the
+canonical bytes (`exec/kernels/json-inspect.ts`, `json-edit.ts`). A result is a list of spans of the
+arguments (`json-spans.ts`), charged at its exact size and copied once.
 
 ## Write-path measurements
 
@@ -1181,7 +1185,8 @@ checks future roots leave native epoch/log/root/metadata images unchanged with z
 - Memcomparable: byte order gives SQL order, and byte equality gives SQL equality.
 - Equality keys (persisted) and sort keys (query time) are separate.
 - Persisted index keys are scalar types only. Indexes on arrays and JSON are refused at DDL; those
-  types sort and group through the semantic comparators in `exec/semantic.ts`.
+  types compare through `exec/kernels/structural-order.ts`, which walks two stored values, and group
+  and hash-join by an equality key of one query (`keys/structural-key.ts`), which no index stores.
 - An enum index is equality-only (its key is the label). ORDER BY enum uses the declaration rank.
 - Operators encode a whole batch straight from vectors into a reused buffer (`encodeKeyBatch`). Its
   buffers are allocated from a grant, stop at the batch byte target (one oversized key is held
@@ -2569,7 +2574,7 @@ counts spill into radix partitions under pressure using the shared spill pool; a
 on-disk directory keeps one tail reference per partition. Fully colliding partitions use a
 one-class pass. Stored representative ordinals preserve the first left value's float zero
 sign, NUMERIC scale and INTERVAL fields across reverse spill-page traversal. Types with
-unsupported equality remain typed refusals: JSONB/arrays, locators, blank-padded CHAR and
+unsupported equality remain typed refusals: locators, blank-padded CHAR and
 zero or more than 31 columns. Plain JSON is a PG 42883 type error. The frozen catalogue also executes guide-9 JSON extraction and guide-14/15 calendar/recursive
 queries; guide-7/8 JSON construction/aggregation remain refused. The operator/tape budget proof excludes the shared scratch service's
 currently uncharged extent-list metadata (B1 owns that follow-up). No public API,
@@ -2620,7 +2625,8 @@ shipped-engine or stored-format change.
   the shared `array_out` renderer for casts and FTS renderer2: dimensions, lower bounds,
   element NULLs and quoting survive. The FTS document limit applies only to FTS.
   Text `||` accepts a non-array scalar on either side when the other operand is text.
-  JSONB/BYTEA concatenation remains typed-refused; two known non-text operands without
+  `jsonb || jsonb` merges documents (`exec/kernels/json-edit.ts`). BYTEA concatenation remains
+  typed-refused; two known non-text operands without
   their own supported overload raise 42883 rather than being silently stringified.
 - SQL TIMESTAMP literals preserve source microseconds through parsing, plan clones and expression
   identity; lowering uses integer calendar/fraction fields, not the legacy millisecond Date.
@@ -3232,9 +3238,9 @@ shipped-engine or stored-format change.
   rank refusals and actual radix passes. These are structural diagnostics, not timing claims.
 - An ICU `COLLATE` sorts by query-wide ranks from `Intl.Collator` (ties by bytes) when the
   distinct values fit; otherwise, and for JSON and array keys, a value comparator (compare
-  mode), in memory and across runs (DECISIONS.md C8). Compare mode decodes each row's JSONB,
-  array and ICU text keys once, as the row arrives (for a merge, once per page), and charges the
-  decoded values to the grant, so a run's comparisons never decode.
+  mode), in memory and across runs (DECISIONS.md C8). Compare mode reads JSONB and
+  array keys as stored. It decodes each row's ICU text keys once, as the row arrives (for a merge,
+  once per page), and charges the decoded values to the grant, so a run's comparisons never decode.
 - Top-N periodically compacts buffered candidates to the best k rows (WITH TIES kept).
   Once a threshold is available, rows whose first fixed-width numeric key is strictly worse
   are rejected before key encoding. First-key ties and unsupported first-key types retain the
@@ -3410,7 +3416,10 @@ the target dataset and the separate 1M-row component runs.
     NUMERIC variances from count(x), sum(x) and sum(x²) (`lower/variance.ts`).
     NUMERIC results are exact on both routes, with PostgreSQL's display scales and no typmod.
 - Frames follow PostgreSQL:
-  - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC ordering key with an offset is not yet supported, independently of the aggregate argument;
+  - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC or INTERVAL ordering key with an offset is not yet supported, independently of the aggregate argument;
+  - an INTERVAL offset over a DATE, TIMESTAMP or TIME key (`window-interval.ts`): each row's target
+    (key ± offset) is computed when the row is read, and never falls behind the one before it, as
+    PostgreSQL's frame edges only move forward. The streamed route keeps the targets in its ring;
   - EXCLUDE CURRENT ROW, GROUP and TIES;
   - for a non-NULL row, RANGE offsets treat NULL keys as below every value (NULLS FIRST) or
     above every value (NULLS LAST).

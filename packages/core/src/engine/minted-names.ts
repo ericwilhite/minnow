@@ -109,7 +109,9 @@ type NativeKind =
   /** A page row's sort key or early computed value beside its columns (lower/page-first.ts). */
   | "page value"
   /** A page row's position, to restore the page's order above its joins. */
-  | "page position";
+  | "page position"
+  /** A set-returning JSON function in FROM (engine/json-row-sources.ts). */
+  | "json rows";
 
 export type MintKind = keyof typeof LEGACY | NativeKind;
 

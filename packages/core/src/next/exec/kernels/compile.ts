@@ -40,13 +40,17 @@ import type { SequenceSession } from "../executor.js";
 import { compileArithmetic, compileNegate, type ArithOp } from "./arith.js";
 import { bindCall } from "./bindings.js";
 import { compileCase, compileCoalesce } from "./case.js";
+import { compileIntervalArithmetic } from "./interval-arithmetic.js";
 import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
 import { compileRegex } from "./regex.js";
+import { compileJsonEdit } from "./json-edit.js";
+import { compileJsonInspect } from "./json-inspect.js";
 import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
+import { compileArrayInspect } from "./array-inspect.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import {
@@ -677,10 +681,16 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         : compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
+    case "jsonInspect":
+      return compileJsonInspect(expr.fn, expr.type, args, arena);
+    case "jsonEdit":
+      return compileJsonEdit(expr.fn, expr.type, args, arena);
     case "sqlJson":
       return compileSqlJson(expr.fn, expr.type, args, arena);
     case "regex":
       return compileRegex(expr.fn, expr.type, args, arena);
+    case "arrayInspect":
+      return compileArrayInspect(expr.fn, expr.type, args, arena);
     case "array":
       return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {
@@ -730,6 +740,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         throw new TypeError("Temporal subtraction takes two arguments");
       return compileTemporalSubtract(expr.type, left, right, arena);
     }
+    case "intervalArith":
+      return compileIntervalArithmetic(expr.type, expr.fn, args, arena);
     case "timeArith": {
       const [left, right] = args;
       if (left === undefined || right === undefined)

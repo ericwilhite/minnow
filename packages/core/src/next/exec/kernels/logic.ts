@@ -12,6 +12,7 @@ import type { PhysicalType } from "../../types.js";
 import type { Batch, FlatVector, Selection, Validity, Vector } from "../../vector/vector.js";
 import { slotOrder } from "./compare.js";
 import { constantIsNull } from "./numeric.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./structural-order.js";
 import {
   nullConstant,
   countIn,
@@ -516,6 +517,8 @@ class InListNode implements Compiled {
   #lookup: InLookup | null = null;
   #lookupBuilt = false;
   readonly #lookupValues: Array<FlatVector | null> = [];
+  /** JSONB and arrays: equal values can have different bytes. */
+  readonly #structural: StructuralOrder | null;
   constructor(
     readonly negated: boolean,
     readonly arg: Compiled,
@@ -525,6 +528,7 @@ class InListNode implements Compiled {
     arena: OutputArena,
   ) {
     this.#out = new BoolOutput(arena);
+    this.#structural = structuralOrder(arg.type);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const value = this.arg.evaluate(batch, rows);
@@ -696,7 +700,13 @@ class InListNode implements Compiled {
         continue;
       }
       const [itemFlat, itemSlot] = slotOf(item, row);
-      if (slotOrder(flat, slot, itemFlat, itemSlot) === 0) return TRUE;
+      const structural = this.#structural;
+      if (
+        structural === null
+          ? slotOrder(flat, slot, itemFlat, itemSlot) === 0
+          : structural.same(slotSpan(flat, slot), slotSpan(itemFlat, itemSlot))
+      )
+        return TRUE;
     }
     return sawNull ? NULL : FALSE;
   }

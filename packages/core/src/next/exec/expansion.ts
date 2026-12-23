@@ -182,8 +182,23 @@ function expandedBytes(expr: ScalarExpr, bytesOf: (expr: ScalarExpr) => number):
     case "regexp_substr":
     case "json_query":
     case "json_value":
+    case "json_extract_path":
+    case "json_extract_path_text":
+    case "jsonb_delete":
+    case "jsonb_delete_keys":
     case "array_at":
+    case "lower_c":
+    case "upper_c":
+    case "initcap_c":
       return at(0);
+    case "json_typeof":
+    case "jsonb_typeof":
+      return 8;
+    case "jsonb_concat":
+      return at(0) + at(1) + 4;
+    case "jsonb_set":
+      // A new key is an element of the path, escaped (`\u0001`), and its separators.
+      return at(0) + 6 * at(1) + at(2) + 8;
     case "greatest":
     case "least":
       return expr.args.reduce((most, arg) => Math.max(most, bytesOf(arg)), 0);

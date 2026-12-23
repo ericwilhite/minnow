@@ -342,7 +342,7 @@ async function json(cursor: Cursor, account: ValidationAccount, binary: boolean)
     numberState = 0,
     literal = "",
     literalAt = 0;
-  // Native JSONB semantics (exec/semantic.ts parseJsonb; PG NUMERIC/Unicode limits).
+  // Native JSONB semantics (kernels/jsonb-canonical.ts; PG NUMERIC/Unicode limits).
   // Keep only counters and one pending UTF-16 unit, never token text or parsed values.
   const unit = (code: number) => {
     if (!binary) return;

@@ -183,7 +183,8 @@ function preflight(rel: AggregateRel): void {
   for (const call of rel.aggregates) {
     if (UNSUPPORTED.has(call.fn))
       throw new UnsupportedPlanError(`the aggregate ${call.fn}`, { construct: "aggregate" });
-    if (call.orderBy.length > 0)
+    // A DISTINCT call's order is its external sort's (ExternalCall); this operator only sizes it.
+    if (call.orderBy.length > 0 && !call.distinct)
       throw new UnsupportedPlanError("ordered aggregates", { construct: "aggregate" });
     if (call.args.length > 1)
       throw new UnsupportedPlanError(`${call.fn} with ${String(call.args.length)} arguments`, {

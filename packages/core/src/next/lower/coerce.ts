@@ -379,7 +379,7 @@ export function canImplicitlyCast(from: PhysicalType, to: PhysicalType): boolean
 const NUMERIC_KINDS = new Set(["int32", "int64", "float32", "float64", "decimal"]);
 
 /** PostgreSQL's assignment context: implicit casts, numeric narrowing, anything to text. */
-function canAssign(from: PhysicalType, to: PhysicalType): boolean {
+export function canAssign(from: PhysicalType, to: PhysicalType): boolean {
   if (canImplicitlyCast(from, to)) return true;
   if (NUMERIC_KINDS.has(from.kind) && NUMERIC_KINDS.has(to.kind)) return true;
   if (to.kind === "text") return true;
@@ -966,6 +966,17 @@ export function comparisonType(
         "42883",
       );
   }
+  // The array operators take two arrays of one element type (anyarray), whatever cast joins them.
+  const arrays = values.filter(
+    (value) => value.pending === undefined && value.expr.type.kind === "array",
+  );
+  const [array] = arrays;
+  const other = arrays.find((value) => array !== undefined && !sameElements(array, value));
+  if (array !== undefined && other !== undefined)
+    throw new PlanningError(
+      `operator does not exist: ${nameOf(array)} ${operator} ${nameOf(other)}`,
+      "42883",
+    );
   let common: PhysicalType;
   try {
     common = commonType(values, "comparison");
@@ -1005,6 +1016,21 @@ export function comparisonType(
   // An operator takes numeric, never numeric(5,2): `n52 = g` must not cast the bigint into the
   // column's modifier (22003 where PostgreSQL compares). CHAR keeps its blank-padded type.
   return withoutNumericModifier(common);
+}
+
+function sameElements(left: Typed, right: Typed): boolean {
+  const { type: a } = left.expr,
+    { type: b } = right.expr;
+  return a.kind === "array" && b.kind === "array" && sameBase(a.element, b.element);
+}
+
+/**
+ * Refuses a key PostgreSQL has no operator for (42883): JSON (JSONB has them) can neither order rows
+ * nor put equal ones together.
+ */
+export function requireKeyType(type: PhysicalType, what: "ordering" | "equality"): void {
+  if (type.kind === "json" && !type.binary)
+    throw new PlanningError(`could not identify an ${what} operator for type json`, "42883");
 }
 
 /** numeric(p, s) as numeric; any other type as it is. */

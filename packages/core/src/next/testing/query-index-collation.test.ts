@@ -35,8 +35,9 @@ function sorted(rows: readonly unknown[]): unknown[] {
     .map((row) => JSON.parse(row) as unknown);
 }
 
-/** The executor's byte collations (exec/kernels/compare.ts, exec/kernels/compile.ts IN). */
-const BYTE = new Set<string | null>([null, "C", "default"]);
+/** The executor's byte collations (exec/kernels/compare.ts, exec/kernels/compile.ts IN); lowering
+ * reads "POSIX" as "C", its other name. */
+const BYTE = new Set<string | null>([null, "C", "POSIX", "default"]);
 const VALUES = ["a", "A", "b", "B", "ab", "é", "e", "z"];
 
 const history = fc.record({

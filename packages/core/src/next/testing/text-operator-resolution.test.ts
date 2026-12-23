@@ -31,20 +31,25 @@ for (const seed of seedsFor("text-operator", [47071, 47072]))
               lhs =
                 mode === 0 ? "'x'::text" : mode === 3 ? (type === "jsonb" ? "'[]'" : "'x'") : value,
               rhs = mode === 1 ? "'y'::text" : value,
-              sql = `SELECT ${lhs}||${rhs} v`;
-            if (mode < 2 || (mode === 3 && type !== "jsonb")) {
+              // The drivers read JSONB differently, so it is compared as text.
+              sql =
+                type === "jsonb" && mode >= 2
+                  ? `SELECT (${lhs}||${rhs})::text v`
+                  : `SELECT ${lhs}||${rhs} v`;
+            if (mode < 2 || mode === 3 || type === "jsonb") {
               const expected = (await pg.query(sql)).rows,
                 actual = await core.execute(sql);
               if (!("batches" in actual)) throw new Error("Rows required");
               expect(oracleRows(actual)).toEqual(expected);
-              reach.reach(mode === 0 ? "left text" : mode === 1 ? "right text" : "unknown text");
-            } else if (type === "jsonb") {
-              await pg.query(sql);
-              await expect(core.execute(sql)).rejects.toMatchObject({
-                code: "MINNOW_UNSUPPORTED_PLAN",
-                sqlState: "0A000",
-              });
-              reach.reach("JSONB stays unsupported");
+              reach.reach(
+                mode === 0
+                  ? "left text"
+                  : mode === 1
+                    ? "right text"
+                    : type === "jsonb"
+                      ? "JSONB concatenation"
+                      : "unknown text",
+              );
             } else {
               await expect(pg.query(sql)).rejects.toMatchObject({ code: "42883" });
               await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: "42883" });

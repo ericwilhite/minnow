@@ -270,6 +270,8 @@ export function compileCalendarAdd(
     if (fn === "sub" && left.type.kind === "date" && right.type.kind === "int32")
       return new DateIntAdd(type, left, right, true, arena);
   }
+  if (fn === "add" && left.type.kind === "interval")
+    return compileCalendarAdd(type, fn, right, left, arena);
   if (
     type.kind !== "timestamp" ||
     (left.type.kind !== "date" && left.type.kind !== "timestamp") ||

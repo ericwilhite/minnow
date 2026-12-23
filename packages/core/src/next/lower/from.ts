@@ -60,6 +60,7 @@ import {
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  requireKeyType,
   rememberUnfoldedExpr,
   settle,
   unfoldedScalarExpr,
@@ -73,9 +74,15 @@ import {
   lowerPredicate,
   lowerExpression,
   type Scope,
-  type Collated,
   type SubqueryRequest,
 } from "./expressions.js";
+import {
+  collationOf,
+  columnCollation,
+  setCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
 import {
   andOf,
   at,
@@ -95,6 +102,8 @@ import { lowerWindowed } from "./windows.js";
 import { aggregateResult } from "../ir/functions.js";
 import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
+import { rowsOf, takeRowsDocument, type RowsRecursion } from "../../engine/json-row-sources.js";
+import { jsonRowsColumns, jsonRowsDocument, jsonRowsOver } from "./json-rows.js";
 
 export const SOURCE_STRIDE = 1 << 16;
 /** The local index of a table source's row locator. */
@@ -138,7 +147,7 @@ interface Unit {
 
 type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 
-interface Resolved {
+interface Resolved extends Collating {
   readonly label?: string;
   readonly record?: true;
   readonly varchar?: true;
@@ -147,7 +156,6 @@ interface Resolved {
   readonly type: PhysicalType;
   readonly nullable: boolean;
   readonly big: boolean;
-  readonly collation?: string;
 }
 
 interface Entry {
@@ -170,6 +178,8 @@ interface Entry {
   indexedColumn?(local: number): boolean;
   /** Semantic ORDER BY equivalence metadata for derived/union/windowed/recursive sources. */
   readonly orderMeta?: unknown;
+  /** A JSON function whose document reads the entries to its left: it has no unit of its own. */
+  readonly rows?: RowsRecursion;
 }
 
 interface Conjunct {
@@ -223,7 +233,7 @@ function relationEntry(
           ...(found.varchar ? { varchar: true as const } : {}),
           ...(found.orderOrigin === undefined ? {} : { orderOrigin: found.orderOrigin }),
           ...(found.record ? { record: true as const } : {}),
-          ...(found.collation === undefined ? {} : { collation: found.collation }),
+          ...columnCollation(found),
         };
   };
   return {
@@ -435,6 +445,39 @@ export function lowerFrom(
             };
       return relationEntry(id, kind, nullSupplied, qualifiers, renamed, builder);
     };
+    const rows = rowsOf(source);
+    if (rows !== undefined) {
+      if (join !== null && takeRowsDocument(join.on).document !== undefined) {
+        const columns = jsonRowsColumns(rows, kind === "left");
+        const none: Rel = {
+          op: "values",
+          id: builder.id(),
+          rows: [],
+          output: outputColumns(columns),
+        };
+        return { ...derived({ rel: none, columns }), rows };
+      }
+      const width = jsonRowsColumns(rows, false).length;
+      const block = { ...rows.base, select: rows.base.select.slice(width) };
+      const input = lowerInner(
+        isPreparedQuery(block) ? block : prepareNestedQuery(block, builder.catalog),
+        builder,
+        options.outer,
+      );
+      const [given] = input.columns;
+      if (given === undefined) throw new PlanningError("a JSON source without a document", "XX000");
+      const document = jsonRowsDocument(
+        rows,
+        input.pending?.[0] ?? {
+          expr: column(0, given.type),
+          nullable: given.nullable,
+          big: given.big,
+        },
+        builder,
+      );
+      const over = jsonRowsOver(rows, { ...input, columns: [], rows: 1 }, document, false, builder);
+      return derived(over);
+    }
     if (source.derived !== undefined)
       return derived(lowerInner(source.derived, builder, options.outer));
     if (source.union !== undefined)
@@ -490,7 +533,7 @@ export function lowerFrom(
       big: found.big,
       ...(found.varchar ? { varchar: true as const } : {}),
       ...(found.record ? { record: true as const } : {}),
-      ...(found.collation === undefined ? {} : { collation: found.collation }),
+      ...columnCollation(found),
     };
   };
   const attachments: Attachment[] = [];
@@ -725,10 +768,11 @@ export function lowerFrom(
     if (request.kind === "quantified") {
       if (innerColumn === undefined)
         throw new PlanningError("subquery must return only one column", "42601");
-      const innerTyped: Typed = {
+      const innerTyped: Collated = {
         expr: column(0, innerColumn.type),
         nullable: innerColumn.nullable,
         big: innerColumn.big,
+        ...columnCollation(innerColumn),
       };
       const type = baseType(
         comparisonType(
@@ -753,7 +797,7 @@ export function lowerFrom(
         test: test.expr,
         cmp: request.cmp,
         quantifier: request.quantifier,
-        collation: request.test.collation ?? null,
+        collation: collationOf([request.test, innerTyped], "string comparison"),
       };
     }
     const result: RelColumn =
@@ -764,6 +808,7 @@ export function lowerFrom(
             nullable: true,
             big: innerColumn?.big ?? false,
             ...(innerColumn?.varchar ? { varchar: true as const } : {}),
+            ...columnCollation(innerColumn ?? {}),
           }
         : {
             name: mint("subquery"),
@@ -1074,6 +1119,7 @@ export function lowerFrom(
       nullable: result.nullable,
       big: result.big,
       ...(result.varchar ? { varchar: true as const } : {}),
+      ...columnCollation(result),
     };
   }
 
@@ -1121,7 +1167,7 @@ export function lowerFrom(
     );
     const probeKey = coerce(request.test, type, "implicit", builder.parameters);
     const buildKey = coerce(tested, type, "implicit", builder.parameters);
-    const collation = request.test.collation ?? (tested as Collated).collation ?? null;
+    const collation = collationOf([request.test, tested], "string comparison");
     const hashedTest = byteCollation(collation);
     const correlated: Array<{ probe: ScalarExpr; build: ScalarExpr }> = [];
     const filter: ScalarExpr[] = [];
@@ -1296,9 +1342,25 @@ export function lowerFrom(
 
   // Join conditions, typed once every entry exists.
   const joinConditions = new Map<number, Typed[]>();
-  for (const [position, join] of joins.entries()) {
+  const documents = new Map<number, Typed>();
+  for (const [position, given] of joins.entries()) {
     const entry = entries[position + 1];
     if (entry === undefined) continue;
+    let join = given;
+    if (entry.rows !== undefined) {
+      const { on, ...rest } = given;
+      const taken = takeRowsDocument(on);
+      if (taken.document === undefined)
+        throw new PlanningError("a JSON source without a document", "XX000");
+      join = taken.on === undefined ? rest : { ...rest, on: taken.on };
+      // As an outer join's ON below: a correlated subquery would need its apply before this join.
+      const left: Scope = { ...makeScope(entries.slice(0, position + 1)) };
+      delete left.subquery;
+      documents.set(
+        entry.source,
+        jsonRowsDocument(entry.rows, lowerExpression(taken.document, left, builder.state), builder),
+      );
+    }
     const conditions: Typed[] = [];
     if (!isCrossJoinPlan(join)) {
       const keyed = !(
@@ -1662,6 +1724,47 @@ export function lowerFrom(
       let group: Unit[] = [];
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         const entry = at(entries, entryIndex);
+        const document = documents.get(entry.source);
+        if (entry.rows !== undefined && document !== undefined) {
+          const conditions = joinConditions.get(entry.source) ?? [];
+          const keepEmpty = entry.kind === "left";
+          if (!keepEmpty) for (const typed of conditions) add(typed);
+          else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
+            throw unsupported(
+              "lateral",
+              "LEFT JOIN to a JSON function of the row before it, with a condition other than TRUE",
+            );
+          const input = orderInner(
+            acc === null ? group : [acc, ...group],
+            pool,
+            builder,
+            entries,
+            !entries.slice(entryIndex).some((item) => item.kind === "full"),
+          );
+          group = [];
+          const position = positionIn(input.layout);
+          const over = jsonRowsOver(
+            entry.rows,
+            input,
+            { ...document, expr: mapColumns(document.expr, position) },
+            keepEmpty,
+            builder,
+          );
+          acc = {
+            rel: over.rel,
+            layout: [
+              ...input.layout,
+              ...over.columns
+                .slice(input.columns.length)
+                .map((_, local) => virtual(entry.source, local)),
+            ],
+            columns: over.columns,
+            rows: over.rows ?? input.rows,
+            sources: new Set([...input.sources, entry.source]),
+            pointRead: false,
+          };
+          continue;
+        }
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
@@ -2814,10 +2917,14 @@ interface JoinKey {
   readonly nullSafe: boolean;
 }
 
-/** Whether a hash join can key on both operands (exec/join-keys.ts): not semantic equality. */
+/** Whether a hash join can key on both operands (exec/join-keys.ts). */
 function hashableKeys(expr: { readonly left: ScalarExpr; readonly right: ScalarExpr }): boolean {
-  const { kind } = expr.left.type;
-  return kind === expr.right.type.kind && kind !== "json" && kind !== "array" && kind !== "locator";
+  const left = expr.left.type;
+  return (
+    left.kind === expr.right.type.kind &&
+    left.kind !== "locator" &&
+    (left.kind !== "json" || left.binary)
+  );
 }
 
 /** Equality conditions between `left` and `right` (as key pairs) and the rest. */
@@ -3415,6 +3522,7 @@ function relHasWindowOrAggregate(rel: Rel): boolean {
     case "distinct":
     case "fetch":
     case "series":
+    case "jsonRows":
       return relHasWindowOrAggregate(rel.input);
     case "join":
       return relHasWindowOrAggregate(rel.left) || relHasWindowOrAggregate(rel.right);
@@ -4161,23 +4269,24 @@ export function lowerSetOperation(
         unifiedType.kind === "text" &&
         unifiedType.fixed !== true &&
         (unifiedType.maxLength !== undefined || firstKnown?.varchar === true);
-      const { varchar: _ignored, ...baseCol } = col;
-      void _ignored;
+      const collation = setCollation(col, right.columns[position] ?? {}, op !== "union all");
       return {
-        ...baseCol,
+        name: col.name,
+        ...(col.label === undefined ? {} : { label: col.label }),
+        ...(col.record ? { record: true as const } : {}),
+        ...(col.orderOrigin === undefined ? {} : { orderOrigin: col.orderOrigin }),
         type: unifiedType,
         nullable: col.nullable || (right.columns[position]?.nullable ?? true),
         big: col.big || (right.columns[position]?.big ?? false),
         ...(isVarchar ? { varchar: true as const } : {}),
+        // All the rows of VALUES are of one query; another set operation's column is a new one.
+        ...(values ? collation : columnCollation(collation)),
       };
     });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
-    if (
-      !(kind === "union" && all === "all") &&
-      types.some((type) => type.kind === "json" && !type.binary)
-    )
-      throw new PlanningError("could not identify an equality operator for type json", "42883");
+    if (!(kind === "union" && all === "all"))
+      for (const type of types) requireKeyType(type, "equality");
     acc = {
       rel: {
         op: "setOp",

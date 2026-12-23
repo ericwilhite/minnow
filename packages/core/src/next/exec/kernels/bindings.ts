@@ -31,11 +31,15 @@ export type CallKernel =
   | "dateTrunc"
   | "temporalSub"
   | "timeArith"
+  | "intervalArith"
   | "calendarAdd"
   | "intervalExtract"
   | "temporalExtract"
   | "temporalFn"
   | "json"
+  | "jsonInspect"
+  | "arrayInspect"
+  | "jsonEdit"
   | "sqlJson"
   | "regex"
   | "array"
@@ -78,7 +82,7 @@ const ARITH: Binding = { kernel: "arith" };
  * its exact double and answers in double precision. */
 const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
 const TIME: Binding = { kernel: "timeArith" };
-const INTERVAL = refuse("interval arithmetic");
+const INTERVAL: Binding = { kernel: "intervalArith" };
 
 /** Kinds `compare`, `distinctFrom`, `inList` and `nullif` take. */
 export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
@@ -94,15 +98,15 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
   "text",
   "bytes",
   "uuid",
+  "json",
+  "array",
 ]);
 
 /** Kinds CASE and COALESCE can produce. */
 export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
-  "json",
   "enum",
   "interval",
-  "array",
 ]);
 
 /** Kinds GREATEST and LEAST can order. */
@@ -141,6 +145,14 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   ),
   json_get: JSON_GET,
   json_get_text: JSON_GET,
+  ...bindAll(
+    "json_typeof jsonb_typeof json_array_length jsonb_array_length jsonb_contains jsonb_exists jsonb_exists_any jsonb_exists_all",
+    { kernel: "jsonInspect" },
+  ),
+  ...bindAll(
+    "json_extract_path json_extract_path_text jsonb_concat jsonb_delete jsonb_delete_keys jsonb_set",
+    { kernel: "jsonEdit" },
+  ),
   generate_series: refuse("set-returning GENERATE_SERIES requires its relational operator"),
   add: per({
     ...each(NUMERIC, 2, ARITH),
@@ -150,6 +162,9 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
+    "interval,date": { kernel: "calendarAdd" },
+    "interval,timestamp": { kernel: "calendarAdd" },
+    "interval,timestamptz": { kernel: "calendarAdd" },
     "time,interval": TIME,
     "interval,time": TIME,
     "interval,interval": INTERVAL,
@@ -183,6 +198,9 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   neg: per({ ...each(NUMERIC, 1, { kernel: "neg" }), interval: INTERVAL }),
   ...bindAll("textcat array_append array_prepend", { kernel: "concat" }),
   array_cat: { kernel: "concat", kinds: new Set(["array"]) },
+  ...bindAll("cardinality array_ndims array_length array_lower array_upper array_position", {
+    kernel: "arrayInspect",
+  }),
   ...bindAll("array_construct array_at array_any array_all", { kernel: "array" }),
   round: ROUND_TRUNC,
   trunc: ROUND_TRUNC,
@@ -191,7 +209,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     { kernel: "math" },
   ),
   ...bindAll(
-    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap split_part translate ascii chr to_hex like_escape quote_literal quote_ident num_nonnulls num_nulls",
+    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap lower_c upper_c initcap_c split_part translate ascii chr to_hex like_escape quote_literal quote_ident num_nonnulls num_nulls",
     { kernel: "text" },
   ),
   ...bindAll("regex_match regexp_substr regexp_replace", { kernel: "regex" }),
@@ -218,8 +236,6 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
  */
 export const CAST_REFUSALS: ReadonlyMap<string, string> = new Map([
   ["text→bytea", "casts from text to bytea"],
-  ["bool→int4", "bool ↔ int4 casts"],
-  ["int4→bool", "bool ↔ int4 casts"],
   ["time→interval", "time ↔ interval casts"],
   ["interval→time", "time ↔ interval casts"],
   ["json→jsonb", "json ↔ jsonb casts"],

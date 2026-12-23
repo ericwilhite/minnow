@@ -216,7 +216,7 @@ for (const seed of seedsFor("next-structured-parts", [0xb2b1, 0xb2b2]))
   }, 120_000);
 
 /** The authorities are array-value.ts's reversible SQL scalar contract and JSONB's
- * PostgreSQL NUMERIC/Unicode contract (exec/semantic.ts). Every history exercises
+ * PostgreSQL NUMERIC/Unicode contract (kernels/jsonb-canonical.ts). Every history exercises
  * both sides of each boundary. Malformed bytes bypass the trusted array encoder. */
 function rawArray(element: PhysicalType, payload: Uint8Array, nulls: boolean): Uint8Array {
   const bytes = new Uint8Array(12 + (nulls ? 1 : 0) + payload.length),

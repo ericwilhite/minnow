@@ -119,6 +119,12 @@
       "notes": "TIMESTAMP 'y-m-d h:m:s' with the time optional. A literal without a zone is UTC, as every datetime in a Minnow database is."
     },
     {
+      "id": "literal.typed",
+      "status": "supported",
+      "example": "SELECT region, UUID 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS id, NUMERIC(6, 1) '1.55' AS price FROM rows WHERE joined >= TIMESTAMPTZ '2026-01-01 00:00:00+00' AND active = BOOLEAN 'true'",
+      "notes": "A type name before a string constant reads the text as that type, as a cast does: TIMESTAMPTZ, TIMESTAMP WITH TIME ZONE, UUID, JSON, JSONB, NUMERIC(p, s), BOOLEAN, the integer, floating-point, and text types, and your own enums. CHAR, BYTEA, and TIMETZ constants are not supported."
+    },
+    {
       "id": "parameter.numbered",
       "status": "supported",
       "example": "SELECT region, amount FROM rows WHERE amount >= $1 ORDER BY amount",
@@ -418,6 +424,12 @@
       "notes": "Null-safe: NULL is not distinct from NULL."
     },
     {
+      "id": "predicate.is-precedence",
+      "status": "supported",
+      "example": "SELECT amount > 30 IS NULL AS unknown, region LIKE 'e%' IS NOT TRUE AS elsewhere, amount IN (10, 20) = active AS agrees FROM rows",
+      "notes": "PostgreSQL's precedence without parentheses: NOT, then IS, ISNULL, and NOTNULL, then the comparisons, then BETWEEN, IN, LIKE, ILIKE, and SIMILAR TO, then the other operators. Comparisons do not chain: a = b = c is a syntax error."
+    },
+    {
       "id": "predicate.boolean-test",
       "status": "supported",
       "example": "SELECT region FROM rows WHERE active IS TRUE OR active IS UNKNOWN",
@@ -659,7 +671,7 @@
       "id": "aggregate.filter",
       "status": "supported",
       "example": "SELECT region, COUNT(*) FILTER (WHERE amount > 5) AS big FROM rows GROUP BY region",
-      "notes": "Each aggregate reads only the rows its own predicate accepts. It works with DISTINCT, over a window, and on ARRAY_AGG, STRING_AGG, and the JSON aggregates. The ordered-set aggregates (PERCENTILE_CONT, PERCENTILE_DISC, MODE) do not accept it."
+      "notes": "Each aggregate reads only the rows its own predicate accepts. It works with DISTINCT, over a window, and on ARRAY_AGG, STRING_AGG, and the JSON aggregates."
     },
     {
       "id": "window.aggregate-over",
@@ -705,7 +717,7 @@
       "id": "window.frame-range-offset",
       "status": "supported",
       "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS windowed FROM rows",
-      "notes": "Numeric RANGE offsets measure ordering-value distance and require one numeric ORDER BY expression. Temporal interval offsets are not supported."
+      "notes": "A numeric RANGE offset measures ordering-value distance and needs one INTEGER, BIGINT, REAL or DOUBLE PRECISION ORDER BY expression. A NUMERIC or INTERVAL key takes no offset yet."
     },
     {
       "id": "window.frame-range-integer-fractional",
@@ -723,17 +735,15 @@
     },
     {
       "id": "window.frame-range-interval-offset",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT amount, COUNT(*) OVER (ORDER BY joined RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS recent FROM rows",
-      "error": "Window frame offsets other than numeric literals are not supported",
-      "notes": "PostgreSQL measures a date or timestamp RANGE frame with an interval offset. Minnow takes only numeric literal offsets, so interval offsets are refused."
+      "notes": "One DATE, TIMESTAMP, TIMESTAMPTZ or TIME ORDER BY expression. The offset may be a constant, a string ('1 month') or a parameter. Months follow the calendar, as in timestamp arithmetic."
     },
     {
       "id": "window.frame-range-string-offset",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) AS windowed FROM rows",
-      "error": "Window frame offsets other than numeric literals are not supported",
-      "notes": "PostgreSQL reads a quoted offset as a value of the ORDER BY type. Write the offset as a number literal: RANGE BETWEEN 1 PRECEDING."
+      "notes": "A quoted offset takes the type the ORDER BY expression needs; ROWS and GROUPS read it as a BIGINT. An offset may be any expression without columns or subqueries."
     },
     {
       "id": "window.frame-negative-offset",
@@ -904,7 +914,7 @@
       "id": "expression.concat",
       "status": "supported",
       "example": "SELECT region || '-' || label AS tag FROM dims",
-      "notes": "|| concatenates strings and propagates NULL; non-string operands are a type error. One operand must be ordinary text, matching PostgreSQL's operator resolution: an array operand concatenates arrays (see array.concat) and a JSONB one is refused (see json.concat), and two non-text domain operands have no || operator. A domain value concatenated with text renders as its cast to TEXT does."
+      "notes": "|| concatenates strings and propagates NULL; non-string operands are a type error. One operand must be ordinary text, matching PostgreSQL's operator resolution: an array operand concatenates arrays (see array.concat), a JSONB operand merges documents (see json.concat), and two non-text domain operands have no || operator. A domain value concatenated with text renders as its cast to TEXT does."
     },
     {
       "id": "expression.integer-division",
@@ -929,6 +939,12 @@
       "status": "supported",
       "example": "SELECT CAST(amount AS INTEGER) AS whole, CAST(amount AS TEXT) AS label FROM rows",
       "notes": "Integer casts round exact NUMERIC ties away from zero and floating-point ties to even. Integer text may have a sign, surrounding spaces, digit separators (1_000), and a 0x, 0o, or 0b prefix, as in PostgreSQL. Postfix :: and CAST use the same rules."
+    },
+    {
+      "id": "expression.cast-boolean-integer",
+      "status": "supported",
+      "example": "SELECT SUM((amount > 5)::int) AS large, COUNT(*) FILTER (WHERE CAST(CAST(amount AS INTEGER) AS BOOLEAN)) AS nonzero FROM rows",
+      "notes": "TRUE is 1 and FALSE is 0; as a boolean, 0 is false and any other integer is true. As in PostgreSQL, only INTEGER converts, and only with a cast: SMALLINT, BIGINT, NUMERIC, and floating-point values need a cast to INTEGER first."
     },
     {
       "id": "identifier.quoted",
@@ -1298,6 +1314,12 @@
       "example": "SELECT SUM(amount) OVER w AS running FROM rows WINDOW w AS (ORDER BY amount)"
     },
     {
+      "id": "window.named-extended",
+      "status": "supported",
+      "example": "SELECT SUM(amount) OVER (w ORDER BY amount, region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS recent FROM rows WINDOW w AS (PARTITION BY region)",
+      "notes": "OVER (w ...) and WINDOW w2 AS (w ...) add an ORDER BY and a frame to a window defined before. As in PostgreSQL, they cannot change its PARTITION BY or ORDER BY, and a window with a frame cannot be extended (42P20)."
+    },
+    {
       "id": "window.frame-groups",
       "status": "supported",
       "example": "SELECT COUNT(*) OVER (ORDER BY amount GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS peers FROM rows"
@@ -1472,14 +1494,13 @@
       "id": "type.interval",
       "status": "supported",
       "example": "SELECT joined + INTERVAL '1 day' AS next_day, joined - TIMESTAMP '2026-01-01' AS since, INTERVAL '1 year 2 months 3 days 04:05:06.5' AS span, CAST(INTERVAL '-3 days 4 hours' AS TEXT) AS said FROM rows",
-      "notes": "Preserves separate month, day, and microsecond fields. A date or datetime accepts + and - INTERVAL, and timestamp - timestamp returns one. An interval is returned, cast, and concatenated as PostgreSQL's text: 1 year 2 mons 3 days 04:05:06.5, -00:00:01, -3 days +04:00:00. INTERVAL input reads that text back, as well as unit spellings such as 2 hours 30 minutes. Arithmetic between intervals is not supported (see type.interval-arithmetic)."
+      "notes": "Preserves separate month, day, and microsecond fields. A date or datetime accepts + and - INTERVAL, and timestamp - timestamp returns one. An interval is returned, cast, and concatenated as PostgreSQL's text: 1 year 2 mons 3 days 04:05:06.5, -00:00:01, -3 days +04:00:00. INTERVAL input reads that text back, as well as unit spellings such as 2 hours 30 minutes. For arithmetic between intervals, see type.interval-arithmetic."
     },
     {
       "id": "type.interval-arithmetic",
-      "status": "unsupported",
-      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total",
-      "error": "The executor does not support add(interval, interval)",
-      "notes": "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused."
+      "status": "supported",
+      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total, INTERVAL '1 day' * 2.5 AS scaled, INTERVAL '1 month' / 4 AS part, joined + INTERVAL '1 day' * amount AS due FROM rows WHERE joined IS NOT NULL",
+      "notes": "interval + interval, interval - interval, -interval, interval * number, number * interval, and interval / number, with PostgreSQL's rounding: a fraction of a month becomes days of 30 to the month, and a fraction of a day becomes time. A result outside INTERVAL's range is 22008 and a division by zero 22012."
     },
     {
       "id": "ddl.enum",
@@ -1620,7 +1641,19 @@
       "status": "unsupported",
       "example": "SELECT jt.v FROM (SELECT '[1,2]' AS document) AS d, JSON_TABLE(d.document, '$[*]' COLUMNS (v INTEGER PATH '$')) AS jt",
       "error": "JSON_TABLE currently requires a constant document",
-      "notes": "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time."
+      "notes": "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time. jsonb_array_elements and the related functions read column-valued documents (see json.rows-lateral)."
+    },
+    {
+      "id": "json.rows-lateral",
+      "status": "supported",
+      "example": "SELECT p.id, x AS tag FROM (VALUES (1, '[\"a\", \"b\"]'::jsonb), (2, '[]'::jsonb)) AS p(id, tags), jsonb_array_elements_text(p.tags) AS x ORDER BY p.id, x",
+      "notes": "json[b]_array_elements, json[b]_array_elements_text, json[b]_each, json[b]_each_text and json[b]_object_keys in FROM, over constants, parameters and the columns of the sources before them (with or without LATERAL). They stream: a large document is not copied. In a subquery they cannot read the outer query's columns, and they are not accepted in a select list."
+    },
+    {
+      "id": "json.rows-ordinality",
+      "status": "supported",
+      "example": "SELECT d.id, e.k, e.v, e.position FROM (VALUES (1, '{\"a\": 1, \"b\": null}'::jsonb), (2, NULL)) AS d(id, doc) LEFT JOIN LATERAL jsonb_each(d.doc) WITH ORDINALITY AS e(k, v, position) ON true ORDER BY d.id, e.position",
+      "notes": "WITH ORDINALITY and column aliases on the JSON functions in FROM, and LEFT JOIN ... ON true. A LEFT JOIN to a function of the row before it takes no other condition."
     },
     {
       "id": "predicate.similar-to",
@@ -1632,7 +1665,13 @@
       "id": "collation.explicit",
       "status": "supported",
       "example": "SELECT region FROM rows ORDER BY region COLLATE \"C\"",
-      "notes": "C, POSIX, and host Intl locale names are accepted. Collated ordering does not use a plain string index."
+      "notes": "C, POSIX, and host Intl locale names are accepted, also in the ORDER BY of an aggregate. Collated ordering does not use a plain string index."
+    },
+    {
+      "id": "collation.case-functions",
+      "status": "supported",
+      "example": "SELECT upper(max(region COLLATE \"C\")) AS a, initcap(min(region) COLLATE \"C\") AS b FROM rows",
+      "notes": "UPPER, LOWER and INITCAP of text under \"C\" or \"POSIX\" change only ASCII letters. The collation follows a value through functions, aggregates, subqueries and set operations, and two collations that disagree are refused (42P21, 42P22)."
     },
     {
       "id": "aggregate.json",
@@ -1653,6 +1692,18 @@
       "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f × (n − 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, FILTER, and hypothetical-set aggregates (rank(x) WITHIN GROUP) are not supported."
     },
     {
+      "id": "aggregate.ordered-set-filter",
+      "status": "supported",
+      "example": "SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) FILTER (WHERE amount > 5) AS median FROM rows GROUP BY region",
+      "notes": "PERCENTILE_CONT, PERCENTILE_DISC and MODE take FILTER after WITHIN GROUP."
+    },
+    {
+      "id": "aggregate.input-order",
+      "status": "supported",
+      "example": "SELECT region, sum(amount ORDER BY amount DESC) AS total, count(amount ORDER BY amount) AS n FROM rows GROUP BY region",
+      "notes": "Any aggregate takes ORDER BY after its arguments. It changes a floating-point SUM or AVG only in the last digits, and which of two equal values that print differently MIN or MAX returns. Two such aggregates in one SELECT need the same order, and ANY_VALUE takes none."
+    },
+    {
       "id": "aggregate.corr",
       "status": "unsupported",
       "example": "SELECT corr(amount, amount) AS r FROM rows",
@@ -1663,7 +1714,7 @@
       "id": "type.array",
       "status": "supported",
       "example": "SELECT ARRAY[1, 2] AS pair",
-      "notes": "An array is a JavaScript array in results and in bound parameters. One-based scalar subscripts, ARRAY_AGG, ANY/ALL over an array, and casts to an array type, as in ARRAY[]::int[] or '{1,2}'::int[], are supported, and so is concatenation (see array.concat). Array functions such as array_length and cardinality are not."
+      "notes": "An array is a JavaScript array in results and in bound parameters. One-based scalar subscripts, ARRAY_AGG, ANY/ALL over an array, and casts to an array type, as in ARRAY[]::int[] or '{1,2}'::int[], are supported, and so are concatenation (see array.concat) and the functions of array.functions."
     },
     {
       "id": "type.array-subscript",
@@ -1684,11 +1735,28 @@
       "notes": "Array concatenation (||) supports array || array and element concatenation, matching PostgreSQL."
     },
     {
+      "id": "array.functions",
+      "status": "supported",
+      "example": "SELECT array_length(ARRAY[1, 2, 3], 1) AS length, cardinality(ARRAY[1, 2]) AS items, array_position(ARRAY['a', 'b'], 'b') AS place",
+      "notes": "array_length, array_lower, array_upper, array_ndims, cardinality, and array_position (with an optional start). array_length of an empty array is NULL, as in PostgreSQL; cardinality gives 0. The other array functions, such as array_to_string, string_to_array, array_append, array_remove, and array_positions, are not supported; append with ||."
+    },
+    {
+      "id": "array.equality",
+      "status": "supported",
+      "example": "SELECT count(*) AS n, count(DISTINCT x.a) AS arrays, max(x.id) FILTER (WHERE x.a = ARRAY[1, 2]) AS id, bool_or(x.a > ARRAY[1, 2]) AS above FROM (VALUES (1, ARRAY[1, 2]), (2, ARRAY[1, 2]), (3, ARRAY[1, NULL]), (4, NULL)) AS x(id, a) GROUP BY cardinality(x.a) ORDER BY n",
+      "notes": "Arrays of one element type compare element by element, where two NULL elements are equal, then by length: comparisons, IS DISTINCT FROM, IN, joins, GROUP BY, DISTINCT, set operations, ORDER BY, and window keys. Arrays of two element types are refused (42883): cast one."
+    },
+    {
       "id": "json.concat",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT CAST('{\"a\":1}' AS JSONB) || CAST('{\"b\":2}' AS JSONB) AS merged",
-      "error": "Not supported yet (function): JSONB concatenation",
-      "notes": "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || with 0A000 whenever either operand is JSONB."
+      "notes": "jsonb || jsonb, as PostgreSQL has it. Two objects merge, and the right one's value wins for a key both have; arrays join; any other value counts as an array of one. A literal beside a JSONB operand is read as JSONB, and a text column makes the operator text concatenation. JSON (not JSONB) has no || operator."
+    },
+    {
+      "id": "json.delete",
+      "status": "supported",
+      "example": "SELECT '{\"a\":1,\"b\":2}'::jsonb - 'b' AS without_b, '[1,2,3]'::jsonb - 0 AS rest, '{\"a\":1,\"b\":2,\"c\":3}'::jsonb - ARRAY['a','c'] AS kept",
+      "notes": "jsonb - text removes a member, or an array's strings equal to it; jsonb - integer removes an array element, counted from the end when negative; jsonb - text[] removes each key. The #- path operator is not supported."
     },
     {
       "id": "json.object-agg",
@@ -1697,32 +1765,41 @@
       "notes": "Aggregates key/value pairs into a JSON object; NULL keys raise 22004, matching PostgreSQL."
     },
     {
+      "id": "json.set",
+      "status": "supported",
+      "example": "SELECT jsonb_set('{\"a\":{\"b\":1}}'::jsonb, '{a,c}', '2') AS added, jsonb_set('{\"a\":1}'::jsonb, '{z}', '2', false) AS unchanged",
+      "notes": "jsonb_set(target, path, new_value [, create_if_missing]) replaces the value at a text[] path. A missing last step is added unless create_if_missing is false; a missing earlier step leaves the document unchanged."
+    },
+    {
       "id": "json.mutation-functions",
       "status": "unsupported",
-      "example": "SELECT jsonb_set('{\"a\":1}'::jsonb, '{a}', '2') AS doc FROM rows",
-      "error": "Unsupported function: jsonb_set",
-      "notes": "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>."
+      "example": "SELECT jsonb_insert('{\"a\":[1]}'::jsonb, '{a,0}', '2') AS doc FROM rows",
+      "error": "Unsupported function: jsonb_insert",
+      "notes": "jsonb_insert, jsonb_strip_nulls, jsonb_set_lax, jsonb_pretty, and json_extract_path are not supported; use jsonb_set, ||, and - to edit a document, and #> to read a path."
     },
     {
       "id": "json.inspection-functions",
-      "status": "unsupported",
-      "example": "SELECT jsonb_typeof('{\"a\":1}'::jsonb) AS kind FROM rows",
-      "error": "Unsupported function: jsonb_typeof",
-      "notes": "jsonb_typeof and jsonb_array_length are not supported; JSON_EXISTS, JSON_VALUE, and JSON_QUERY answer most of the same questions."
+      "status": "supported",
+      "example": "SELECT jsonb_typeof('{\"a\":1}'::jsonb) AS kind, jsonb_array_length('[1,2,3]'::jsonb) AS items, json_typeof('[]'::json) AS json_kind, json_array_length('[1]'::json) AS json_items",
+      "notes": "jsonb_typeof and json_typeof return object, array, string, number, boolean, or null as text; a SQL NULL gives NULL. jsonb_array_length and json_array_length raise 22023 for a value that is not an array."
     },
     {
       "id": "json.path-operators",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT ('{\"a\":{\"b\":[1,2]}}'::jsonb) #>> '{a,b,0}' AS leaf FROM rows",
-      "error": "Unsupported SQL character: #",
-      "notes": "The #> and #>> path operators are not supported; chain -> and ->> or use JSON_VALUE with a path."
+      "notes": "#> and #>> read the value at a text[] path of member names and array positions, as JSON or as text. A path that names nothing gives NULL, and so does a NULL step. The left side must be JSON or JSONB."
     },
     {
       "id": "json.containment-operators",
-      "status": "unsupported",
-      "example": "SELECT region FROM rows WHERE ('{\"theme\":\"dark\"}'::jsonb) @> '{\"theme\":\"dark\"}'",
-      "error": "Unsupported SQL character: @",
-      "notes": "The @>, <@, ?, ?|, and ?& operators are not supported; compare members with ->> or test presence with JSON_EXISTS."
+      "status": "supported",
+      "example": "SELECT region, '{\"theme\":\"dark\",\"tags\":[\"a\",\"b\"]}'::jsonb @> '{\"tags\":[\"b\"]}' AS has_tag, '{\"a\":1}'::jsonb ? 'a' AS has_key FROM rows",
+      "notes": "The JSONB operators @> and <@ (containment), ? (a key or string element exists), ?| and ?& (any or all of a text[] exist). A ? after a complete value is the operator; a ? where a value is expected is still a placeholder. Containment of SQL arrays with @> is not supported. No index serves these operators."
+    },
+    {
+      "id": "json.equality",
+      "status": "supported",
+      "example": "SELECT a.id, count(DISTINCT b.doc) AS docs FROM (VALUES (1, '{\"a\": 1.0, \"b\": 2}'::jsonb), (2, '[1]'::jsonb), (3, NULL)) AS a(id, doc) JOIN (VALUES ('{\"b\": 2, \"a\": 1}'::jsonb), ('[1.00]'::jsonb), ('[1]'::jsonb), ('1'::jsonb)) AS b(doc) ON a.doc = b.doc GROUP BY a.id ORDER BY a.id",
+      "notes": "JSONB has equality and order: comparisons, IS DISTINCT FROM, IN, joins, GROUP BY, DISTINCT, set operations, ORDER BY, and window keys. Numbers compare by value and members in any order. JSON has neither (42883), as in PostgreSQL. A JSONB column cannot be a key or have an index."
     },
     {
       "id": "type.time",
@@ -1843,9 +1920,9 @@
     {
       "id": "expression.interval-values",
       "status": "unsupported",
-      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total FROM rows",
-      "error": "The executor does not support add(interval, interval)",
-      "notes": "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp."
+      "example": "SELECT justify_days(INTERVAL '35 days') AS span FROM rows",
+      "error": "Unsupported function: justify_days",
+      "notes": "justify_days, justify_hours, justify_interval, and make_interval are not supported, and neither are SUM, AVG, MIN, and MAX over intervals: aggregate EXTRACT(EPOCH FROM ...) and multiply by INTERVAL '1 second'."
     },
     {
       "id": "expression.date-minus-date",
@@ -2013,6 +2090,18 @@
       "status": "supported",
       "example": "SELECT amount FROM rows ORDER BY amount LIMIT ALL OFFSET 1",
       "notes": "LIMIT ALL is PostgreSQL's spelling of no limit, alone or before OFFSET, on a block or a set operation. SQLite has no LIMIT ALL."
+    },
+    {
+      "id": "limit.null",
+      "status": "supported",
+      "example": "SELECT amount FROM rows ORDER BY amount LIMIT NULL OFFSET NULL",
+      "notes": "LIMIT NULL and OFFSET NULL are no limit and no offset. A fraction rounds, as in PostgreSQL. The count is a constant or a parameter, not an expression."
+    },
+    {
+      "id": "limit.after-offset",
+      "status": "supported",
+      "example": "SELECT amount FROM rows ORDER BY amount OFFSET 1 LIMIT 2",
+      "notes": "LIMIT or FETCH FIRST and OFFSET may come in either order."
     },
     {
       "id": "set.trailing-order",

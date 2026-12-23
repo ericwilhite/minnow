@@ -28,6 +28,38 @@ WHERE status = ANY(ARRAY['returned', 'cancelled'])
   AND store_id <> ALL(ARRAY[1, 2])
 ```
 
+Read an array with a one-based subscript and these functions:
+
+```sql
+SELECT o.order_id,
+       (array_agg(l.product_id ORDER BY l.product_id))[1] AS first_product,
+       cardinality(array_agg(l.product_id)) AS lines,
+       array_position(array_agg(l.product_id ORDER BY l.product_id), 7) AS place_of_seven
+FROM orders o
+JOIN order_items l ON l.order_id = o.order_id
+GROUP BY o.order_id
+ORDER BY o.order_id
+LIMIT 5
+```
+
+`array_length(a, 1)` gives NULL for an empty array, as in PostgreSQL; `cardinality(a)` gives 0.
+`array_lower`, `array_upper`, and `array_ndims` are also available.
+
+Arrays compare element by element, so you can use them with `=`, `<`, `IN`, `GROUP BY`, and
+`DISTINCT`. Find which baskets sell most often:
+
+```sql
+SELECT basket, COUNT(*) AS orders
+FROM (
+  SELECT array_agg(product_id ORDER BY product_id) AS basket
+  FROM order_items
+  GROUP BY order_id
+) b
+GROUP BY basket
+ORDER BY orders DESC, basket
+LIMIT 5
+```
+
 ## Dates, timestamps, and intervals
 
 Subtracting timestamps gives an `INTERVAL`; subtracting `DATE` values gives an integer number of days:
@@ -45,6 +77,21 @@ LIMIT 5
 
 Adding an `INTERVAL` to a `TIME`, or subtracting one, gives a `TIME` that wraps at midnight, so
 `TIME '23:00' + INTERVAL '90 minutes'` is `00:30:00`. Subtracting two `TIME` values gives an `INTERVAL`.
+
+Intervals add and subtract, and a number scales them:
+
+```sql
+SELECT order_id,
+       CAST(placed_at + INTERVAL '1 day' * store_id AS TEXT) AS due,
+       INTERVAL '1 day' + INTERVAL '2 hours' AS span,
+       INTERVAL '1 month' / 4 AS quarter_of_a_month
+FROM orders
+ORDER BY order_id
+LIMIT 5
+```
+
+A fraction of a month becomes days of 30 to the month, and a fraction of a day becomes hours, so
+`INTERVAL '1 month' / 4` is `7 days 12:00:00`.
 
 `TIMESTAMP` and `TIMESTAMPTZ` values preserve full microsecond precision and return as ISO 8601 strings in JavaScript.
 
@@ -126,6 +173,8 @@ GROUP BY p.category
 ORDER BY median_line DESC
 ```
 
+These aggregates also take `FILTER (WHERE ...)` after `WITHIN GROUP (...)`.
+
 ## Building and querying JSON
 
 Shape nested JSON documents right inside SQL with `JSON_OBJECT`, `JSON_ARRAYAGG`, and `json_agg`:
@@ -158,7 +207,55 @@ Extract nested fields with `->` (returns JSON) and `->>` (returns text):
 SELECT '{"sku": "A-1", "dims": {"w": 30, "h": 40}}'::json -> 'dims' ->> 'w' AS width
 ```
 
-Expand a JSON array into relational rows with `JSON_TABLE`:
+`#>` and `#>>` read a whole path at once. On `JSONB`, `@>` tests whether a document contains another,
+and `?` tests whether a key exists:
+
+```sql
+SELECT doc #>> '{dims,w}' AS width, doc @> '{"tags": ["new"]}' AS is_new, doc ? 'sku' AS has_sku
+FROM (SELECT '{"sku": "A-1", "dims": {"w": 30}, "tags": ["new", "sale"]}'::jsonb AS doc) d
+```
+
+Two `JSONB` documents are equal when they hold the same data, whatever the order of their keys and
+the spelling of their numbers, and `GROUP BY`, `DISTINCT`, and joins use the same rule. `JSON` keeps
+its text and has no `=`; cast text to `JSONB` to compare it:
+
+```sql
+SELECT '{"w": 30, "h": 1.0}'::jsonb = '{"h": 1, "w": 30}'::jsonb AS same
+```
+
+Edit a `JSONB` document with `||` (merge), `-` (delete a key), and `jsonb_set` (replace the value at
+a path):
+
+```sql
+SELECT jsonb_set(doc || '{"stock": 4}', '{dims,h}', '40') - 'tags' AS edited
+FROM (SELECT '{"sku": "A-1", "dims": {"w": 30}, "tags": ["new"]}'::jsonb AS doc) d
+```
+
+These operators read every row the rest of the query selects: no index serves them.
+
+Turn a document into rows in `FROM`, beside the row it comes from. Each element of the array becomes
+a row:
+
+```sql
+SELECT p.sku, tag
+FROM (VALUES ('A-1', '["new", "sale"]'::jsonb), ('B-4', '["sale"]'::jsonb)) AS p(sku, tags),
+     jsonb_array_elements_text(p.tags) AS tag
+```
+
+| Function                    | Rows                                                        |
+| --------------------------- | ----------------------------------------------------------- |
+| `jsonb_array_elements`      | One per array element: `value` as `JSONB`                   |
+| `jsonb_array_elements_text` | One per array element: `value` as text, a JSON null as NULL |
+| `jsonb_each`                | One per member: `key`, and `value` as `JSONB`               |
+| `jsonb_each_text`           | One per member: `key`, and `value` as text                  |
+| `jsonb_object_keys`         | One per member: its key                                     |
+
+The same functions with `json_` read `JSON`. Add `WITH ORDINALITY` for the position, and use
+`LEFT JOIN … ON true` to keep rows whose document is NULL or empty. The rows are read as the query
+asks for them, so a large document does not need to fit in memory a second time. Inside a subquery,
+the function cannot use a column of the outer query. Join it in the outer `FROM` instead.
+
+Expand a constant JSON array into typed columns with `JSON_TABLE`:
 
 ```sql
 SELECT item.sku, item.qty
@@ -240,6 +337,18 @@ SELECT customer_id,
        RANK() OVER (PARTITION BY customer_id ORDER BY total DESC) AS biggest_basket,
        LAG(placed_at) OVER (PARTITION BY customer_id ORDER BY placed_at) AS previous_order
 FROM orders
+```
+
+A frame can span a length of time. The offset is an `INTERVAL`, and the `ORDER BY` is one `DATE`,
+`TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` expression. Give the shared part of a window a name with
+`WINDOW`, and add an order or a frame where you use it:
+
+```sql
+SELECT customer_id, placed_at,
+       SUM(total) OVER (w RANGE BETWEEN INTERVAL '30 days' PRECEDING AND CURRENT ROW) AS last_30_days,
+       COUNT(*) OVER (w ROWS UNBOUNDED PRECEDING) AS order_number
+FROM orders
+WINDOW w AS (PARTITION BY customer_id ORDER BY placed_at)
 ```
 
 Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK() <= k`) uses a dedicated bounded fast path:

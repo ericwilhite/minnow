@@ -241,6 +241,11 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "A JSON function in the FROM clause of a subquery cannot use a column of the outer query",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
     "state": "0A000"
   },
@@ -506,6 +511,31 @@
   },
   {
     "file": "query.ts",
+    "message": "bigint out of range",
+    "state": "22003"
+  },
+  {
+    "file": "query.ts",
+    "message": "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+    "state": "2201W"
+  },
+  {
+    "file": "query.ts",
+    "message": "OFFSET must not be negative",
+    "state": "2201X"
+  },
+  {
+    "file": "query.ts",
+    "message": "LIMIT must not be negative",
+    "state": "2201W"
+  },
+  {
+    "file": "query.ts",
+    "message": "Duplicate window name: X",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
     "message": "Right-nested FULL or RIGHT JOIN is not supported",
     "state": "0A000"
   },
@@ -516,6 +546,11 @@
   },
   {
     "file": "query.ts",
+    "message": "invalid reference to FROM-clause entry for table in the arguments of X: the combining JOIN type must be INNER or LEFT for a LATERAL reference",
+    "state": "42P10"
+  },
+  {
+    "file": "query.ts",
     "message": "NATURAL RIGHT JOIN is not supported; write it as a LEFT join",
     "state": "0A000"
   },
@@ -523,6 +558,26 @@
     "file": "query.ts",
     "message": "RIGHT JOIN is only supported as the sole join",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Unknown function: X",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X takes 1 arguments",
+    "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate functions are not allowed in functions in FROM",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "window functions are not allowed in functions in FROM",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -616,8 +671,13 @@
   },
   {
     "file": "query.ts",
-    "message": "FILTER conditions cannot contain aggregates",
-    "state": "0A000"
+    "message": "aggregate functions are not allowed in FILTER",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "window functions are not allowed in FILTER",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -633,6 +693,51 @@
     "file": "query.ts",
     "message": "DISTINCT window aggregates are not supported",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate ORDER BY is not supported for window functions",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate function calls cannot contain window function calls",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "ORDER BY specified, but X is not an aggregate function",
+    "state": "42809"
+  },
+  {
+    "file": "query.ts",
+    "message": "ANY_VALUE ORDER BY is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "OVER is not supported for ordered-set aggregate X",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Unknown window name: X",
+    "state": "42704"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot override PARTITION BY clause of window \"X\"",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot override ORDER BY clause of window \"X\"",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot copy window \"X\" because it has a frame clause",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -688,11 +793,6 @@
     "file": "query.ts",
     "message": "RANGE frame offsets outside double precision are not supported",
     "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "bigint out of range",
-    "state": "22003"
   },
   {
     "file": "query.ts",

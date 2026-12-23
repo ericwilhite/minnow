@@ -25,6 +25,7 @@ import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { slotOrder } from "./compare.js";
 import { intervalSlotOrder } from "./interval-compare.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./structural-order.js";
 import {
   ascendingSelection,
   copyFixedSlot,
@@ -636,14 +637,16 @@ function sideBytes(bytes: Uint8Array, n: number, left: boolean): Uint8Array {
 }
 
 /** PostgreSQL lower/upper of ASCII bytes (every ASCII character maps within ASCII), or null for
- * a non-ASCII byte (`pgCase` then decides). */
-function asciiCase(bytes: Uint8Array, upper: boolean): Uint8Array | null {
+ * a non-ASCII byte (`pgCase` then decides). Under collation "C" (`only`) such a byte has no case. */
+function asciiCase(bytes: Uint8Array, upper: boolean, only: true): Uint8Array;
+function asciiCase(bytes: Uint8Array, upper: boolean, only?: boolean): Uint8Array | null;
+function asciiCase(bytes: Uint8Array, upper: boolean, only = false): Uint8Array | null {
   const from = upper ? 97 : 65,
     shift = upper ? -32 : 32;
   let changed = -1;
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i] ?? 0;
-    if (b >= 0x80) return null;
+    if (b >= 0x80 && !only) return null;
     if (changed < 0 && b >= from && b <= from + 25) changed = i;
   }
   if (changed < 0) return bytes;
@@ -651,6 +654,20 @@ function asciiCase(bytes: Uint8Array, upper: boolean): Uint8Array | null {
   for (let i = changed; i < out.length; i++) {
     const b = out[i] ?? 0;
     if (b >= from && b <= from + 25) out[i] = b + shift;
+  }
+  return out;
+}
+
+/** initcap under collation "C": words are runs of ASCII letters and digits. */
+function asciiInitcap(bytes: Uint8Array): Uint8Array {
+  const out = bytes.slice();
+  let inWord = false;
+  for (let i = 0; i < out.length; i++) {
+    const b = out[i] ?? 0;
+    const lower = b >= 97 && b <= 122,
+      upper = b >= 65 && b <= 90;
+    if (inWord ? upper : lower) out[i] = b ^ 32;
+    inWord = lower || upper || (b >= 48 && b <= 57);
   }
   return out;
 }
@@ -716,6 +733,9 @@ const PER_VALUE = new Set([
   "reverse",
   "repeat",
   "initcap",
+  "lower_c",
+  "upper_c",
+  "initcap_c",
   "split_part",
   "translate",
   "like_escape",
@@ -735,6 +755,15 @@ function strictTextCompute(fn: string): TextCompute {
         return asciiCase(bytes, upper) ?? pgCase(UTF8_DECODER.decode(bytes), upper);
       };
     }
+    case "lower_c":
+    case "upper_c":
+    case "initcap_c":
+      return (vecs, row) => {
+        const a0 = vecs[0];
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        const bytes = readBytes(a0, row);
+        return fn === "initcap_c" ? asciiInitcap(bytes) : asciiCase(bytes, fn === "upper_c", true);
+      };
     case "substr":
       return (vecs, row) => {
         const [a0, a1, a2] = vecs;
@@ -1045,6 +1074,7 @@ class ExtremumNode implements Compiled {
   readonly #safe: Float64Array | null = null;
   readonly #wide: bigint[] | null = null;
   readonly #specials: Uint8Array | null = null;
+  readonly #structural: StructuralOrder | null;
 
   constructor(
     readonly greatest: boolean,
@@ -1054,6 +1084,7 @@ class ExtremumNode implements Compiled {
   ) {
     this.#arena = arena;
     this.#layout = layoutOf(type);
+    this.#structural = structuralOrder(type);
     const capacity = arena.capacity;
     this.#validity = arena.validity();
     arena.take(4 * capacity);
@@ -1079,6 +1110,7 @@ class ExtremumNode implements Compiled {
 
   #compare(l: FlatVector, li: number, r: FlatVector, ri: number): number {
     if (this.type.kind === "interval") return intervalSlotOrder(l, li, r, ri);
+    if (this.#structural !== null) return this.#structural.order(slotSpan(l, li), slotSpan(r, ri));
     if (this.type.kind === "enum") {
       const decode = (f: FlatVector, i: number) => {
         const d = f.data as VarlenData;
@@ -1282,7 +1314,10 @@ export function compileExtremum(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  if (type.kind === "json" || type.kind === "array" || type.kind === "locator")
+  if (
+    type.kind === "locator" ||
+    ((type.kind === "json" || type.kind === "array") && structuralOrder(type) === null)
+  )
     throw new UnsupportedPlanError(`${fn} over ${type.kind}`, { construct: "function" });
   return new ExtremumNode(fn === "greatest", type, args, arena);
 }

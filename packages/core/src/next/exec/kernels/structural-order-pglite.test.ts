@@ -1,12 +1,13 @@
 /**
- * JSONB order, equality and parsing against PostgreSQL itself (PGlite, C collation): the law is
+ * JSONB order, equality, keys and the cast from text against PostgreSQL itself (PGlite, C collation): the law is
  * PostgreSQL's behaviour, so the generated cases are judged by it, not by this module.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
-import { compareDecimals, compareJsonb, jsonbEqualityKey, parseJsonb } from "./semantic.js";
+import { seedsFor } from "../../../testing/seeds.js";
+import { compareDecimals } from "../semantic.js";
+import { compareStored, jsonb, keyOf } from "./structural.test-support.js";
 
 const SEEDS = seedsFor("next-jsonb-pglite", [0x4a5b]);
 let pg: PGlite;
@@ -38,7 +39,7 @@ async function postgresAccepts(text: string): Promise<boolean> {
 
 function accepts(text: string): boolean {
   try {
-    parseJsonb(text);
+    jsonb(text);
     return true;
   } catch {
     return false;
@@ -112,10 +113,14 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
       ["[]", '"x"'],
       ["1", "[1]"],
       ['{"aa":1,"b":2}', '{"ab":0,"b":2}'],
+      // The first difference is in a container of one count; a later one has another count.
+      ["[[1],[5,6]]", "[[2],[7]]"],
+      ["[[1],[[5,6]],8]", "[[2],[[7]],8]"],
+      ["[[1,2],3]", "[[1],3]"],
+      ["[[1,2],3]", "[[5],3,4]"],
+      ['{"a":[1],"b":[]}', '{"a":[2],"b":[1,2]}'],
     ] as const)
-      expect(compareJsonb(parseJsonb(a), parseJsonb(b)), `${a} vs ${b}`).toBe(
-        await postgresCompare(a, b),
-      );
+      expect(compareStored(jsonb(a), jsonb(b)), `${a} vs ${b}`).toBe(await postgresCompare(a, b));
     for (const text of [
       "01",
       " 1",
@@ -131,8 +136,6 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
       "NaN",
     ])
       expect(accepts(text), JSON.stringify(text)).toBe(await postgresAccepts(text));
-    // A raw lone surrogate cannot even reach PostgreSQL as UTF-8; it is refused here.
-    expect(accepts('"\ud800"')).toBe(false);
   });
 
   it("accepts exactly PostgreSQL's NUMERIC range (review A1-4 follow-up)", async () => {
@@ -201,7 +204,7 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
     async (seed) => {
       await fc.assert(
         fc.asyncProperty(padded, padded, async (a, b) => {
-          expect(compareJsonb(parseJsonb(a), parseJsonb(b))).toBe(await postgresCompare(a, b));
+          expect(compareStored(jsonb(a), jsonb(b))).toBe(await postgresCompare(a, b));
         }),
         { seed, numRuns: 400 },
       );
@@ -219,13 +222,11 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
       ["0e1073741823", "1e-16383"],
       ["-1e-16383", "0e1073741823"],
     ] as const) {
-      const x = parseJsonb(a);
-      const y = parseJsonb(b);
+      const x = jsonb(a);
+      const y = jsonb(b);
       const expected = await postgresCompare(a, b);
-      expect(compareJsonb(x, y), `${a} vs ${b}`).toBe(expected);
-      expect(Buffer.from(jsonbEqualityKey(x)).equals(Buffer.from(jsonbEqualityKey(y)))).toBe(
-        expected === 0,
-      );
+      expect(compareStored(x, y), `${a} vs ${b}`).toBe(expected);
+      expect(Buffer.from(keyOf(x)).equals(Buffer.from(keyOf(y)))).toBe(expected === 0);
     }
     // Materializing 10^1073741823 takes seconds and gigabytes; the PostgreSQL round trips above
     // dominate this budget.
@@ -324,12 +325,11 @@ describe("JSONB against PostgreSQL (review A1-3 finding 5)", () => {
           if (hugeZero.test(a) !== hugeZero.test(b)) reach.hugeZeroVsOtherScale += 1;
           const expected = await postgresCompare(a, b);
           if (expected === 0 && a !== b) reach.equalSpellings += 1;
-          const [x, y] = [parseJsonb(a), parseJsonb(b)];
-          expect(compareJsonb(x, y), `${a} vs ${b}`).toBe(expected);
-          expect(
-            Buffer.from(jsonbEqualityKey(x)).equals(Buffer.from(jsonbEqualityKey(y))),
-            `${a} key ${b}`,
-          ).toBe(expected === 0);
+          const [x, y] = [jsonb(a), jsonb(b)];
+          expect(compareStored(x, y), `${a} vs ${b}`).toBe(expected);
+          expect(Buffer.from(keyOf(x)).equals(Buffer.from(keyOf(y))), `${a} key ${b}`).toBe(
+            expected === 0,
+          );
         }),
         { seed, numRuns: 300 },
       );

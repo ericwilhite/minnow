@@ -165,7 +165,27 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // Operators: `+ - * / %`, unary `-`, and `||`.
   json_get: sig("j,t>j|j,i4>j|jb,t>jb|jb,i4>jb"),
   json_get_text: sig("j,t>t|j,i4>t|jb,t>t|jb,i4>t"),
-  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv")],
+  // `#>`, `#>>`, `@>`, `?`, `?|`, `?&`, `||` and `-` over JSON. A list ("any" here) is text[].
+  json_extract_path: sig("j,a>j|jb,a>jb"),
+  json_extract_path_text: sig("j,a>t|jb,a>t"),
+  jsonb_contains: sig("jb,jb>b"),
+  jsonb_exists: sig("jb,t>b"),
+  jsonb_exists_any: sig("jb,a>b"),
+  jsonb_exists_all: sig("jb,a>b"),
+  jsonb_concat: sig("jb,jb>jb"),
+  jsonb_delete: sig("jb,t>jb|jb,i4>jb"),
+  jsonb_delete_keys: sig("jb,a>jb"),
+  jsonb_set: sig("jb,a,jb,b>jb"),
+  json_typeof: sig("j>t"),
+  jsonb_typeof: sig("jb>t"),
+  json_array_length: sig("j>i4"),
+  jsonb_array_length: sig("jb>i4"),
+  add: [
+    ...arithBase,
+    ...sig(
+      "d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|iv,d>ts|iv,ts>ts|iv,tz>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv",
+    ),
+  ],
   sub: [
     ...arithBase,
     ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,iv>tm|tm,tm>iv|iv,iv>iv"),
@@ -182,6 +202,13 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_prepend: sig("a,T>T", { arrayArgument: 1 }),
   array_construct: sig("T>A", { variadic: true }),
   array_at: sig("T,i4>E"),
+  // `any` is the array, and array_position's element: lower/array-functions.ts checks them.
+  cardinality: sig("a>i4"),
+  array_ndims: sig("a>i4"),
+  array_length: sig("a,i4>i4"),
+  array_lower: sig("a,i4>i4"),
+  array_upper: sig("a,i4>i4"),
+  array_position: sig("a,a>i4|a,a,i4>i4"),
   array_any: sig("a,a,t>b|a,a,t,t>b"),
   array_all: sig("a,a,t>b|a,a,t,t>b"),
 
@@ -223,6 +250,10 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // String functions.
   lower: text1,
   upper: text1,
+  /** The case functions under collation "C": only ASCII letters have a case. */
+  lower_c: text1,
+  upper_c: text1,
+  initcap_c: text1,
   /** Characters (code points), not bytes. */
   length: sig("t>i4"),
   octet_length: sig("t>i4"),
@@ -307,6 +338,7 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "array_append",
   "array_prepend",
   "array_construct",
+  "array_position",
   "array_any",
   "array_all",
   "json_record",

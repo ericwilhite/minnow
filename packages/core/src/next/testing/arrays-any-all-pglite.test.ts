@@ -92,7 +92,7 @@ describe("1.0 ARRAY constructors and subscripting", () => {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Error SQLSTATEs matching PG 18.3 (and honest 0A000 for unsupported multidimensional subscript & array GROUP BY / DISTINCT).
+      // Error SQLSTATEs matching PG 18.3 (and honest 0A000 for an unsupported multidimensional subscript).
       expect(await minnowSqlState(db, "SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]")).toBe("2202E");
       expect(
         await minnowSqlState(db, "SELECT ARRAY[CASE WHEN false THEN ARRAY[1] END, ARRAY[2]]"),
@@ -101,8 +101,12 @@ describe("1.0 ARRAY constructors and subscripting", () => {
       expect(await minnowSqlState(db, "SELECT (ARRAY[ARRAY[1, 2], ARRAY[3, 4]])[2][1]")).toBe(
         "0A000",
       );
-      expect(await minnowSqlState(db, "SELECT DISTINCT ARRAY[1, 2]")).toBe("0A000");
-      expect(await minnowSqlState(db, "SELECT COUNT(DISTINCT ARRAY[1, 2])")).toBe("0A000");
+      for (const sql of [
+        "SELECT DISTINCT ARRAY[1, 2]",
+        "SELECT COUNT(DISTINCT ARRAY[1, 2])",
+        "SELECT a, COUNT(*) FROM (VALUES (ARRAY[1, 2]), (ARRAY[2, 1]), (ARRAY[1, 2])) t(a) GROUP BY a ORDER BY a",
+      ])
+        expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
     } finally {
       await db.close();
     }

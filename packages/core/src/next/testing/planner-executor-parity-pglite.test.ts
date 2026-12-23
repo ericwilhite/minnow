@@ -288,13 +288,10 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Non-orderable json in MODE() still raises honest 0A000.
-      expect(
-        await minnowSqlState(
-          db,
-          "SELECT mode() WITHIN GROUP (ORDER BY j) FROM (VALUES ('{}'::json)) t(j)",
-        ),
-      ).toBe("0A000");
+      // PostgreSQL has no ordering operator for json.
+      const unorderable = "SELECT mode() WITHIN GROUP (ORDER BY j) FROM (VALUES ('{}'::json)) t(j)";
+      expect(await pgSqlState(unorderable)).toBe("42883");
+      expect(await minnowSqlState(db, unorderable)).toBe("42883");
 
       // P3: mode() preserves the first-of-run value spelling (matching PG mode_final).
       const modeSpellings = [

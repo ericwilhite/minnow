@@ -47,7 +47,7 @@ for (const seed of seedsFor("next-non-exec-call-lists", [47411, 47412])) {
             column: () => undefined,
             match: (expression) =>
               expression === left && leftCollation
-                ? { ...typed, collation: "POSIX" }
+                ? { ...typed, collation: "default" }
                 : expression === marker && !leftCollation
                   ? { ...typed, collation: "C" }
                   : typed,
@@ -62,7 +62,7 @@ for (const seed of seedsFor("next-non-exec-call-lists", [47411, 47412])) {
         );
         if (result.expr.op !== "inList") throw new Error("Expected IN");
         expect(result.expr.list.length).toBe(length);
-        expect(result.expr.collation).toBe(leftCollation ? "POSIX" : length === 0 ? null : "C");
+        expect(result.expr.collation).toBe(leftCollation ? "default" : length === 0 ? null : "C");
         expect(result.expr.list.every((e) => e === typed.expr)).toBe(true);
         reach.reach("exact list");
       }),

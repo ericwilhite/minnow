@@ -90,6 +90,7 @@ import { JoinLookup, lookupMinimumBytes, lookupScan, lookupSide } from "./join-l
 import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
+import { JsonRowsOperator, jsonRowsDemand } from "./json-rows.js";
 import { rankingBounds } from "./window-topk-plan.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
@@ -103,6 +104,7 @@ import type {
   Rel,
   ScalarExpr,
   SortKey,
+  WindowFrameBound,
 } from "../ir/ir.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
@@ -282,6 +284,8 @@ import {
   validateWindowSpec,
   type WindowFunctionSpec,
 } from "./window.js";
+import type { FrameBound } from "./window-frames.js";
+import { intervalSign, temporalKey } from "./window-interval.js";
 
 import { windowSuppliesOrder } from "./window-order.js";
 
@@ -1060,12 +1064,28 @@ function setupWindow(
         fallback !== undefined && fallback.op !== "literal" && fallback.op !== "param"
           ? compileExpr(fallback, context)
           : null;
-      const scalar = (expr: ScalarExpr | null): number | null => {
-        if (expr === null) return null;
-        if (expr.op !== "literal" && expr.op !== "param")
-          throw new UnsupportedPlanError("a row-dependent window frame offset", {
+      const frameBound = (bound: WindowFrameBound): FrameBound => {
+        const expr = bound.offset;
+        if (expr?.type.kind !== "interval") return { kind: bound.kind, offset: scalar(expr) };
+        const compiled = compileExpr(expr, context);
+        if (validating) return { kind: bound.kind, offset: 0 };
+        const [flat, at] = slotOf(compiled.evaluate(EMPTY, null), 0);
+        if (!isValidSlot(flat, at) || flat.data.layout !== "interval")
+          return { kind: bound.kind, offset: null };
+        const interval = {
+          months: flat.data.months[at] ?? 0,
+          days: flat.data.days[at] ?? 0,
+          micros: int64At(flat.data.micros, at),
+        };
+        const key = temporalKey(rel.orderBy[0]?.expr.type);
+        if (key === null)
+          throw new UnsupportedPlanError("an INTERVAL frame offset over this key", {
             construct: "window",
           });
+        return { kind: bound.kind, offset: intervalSign(interval, key), interval };
+      };
+      const scalar = (expr: ScalarExpr | null): number | null => {
+        if (expr === null) return null;
         if (!["int32", "int64", "float32", "float64"].includes(expr.type.kind))
           throw new UnsupportedPlanError("a non-numeric window frame offset", {
             construct: "window",
@@ -1073,7 +1093,7 @@ function setupWindow(
         const range = call.frame?.unit === "range";
         // B7 represents RANGE offsets as doubles. A parameter might require more than 53 bits;
         // refuse that capability at prepare rather than discovering it after reading input.
-        if (range && expr.type.kind === "int64" && expr.op === "param")
+        if (range && expr.type.kind === "int64" && expr.op !== "literal")
           throw new UnsupportedPlanError("an int64 RANGE offset parameter", {
             construct: "window",
           });
@@ -1127,8 +1147,8 @@ function setupWindow(
             ? null
             : {
                 ...call.frame,
-                start: { kind: call.frame.start.kind, offset: scalar(call.frame.start.offset) },
-                end: { kind: call.frame.end.kind, offset: scalar(call.frame.end.offset) },
+                start: frameBound(call.frame.start),
+                end: frameBound(call.frame.end),
               },
       };
     });
@@ -1543,6 +1563,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
    * parent projection, or a parent inner join that passes on its own demand plus its keys.
    */
   const joinOutputDemand = new Map<number, ReadonlySet<number>>();
+  let jsonRowsRead: ReadonlyMap<number, ReadonlySet<number>> | null = null;
   /** Whether an inner/cross/left join's demand can narrow what it gathers and what its inputs supply. */
   const prunable = (join: Extract<Rel, { op: "join" }>): boolean =>
     (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
@@ -2686,6 +2707,39 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             },
           );
       }
+      case "jsonRows": {
+        const child = prepare(rel.input);
+        const demand = (jsonRowsRead ??= jsonRowsDemand(plan.root)).get(rel.id);
+        const minimum = measureCompilerBuffers(
+          compilation,
+          [],
+          BATCH_ROWS,
+          (context) => new JsonRowsOperator(rel, context.arena, DISCARD, { demand }),
+          (operator) => operator.abort(undefined),
+        );
+        fixed(rel, Math.max(4096, minimum));
+        return (runtime, downstream, stops, rowsNeeded) =>
+          instantiate(
+            runtime,
+            rel,
+            [],
+            minimum,
+            BATCH_ROWS,
+            (context, grant) =>
+              new JsonRowsOperator(rel, context.arena, counted(runtime, rel, downstream), {
+                grant,
+                demand,
+                signal: runtime.signal,
+                stopped: () => stops.some((stop) => stop()),
+                ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+              }),
+            (operator) => {
+              runtime.onAbort((reason) => operator.abort(reason));
+              runtime.dispose(() => operator.closed);
+              return then(child(runtime, operator, stops), () => undefined);
+            },
+          );
+      }
       case "input": {
         const outTypes = types(rel);
         checkInputTypes(outTypes);
@@ -3559,18 +3613,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 groupingSets: null,
                 aggregates: [],
               };
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.groupBy.some((c) => input[c]?.kind === "array")
-        )
-          throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.aggregates.some(
-            (call) => call.distinct && call.args.some((arg) => arg.type.kind === "array"),
-          )
-        )
-          throw new UnsupportedPlanError("array distinct aggregate", { construct: "aggregate" });
         if (aggregate.aggregates.some(isJsonAggregate)) {
           const minimum = jsonAggregateMinimum(aggregate, input),
             loans = jsonAggregateLoans(aggregate);
@@ -7552,6 +7594,7 @@ function visitRel(
         visitRel(node.input, onExpr, onSlot, includeExtras)
       );
     case "series":
+    case "jsonRows":
     case "fetch":
     case "distinct":
       return visitRel(node.input, onExpr, onSlot, includeExtras);
@@ -7776,6 +7819,7 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         input: mapR(node.input),
       };
     case "series":
+    case "jsonRows":
     case "fetch":
     case "distinct":
       return { ...node, input: mapR(node.input) };
@@ -8205,6 +8249,7 @@ function runPureConstantValidation(
         walkRel(node.input, owner, null, false);
         return;
       case "series":
+      case "jsonRows":
       case "fetch":
         walkRel(node.input, owner, null, false);
         return;

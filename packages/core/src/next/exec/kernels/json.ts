@@ -15,6 +15,7 @@ import { IS_NULL, jsonRowWriter, NO_ROOM } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import { fillVarlenOffsetGap } from "./text.js";
 import {
+  ExpressionMemoryError,
   ascendingSelection,
   countIn,
   flatOf,
@@ -71,6 +72,10 @@ const CHECK_ROWS = 64;
 const CHECK_BYTES = 32768;
 /** Offsets are int32. */
 const MAX_OUTPUT = 0x7fff_ffff;
+/** A kept constant beside its bytes: two objects and its offsets. */
+const CONSTANT_BYTES = 256;
+const heldBytes = (constant: FlatVector): number =>
+  CONSTANT_BYTES + (constant.data.layout === "varlen" ? constant.data.bytes.length : 0);
 
 export class JsonNode implements Compiled {
   readonly #output: FlatVector;
@@ -89,6 +94,10 @@ export class JsonNode implements Compiled {
   #rawUsed = false;
   #bytes = 0;
   #writing = false;
+  /** A cast of a constant, `'{"a": 1}'::jsonb`, is parsed once: its input, and its result. */
+  #constantInput: FlatVector | null = null;
+  #constantResult: FlatVector | null = null;
+  readonly #arena: OutputArena | null;
   constructor(
     readonly type: PhysicalType,
     readonly fn: string,
@@ -108,6 +117,7 @@ export class JsonNode implements Compiled {
     this.#span = isGet ? new Int32Array(2) : null;
     const out = arena.flat(type);
     if (out.vector.data.layout !== "varlen") throw new TypeError("Expected variable JSON output");
+    this.#arena = fn === "validate_json" || fn === "validate_jsonb" ? arena : null;
     this.#data = { ...out.vector.data };
     this.#output = { ...out.vector, data: this.#data };
     this.#validity = out.validity;
@@ -243,6 +253,10 @@ export class JsonNode implements Compiled {
       const fast = this.#evaluateGetSync(batch, rows);
       if (fast !== null) return fast;
     }
+    if (this.#arena !== null) {
+      const input = this.args[0]?.evaluate(batch, rows);
+      if (input?.form === "constant") return this.#castConstant(input.value, batch, rows);
+    }
     return this.host.evaluate(this, batch, rows);
   }
   /** Clears the validity the last evaluation left: one word, or every word after `run`. */
@@ -250,6 +264,39 @@ export class JsonNode implements Compiled {
     if (this.#dirtyWord === EVERY_WORD) this.#validity.fill(0);
     else if (this.#dirtyWord >= 0) this.#validity[this.#dirtyWord] = 0;
     this.#dirtyWord = -1;
+  }
+  #castConstant(input: FlatVector, batch: Batch, rows: Selection | null): Vector {
+    if (this.#constantInput !== input) {
+      const result = this.host.evaluate(this, batch, rows);
+      if (countIn(rows, batch.length) === 0 || !this.#keep(input, result, rowsIn(rows)[0] ?? 0))
+        return result;
+    }
+    const value = this.#constantResult;
+    if (value === null) throw new TypeError("Missing constant JSON");
+    return { form: "constant", type: this.type, length: batch.length, value };
+  }
+  /** Copies the constant's result while it is small and the arena has room; else it is made again. */
+  #keep(input: FlatVector, result: Vector, row: number): boolean {
+    if (!isValidSlot(result, row)) return false;
+    const bytes = valueBytes(result, row);
+    if (bytes.length > FAST_JSON_BYTES) return false;
+    const held = this.#constantResult === null ? 0 : heldBytes(this.#constantResult);
+    try {
+      this.#arena?.take(bytes.length + CONSTANT_BYTES);
+    } catch (error) {
+      if (error instanceof ExpressionMemoryError) return false;
+      throw error;
+    }
+    if (held > 0) this.#arena?.give(held);
+    this.#constantInput = input;
+    this.#constantResult = {
+      form: "flat",
+      type: this.type,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: bytes.slice(), offsets: Int32Array.of(0, bytes.length) },
+    };
+    return true;
   }
   reset(): void {
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);

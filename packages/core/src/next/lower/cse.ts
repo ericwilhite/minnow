@@ -946,6 +946,7 @@ export function eliminateCommonSubexpressions(
     case "fetch":
     case "window":
     case "series":
+    case "jsonRows":
     case "fts":
     case "modify": {
       const input = eliminateCommonSubexpressions(rel.input, nextId, initSlots, false);

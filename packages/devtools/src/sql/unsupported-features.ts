@@ -126,9 +126,9 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "expression.interval-values",
-    error: "The executor does not support add(interval, interval)",
+    error: "Unsupported function: justify_days",
     notes:
-      "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
+      "justify_days, justify_hours, justify_interval, and make_interval are not supported, and neither are SUM, AVG, MIN, and MAX over intervals: aggregate EXTRACT(EPOCH FROM ...) and multiply by INTERVAL '1 second'.",
   },
   {
     id: "expression.row-constructor-value",
@@ -173,40 +173,16 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
   },
   {
-    id: "json.concat",
-    error: "Not supported yet (function): JSONB concatenation",
-    notes:
-      "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || with 0A000 whenever either operand is JSONB.",
-  },
-  {
-    id: "json.containment-operators",
-    error: "Unsupported SQL character: @",
-    notes:
-      "The @>, <@, ?, ?|, and ?& operators are not supported; compare members with ->> or test presence with JSON_EXISTS.",
-  },
-  {
-    id: "json.inspection-functions",
-    error: "Unsupported function: jsonb_typeof",
-    notes:
-      "jsonb_typeof and jsonb_array_length are not supported; JSON_EXISTS, JSON_VALUE, and JSON_QUERY answer most of the same questions.",
-  },
-  {
     id: "json.mutation-functions",
-    error: "Unsupported function: jsonb_set",
+    error: "Unsupported function: jsonb_insert",
     notes:
-      "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>.",
-  },
-  {
-    id: "json.path-operators",
-    error: "Unsupported SQL character: #",
-    notes:
-      "The #> and #>> path operators are not supported; chain -> and ->> or use JSON_VALUE with a path.",
+      "jsonb_insert, jsonb_strip_nulls, jsonb_set_lax, jsonb_pretty, and json_extract_path are not supported; use jsonb_set, ||, and - to edit a document, and #> to read a path.",
   },
   {
     id: "json.table-correlated",
     error: "JSON_TABLE currently requires a constant document",
     notes:
-      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time.",
+      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time. jsonb_array_elements and the related functions read column-valued documents (see json.rows-lateral).",
   },
   {
     id: "literal.bit-string",
@@ -306,12 +282,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "LOCK TABLE is not supported; a single-session engine has no other session to lock against.",
   },
   {
-    id: "type.interval-arithmetic",
-    error: "The executor does not support add(interval, interval)",
-    notes:
-      "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused.",
-  },
-  {
     id: "window.distinct-aggregate",
     error: "DISTINCT window aggregates are not supported",
     notes:
@@ -331,21 +301,9 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL rejects a fractional numeric RANGE offset over an integer ordering key with 0A000; Minnow 1.0 refuses it the same way.",
   },
   {
-    id: "window.frame-range-interval-offset",
-    error: "Window frame offsets other than numeric literals are not supported",
-    notes:
-      "PostgreSQL measures a date or timestamp RANGE frame with an interval offset. Minnow takes only numeric literal offsets, so interval offsets are refused.",
-  },
-  {
     id: "window.frame-range-offset-double-precision",
     error: "RANGE offset is out of range for double precision",
     notes:
       "A positive RANGE offset must fit a double: one past its range (1e400) or nearer zero than it can hold (1e-400) is refused, never rounded to infinity or zero. Over a NUMERIC key PostgreSQL runs both. Over a DOUBLE PRECISION key PostgreSQL 18 raises 22003 (out of range for double precision) for both signs; Minnow raises this refusal for a positive offset and 'frame starting offset must not be negative' (22013) for a negative one.",
-  },
-  {
-    id: "window.frame-range-string-offset",
-    error: "Window frame offsets other than numeric literals are not supported",
-    notes:
-      "PostgreSQL reads a quoted offset as a value of the ORDER BY type. Write the offset as a number literal: RANGE BETWEEN 1 PRECEDING.",
   },
 ];

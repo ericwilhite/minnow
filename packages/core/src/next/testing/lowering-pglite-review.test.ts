@@ -10,6 +10,7 @@ import { sqlTypeOf, type SqlType } from "../ir/functions.js";
 import { PlanningError } from "../lower/errors.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { check as checkIn, nextOutcome, pgOutcome, type Case } from "./pglite-oracle.js";
+import { PostgresPair } from "./postgres-pair.test-support.js";
 
 let pg: PGlite;
 
@@ -310,7 +311,7 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
         "INSERT INTO rd VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), (3, NULL), (4, DATE '2024-01-04')",
       ],
       offsets: ["INTERVAL '1 day'", "INTERVAL '2 days'"],
-      states: ["temporal refused"],
+      states: ["temporal"],
     },
   ];
   const ORDERS = ["k", "k NULLS FIRST", "k DESC", "k DESC NULLS LAST"];
@@ -329,11 +330,12 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
     for (const table of TABLES) {
       await pg.exec(`DROP TABLE IF EXISTS ${table.name}`);
       const next = new LoweredDatabase();
+      // The reference interpreter has no dates or intervals: the executor runs those frames.
+      const pair = table.states.includes("temporal") ? await PostgresPair.open() : null;
       for (const sql of table.setup) {
         await pg.exec(sql);
-        // The reference has no dates: lowering refuses these frames before any row is read.
-        if (!table.states.includes("temporal refused") || sql.startsWith("CREATE"))
-          next.execute(sql);
+        if (pair === null) next.execute(sql);
+        else await pair.run(sql);
       }
       for (const order of ORDERS)
         for (const bound of BOUNDS)
@@ -342,21 +344,16 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
               reach.beginHistory();
               const frame = `ORDER BY ${order} RANGE BETWEEN ${bound(offset)}${exclusion}`;
               const sql = `SELECT id, count(*) OVER (${frame}) AS n, min(id) OVER (${frame}) AS m FROM ${table.name} ORDER BY id`;
-              const expected = await pgOutcome(pg, sql);
-              const actual = nextOutcome(next, sql);
-              const same = JSON.stringify(actual) === JSON.stringify(expected);
-              // Interval offsets: PostgreSQL runs them; lowering refuses them (0A000) for now.
-              const refused =
-                table.states.includes("temporal refused") &&
-                "rows" in expected &&
-                "error" in actual &&
-                actual.error === "0A000";
-              if (same || refused) for (const state of table.states) reach.reach(state);
+              const expected = pair === null ? await pgOutcome(pg, sql) : await pair.postgres(sql);
+              const actual = pair === null ? nextOutcome(next, sql) : await pair.engine(sql);
+              if (JSON.stringify(actual) === JSON.stringify(expected))
+                for (const state of table.states) reach.reach(state);
               else
                 failures.push(
                   `${sql}\n  pglite: ${JSON.stringify(expected)}\n  next:   ${JSON.stringify(actual)}`,
                 );
             }
+      await pair?.close();
     }
     expect(failures.slice(0, 5).join("\n")).toBe("");
     expect(failures.length).toBe(0);

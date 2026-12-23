@@ -1,9 +1,9 @@
 /**
  * The stored form of a SQL array value (DECISIONS.md C9): one reversible binary value per row in a
  * `varlen` vector, read incrementally or through the allocating `ArrayValue` compatibility API.
- * It is not a key and is never
- * compared as bytes: ordering and equality use exec/semantic.ts (`compareArrays`,
- * `arrayEqualityKey`) on the decoded value, and arrays cannot be indexed (keys/key-encoding.ts).
+ * It is not a key, and equal arrays can differ in bytes: ordering and equality walk the elements
+ * (exec/kernels/structural-order.ts, keys/structural-key.ts), and arrays cannot be indexed
+ * (keys/key-encoding.ts).
  *
  * Reversible means every field PostgreSQL keeps survives: an INTERVAL's months, days and µs
  * separately (`1 mon` and `30 days` are equal but different values), a NUMERIC's display scale
@@ -158,7 +158,7 @@ function twosComplement(value: bigint): Uint8Array {
   return out;
 }
 
-function fromTwosComplement(bytes: Uint8Array): bigint {
+export function integerFromTwosComplement(bytes: Uint8Array): bigint {
   let length = bytes.length;
   while (length > 1) {
     const last = bytes[length - 1],
@@ -558,7 +558,10 @@ export function* arrayValueElements(
         if (significant > Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + NUMERIC_MAX_SCALE) / 2) + 1)
           throw new MalformedArrayError("Array NUMERIC coefficient is out of range");
         yield { scratchBytes: 4096 + 16 * significant };
-        yield checked({ coefficient: fromTwosComplement(encoded.subarray(0, significant)), scale });
+        yield checked({
+          coefficient: integerFromTwosComplement(encoded.subarray(0, significant)),
+          scale,
+        });
         break;
       }
       case 12: {

@@ -85,8 +85,11 @@ import type { ReadBound } from "../page/read-bounds.js";
  * never grow a live loan.
  * This does not change the global reserve or the capacity of unrelated operators. */
 function progressCopies(rel: OperatorIdentity): number {
-  return rel.op === "join" ? 5 : rel.op === "setOp" ? 4 : 1;
+  return rel.op === "join" ? 5 : rel.op === "setOp" || rel.op === "jsonRows" ? 4 : 1;
 }
+
+/** Operators that borrow the memory of one row that does not fit their buffers. */
+const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
 
 interface Reservation {
   readonly rel: OperatorIdentity;
@@ -1369,7 +1372,7 @@ export class QueryRuntime {
         const canBorrow =
           (entry.loanSlots ?? 0) > 0 ||
           this.#stepOwners?.has(entry.rel.id) === true ||
-          ["sort", "aggregate", "join", "window", "setOp", "modify"].includes(entry.rel.op);
+          STEP_OPERATORS.includes(entry.rel.op);
         if (!canBorrow) continue;
         const progress = this.#operatorStepBytes(entry.rel, inputs, largestInput, slots);
         const lanes = Array.from({ length: entry.loanSlots ?? 0 }, (_, slot) =>
@@ -1578,12 +1581,7 @@ export class QueryRuntime {
     const canBorrow = (rel: OperatorIdentity) =>
       explicitLoans.has(rel.id) ||
       this.#stepOwners?.has(rel.id) === true ||
-      rel.op === "sort" ||
-      rel.op === "aggregate" ||
-      rel.op === "join" ||
-      rel.op === "window" ||
-      rel.op === "setOp" ||
-      rel.op === "modify";
+      STEP_OPERATORS.includes(rel.op);
     this.#operatorProgress = new Map(
       entries.filter(({ rel }) => canBorrow(rel)).map(({ rel }) => [rel.id, progress(rel)]),
     );
