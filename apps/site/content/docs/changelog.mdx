@@ -165,6 +165,9 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Faster reads on medium-sized JSON documents (`@minnowdb/core`).** `->` and `->>` now read
+  documents up to 64 KiB (up from 4 KiB) in one pass, while checking slice deadlines against input
+  bytes read as well as output bytes so wide documents with short fields stay cooperative.
 - **Faster `UPDATE … FROM` and `DELETE … USING` with `OR` join conditions (`@minnowdb/core`).**
   Statements joining the target table on an `OR` of equalities (such as
   `WHERE t.a = s.a OR t.b = s.b`) now look up matching rows by arm in build order instead of

@@ -11,7 +11,7 @@ import {
   validateJsonSync,
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
-import { IS_NULL, jsonRowWriter, NO_ROOM, type JsonRowWriter } from "./json-parts.js";
+import { IS_NULL, jsonRowWriter, NO_ROOM, READ_BYTES, type JsonRowWriter } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import { fillVarlenOffsetGap } from "./text.js";
 import {
@@ -95,6 +95,7 @@ export class JsonNode implements Compiled {
   /** The word of `#validity` that may hold a bit: none (-1), one, or any (`EVERY_WORD`). */
   #dirtyWord = -1;
   #fastChecks = 0;
+  #fastReadBytes = 0;
   #rawBytes = 0;
   /** Whether any `#raw` slot may be set since the last reset. */
   #rawUsed = false;
@@ -164,7 +165,8 @@ export class JsonNode implements Compiled {
     const docStart = firstFlat.data.offsets[firstSlot] ?? 0;
     const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
     const docLen = docEnd - docStart;
-    if (docLen > FAST_JSON_BYTES) return null;
+    if (docLen > READ_BYTES) return null;
+    this.#fastReadBytes += docLen;
     const isBinary = first.type.kind === "json" && first.type.binary;
     // Never skip validation on raw json/text inputs; stored/cast jsonb values are already canonical.
     if (!isBinary) {
@@ -197,8 +199,8 @@ export class JsonNode implements Compiled {
       span,
     );
     if (status < 0) return null;
-    this.#clearRow();
     if (status === 0) {
+      this.#clearRow();
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
       this.#data.offsets[row] = 0;
@@ -214,6 +216,7 @@ export class JsonNode implements Compiled {
     let writtenLen: number;
     if (this.fn === "json_get_text") {
       if (firstByte === 110 && sEnd - sStart === 4) {
+        this.#clearRow();
         this.#data.bytes = EMPTY_BYTES;
         this.#data.offsets[0] = 0;
         this.#data.offsets[row] = 0;
@@ -229,6 +232,7 @@ export class JsonNode implements Compiled {
         writtenLen = decoded;
       } else {
         writtenLen = sEnd - sStart;
+        if (writtenLen > scratch.length) return null;
         if (writtenLen <= 32) {
           for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
         } else {
@@ -237,12 +241,14 @@ export class JsonNode implements Compiled {
       }
     } else {
       writtenLen = sEnd - sStart;
+      if (writtenLen > scratch.length) return null;
       if (writtenLen <= 32) {
         for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
       } else {
         scratch.set(docBytes.subarray(sStart, sEnd), 0);
       }
     }
+    this.#clearRow();
     const word = row >>> 5;
     this.#validity[word] = 1 << (row & 31);
     this.#dirtyWord = word;
@@ -256,9 +262,13 @@ export class JsonNode implements Compiled {
     return this.#output;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    if (this.#scratch !== null && ((this.#fastChecks++ & 63) !== 0 || !this.host.slice.due())) {
-      const fast = this.#evaluateGetSync(batch, rows);
-      if (fast !== null) return fast;
+    if (this.#scratch !== null) {
+      const checkDue = (this.#fastChecks++ & 63) === 0 || this.#fastReadBytes >= CHECK_BYTES;
+      if (checkDue) this.#fastReadBytes = 0;
+      if (!checkDue || !this.host.slice.due()) {
+        const fast = this.#evaluateGetSync(batch, rows);
+        if (fast !== null) return fast;
+      }
     }
     if (this.#arena !== null) {
       const input = this.args[0]?.evaluate(batch, rows);
@@ -498,11 +508,16 @@ export class JsonNode implements Compiled {
       const isBinary = first.type.kind === "json" && first.type.binary;
       // Fast synchronous extraction inside multi-row/resumed run() for small/medium values.
       if (
-        docLen <= FAST_JSON_BYTES &&
+        docLen <= READ_BYTES &&
         this.#scratch !== null &&
         this.#span !== null &&
         this.#valStack !== null
       ) {
+        this.#fastReadBytes += docLen;
+        if (this.#fastReadBytes >= CHECK_BYTES) {
+          this.#fastReadBytes = 0;
+          if (this.host.slice.due()) yield;
+        }
         let canFast = true;
         if (!isBinary && !this.#writing) {
           canFast = validateJsonSync(docBytes, docStart, docEnd, true, this.#valStack);
@@ -652,13 +667,30 @@ export class JsonNode implements Compiled {
       return false;
     };
     const { offsets } = this.#data;
+    const varlenInputs: Vector[] = [];
+    for (let v = 0; v < vectors.length; v++) {
+      const vec = vectors[v];
+      if (vec !== undefined && flatOf(vec).data.layout === "varlen") varlenInputs.push(vec);
+    }
     let at = 0,
       filled = 0,
-      checked = 0;
+      checked = 0,
+      readBytes = 0,
+      checkedRead = 0;
     offsets[0] = 0;
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
+      for (let v = 0; v < varlenInputs.length; v++) {
+        const vec = varlenInputs[v];
+        if (vec !== undefined && isValidSlot(vec, row)) {
+          const flat = flatOf(vec);
+          if (flat.data.layout === "varlen") {
+            const slot = slotIndex(vec, row);
+            readBytes += (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
+          }
+        }
+      }
       let next = writer.write(row, bytes, at);
       while (next === NO_ROOM) {
         if (!grow(at, 1024)) return refused();
@@ -683,8 +715,13 @@ export class JsonNode implements Compiled {
           this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
         else next = at;
       }
-      if ((k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 || next - checked > CHECK_BYTES) {
+      if (
+        (k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 ||
+        next - checked > CHECK_BYTES ||
+        readBytes - checkedRead >= CHECK_BYTES
+      ) {
         checked = next;
+        checkedRead = readBytes;
         if (this.host.slice.due()) yield;
       }
       at = next;

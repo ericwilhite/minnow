@@ -493,3 +493,33 @@ it.each(seedsFor("next-json-groups", [0xb726, 0xb727]))(
   },
   240000,
 );
+
+it("reads 5 KiB, 64 KiB, and >64 KiB JSON and JSONB documents identically to PostgreSQL", async () => {
+  await both("CREATE TABLE wide_docs(id INTEGER PRIMARY KEY, j JSON, jb JSONB)");
+  const doc300 = `{${Array.from({ length: 300 }, (_, i) => `"f${String(i)}":"v${String(i)}"`).join(",")}}`;
+  const pad64k = "a".repeat(65536 - '{"pad":"","k":"z"}'.length);
+  const doc64k = `{"pad":"${pad64k}","k":"z"}`;
+  const doc70k = `{"pad":"${"b".repeat(70000)}","k":"big"}`;
+  const docWideField = `{"k":"${"w".repeat(6000)}","s":"ok"}`;
+  for (const [id, d] of [
+    [1, doc300],
+    [2, doc64k],
+    [3, doc70k],
+    [4, docWideField],
+    [5, null],
+  ] as const) {
+    const lit = d === null ? "NULL" : quote(d);
+    await both(`INSERT INTO wide_docs VALUES (${String(id)}, ${lit}, ${lit})`);
+  }
+  for (const how of [PLAIN, { spool: false, hurried: true }, { spool: true, hurried: false }]) {
+    await compare(
+      "SELECT id, j->>'f299' a, jb->>'f299' b, j->>'k' c, jb->>'k' d, (jb->'k')::text e, jb->>'missing' m FROM wide_docs ORDER BY id",
+      how,
+    );
+  }
+  await both("CREATE TABLE wide_bad(id INTEGER PRIMARY KEY, j JSON)");
+  await both(
+    `INSERT INTO wide_bad VALUES (1, ${quote(doc300)}), (2, ${quote(`{"pad":"${"x".repeat(5000)}","z":"\\u0000"}`)})`,
+  );
+  await compare("SELECT id, j->>'pad' FROM wide_bad ORDER BY id", PLAIN);
+}, 60_000);

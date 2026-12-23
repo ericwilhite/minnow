@@ -34,7 +34,7 @@ export const IS_NULL = -3;
 const QUOTED_BYTES = 65536;
 const COPIED_BYTES = 1 << 20;
 /** The widest document a field is read from in one step. */
-export const READ_BYTES = 4096;
+export const READ_BYTES = 65536;
 /** Room for a field's text, a row, before the buffer grows. */
 const FIELD_BYTES = 32;
 /** The largest object `CanonicalObject` orders. */
@@ -893,7 +893,7 @@ function array(
   return template.build();
 }
 
-/** `document -> key` and `->> key`: a field, or an array's element, of documents up to 4 KiB. */
+/** `document -> key` and `->> key`: a field, or an array's element, of documents up to 64 KiB. */
 class FieldPart extends Slots implements JsonPart {
   readonly bound: number;
   readonly #documents: TextColumn;
