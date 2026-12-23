@@ -411,6 +411,9 @@ const statementDatetimeAliases: ReadonlyMap<string, string> = new Map([
   ["LOCALTIME", "LOCALTIME"],
 ]);
 
+/** The clock words PostgreSQL reserves, which are read without parentheses. */
+const reservedClock = /^(?:CURRENT_|LOCALTIME)/u;
+
 export function isScalarFunctionName(
   name: AggregateName | ScalarFunctionName,
 ): name is ScalarFunctionName {
@@ -11641,13 +11644,7 @@ class Parser {
     const unique = this.#isKeyword("UNIQUE");
     if (unique) this.#keyword("UNIQUE");
     this.#keyword("INDEX");
-    let ifNotExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("NOT");
-      this.#keyword("EXISTS");
-      ifNotExists = true;
-    }
+    const ifNotExists = this.#ifClause("NOT", "EXISTS");
     const index = this.#identifier();
     this.#keyword("ON");
     const table = this.#identifier();
@@ -11684,13 +11681,7 @@ class Parser {
   parseCreateTable(): CompiledStatement {
     this.#keyword("CREATE");
     this.#keyword("TABLE");
-    let ifNotExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("NOT");
-      this.#keyword("EXISTS");
-      ifNotExists = true;
-    }
+    const ifNotExists = this.#ifClause("NOT", "EXISTS");
     const tableToken = this.#peek();
     const tableQuoted = tableToken.quoted === true;
     const table = this.#identifier();
@@ -12257,12 +12248,7 @@ class Parser {
   parseDropView(): CompiledStatement {
     this.#keyword("DROP");
     this.#keyword("VIEW");
-    let ifExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("EXISTS");
-      ifExists = true;
-    }
+    const ifExists = this.#ifClause("EXISTS");
     const view = this.#identifier();
     if (this.#isKeyword("RESTRICT")) this.#keyword("RESTRICT");
     this.#take("eof");
@@ -12273,12 +12259,7 @@ class Parser {
   parseDropIndex(): CompiledStatement {
     this.#keyword("DROP");
     this.#keyword("INDEX");
-    let ifExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("EXISTS");
-      ifExists = true;
-    }
+    const ifExists = this.#ifClause("EXISTS");
     const index = this.#identifier();
     this.#take("eof");
     return { kind: "drop-index", index, ...(ifExists ? { ifExists: true } : {}) };
@@ -12288,12 +12269,7 @@ class Parser {
   parseDropTable(): CompiledStatement {
     this.#keyword("DROP");
     this.#keyword("TABLE");
-    let ifExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("EXISTS");
-      ifExists = true;
-    }
+    const ifExists = this.#ifClause("EXISTS");
     const table = this.#identifier();
     // RESTRICT is the standard's default and the only behaviour here: nothing cascades, because
     // the engine has no dependent objects a drop could reach.
@@ -12332,12 +12308,7 @@ class Parser {
     if (this.#isKeyword("DROP")) {
       this.#keyword("DROP");
       if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");
-      let ifExists = false;
-      if (this.#isKeyword("IF")) {
-        this.#keyword("IF");
-        this.#keyword("EXISTS");
-        ifExists = true;
-      }
+      const ifExists = this.#ifClause("EXISTS");
       const column = this.#identifier();
       if (this.#isKeyword("RESTRICT")) this.#keyword("RESTRICT");
       else if (this.#isKeyword("CASCADE")) {
@@ -12355,13 +12326,7 @@ class Parser {
     }
     this.#keyword("ADD");
     if (this.#isKeyword("COLUMN")) this.#keyword("COLUMN");
-    let ifNotExists = false;
-    if (this.#isKeyword("IF")) {
-      this.#keyword("IF");
-      this.#keyword("NOT");
-      this.#keyword("EXISTS");
-      ifNotExists = true;
-    }
+    const ifNotExists = this.#ifClause("NOT", "EXISTS");
     const colToken = this.#peek();
     const colQuoted = colToken.quoted === true;
     const name = this.#identifier();
@@ -13813,7 +13778,12 @@ class Parser {
     if (this.#isKeyword("GROUP")) {
       this.#keyword("GROUP");
       this.#keyword("BY");
-      if (this.#isKeyword("GROUPING") || this.#isKeyword("ROLLUP") || this.#isKeyword("CUBE")) {
+      // The three words are not reserved: alone each names a column.
+      const follower = this.tokens[this.#index + 1]?.text.toUpperCase();
+      if (
+        (this.#isKeyword("GROUPING") && follower === "SETS") ||
+        ((this.#isKeyword("ROLLUP") || this.#isKeyword("CUBE")) && follower === "(")
+      ) {
         groupingSets = this.#groupingSets();
       } else {
         groupBy.push(...this.#expressionList());
@@ -15593,7 +15563,8 @@ class Parser {
    * `INTERVAL '1 day' * n` and `INTERVAL '1 day'::interval` are expressions of their own.
    */
   #intervalStep(): boolean {
-    if (!this.#isKeyword("INTERVAL")) return false;
+    if (!this.#isKeyword("INTERVAL") || this.tokens[this.#index + 1]?.kind !== "string")
+      return false;
     const after = this.tokens[this.#index + 2]?.text;
     return !recordDeclaredTypes || after === undefined || !/^(?:[*/%^[]|::)$/u.test(after);
   }
@@ -15949,7 +15920,9 @@ class Parser {
         arguments: [{ kind: "literal", value: field.toLowerCase() }, operand],
       };
     }
-    if (statementDatetimeAliases.has(upper)) {
+    // CURRENT_DATE and its like are reserved words. NOW and the *_TIMESTAMP functions are not: they
+    // are calls only with parentheses, and otherwise name a column.
+    if (statementDatetimeAliases.has(upper) && (reservedClock.test(upper) || next.text === "(")) {
       // F051-06/07/08. The optional empty parentheses are the CURRENT_TIMESTAMP() spelling;
       // an explicit precision is not accepted, since the engine keeps milliseconds either way.
       if (this.#peek().text === "(") {
@@ -17290,6 +17263,19 @@ class Parser {
     return (
       token.kind === "identifier" && token.quoted !== true && token.text.toUpperCase() === value
     );
+  }
+
+  /** IF [NOT] EXISTS, when it stands here. IF is not reserved: without the rest it is a name. */
+  #ifClause(...words: readonly string[]): boolean {
+    if (
+      !this.#isKeyword("IF") ||
+      this.tokens[this.#index + 1]?.kind !== "identifier" ||
+      this.tokens[this.#index + 1]?.quoted === true
+    )
+      return false;
+    this.#keyword("IF");
+    for (const word of words) this.#keyword(word);
+    return true;
   }
 
   #keyword(value: string): void {

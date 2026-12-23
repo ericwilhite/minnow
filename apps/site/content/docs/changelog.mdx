@@ -308,6 +308,8 @@ for the semver and stored-format compatibility policy.
   - `DISTINCT ON` inside a subquery that uses the outer query, as in
     `(SELECT count(*) FROM (SELECT DISTINCT ON (a) ...) r WHERE r.a = t.a)`, no longer fails with
     "column does not exist".
+  - Every word that PostgreSQL does not reserve can name a column or a table. `SELECT now FROM log`
+    gives the column, not the time; `cube`, `rollup`, `grouping`, `interval`, and `if` work too.
   - Extremely deep or large SQL is refused with an error instead of exhausting the engine.
 - **PostgreSQL compatibility notes (`@minnowdb/core`).** The notes in `sql-feature-matrix.json`, shown
   on the [compatibility page](/docs/sql/feature-matrix), described 0.x in about 55 places, such as
