@@ -539,8 +539,12 @@ export class Memtable {
   }
 
   /** A key delta charged to this memtable (staging's residual deltas). */
-  newDelta(): KeyDelta {
-    return new KeyDelta(this.#counter, this.deltaObjects);
+  newDelta(initial?: {
+    readonly keys: number;
+    readonly entries: number;
+    readonly arena: number;
+  }): KeyDelta {
+    return new KeyDelta(this.#counter, this.deltaObjects, initial);
   }
 
   get capacity(): number {

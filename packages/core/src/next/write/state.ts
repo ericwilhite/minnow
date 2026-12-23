@@ -63,7 +63,7 @@ export class GroupDeletes {
   add(groupId: number, position: number, seq: number): void {
     let marks = this.byGroup.get(groupId);
     if (marks === undefined) {
-      marks = new MarkTable(this.#charge);
+      marks = new MarkTable(this.#charge, true);
       this.byGroup.set(groupId, marks);
     }
     try {
@@ -89,6 +89,17 @@ export class GroupDeletes {
   restamp(groupId: number, position: number, seq: number): void {
     const marks = this.byGroup.get(groupId);
     if (marks?.has(position) === true) marks.set(position, seq);
+  }
+
+  /** Restamps a run of pending marks of one committing transaction (O(1) for uniform bitmaps; never allocates). */
+  restampRun(groupId: number, positions: Uint16Array, from: number, to: number, seq: number): void {
+    const marks = this.byGroup.get(groupId);
+    if (marks === undefined) return;
+    if (marks.restampAllPending(seq)) return;
+    for (let k = from; k < to; k++) {
+      const position = positions[k] ?? 0;
+      if (marks.has(position)) marks.set(position, seq);
+    }
   }
 
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */

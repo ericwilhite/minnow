@@ -4352,7 +4352,7 @@ export class TableWriterImpl implements TableWriter {
    */
   #markBytes(rowIds: readonly number[]): number {
     const table = need(this.statement.tx.hooks.state().tables.get(this.tableId));
-    const counts = new Map<MarkTable | number, number>();
+    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
     for (let k = 0; k < rowIds.length;) {
       const rowId = rowIds[k] ?? 0;
       const locator = rowLocator(table, rowId);
@@ -4365,15 +4365,28 @@ export class TableWriterImpl implements TableWriter {
       const base = rowId - (locator % 65_536);
       const end = segmentEnd(table, segment);
       const from = k;
-      while (k < rowIds.length && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) k++;
-      counts.set(target, (counts.get(target) ?? 0) + k - from);
+      let maxPos = 0;
+      while (k < rowIds.length && (rowIds[k] ?? 0) >= base && (rowIds[k] ?? 0) < end) {
+        const pos = (rowIds[k] ?? 0) - base;
+        if (pos > maxPos) maxPos = pos;
+        k++;
+      }
+      const entry = counts.get(target);
+      if (entry === undefined) counts.set(target, { added: k - from, maxPos });
+      else {
+        entry.added += k - from;
+        if (maxPos > entry.maxPos) entry.maxPos = maxPos;
+      }
     }
+    const seq = this.statement.seq;
     const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [target, added] of counts)
+    for (const [target, { added, maxPos }] of counts)
       quotes.push(
         MarkTable.quote(
           typeof target === "number" ? table.groupDeletes.byGroup.get(target) : target,
           added,
+          seq,
+          maxPos,
         ),
       );
     return stepCharges.markTablesPeak(quotes);

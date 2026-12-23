@@ -215,22 +215,39 @@ export class KeyDelta implements OrderHost {
     charge: Charge = UNCHARGED,
     /** Its objects' bytes charged beside its arrays (`KEY_DELTA_OBJECT_BYTES`, or 0). */
     objects = 0,
+    /** Optional exact initial sizing (used for frozen residual deltas to avoid power-of-2 doubling). */
+    initial?: { readonly keys: number; readonly entries: number; readonly arena: number },
   ) {
     this._charge = charge;
-    this.#reserve(INITIAL_BYTES + objects);
+    let slotCap = 64;
+    let keyCap = 16;
+    let entryCap = 16;
+    let arenaCap = 256;
+    let bytes = INITIAL_BYTES;
+    if (initial !== undefined) {
+      keyCap = Math.max(1, initial.keys);
+      entryCap = Math.max(1, initial.entries);
+      arenaCap = Math.max(1, initial.arena);
+      const minSlots = Math.max(8, Math.ceil((keyCap * 4) / 3));
+      slotCap = 8;
+      while (slotCap < minSlots) slotCap *= 2;
+      bytes = slotCap * 4 + 5 * keyCap * 4 + arenaCap + entryCap * ENTRY_BYTES;
+    }
+    this.#reserve(bytes + objects);
     try {
-      this._slots = new Int32Array(64);
-      this._hashes = new Int32Array(16);
-      this._bloomHashes = new Int32Array(16);
-      this._keyStart = new Int32Array(16);
-      this._keyEnd = new Int32Array(16);
-      this._head = new Int32Array(16);
-      this._arena = new Uint8Array(256);
-      this._rowIds = new Float64Array(16);
-      this._seqs = new Float64Array(16);
-      this._tombstones = new Uint8Array(16);
-      this._next = new Int32Array(16);
-      this._keyOf = new Int32Array(16);
+      this._slots = new Int32Array(slotCap);
+      this._mask = slotCap - 1;
+      this._hashes = new Int32Array(keyCap);
+      this._bloomHashes = new Int32Array(keyCap);
+      this._keyStart = new Int32Array(keyCap);
+      this._keyEnd = new Int32Array(keyCap);
+      this._head = new Int32Array(keyCap);
+      this._arena = new Uint8Array(arenaCap);
+      this._rowIds = new Float64Array(entryCap);
+      this._seqs = new Float64Array(entryCap);
+      this._tombstones = new Uint8Array(entryCap);
+      this._next = new Int32Array(entryCap);
+      this._keyOf = new Int32Array(entryCap);
     } catch (error) {
       this.#releaseRetained();
       throw error;
@@ -499,6 +516,37 @@ export class KeyDelta implements OrderHost {
     const newKey = keySlot < 0;
     if (newKey) keySlot = this.#insertKey(key, start, end, hash, bloomHash);
     return this.#addEntry(keySlot, rowId, seq, tombstone, newKey);
+  }
+
+  /**
+   * Adds an entry into a pre-sized delta without updating `OrderedEntries` per entry or rehashing
+   * below 0.75 load. Caller must finalize with `buildBulkOrder()` or `buildBulkOrderInSlices()`
+   * before exposing the delta to range scans.
+   */
+  addUnorderedExact(
+    key: Uint8Array,
+    start: number,
+    end: number,
+    rowId: number,
+    seq: number,
+    tombstone: boolean,
+  ): number {
+    hashKey(key, start, end, this._computed);
+    const hash = this._computed.first | 0,
+      bloomHash = this._computed.second | 0;
+    let keySlot = this.find(key, start, end, hash);
+    if (keySlot < 0) keySlot = this.#insertKey(key, start, end, hash, bloomHash, false, true);
+    const entry = this.entryCount;
+    if (entry >= this._rowIds.length) this.#growEntries();
+    this._rowIds[entry] = rowId;
+    this._seqs[entry] = seq;
+    this._tombstones[entry] = tombstone ? 1 : 0;
+    this._next[entry] = this._head[keySlot] ?? -1;
+    this._keyOf[entry] = keySlot;
+    this._head[keySlot] = entry;
+    this.entryCount = entry + 1;
+    this.#recordSeq(entry, seq);
+    return entry;
   }
 
   /** Adds an entry for key slot `keySlot`, which `find` returned for its key (replay reuses what
@@ -1242,10 +1290,14 @@ export class KeyDelta implements OrderHost {
     hash: number,
     bloomHash: number,
     ordered = false,
+    compactLoad = false,
   ): number {
     const index = this.keyCount;
     if (index >= this._hashes.length) this.#growKeys();
-    if ((index + 1) * 2 > this._slots.length) this.#rehash(this._slots.length * 2);
+    if (
+      compactLoad ? (index + 1) * 4 > this._slots.length * 3 : (index + 1) * 2 > this._slots.length
+    )
+      this.#rehash(this._slots.length * 2);
     const length = end - start;
     if (this._arenaUsed + length > this._arena.length) {
       let size = this._arena.length * 2;

@@ -16070,6 +16070,17 @@ export const MARK_TABLE_REACH = [
   "a table of 1,024 slots or more",
 ] as const;
 
+/** next/write/mark-table.test.ts: compact uniform-seq bitmap mode used by GroupDeletes. */
+export const MARK_TABLE_COMPACT_REACH = [
+  "uniform bitmap stored marks",
+  "uniform bitmap grew",
+  "uniform bitmap restamped pending in O(1)",
+  "uniform bitmap promoted on second seq",
+  "uniform bitmap promoted on sparse position",
+  "uniform bitmap promotion refused",
+  "uniform bitmap pruned in O(1)",
+] as const;
+
 /** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
 export const ORDERED_SLABS_REACH = [
   "leaves in slabs",

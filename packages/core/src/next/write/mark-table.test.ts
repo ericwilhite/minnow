@@ -15,7 +15,7 @@
  */
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
-import { createReach, MARK_TABLE_REACH } from "../../testing/reach.js";
+import { createReach, MARK_TABLE_COMPACT_REACH, MARK_TABLE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { MemtableMemoryError } from "./bytes.js";
@@ -23,8 +23,10 @@ import { MarkTable } from "./mark-table.js";
 import { MARK_ARRAY_BYTES, MARK_SLOT_BYTES, MARK_TABLE_BYTES } from "./step-charge.js";
 
 const reach = createReach("mark table", MARK_TABLE_REACH);
+const compactReach = createReach("mark table compact", MARK_TABLE_COMPACT_REACH);
 afterAll(() => {
   reach.assertReached();
+  compactReach.assertReached();
 });
 
 type Op =
@@ -268,4 +270,196 @@ it("countUnder, countBetween, collect*, fillBitsUnder, and prunedBytes match Map
   table.clear();
   model.clear();
   checkAll();
+});
+
+for (const seed of seedsFor("next-mark-table-compact", [0x70c1, 0x70c2]))
+  it(`compact uniform-seq mark table matches Map, respects quotes, and keeps dense batches tiny (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 64, max: 4096 }),
+        fc.option(fc.integer({ min: 1024, max: 64 * 1024 }), { nil: null }),
+        fc.array(opArb(4096), { minLength: 1, maxLength: 80 }),
+        (range, limit, ops) => {
+          compactReach.beginHistory();
+          let held = 0,
+            peak = 0;
+          const charge = {
+            allocate: (bytes: number) => {
+              if (limit !== null && held + bytes > limit) return false;
+              held += bytes;
+              peak = Math.max(peak, held);
+              return true;
+            },
+            free: (bytes: number) => {
+              held -= bytes;
+            },
+          };
+          const table = new MarkTable(charge, true);
+          const model = new Map<number, number>();
+          const mark = (position: number, seq: number): boolean => {
+            const before = held;
+            try {
+              table.set(position % (range + 1), seq);
+              model.set(position % (range + 1), seq);
+              return true;
+            } catch (error) {
+              expect(error).toBeInstanceOf(MemtableMemoryError);
+              expect(held, "a refused resize/promotion charges nothing").toBe(before);
+              return false;
+            }
+          };
+          const quoted = (from: number, count: number, seq: number): boolean => {
+            peak = held;
+            let maxPos = -1;
+            for (let k = 0; k < count; k++) {
+              const p = (from + k) % (range + 1);
+              if (p > maxPos) maxPos = p;
+            }
+            const quote = MarkTable.growth(table, count);
+            const tight = MarkTable.quote(table, count, seq, maxPos >= 0 ? maxPos : undefined);
+            const start = held;
+            let all = true;
+            for (let k = 0; k < count && all; k++) all = mark(from + k, seq);
+            if (all) {
+              expect(peak - start, "the quote covers the batch's peak").toBeLessThanOrEqual(quote);
+              expect(
+                peak - start,
+                "the tight (seq, maxPos) quote covers the batch's peak",
+              ).toBeLessThanOrEqual(tight.net + tight.copied);
+            }
+            return all;
+          };
+          for (const op of ops) {
+            switch (op.kind) {
+              case "set":
+                mark(op.position, op.seq);
+                break;
+              case "batch":
+                quoted(op.from, op.count, op.seq);
+                break;
+              case "refill": {
+                const base = 1000;
+                for (let k = 0; k < op.count; k++) mark(op.from + k, base + k);
+                const through = base + op.count - 1 - op.keep;
+                for (const [position, seq] of model) if (seq <= through) model.delete(position);
+                table.prune(through);
+                quoted(op.from + op.count, op.batch, base + op.count);
+                break;
+              }
+              case "delete":
+                expect(table.delete(op.position % (range + 1))).toBe(
+                  model.delete(op.position % (range + 1)),
+                );
+                break;
+              case "prune":
+                for (const [position, seq] of model) if (seq <= op.through) model.delete(position);
+                table.prune(op.through);
+                break;
+              case "clear":
+                model.clear();
+                table.clear();
+                break;
+            }
+            expect(table.size).toBe(model.size);
+            expect(table.bytes).toBe(held);
+            expect(new Map(table.entries())).toEqual(model);
+            expect([...table.keys()].sort((a, b) => a - b)).toEqual(
+              [...model.keys()].sort((a, b) => a - b),
+            );
+            expect([...table.values()].sort((a, b) => a - b)).toEqual(
+              [...model.values()].sort((a, b) => a - b),
+            );
+            for (const [position, seq] of model) expect(table.get(position)).toBe(seq);
+            const bound = 32;
+            const rows = Math.min(range + 1, 512);
+            const expectedUnder = [...model.entries()]
+              .filter(([p, s]) => p < rows && s <= bound)
+              .map(([p]) => p)
+              .sort((a, b) => a - b);
+            expect(table.countUnder(bound, rows)).toBe(expectedUnder.length);
+            expect(table.collectUnder(bound, rows).sort((a, b) => a - b)).toEqual(expectedUnder);
+            const bits = new Uint32Array(Math.ceil(rows / 32));
+            expect(table.fillBitsUnder(bits, rows, bound)).toBe(expectedUnder.length);
+            const expectedBetween = [...model.entries()]
+              .filter(([, s]) => s > 8 && s <= bound)
+              .map(([p]) => p)
+              .sort((a, b) => a - b);
+            expect(table.countBetween(8, bound)).toBe(expectedBetween.length);
+            expect(table.collectBetween(8, bound).sort((a, b) => a - b)).toEqual(expectedBetween);
+          }
+        },
+      ),
+      { seed, numRuns: 100 },
+    );
+  });
+
+it("compact uniform-seq bitmap covers growth, O(1) pending restamp, promotion, refusal rollback, and O(1) prune", () => {
+  compactReach.beginHistory();
+  let held = 0;
+  let limit = Infinity;
+  const charge = {
+    allocate: (bytes: number) => {
+      if (held + bytes > limit) return false;
+      held += bytes;
+      return true;
+    },
+    free: (bytes: number) => {
+      held -= bytes;
+    },
+  };
+  const table = new MarkTable(charge, true);
+
+  // 1. Dense 32,768-row batch at one pending seq stays in bitmap mode (<= 16 KiB vs > 512 KiB hash).
+  const pendingSeq = PENDING_BASE + 1;
+  for (let p = 0; p < 32_768; p++) table.set(p, pendingSeq);
+  expect(table.size).toBe(32_768);
+  expect(table.bytes).toBeLessThanOrEqual(16 * 1024);
+  expect(table.bytes).toBe(held);
+  compactReach.reach("uniform bitmap stored marks");
+  compactReach.reach("uniform bitmap grew");
+
+  // 2. O(1) restampAllPending changes every pending mark to committed LSN 42 with zero allocation.
+  limit = held;
+  expect(table.restampAllPending(42)).toBe(true);
+  expect(table.get(0)).toBe(42);
+  expect(table.get(32_767)).toBe(42);
+  expect(table.bytes).toBe(held);
+  compactReach.reach("uniform bitmap restamped pending in O(1)");
+
+  // 3. Refused promotion on a second seq leaves bitmap and charge untouched.
+  expect(() => table.set(0, 43)).toThrow(MemtableMemoryError);
+  expect(table.size).toBe(32_768);
+  expect(table.get(0)).toBe(42);
+  expect(table.bytes).toBe(held);
+  compactReach.reach("uniform bitmap promotion refused");
+
+  // 4. Prune <= 42 clears bitmap in O(1) and frees everything.
+  expect(table.prunedBytes(42)).toBe(held);
+  table.prune(42);
+  expect(table.size).toBe(0);
+  expect(held).toBe(0);
+  compactReach.reach("uniform bitmap pruned in O(1)");
+
+  // 5. Promotion on second seq preserves every mark accurately.
+  limit = Infinity;
+  for (let p = 0; p < 128; p++) table.set(p, 10);
+  table.set(50, 20);
+  expect(table.size).toBe(128);
+  expect(table.get(50)).toBe(20);
+  expect(table.get(51)).toBe(10);
+  compactReach.reach("uniform bitmap promoted on second seq");
+  table.clear();
+  expect(held).toBe(0);
+
+  // 6. Promotion on sparse position far beyond hash equivalent preserves all marks.
+  table.set(0, 10);
+  table.set(1, 10);
+  table.set(200_000, 10);
+  expect(table.size).toBe(3);
+  expect(table.get(0)).toBe(10);
+  expect(table.get(1)).toBe(10);
+  expect(table.get(200_000)).toBe(10);
+  compactReach.reach("uniform bitmap promoted on sparse position");
+  table.clear();
+  expect(held).toBe(0);
 });

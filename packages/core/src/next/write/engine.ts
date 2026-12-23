@@ -2997,7 +2997,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // and each durable group's (#70 round 11 review, P1: with no index, nothing else in the
         // charge grew with the deletes; round 12 review, P1: a memtable's marks were uncharged,
         // and many group maps past a growth point held more than 32 B a mark).
-        const marks = this.#markQuote(state, deletes.rowIds, from, to);
+        const marks = this.#markQuote(state, deletes.rowIds, from, to, lsn);
         const charge = (bound: boolean): number => {
           let bytes = (usable ? 0 : emptyMemtableBytes(step)) + marks;
           if (bound) {
@@ -3374,9 +3374,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * from, since the tables resize one at a time. The last target's row range is kept, so a run of
    * rows in one memtable or group costs no search per row.
    */
-  #markQuote(state: TableState, rowIds: ArrayLike<number>, from: number, to: number): number {
+  #markQuote(
+    state: TableState,
+    rowIds: ArrayLike<number>,
+    from: number,
+    to: number,
+    seq?: number,
+  ): number {
     const view = state.view;
-    const counts = new Map<MarkTable | number, number>();
+    const counts = new Map<MarkTable | number, { added: number; maxPos: number }>();
     let first = 0,
       end = 0;
     let target: MarkTable | number | null = null;
@@ -3400,14 +3406,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
           end = first + view.groups.rowCount(at);
         }
       }
-      counts.set(target, (counts.get(target) ?? 0) + 1);
+      const pos = rowId - first;
+      const entry = counts.get(target);
+      if (entry === undefined) counts.set(target, { added: 1, maxPos: pos });
+      else {
+        entry.added++;
+        if (pos > entry.maxPos) entry.maxPos = pos;
+      }
     }
     const quotes: Array<{ net: number; copied: number }> = [];
-    for (const [table, added] of counts)
+    for (const [table, { added, maxPos }] of counts)
       quotes.push(
         MarkTable.quote(
           typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
           added,
+          seq,
+          maxPos,
         ),
       );
     return markTablesPeak(quotes);
@@ -6955,6 +6969,73 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#changes ??= ChangeFeed.create(this.#metadataBudget, this.appliedLsn));
   }
 
+  #commitExceedsOrdinary(tx: TransactionImpl): boolean {
+    if (this.#credits.commits.held >= this.#credits.minimum.commits) return false;
+    const headroom = this.#metadataHeadroom(tx.catalog);
+    const metaWanted = Math.max(
+      this.#credits.metadata.allocated + this.#credits.metadata.loaned,
+      this.#credits.metadata.allocated + headroom,
+    );
+    const rowsWanted = this.#credits.rows.allocated + this.#credits.rows.loaned;
+    const commitsWanted = this.#credits.minimum.commits;
+    const mergeWanted = this.#credits.merge.allocated + this.#credits.merge.loaned;
+    const complete =
+      rowsWanted +
+      metaWanted +
+      commitsWanted +
+      mergeWanted +
+      this.#credits.activeMergeBytes +
+      this.#credits.ownerHoldingsBytes;
+    const loaned =
+      this.#credits.rows.loaned +
+      this.#credits.metadata.loaned +
+      this.#credits.commits.loaned +
+      this.#credits.merge.loaned;
+    const ordinary = this.#credits.governor.capBytes - this.#credits.governor.reserveBytes;
+    return complete - loaned > ordinary;
+  }
+
+  /**
+   * Before commit preparation asks for `COMMIT_MINIMUM_BYTES`, frees stageable live memtables
+   * (and drains committed flushes) whenever retained rows would otherwise push the commit step's
+   * complete minimum past ordinary capacity (53200).
+   */
+  async #relieveForCommit(tx: TransactionImpl): Promise<void> {
+    if (!this.#commitExceedsOrdinary(tx)) return;
+    this.#arenaPool.clear();
+    for (let attempt = 0; attempt < 16 && this.#commitExceedsOrdinary(tx); attempt++) {
+      this.#check();
+      const beforeRows = this.#grant.allocated;
+      const live = [...this.#tables.values()]
+        .map((state) => state.view.memtables[state.view.memtables.length - 1])
+        .filter(
+          (memtable): memtable is Memtable => memtable?.state === "live" && memtable.rowCount > 0,
+        )
+        .sort((a, b) => b.bytes - a.bytes);
+      let froze = 0;
+      for (const memtable of live.slice(0, 2)) {
+        const state = need(this.#tables.get(memtable.tableId));
+        memtable.state = "frozen";
+        try {
+          this.#freezing(() => {
+            this.#setView(state, { ...state.view });
+          });
+        } catch {
+          memtable.state = "live";
+          break;
+        }
+        froze++;
+      }
+      const stage = this.#stageCandidates();
+      if (stage !== null) await this.#stage(stage, this.#commitAbort.signal);
+      this.#scheduleFlush();
+      await this.#appender.flush();
+      await this.#awaitFlushes(this.#commitAbort.signal);
+      this.#check();
+      if (froze === 0 && stage === null && this.#grant.allocated >= beforeRows) break;
+    }
+  }
+
   commit(
     tx: TransactionImpl,
     request: CommitRequest | null,
@@ -6974,25 +7055,38 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#changes?.prepare(tx, tx.undo);
     if (hasFtsWrites(tx))
       return this.#trackCommit(this.#commitFts(tx, request, commitHoldings), tx);
-    const staging = this.#txStaging.get(tx);
-    if (staging === undefined)
-      return this.#commitNow(tx, request, () => null, false, commitHoldings);
-    // A large transaction: its staging is made exact first, then its frame names that root.
-    return this.#restage(tx, staging, commitHoldings).then(
-      (names) =>
-        this.#commitNow(
-          tx,
-          request,
-          (tableId) => names.get(tableId) ?? null,
-          false,
-          commitHoldings,
-        ),
-      (error: unknown) => {
-        tx.undoTo(0);
-        this.release(tx);
-        throw error;
-      },
-    );
+    const run = (): Promise<CommitReceipt> => {
+      const staging = this.#txStaging.get(tx);
+      if (staging === undefined)
+        return this.#commitNow(tx, request, () => null, false, commitHoldings);
+      // A large transaction: its staging is made exact first, then its frame names that root.
+      return this.#restage(tx, staging, commitHoldings).then(
+        (names) =>
+          this.#commitNow(
+            tx,
+            request,
+            (tableId) => names.get(tableId) ?? null,
+            false,
+            commitHoldings,
+          ),
+        (error: unknown) => {
+          tx.undoTo(0);
+          this.release(tx);
+          throw error;
+        },
+      );
+    };
+    if (this.#commitExceedsOrdinary(tx)) {
+      return this.#trackCommit(
+        this.#relieveForCommit(tx).then(run, (error: unknown) => {
+          tx.undoTo(0);
+          this.release(tx);
+          throw error;
+        }),
+        tx,
+      );
+    }
+    return run();
   }
 
   #ensureFtsMutations(): FtsMutations {
@@ -7027,6 +7121,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         );
         this.#ftsMutationCommit = { tx, reservation };
       }
+      if (this.#commitExceedsOrdinary(tx)) await this.#relieveForCommit(tx);
       const staging = this.#txStaging.get(tx);
       const names = staging === undefined ? null : await this.#restage(tx, staging, holdings);
       if (await hasFtsInserts(tx, { signal: this.#commitAbort.signal })) {
@@ -10720,22 +10815,47 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#check();
         runs.set(indexId, run);
       }
-      const next = memtable.newDelta();
+      // Count exact residual keys, entries, and arena bytes first (zero allocation) so the frozen
+      // residual delta avoids power-of-2 doubling overhead and builds packed 64/64 order leaves.
+      let residualKeys = 0;
+      let residualEntries = 0;
+      let residualArena = 0;
+      for (let slot = 0; slot < old.keyCount; slot++) {
+        let kept = 0;
+        for (let at = old.head(slot); at >= 0; at = old.nextEntry(at)) {
+          const rowId = old.rowId(at);
+          if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
+          kept++;
+        }
+        if (kept > 0) {
+          residualKeys++;
+          residualEntries += kept;
+          residualArena += old.keyEnd(slot) - old.keyStart(slot);
+        }
+      }
+      const next = memtable.newDelta(
+        residualEntries > 0
+          ? { keys: residualKeys, entries: residualEntries, arena: residualArena }
+          : { keys: 0, entries: 0, arena: 0 },
+      );
       owned.deltas.push(next);
       const entries = new Int32Array(old.entryCount).fill(-1);
-      const arena = old.keyArena();
-      for (let at = 0; at < old.entryCount; at++) {
-        const rowId = old.rowId(at);
-        if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
-        const slot = old.keyOf(at);
-        entries[at] = next.add(
-          arena,
-          old.keyStart(slot),
-          old.keyEnd(slot),
-          rowId,
-          old.seq(at),
-          old.isTombstone(at),
-        );
+      if (residualEntries > 0) {
+        const arena = old.keyArena();
+        for (let at = 0; at < old.entryCount; at++) {
+          const rowId = old.rowId(at);
+          if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
+          const slot = old.keyOf(at);
+          entries[at] = next.addUnorderedExact(
+            arena,
+            old.keyStart(slot),
+            old.keyEnd(slot),
+            rowId,
+            old.seq(at),
+            old.isTombstone(at),
+          );
+        }
+        await next.buildBulkOrderInSlices(() => this.#check());
       }
       residual.set(indexId, next);
       remaps.set(old, { delta: next, entries });

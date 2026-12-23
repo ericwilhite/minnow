@@ -186,12 +186,13 @@ export function loggedKeyBytes(keys: readonly PackedKeys[], rows: number): numbe
 /** Sets `seq` on every mark of `record` (a commit's LSN). Never allocates. */
 export function restampRows(record: DeletedRows, seq: number): void {
   const { positions } = record;
-  for (const run of record.runs)
-    for (let k = run.from; k < run.to; k++) {
-      const position = positions[k] ?? 0;
-      if (run.memtable !== null) run.memtable.deletions.set(position, seq);
-      else run.deletes.restamp(run.groupId, position, seq);
+  for (const run of record.runs) {
+    if (run.memtable !== null) {
+      for (let k = run.from; k < run.to; k++) run.memtable.deletions.set(positions[k] ?? 0, seq);
+    } else {
+      run.deletes.restampRun(run.groupId, positions, run.from, run.to, seq);
     }
+  }
 }
 
 /** Takes `record`'s marks out again. Never allocates. */
