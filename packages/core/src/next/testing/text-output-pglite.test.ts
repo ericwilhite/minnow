@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, TEXT_OUTPUT_REACH } from "../../testing/reach.js";
+import { isBoundedDecimalText, jsonExpression } from "../ir/json-expression.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { outputCase, outputVector, type OutputShape } from "./text-output-cases.test.fixture.js";
@@ -135,3 +136,69 @@ for (const seed of seedsFor("text-output", [47065, 47066]))
       await pg.close();
     }
   }, 120000);
+
+it("runs bounded NUMERIC(p,s)::text synchronously and matches PostgreSQL", async () => {
+  expect(isBoundedDecimalText({ kind: "decimal", precision: 12, scale: 2 })).toBe(true);
+  expect(isBoundedDecimalText({ kind: "decimal", precision: 38, scale: 20 })).toBe(true);
+  expect(isBoundedDecimalText({ kind: "decimal", precision: 38, scale: 38 })).toBe(true);
+  expect(isBoundedDecimalText({ kind: "decimal", precision: 39, scale: 2 })).toBe(false);
+  expect(isBoundedDecimalText({ kind: "decimal", precision: 4, scale: -2 })).toBe(false);
+  expect(isBoundedDecimalText({ kind: "decimal", precision: null, scale: null })).toBe(false);
+
+  const core = await new StorageCore().open();
+  const pg = new PGlite();
+  try {
+    await pg.waitReady;
+    const both = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    await both(
+      "CREATE TABLE bdec (id INT PRIMARY KEY, n12 NUMERIC(12,2), n38 NUMERIC(38,20), nfrac NUMERIC(38,38), nint NUMERIC(5,0), nneg NUMERIC(4,-2), nunb NUMERIC)",
+    );
+    await both(
+      `INSERT INTO bdec VALUES
+        (1, 0.00, 0.00000000000000000000, 0.00000000000000000000000000000000000000, 0, 0, 0),
+        (2, -0.05, -0.00000000000000000005, -0.00000000000000000000000000000000000009, -42, -1200, -0.05),
+        (3, 9999999999.99, 123456789012345678.12345678901234567890, 0.99999999999999999999999999999999999999, 99999, 9900, 12345678901234567890.12345),
+        (4, 'NaN'::numeric, 'NaN'::numeric, 'NaN'::numeric, 'NaN'::numeric, 'NaN'::numeric, '-Infinity'::numeric),
+        (5, NULL, NULL, NULL, NULL, NULL, NULL)`,
+    );
+    // Bounded NUMERIC(p, s)::text must stay out of jsonExpression; unbounded/negative-scale stay in.
+    for (const [sql, expectJson] of [
+      ["SELECT n12::text, n38::text, nfrac::text, nint::text FROM bdec", false],
+      ["SELECT sum((n12::text)::numeric) FROM bdec WHERE n12 IS NOT NULL AND n12 <> 'NaN'::numeric", false],
+      ["SELECT nneg::text FROM bdec", true],
+      ["SELECT nunb::text FROM bdec", true],
+    ] as const) {
+      const lowered = core.lowerer.lower(sql, core.context());
+      if (lowered.kind !== "query") throw new Error("Expected query");
+      const hasJson = (rel: typeof lowered.plan.root): boolean => {
+        if (rel.op === "project" && rel.exprs.some(jsonExpression)) return true;
+        if (rel.op === "filter" && jsonExpression(rel.predicate)) return true;
+        if ("input" in rel) return hasJson(rel.input);
+        if ("left" in rel) return hasJson(rel.left) || hasJson(rel.right);
+        return false;
+      };
+      expect(hasJson(lowered.plan.root), sql).toBe(expectJson);
+    }
+    const queries = [
+      "SELECT id, n12::text a, n38::text b, nfrac::text c, nint::text d, nneg::text e, nunb::text f FROM bdec ORDER BY id",
+      "SELECT id, (n12::text)::numeric::text a, (n38::text)::numeric::text b, n12::text || ' USD' c FROM bdec ORDER BY id",
+      "SELECT sum((n12::text)::numeric)::text s FROM bdec WHERE id <= 3",
+    ];
+    for (const sql of queries) {
+      const res = await core.execute(sql);
+      if (!("batches" in res)) throw new Error("Expected rows");
+      expect(oracleRows(res), sql).toEqual((await pg.query(sql)).rows);
+    }
+    // Empty table.
+    await both("DELETE FROM bdec");
+    const empty = await core.execute("SELECT n12::text a, n38::text b FROM bdec");
+    if (!("batches" in empty)) throw new Error("Expected rows");
+    expect(oracleRows(empty)).toEqual([]);
+  } finally {
+    await core.close();
+    await pg.close();
+  }
+}, 60_000);

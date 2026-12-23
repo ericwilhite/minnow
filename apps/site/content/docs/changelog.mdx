@@ -165,6 +165,10 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Synchronous batch kernel for bounded `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
+  Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` (at most 41 ASCII bytes) now run in the
+  synchronous precharged `ScalarText` batch kernel instead of routing through the resumable
+  row-by-row JSON/text frame.
 - **Use `OrderedPage` index walks for windowed `ORDER BY ... LIMIT` queries (`@minnowdb/core`).**
   When a top-N sort directly follows a window whose order matches the sort and whose functions
   never look past the current peer group (or when cutting only complete `PARTITION BY` partitions),

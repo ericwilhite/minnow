@@ -7,12 +7,12 @@ import { bigintBytes } from "../../memory/governor.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { valueBytes } from "../array-data.js";
 import { sqlArrayText, sqlHex, sqlScalarText, sqlUuidText } from "../sql-array-text.js";
-import { BOUNDED_TEXT_KINDS, BOUNDED_TEXT_WIDTH } from "../../ir/json-expression.js";
+import { BOUNDED_TEXT_WIDTH, isBoundedTextInput } from "../../ir/json-expression.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import type { SlicedJob } from "../slices.js";
 import { compileJson, type JsonMemory } from "./json.js";
 import type { JsonOutput } from "./json-output.js";
-import { IS_NULL } from "./json-parts.js";
+import { DECLINED, IS_NULL } from "./json-parts.js";
 import { strictTextWriter } from "./text-parts.js";
 import { writeSelectedVarlenOffsets } from "./text.js";
 import { decimalAscii, jsonAscii } from "./json-value.js";
@@ -29,6 +29,17 @@ import {
   type OutputArena,
 } from "./vectors.js";
 
+/** Formats a bounded finite `NUMERIC(p, s)` (`0 <= s <= p <= 38`) in PostgreSQL decimal notation. */
+function formatBoundedDecimal(coefficient: bigint, scale: number): string {
+  const negative = coefficient < 0n;
+  const digits = (negative ? -coefficient : coefficient).toString();
+  if (scale === 0) return negative ? `-${digits}` : digits;
+  const sign = negative ? "-" : "";
+  if (digits.length <= scale) return `${sign}0.${"0".repeat(scale - digits.length)}${digits}`;
+  const split = digits.length - scale;
+  return `${sign}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
+
 /** `bounded::text` for the kinds above: ASCII written straight into a precharged buffer. */
 class ScalarText implements Compiled {
   readonly #out: FlatVector;
@@ -42,11 +53,16 @@ class ScalarText implements Compiled {
     this.#out = out.vector;
     this.#validity = out.validity;
   }
-  /** The kinds `text-parts.ts` has no writer for. */
+  /** The kinds `text-parts.ts` has no writer for, or declines (int64/int128/high-scale decimal). */
   #text(value: Vector, row: number): string {
     const d = flatOf(value).data,
       slot = slotIndex(value, row);
     if (d.layout === "fixed16") return sqlUuidText(d.bytes.subarray(16 * slot, 16 * (slot + 1)));
+    if (d.layout === "decimal") {
+      const special = specialAt(d, slot);
+      if (special !== 0) return special === 1 ? "NaN" : special === 2 ? "Infinity" : "-Infinity";
+      return formatBoundedDecimal(coefficientAt(d, slot), scaleAt(d, slot));
+    }
     throw new TypeError(`Unexpected ${d.layout} input to a bounded text cast`);
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {
@@ -66,9 +82,11 @@ class ScalarText implements Compiled {
       if (writer !== null) {
         const next = writer.write(row, bytes, at);
         if (next === IS_NULL) return at;
-        if (next < 0) throw new RangeError("Scalar text exceeded its fixed output bound");
-        validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
-        return next;
+        if (next >= 0) {
+          validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+          return next;
+        }
+        if (next !== DECLINED) throw new RangeError("Scalar text exceeded its fixed output bound");
       }
       if (isValidSlot(input, row)) {
         const text = this.#text(input, row);
@@ -93,7 +111,7 @@ export function compileTextOutput(
     throw new UnsupportedPlanError("bounded or unsupported output-function cast", {
       construct: "cast",
     });
-  if (BOUNDED_TEXT_KINDS.has(input.type.kind)) return new ScalarText(type, input, arena);
+  if (isBoundedTextInput(input.type)) return new ScalarText(type, input, arena);
   if (input.type.kind === "array") {
     try {
       arrayElementTag(input.type.element);

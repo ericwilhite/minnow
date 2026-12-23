@@ -1,4 +1,5 @@
 /** Expressions that use the shared resumable variable-output evaluation frame. */
+import type { PhysicalType } from "../types.js";
 import type { ScalarExpr } from "./ir.js";
 
 /**
@@ -16,6 +17,25 @@ export const BOUNDED_TEXT_KINDS: ReadonlySet<string> = new Set([
   "uuid",
   "time",
 ]);
+/**
+ * Whether `type` is a declared `NUMERIC(p, s)` whose PostgreSQL output text fits in
+ * `BOUNDED_TEXT_WIDTH` (48 bytes): with `0 <= s <= p <= 38`, finite values take at most
+ * `"-0."` + 38 digits = 41 bytes, and specials (`NaN`, `Infinity`, `-Infinity`) at most 9 bytes.
+ */
+export function isBoundedDecimalText(type: PhysicalType): boolean {
+  return (
+    type.kind === "decimal" &&
+    type.precision !== null &&
+    type.precision <= 38 &&
+    type.scale !== null &&
+    type.scale >= 0 &&
+    type.scale <= type.precision
+  );
+}
+/** Whether `x::text` for `type` fits in `BOUNDED_TEXT_WIDTH` and runs as a synchronous batch kernel. */
+export function isBoundedTextInput(type: PhysicalType): boolean {
+  return BOUNDED_TEXT_KINDS.has(type.kind) || isBoundedDecimalText(type);
+}
 /** Bytes any row of a bounded cast may take (48 is more than any kind above). */
 export const BOUNDED_TEXT_WIDTH = 48;
 /** DATE and TIMESTAMP text fits 48 bytes, INTERVAL 128 (exec/kernels/temporal-text.ts). */
@@ -53,12 +73,14 @@ export function boundedTextBytes(expr: ScalarExpr): number | null {
       if (expr.type.maxLength !== undefined) {
         if (expr.type.fixed === true) return null;
         const input = expr.input.type.kind;
-        return input === "text" || BOUNDED_TEXT_KINDS.has(input) || input in TEMPORAL_TEXT_WIDTH
+        return input === "text" ||
+          isBoundedTextInput(expr.input.type) ||
+          input in TEMPORAL_TEXT_WIDTH
           ? 4 * expr.type.maxLength
           : null;
       }
       const from = expr.input.type.kind;
-      if (BOUNDED_TEXT_KINDS.has(from)) return BOUNDED_TEXT_WIDTH;
+      if (isBoundedTextInput(expr.input.type)) return BOUNDED_TEXT_WIDTH;
       const temporal = TEMPORAL_TEXT_WIDTH[from];
       if (temporal !== undefined) return temporal;
       return from === "text" ? boundedTextBytes(expr.input) : null;
@@ -103,14 +125,17 @@ const BATCH_JSON_FUNCTIONS: ReadonlySet<string> = new Set([
   "jsonb_set",
 ]);
 
+/** Whether `expr` is an unbounded scalar/array output cast that needs the resumable frame. */
+function unboundedTextOutputCast(expr: ScalarExpr): boolean {
+  if (expr.op !== "cast" || expr.type.kind !== "text") return false;
+  const from = expr.input.type;
+  if (from.kind === "decimal") return !isBoundedDecimalText(from);
+  return from.kind === "array" || from.kind === "bytes";
+}
+
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
 export function jsonExpression(expr: ScalarExpr): boolean {
-  if (
-    expr.op === "cast" &&
-    expr.type.kind === "text" &&
-    ["decimal", "array", "bytes"].includes(expr.input.type.kind)
-  )
-    return true;
+  if (unboundedTextOutputCast(expr)) return true;
 
   if (
     expr.op === "call" &&
@@ -169,12 +194,7 @@ export function jsonExpression(expr: ScalarExpr): boolean {
 
 /** Binary JSON canonicalization can expand; its frame needs checkpoint/re-admission. */
 export function expandingJsonExpression(expr: ScalarExpr): boolean {
-  if (
-    expr.op === "cast" &&
-    expr.type.kind === "text" &&
-    ["decimal", "array", "bytes"].includes(expr.input.type.kind)
-  )
-    return true;
+  if (unboundedTextOutputCast(expr)) return true;
 
   if (
     expr.op === "call" &&
@@ -239,12 +259,7 @@ export function expandingJsonExpression(expr: ScalarExpr): boolean {
 /** New scalar/array output functions serialize native TEXT before a phase is sealed.
  * Completed native rows need their measured delivery copies, not JSON conversion scratch. */
 export function nativeTextExpression(expr: ScalarExpr): boolean {
-  if (
-    expr.op === "cast" &&
-    expr.type.kind === "text" &&
-    ["decimal", "array", "bytes"].includes(expr.input.type.kind)
-  )
-    return true;
+  if (unboundedTextOutputCast(expr)) return true;
   for (const value of Object.values(expr)) {
     if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
     for (const child of Array.isArray(value) ? value : [value]) {
