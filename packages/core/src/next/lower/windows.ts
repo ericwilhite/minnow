@@ -44,7 +44,7 @@ import {
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
-import { collatable, collationFields } from "./collation.js";
+import { collatable, collationFields, keyCollation } from "./collation.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
 import { exactVariance, exactVarianceInput, square, varianceOf } from "./variance.js";
 import { floatLiteral, integerLiteral, nullLiteral } from "./literals.js";
@@ -431,13 +431,21 @@ export function lowerWindowed(
     const [first] = specs;
     if (first === undefined) continue;
     const dedupedPartition = dedupAliases(first.partitionAliases);
+    for (const index of dedupedPartition) {
+      const key = inner.columns[index];
+      if (key !== undefined) keyCollation(key.type, key, "equality");
+    }
     const dedupedOrder = dedupOrders(first.orderAliases);
-    const orderBy: SortKey[] = dedupedOrder.map(({ index, order }) => ({
-      expr: column(index, inner.columns[index]?.type ?? { kind: "text" }),
-      direction: order.direction,
-      nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
-      collation: inner.columns[index]?.collation ?? null,
-    }));
+    const orderBy: SortKey[] = dedupedOrder.map(({ index, order }) => {
+      const key = inner.columns[index];
+      if (key === undefined) throw new PlanningError("window ORDER BY key vanished", "XX000");
+      return {
+        expr: column(index, key.type),
+        direction: order.direction,
+        nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
+        collation: keyCollation(key.type, key),
+      };
+    });
     const orderType = orderBy.length === 1 ? (orderBy[0]?.expr.type ?? null) : null;
     const functions: WindowCall[] = [];
     const added: RelColumn[] = [];

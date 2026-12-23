@@ -1723,6 +1723,12 @@
       "notes": "array_length, array_lower, array_upper, array_ndims, cardinality, and array_position (with an optional start). array_length of an empty array is NULL, as in PostgreSQL; cardinality gives 0. The other array functions, such as array_to_string, string_to_array, array_append, array_remove, and array_positions, are not supported; append with ||."
     },
     {
+      "id": "array.equality",
+      "status": "supported",
+      "example": "SELECT count(*) AS n, count(DISTINCT x.a) AS arrays, max(x.id) FILTER (WHERE x.a = ARRAY[1, 2]) AS id, bool_or(x.a > ARRAY[1, 2]) AS above FROM (VALUES (1, ARRAY[1, 2]), (2, ARRAY[1, 2]), (3, ARRAY[1, NULL]), (4, NULL)) AS x(id, a) GROUP BY cardinality(x.a) ORDER BY n",
+      "notes": "Arrays of one element type compare element by element, where two NULL elements are equal, then by length: comparisons, IS DISTINCT FROM, IN, joins, GROUP BY, DISTINCT, set operations, ORDER BY, and window keys. Arrays of two element types are refused (42883): cast one."
+    },
+    {
       "id": "json.concat",
       "status": "supported",
       "example": "SELECT CAST('{\"a\":1}' AS JSONB) || CAST('{\"b\":2}' AS JSONB) AS merged",
@@ -1770,6 +1776,12 @@
       "status": "supported",
       "example": "SELECT region, '{\"theme\":\"dark\",\"tags\":[\"a\",\"b\"]}'::jsonb @> '{\"tags\":[\"b\"]}' AS has_tag, '{\"a\":1}'::jsonb ? 'a' AS has_key FROM rows",
       "notes": "The JSONB operators @> and <@ (containment), ? (a key or string element exists), ?| and ?& (any or all of a text[] exist). A ? after a complete value is the operator; a ? where a value is expected is still a placeholder. Containment of SQL arrays with @> is not supported. No index serves these operators."
+    },
+    {
+      "id": "json.equality",
+      "status": "supported",
+      "example": "SELECT a.id, count(DISTINCT b.doc) AS docs FROM (VALUES (1, '{\"a\": 1.0, \"b\": 2}'::jsonb), (2, '[1]'::jsonb), (3, NULL)) AS a(id, doc) JOIN (VALUES ('{\"b\": 2, \"a\": 1}'::jsonb), ('[1.00]'::jsonb), ('[1]'::jsonb), ('1'::jsonb)) AS b(doc) ON a.doc = b.doc GROUP BY a.id ORDER BY a.id",
+      "notes": "JSONB has equality and order: comparisons, IS DISTINCT FROM, IN, joins, GROUP BY, DISTINCT, set operations, ORDER BY, and window keys. Numbers compare by value and members in any order. JSON has neither (42883), as in PostgreSQL. A JSONB column cannot be a key or have an index."
     },
     {
       "id": "type.time",

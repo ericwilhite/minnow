@@ -1,4 +1,4 @@
-/** Decoded semantic trees belong to one charged column pair and one consumer. */
+/** Decoded ICU text belongs to one charged column pair and one consumer. */
 import { expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { Charge, Pool } from "./spill-pool.js";
@@ -6,12 +6,12 @@ import { SemanticStep, semanticStepBytes } from "./semantic-step.js";
 import { batchesOf } from "./join-fixtures.js";
 import type { PhysicalType } from "../types.js";
 import type { SortColumn } from "./sort-keys.js";
-const type: PhysicalType = { kind: "json", binary: true };
+const type: PhysicalType = { kind: "text" };
 const key = (column: number): SortColumn => ({
   column,
   direction: "asc",
   nulls: "last",
-  collation: null,
+  collation: "en-US",
 });
 it("reuses one pair across wide equal prefix columns, charging before decode", async () => {
   const governor = new Governor(16 << 20);
@@ -24,11 +24,12 @@ it("reuses one pair across wide equal prefix columns, charging before decode", a
     const types = Array.from({ length: 16 }, () => type),
       keys = types.map((_, i) => key(i));
     const rows = Array.from({ length: 2 }, (_, r) =>
-      types.map((_, i) => JSON.stringify(i === 15 ? r : "x".repeat(8192))),
+      types.map((_, i) => (i === 15 ? String(r) : "x".repeat(8192))),
     );
     const batch = batchesOf(types, rows)[0];
     if (!batch) throw new Error("Missing semantic input batch");
     const bytes = semanticStepBytes(types, keys, batch.columns, 0, 2);
+    expect(bytes).toBeGreaterThan(2 * 8192);
     expect(bytes).toBeLessThan(500000);
     await step.prepare(owner, bytes);
     expect(pool.used).toBe(bytes);

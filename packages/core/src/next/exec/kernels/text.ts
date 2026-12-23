@@ -25,6 +25,7 @@ import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { slotOrder } from "./compare.js";
 import { intervalSlotOrder } from "./interval-compare.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./structural-order.js";
 import {
   ascendingSelection,
   copyFixedSlot,
@@ -1073,6 +1074,7 @@ class ExtremumNode implements Compiled {
   readonly #safe: Float64Array | null = null;
   readonly #wide: bigint[] | null = null;
   readonly #specials: Uint8Array | null = null;
+  readonly #structural: StructuralOrder | null;
 
   constructor(
     readonly greatest: boolean,
@@ -1082,6 +1084,7 @@ class ExtremumNode implements Compiled {
   ) {
     this.#arena = arena;
     this.#layout = layoutOf(type);
+    this.#structural = structuralOrder(type);
     const capacity = arena.capacity;
     this.#validity = arena.validity();
     arena.take(4 * capacity);
@@ -1107,6 +1110,7 @@ class ExtremumNode implements Compiled {
 
   #compare(l: FlatVector, li: number, r: FlatVector, ri: number): number {
     if (this.type.kind === "interval") return intervalSlotOrder(l, li, r, ri);
+    if (this.#structural !== null) return this.#structural.order(slotSpan(l, li), slotSpan(r, ri));
     if (this.type.kind === "enum") {
       const decode = (f: FlatVector, i: number) => {
         const d = f.data as VarlenData;
@@ -1310,7 +1314,10 @@ export function compileExtremum(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  if (type.kind === "json" || type.kind === "array" || type.kind === "locator")
+  if (
+    type.kind === "locator" ||
+    ((type.kind === "json" || type.kind === "array") && structuralOrder(type) === null)
+  )
     throw new UnsupportedPlanError(`${fn} over ${type.kind}`, { construct: "function" });
   return new ExtremumNode(fn === "greatest", type, args, arena);
 }

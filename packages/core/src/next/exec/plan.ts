@@ -3378,18 +3378,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 groupingSets: null,
                 aggregates: [],
               };
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.groupBy.some((c) => input[c]?.kind === "array")
-        )
-          throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.aggregates.some(
-            (call) => call.distinct && call.args.some((arg) => arg.type.kind === "array"),
-          )
-        )
-          throw new UnsupportedPlanError("array distinct aggregate", { construct: "aggregate" });
         if (aggregate.aggregates.some(isJsonAggregate)) {
           const minimum = jsonAggregateMinimum(aggregate, input),
             loans = jsonAggregateLoans(aggregate);

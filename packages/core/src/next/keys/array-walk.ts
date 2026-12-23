@@ -2,11 +2,10 @@
  * Reads one encoded SQL array (vector/array-value.ts) in place: its shape, then each element's
  * bytes, without a decoded copy. The bytes are a stored or computed value, already validated.
  */
-import { VALUE_CODECS } from "../../durable-value-format.js";
-import { arrayElementTag, integerFromTwosComplement } from "../../vector/array-value.js";
-import type { PhysicalType } from "../../types.js";
-import type { DecimalKey } from "../../keys/key-encoding.js";
-import type { JsonValueSpan } from "./jsonb-walk.js";
+import { VALUE_CODECS } from "../durable-value-format.js";
+import type { PhysicalType } from "../types.js";
+import { arrayElementTag, integerFromTwosComplement } from "../vector/array-value.js";
+import type { DecimalKey } from "./key-encoding.js";
 
 const TAG = VALUE_CODECS.arrayElement;
 /** Bytes of a fixed-width element; a NUMERIC and a variable-width one tell their own length. */
@@ -26,6 +25,9 @@ const WIDTHS = new Map<number, number>([
 ]);
 const SPECIALS = [undefined, "NaN", "Infinity", "-Infinity"] as const;
 
+const EMPTY = new Uint8Array(0);
+const EMPTY_VIEW = new DataView(EMPTY.buffer);
+
 export class ArrayWalk {
   dimensions = 0;
   /** The number of elements. */
@@ -34,8 +36,8 @@ export class ArrayWalk {
   start = 0;
   end = 0;
   isNull = false;
-  bytes: Uint8Array = new Uint8Array(0);
-  view = new DataView(this.bytes.buffer);
+  bytes: Uint8Array = EMPTY;
+  view: DataView = EMPTY_VIEW;
   #base = 0;
   #nulls = -1;
   #index = 0;
@@ -49,8 +51,8 @@ export class ArrayWalk {
     this.#decimal = tag === TAG.decimal;
   }
 
-  open(value: JsonValueSpan): void {
-    const { bytes, start } = value;
+  /** Starts at the encoded array at `start` of `bytes`. */
+  open(bytes: Uint8Array, start: number): void {
     if (bytes !== this.bytes) {
       this.bytes = bytes;
       this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -68,11 +70,21 @@ export class ArrayWalk {
     this.#index = 0;
   }
 
+  /** Drops the buffer it read. */
+  release(): void {
+    this.bytes = EMPTY;
+    this.view = EMPTY_VIEW;
+  }
+
   length(dimension: number): number {
     return this.view.getInt32(this.#base + 8 * dimension, true);
   }
   lowerBound(dimension: number): number {
     return this.view.getInt32(this.#base + 8 * dimension + 4, true);
+  }
+  /** Where the elements begin (before the first `next()`): the array's shape is before it. */
+  get elements(): number {
+    return this.#at;
   }
   get hasNulls(): boolean {
     return this.#nulls >= 0;

@@ -2,7 +2,7 @@ import type { Expression } from "../../plan/model.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { ScalarExpr, SortKey } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { settle, type Typed } from "./coerce.js";
+import { requireKeyType, settle, type Typed } from "./coerce.js";
 import { sortCollation } from "./collation.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression, type ExpressionState, type Scope } from "./expressions.js";
@@ -91,8 +91,7 @@ export function aggregateOrder(
     // A dropped row's place changes nothing, so its key is read as it is if that cannot fail.
     const plain = unfiltered !== undefined && inert(unfiltered.expr);
     const typed = plain ? unfiltered : lowerKey(entry.expression);
-    if (typed.expr.type.kind === "json" && !typed.expr.type.binary)
-      throw new PlanningError("could not identify an ordering operator for type json", "42883");
+    requireKeyType(typed.expr.type, "ordering");
     if (call.distinct === true && encodeQueryIdentity(entry.expression) !== argument)
       throw new PlanningError(
         "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
@@ -177,7 +176,7 @@ export function inputSort(
     if (order === undefined) continue;
     const keys = sortKeys(order);
     if (!order.matters) {
-      evaluated.push(...keys);
+      for (const key of keys) evaluated.push(key);
       continue;
     }
     const [short, long] = keys.length < sorted.length ? [keys, sorted] : [sorted, keys];

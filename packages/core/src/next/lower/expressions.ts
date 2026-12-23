@@ -660,7 +660,7 @@ export function asBool(typed: Typed, state: ExpressionState): Typed {
 }
 
 /** The collation of compared operands. */
-function compared(...values: readonly Collated[]): Collation {
+function compared(values: readonly Collated[]): Collation {
   return collationOf(values, "string comparison");
 }
 
@@ -952,7 +952,7 @@ export function lowerCondition(
       quantified.cmp,
     );
     const coercedLeft = coerce(l, common, "implicit", state.parameters);
-    const collation = compared(l, r);
+    const collation = compared([l, r]);
     const args: ScalarExpr[] = [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)];
     if (collation !== null && collation !== "C" && collation !== "default")
       args.push(textLiteral(collation));
@@ -978,7 +978,7 @@ export function lowerCondition(
         cmp,
         left: a.expr,
         right: b.expr,
-        collation: compared(l, r),
+        collation: compared([l, r]),
         type: BOOL,
       },
       nullable: a.nullable || b.nullable,
@@ -1094,7 +1094,7 @@ export function lowerCondition(
         const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
         const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
         const coercedLeft = coerce(arg, common, "implicit", state.parameters);
-        const collation = compared(arg, ...items);
+        const collation = compared([arg, ...items]);
         const args: ScalarExpr[] = [coercedLeft.expr, multiArray.expr, textLiteral(cmp)];
         if (collation !== null && collation !== "C" && collation !== "default")
           args.push(textLiteral(collation));
@@ -1137,7 +1137,7 @@ export function lowerCondition(
             negated: operator === "NOT IN",
             arg: left.expr,
             list: each.map((item) => item.expr),
-            collation: compared(arg, ...items),
+            collation: compared([arg, ...items]),
             type: BOOL,
           },
           nullable: left.nullable || each.some((item) => item.nullable),
@@ -1153,7 +1153,7 @@ export function lowerCondition(
               cmp,
               left: a.expr,
               right: b.expr,
-              collation: compared(arg, item),
+              collation: compared([arg, item]),
               type: BOOL,
             } satisfies ScalarExpr,
             nullable: a.nullable || b.nullable,
@@ -1173,7 +1173,7 @@ export function lowerCondition(
           negated: operator === "NOT IN",
           arg: first.expr,
           list: rest.map((item) => item.expr),
-          collation: compared(arg, ...items),
+          collation: compared([arg, ...items]),
           type: BOOL,
         },
         nullable: first.nullable || rest.some((item) => item.nullable),
@@ -1221,7 +1221,7 @@ export function lowerCondition(
           arg: arg.expr,
           pattern: pattern.expr,
           escape: escape ?? null,
-          collation: compared(arg, pattern),
+          collation: compared([arg, pattern]),
           type: BOOL,
         },
         nullable: arg.nullable || pattern.nullable,

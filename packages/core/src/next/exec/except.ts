@@ -3,6 +3,7 @@
  * PostgreSQL has it), with radix spill and a bounded one-key collision fallback. Every distinct
  * row counts its copies on each side; the kind decides how many it emits.
  */
+import { hasSeveralForms } from "../keys/structural-key.js";
 import type { Grant } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
@@ -211,9 +212,7 @@ export class ExceptOperator {
   ) {
     const layout = exceptKeyLayout(types);
     this.#keep = reserve(types);
-    this.#presentational = types.some((type) =>
-      ["decimal", "interval", "float32", "float64"].includes(type.kind),
-    );
+    this.#presentational = types.some(hasSeveralForms);
     this.#charge = new Charge(context.grant);
     this.#pool = new Pool(this.#charge, exceptMinimumBytes(types));
     // Tag I/O suballocations so reserved I/O room is not counted twice once occupied.

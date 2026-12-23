@@ -542,8 +542,10 @@ class Sorter {
    * a run's comparisons never decode (and a full store already holds what its sort needs).
    */
   readonly operands: Operands;
-  /** Whether compare mode decodes operands (a JSONB, array or ICU key). */
+  /** Whether compare mode decodes operands (collated text that needs ICU). */
   readonly decodes: boolean;
+  /** Whether a key's type is compared by value alone: its pages are staged small. */
+  readonly #widePageKeys: boolean;
   readonly #partKeys: readonly SortColumn[];
   /** The slice of the current finish or compaction work (R23.2); merges and runs pace by it. */
   readonly slice: Slice;
@@ -608,6 +610,7 @@ class Sorter {
     this.#keyStorage = this.mode === "keys";
     this.operands = emptyOperands(spec.types, spec.keys);
     this.decodes = needsOperands(spec.types, spec.keys);
+    this.#widePageKeys = this.decodes || sortMode(spec.types, spec.keys) === "compare";
     this.#activeCursors = context.semanticStep && this.decodes ? new Set() : null;
     this.#partKeys = spec.keys.slice(0, spec.partition);
     this.#reservesCompaction =
@@ -2220,11 +2223,12 @@ class Sorter {
   }
 
   /**
-   * Spill page staging: 64 KiB pages, or 8 KiB (128 rows) when compare mode decodes, since a
-   * merge input holds its page's operands too (JSONB trees run to ~24 bytes per byte).
+   * Spill page staging: 64 KiB pages for each column, or 8 KiB (128 rows) when a key is a
+   * document, an array or collated text. Such keys are wide: a grouping by a dozen of them must
+   * stage a page beside its caller's own state, and a merge input may hold operands too.
    */
   #stagingOptions(): { chunkRows: number; targetBytes: number; varlenBytes: number } {
-    return this.mode !== "keys" && this.decodes
+    return this.#widePageKeys
       ? { chunkRows: 128, targetBytes: 8 * 1024, varlenBytes: 4096 }
       : { chunkRows: 512, targetBytes: 64 * 1024, varlenBytes: 4096 };
   }

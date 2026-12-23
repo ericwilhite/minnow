@@ -143,7 +143,7 @@ function bindingOf(fn: string, overload: Overload): Binding | undefined {
   return "overloads" in entry ? entry.overloads[overloadKey(overload)] : entry;
 }
 
-function refusedWith(run: () => unknown, construct: string): void {
+function refusedWith(run: () => unknown, construct: string | null): void {
   try {
     run();
   } catch (error) {
@@ -154,6 +154,11 @@ function refusedWith(run: () => unknown, construct: string): void {
   }
   throw new Error("expected a refusal");
 }
+
+/** Functions that take a type by its equality or its order. */
+const COMPARES = new Set(["nullif", "greatest", "least"]);
+const JSONB: PhysicalType = { kind: "json", binary: true };
+const INT_ARRAY: PhysicalType = { kind: "array", element: { kind: "int32", bits: 32 } };
 
 const ENTRIES = Object.entries(FUNCTIONS).flatMap(([fn, overloads]) =>
   overloads.map((overload) => [`${fn}(${overloadKey(overload)})`, fn, overload] as const),
@@ -356,6 +361,9 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
       else if ("refused" in binding) refusedWith(run, binding.construct);
       else if (binding.kinds !== undefined && !binding.kinds.has(variable.kind))
         refusedWith(run, "function");
+      // PostgreSQL has no `json = json`: only JSONB compares.
+      else if (COMPARES.has(fn) && variable.kind === "json" && !variable.binary)
+        refusedWith(run, fn === "nullif" ? null : "function");
       else expect(run).not.toThrow();
     }
   });
@@ -445,10 +453,10 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
   });
 
   it.each([...COMPARABLE_KINDS])("compare over %s", (kind) => {
-    const type =
-      kind === "enum"
-        ? ENUM
-        : (SQL_TYPES.map(physicalTypeOfSql).find((candidate) => candidate.kind === kind) ?? ENUM);
+    const type = [JSONB, INT_ARRAY, ...SQL_TYPES.map(physicalTypeOfSql)].find(
+      (candidate) => candidate.kind === kind,
+    );
+    if (type === undefined) throw new Error(`No type of kind ${kind}`);
     const input = sample(type);
     const compiled = compileFor(cmp("<", col(0, input.type), col(1, input.type)), [
       input.type,

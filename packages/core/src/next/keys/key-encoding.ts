@@ -6,11 +6,12 @@
  * - **Sort keys** are query-time only (sorts, merges, range bounds): unsigned byte order = SQL
  *   order.
  * - **What may be a key** (`indexKeyKind`, checked at DDL): scalar types only. Arrays and
- *   JSON/JSONB cannot be indexed at 1.0 (`UnindexableTypeError`); they sort and group through the
- *   semantic comparators (exec/semantic.ts), never through bytes. An enum index is equality-only:
- *   its persisted key is the label (labels can be inserted before others, which changes ranks), so
- *   range predicates on an enum never use the index; ORDER BY enum uses the declaration rank at
- *   query time (the sort key below).
+ *   JSON/JSONB cannot be indexed at 1.0 (`UnindexableTypeError`). A query groups and joins JSONB and
+ *   arrays by an equality key of its own (structural-key.ts), which `encodeKeyBatch` writes and no
+ *   index stores; it sorts them by comparing the stored values (kernels/structural-order.ts). An
+ *   enum index is equality-only: its persisted key is the label (labels can be inserted before
+ *   others, which changes ranks), so range predicates on an enum never use the index; ORDER BY enum
+ *   uses the declaration rank at query time (the sort key below).
  *
  * ## Component layout
  * A key is the concatenation of its components; every component is prefix-free.
@@ -50,6 +51,7 @@
  *   constants and parameters.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
+import { writeArrayKey, writeJsonbKey } from "./structural-key.js";
 import type { EnumType, PhysicalType } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -719,6 +721,10 @@ function writeSlot(writer: KeyWriter, flat: FlatVector, index: number, sort: boo
       if (type.kind === "enum" && sort) writer.enumRank(enumRank(type, data.bytes, start, end));
       else if (type.kind === "text" || type.kind === "bytes" || type.kind === "enum")
         writer.escaped(data.bytes, start, end);
+      else if (type.kind === "json" && type.binary && !sort)
+        writeJsonbKey(writer, data.bytes, start, end);
+      else if (type.kind === "array" && !sort)
+        writeArrayKey(writer, type.element, data.bytes, start, end);
       else throw new UnindexableTypeError(type);
       break;
     }

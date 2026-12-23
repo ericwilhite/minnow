@@ -395,8 +395,8 @@ class), exact int64 left/right counts and the first left representative. Radix p
 uses the shared Pool/SpillIo and a reverse-linked on-disk page directory, so the page index does
 not grow in RAM. A one-key collision pass guarantees progress when partition hashes collide.
 Optional file write caches have one bounded shared allowance; exhaustion falls back to direct
-page writes. Typed execution limits: 1–31 hash-key columns, no CHAR blank-padding equality,
-JSONB/array semantic keys or locators. Plain JSON lacks equality and is rejected with PG 42883.
+page writes. Typed execution limits: 1–31 hash-key columns, no CHAR blank-padding equality or
+locators. Plain JSON lacks equality and is rejected with PG 42883.
 The same operator now runs INTERSECT [ALL] and distinct UNION (see README "Set operations"). Stored formats and shipped SQL
 behavior are unchanged. Generated SQL and resident/spilled real-scratch campaigns compare
 multiplicities, NULLs and representative float/NUMERIC/INTERVAL output exactly with PGlite.

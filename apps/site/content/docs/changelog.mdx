@@ -132,6 +132,10 @@ for the semver and stored-format compatibility policy.
   - `ORDER BY … COLLATE` inside an aggregate, such as
     `STRING_AGG(name, ',' ORDER BY name COLLATE "und-x-icu")`, now orders by that collation. Before,
     it was ignored.
+  - Equality and order of `JSONB` and arrays: `=`, `<>`, `<`, `IS [NOT] DISTINCT FROM`, `IN`, joins,
+    `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT …)`, `UNION`, `INTERSECT`, `EXCEPT`, `NULLIF`,
+    `GREATEST`, and `LEAST`. `'1.0'::jsonb` equals `'1'::jsonb`, and the order of keys does not
+    matter. `JSON` has no equality, as in PostgreSQL (`42883`).
 
 ### Changed
 

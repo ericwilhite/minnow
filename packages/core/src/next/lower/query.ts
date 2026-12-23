@@ -50,6 +50,7 @@ import {
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  requireKeyType,
   sameOrderExpression,
   settle,
   unfoldedScalarExpr,
@@ -232,8 +233,7 @@ function aggregateDraft(
       };
     const counted = settleArg(first);
     const order = aggregateOrder(expression, "count", counted, scope, state);
-    if (distinct && counted.expr.type.kind === "json" && !counted.expr.type.binary)
-      throw new PlanningError("could not identify an equality operator for type json", "42883");
+    if (distinct) requireKeyType(counted.expr.type, "equality");
     return {
       fn: "count",
       args: [counted],
@@ -588,14 +588,22 @@ class Grouping {
     [];
 
   constructor(
-    groupBy: readonly Expression[],
+    { groupBy, select }: Pick<CompiledQuery, "groupBy" | "select">,
     readonly source: Scope,
     readonly builder: PlanBuilder,
   ) {
+    // A key that a subquery rewrite added has a minted name. PostgreSQL has no such key: the
+    // comparison the rewrite stands for names the missing operator.
+    const added = new Set(
+      select.flatMap((item) =>
+        isMinted(item.alias) ? [encodeQueryIdentity(item.expression)] : [],
+      ),
+    );
     for (const expression of groupBy) {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
+      if (!added.has(identity)) requireKeyType(typed.expr.type, "equality");
       const existingPosition = this.keys.findIndex((prev) =>
         sameOrderExpression(prev.expr, typed.expr),
       );
@@ -640,6 +648,7 @@ class Grouping {
 
   #add(identity: string, draft: AggregateDraft): void {
     rejectOuterOnlyAggregate(draft, this.builder);
+    for (const { typed } of draft.orderBy) requireKeyType(typed.expr.type, "ordering");
     this.#aggregateIdentities.set(identity, this.aggregates.length);
     this.aggregates.push(draft);
   }
@@ -1333,7 +1342,7 @@ function lowerBlockBody(
   if (diagnostic && grouped) {
     // PostgreSQL resolves these expressions before analyzing group keys or checking whether
     // columns are grouped. Resolve their types without assigning real aggregate slots yet.
-    const scope = new Grouping([], source, builder).scope(true);
+    const scope = new Grouping({ groupBy: [], select: [] }, source, builder).scope(true);
     for (const item of select) lowerJsonValue(item.expression, scope, state);
     where = lowerWhere();
     lowerHaving(scope);
@@ -1382,7 +1391,7 @@ function lowerBlockBody(
         continue;
       }
       const snap = builder.parameters.snapshot();
-      const preScope = new Grouping([], source, builder).scope(true);
+      const preScope = new Grouping({ groupBy: [], select: [] }, source, builder).scope(true);
       let allSame: boolean;
       try {
         const unstrippedTargets = targetIndices.map((idx) => {
@@ -1399,7 +1408,7 @@ function lowerBlockBody(
       }
     }
   }
-  const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
+  const grouping = grouped ? new Grouping(block, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
   const groupingSetScope: Scope = {
     ...outputScope,
@@ -1692,7 +1701,8 @@ function lowerBlockBody(
         hidden.push(typed);
       }
     } else {
-      collation = sortCollation(items[position]);
+      const item = items[position];
+      collation = item === undefined ? null : sortCollation(item);
       // If this ORDER BY entry targets a synthetic minted `order` hidden item whose lowered
       // expression matches an earlier visible select item (e.g. `SELECT id ... ORDER BY id::int`),
       // reuse the visible select item so the redundant minted `order` column can be pruned.
@@ -1705,8 +1715,8 @@ function lowerBlockBody(
           const lowered = items[i];
           if (
             lowered !== undefined &&
-            sortCollation(lowered) === collation &&
-            sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated)
+            sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated) &&
+            sortCollation(lowered) === collation
           ) {
             position = i;
             break;

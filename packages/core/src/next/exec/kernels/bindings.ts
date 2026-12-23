@@ -98,15 +98,15 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
   "text",
   "bytes",
   "uuid",
+  "json",
+  "array",
 ]);
 
 /** Kinds CASE and COALESCE can produce. */
 export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
-  "json",
   "enum",
   "interval",
-  "array",
 ]);
 
 /** Kinds GREATEST and LEAST can order. */

@@ -109,18 +109,47 @@ it.each(seedsFor("next-json-group-nested-generated", [0xb74a, 0xb74b]))(
     const reach = createReach("generated nested key lifetimes", JSON_GROUP_NESTED_GENERATED_REACH);
     const campaign = new JsonCampaign();
     const examples: GeneratedNestedCase[] = [
-      { widths: [128], depth: 1, nullGroups: 0, unicode: false, descending: false },
-      { widths: [43690, 512, 512], depth: 2, nullGroups: 1, unicode: true, descending: true },
-      { widths: [1024, 8192], depth: 5, nullGroups: 2, unicode: false, descending: true },
+      { widths: [128], depth: 1, nullGroups: 0, unicode: false, descending: false, collated: true },
+      {
+        widths: [43690, 512, 512],
+        depth: 2,
+        nullGroups: 1,
+        unicode: true,
+        descending: true,
+        collated: true,
+      },
+      {
+        widths: [1024, 8192],
+        depth: 5,
+        nullGroups: 2,
+        unicode: false,
+        descending: true,
+        collated: false,
+      },
       {
         widths: [512, 1024, 2048, 256, 128, 64],
         depth: 3,
         nullGroups: 3,
         unicode: true,
         descending: false,
+        collated: true,
       },
-      { widths: [8192, 64, 2048, 128], depth: 4, nullGroups: 0, unicode: false, descending: false },
-      { widths: [2048, 8192, 512], depth: 1, nullGroups: 2, unicode: true, descending: true },
+      {
+        widths: [8192, 64, 2048, 128],
+        depth: 4,
+        nullGroups: 0,
+        unicode: false,
+        descending: false,
+        collated: false,
+      },
+      {
+        widths: [2048, 8192, 512],
+        depth: 1,
+        nullGroups: 2,
+        unicode: true,
+        descending: true,
+        collated: true,
+      },
     ];
     const pinned = new Set(examples.map((data) => JSON.stringify(data)));
     const randomShapes = new Set<string>();
@@ -134,6 +163,7 @@ it.each(seedsFor("next-json-group-nested-generated", [0xb74a, 0xb74b]))(
             nullGroups: fc.integer({ min: 0, max: 3 }),
             unicode: fc.boolean(),
             descending: fc.boolean(),
+            collated: fc.boolean(),
           }),
           async (data) => {
             campaign.guard();
@@ -164,6 +194,7 @@ it.each(seedsFor("next-json-group-nested-generated", [0xb74a, 0xb74b]))(
               reach.reach(data.nullGroups ? "SQL NULL groups" : "no NULL groups");
               if (expected.length >= 3) reach.reach("multiple NULL groups");
               reach.reach(data.unicode ? "UTF8" : "ASCII");
+              reach.reach(data.collated ? "ICU aggregate order" : "numeric aggregate order");
               if (states.cached) reach.reach("observed resident cache");
               if (states.retired) reach.reach("decoded cache retired");
               if (states.growth) reach.reach("unused growth returned");

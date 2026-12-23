@@ -14,27 +14,21 @@
  *   (an int32) takes the text's place in the key bytes. Ranks need every distinct value first.
  * - **Compare mode (C8's external fallback, and JSON/array keys, C7).** When the ranks do not
  *   fit, or a key is JSON or an array, rows are ordered by a comparator over the values
- *   themselves (`compareRows`): exec/semantic.ts for JSONB and arrays, `Intl.Collator` on decoded
- *   strings for ICU text (the one documented case that decodes, charged by the caller).
+ *   themselves (`compareRows`): kernels/structural-order.ts over the stored bytes of JSONB and
+ *   arrays, `Intl.Collator` on decoded strings for ICU text (the one case that decodes, charged by
+ *   the caller).
  * Ties are equal keys: the sorts are not stable, as SQL allows.
  */
 import { encodeKeyBatch, enumRank, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { Collation } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { decodeArrayValue } from "../vector/array-value.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, Validity, Vector } from "../vector/vector.js";
 import { wordsOf } from "./column-store.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./kernels/structural-order.js";
 import { SLICE_ROWS, type Slice } from "./slices.js";
-import {
-  compareArrays,
-  compareDecimals,
-  compareJsonb,
-  parseJsonb,
-  type JsonbValue,
-  type SqlArray,
-} from "./semantic.js";
+import { compareDecimals } from "./semantic.js";
 
 export interface SortColumn {
   /** Input column the key reads (the executor projects key expressions first). */
@@ -487,8 +481,8 @@ function int64Of(data: Extract<FlatVector["data"], { layout: "int64" }>, slot: n
   );
 }
 
-/** An operand compare mode decodes once per row: ICU text, a JSONB tree, an array. */
-export type Operand = string | JsonbValue | SqlArray;
+/** An operand compare mode decodes once per row: ICU text. */
+export type Operand = string;
 
 /**
  * Decoded operands of a set of rows (the resident rows, one merge page, one held row): per key,
@@ -501,13 +495,9 @@ export interface Operands {
   bytes: number;
 }
 
-/** Whether key `key` of `types` is decoded in compare mode. */
+/** Whether key `key` of `types` is decoded in compare mode: JSONB and arrays compare as stored. */
 function decodes(type: PhysicalType | undefined, key: SortColumn): boolean {
-  return (
-    type?.kind === "json" ||
-    type?.kind === "array" ||
-    (type?.kind === "text" && !isByteCollation(key.collation))
-  );
+  return type?.kind === "text" && !isByteCollation(key.collation);
 }
 
 /** Whether compare mode decodes any of these keys. */
@@ -532,8 +522,7 @@ export function emptyOperands(
 
 /**
  * Bytes `decodeOperands` charges for rows `from … to` of `columns`: a conservative size (JS
- * strings at two bytes per UTF-8 byte; JSONB trees and arrays at a per-byte allowance), from the
- * encoded lengths alone.
+ * strings at two bytes per UTF-8 byte), from the encoded lengths alone.
  */
 export function operandBytes(
   types: readonly PhysicalType[],
@@ -547,13 +536,12 @@ export function operandBytes(
     const type = types[key.column];
     if (!decodes(type, key)) continue;
     const vector = columnAt(columns, key.column);
-    const perByte = type?.kind === "text" ? 2 : type?.kind === "json" ? 24 : 32;
     for (let row = from; row < to; row++) {
       const [flat, slot] = resolveRow(vector, row);
       bytes += 8;
       if (slot < 0) continue;
       const data = flat.data as { offsets: Int32Array };
-      bytes += 32 + perByte * ((data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0));
+      bytes += 32 + 2 * ((data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0));
     }
   }
   return bytes;
@@ -590,16 +578,7 @@ export function decodeOperands(
           continue;
         }
         const data = flat.data as { bytes: Uint8Array; offsets: Int32Array; layout: "varlen" };
-        if (type.kind === "json") out.push(parseJsonb(decodeUtf8(data, slot)));
-        else if (type.kind === "array") {
-          const element = type.element;
-          const start = data.offsets[slot] ?? 0;
-          const value = decodeArrayValue(
-            element,
-            data.bytes.subarray(start, data.offsets[slot + 1] ?? 0),
-          );
-          out.push({ element, ...value });
-        } else out.push(decodeUtf8(data, slot));
+        out.push(decodeUtf8(data, slot));
       }
     }
   } catch (error) {
@@ -631,7 +610,7 @@ function compareValues(
   b: FlatVector,
   j: number,
   collation: Collation,
-  // Missing (undefined) unless the caller decoded them: JSONB `null` is a decoded operand.
+  // Missing (undefined) unless the caller decoded them (ICU text).
   p?: Operand | null,
   q?: Operand | null,
 ): number {
@@ -707,21 +686,16 @@ function compareValues(
         const q = enumRank(type, yd.bytes, bs, be);
         return p - q;
       }
+      if (type.kind === "json" || type.kind === "array") {
+        const by = structuralOrder(type);
+        if (by === null) throw new TypeError(`${type.kind} values have no order`);
+        return by.order(slotSpan(a, i), slotSpan(b, j));
+      }
       // Decoded operands come from the caller's charged cache (decoded once per row).
-      if (type.kind === "json") {
-        if (p === undefined || q === undefined)
-          throw new RangeError("JSONB keys compare decoded operands");
-        return compareJsonb(p as JsonbValue, q as JsonbValue);
-      }
-      if (type.kind === "array") {
-        if (p === undefined || q === undefined)
-          throw new RangeError("Array keys compare decoded operands");
-        return compareArrays(p as SqlArray, q as SqlArray);
-      }
       if (type.kind === "text" && !isByteCollation(collation)) {
-        if (p === undefined || q === undefined)
+        if (p === undefined || q === undefined || p === null || q === null)
           throw new RangeError("ICU keys compare decoded operands");
-        const order = collatorFor(collation ?? "").compare(p as string, q as string);
+        const order = collatorFor(collation ?? "").compare(p, q);
         if (order !== 0) return order < 0 ? -1 : 1;
       }
       return compareRanges(x.bytes, as, ae, yd.bytes, bs, be);
@@ -731,8 +705,7 @@ function compareValues(
 
 /**
  * Compare mode: the order of row `i` of `left` and row `j` of `right` (column vectors of one
- * schema) under the sort columns, with NULLS FIRST/LAST and DESC. Decoded keys (JSONB, arrays,
- * ICU text) read their operands at rows `oi` / `oj` of `leftOperands` / `rightOperands`.
+ * schema) under the sort columns, with NULLS FIRST/LAST and DESC. Decoded keys (ICU text) read their operands at rows `oi` / `oj` of `leftOperands` / `rightOperands`.
  */
 export function compareRows(
   types: readonly PhysicalType[],
@@ -1980,6 +1953,10 @@ function* refineRuns(
   }
 }
 
+/** The equality of a type whose equal values can have different bytes, else null. */
+const severalForms = (type: PhysicalType): StructuralOrder | null =>
+  type.kind === "json" || type.kind === "array" ? structuralOrder(type) : null;
+
 /**
  * Marks `changed[r] = 1` for each row r in 1 … count − 1 of `columns` whose `keys` differ from
  * row r − 1's (`keysEqual`'s equality), else leaves it; `changed[0]` is untouched. Flat
@@ -2038,6 +2015,7 @@ export function markChanges(
     }
     if (data !== null && data.layout === "varlen") {
       const { bytes, offsets } = data;
+      const several = severalForms(type);
       for (let r = 1; r < count; r++) {
         if (changed[r] === 1) continue;
         if (differs(r)) {
@@ -2048,6 +2026,11 @@ export function markChanges(
         const s = offsets[r] ?? 0;
         const e = offsets[r + 1] ?? 0;
         const ps = offsets[r - 1] ?? 0;
+        if (several !== null) {
+          if (!several.same({ bytes, start: ps, end: s }, { bytes, start: s, end: e }))
+            changed[r] = 1;
+          continue;
+        }
         if (e - s !== s - ps) {
           changed[r] = 1;
           continue;
@@ -2068,8 +2051,9 @@ export function markChanges(
 /**
  * Whether row `i` of `left` and row `j` of `right` have equal values under every key (NULL
  * equals NULL): window partitions and peers. Numbers compare as numbers (−0 = 0, NaN = NaN);
- * text, bytes, JSONB and arrays by their bytes (deterministic collations: equal values are
- * equal bytes; stored JSONB is normalized); other types by `compareValues`.
+ * text and bytes by their bytes (deterministic collations: equal values are equal bytes); JSONB
+ * and arrays by `jsonb_eq` and `array_eq`, whose equal values can differ in bytes (`1.0` = `1`);
+ * other types by `compareValues`.
  */
 export function keysEqual(
   types: readonly PhysicalType[],
@@ -2111,7 +2095,10 @@ export function keysEqual(
       }
       case "varlen": {
         const yd = y as typeof x;
-        if (
+        const several = severalForms(type);
+        if (several !== null) {
+          if (!several.same(slotSpan(fa, sa), slotSpan(fb, sb))) return false;
+        } else if (
           compareRanges(
             x.bytes,
             x.offsets[sa] ?? 0,

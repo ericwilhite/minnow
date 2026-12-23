@@ -7,10 +7,10 @@ import { arrayElementTag } from "../../vector/array-value.js";
 import type { ArrayElement } from "../../vector/array-value.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
+import { ArrayWalk } from "../../keys/array-walk.js";
 import type { DecimalKey } from "../../keys/key-encoding.js";
 import { compareDecimals } from "../semantic.js";
 import { intervalTotalMicros, vectorSlotToArrayElement } from "./array.js";
-import { ArrayWalk } from "./array-walk.js";
 import { spanOf } from "./jsonb-walk.js";
 import { countIn, isValidSlot, rowsIn, type Compiled, type OutputArena } from "./vectors.js";
 
@@ -139,7 +139,8 @@ class ArrayInspect implements Compiled {
     for (let k = 0; k < count; k++) {
       const row = rows[k] ?? 0;
       if (!isValidSlot(array, row)) continue;
-      this.#walk.open(spanOf(array, row));
+      const { bytes, start } = spanOf(array, row);
+      this.#walk.open(bytes, start);
       const result = this.#compute(second, third, row);
       if (result === null) continue;
       values[row] = result;

@@ -15,7 +15,7 @@ import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { ArraySource, BIG, CollectSink, INT, type Row } from "../exec/join-fixtures.js";
 import { drive } from "../exec/pipeline.js";
-import { compareDecimals, compareJsonb, jsonbEqualityKey } from "../exec/semantic.js";
+import { compareDecimals } from "../exec/semantic.js";
 import { SemanticStep } from "../exec/semantic-step.js";
 import { compareRows, keysEqual, markChanges, type SortColumn } from "../exec/sort-keys.js";
 import { SortOperator, sortMinimumBytes } from "../exec/sort.js";
@@ -237,26 +237,6 @@ describe("compareDecimals and sort-keys special-value total order", () => {
             expect(compareDecimals(a, b), `group ${String(gi)} vs ${String(gj)}`).toBe(expected);
           }
         }
-      }
-    }
-    // JsonbNumber equality key agrees with compareJsonb even for special DecimalKeys.
-    const specialJsonb = [
-      { number: { coefficient: 0n, scale: 0, special: "-Infinity" as const } },
-      { number: { coefficient: 0n, scale: 0 } },
-      { number: { coefficient: 0n, scale: 0, special: "Infinity" as const } },
-      { number: { coefficient: 0n, scale: 0, special: "NaN" as const } },
-    ];
-    for (let i = 0; i < specialJsonb.length; i++) {
-      for (let j = 0; j < specialJsonb.length; j++) {
-        const a = specialJsonb[i];
-        const b = specialJsonb[j];
-        if (a === undefined || b === undefined) continue;
-        const cmp = compareJsonb(a, b);
-        expect(cmp).toBe(i === j ? 0 : i < j ? -1 : 1);
-        const ka = jsonbEqualityKey(a);
-        const kb = jsonbEqualityKey(b);
-        const equalBytes = ka.length === kb.length && ka.every((v, idx) => v === kb[idx]);
-        expect(equalBytes).toBe(i === j);
       }
     }
   });

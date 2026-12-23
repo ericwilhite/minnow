@@ -107,7 +107,7 @@ export interface EnumType {
 }
 /**
  * An array of `element`: one reversible stored value per row (vector/array-value.ts; DECISIONS.md
- * C9). Not a key: it sorts and groups through exec/semantic.ts and cannot be indexed.
+ * C9). It cannot be indexed; exec/kernels/structural-order.ts compares it.
  */
 export interface ArrayType {
   readonly kind: "array";

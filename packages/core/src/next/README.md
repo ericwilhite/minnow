@@ -1019,7 +1019,8 @@ checks future roots leave native epoch/log/root/metadata images unchanged with z
 - Memcomparable: byte order gives SQL order, and byte equality gives SQL equality.
 - Equality keys (persisted) and sort keys (query time) are separate.
 - Persisted index keys are scalar types only. Indexes on arrays and JSON are refused at DDL; those
-  types sort and group through the semantic comparators in `exec/semantic.ts`.
+  types compare through `exec/kernels/structural-order.ts`, which walks two stored values, and group
+  and hash-join by an equality key of one query (`keys/structural-key.ts`), which no index stores.
 - An enum index is equality-only (its key is the label). ORDER BY enum uses the declaration rank.
 - Operators encode a whole batch straight from vectors into a reused buffer (`encodeKeyBatch`). Its
   buffers are allocated from a grant, stop at the batch byte target (one oversized key is held
@@ -2405,7 +2406,7 @@ counts spill into radix partitions under pressure using the shared spill pool; a
 on-disk directory keeps one tail reference per partition. Fully colliding partitions use a
 one-class pass. Stored representative ordinals preserve the first left value's float zero
 sign, NUMERIC scale and INTERVAL fields across reverse spill-page traversal. Types with
-unsupported equality remain typed refusals: JSONB/arrays, locators, blank-padded CHAR and
+unsupported equality remain typed refusals: locators, blank-padded CHAR and
 zero or more than 31 columns. Plain JSON is a PG 42883 type error. The frozen catalogue also executes guide-9 JSON extraction and guide-14/15 calendar/recursive
 queries; guide-7/8 JSON construction/aggregation remain refused. The operator/tape budget proof excludes the shared scratch service's
 currently uncharged extent-list metadata (B1 owns that follow-up). No public API,
@@ -3037,9 +3038,9 @@ shipped-engine or stored-format change.
   rank refusals and actual radix passes. These are structural diagnostics, not timing claims.
 - An ICU `COLLATE` sorts by query-wide ranks from `Intl.Collator` (ties by bytes) when the
   distinct values fit; otherwise, and for JSON and array keys, a value comparator (compare
-  mode), in memory and across runs (DECISIONS.md C8). Compare mode decodes each row's JSONB,
-  array and ICU text keys once, as the row arrives (for a merge, once per page), and charges the
-  decoded values to the grant, so a run's comparisons never decode.
+  mode), in memory and across runs (DECISIONS.md C8). Compare mode reads JSONB and
+  array keys as stored. It decodes each row's ICU text keys once, as the row arrives (for a merge,
+  once per page), and charges the decoded values to the grant, so a run's comparisons never decode.
 - Top-N periodically compacts buffered candidates to the best k rows (WITH TIES kept).
   Once a threshold is available, rows whose first fixed-width numeric key is strictly worse
   are rejected before key encoding. First-key ties and unsupported first-key types retain the

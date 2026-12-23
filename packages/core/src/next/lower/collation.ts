@@ -1,6 +1,6 @@
 import type { Collation } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import type { Typed } from "./coerce.js";
+import { requireKeyType, type Typed } from "./coerce.js";
 import { PlanningError } from "./errors.js";
 
 /**
@@ -129,8 +129,17 @@ export function collationOf(values: readonly Collated[], operation: string): Col
 }
 
 /** The collation a sort by `value` uses. */
-export function sortCollation(value: Collated | undefined): Collation {
-  const from = value === undefined ? NO_COLLATION : collatingOf(value);
+export function sortCollation(value: Collated): Collation {
+  return keyCollation(value.expr.type, collatingOf(value));
+}
+
+/** The collation of a sort (or, for `equality`, a partition) by a column of `type`. */
+export function keyCollation(
+  type: PhysicalType,
+  from: Collating,
+  what: "ordering" | "equality" = "ordering",
+): Collation {
+  requireKeyType(type, what);
   checkSortable(from);
   return executed(from.collation);
 }

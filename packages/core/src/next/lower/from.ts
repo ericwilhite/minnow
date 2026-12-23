@@ -60,6 +60,7 @@ import {
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  requireKeyType,
   rememberUnfoldedExpr,
   settle,
   unfoldedScalarExpr,
@@ -4261,11 +4262,8 @@ export function lowerSetOperation(
     });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
-    if (
-      !(kind === "union" && all === "all") &&
-      types.some((type) => type.kind === "json" && !type.binary)
-    )
-      throw new PlanningError("could not identify an equality operator for type json", "42883");
+    if (!(kind === "union" && all === "all"))
+      for (const type of types) requireKeyType(type, "equality");
     acc = {
       rel: {
         op: "setOp",

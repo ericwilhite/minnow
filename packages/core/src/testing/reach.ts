@@ -6448,6 +6448,8 @@ export const JSON_GROUP_NESTED_GENERATED_REACH = [
   "multiple NULL groups",
   "ASCII",
   "UTF8",
+  "ICU aggregate order",
+  "numeric aggregate order",
   "observed resident cache",
   "decoded cache retired",
   "unused growth returned",
@@ -7230,6 +7232,8 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "wide rows spilled",
   "different keys spilled",
   "repeated keys spilled",
+  "JSONB keys spilled",
+  "array keys spilled",
   "recent rows",
   "stored rows",
   "refused below its minimum",
@@ -16068,8 +16072,6 @@ export const AGGREGATE_ORDER_REACH = [
   ...["22012", "22003", "42703", "42803", "0A000"],
 ] as const;
 
-/** next/testing/aggregate-order-pglite.test.ts: FILTER on percentile_cont, percentile_disc, mode. */
-export const ORDERED_SET_FILTER_REACH = [
 /** next/testing/aggregate-order-pglite.test.ts: COLLATE in the ORDER BY of a collecting aggregate. */
 export const AGGREGATE_COLLATION_REACH = [
   ...["string_agg", "array_agg", "json_agg", "jsonb_agg", "json_object_agg"],
@@ -16077,6 +16079,8 @@ export const AGGREGATE_COLLATION_REACH = [
   ...["written", "column's", "distinct", "grouped"],
 ] as const;
 
+/** next/testing/aggregate-order-pglite.test.ts: FILTER on percentile_cont, percentile_disc, mode. */
+export const ORDERED_SET_FILTER_REACH = [
   ...["percentile_cont", "percentile_disc", "mode", "grouped"],
   ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
   "EXISTS (SELECT 1)",
@@ -16150,4 +16154,17 @@ export const JSONB_FUNCTIONS_REACH = [
   "filter",
   "text",
   "case",
+] as const;
+
+/** next/testing/structural-equality-pglite.test.ts: each form, over JSONB and each element type. */
+export const STRUCTURAL_EQUALITY_REACH = [
+  ...[
+    ...["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "in list"],
+    ...["in subquery", "exists", "join", "group", "distinct", "distinct on", "count distinct"],
+    ...["set operation", "nullif", "case", "extremum", "row", "order", "window"],
+  ].flatMap((form) => [`${form} jsonb`, `${form} array`]),
+  ...["i", "g", "t", "m", "f", "r", "v", "z", "u", "b"].flatMap((element) =>
+    ["=", "in list", "join", "group"].map((form) => `${form} ${element}`),
+  ),
+  "refused 42883",
 ] as const;

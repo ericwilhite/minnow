@@ -146,10 +146,21 @@ export function compareKeys(
   bEnd: number,
 ): number {
   const difference = decodedLength(a, aStart, aEnd) - decodedLength(b, bStart, bEnd);
-  if (difference !== 0) return difference;
+  return difference !== 0 ? difference : compareStrings(a, aStart, aEnd, b, bStart, bEnd);
+}
+
+/** Compares the text of two canonical strings (quotes included) by its bytes. */
+export function compareStrings(
+  a: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  b: Uint8Array,
+  bStart: number,
+  bEnd: number,
+): number {
   let i = aStart + 1;
   let j = bStart + 1;
-  while (i < aEnd - 1) {
+  while (i < aEnd - 1 && j < bEnd - 1) {
     let x = a[i++] ?? 0;
     let y = b[j++] ?? 0;
     if (x === BACKSLASH) {
@@ -168,7 +179,7 @@ export function compareKeys(
     }
     if (x !== y) return x - y;
   }
-  return 0;
+  return Number(i < aEnd - 1) - Number(j < bEnd - 1);
 }
 
 /** A `text[]` argument's elements, read once per batch when every row has the same one. */
