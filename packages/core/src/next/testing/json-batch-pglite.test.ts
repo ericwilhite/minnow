@@ -101,6 +101,7 @@ const DOCUMENTS = [
   "null",
   " 12.340 ",
   '{"":7,"a":1}',
+  '{"b":true,"a":false,"name":true}',
   '{"id":5,"name":"x\\"y","deep":{"id":[true,false]}}',
   `{"name":"${"long ".repeat(60)}\\u6c49\\ud83d\\ude00","a":[${"7,".repeat(90)}8]}`,
   `{"b":"${"past one step ".repeat(400)}\\t","name":null}`,

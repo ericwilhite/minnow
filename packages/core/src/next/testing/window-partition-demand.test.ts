@@ -3,6 +3,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, WINDOW_PARTITION_DEMAND_REACH } from "../../testing/reach.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 const code = (error: unknown): unknown => {
@@ -127,3 +129,58 @@ for (const seed of seedsFor("next-window-partition-demand", [0xb7a8, 0xb7a9]))
       await pg.close();
     }
   }, 120000);
+
+/**
+ * PostgreSQL computes a window's row when it is asked for it, so under a LIMIT an argument with
+ * an effect runs for the rows returned only: rows computed ahead would use up a sequence.
+ */
+it("evaluates LAG's offset and default for the rows a LIMIT takes", async () => {
+  const pg = new PGlite(),
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  const stores = [
+    {
+      run: (sql: string) => pg.query(sql),
+      rows: async (sql: string) => (await pg.query(sql)).rows,
+    },
+    {
+      run: (sql: string) => db.execute(sql),
+      rows: async (sql: string) => {
+        const result = await db.execute(sql);
+        if (!("rows" in result)) throw new Error("Expected a query");
+        return result.rows();
+      },
+    },
+  ];
+  try {
+    for (const { run } of stores) {
+      await run("CREATE TABLE pairs(id INTEGER PRIMARY KEY,p INTEGER,v INTEGER)");
+      await run("INSERT INTO pairs SELECT g,g/2,g*10 FROM generate_series(0,59) x(g)");
+    }
+    let sequences = 0;
+    for (const call of [
+      "lag(v,1,nextval('S')::int)",
+      "lag(v,nextval('S')::int%2)",
+      "lead(v,1,nextval('S')::int)",
+    ])
+      // Partitions of two rows, and of one.
+      for (const [key, limit] of [
+        ["p", 1],
+        ["p", 3],
+        ["p", 20],
+        ["id", 1],
+        ["id", 20],
+      ] as const) {
+        const name = `taken_${String(sequences++)}`;
+        const sql = `SELECT id,${call.replace("S", name)} OVER (PARTITION BY ${key} ORDER BY id) l FROM pairs LIMIT ${String(limit)}`;
+        const seen: unknown[] = [];
+        for (const { run, rows } of stores) {
+          await run(`CREATE SEQUENCE ${name}`);
+          seen.push([await rows(sql), await rows(`SELECT nextval('${name}')::int n`)]);
+        }
+        expect(seen[1], sql).toEqual(seen[0]);
+      }
+  } finally {
+    await db.close();
+    await pg.close();
+  }
+}, 60000);

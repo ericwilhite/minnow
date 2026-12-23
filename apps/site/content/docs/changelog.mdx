@@ -199,7 +199,8 @@ for the semver and stored-format compatibility policy.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
   tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
   under smaller memory limits than before. A query that does fit stays in memory: memory that Minnow
-  sets aside for writes now goes to a query that needs it. Before, a sort of 8 MB under a 64 MiB
+  sets aside for writes now goes to a query that needs it, unless the query is an open cursor or uses a
+  sequence. Before, a sort of 8 MB under a 64 MiB
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
@@ -229,8 +230,9 @@ for the semver and stored-format compatibility policy.
 - **Building JSON (`@minnowdb/core`).** `json_build_object`, `to_jsonb`, `row_to_json`, `json_agg`,
   `jsonb_object_agg`, and casts between text and JSON are several times to tens of times faster.
 - **Reading JSON (`@minnowdb/core`).** Filters, groups, and sums over a field, such as
-  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to four times faster.
-  Text cast to a number type is about three times faster.
+  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to three times faster
+  for documents up to 4 KB. Text such as `12` or `-3.50` cast to `INTEGER`, `BIGINT`, `NUMERIC`, or
+  `DOUBLE PRECISION` is two to six times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
