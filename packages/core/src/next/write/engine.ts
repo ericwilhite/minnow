@@ -1424,6 +1424,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return released;
     };
     grant.onReclaimRequest(reclaimWriter);
+    grant.onIdleRequest?.(() => {
+      // An open transaction keeps what its commit was promised, between its statements too.
+      if (engine === null || engine.#holder !== null || !engine.#canRetireIdleForecasts()) return;
+      credits.reclaimIdleForecasts();
+      // Rows still in memory are written out in the background, for the next statement's growth;
+      // a few of them are not worth a flush each time a query meets its limit.
+      if (grant.allocated > input.governor.capBytes >>> 4) engine.#spillIdleMemtables();
+    });
     // Before any growth wait: pooled arenas are live but dependent (rebuilt on demand), so
     // they are released rather than kept through the wait. Memtable rows, cached run
     // readers and in-flight buffers remain required inputs counted in the complete minimum.

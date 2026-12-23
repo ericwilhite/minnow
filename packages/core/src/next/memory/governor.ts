@@ -282,6 +282,13 @@ export interface Grant {
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan>;
   /** Rule 7. */
   onReclaimRequest(callback: (bytes: number) => unknown): void;
+  /**
+   * Memory the holder keeps while it does nothing (the write path between statements): asked for
+   * whenever another grant's growth (`tryGrow`) is refused, as the caches are, so no sort, join or
+   * group goes to disk beside it. Synchronous: it returns what it can at once, never waits, and
+   * never touches memory a running statement needs.
+   */
+  onIdleRequest?(callback: (bytes: number) => void): void;
   /** Rule 8. Idempotent. */
   close(): void;
 }
@@ -1388,6 +1395,7 @@ class GrantImpl implements Grant {
   closed = false;
   reclaim: ((bytes: number) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
+  idleRequest: ((bytes: number) => void) | null = null;
   constructor(
     readonly governor: Governor,
     readonly label: string,
@@ -1511,6 +1519,11 @@ class GrantImpl implements Grant {
 
   onReclaimRequest(callback: (bytes: number) => unknown): void {
     this.reclaim = callback;
+  }
+
+  onIdleRequest(callback: (bytes: number) => void): void {
+    this.idleRequest = callback;
+    this.governor.idleHolders.add(this);
   }
 
   close(): void {
@@ -3518,6 +3531,8 @@ export class Governor implements MemoryGovernor {
   readonly #caches: EvictableCache[] = [];
   readonly #grants = new Set<GrantImpl>();
   readonly #idleCredit = new Set<GrantImpl>();
+  /** Grants with an `onIdleRequest` callback. */
+  readonly idleHolders = new Set<GrantImpl>();
   isIdleCredit(grant: GrantImpl): boolean {
     return this.#idleCredit.has(grant);
   }
@@ -3613,12 +3628,22 @@ export class Governor implements MemoryGovernor {
       this.#admissions.length > 0
     )
       return false;
-    if (!this.#room(bytes, false)) return false;
+    if (!this.#room(bytes, false) && !this.#idleRoom(grant, bytes)) return false;
     this.#take(bytes);
     grant.held += bytes;
     this.#observeGrant(grant.label, "grow", bytes);
     grant.pendingGrowth = true;
     return true;
+  }
+
+  /** Room for a growth from what other holders keep idle (`onIdleRequest`). */
+  #idleRoom(grant: GrantImpl, bytes: number): boolean {
+    for (const holder of this.idleHolders) {
+      if (holder === grant || holder.closed) continue;
+      holder.idleRequest?.(this.#missing(bytes, false));
+      if (this.#room(bytes, false)) return true;
+    }
+    return false;
   }
 
   /** Reclaim is serialized per holder; two readers must never spill the same store concurrently. */
@@ -3730,6 +3755,7 @@ export class Governor implements MemoryGovernor {
 
   forget(grant: GrantImpl): void {
     this.#idleCredit.delete(grant);
+    this.idleHolders.delete(grant);
     this.#grants.delete(grant);
     for (const queue of [this.#loans, this.#reads, this.#holders, this.#session, this.#admissions])
       for (const request of [...queue])

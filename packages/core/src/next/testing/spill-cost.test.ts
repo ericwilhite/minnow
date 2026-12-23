@@ -5,6 +5,10 @@
  * bytes of the input and not its rows. On IndexedDB every operation is a transaction: one or more
  * per row made a sort or a join of a few megabytes take minutes.
  *
+ * A query that does fit stays off the disk altogether (docs, engine/memory, "Automatic spilling to
+ * storage": it spills when it needs more than the cap). What the write path keeps for its next
+ * statement while it is idle does not count against it.
+ *
  * Counted on the OPFS backend's files, so no clock is involved.
  */
 // eslint-disable-next-line no-restricted-imports -- the expected answers need md5, not the engine's.
@@ -69,7 +73,7 @@ const sum = (rows: number): number => (rows * (rows + 1)) / 2;
 const SHAPES: Record<
   Exclude<
     (typeof SPILL_COST_REACH)[number],
-    "settled load" | "right after the load" | "wide rows" | "narrow rows"
+    "settled load" | "right after the load" | "wide rows" | "narrow rows" | "fits in memory"
   >,
   Shape
 > = {
@@ -173,3 +177,28 @@ for (const name of Object.keys(SHAPES) as Array<keyof typeof SHAPES>)
       );
     },
   );
+
+it.each(seedsFor("next-spill-fits", [0x51f0, 0x51f1]))(
+  "a query over a tenth of the cap writes nothing to scratch (seed %i)",
+  async (seed) => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          mib: fc.integer({ min: 48, max: 96 }),
+          repeats: fc.oneof(fc.integer({ min: 3, max: 6 }), fc.integer({ min: 24, max: 64 })),
+          settle: fc.boolean(),
+        }),
+        async ({ mib, repeats, settle }) => {
+          const rows = Math.floor((mib * (1 << 20)) / 10 / (32 * repeats));
+          for (const name of Object.keys(SHAPES) as Array<keyof typeof SHAPES>) {
+            const { written } = await measure(name, rows, repeats, mib, settle);
+            expect(written, name).toBe(0);
+          }
+          reach.beginHistory();
+          reach.reach("fits in memory");
+        },
+      ),
+      { seed, numRuns: 3, endOnFailure: true },
+    );
+  },
+);

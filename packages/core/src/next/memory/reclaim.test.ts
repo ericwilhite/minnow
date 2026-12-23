@@ -246,3 +246,102 @@ it.each(seedsFor("next-fresh-read-admission", [0xc41b, 0xc41c]))(
     reach.assertReached();
   },
 );
+
+/**
+ * Law (governor.ts, `Grant.onIdleRequest`): a growth that would be refused first takes back, at
+ * once, what another holder keeps while it does nothing, after the caches and before any breaker
+ * has to spill; the holder's own growth never asks it, and a closed holder is not asked.
+ */
+it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
+  "takes idle memory back before it refuses a growth (seed %i)",
+  async (seed) => {
+    const reach = createReach("next-memory-idle", [
+      "grown from idle",
+      "refused",
+      "no idle needed",
+      "from more than one holder",
+      "cache before idle",
+      "own growth",
+    ]);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.record({
+            idle: fc.integer({ min: 0, max: 3 * MiB }),
+            busy: fc.integer({ min: 0, max: MiB }),
+          }),
+          { minLength: 1, maxLength: 3 },
+        ),
+        fc.integer({ min: 0, max: MiB }),
+        fc.integer({ min: 1, max: 16 * MiB }),
+        async (holders, cached, wanted) => {
+          reach.beginHistory();
+          const gov = new Governor(16 * MiB);
+          const usable = gov.capBytes - gov.reserveBytes;
+          let evictable = cached;
+          const cache = gov.registerCache({
+            get evictableBytes() {
+              return evictable;
+            },
+            evict() {
+              const bytes = evictable;
+              evictable = 0;
+              cache.release(bytes);
+              return bytes;
+            },
+          });
+          const asked: number[] = [];
+          const grants = [];
+          for (const [at, { idle, busy }] of holders.entries()) {
+            const grant = await gov.admit({
+              label: `writer${String(at)}`,
+              minimumBytes: idle + busy,
+              spillable: true,
+            });
+            expect(grant.allocate(busy)).toBe(true);
+            grant.onIdleRequest?.(() => {
+              expect(evictable, "the caches go first").toBe(0);
+              if (cached > 0) reach.reach("cache before idle");
+              asked.push(at);
+              grant.release(grant.held - grant.allocated);
+            });
+            grants.push(grant);
+          }
+          if (cached > 0 && !cache.charge(cached)) evictable = 0;
+          const charged = evictable;
+          const reader = await gov.admit({ label: "sort", minimumBytes: 0, spillable: true });
+          const held = holders.reduce((sum, { idle, busy }) => sum + idle + busy, 0);
+          const busy = holders.reduce((sum, holder) => sum + holder.busy, 0);
+          const grown = reader.tryGrow(wanted);
+          expect(grown).toBe(wanted + busy <= usable);
+          if (wanted + held + charged <= usable) {
+            expect(asked).toEqual([]);
+            expect(gov.usedBytes).toBe(held + charged + wanted);
+            reach.reach("no idle needed");
+          } else if (wanted + held > usable) {
+            expect(asked[0]).toBe(0);
+            reach.reach(grown ? "grown from idle" : "refused");
+            if (asked.length > 1) reach.reach("from more than one holder");
+          }
+          for (const [at, grant] of grants.entries())
+            expect(grant.allocated, "memory in use stays").toBe(holders[at]?.busy);
+          // Its own growth does not take back what it holds.
+          const [first] = grants;
+          asked.length = 0;
+          first?.tryGrow(16 * MiB);
+          expect(asked).not.toContain(0);
+          reach.reach("own growth");
+          for (const grant of grants) grant.close();
+          asked.length = 0;
+          reader.tryGrow(16 * MiB);
+          expect(asked, "a closed holder is not asked").toEqual([]);
+          reader.close();
+          if (evictable > 0) cache.release(evictable);
+          expect(gov.usedBytes).toBe(0);
+        },
+      ),
+      { seed, numRuns: 200 },
+    );
+    reach.assertReached();
+  },
+);

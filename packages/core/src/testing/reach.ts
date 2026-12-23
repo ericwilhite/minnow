@@ -7751,6 +7751,7 @@ export const SPILL_COST_REACH = [
   "narrow rows",
   "settled load",
   "right after the load",
+  "fits in memory",
 ] as const;
 
 /** next/testing/expansion-choice.test.ts: both plans of an expanding expression. */

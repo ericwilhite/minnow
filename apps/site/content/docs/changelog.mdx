@@ -198,7 +198,9 @@ for the semver and stored-format compatibility policy.
   and window functions over more data than the memory limit now write to storage in large blocks.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
   tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
-  under smaller memory limits than before.
+  under smaller memory limits than before. A query that does fit stays in memory: memory that Minnow
+  sets aside for writes now goes to a query that needs it. Before, a sort of 8 MB under a 64 MiB
+  limit could write to storage each time it ran.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
