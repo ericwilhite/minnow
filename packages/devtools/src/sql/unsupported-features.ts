@@ -126,9 +126,9 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "expression.interval-values",
-    error: "The executor does not support add(interval, interval)",
+    error: "Unsupported function: justify_days",
     notes:
-      "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
+      "justify_days, justify_hours, justify_interval, and make_interval are not supported, and neither are SUM, AVG, MIN, and MAX over intervals: aggregate EXTRACT(EPOCH FROM ...) and multiply by INTERVAL '1 second'.",
   },
   {
     id: "expression.row-constructor-value",
@@ -280,12 +280,6 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     error: "Expected SELECT, found LOCK",
     notes:
       "LOCK TABLE is not supported; a single-session engine has no other session to lock against.",
-  },
-  {
-    id: "type.interval-arithmetic",
-    error: "The executor does not support add(interval, interval)",
-    notes:
-      "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused.",
   },
   {
     id: "window.distinct-aggregate",

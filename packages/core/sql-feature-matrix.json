@@ -1466,14 +1466,13 @@
       "id": "type.interval",
       "status": "supported",
       "example": "SELECT joined + INTERVAL '1 day' AS next_day, joined - TIMESTAMP '2026-01-01' AS since, INTERVAL '1 year 2 months 3 days 04:05:06.5' AS span, CAST(INTERVAL '-3 days 4 hours' AS TEXT) AS said FROM rows",
-      "notes": "Preserves separate month, day, and microsecond fields. A date or datetime accepts + and - INTERVAL, and timestamp - timestamp returns one. An interval is returned, cast, and concatenated as PostgreSQL's text: 1 year 2 mons 3 days 04:05:06.5, -00:00:01, -3 days +04:00:00. INTERVAL input reads that text back, as well as unit spellings such as 2 hours 30 minutes. Arithmetic between intervals is not supported (see type.interval-arithmetic)."
+      "notes": "Preserves separate month, day, and microsecond fields. A date or datetime accepts + and - INTERVAL, and timestamp - timestamp returns one. An interval is returned, cast, and concatenated as PostgreSQL's text: 1 year 2 mons 3 days 04:05:06.5, -00:00:01, -3 days +04:00:00. INTERVAL input reads that text back, as well as unit spellings such as 2 hours 30 minutes. For arithmetic between intervals, see type.interval-arithmetic."
     },
     {
       "id": "type.interval-arithmetic",
-      "status": "unsupported",
-      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total",
-      "error": "The executor does not support add(interval, interval)",
-      "notes": "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates, times, and timestamps, but an interval + interval result is refused."
+      "status": "supported",
+      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total, INTERVAL '1 day' * 2.5 AS scaled, INTERVAL '1 month' / 4 AS part, joined + INTERVAL '1 day' * amount AS due FROM rows WHERE joined IS NOT NULL",
+      "notes": "interval + interval, interval - interval, -interval, interval * number, number * interval, and interval / number, with PostgreSQL's rounding: a fraction of a month becomes days of 30 to the month, and a fraction of a day becomes time. A result outside INTERVAL's range is 22008 and a division by zero 22012."
     },
     {
       "id": "ddl.enum",
@@ -1863,9 +1862,9 @@
     {
       "id": "expression.interval-values",
       "status": "unsupported",
-      "example": "SELECT INTERVAL '1 day' + INTERVAL '2 hours' AS total FROM rows",
-      "error": "The executor does not support add(interval, interval)",
-      "notes": "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, time - time, date ± integer, and a date, time, or timestamp ± an interval are; see expression.timestamp-minus-timestamp."
+      "example": "SELECT justify_days(INTERVAL '35 days') AS span FROM rows",
+      "error": "Unsupported function: justify_days",
+      "notes": "justify_days, justify_hours, justify_interval, and make_interval are not supported, and neither are SUM, AVG, MIN, and MAX over intervals: aggregate EXTRACT(EPOCH FROM ...) and multiply by INTERVAL '1 second'."
     },
     {
       "id": "expression.date-minus-date",

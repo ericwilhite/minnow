@@ -7,6 +7,7 @@ import { expect } from "vitest";
 import { sqlTypeOf } from "../ir/functions.js";
 import type { ParameterValue } from "../exec/executor.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
+import { isInfiniteInterval } from "../temporal-text.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Vector } from "../vector/vector.js";
 import { int64At } from "../vector/int64.js";
@@ -70,6 +71,18 @@ function cell(type: PhysicalType, vector: Vector, row: number): unknown {
       of = ((unix % day) + day) % day,
       date = new Date(Number((unix - of) / 1000n)).toISOString().slice(0, 10);
     return `${date} ${clock(of)}${type.zoned ? "+00" : ""}`;
+  }
+  if (
+    flat.data.layout === "interval" &&
+    isValid(
+      vector.form === "dictionary" ? vector.validity : flat.validity,
+      vector.form === "dictionary" ? row : slot,
+    )
+  ) {
+    // The shared adapter refuses an infinite interval, which PostgreSQL prints.
+    const { months, days, micros } = flat.data;
+    if (isInfiniteInterval(months[slot] ?? 0, days[slot] ?? 0, int64At(micros, slot)))
+      return (months[slot] ?? 0) > 0 ? "infinity" : "-infinity";
   }
   const value = oracleValue(vector, row);
   if (typeof value === "boolean") return value ? "t" : "f";

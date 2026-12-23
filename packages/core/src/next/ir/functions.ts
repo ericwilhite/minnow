@@ -180,7 +180,12 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   jsonb_typeof: sig("jb>t"),
   json_array_length: sig("j>i4"),
   jsonb_array_length: sig("jb>i4"),
-  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv")],
+  add: [
+    ...arithBase,
+    ...sig(
+      "d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|iv,d>ts|iv,ts>ts|iv,tz>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv",
+    ),
+  ],
   sub: [
     ...arithBase,
     ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,iv>tm|tm,tm>iv|iv,iv>iv"),

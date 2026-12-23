@@ -38,6 +38,7 @@ import type { SequenceSession } from "../executor.js";
 import { compileArithmetic, compileNegate, type ArithOp } from "./arith.js";
 import { bindCall } from "./bindings.js";
 import { compileCase, compileCoalesce } from "./case.js";
+import { compileIntervalArithmetic } from "./interval-arithmetic.js";
 import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
@@ -663,6 +664,8 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         throw new TypeError("Temporal subtraction takes two arguments");
       return compileTemporalSubtract(expr.type, left, right, arena);
     }
+    case "intervalArith":
+      return compileIntervalArithmetic(expr.type, expr.fn, args, arena);
     case "timeArith": {
       const [left, right] = args;
       if (left === undefined || right === undefined)

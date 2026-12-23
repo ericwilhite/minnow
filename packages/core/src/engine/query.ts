@@ -15355,7 +15355,7 @@ class Parser {
       // `placed_at + INTERVAL '1 month'`. An interval is not a value any column can hold, so it
       // never becomes an expression of its own: it is read here, where the thing it applies to is
       // already in hand, and folds into the date arithmetic DATE_ADD performs.
-      if ((operator === "+" || operator === "-") && this.#isKeyword("INTERVAL")) {
+      if ((operator === "+" || operator === "-") && this.#intervalStep()) {
         this.#keyword("INTERVAL");
         const text = this.#take("string").text;
         const { months, milliseconds } =
@@ -15381,6 +15381,16 @@ class Parser {
       };
     }
     return left;
+  }
+
+  /**
+   * Whether an INTERVAL constant follows that is the whole operand of `+` or `-`. For next/,
+   * `INTERVAL '1 day' * n` and `INTERVAL '1 day'::interval` are expressions of their own.
+   */
+  #intervalStep(): boolean {
+    if (!this.#isKeyword("INTERVAL")) return false;
+    const after = this.tokens[this.#index + 2]?.text;
+    return !recordDeclaredTypes || after === undefined || !/^(?:[*/%^[]|::)$/u.test(after);
   }
 
   #parameterExpression(): Extract<Expression, { kind: "parameter" }> {

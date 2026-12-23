@@ -15989,6 +15989,26 @@ export const JSON_ROWS_REACH = [
   "left without a match",
 ] as const;
 
+/** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
+export const INTERVAL_ARITHMETIC_REACH = [
+  ...["+", "-", "* double", "* integer", "* numeric", "/ double", "/ integer", "/ numeric"].flatMap(
+    (form) => [`${form} value`, `${form} null`, `${form} 22008`],
+  ),
+  "negate value",
+  "negate null",
+  "negate 22008",
+  "number first value",
+  "number first null",
+  "number first 22008",
+  "/ double 22012",
+  "/ integer 22012",
+  "/ numeric 22012",
+  "date and time value",
+  "date and time null",
+  "infinite",
+  "table",
+] as const;
+
 /**
  * next/testing/array-functions-pglite.test.ts: each function with a value and with NULL,
  * array_position over every element type, and the refusals.

@@ -31,6 +31,7 @@ export type CallKernel =
   | "dateTrunc"
   | "temporalSub"
   | "timeArith"
+  | "intervalArith"
   | "calendarAdd"
   | "intervalExtract"
   | "temporalExtract"
@@ -81,7 +82,7 @@ const ARITH: Binding = { kernel: "arith" };
  * its exact double and answers in double precision. */
 const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
 const TIME: Binding = { kernel: "timeArith" };
-const INTERVAL = refuse("interval arithmetic");
+const INTERVAL: Binding = { kernel: "intervalArith" };
 
 /** Kinds `compare`, `distinctFrom`, `inList` and `nullif` take. */
 export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
@@ -161,6 +162,9 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
+    "interval,date": { kernel: "calendarAdd" },
+    "interval,timestamp": { kernel: "calendarAdd" },
+    "interval,timestamptz": { kernel: "calendarAdd" },
     "time,interval": TIME,
     "interval,time": TIME,
     "interval,interval": INTERVAL,

@@ -114,6 +114,8 @@ for the semver and stored-format compatibility policy.
     `LATERAL`, `LEFT JOIN … ON true`, `WITH ORDINALITY`, and column aliases.
   - Array functions: `array_length`, `cardinality`, `array_position`, `array_lower`, `array_upper`,
     and `array_ndims`.
+  - Interval arithmetic: `INTERVAL '1 day' * n`, `n * INTERVAL '1 day'`, `INTERVAL '1 month' / 4`,
+    `interval + interval`, `interval - interval`, `-interval`, and `INTERVAL '1 day' + placed_at`.
 
 ### Changed
 

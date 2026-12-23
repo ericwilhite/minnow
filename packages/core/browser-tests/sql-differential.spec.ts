@@ -112,8 +112,8 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       // or routing one around execution a visible review change instead of silently weakening CI.
       expect(result.matrix).toEqual({
         entries: 402,
-        supported: 347,
-        compatibleReadsCompared: 245,
+        supported: 348,
+        compatibleReadsCompared: 246,
         compatibleReadAcceptance: 1,
         nonportableReadsAccepted: 17,
         compatibleMutationsCompared: 34,
@@ -124,7 +124,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
         behaviorProbedFeatures: 71,
         behaviorProbeSteps: 166,
         behaviorProbeOracleComparisons: 2,
-        unsupportedRejected: 55,
+        unsupportedRejected: 54,
       });
       expect(result.matrix.supported + result.matrix.unsupportedRejected).toBe(
         result.matrix.entries,
