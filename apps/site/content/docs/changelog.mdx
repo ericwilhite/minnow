@@ -320,6 +320,9 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
+  has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
+  to `db.reindex()`, migrations, and opening a database whose last change was a new index.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
   fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now

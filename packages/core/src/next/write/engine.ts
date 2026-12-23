@@ -58,7 +58,9 @@ import {
   MEMTABLE_ROWS,
   type StagedPart,
 } from "./memtable.js";
-import type { KeyDelta, DeltaVisitor } from "./key-hash.js";
+import { encodeDelta } from "./delta-run.js";
+import { INDEX_BUILD_BYTES, IndexBuild, IndexFill } from "./index-build.js";
+import type { KeyDelta } from "./key-hash.js";
 import { ReplayColumnMappings, type ReplayColumnMapping } from "./replay-columns.js";
 
 /**
@@ -281,6 +283,7 @@ import {
   emptyMemtableBytes,
   deltaKeys,
   deltaGrowth,
+  keyBytes,
   keyBytesBound,
   markTablesPeak,
   memtableTakes,
@@ -326,13 +329,7 @@ import { inflateInto, inflatedLength } from "../page/gzip.js";
 import { decodePointer, partsOf } from "../page/large-value.js";
 import { readIndexedRows, readRowRoots } from "./rows.js";
 import { isBudgetRefusal } from "./memory-read.js";
-import {
-  RunBuilder,
-  RunReader,
-  RUN_ENCODER_MINIMUM,
-  RUN_SPLIT_BYTES,
-  type RunSummary,
-} from "./runs.js";
+import { RunBuilder, RunReader, RUN_ENCODER_MINIMUM, type RunSummary } from "./runs.js";
 import { Sequences, type TxSequenceOverlay } from "./sequences.js";
 import {
   compactFrom,
@@ -343,10 +340,13 @@ import {
   mergeWorkingBytes,
   MergeAbortedError,
   mergeRuns,
+  mergeSortedRuns,
   planMerge,
   runExtent,
   type MergePlan,
   type MergePolicy,
+  sortedMergeWorkingBytes,
+  sortedRunLists,
   sortedRuns,
 } from "./merge.js";
 import {
@@ -603,7 +603,7 @@ function hasDeltaEntries(memtable: Memtable): boolean {
 /** The highest seq of anything in a memtable (rows, delta entries). */
 function maxSeq(memtable: Memtable, rows: number): number {
   // The smallest bound that shows every row, from the marks (at most MAX_LSN: committed rows).
-  let max = Math.min(memtable.seqCovering(rows), MAX_LSN);
+  let max = Math.max(Math.min(memtable.seqCovering(rows), MAX_LSN), memtable.built?.seq ?? 0);
   for (const delta of memtable.deltas.values()) {
     if (delta.entryCount > 0) max = Math.max(max, delta.maxSeq());
   }
@@ -665,7 +665,7 @@ class StatePin implements SpacePin {
 function minSeq(memtable: Memtable): number {
   // The bound that shows its first row, from the marks (a pending seq when it holds only
   // pending rows; Infinity when none is marked).
-  let min = memtable.rowCount > 0 ? memtable.seqCovering(1) : Infinity;
+  let min = memtable.rowCount > 0 ? memtable.seqCovering(1) : (memtable.built?.seq ?? Infinity);
   for (const delta of memtable.deltas.values()) {
     if (delta.entryCount > 0) min = Math.min(min, delta.minSeq());
   }
@@ -2141,6 +2141,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
         });
       }
     }
+    for (const build of this.#builds) {
+      const state = build.seq === lsn ? this.#tables.get(build.tableId) : undefined;
+      if (state !== undefined)
+        await this.#replayStep(0, () => {
+          this.#freezeBuildTail(state);
+        });
+    }
     if (body.request !== null && decisions[body.effects.length] === true)
       this.ledger.record(hexId(body.request.clientId), body.request.sequence, {
         kind: "committed",
@@ -2276,7 +2283,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#releaseTableState(replaced);
   }
 
-  /** Replay of createIndex: entries for every live row, with the creating commit's seq. */
+  /**
+   * Replay of createIndex: entries for every live row, with the creating commit's seq. They fill
+   * the live memtable's delta; an index past a build's memory bound goes to sorted runs, as when
+   * it was created (write/index-build.ts).
+   */
   async #backfill(tableId: number, indexId: number, seq: number): Promise<void> {
     // The index's key delta, and its memtable when one opens; publishing it pins the state. A
     // step charged both (#70 round 7: charged 0, beside a queued admission the new memtable's
@@ -2292,6 +2303,40 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const hold = this.#holdLookup(def);
       if (hold !== undefined) await hold;
     }
+    const fill = this.indexFill(tableId, indexId, seq);
+    try {
+      await this.#backfillRows(tableId, def, index, memtable, fill, seq);
+      if (fill.build === null || this.#catalog.index(indexId)?.invalid === true) return;
+      await this.#spillReplayed(memtable, indexId, fill);
+      const build = fill.build;
+      await this.#replayStep(0, () => {
+        this.installBuild(build);
+      });
+      fill.installed();
+    } finally {
+      await fill.close();
+    }
+  }
+
+  /** Writes the entries `memtable` holds of a replayed build as a piece, and frees their delta. */
+  async #spillReplayed(memtable: Memtable, indexId: number, fill: IndexFill): Promise<void> {
+    const delta = memtable.deltas.get(indexId);
+    if (delta === undefined || delta.entryCount === 0) return;
+    await fill.write(delta);
+    memtable.removeDelta(indexId);
+    await this.#replayStep(KEY_DELTA_INITIAL_BYTES + memtable.deltaObjects, () => {
+      memtable.addDelta(indexId);
+    });
+  }
+
+  async #backfillRows(
+    tableId: number,
+    def: TableDef,
+    index: IndexDef,
+    memtable: Memtable,
+    fill: IndexFill,
+    seq: number,
+  ): Promise<void> {
     const snapshot = this.#internalSnapshot();
     let wrappers = 0;
     try {
@@ -2331,11 +2376,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           if (deletions?.isDeleted(position)) continue;
           ids.push(table.rowId(segment.index * 65_536 + position));
           if (ids.length === MEMORY_CHUNK_ROWS) {
-            await this.#backfillChunk(table, def, index, memtable, step, ids, seq);
+            await this.#backfillChunk(table, def, index, memtable, step, ids, fill, seq);
             ids = [];
           }
         }
-        if (ids.length > 0) await this.#backfillChunk(table, def, index, memtable, step, ids, seq);
+        if (ids.length > 0)
+          await this.#backfillChunk(table, def, index, memtable, step, ids, fill, seq);
         // Done with this group: its root and decoded entry go now, not at the snapshot's release,
         // so the build keeps one group's metadata, not every group's (#70 round 8 review: about
         // 2.9 KB a group, unbounded in the group count).
@@ -2356,6 +2402,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     memtable: Memtable,
     step: StepTable,
     ids: readonly number[],
+    fill: IndexFill,
     seq: number,
   ): Promise<void> {
     await this.#replayRead("root", (budget) => readRowRoots(table, ids, budget));
@@ -2365,7 +2412,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       readIndexedRows(table, ids, budget, keyColumns),
     );
     try {
-      await this.#backfillEntries(def, index, memtable, step, read.vectors, ids, seq);
+      await this.#backfillEntries(def, index, memtable, step, read.vectors, ids, fill, seq);
     } finally {
       // The chunk's key vectors, charged by the read, are garbage once its entries are stored.
       this.#grant.free(read.charged);
@@ -2380,21 +2427,38 @@ export class WritePathImpl implements WritePath, EngineHooks {
     step: StepTable,
     vectors: readonly Vector[],
     ids: readonly number[],
+    fill: IndexFill,
     seq: number,
   ): Promise<void> {
     // The chunk's entries, from the values just read: the index's delta growth, the key batch
     // that encodes them and their leaves. A key an earlier chunk stored adds an entry, not a key
     // (INDEX_BACKFILL_EXISTING_KEY_RECHARGE: a chunk repeating one stored key was charged a key
     // arena's doubling).
-    const plan = { rows: null, from: 0, count: ids.length };
-    const delta = memtable.deltas.get(index.id);
-    const added = deltaKeys(step, vectors, plan, index.columnIds, delta);
-    const bytes =
-      (delta?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0) +
-      replayEntryBytes({ ...step, def: { ...def, indexes: [index] } }, vectors, plan);
-    await this.#replayStep(bytes, () => {
-      this.#putEntries(def, [index], memtable, vectors, 0, ids.length, ids, 0, seq);
-    });
+    for (let from = 0; from < ids.length;) {
+      let plan = { rows: null, from, count: ids.length - from };
+      while (keyBytes(step, vectors, plan, index.columnIds) > fill.stepBytes && plan.count > 1)
+        plan = { rows: null, from, count: plan.count >>> 1 };
+      let delta = memtable.deltas.get(index.id);
+      let added = deltaKeys(step, vectors, plan, index.columnIds, delta);
+      const grown = delta?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0;
+      if (delta !== undefined && delta.entryCount > 0 && delta.bytes + grown > fill.bound) {
+        // The keys pricing found are in the delta that goes.
+        this.#lookup?.forget();
+        await this.#spillReplayed(memtable, index.id, fill);
+        delta = memtable.deltas.get(index.id);
+        added = deltaKeys(step, vectors, plan, index.columnIds, delta);
+      }
+      const bytes =
+        (delta?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0) +
+        replayEntryBytes({ ...step, def: { ...def, indexes: [index] } }, vectors, plan);
+      const to = from + plan.count;
+      await this.#replayStep(bytes, () => {
+        this.#putEntries(def, [index], memtable, vectors, from, to, ids, 0, seq);
+      });
+      from = to;
+      // The open stays responsive, and its host sees it move on (`reportProgress`).
+      if (taskClock.due()) await yieldTask();
+    }
   }
 
   /** What `addIndexDelta` makes: the index's empty key delta, or a whole empty memtable when the
@@ -3589,6 +3653,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const state = this.#tables.get(tableId);
     if (state === undefined) return;
     const memtables = state.view.memtables.filter((memtable) => memtable !== created);
+    let runs = state.view.runs;
+    if (created.built !== null) {
+      // An index build's place: its runs leave the view with it.
+      const kept = new Map(runs);
+      kept.delete(created.built.indexId);
+      runs = kept;
+      this.#releaseBuild(created.built);
+    }
     // The emptied memtable leaves: its memory returns once no older reader can reach it.
     if (memtables.length !== state.view.memtables.length) {
       const held = this.#claimRelease([created]);
@@ -3611,7 +3683,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     )
       frozen.state = "live";
     this.#withRollbackReserve(() => {
-      this.#setView(state, { ...state.view, memtables });
+      this.#setView(state, { ...state.view, runs, memtables });
     });
   }
 
@@ -3820,7 +3892,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       () => {
         const release = () => {
           try {
-            for (const memtable of state.view.memtables) memtable.releaseAll();
+            for (const memtable of state.view.memtables) {
+              memtable.releaseAll();
+              if (memtable.built !== null) void this.#discardBuild(memtable.built);
+            }
             // Its deletion marks, which those readers also read: durable rows', and those of
             // published memtables still a group source.
             state.view.groupDeletes.clear();
@@ -4367,6 +4442,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#mergePolicy.fanIn,
         this.#mergeMode !== "off",
         this.#runsByRef,
+        this.#mergeReaderBytes,
         () => {
           signal?.throwIfAborted();
           this.#signal?.throwIfAborted();
@@ -4880,6 +4956,164 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const result = this.liveMemtable(tableId);
     if (!result.memtable.deltas.has(indexId)) result.memtable.addDelta(indexId);
     return result;
+  }
+
+  // ── Index builds past their memory bound (write/index-build.ts) ────────────────────────────
+
+  /** Builds neither published nor given back yet: close returns what they hold. */
+  readonly #builds = new Set<IndexBuild>();
+
+  /** What an index build keeps in memory: an eighth of the cap, at most `INDEX_BUILD_BYTES`. */
+  get indexBuildBytes(): number {
+    return Math.min(INDEX_BUILD_BYTES, Math.floor(this.#governorCap / 8));
+  }
+
+  /**
+   * What fills an index of `tableId` from its rows (`IndexFill`). `check` throws once the caller's
+   * statement has ended; `wait` is that statement's memory wait (absent in recovery).
+   */
+  indexFill(
+    tableId: number,
+    indexId: number,
+    seq: number,
+    check: () => void = () => undefined,
+    wait?: RowsWait,
+  ): IndexFill {
+    const closing = this.#recovering ? this.#recoverySignal : this.#commitAbort.signal;
+    const signal =
+      closing === undefined
+        ? (wait?.signal ?? new AbortController().signal)
+        : wait?.signal === undefined
+          ? closing
+          : sharedSignal([closing, wait.signal]);
+    const verify = () => {
+      if (this.#recovering) {
+        if (this.#failure !== null) throw this.#failure;
+      } else this.#check();
+      check();
+    };
+    return new IndexFill(
+      this.#grant,
+      this.indexBuildBytes,
+      () => {
+        const build = new IndexBuild(tableId, indexId, seq, {
+          space: this.#space,
+          budget: this.#metadataBudget,
+          policy: this.#mergePolicy,
+          signal,
+          check: verify,
+          step: (work) => this.#trackStaging(this.#buildStep(work, wait)),
+          preflight: (bytes) => {
+            this.#metadataBudget.preflightAllocation(bytes);
+          },
+        });
+        this.#builds.add(build);
+        return build;
+      },
+      (build) => this.#discardBuild(build),
+      this.#recovering ? KEY_DELTA_OBJECT_BYTES : 0,
+    );
+  }
+
+  /** One step of a build: its writer is provisional work, as a flush's is. */
+  async #buildStep<T>(work: () => Promise<T>, wait: RowsWait | undefined): Promise<T> {
+    const attempt = async () => {
+      this.#metadataWriters++;
+      try {
+        return await work();
+      } finally {
+        this.#metadataWriters--;
+        this.#reclaimable();
+      }
+    };
+    // Recovery keeps the state pin its steps prepaid (`#replayStep`) in the metadata headroom.
+    if (this.#recovering) return await this.#metadataRetry(attempt, this.#recoverySignal);
+    return await this.#metadataAsync(attempt, wait?.signal, true, wait?.holdings);
+  }
+
+  /** Gives back a build's memory and extents: no view can read its runs (any more). */
+  #discardBuild(build: IndexBuild): Promise<void> {
+    return this.#trackStaging(
+      build.discard().finally(() => {
+        this.#builds.delete(build);
+      }),
+    );
+  }
+
+  /** `#discardBuild` once no older reader can use the runs, whose open readers go with them. */
+  #releaseBuild(build: IndexBuild): void {
+    const runs = build.runs;
+    this.#holdRelease(
+      () => {
+        this.#dropRunReaders(runs);
+        void this.#discardBuild(build);
+      },
+      () => (this.#builds.has(build) ? build.heldBytes + this.#runReaderBytes(runs) : 0),
+      "resident",
+    );
+  }
+
+  /**
+   * Puts a finished build's runs in its table's view, under every later entry of the index: the
+   * live memtable freezes, and a rowless frozen one after it holds the build's place
+   * (`Memtable.built`). Undone by `undoFreeze`, as a freeze is.
+   */
+  installBuild(build: IndexBuild): { created: Memtable; frozen: Memtable | null } {
+    const state = this.#tables.get(build.tableId);
+    if (state === undefined) throw new RangeError(`Table ${String(build.tableId)} has no state`);
+    const memtables = state.view.memtables;
+    const last = memtables[memtables.length - 1];
+    const def = this.#def(build.tableId);
+    const created = new Memtable(
+      build.tableId,
+      last === undefined ? state.nextRowId : Math.max(state.nextRowId, last.rowIdEnd),
+      def.schemaVersion,
+      def.columns,
+      [],
+      this.#grant,
+      this.#memtableRows,
+      this.#arenaPool,
+    );
+    created.state = "frozen";
+    created.built = build;
+    const frozen = last?.state === "live" ? last : null;
+    if (frozen !== null) {
+      frozen.state = "frozen";
+      frozen.measure();
+    }
+    try {
+      this.#freezing(() => {
+        this.#setView(state, {
+          ...state.view,
+          runs: withBuiltRuns(new Map(state.view.runs), [created]),
+          memtables: [...memtables, created],
+        });
+      });
+    } catch (error) {
+      if (frozen !== null) frozen.state = "live";
+      throw error;
+    }
+    if (frozen !== null && !this.#recovering) this.#scheduleFlush();
+    return { created, frozen };
+  }
+
+  /**
+   * Freezes the committed live memtable after an index build's of the same commit: a commit flushes
+   * whole, so the build's runs could not go to a root before it.
+   */
+  #freezeBuildTail(state: TableState): boolean {
+    const memtables = state.view.memtables;
+    const last = memtables[memtables.length - 1];
+    if (
+      last?.state !== "live" ||
+      last.visibleRows(MAX_LSN) < last.rowCount ||
+      !memtables.some((memtable) => memtable.built !== null && memtable.state !== "published")
+    )
+      return false;
+    last.state = "frozen";
+    last.measure();
+    this.#setView(state, { ...state.view });
+    return true;
   }
 
   /**
@@ -7280,6 +7514,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#setView(state, { ...state.view });
         }
       }
+    for (const build of this.#builds) {
+      const state = build.seq === lsn ? this.#tables.get(build.tableId) : undefined;
+      if (state !== undefined) this.#freezeBuildTail(state);
+    }
     if (tx.catalog !== this.#catalog) {
       this.#catalog = tx.catalog;
       this.#catalogHistory.push({ lsn, catalog: tx.catalog });
@@ -8525,6 +8763,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         for (const memtable of state.view.memtables) memtable.staged?.extents.close();
       for (const memtable of this.#published) memtable.staged?.extents.close();
       await Promise.allSettled(this.#stagingRuns);
+      for (const build of this.#builds) build.settle();
+      this.#builds.clear();
       this.#ftsPending = null;
       this.#changes?.close();
       this.#changes = null;
@@ -8578,6 +8818,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#unbindMetadataCaches();
     for (const cache of this.#metadataCaches) cache.close();
     this.#lists.close();
+    for (const build of this.#builds) build.settle();
+    this.#builds.clear();
     this.#ftsPending = null;
     await this.#ftsMutations?.close();
     this.#ftsMutations = null;
@@ -9249,6 +9491,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#afterDeltaPrepared,
       this.#sinkFailed,
       this.#pinBudget,
+      this.#space,
     );
     this.#flushesWriting += 1;
     let writing = true;
@@ -9598,8 +9841,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
                 : [];
             return [...staged, ...own];
           });
-          runs.set(index.id, [...newestFirst(fresh), ...(state.view.runs.get(index.id) ?? [])]);
+          // An index build this root does not cover yet stays out of it, with its table's
+          // checkpoint below the build; the view keeps its runs (`withBuiltRuns` below).
+          const older =
+            unpublishedBuild(state.view, index.id, set) === null
+              ? (state.view.runs.get(index.id) ?? [])
+              : [];
+          runs.set(index.id, [...newestFirst(fresh), ...older]);
         }
+        for (const { built } of set)
+          if (built !== null && runs.has(built.indexId))
+            for (const written of built.writers) delta.adopt(written);
         let nextRowId = Math.max(state.nextRowId, state.root?.nextRowId ?? 0);
         for (const group of item.newGroups) nextRowId = Math.max(nextRowId, group.lastRowId + 1);
         // Other transactions' staging stays listed; a folded one leaves with its directory.
@@ -9827,15 +10079,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
         for (const [memtable, entry] of item.published) sources.set(entry.group.groupId, memtable);
 
+        // The root names the builds of `set` now; one whose index was dropped goes instead.
+        for (const { built } of set) {
+          if (built === null) continue;
+          if (runs.has(built.indexId)) {
+            built.settle();
+            this.#builds.delete(built);
+          } else this.#releaseBuild(built);
+        }
+        const memtables = current.memtables.filter((memtable) => !set.includes(memtable));
         const nextView: TableView = {
           tableId: state.tableId,
           generation: state.generation,
           groups: item.groups,
-          runs,
+          runs: withBuiltRuns(runs, memtables),
           groupDeletes: current.groupDeletes,
           foldedThrough: through,
           groupSources: sources,
-          memtables: current.memtables.filter((memtable) => !set.includes(memtable)),
+          memtables,
         };
         if (live) this.#putView(state, nextView);
         else state.view = nextView;
@@ -11308,6 +11569,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const def = this.#catalog.table(state.tableId);
       if (def === undefined || state.root === null || state.pendingTruncate !== null) continue;
       for (const index of def.indexes) {
+        if (unpublishedBuild(state.view, index.id) !== null) continue;
         const runs = state.view.runs.get(index.id) ?? [];
         const plan = planMerge(runs, this.#mergePolicy.fanIn);
         if (plan !== null && this.#unmergeable.has(need(runs[plan.from]))) continue;
@@ -11335,6 +11597,42 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     return most;
+  }
+
+  /**
+   * The most resident run metadata (fences, block refs, Bloom filters) one merge opens beyond what
+   * is open already. An index of wide keys has as much of it as a quarter of its size: past this,
+   * a merge reads its inputs in order through their directories (`mergeSortedRuns`) instead.
+   */
+  get #mergeReaderBytes(): number {
+    return Math.max(4 * 1024 * 1024, Math.floor(this.#governorCap / 16));
+  }
+
+  /** The open readers of a merge's inputs, or null when it streams them (`#mergeReaderBytes`). */
+  async #mergeReaders(inputs: readonly RunRef[]): Promise<RunReader[] | null> {
+    let missing = 0;
+    for (const ref of inputs)
+      if (!this.#runsByRef.has(ref)) missing += RunReader.residentBound(ref);
+    if (missing > this.#mergeReaderBytes) return null;
+    const readers: RunReader[] = [];
+    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    return readers;
+  }
+
+  #mergeBytes(inputs: readonly RunRef[], readers: readonly RunReader[] | null): number {
+    return readers === null
+      ? sortedMergeWorkingBytes(sortedRunLists(inputs))
+      : mergeWorkingBytes(inputs);
+  }
+
+  #mergeInputs(
+    inputs: readonly RunRef[],
+    readers: readonly RunReader[] | null,
+    merge: Omit<Parameters<typeof mergeRuns>[0], "readers">,
+  ): ReturnType<typeof mergeRuns> {
+    return readers === null
+      ? mergeSortedRuns({ ...merge, runs: sortedRunLists(inputs) })
+      : mergeRuns({ ...merge, readers });
   }
 
   async #merge(
@@ -11380,11 +11678,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     await this.#prepareMinimum();
     // Opening run metadata may need admission. Do it before the private merge
     // grant and provisional writer exist; its retry cannot retain either one.
-    const readers: RunReader[] = [];
-    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    const readers = await this.#mergeReaders(inputs);
     const grant = await this.#credits.acquireMerge(
       `merge t${String(state.tableId)} i${String(indexId)}`,
-      mergeWorkingBytes(inputs) + (this.#mergeCreditBytes?.() ?? 0),
+      this.#mergeBytes(inputs, readers) + (this.#mergeCreditBytes?.() ?? 0),
     );
     let writer: ExtentWriter;
     try {
@@ -11412,12 +11709,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
     this.#merging = true;
     try {
-      output = await mergeRuns({
+      output = await this.#mergeInputs(inputs, readers, {
         space: this.#space,
         writer,
         grant,
         outputBudget: this.#metadataBudget,
-        readers,
         level: plan.level + 1,
         bottom: plan.bottom,
         policy:
@@ -12563,15 +12859,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): Promise<boolean> {
     const current = state.view.runs.get(indexId) ?? [];
     if (from < 0 || to > current.length || from >= to) return false;
+    if (unpublishedBuild(state.view, indexId) !== null) return false;
     const inputs = current.slice(from, to);
     // Ensure no background merge still holds the single merge credit before acquiring it.
     await this.#merges;
     await this.#prepareMinimum(undefined, signal, false, undefined, true);
-    const readers: RunReader[] = [];
-    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    const readers = await this.#mergeReaders(inputs);
     const grant = await this.#credits.acquireMerge(
       `compact-merge t${String(state.tableId)} i${String(indexId)}`,
-      mergeWorkingBytes(inputs),
+      this.#mergeBytes(inputs, readers),
       signal,
       true,
     );
@@ -12598,12 +12894,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           for (const r of inputs) if (r.level > maxInputLevel) maxInputLevel = r.level;
           const targetLevel =
             from === 0 && to === current.length ? 1 : Math.min(255, maxInputLevel + 1);
-          output = await mergeRuns({
+          output = await this.#mergeInputs(inputs, readers, {
             space: this.#space,
             writer,
             grant,
             outputBudget: this.#metadataBudget,
-            readers,
             level: targetLevel,
             bottom,
             policy: this.#mergePolicy,
@@ -13336,6 +13631,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       state.metadataBytes +
       this.#runReaderBytes([...state.view.runs.values()].flat()) +
       this.#memtableReleaseBytes(state.view.memtables) +
+      state.view.memtables.reduce(
+        (sum, { built }) => sum + (built !== null && this.#builds.has(built) ? built.heldBytes : 0),
+        0,
+      ) +
       state.view.groupDeletes.bytes +
       [...state.view.groupSources.values()].reduce(
         (sum, source) => sum + source.deletions.unclaimedBytes(),
@@ -14262,6 +14561,31 @@ interface FlushBatchEntry {
 const FLUSH_BATCH_MAX_TABLES = 64;
 const FLUSH_BATCH_MAX_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The build of `indexId` whose runs are in the table's view but in no root yet, unless its memtable
+ * is in `flushing`: a root another publication makes must leave those runs out.
+ */
+function unpublishedBuild(
+  view: TableView,
+  indexId: number,
+  flushing: readonly Memtable[] = [],
+): IndexBuild | null {
+  for (const memtable of view.memtables)
+    if (memtable.built?.indexId === indexId && !flushing.includes(memtable)) return memtable.built;
+  return null;
+}
+
+/** `runs` with those of every unpublished build among `memtables`: what the table's readers use. */
+function withBuiltRuns(
+  runs: Map<number, readonly RunRef[]>,
+  memtables: readonly Memtable[],
+): Map<number, readonly RunRef[]> {
+  for (const { built } of memtables)
+    if (built !== null)
+      runs.set(built.indexId, [...(runs.get(built.indexId) ?? []), ...built.runs]);
+  return runs;
+}
+
 function memtableSetBytes(set: readonly Memtable[]): number {
   let bytes = 0;
   for (const memtable of set) bytes += memtable.bytes;
@@ -14282,7 +14606,10 @@ function quietTable(state: TableState): boolean {
     state.view.memtables.some(
       (memtable) =>
         memtable.state !== "published" &&
-        (memtable.rowCount > 0 || hasDeltaEntries(memtable) || memtable.deletions.size > 0),
+        (memtable.rowCount > 0 ||
+          memtable.built !== null ||
+          hasDeltaEntries(memtable) ||
+          memtable.deletions.size > 0),
     ) ||
     [...state.view.groupDeletes.byGroup.values()].some((positions) =>
       [...positions.values()].some((seq) => seq > state.view.foldedThrough),
@@ -14300,46 +14627,6 @@ function newestFirst(runs: readonly RunRef[]): RunRef[] {
     if (run.continues === true && groups.length > 0) need(groups[groups.length - 1]).push(run);
     else groups.push([run]);
   return groups.reverse().flat();
-}
-
-/**
- * Streams a retained delta into bounded, charged output batches: one run, or several in key
- * order when its block index or fences would pass the blob cap (wide keys: the fences hold each
- * block's first key), each after the first continuing it (`RunRef.continues`). Empty when the
- * delta holds no entry within `bound` and `keep`.
- */
-async function encodeDelta(
-  delta: KeyDelta,
-  bound: number,
-  keep: ((rowId: number, tombstone: boolean) => boolean) | null,
-  check: () => void,
-  workspace: ByteBudget,
-  writer: ExtentWriter,
-  outputs: RunSummary[],
-): Promise<RunRef[]> {
-  const builder = new RunBuilder(
-    false,
-    true,
-    workspace,
-    delta.maxKeyBytes > 2048 ? 2 : 1,
-    RUN_SPLIT_BYTES,
-  );
-  const sink = new RunSink(builder, writer, delta.bytes, outputs);
-  const release = delta.retain();
-  try {
-    const visit: DeltaVisitor = (arena, start, end, rowId, tombstone, hash, bloomHash, single) => {
-      if (single && !tombstone) builder.addUniqueRange(arena, start, end, rowId, hash, bloomHash);
-      else builder.addRange(arena, start, end, rowId, tombstone, hash, bloomHash);
-    };
-    visit.singles = (data, from, to, maximum, predicate) =>
-      builder.addSingleBatch(data, from, to, maximum, predicate);
-    visit.flush = () => sink.drain();
-    await delta.forEachSorted(bound, visit, keep, check, workspace);
-    return await sink.finish();
-  } finally {
-    builder.close();
-    release();
-  }
 }
 
 /**
@@ -14606,6 +14893,42 @@ class DeltaPublication {
     }
   }
 
+  /** Writers of finished index builds this publication's root names beside its own writer's. */
+  readonly #adopted: ExtentWriter[] = [];
+  adopt(writer: ExtentWriter): void {
+    this.#adopted.push(writer);
+  }
+
+  /** What `writer` and the adopted ones wrote: one array while each fits one, else an inventory. */
+  async #additions(writer: ExtentWriter): Promise<CapturedWriterExtents> {
+    const own = await captureWriterExtents(writer, this.budget);
+    if (this.#adopted.length === 0) return own;
+    const parts = [own];
+    const releaseParts = async () => {
+      for (const part of parts.splice(0)) await part.release();
+    };
+    try {
+      for (const adopted of this.#adopted)
+        parts.push(await captureWriterExtents(adopted, this.budget));
+      if (parts.every((part) => part.addedInventory === undefined)) {
+        const added = parts.flatMap((part) => part.added);
+        return { added, release: releaseParts };
+      }
+      const budget = this.budget;
+      const combined = await need(this.space).prepareRetirements(
+        (async function* () {
+          for (const part of parts) yield* capturedWriterReferences(part, budget);
+        })(),
+        { budget },
+      );
+      await releaseParts();
+      return { added: [], addedInventory: combined, release: () => combined.release() };
+    } catch (error) {
+      await releaseParts();
+      throw error;
+    }
+  }
+
   #keeperAdditions: CapturedWriterExtents | undefined;
   #sinkAdditions: CapturedWriterExtents | undefined;
   #retirementInventory: RetirementInventory | undefined;
@@ -14676,6 +14999,8 @@ class DeltaPublication {
     readonly afterPrepared: ((kind: PublicationKind, sequence: number) => void) | null,
     readonly fail: (error: ExtentSinkError) => void,
     readonly budget: ByteBudget,
+    /** Needed by a publication that adopts writers (`adopt`). */
+    readonly space: Space | null = null,
   ) {}
 
   /**
@@ -14748,7 +15073,7 @@ class DeltaPublication {
     this.#attempt = attempt;
     this.#sequence = sequence;
     let prepared: ExtentDeltaResult;
-    const additions = await captureWriterExtents(writer, this.budget);
+    const additions = await this.#additions(writer);
     this.#keeperAdditions = additions;
     try {
       prepared = await this.lists.prepare(attempt, {
@@ -14774,7 +15099,7 @@ class DeltaPublication {
     if (this.sink !== null) {
       // This allocation still belongs to internal preparation. Retry its pressure only
       // after unwinding; the observer has not been entered and must not hear abort.
-      const additions = await captureWriterExtents(writer, this.budget);
+      const additions = await this.#additions(writer);
       this.#sinkAdditions = additions;
       this.#sinkAsked = true;
       let result: ExtentDeltaResult | null;
@@ -14812,7 +15137,7 @@ class DeltaPublication {
   ): Promise<void> {
     if (this.#preparedList === null) throw new TypeError("Publish has no prepared extent list");
     await space.publish(root, {
-      writers: [writer],
+      writers: [writer, ...this.#adopted],
       retired,
       ...(this.#retirementInventory === undefined
         ? {}

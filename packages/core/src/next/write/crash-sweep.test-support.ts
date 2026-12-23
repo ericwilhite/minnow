@@ -41,6 +41,8 @@ export interface Outcome {
    * Two independent atomic groups would also accept both sides, or neither (#88 review).
    */
   readonly replacements?: Array<{ readonly before: number[]; readonly after: number[] }>;
+  /** Indexes whose creation was acknowledged: each is there after any crash. */
+  readonly indexes?: string[];
 }
 
 let probeScratchBusy = false;
@@ -265,6 +267,85 @@ export async function stagedScenario(harness: Harness, outcome: Outcome): Promis
   await harness.close();
 }
 
+/**
+ * Indexes of existing rows, built as many sorted pieces (write/index-build.ts; the caller bounds
+ * one): a build of a savepoint that rolls back, one with writes around it in its transaction, a
+ * crash before its flush (so the open builds it again), and its flush, then more rows.
+ */
+export async function indexBuildScenario(harness: Harness, outcome: Outcome): Promise<void> {
+  let path = await harness.open();
+  let t = 0;
+  await autocommit(path, async (s) => {
+    t =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("t", [column("id", INT, false), column("v", INT)]),
+        })
+      ).id ?? 0;
+  });
+  const insert = async (ids: number[]) => {
+    for (const id of ids) outcome.uncertain.set(id, ["absent", id * 10]);
+    await autocommit(path, (s) =>
+      s.table(t).insert(batch(ints(ids), ints(ids.map((id) => id * 10))), null),
+    );
+    for (const id of ids) {
+      outcome.uncertain.delete(id);
+      outcome.acked.set(id, id * 10);
+    }
+  };
+  for (let k = 0; k < 4; k++) await insert(Array.from({ length: 24 }, (_, j) => k * 24 + j));
+  const v = path.catalog.table(t)?.columns[1]?.id ?? 0;
+  const index = (name: string, unique: boolean) => ({
+    kind: "createIndex" as const,
+    index: { tableId: t, name, columnIds: [v], unique, role: "secondary" as const },
+  });
+  const tx = await path.begin();
+  const savepoint = tx.savepoint();
+  const undone = tx.statement({ rules });
+  await undone.changeCatalog(index("undone", false));
+  await undone.end();
+  tx.rollbackTo(savepoint);
+  // Rows before the build and after it, and a row it indexed deleted: one transaction.
+  const before = Array.from({ length: 6 }, (_, k) => 200 + k);
+  const after = Array.from({ length: 6 }, (_, k) => 300 + k);
+  const s = tx.statement({ rules });
+  await s.table(t).insert(batch(ints(before), ints(before.map((id) => id * 10))), null);
+  await s.end();
+  const b = tx.statement({ rules });
+  await b.changeCatalog(index("v_idx", true));
+  await b.end();
+  const w = tx.statement({ rules });
+  await w.table(t).insert(batch(ints(after), ints(after.map((id) => id * 10))), null);
+  await w.end();
+  const d = tx.statement({ rules });
+  const [located] = await probeIn(d, t, [7]);
+  await d.table(t).delete(batch(locators([located ?? 0], t)), null);
+  await d.end();
+  const added = [...before, ...after];
+  for (const id of added) outcome.uncertain.set(id, ["absent", id * 10]);
+  outcome.uncertain.set(7, [70, "deleted"]);
+  outcome.replacements?.push({ before: [7], after: added });
+  await (
+    await tx.commit(null)
+  ).durable;
+  outcome.indexes?.push("v_idx");
+  for (const id of added) {
+    outcome.uncertain.delete(id);
+    outcome.acked.set(id, id * 10);
+  }
+  outcome.uncertain.delete(7);
+  outcome.acked.set(7, "deleted");
+  // The process dies with the runs in no root: the open builds the index again.
+  path = await harness.crash();
+  await insert([400, 401]);
+  await path.quiesce();
+  path = await harness.reopen();
+  await insert(Array.from({ length: 24 }, (_, k) => 500 + k));
+  await path.quiesce();
+  await harness.close();
+}
+
 /** Locators of `ids` in a statement's view (primary key). */
 async function probeIn(
   statement: { view: import("../access/snapshot.js").Snapshot },
@@ -334,6 +415,11 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
         `one transaction replaced ${String(before.length)} rows with ${String(after.length)}: before or after, never both or neither`,
       ).toBe(true);
   }
+  for (const name of outcome.indexes ?? [])
+    expect(
+      path.catalog.table(t)?.indexes.some((index) => index.name === name),
+      `acknowledged index ${name}`,
+    ).toBe(true);
   // Indexes agree with the rows: every present key is found, and no absent one (a removed
   // generation's entries must not answer), in the primary and the secondary index.
   const def = path.catalog.table(t);
@@ -414,6 +500,7 @@ export async function sweep(
       uncertain: new Map(),
       atomic: [],
       replacements: [],
+      indexes: [],
     };
     try {
       await run(make(disk), outcome);

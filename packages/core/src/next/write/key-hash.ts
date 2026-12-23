@@ -20,7 +20,7 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import { compareBytes } from "../vector/varlen.js";
 import { charged, copyRange, MemtableMemoryError, UNCHARGED, type Charge } from "./bytes.js";
 
-import { keySortBytes, sortKeySlots } from "./key-sort.js";
+import { keySortBytes, keySortScratch, sortKeySlotsInSlices } from "./key-sort.js";
 import { OrderedEntries, type OrderHost } from "./ordered-entries.js";
 
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
@@ -919,11 +919,41 @@ export class KeyDelta implements OrderHost {
    * order straight into 64/64 leaves.
    */
   buildBulkOrder(): void {
+    const work = this.#bulkOrder();
+    while (work.next().done !== true);
+  }
+
+  /** `buildBulkOrder`, giving up the task when it is due: nothing may add entries meanwhile. */
+  async buildBulkOrderInSlices(check: () => void): Promise<void> {
+    const work = this.#bulkOrder();
+    try {
+      while (work.next().done !== true)
+        if (taskClock.due()) {
+          await yieldTask();
+          check();
+        }
+    } finally {
+      work.return(undefined);
+    }
+  }
+
+  /** The first entry's key that another entry holds too, or null (a build's: no tombstones). */
+  repeatedKey(): Uint8Array | null {
+    if (this.entryCount === this.keyCount) return null;
+    for (let entry = 0; entry < this.entryCount; entry++) {
+      const slot = this.keyOf(entry);
+      if (this.nextEntry(this.head(slot)) >= 0) return this.keyBytes(slot);
+    }
+    return null;
+  }
+
+  *#bulkOrder(): Generator<undefined, void, undefined> {
     if (this._ordered !== null || this.entryCount === 0) return;
     this.#reserve(ORDER_OBJECT_BYTES);
     const ordered = new OrderedEntries(this);
     this._ordered = ordered;
-    let scratchBytes = 0;
+    let scratchBytes = 0,
+      complete = false;
     try {
       if (this._ascendingKeys && this.keyCount === this.entryCount) {
         // Strictly ascending unique keys added in ascending rowId order: implicit linear prefix.
@@ -936,6 +966,7 @@ export class KeyDelta implements OrderHost {
         }
         if (orderedRows && ordered.addLinearBatch(0, this.entryCount)) {
           this._ascendingEntryPrefix = this.entryCount;
+          complete = true;
           return;
         }
       }
@@ -949,8 +980,13 @@ export class KeyDelta implements OrderHost {
         const sortBytes = keySortBytes(keyCount);
         this.#reserve(sortBytes);
         scratchBytes += sortBytes;
-        const scratch = sortBytes === 0 ? null : new Float64Array(keyCount);
-        sortKeySlots(keyOrder, scratch, this._arena, this._keyStart, this._keyEnd);
+        yield* sortKeySlotsInSlices(
+          keyOrder,
+          keySortScratch(keyCount),
+          this._arena,
+          this._keyStart,
+          this._keyEnd,
+        );
         this.#free(sortBytes);
         scratchBytes -= sortBytes;
       }
@@ -998,6 +1034,7 @@ export class KeyDelta implements OrderHost {
           if (flushLen === flushBuf.length) {
             ordered.appendSortedBatch(flushBuf, flushLen);
             flushLen = 0;
+            yield;
           }
         } else if (ascendingRev) {
           for (let j = len - 1; j >= 0; j--) {
@@ -1005,6 +1042,7 @@ export class KeyDelta implements OrderHost {
             if (flushLen === flushBuf.length) {
               ordered.appendSortedBatch(flushBuf, flushLen);
               flushLen = 0;
+              yield;
             }
           }
         } else {
@@ -1020,17 +1058,20 @@ export class KeyDelta implements OrderHost {
             if (flushLen === flushBuf.length) {
               ordered.appendSortedBatch(flushBuf, flushLen);
               flushLen = 0;
+              yield;
             }
           }
         }
       }
       if (flushLen > 0) ordered.appendSortedBatch(flushBuf, flushLen);
-    } catch (error) {
-      ordered.release();
-      this._ordered = null;
-      this.#free(ORDER_OBJECT_BYTES);
-      throw error;
+      complete = true;
     } finally {
+      // Refused memory, or given up at a slice point.
+      if (!complete) {
+        ordered.release();
+        this._ordered = null;
+        this.#free(ORDER_OBJECT_BYTES);
+      }
       this.#free(scratchBytes);
     }
   }
@@ -1415,7 +1456,23 @@ export class KeyDelta implements OrderHost {
             for (let k = from; k < Math.min(from + 128, keyCount); k++) order[k] = k;
           }
           KeyDelta.sortedSlots += keyCount;
-          yield* sortIndices(order, order.length, compareSlots, check);
+          // An index build's piece: sorted once, here. The scratch goes before anything is visited.
+          const sortBytes = keySortBytes(keyCount);
+          if (sortBytes === 0) yield* sortIndices(order, order.length, compareSlots, check);
+          else {
+            this.#reserve(sortBytes, workspace);
+            workspaceBytes += sortBytes;
+            const slices = sortKeySlotsInSlices(
+              order,
+              keySortScratch(keyCount),
+              arena,
+              starts,
+              ends,
+            );
+            while (slices.next().done !== true) yield* checkpoint(check);
+            this.#free(sortBytes, workspace);
+            workspaceBytes -= sortBytes;
+          }
         }
         // A key whose entries were all popped keeps its slot, but holds nothing to visit.
         keyCount = order.length;

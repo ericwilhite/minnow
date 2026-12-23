@@ -103,6 +103,7 @@ import {
 } from "./deleted-rows.js";
 import { KEY_DELTA_INITIAL_BYTES, type KeyDelta } from "./key-hash.js";
 import { missingVector } from "./missing-value.js";
+import type { IndexBuild, IndexFill } from "./index-build.js";
 import type { Memtable } from "./memtable.js";
 import { MarkTable } from "./mark-table.js";
 import * as stepCharges from "./step-charge.js";
@@ -221,6 +222,16 @@ export interface EngineHooks {
     tableId: number,
     indexId: number,
   ): { memtable: Memtable; created: boolean; frozen: Memtable | null };
+  /** What an index's entries for the rows a table has go to, within the build's memory bound. */
+  indexFill(
+    tableId: number,
+    indexId: number,
+    seq: number,
+    check?: () => void,
+    wait?: RowsWait,
+  ): IndexFill;
+  /** Puts a finished build's runs in its table's view: `undoFreeze` of the two undoes it. */
+  installBuild(build: IndexBuild): { created: Memtable; frozen: Memtable | null };
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
   /** `rows`: the step's row count, for the rollback pins its freezes may reserve. `step`: the
    * caller's identity for this step, which `stepStored` names. */
@@ -808,6 +819,9 @@ export class TransactionImpl implements WriteTransaction {
           break;
         case "deletes":
           restampRows(entry, lsn);
+          break;
+        case "freeze":
+          if (entry.created.built !== null) entry.created.built.seq = lsn;
           break;
         default:
           break;
@@ -1437,6 +1451,11 @@ export class StatementImpl implements Statement {
     if (this.#state === "ended") throw new TransactionStateError("The statement is ended");
   }
 
+  /** Throws once the statement ended or failed (a build's steps, between their awaits). */
+  checkOpen(): void {
+    this.#checkOpen();
+  }
+
   #checkOpen(): void {
     if (this.#state !== "open") throw new TransactionStateError(`The statement is ${this.#state}`);
   }
@@ -1609,7 +1628,7 @@ export class StatementImpl implements Statement {
             )
               this.tx.hooks.assignRollback?.();
             this.tx.catalog = catalog;
-            const work: Array<MaybePromise<void>> = [];
+            const built: IndexDef[] = [];
             for (const entry of logged) {
               if (entry.op === "createTable")
                 this.tx.hooks.createTableState(entry.table, entry.table.id);
@@ -1677,9 +1696,10 @@ export class StatementImpl implements Statement {
                   if (check.childTableId !== entry.tableId) this.childChecks[kept++] = check;
                 this.childChecks.length = kept;
               }
-              if (entry.op === "createIndex") work.push(this.#backfill(entry.index));
+              if (entry.op === "createIndex") built.push(entry.index);
             }
-            return settle(all(work), () => ({ id }));
+            if (built.length === 0) return { id };
+            return this.#backfills(built).then(() => ({ id }));
           }),
         ),
       );
@@ -1747,65 +1767,52 @@ export class StatementImpl implements Statement {
     this.#checkOpen();
   }
 
-  /** Index entries for every live row of a table that gains an index in this statement. */
-  #backfill(index: IndexDef): MaybePromise<void> {
-    const work = async () => {
-      const def = need(this.tx.catalog.table(index.tableId));
-      const openStep = {};
-      const openBytes = () => {
-        const live = this.tx.hooks.state().tables.get(index.tableId)?.memtables.at(-1);
-        if (live !== undefined && stepCharges.memtableTakes(live, def.schemaVersion, 1))
-          return live.deltas.has(index.id) ? 0 : KEY_DELTA_INITIAL_BYTES + live.deltaObjects;
-        return stepCharges.emptyMemtableBytes({
-          def,
-          memtableRows: this.tx.hooks.memtableRows,
-        });
-      };
-      const admitOpen = this.tx.hooks.admit(0, openBytes, this.memoryWait(), 0, openStep);
-      if (admitOpen instanceof Promise) await admitOpen;
-      let memtable!: Memtable;
-      try {
-        const added = this.guard(() => {
-          this.tx.hooks.reserveRollback?.();
-          const result = this.tx.hooks.addIndexDelta(index.tableId, index.id);
-          memtable = result.memtable;
-          if (result.created) {
-            this.tx.undo.push({
-              kind: "freeze",
-              statement: this.ordinal,
-              tableId: index.tableId,
-              created: result.memtable,
-              frozen: result.frozen,
-            });
-            this.tx.hooks.assignRollback?.();
-          }
-          this.tx.undo.push({
-            kind: "indexDelta",
-            statement: this.ordinal,
-            memtable: result.memtable,
-            indexId: index.id,
-          });
-        });
-        if (added instanceof Promise) await added;
-      } finally {
-        this.tx.hooks.stepStored?.(openStep);
-      }
-      const current = this.current();
-      const table = current.internalTable(index.tableId);
-      const wanted = new Set(index.columnIds);
+  /** One index after another: each may use the whole of a build's working memory. */
+  async #backfills(indexes: readonly IndexDef[]): Promise<void> {
+    for (const index of indexes) await this.#backfill(index);
+  }
+
+  /**
+   * Index entries for every live row of a table that gains an index in this statement. They fill a
+   * key delta of the build's own, which the live memtable takes at the end; an index past the
+   * build's memory bound is written as sorted runs meanwhile (write/index-build.ts), which the
+   * table's view takes instead.
+   */
+  async #backfill(index: IndexDef): Promise<void> {
+    const def = need(this.tx.catalog.table(index.tableId));
+    const fill = this.tx.hooks.indexFill(
+      index.tableId,
+      index.id,
+      this.seq,
+      () => {
+        this.#checkOpen();
+      },
+      this.memoryWait(),
+    );
+    try {
+      const table = this.current().internalTable(index.tableId);
       const writer = new TableWriterImpl(this, def, {});
       await scanProjectedSegments(
         table,
-        wanted,
+        new Set(index.columnIds),
         (read) => this.readWithBudget(read),
+        // Rolled back during the reads: no entries for it (the guard refuses).
         (vectors, rows, rowIds, count) =>
-          // Rolled back during the reads: no entries for it (the guard refuses).
-          this.guard(() => writer.putBackfillKeys(index, vectors, rows, rowIds, memtable, count)),
+          this.guard(() => writer.putBackfillKeys(index, vectors, rows, rowIds, fill, count)),
       );
-      const finalize = this.guard(() => writer.finishBackfill(index, memtable));
-      if (finalize instanceof Promise) await finalize;
-    };
-    return work();
+      await this.guard(() => writer.finishBackfill(index, fill));
+    } finally {
+      await fill.close();
+    }
+  }
+
+  /** Yields the task when it is due, and stops a build whose statement or signal has ended. */
+  async pause(): Promise<void> {
+    this.#combinedSignal()?.throwIfAborted();
+    if (!taskClock.due()) return;
+    await yieldTask();
+    this.#checkOpen();
+    this.#combinedSignal()?.throwIfAborted();
   }
 
   /** Undo already scanned for FTS-keyed entries, and whether one was found: a native root asks
@@ -3272,117 +3279,177 @@ export class TableWriterImpl implements TableWriter {
   }
 
   /**
-   * Bulk-inserts one projected segment chunk for `CREATE INDEX` backfill into a fresh `KeyDelta`,
-   * deferring `OrderedEntries` construction until `finishBackfill()`.
+   * Puts one projected segment chunk's keys into an index build (`IndexFill`), in parts of
+   * its step's bytes; the delta's order is made once, at the end (`finishBackfill`) or as a
+   * piece is written.
    */
   putBackfillKeys(
     index: IndexDef,
     columns: readonly Vector[],
     rows: Uint16Array | null,
     rowIds: readonly number[] | number,
-    memtable: Memtable,
+    fill: IndexFill,
     count: number,
   ): MaybePromise<void> {
-    if (count === 0 || this.statement.catalog.index(index.id)?.invalid === true) return undefined;
-    return this.statement.after(this.#prepareKeyLimits([index], columns, rows, 0, count), () => {
-      if (this.statement.catalog.index(index.id)?.invalid === true) return;
-      const plan: RowPlan = { rows, from: 0, count };
-      const keyBytes = stepCharges.keyBytes(this.#step, columns, plan, index.columnIds);
-      const batchGrowth = stepCharges.keyBatchGrowth(this.#step, plan, keyBytes, [
+    if (count === 0 || this.#invalidated(index)) return undefined;
+    return this.statement.after(this.#prepareKeyLimits([index], columns, rows, 0, count), () =>
+      this.#fillKeys(index, columns, rows, rowIds, fill, count),
+    );
+  }
+
+  #invalidated(index: IndexDef): boolean {
+    return this.statement.catalog.index(index.id)?.invalid === true;
+  }
+
+  async #fillKeys(
+    index: IndexDef,
+    columns: readonly Vector[],
+    rows: Uint16Array | null,
+    rowIds: readonly number[] | number,
+    fill: IndexFill,
+    count: number,
+  ): Promise<void> {
+    if (this.#invalidated(index)) return;
+    const noNulls = index.columnIds.every((id) => {
+      const vector = columns[this.#columnIndex(id)];
+      return vector?.form === "flat" && vector.validity === null;
+    });
+    for (let from = 0; from < count;) {
+      let plan: RowPlan = { rows, from, count: count - from };
+      let bytes = stepCharges.keyBytes(this.#step, columns, plan, index.columnIds);
+      while (bytes > fill.stepBytes && plan.count > 1) {
+        plan = { rows, from, count: plan.count >>> 1 };
+        bytes = stepCharges.keyBytes(this.#step, columns, plan, index.columnIds);
+      }
+      if (!fill.takes(plan.count, bytes)) await this.#spill(index, fill);
+      const batchGrowth = stepCharges.keyBatchGrowth(this.#step, plan, bytes, [
         { columns, columnIds: index.columnIds },
       ]);
-      const step = {};
-      const admit = this.statement.tx.hooks.admit(
-        0,
+      if (fill.delta === null)
+        await this.#fillStep(
+          () => KEY_DELTA_INITIAL_BYTES + fill.deltaObjects,
+          () => {
+            fill.open();
+          },
+        );
+      const delta = fill.open();
+      await this.#fillStep(
+        () => delta.appendBytes(plan.count, plan.count, bytes) + batchGrowth,
         () => {
-          const d = memtable.deltas.get(index.id);
-          return (d?.appendBytes(count, count, keyBytes) ?? 0) + batchGrowth;
+          for (const { keys, offset, count: part } of this.#encode(
+            index,
+            columns,
+            rows,
+            columns[0]?.length ?? count,
+            from,
+            plan.count,
+          ))
+            delta.addUnorderedBatch(
+              keys.writer.bytes,
+              keys.offsets,
+              part,
+              rowIds,
+              from + offset,
+              this.statement.seq,
+              noNulls
+                ? undefined
+                : (k) => {
+                    const at = from + offset + k;
+                    return this.#hasNullKey(index, columns, rows === null ? at : (rows[at] ?? 0));
+                  },
+            );
         },
-        this.statement.memoryWait(),
-        0,
-        step,
       );
-      return settle(admit, () =>
-        this.#stored(step, () =>
-          this.statement.guard(() => {
-            if (this.statement.catalog.index(index.id)?.invalid === true) return;
-            const delta = memtable.deltas.get(index.id);
-            if (delta === undefined) return;
-            const tx = this.statement.tx;
-            const seq = this.statement.seq;
-            const noNulls = index.columnIds.every((id) => {
-              const vector = columns[this.#columnIndex(id)];
-              return vector?.form === "flat" && vector.validity === null;
-            });
-            const first = delta.entryCount;
-            try {
-              for (const { keys, offset, count: part } of this.#encode(
-                index,
-                columns,
-                rows,
-                columns[0]?.length ?? count,
-                0,
-                count,
-              )) {
-                delta.addUnorderedBatch(
-                  keys.writer.bytes,
-                  keys.offsets,
-                  part,
-                  rowIds,
-                  offset,
-                  seq,
-                  noNulls
-                    ? undefined
-                    : (k) => {
-                        const row = rows === null ? offset + k : (rows[offset + k] ?? 0);
-                        return this.#hasNullKey(index, columns, row);
-                      },
-                );
-              }
-            } finally {
-              const added = delta.entryCount - first;
-              if (added > 0)
-                tx.undo.push({
-                  kind: "delta",
-                  statement: this.statement.ordinal,
-                  delta,
-                  entry: first,
-                  count: added,
-                });
-            }
+      from += plan.count;
+      await this.statement.pause();
+    }
+  }
+
+  /** Runs `work` once `growth` bytes are admitted for it, unless its statement ended meanwhile. */
+  async #fillStep(growth: () => number, work: () => MaybePromise<void>, rows = 0): Promise<void> {
+    const step = {};
+    const admitted = this.statement.tx.hooks.admit(
+      0,
+      growth,
+      this.statement.memoryWait(),
+      rows,
+      step,
+    );
+    if (admitted instanceof Promise) await admitted;
+    await this.#stored(step, () => this.statement.guard(work));
+  }
+
+  /** Writes what the build holds as a piece; a unique key two rows hold ends it at once. */
+  async #spill(index: IndexDef, fill: IndexFill): Promise<void> {
+    if (index.unique) this.#refuseRepeated(index, fill.delta?.repeatedKey() ?? null);
+    await fill.spill();
+    this.statement.checkOpen();
+  }
+
+  #refuseRepeated(index: IndexDef, key: Uint8Array | null): void {
+    if (key === null) return;
+    throw new UniqueViolationError(
+      this.tableId,
+      index.id,
+      key,
+      uniqueViolationNames(this.statement.catalog, this.tableId, index.id),
+    );
+  }
+
+  /** Ends an index build: its entries go to the live memtable, or its runs to the table's view. */
+  async finishBackfill(index: IndexDef, fill: IndexFill): Promise<void> {
+    if (fill.build !== null && !this.#invalidated(index)) return this.#installBuild(index, fill);
+    const { hooks } = this.statement.tx;
+    const delta = this.#invalidated(index) ? null : fill.delta;
+    if (delta !== null && delta.entryCount > 0)
+      await this.#fillStep(
+        () => delta.bulkOrderBytes(),
+        () =>
+          delta.buildBulkOrderInSlices(() => {
+            this.statement.checkOpen();
           }),
-        ),
       );
+    const openBytes = () => {
+      const live = hooks.state().tables.get(this.tableId)?.memtables.at(-1);
+      if (live !== undefined && stepCharges.memtableTakes(live, this.def.schemaVersion, 1))
+        return live.deltas.has(index.id) ? 0 : KEY_DELTA_INITIAL_BYTES + live.deltaObjects;
+      return stepCharges.emptyMemtableBytes({ def: this.def, memtableRows: hooks.memtableRows });
+    };
+    await this.#fillStep(openBytes, () => {
+      const { undo } = this.statement.tx;
+      const statement = this.statement.ordinal;
+      hooks.reserveRollback?.();
+      const { memtable, created, frozen } = hooks.addIndexDelta(this.tableId, index.id);
+      if (created) {
+        undo.push({ kind: "freeze", statement, tableId: this.tableId, created: memtable, frozen });
+        hooks.assignRollback?.();
+      }
+      undo.push({ kind: "indexDelta", statement, memtable, indexId: index.id });
+      if (delta === null || delta.entryCount === 0) return undefined;
+      fill.adopt(memtable, index.id);
+      undo.push({ kind: "delta", statement, delta, entry: 0, count: delta.entryCount });
+      // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
+      return index.unique && delta.entryCount > delta.keyCount
+        ? this.#suspect(index, delta, 0, delta.entryCount)
+        : undefined;
     });
   }
 
-  /** Finalizes `OrderedEntries` and unique-index duplicate checks after `CREATE INDEX` backfill. */
-  finishBackfill(index: IndexDef, memtable: Memtable): MaybePromise<void> {
-    if (this.statement.catalog.index(index.id)?.invalid === true) return undefined;
-    const delta = memtable.deltas.get(index.id);
-    if (delta === undefined || delta.entryCount === 0) return undefined;
-    const step = {};
-    const admit = this.statement.tx.hooks.admit(
-      0,
-      () => delta.bulkOrderBytes(),
-      this.statement.memoryWait(),
-      0,
-      step,
-    );
-    return settle(admit, () =>
-      this.#stored(step, () =>
-        this.statement.guard(() => {
-          if (this.statement.catalog.index(index.id)?.invalid === true) return undefined;
-          const d = memtable.deltas.get(index.id);
-          if (d === undefined || d.entryCount === 0) return undefined;
-          d.buildBulkOrder();
-          // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
-          if (index.unique && d.entryCount > d.keyCount) {
-            return this.#suspect(index, d, 0, d.entryCount);
-          }
-          return undefined;
-        }),
-      ),
+  async #installBuild(index: IndexDef, fill: IndexFill): Promise<void> {
+    await this.#spill(index, fill);
+    const build = need(fill.build);
+    if (index.unique) this.#refuseRepeated(index, await build.repeatedKey());
+    const { tx, ordinal: statement } = this.statement;
+    await this.#fillStep(
+      () => 0,
+      () => {
+        tx.hooks.reserveRollback?.();
+        const { created, frozen } = tx.hooks.installBuild(build);
+        fill.installed();
+        tx.undo.push({ kind: "freeze", statement, tableId: this.tableId, created, frozen });
+        tx.hooks.assignRollback?.();
+      },
+      1,
     );
   }
 

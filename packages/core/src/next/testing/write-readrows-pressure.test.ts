@@ -355,7 +355,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
     const { harness, governor, path, tableId } = await setupFlushedTable();
     const readerHolds: Grant[] = [];
     // eslint-disable-next-line @typescript-eslint/unbound-method -- rebound below with .call(this)
-    const originalAddIndexDelta = path.addIndexDelta;
+    const originalIndexFill = path.indexFill;
     try {
       const def = need(path.catalog.table(tableId));
       const balCol = need(def.columns[1]).id;
@@ -366,8 +366,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
         // Trigger concurrent read pressure right as `#backfill` starts (after `prepareCatalog`
         // finishes its metadata growth) so `#backfill`'s `readRows` itself hits 0 B free on
         // `shared.budget` with all remaining ordinary capacity held by a concurrent reader.
-        path.addIndexDelta = function (this: WritePathImpl, tid: number, iid: number) {
-          const delta = originalAddIndexDelta.call(this, tid, iid);
+        path.indexFill = function (
+          this: WritePathImpl,
+          ...args: Parameters<typeof originalIndexFill>
+        ) {
+          const fill = originalIndexFill.apply(this, args);
           releaseWriterIdle(path, {
             leaveRowBytes: 0,
             releaseAllIdle: true,
@@ -376,7 +379,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
           readerHolds.push(
             ...fillOrdinaryCapacity(governor, "concurrent reader during index backfill"),
           );
-          return delta;
+          return fill;
         };
 
         const work = Promise.resolve(
@@ -411,7 +414,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
       }
       expect(path.failure).toBeNull();
     } finally {
-      path.addIndexDelta = originalAddIndexDelta;
+      path.indexFill = originalIndexFill;
       closeGrants(readerHolds);
       await harness.close();
     }
