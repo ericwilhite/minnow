@@ -1321,6 +1321,7 @@ function decorrelateLateralSources(
       available.add(join.alias);
       continue;
     }
+    refuseSharedCtesOver(derived, available);
     // An ORDER BY over an unselected expression parses as a projection over the ordered block;
     // the correlation, grouping, and ranking live in that inner block, and the projection is
     // widened afterwards so the join can reach the key columns it adds.
@@ -9468,14 +9469,8 @@ function visitSourceOutsideRefs(source: TableSource, ctx: OutsideRefContext): vo
   }
   if (source.cte !== undefined) {
     // Every reference to the CTE names the same query, which no rewrite changes.
-    let found = sharedCteOutsideRefs.get(source.cte);
-    if (found === undefined) {
-      found = [];
-      collectOutsideReferences(source.cte.body, new Set(), [], found);
-      sharedCteOutsideRefs.set(source.cte, found);
-    }
-    for (const ref of found) {
-      if (ctx.counts.has(ref.source?.parts[0] ?? ref.reference.split(".")[0] ?? "")) continue;
+    for (const ref of outsideReferencesOf(source.cte)) {
+      if (ctx.counts.has(outerSourceOf(ref))) continue;
       ctx.refs.push(ref.reference);
       ctx.structured?.push(ref);
     }
@@ -9483,6 +9478,29 @@ function visitSourceOutsideRefs(source: TableSource, ctx: OutsideRefContext): vo
 }
 
 const sharedCteOutsideRefs = new WeakMap<SharedCte, StructuredOuterRef[]>();
+function outsideReferencesOf(cte: SharedCte): readonly StructuredOuterRef[] {
+  let found = sharedCteOutsideRefs.get(cte);
+  if (found === undefined) {
+    found = [];
+    collectOutsideReferences(cte.body, new Set(), [], found);
+    sharedCteOutsideRefs.set(cte, found);
+  }
+  return found;
+}
+const outerSourceOf = (ref: StructuredOuterRef): string =>
+  ref.source?.parts[0] ?? ref.reference.split(".")[0] ?? "";
+
+/** A CTE that is computed once for the statement cannot have other rows for each outer row. */
+function refuseSharedCtesOver(block: CompiledQuery, outer: ReadonlySet<string>): void {
+  for (const { cte } of [block.base, ...block.joins])
+    if (cte !== undefined && outsideReferencesOf(cte).some((ref) => outer.has(outerSourceOf(ref))))
+      throw new TypeError(
+        "A CTE with a volatile function that reads an outer row is not supported",
+      );
+  forEachNestedBlock(block, (nested) => {
+    refuseSharedCtesOver(nested, outer);
+  });
+}
 
 function collectOutsideReferencesWithContext(block: CompiledQuery, ctx: OutsideRefContext): void {
   const { counts, sourceStack, visitExpr } = ctx;

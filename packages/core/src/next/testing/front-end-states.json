@@ -191,6 +191,11 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "A CTE with a volatile function that reads an outer row is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "Correlated outer references in LEFT or FULL JOIN ON of a subquery are not supported",
     "state": "0A000"
   },

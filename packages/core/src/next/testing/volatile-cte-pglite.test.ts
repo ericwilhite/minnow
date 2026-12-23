@@ -379,12 +379,26 @@ it("reads a CTE over a view that calls a volatile function once", async () => {
 
 it("refuses a CTE with a volatile function that reads an outer row, and computes nothing", async () => {
   await everywhere("CREATE SEQUENCE s4");
-  for (const n of ["nextval('s4')+t.id", "nextval('s4')*(t.id-t.id)"])
-    await expect(
-      stores.roomy?.db.execute(
-        `SELECT t.id,l.x FROM t,LATERAL (WITH c AS (SELECT ${n} n) SELECT a.n-b.n x FROM c a,c b) l`,
-      ),
-    ).rejects.toMatchObject({ sqlState: "0A000" });
+  for (const [n, sqlState] of [
+    ["nextval('s4')+t.id", "0A000"],
+    ["nextval('s4')*(t.id-t.id)", "0A000"],
+    // The front end finds no outer column by its bare name in any CTE.
+    ["nextval('s4')+g", "42703"],
+  ] as const)
+    for (const uses of [
+      "SELECT a.n-b.n x FROM c a,c b",
+      "SELECT n x FROM c",
+      "SELECT max(a.n) x FROM c a,c b",
+      "SELECT a.n x FROM c a,c b ORDER BY 1 LIMIT 1",
+      "SELECT q.n x FROM (SELECT a.n FROM c a,c b) q",
+      "SELECT d.m x FROM (WITH d AS (SELECT n+nextval('s4') m FROM c) SELECT e.m FROM d e,d f) d",
+    ])
+      await expect(
+        stores.roomy?.db.execute(
+          `SELECT t.id,l.x FROM t,LATERAL (WITH c AS (SELECT ${n} n) ${uses}) l`,
+        ),
+        `${n} in ${uses}`,
+      ).rejects.toMatchObject({ sqlState });
   expect((await stores.roomy?.db.execute("SELECT nextval('s4')::integer n"))?.rows()).toEqual([
     { n: 1 },
   ]);
