@@ -10246,14 +10246,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * Frozen memtables holding only the open transaction's rows that can be staged now, per table.
-   * The transaction must not have changed the table's catalog entry, a root must be able to carry
-   * the table now (`#flushable`), and every earlier memtable with the transaction's rows must be
-   * staged already, except a first one that also holds committed rows: so the commit's effects
-   * stay in row-id order (rows, then one `publishedRows`, then rows).
+   * The table must already exist in the committed catalog with the same schema version and all
+   * committed indexes still present (newly created indexes in this transaction are allowed), a
+   * root must be able to carry the table now (`#flushable`), and every staged memtable must come
+   * after any catalog change to this table in `tx.undo` so `publishedRows` is never emitted before
+   * a `CREATE INDEX` whose runs it carries (or pulled before a later catalog change). Every earlier
+   * memtable with the transaction's rows after the last table catalog change must be staged
+   * already, except a first one that also holds committed rows, so the commit's effects stay in
+   * row-id order.
    */
   #stageCandidates(): Map<TableState, Memtable[]> | null {
     const tx = this.#holder;
     if (tx === null || this.#recovering || this.#closed) return null;
+    const catalogChanged = tx.catalog.version !== this.#catalog.version;
     let out: Map<TableState, Memtable[]> | null = null;
     for (const state of this.#tables.values()) {
       // A table this transaction truncated keeps its rows resident: a staging root would carry
@@ -10264,19 +10269,50 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (
         committed === undefined ||
         now?.schemaVersion !== committed.schemaVersion ||
-        now.indexes.length !== committed.indexes.length ||
-        now.indexes.some((index, k) => index.id !== committed.indexes[k]?.id)
+        committed.indexes.some((index) => !now.indexes.some((other) => other.id === index.id))
       )
         continue;
+      let beforeCatalog: Set<Memtable> | null = null;
+      if (catalogChanged) {
+        let lastCatalogAt = -1;
+        for (let i = tx.undo.length - 1; i >= 0; i--) {
+          const entry = tx.undo[i];
+          if (
+            entry?.kind === "catalog" &&
+            entry.logged.some((change) => touchesTableCatalog(change, state.tableId))
+          ) {
+            lastCatalogAt = i;
+            break;
+          }
+        }
+        if (lastCatalogAt >= 0) {
+          beforeCatalog = new Set();
+          for (let i = 0; i < lastCatalogAt; i++) {
+            const entry = tx.undo[i];
+            if (entry?.kind === "rows" && entry.memtable.tableId === state.tableId)
+              beforeCatalog.add(entry.memtable);
+          }
+        }
+      }
       let list: Memtable[] | null = null;
       let staged = false;
       for (const memtable of state.view.memtables) {
         if (memtable.staged !== null) {
+          // Already staged before a later catalog change on this table: `publishedRows` will be
+          // emitted before that catalog change, so later memtables cannot join this staging entry.
+          if (beforeCatalog?.has(memtable) === true) {
+            list = null;
+            break;
+          }
           staged = true;
           continue;
         }
         const committedRows = memtable.visibleRows(MAX_LSN);
         if (committedRows === memtable.rowCount) continue;
+        if (beforeCatalog?.has(memtable) === true) {
+          if (!staged) continue;
+          break;
+        }
         if (committedRows > 0 && !staged) continue; // the first memtable, holding committed rows
         if (memtable.state !== "frozen" || committedRows > 0 || !this.#stageable(tx, memtable))
           break;
@@ -10572,14 +10608,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
           this.#check();
           directory = directoryExtents(written.ref, written.pages);
+          const indexIds = new Set<number>(def.indexes.map((index) => index.id));
+          for (const memtable of memtables) {
+            for (const indexId of memtable.deltas.keys()) indexIds.add(indexId);
+            for (const indexId of partOf(memtable).runs.keys()) indexIds.add(indexId);
+          }
+          const sortedIndexIds = [...indexIds].sort((a, b) => a - b);
           entry = {
             transaction: id,
             firstRowId: need(refs[0]).firstRowId,
             rowCount: refs.reduce((sum, ref) => sum + ref.rowCount, 0),
             groups: written.ref,
-            indexRuns: def.indexes.map((index) => ({
-              indexId: index.id,
-              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(index.id) ?? []),
+            indexRuns: sortedIndexIds.map((indexId) => ({
+              indexId,
+              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(indexId) ?? []),
             })),
           };
         }
@@ -15410,6 +15452,23 @@ const REINDEX_EMPTY_RULES: TableRules = {
   check: () => null,
   generate: () => undefined,
 };
+
+function touchesTableCatalog(change: LoggedChange, tableId: number): boolean {
+  switch (change.op) {
+    case "createTable":
+    case "alterTable":
+      return change.table.id === tableId;
+    case "dropTable":
+    case "truncateTable":
+    case "dropIndex":
+    case "invalidateIndex":
+      return change.tableId === tableId;
+    case "createIndex":
+      return change.index.tableId === tableId;
+    default:
+      return false;
+  }
+}
 
 function vectorIsNullAt(vector: Vector, row: number): boolean {
   if (vector.form === "flat")

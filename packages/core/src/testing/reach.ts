@@ -17400,3 +17400,17 @@ export const IDB_SCRATCH_CACHE_REACH = [
   "ioBudget batched dirty writes with zero cache room",
   "dirty entries flushed to make room for read-ahead",
 ] as const;
+
+/** Staging writes after CREATE INDEX in the same transaction (`staged-create-index.test.ts`). */
+export const STAGED_CREATE_INDEX_REACH = [
+  "staged after createIndex",
+  "staged index runs readable in-tx",
+  "committed and folded with new index",
+  "replayed after commit crash with new index",
+  "rolled back staged createIndex",
+  "crashed before commit dropped unclaimed new-index staging",
+  "savepoint rollback truncated staged after createIndex",
+  "savepoint rollback across createIndex dropped staging",
+  "pre-index inserts kept before createIndex while post-index staged",
+  "dropped newly created index after staging",
+] as const;
