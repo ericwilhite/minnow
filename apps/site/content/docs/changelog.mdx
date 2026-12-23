@@ -165,6 +165,9 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Faster `TEXT` to `REAL` casts (`@minnowdb/core`).** Plain decimal text with at most 15 digits
+  and 12 fractional digits now parses directly from UTF-8 bytes without allocating strings, matching
+  `strtof` with no double rounding.
 - **Faster reads on medium-sized JSON documents (`@minnowdb/core`).** `->` and `->>` now read
   documents up to 64 KiB (up from 4 KiB) in one pass, while checking slice deadlines against input
   bytes read as well as output bytes so wide documents with short fields stay cooperative.

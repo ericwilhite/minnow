@@ -319,4 +319,106 @@ describe("1.0 text input casts & timestamp->time vs PGlite", () => {
     },
     120000,
   );
+
+  it.each(seedsFor("real-text-ties-pglite", [0xf321]))(
+    "matches PostgreSQL on REAL casts near float32 ties and scale boundaries (seed %i)",
+    async (seed) => {
+      const fixed: ReadonlyArray<string | null> = [
+        // Tie-adjacent values around float32 midpoints (both fast path s <= 12 and fallback s >= 13)
+        "2.00000525",
+        "2.00000548",
+        "-2.00000525",
+        "-2.00000548",
+        "2.000005364418",
+        "2.000005364419",
+        "2.0000053644180298",
+        "2.0000053644180297",
+        "2.0000053644180299",
+        // Actual double-rounding traps at scale 14 (15 digits) that must stay on strtof fallback
+        "1.00004643201828",
+        "1.00001460313797",
+        "-1.00004643201828",
+        "-1.00001460313797",
+        // Exact integer ties to even in float32 (2^24 + k, 2^25 + 2k)
+        "16777216",
+        "16777217",
+        "16777218",
+        "16777219",
+        "16777220",
+        "16777221",
+        "-16777217",
+        "-16777219",
+        "33554434",
+        "33554436",
+        "33554438",
+        // Exact float32 midpoints & scale boundaries (s = 0, 12, 13, 14)
+        "1.000000059604644775390625",
+        "1.000000178813934326171875",
+        "0.000000000001",
+        "0.0000000000001",
+        "0.00000000000001",
+        "999999999999999",
+        "-999999999999999",
+        "0",
+        "-0",
+        "-0.0",
+        "0.000000000000",
+        null,
+      ];
+      const rows = fixed.map((t, id) => `(${String(id)},${t === null ? "NULL" : `'${t}'`})`);
+      for (const store of [pg, db]) {
+        const run = (sql: string): Promise<unknown> =>
+          store === pg ? pg.query(sql) : db.execute(sql);
+        await run("DELETE FROM raw_text");
+        await run(`INSERT INTO raw_text VALUES ${rows.join(",")}`);
+      }
+      // Project both REAL::text and (REAL::double precision)::text so every float32 bit is checked.
+      await expectSameText(
+        "SELECT id, CAST(CAST(val AS REAL) AS TEXT) r, CAST(CAST(CAST(val AS REAL) AS DOUBLE PRECISION) AS TEXT) f FROM raw_text ORDER BY id",
+      );
+
+      // Randomized values near binary32 midpoints across scales 0..14.
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc
+              .tuple(
+                fc.integer({ min: 0, max: (1 << 23) - 1 }),
+                fc.integer({ min: -10, max: 14 }),
+                fc.integer({ min: 0, max: 14 }),
+                fc.integer({ min: -2, max: 2 }),
+                fc.boolean(),
+              )
+              .map(([offset, exp, scale, nudge, neg]) => {
+                const m = (1 << 23) + offset;
+                const mid = (2 * m + 1) * 2 ** (exp - 24);
+                const scaled = Math.round(mid * 10 ** scale) + nudge;
+                if (!Number.isFinite(scaled) || scaled <= 0 || scaled >= 1e15) return "1.5";
+                const raw = String(scaled).padStart(scale + 1, "0");
+                const dec =
+                  scale === 0
+                    ? raw
+                    : `${raw.slice(0, raw.length - scale)}.${raw.slice(raw.length - scale)}`;
+                return neg ? `-${dec}` : dec;
+              }),
+            { minLength: 10, maxLength: 50 },
+          ),
+          async (texts) => {
+            const batch = texts.map((t, id) => `(${String(id)},'${t}')`).join(",");
+            for (const store of [pg, db]) {
+              const run = (sql: string): Promise<unknown> =>
+                store === pg ? pg.query(sql) : db.execute(sql);
+              await run("DELETE FROM raw_text");
+              await run(`INSERT INTO raw_text VALUES ${batch}`);
+            }
+            await expectSameText(
+              "SELECT id, CAST(CAST(val AS REAL) AS TEXT) r, CAST(CAST(CAST(val AS REAL) AS DOUBLE PRECISION) AS TEXT) f FROM raw_text ORDER BY id",
+            );
+          },
+        ),
+        { seed, numRuns: 40 },
+      );
+    },
+    120000,
+  );
 });
