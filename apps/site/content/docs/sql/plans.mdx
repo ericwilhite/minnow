@@ -28,8 +28,9 @@ What to look for in the plan:
 - **Range & segment skipping:** Filters like `placed_at >= ...` or `total > 500` skip stored column groups whose min/max statistics can't match.
 - **Index scans:** Selective equality, `IN` / `= ANY(...)`, and range predicates use primary or secondary indexes directly.
 - **Pages by index:** `ORDER BY ... LIMIT` reads its rows from the end of an index on the same columns, after any columns held equal by `WHERE`. Other conditions are tested on the way. When they reject most rows, or the page is a large part of the table, Minnow scans the table instead. `min()` and `max()` of an indexed column read one row.
-- **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
-- **Range and nearest-row joins:** Conditions such as `o.placed_at BETWEEN d.start AND d.end`, and subqueries that pick the row just before or after a time, sort one side and search it instead of comparing every pair.
+- **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar / `LATERAL` subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
+- **Range and nearest-row joins:** Conditions such as `o.placed_at BETWEEN d.start AND d.end`, and subqueries (`LATERAL` too) that pick the row just before or after a time, sort one side and search it instead of comparing every pair.
+- **`OR` joins:** `ON a.x = b.x OR a.y = b.y` builds a hash table for each equality and looks both up, so it reads only the rows that can match.
 - **Filter pushdown:** A filter on a subquery's `PARTITION BY` or `GROUP BY` column runs before the grouping, and can use an index there.
 - **Top-N & bounded window fast paths:** `ORDER BY ... LIMIT k` and `ROW_NUMBER() / RANK() / DENSE_RANK() <= k` keep only the top `k` candidates instead of sorting the entire table.
 

@@ -13244,6 +13244,8 @@ export const NATIVE_PREPARATION_SCALING_REACH = [
   "grouping sets",
   "DEFAULT rows",
   "correlated select items",
+  "range LATERAL conditions",
+  "OR join chain",
   "large size",
 ] as const;
 
@@ -16118,6 +16120,7 @@ export const RANGE_JOIN_SQL_REACH = [
   "bounds on two values",
   "equality too",
   "another condition",
+  "a condition that fails beside NULL",
   "computed build side",
   "computed probe side",
   "index built",
@@ -16148,6 +16151,8 @@ export const NEAREST_ROWS_REACH = [
   "row_number by another value first",
   "by group",
   "by the other side's group",
+  "row_number after the shared key",
+  "row_number per joined key",
   "ASC",
   "DESC",
   "another condition",
@@ -16155,6 +16160,8 @@ export const NEAREST_ROWS_REACH = [
   "ends kept per key",
   "ends kept without a key",
   "ends kept on a left join",
+  "ends kept after the shared key",
+  "ends kept per joined key",
   "several rows kept",
   "ties",
 ] as const;
@@ -16182,6 +16189,113 @@ export const RANGE_JOIN_OPERATOR_REACH = [
   "chunked",
   "NULL operand",
   "resumed run",
+] as const;
+
+/**
+ * Either-or joins at the operator (next/exec/join-either.test.ts): an OR of equalities in every
+ * kind against the nested-loop oracle, resident and spilled, looked up before, during and never.
+ */
+export const EITHER_JOIN_OPERATOR_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "keyless",
+  "keyed",
+  "two arms",
+  "three arms",
+  "two equalities in an arm",
+  "another condition in an arm",
+  "grouped before the probe",
+  "grouped during the probe",
+  "spilled",
+  "chunked",
+  "NULL operand",
+  "a pair of several arms",
+  "resumed group",
+] as const;
+
+/**
+ * Either-or joins against PostgreSQL (next/testing/either-join-pglite.test.ts): how the OR is
+ * written, where it stands, and the types its arms compare.
+ */
+export const EITHER_JOIN_SQL_REACH = [
+  "inner",
+  "left",
+  "right",
+  "exists",
+  "not exists",
+  "count per row",
+  "two arms",
+  "three arms",
+  "another condition in an arm",
+  "another condition beside the OR",
+  "equality beside the OR",
+  "computed operand",
+  "one column in two arms",
+  "a condition that can fail",
+  "index built",
+  "a pair of several arms",
+  "no match for a row",
+  "matches",
+  "integer",
+  "bigint past 2^53",
+  "double with NaN and -0",
+  "numeric of several scales",
+  "text",
+  "date",
+  "uuid",
+  "boolean",
+] as const;
+
+/**
+ * LATERAL subqueries correlated by more than equalities, against PostgreSQL
+ * (next/testing/lateral-range-pglite.test.ts): the subquery's shape, the join that holds it, how
+ * it reads the outer row, and the outer rows themselves.
+ */
+export const LATERAL_RANGE_REACH = [
+  "limit",
+  "limit with offset",
+  "group by",
+  "group by with having",
+  "aggregate",
+  "aggregate with having",
+  "distinct",
+  "distinct on",
+  "union",
+  "union all",
+  "limit inside an aggregate",
+  "window function",
+  "joined sources",
+  "value of the outer row",
+  "LEFT JOIN",
+  "CROSS JOIN",
+  "comma",
+  "JOIN with a condition",
+  "LEFT JOIN with a condition",
+  "range",
+  "range and equality",
+  "inequality",
+  "computed bound",
+  "either of two",
+  "outer condition alone",
+  "outer join below",
+  "outer subquery",
+  "computed outer columns",
+  "outer filter",
+  "a second LATERAL reading the first",
+  "a LATERAL aggregate after a comma",
+  "a plain LATERAL after a comma",
+  "an equality LATERAL after a comma",
+  "a LATERAL aggregate reading the first",
+  "the other LATERAL first",
+  "rows",
+  "no inner row for an outer row",
+  "equal outer rows",
+  "equal outer values written differently",
+  "nearest rows only",
 ] as const;
 
 /**

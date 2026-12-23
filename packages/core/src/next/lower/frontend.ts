@@ -19,6 +19,7 @@ import type { NativeStatement } from "./statements.js";
 import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
+import { columnSpellings, type ColumnTypes } from "./column-spelling.js";
 import {
   bindNativePendingSelectShapes,
   childExpressions,
@@ -61,6 +62,7 @@ import type { CompiledQuery, Expression } from "../../plan/model.js";
 export interface FrontEndCatalog {
   readonly columns: ReadonlyMap<string, readonly string[]>;
   readonly columnTypes: ReadonlyMap<string, ReadonlyMap<string, MergedJoinType>>;
+  readonly physicalTypes: ColumnTypes;
   readonly keys: ReadonlyMap<string, readonly string[]>;
   readonly views: ReadonlyMap<string, string>;
 }
@@ -100,18 +102,26 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   if (cached !== undefined) return cached;
   const columns = new Map<string, readonly string[]>();
   const columnTypes = new Map<string, ReadonlyMap<string, MergedJoinType>>();
+  const physicalTypes = new Map<string, ReadonlyMap<string, PhysicalType>>();
+  const setTypes = (
+    name: string,
+    entries: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>,
+  ): void => {
+    const types = new Map<string, MergedJoinType>();
+    for (const column of entries) {
+      const tag = physicalToMergedJoinType(column.type);
+      if (tag !== undefined) types.set(column.name, tag);
+    }
+    columnTypes.set(name, types);
+    physicalTypes.set(name, new Map(entries.map((column) => [column.name, column.type])));
+  };
   const keys = new Map<string, readonly string[]>();
   for (const table of [...catalog.tables, ...viewSources(catalog).tables.values()]) {
     columns.set(
       table.name,
       table.columns.map((column) => column.name),
     );
-    const types = new Map<string, MergedJoinType>();
-    for (const column of table.columns) {
-      const tag = physicalToMergedJoinType(column.type);
-      if (tag !== undefined) types.set(column.name, tag);
-    }
-    columnTypes.set(table.name, types);
+    setTypes(table.name, table.columns);
     const primary = table.indexes.find((index) => index.id === table.primaryKey);
     if (primary !== undefined)
       keys.set(
@@ -126,12 +136,7 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
         view.name,
         view.outputs.map((column) => column.name),
       );
-      const types = new Map<string, MergedJoinType>();
-      for (const column of view.outputs) {
-        const tag = physicalToMergedJoinType(column.type);
-        if (tag !== undefined) types.set(column.name, tag);
-      }
-      columnTypes.set(view.name, types);
+      setTypes(view.name, view.outputs);
     }
   for (const [name, binding] of viewSources(catalog).views) {
     views.set(name, binding.view.bodySql);
@@ -140,14 +145,9 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
       name,
       outs.map((c) => c.name),
     );
-    const types = new Map<string, MergedJoinType>();
-    for (const column of outs) {
-      const tag = physicalToMergedJoinType(column.type);
-      if (tag !== undefined) types.set(column.name, tag);
-    }
-    columnTypes.set(name, types);
+    setTypes(name, outs);
   }
-  cached = { columns, columnTypes, keys, views };
+  cached = { columns, columnTypes, physicalTypes, keys, views };
   facts.set(catalog, cached);
   return cached;
 }
@@ -522,7 +522,6 @@ function prepareTypedQuery(
   const preExpandPlan = plan;
   const hadWildcards = blockHasWildcard(plan);
   if (front.views.size > 0) {
-    assertNoRankedLateralOverViews(plan, front.views, columnsOf);
     plan = expandViewSources(plan, viewBody);
   }
   bindQuotedIdentifiers(plan, columnsOf);
@@ -554,6 +553,7 @@ function prepareTypedQuery(
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,
+      spelling: columnSpellings(front.physicalTypes, typeOf),
       ...nestedOption,
     });
   checkHavingNames(plan, columnsOf);
@@ -747,8 +747,6 @@ function prepareDecorrelatedOrigins(
   visitBlock(root);
 }
 
-const LATERAL_RANKED_PREFIX = `${NUL}lateral ranked `;
-
 function sourceOutputColumns(
   src: CompiledQuery["base"],
   columnsOf: (name: string) => readonly string[] | undefined,
@@ -892,77 +890,6 @@ function assertNoUnnamedParameterizedLateral(
     forEachNestedBlock(block, visitBlock);
   };
   visitBlock(plan);
-}
-
-function assertNoRankedLateralOverViews(
-  plan: CompiledQuery,
-  views: ReadonlyMap<string, string>,
-  columnsOf: (name: string) => readonly string[] | undefined,
-): void {
-  const state = { hasRankedLateral: false, hasView: false };
-  const visitExpr = (expression: Expression): void => {
-    if (expression.kind === "subquery" || expression.kind === "exists") {
-      visitBlock(expression.block);
-      return;
-    }
-    for (const child of childExpressions(expression)) visitExpr(child);
-  };
-  const visitBlock = (block: CompiledQuery): void => {
-    for (const source of [block.base, ...block.joins]) {
-      if (source.table.startsWith(LATERAL_RANKED_PREFIX)) {
-        state.hasRankedLateral = true;
-      }
-      if (
-        source.lateral === true &&
-        source.derived !== undefined &&
-        lateralMayBeCorrelated(source.derived, columnsOf)
-      ) {
-        const inner =
-          transparentProjectionSource(source.derived, { allowMintedRenames: true })?.inner ??
-          source.derived;
-        if (
-          inner.limit !== undefined ||
-          inner.offset !== undefined ||
-          inner.limitParameter !== undefined ||
-          inner.offsetParameter !== undefined
-        ) {
-          state.hasRankedLateral = true;
-        }
-      }
-      if (
-        source.derived === undefined &&
-        source.union === undefined &&
-        source.recursive === undefined &&
-        source.windowed === undefined &&
-        views.has(source.table)
-      ) {
-        state.hasView = true;
-      }
-    }
-    for (const item of block.select) visitExpr(item.expression);
-    for (const predicate of block.predicates) {
-      visitExpr(predicate.left);
-      visitExpr(predicate.right);
-    }
-    for (const join of block.joins) {
-      if (join.on !== undefined) visitExpr(join.on);
-      visitExpr(join.left);
-      visitExpr(join.right);
-    }
-    for (const expr of block.groupBy) visitExpr(expr);
-    for (const predicate of block.having) {
-      visitExpr(predicate.left);
-      visitExpr(predicate.right);
-    }
-    for (const order of block.orderBy) visitExpr(order.expression);
-    forEachNestedBlock(block, visitBlock);
-  };
-  visitBlock(plan);
-  if (state.hasRankedLateral && state.hasView) {
-    throw new TypeError(
-      "Correlated LATERAL queries with LIMIT or OFFSET are not supported over views",
-    );
-  }
 }
 
 /**

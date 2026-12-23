@@ -3835,6 +3835,11 @@ export function isCommaJoinBoundary(join: JoinPlan): boolean {
   return commaJoinBoundaries.has(join);
 }
 
+/** Joins the item to the sources before it: its condition now reads them. */
+export function clearCommaJoinBoundary(join: JoinPlan): void {
+  commaJoinBoundaries.delete(join);
+}
+
 function copyCommaJoinBoundary(source: object, target: object): void {
   if (commaJoinBoundaries.has(source)) commaJoinBoundaries.add(target);
 }
@@ -10065,7 +10070,7 @@ function inferCommonMergedTypes(
   return common !== undefined && hasUntypedNull ? { tag: common.tag } : common;
 }
 
-function inferMergedExpressionType(
+export function inferMergedExpressionType(
   expression: Expression,
   block: CompiledQuery | undefined,
   lookupCols: (tableName: string) => readonly string[] | undefined,
@@ -20352,27 +20357,32 @@ function desugarWindows(
  * boolean expression becomes a single IS TRUE predicate evaluated with three-valued logic.
  */
 export function splitCondition(expression: Expression): Predicate[] {
-  const aliases = scopedAliasesOf(expression);
-  const tag = (predicates: Predicate[]): Predicate[] => {
-    if (aliases !== undefined) {
-      for (const predicate of predicates) markScopedAliases(predicate, aliases);
-    }
-    return predicates;
-  };
+  const predicates: Predicate[] = [];
+  splitConditionInto(expression, predicates);
+  return predicates;
+}
+
+function splitConditionInto(expression: Expression, out: Predicate[]): void {
+  const first = out.length;
   if (expression.kind === "logical" && expression.operator === "and") {
-    return tag([...splitCondition(expression.left), ...splitCondition(expression.right)]);
+    splitConditionInto(expression.left, out);
+    splitConditionInto(expression.right, out);
+  } else if (expression.kind === "condition") {
+    out.push({
+      left: expression.left,
+      operator: expression.operator,
+      right: expression.right,
+      ...(expression.escape === undefined ? {} : { escape: expression.escape }),
+    });
+  } else {
+    out.push({ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } });
   }
-  if (expression.kind === "condition") {
-    return tag([
-      {
-        left: expression.left,
-        operator: expression.operator,
-        right: expression.right,
-        ...(expression.escape === undefined ? {} : { escape: expression.escape }),
-      },
-    ]);
+  const aliases = scopedAliasesOf(expression);
+  if (aliases === undefined) return;
+  for (let index = first; index < out.length; index++) {
+    const predicate = out[index];
+    if (predicate !== undefined) markScopedAliases(predicate, aliases);
   }
-  return tag([{ left: expression, operator: "IS TRUE", right: { kind: "literal", value: null } }]);
 }
 
 /**

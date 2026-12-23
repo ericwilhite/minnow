@@ -62,6 +62,26 @@ GROUP BY s.store_id, s.name
 ORDER BY revenue DESC
 ```
 
+A `LATERAL` subquery can read the row to its left. Use one to take the nearest row for each row, such
+as the customer's order before this one, with as many of its columns as you need:
+
+```sql
+SELECT o.order_id, o.placed_at, prev.order_id AS previous_order, prev.total AS previous_total
+FROM orders o
+LEFT JOIN LATERAL (
+  SELECT p.order_id, p.placed_at, p.total
+  FROM orders p
+  WHERE p.customer_id = o.customer_id AND p.placed_at < o.placed_at
+  ORDER BY p.placed_at DESC, p.order_id
+  LIMIT 1
+) prev ON true
+ORDER BY o.placed_at DESC, o.order_id
+LIMIT 20
+```
+
+The subquery can also group, aggregate, or use `DISTINCT` and `DISTINCT ON`. It cannot call volatile
+functions such as `random()` or `nextval()`.
+
 ## Grouping and aggregates
 
 Standard aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`, `ARRAY_AGG`, `BOOL_AND`, `BOOL_OR`, `VARIANCE`, `STDDEV`), `FILTER (WHERE ...)`, `DISTINCT`, `HAVING`, `ROLLUP`, `CUBE`, and `GROUPING SETS` all work out of the box:

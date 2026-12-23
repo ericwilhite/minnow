@@ -204,6 +204,31 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "WITH RECURSIVE r(n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
     'WITH query "r" has 1 columns available but 2 columns specified',
   ],
+  // The recursive term's shape, and a WITH list of names longer than the query's columns.
+  [
+    "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT x.n + 1 FROM r x, r y WHERE x.n < 3) SELECT * FROM r",
+    'recursive reference to query "r" must not appear more than once',
+  ],
+  [
+    "WITH RECURSIVE r AS (SELECT max(n) AS n FROM r) SELECT * FROM r",
+    'recursive query "r" does not have the form',
+  ],
+  [
+    "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT max(n) + 1 FROM r WHERE n < 3) SELECT * FROM r",
+    "aggregate functions are not allowed in a recursive query's recursive term",
+  ],
+  [
+    "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY 1) SELECT * FROM r",
+    "ORDER BY in a recursive query is not implemented",
+  ],
+  [
+    "WITH w(x, y) AS (SELECT 1) SELECT * FROM w",
+    'WITH query "w" has 1 columns available but 2 columns specified',
+  ],
+  [
+    "SELECT s.n FROM a, LATERAL (SELECT max(a.v) AS n FROM b WHERE b.id < a.id) s",
+    "aggregate functions are not allowed in FROM clause of their own query level",
+  ],
   // Refusals of SQL PostgreSQL runs.
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",

@@ -147,7 +147,8 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
         condition,
         fc.constantFrom("inner", "left", "right", "exists", "not exists", "count per row"),
         fc.constantFrom(["few", "many"], ["many", "few"], ["many", "many"]),
-        async (c, kind, [x = "", y = ""]) => {
+        fc.boolean(),
+        async (c, kind, [x = "", y = ""], guarded) => {
           reach.beginHistory();
           const side = (alias: string, [column, offset]: readonly [string, string]) =>
             offset === "" ? `${alias}.${column}` : `${alias}.${column} ${offset}`;
@@ -159,6 +160,12 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
                 : [`${side("y", c.build)} ${c.cmp} ${side("x", c.probe)}`];
           if (c.key) conjuncts.unshift("x.k = y.k");
           if (c.rest) conjuncts.push("(x.id + y.id) % 3 <> 1");
+          // Fails for the pairs whose bound is NULL, which PostgreSQL has dropped by then: it tests
+          // conditions by their cost, and this one costs the most.
+          if (guarded)
+            conjuncts.push(
+              `100 / CASE WHEN y.${c.build[0]} IS NULL OR x.${c.probe[0]} IS NULL THEN 0 ELSE 1 END + 1 - 1 + 1 - 1 > 0`,
+            );
           const on = conjuncts.join(" AND ");
           const pairs = `count(*) AS n, count(x.id) AS xs, count(y.id) AS ys, min(y.id) AS lo, max(y.id) AS hi, sum(y.id * 7 + x.id) AS total`;
           const sql =
@@ -196,6 +203,7 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
           );
           if (c.key) reach.reach("equality too");
           if (c.rest) reach.reach("another condition");
+          if (guarded) reach.reach("a condition that fails beside NULL");
           if (c.build[1] !== "") reach.reach("computed build side");
           if (c.probe[1] !== "") reach.reach("computed probe side");
           if (kind === "left" && expected.some((row) => row.lo === null))
@@ -241,6 +249,8 @@ it.each(seedsFor("next-nearest-rows", [0x7a21, 0x7a22]))(
       "row_number by another value first",
       "by group",
       "by the other side's group",
+      "row_number after the shared key",
+      "row_number per joined key",
     ] as const;
     await fc.assert(
       fc.asyncProperty(
@@ -260,8 +270,8 @@ it.each(seedsFor("next-nearest-rows", [0x7a21, 0x7a22]))(
           if (c.rest) conjuncts.push("(x.id + y.id) % 3 <> 1");
           const on = conjuncts.join(" AND ");
           const join = `FROM ${x} x ${left ? "LEFT " : ""}JOIN ${y} y ON ${on}`;
-          const ranked = (fn: string, order: string, first = "") =>
-            `SELECT xid, yid, rn FROM (SELECT x.id AS xid, y.id AS yid, ${fn}() OVER (PARTITION BY x.id ORDER BY ${first}${value} ${direction}${order}) AS rn ${join}) q WHERE rn <= ${String(rows)} ORDER BY 1, 3, 2`;
+          const ranked = (fn: string, order: string, first = "", per = "x.id") =>
+            `SELECT xid, yid, rn FROM (SELECT x.id AS xid, y.id AS yid, ${fn}() OVER (PARTITION BY ${per} ORDER BY ${first}${value} ${direction}${order}) AS rn ${join}) q WHERE rn <= ${String(rows)} ORDER BY 1, 3, 2`;
           const sql =
             shape === "scalar"
               ? `SELECT x.id, (SELECT y.id FROM ${y} y WHERE ${on} ORDER BY ${value} ${direction}, y.id LIMIT 1) AS near FROM ${x} x ORDER BY 1`
@@ -275,7 +285,11 @@ it.each(seedsFor("next-nearest-rows", [0x7a21, 0x7a22]))(
                       ? ranked("rank", "")
                       : shape === "row_number by another value first"
                         ? ranked("row_number", ", y.id", "y.id % 3, ")
-                        : ranked("row_number", ", y.id");
+                        : shape === "row_number after the shared key"
+                          ? ranked("row_number", ", y.id", "y.k, ")
+                          : shape === "row_number per joined key"
+                            ? ranked("row_number", ", y.id", "", "y.k, x.id")
+                            : ranked("row_number", ", y.id");
           const ends = { kept: false };
           observeRangeJoins((event, range) => {
             if (event === "exact" && range.nearest !== null) ends.kept = true;
@@ -291,6 +305,9 @@ it.each(seedsFor("next-nearest-rows", [0x7a21, 0x7a22]))(
             reach.reach("ends kept");
             reach.reach(c.key ? "ends kept per key" : "ends kept without a key");
             if (left) reach.reach("ends kept on a left join");
+            if (shape === "row_number after the shared key")
+              reach.reach("ends kept after the shared key");
+            if (shape === "row_number per joined key") reach.reach("ends kept per joined key");
             if (rows > 1 && (shape === "rank" || shape === "row_number"))
               reach.reach("several rows kept");
           }

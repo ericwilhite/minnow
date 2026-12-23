@@ -1,0 +1,154 @@
+/**
+ * Whether the equal values of an outer column are identical, for the LATERAL rewrite
+ * (engine/lateral-probes.ts): it reads each distinct outer value once, and must not show one
+ * row's `1.0` for another's `1.00`.
+ *
+ * Runs before typing, so a column is followed through the FROM clause to the table column or
+ * the expression that makes it.
+ */
+import type { Spelling } from "../../engine/optimizer.js";
+import {
+  inferMergedExpressionType,
+  type MergedJoinColumnTypeLookup,
+  type MergedJoinType,
+} from "../../engine/query.js";
+import type { CompiledQuery, Expression } from "../../plan/model.js";
+import type { PhysicalType } from "../types.js";
+
+/** Column types by table or view name, then by column. */
+export type ColumnTypes = ReadonlyMap<string, ReadonlyMap<string, PhysicalType>>;
+
+const target = (value: string, comparable = true): Spelling => ({
+  target: { kind: "literal", value },
+  comparable,
+});
+const float = (declaredTypeName: "real" | "double precision"): Spelling => ({
+  target: { kind: "literal", value: "number", declaredTypeName },
+  comparable: true,
+});
+const NUMERIC = target("numeric::");
+const FLOAT4 = float("real");
+const FLOAT8 = float("double precision");
+
+const INTEGER_WINDOWS = new Set(["ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT"]);
+
+function ofType(type: PhysicalType): Spelling | undefined {
+  switch (type.kind) {
+    case "decimal":
+      return type.scale === null ? NUMERIC : "one";
+    case "float32":
+      return FLOAT4;
+    case "float64":
+      return FLOAT8;
+    case "interval":
+      return target("interval");
+    case "json":
+      return target(type.binary ? "jsonb" : "json", false);
+    case "array":
+      return ofType(type.element) === "one" ? "one" : undefined;
+    case "locator":
+      return undefined;
+    default:
+      return "one";
+  }
+}
+
+function ofTag(type: MergedJoinType | undefined): Spelling | undefined {
+  switch (type?.tag) {
+    case undefined:
+      return undefined;
+    case "numeric":
+      return NUMERIC;
+    case "float4":
+      return FLOAT4;
+    case "float8":
+      return FLOAT8;
+    default:
+      return "one";
+  }
+}
+
+/** The spelling of set operation members: their columns share one type. */
+function common(members: ReadonlyArray<Spelling | undefined>): Spelling | undefined {
+  let found: Spelling | undefined = "one";
+  for (const member of members) {
+    if (member === undefined) return undefined;
+    if (member === "one") continue;
+    if (found !== "one" && JSON.stringify(found) !== JSON.stringify(member)) return undefined;
+    found = member;
+  }
+  return found;
+}
+
+/** `OptimizeOptions.spelling` over the tables and views of `types`. */
+export function columnSpellings(
+  types: ColumnTypes,
+  mergedTypeOf: MergedJoinColumnTypeLookup,
+): (block: CompiledQuery, column: Expression) => Spelling | undefined {
+  const ofExpression = (block: CompiledQuery, expression: Expression): Spelling | undefined => {
+    switch (expression.kind) {
+      case "column":
+        return ofColumn(block, expression.reference);
+      case "condition":
+      case "logical":
+      case "exists":
+        return "one";
+      case "call":
+        if (expression.name === "CAST" && expression.arguments[1]?.kind === "literal")
+          switch (expression.arguments[1].value) {
+            case "interval":
+              return target("interval");
+            case "json":
+            case "jsonb":
+              return target(expression.arguments[1].value, false);
+            case "boolean":
+            case "uuid":
+            case "time":
+              return "one";
+          }
+    }
+    return ofTag(inferMergedExpressionType(expression, block, () => undefined, mergedTypeOf));
+  };
+  const ofOutput = (block: CompiledQuery, name: string): Spelling | undefined => {
+    const item = block.select.find(({ alias }) => alias === name);
+    if (item !== undefined) return ofExpression(block, item.expression);
+    // `SELECT *` over a single set operation or subquery.
+    return block.select[0]?.expression.kind === "wildcard" && block.joins.length === 0
+      ? ofColumn(block, `${block.base.alias}.${name}`)
+      : undefined;
+  };
+  const ofColumn = (block: CompiledQuery, reference: string): Spelling | undefined => {
+    const dot = reference.indexOf(".");
+    const name = reference.slice(dot + 1);
+    const sources = [block.base, ...block.joins];
+    const source =
+      dot < 0
+        ? sources.length === 1
+          ? block.base
+          : undefined
+        : sources.find(({ alias }) => alias === reference.slice(0, dot));
+    if (source === undefined || source.columnAliases !== undefined) return undefined;
+    if (source.derived !== undefined) return ofOutput(source.derived, name);
+    if (source.union !== undefined) {
+      const [first] = source.union.blocks;
+      const position = first?.select.findIndex(({ alias }) => alias === name) ?? -1;
+      return position < 0
+        ? undefined
+        : common(
+            source.union.blocks.map((member) => {
+              const item = member.select[position];
+              return item === undefined ? undefined : ofExpression(member, item.expression);
+            }),
+          );
+    }
+    if (source.windowed !== undefined) {
+      const window = source.windowed.windows.find(({ alias }) => alias === name);
+      if (window !== undefined) return INTEGER_WINDOWS.has(window.name) ? "one" : undefined;
+      return ofOutput(source.windowed.block, name);
+    }
+    if (source.recursive !== undefined) return ofOutput(source.recursive.base, name);
+    const type = types.get(source.table)?.get(name);
+    return type === undefined ? undefined : ofType(type);
+  };
+  return (block, column) => ofExpression(block, column);
+}

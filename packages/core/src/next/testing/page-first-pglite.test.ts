@@ -213,10 +213,9 @@ function compile(at: number, { kind, key, relation, indexed }: Value): Compiled 
   const t = `t${String(at)}`;
   const table = `${indexed ? "ti" : "t"} AS ${t}`;
   const on =
-    relation === "null-safe" && kind !== "lateral"
+    relation === "null-safe"
       ? `${t}.${column} IS NOT DISTINCT FROM ${outer}`
-      : // A LATERAL aggregate is correlated by equality only (lower/INVENTORY.md).
-        `${t}.${column} ${relation === "<" && kind !== "lateral" ? "<" : "="} ${outer}`;
+      : `${t}.${column} ${relation} ${outer}`;
   const scalar = (sql: string): Compiled => ({ select: `(${sql})`, from: "" });
   switch (kind) {
     case "count":

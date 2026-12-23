@@ -100,6 +100,12 @@ for the semver and stored-format compatibility policy.
   `NUMERIC`, `JSONB`, `BYTEA`, or arrays. Before, all three failed with `0A000`. An index on the join
   column lets a small walk read only the rows it reaches. A recursive query that PostgreSQL refuses now
   fails with the same SQLSTATE (`42P19`, `42804`). See [recursive queries](/docs/sql/select#common-table-expressions-ctes--series).
+- **`LATERAL` with any condition (`@minnowdb/core`).** A `LATERAL` subquery with `ORDER BY`, `LIMIT`,
+  `OFFSET`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON`, or an aggregate may now compare with the
+  outer row in any way, not only with `=`. So an as-of join
+  (`WHERE q.symbol = t.symbol AND q.at <= t.at ORDER BY q.at DESC LIMIT 1`) can return several columns.
+  Before, these failed with `0A000`. `LIMIT` in a `LATERAL` subquery also works over views now. See
+  [joins](/docs/sql/select#joins).
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 
@@ -155,6 +161,7 @@ for the semver and stored-format compatibility policy.
   - The nearest row for each row: the previous reading, the next event, or the price at a time, with
     `max()`, `min()`, or `ORDER BY ... LIMIT 1` in a subquery.
   - Joins on `IS NOT DISTINCT FROM`.
+  - Joins and `EXISTS` on an `OR` of equalities, such as `ON a.email = b.email OR a.phone = b.phone`.
 - **Filters reach the table (`@minnowdb/core`).** A filter on a subquery's `PARTITION BY` or `GROUP BY`
   column, such as `WHERE customer_id = 7` around a `row_number()` query, now reads only those rows, by
   index when there is one. Before, every group was computed first. The same goes for `HAVING` on a
@@ -199,6 +206,8 @@ for the semver and stored-format compatibility policy.
   - `NATURAL JOIN` works over subqueries and CTEs, filters on `EXTRACT(YEAR FROM ...)` select the
     right rows, and quoted names keep their case. Using a table's original name after giving it an
     alias now fails with `42P01`, as in PostgreSQL.
+  - A join condition stops at a part that is `NULL`, as a `WHERE` does. Before,
+    `ON a.x < b.x AND 1 / (a.id - b.id) > 0` could fail with `22012` for a pair whose `x` is `NULL`.
   - A `DELETE` refused by an `ON DELETE RESTRICT` foreign key now always fails with
     `RestrictViolationError` (SQLSTATE `23001`), as in PostgreSQL 18. Before, it reported `23503`
     unless the table had a trigger. `NO ACTION` still reports `23503`.

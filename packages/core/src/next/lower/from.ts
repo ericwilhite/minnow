@@ -93,12 +93,8 @@ import {
 import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
 import { aggregateResult } from "../ir/functions.js";
+import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
-
-/** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
-function byteCollation(collation: string | null | undefined): boolean {
-  return collation == null || ["C", "POSIX", "default", "ucs_basic"].includes(collation);
-}
 
 export const SOURCE_STRIDE = 1 << 16;
 /** The local index of a table source's row locator. */
@@ -3838,7 +3834,9 @@ function orderInner(
       open.push({ conjunct, position, units });
     }
     const expr = conjunct.typed.expr;
-    const equality = expr.op === "compare" && expr.cmp === "=";
+    // `IS NOT DISTINCT FROM` is a hash key as `=` is, and what a rewritten LATERAL joins by.
+    const equality =
+      (expr.op === "compare" && expr.cmp === "=") || (expr.op === "distinctFrom" && expr.negated);
     planned.push({
       units,
       selectivity: equality
@@ -4066,7 +4064,8 @@ function greedyOrder(
       const cost =
         stepCost(rows, at(ready, index).rows, out, keyed, costs) +
         (keyed ? 0 : Number.MAX_SAFE_INTEGER / 4);
-      if (cost < choiceCost) {
+      // The estimate of a long enough cross product is infinite.
+      if (choice === -1 || cost < choiceCost) {
         choice = index;
         choiceCost = cost;
         choiceRows = out;

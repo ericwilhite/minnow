@@ -424,6 +424,12 @@ export type Rel =
        * others and need not (lower/nearest-rows.ts).
        */
       readonly nearest?: { readonly end: "lowest" | "highest"; readonly rows: number };
+      /**
+       * Not on mark joins: `residual` holds an OR of equalities between the sides
+       * (ir/join-either.ts), and nothing in it can fail for a pair that meets none of them. The
+       * executor may look the equalities up and never form those pairs.
+       */
+      readonly either?: true;
       /** Filters this join's build side publishes into scans under `left`. */
       readonly publishes: readonly RuntimeFilter[];
       /**

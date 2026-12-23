@@ -40,6 +40,7 @@ import {
   hasLateralColumnAliases,
   isAggregateCall,
   isAnonymousExpressionItem,
+  clearCommaJoinBoundary,
   isCommaJoinBoundary,
   isResolvedOrderTarget,
   renamedOrderTargetsOf,
@@ -71,6 +72,7 @@ import {
   transparentProjectionSource,
 } from "./query.js";
 import { isMinted, mint, NUL } from "./minted-names.js";
+import { probeLateralSource, type RewrittenLateral } from "./lateral-probes.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
 /**
@@ -95,6 +97,12 @@ export function optimizeNativePlan(
 }
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
+let activeSpelling: OptimizeOptions["spelling"];
+
+/** How the column `reference` of `block`'s sources is spelled (`OptimizeOptions.spelling`). */
+export function columnSpelling(block: CompiledQuery, reference: Expression): Spelling | undefined {
+  return activeSpelling?.(block, reference);
+}
 
 function runOptimizePlan(
   plan: CompiledQuery,
@@ -105,7 +113,9 @@ function runOptimizePlan(
   const aliases = new Set<string>();
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
   const prevTableColumns = activeTableColumns;
+  const prevSpelling = activeSpelling;
   activeTableColumns = options.tableColumns;
+  activeSpelling = options.spelling;
   try {
     optimizeBlock(
       optimized,
@@ -116,6 +126,7 @@ function runOptimizePlan(
     );
   } finally {
     activeTableColumns = prevTableColumns;
+    activeSpelling = prevSpelling;
   }
   optimized.optimized = true;
   return optimized;
@@ -138,7 +149,16 @@ export interface OptimizeOptions {
   readonly nested?: boolean;
   /** Known table column lists when `resolvedNames` is true, for disambiguating unqualified refs. */
   readonly tableColumns?: ReadonlyMap<string, readonly string[]>;
+  /** The spelling of a column of `block`'s sources, or undefined when its type is not known. */
+  readonly spelling?: (block: CompiledQuery, column: Expression) => Spelling | undefined;
 }
+
+/**
+ * Whether equal values of a type are always identical, as integers are and NUMERIC (`1.0`,
+ * `1.00`) and floats (`0`, `-0`) are not. For the latter, the CAST target that restores a value
+ * from its text; `comparable` is false for JSON, which has no equality to group by.
+ */
+export type Spelling = "one" | { readonly target: Expression; readonly comparable: boolean };
 
 /** The correlation alias generator, carrying whether subquery names are resolved. */
 type NextAlias = (() => string) & {
@@ -1057,9 +1077,10 @@ function runJoinScopeAndCorrelation(
     };
     const rewriteLocal = makeRewrite(local, false);
     for (const item of block.select) item.expression = rewriteLocal(item.expression);
+    const hasSubqueries = block.predicates.length > 0 && blockHasSubqueries(block);
     for (const predicate of block.predicates) {
       const { scope: predScope } = predicateScope(allBlockSources, local, predicate);
-      const rewritePred = makeRewrite(predScope, predScope.allKnown && blockHasSubqueries(block));
+      const rewritePred = makeRewrite(predScope, predScope.allKnown && hasSubqueries);
       predicate.left = rewritePred(predicate.left);
       predicate.right = rewritePred(predicate.right);
     }
@@ -1234,15 +1255,20 @@ function optimizeBlock(
   // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
   if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
   const transparentChild = isTopLevel ? transparentProjectionSource(block)?.inner : undefined;
-  forEachNestedBlock(block, (nested) =>
+  // A LATERAL source kept for the pass with resolved names still reads this block's columns.
+  const deferred = new Set(
+    block.joins.filter((join) => join.lateral === true).map((join) => join.derived),
+  );
+  forEachNestedBlock(block, (nested) => {
+    if (deferred.has(nested)) return;
     optimizeBlock(
       nested,
       nextCorrelationAlias,
       rewriteProjections,
       foldConstants,
       isTopLevel && nested === transparentChild,
-    ),
-  );
+    );
+  });
   const optimizeExpressionBlock = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
       if (deferUnresolvedQuotedDotted(expression.block, nextCorrelationAlias)) return;
@@ -1288,8 +1314,9 @@ function optimizeBlock(
  *   `CASE WHEN <key> IS NULL THEN <empty value> ELSE <column> END`: COUNT reads 0, others NULL.
  * - `ORDER BY … LIMIT` becomes a row number partitioned by the keys, filtered to the window.
  *
- * Range correlations (`o.amount > c.threshold`) cannot be grouped or partitioned on, so those
- * shapes keep the plain set-at-a-time join and are refused with grouping or LIMIT.
+ * Without grouping or LIMIT a range correlation (`o.amount > c.threshold`) is a plain join too.
+ * Everything else, a range with grouping or LIMIT for one, needs the outer values inside the
+ * subquery: lateral-probes.ts (next/ only; the 0.x engine refuses it).
  */
 function decorrelateLateralSources(
   block: CompiledQuery,
@@ -1300,8 +1327,16 @@ function decorrelateLateralSources(
     throw new TypeError("LATERAL needs a source to its left");
   }
   const available = new Set([block.base.alias]);
+  const rewritten = new Map<JoinPlan, RewrittenLateral>();
+  const joinsAcrossCommas =
+    declaredTypesActive() &&
+    nextAlias.resolvedNames &&
+    block.joins.some((join) => join.lateral === true);
   let lateralSequence = 0;
-  for (const join of block.joins) {
+  for (const [index, join] of block.joins.entries()) {
+    // The join condition of a rewritten source reads sources before a comma as well. The scopes of
+    // the query's own ON conditions are checked by now.
+    if (joinsAcrossCommas) clearCommaJoinBoundary(join);
     if (join.lateral !== true) {
       available.add(join.alias);
       continue;
@@ -1311,8 +1346,11 @@ function decorrelateLateralSources(
       delete join.lateral;
       throw new TypeError("LATERAL requires a derived query");
     }
-    if (deferUnresolvedQuotedDotted(derived, nextAlias)) {
+    if (declaredTypesActive() && !nextAlias.resolvedNames) {
+      // Names, wildcards and view bodies are not bound yet: any of them may be an outer column, and
+      // a view may call a volatile function. The pass over the bound query rewrites the source.
       available.add(join.alias);
+      bindWildcardsLater(derived);
       continue;
     }
     if (!blockReferencesOutside(derived)) {
@@ -1325,23 +1363,6 @@ function decorrelateLateralSources(
     // widened afterwards so the join can reach the key columns it adds.
     const wrapper = transparentProjectionSource(derived, { allowMintedRenames: true });
     const inner = wrapper?.inner ?? derived;
-    const grouped = inner.groupBy.length > 0;
-    const globalAggregate =
-      !grouped &&
-      inner.select.some((item) => containsAggregateCall(item.expression)) &&
-      inner.having.length === 0;
-    if (globalAggregate && declaredTypesActive() && !nextAlias.resolvedNames) {
-      // Wait for `bindQuotedIdentifiers` and `tableColumns` so unqualified outer references
-      // (such as `"b.v"` or `cnt`) either resolve to `join.alias` or raise 42702 if ambiguous.
-      available.add(join.alias);
-      continue;
-    }
-    delete join.lateral;
-    const keys = extractCorrelation(inner, available, "LATERAL", true);
-    const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
-    const ranked = blockHasRowWindow(inner);
-    const lateralLimitParameter = ranked ? inner.limitParameter : undefined;
-    const lateralOffsetParameter = ranked ? inner.offsetParameter : undefined;
     const cross =
       (join.on?.kind === "condition" &&
         join.on.operator === "=" &&
@@ -1350,6 +1371,37 @@ function decorrelateLateralSources(
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
+    if (declaredTypesActive() && lateralNeedsProbes(inner, available, cross)) {
+      delete join.lateral;
+      const { limitParameter, offsetParameter } = inner;
+      assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
+      const keys = probeLateralSource(block, index, inner, available, rewritten, nextAlias);
+      available.add(join.alias);
+      setLateralConditions(
+        block,
+        join,
+        cross,
+        keys.map((key) => key.condition),
+        lateralBoundValidation(
+          keys.map((key) => key.outer),
+          limitParameter,
+          offsetParameter,
+        ),
+      );
+      continue;
+    }
+    const grouped = inner.groupBy.length > 0;
+    const globalAggregate =
+      !grouped &&
+      inner.select.some((item) => containsAggregateCall(item.expression)) &&
+      inner.having.length === 0;
+    delete join.lateral;
+    rewritten.set(join, { removes: join.kind === "inner" && !globalAggregate, repeats: false });
+    const keys = extractCorrelation(inner, available, "LATERAL", true);
+    const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
+    const ranked = blockHasRowWindow(inner);
+    const lateralLimitParameter = ranked ? inner.limitParameter : undefined;
+    const lateralOffsetParameter = ranked ? inner.offsetParameter : undefined;
     if (globalAggregate && ranked) {
       throw new TypeError(
         "Correlated LATERAL aggregates without GROUP BY cannot use LIMIT or OFFSET",
@@ -1378,39 +1430,7 @@ function decorrelateLateralSources(
         "Correlated LATERAL queries with LIMIT or OFFSET are not supported when an anonymous expression precedes an explicit expression alias",
       );
     }
-    if (
-      declaredTypesActive() &&
-      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined)
-    ) {
-      if (!isTopLevel || !isSafeParameterizedLateralOuter(block, join, cross)) {
-        throw new TypeError(
-          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are supported only for simple top-level single-table queries with CROSS JOIN or ON TRUE",
-        );
-      }
-      if (!isSafeParameterizedLateralBlock(derived, inner)) {
-        throw new TypeError(
-          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
-        );
-      }
-      if (
-        block.select.some(isAnonymousExpressionItem) ||
-        derived.select.some(isAnonymousExpressionItem) ||
-        inner.select.some(isAnonymousExpressionItem)
-      ) {
-        throw new TypeError(
-          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
-        );
-      }
-      if (
-        hasRepeatedOutputAlias(block) ||
-        hasRepeatedOutputAlias(derived) ||
-        hasRepeatedOutputAlias(inner)
-      ) {
-        throw new TypeError(
-          "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",
-        );
-      }
-    }
+    if (ranked) assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
     if (grouped || globalAggregate || ranked || inner.having.length > 0) {
       if (!keys.every((key) => key.operator === "=")) {
         throw new TypeError(
@@ -1489,88 +1509,184 @@ function decorrelateLateralSources(
         replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns);
       }
     }
-    const original = cross
-      ? undefined
-      : (join.on ?? {
-          kind: "condition" as const,
-          operator: "=" as const,
-          left: join.left,
-          right: join.right,
-        });
-    const correlations = keys.map<Expression>((key, index) => ({
-      kind: "condition",
-      operator: reverseComparison(key.operator),
-      left: key.outer,
-      right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
-    }));
-    const hasParameterizedLateralBounds =
-      declaredTypesActive() &&
-      (lateralLimitParameter !== undefined || lateralOffsetParameter !== undefined) &&
-      keys.length > 0;
-    const boundValidationCondition: Expression | undefined = hasParameterizedLateralBounds
-      ? {
-          kind: "condition",
-          operator: "=",
-          left: {
-            kind: "case",
-            branches: [
-              {
-                when: keys
-                  .map<Expression>((key) => ({
-                    kind: "condition",
-                    operator: "IS NULL",
-                    left: clonePlanTree(key.outer),
-                    right: { kind: "literal", value: null },
-                  }))
-                  .reduce((left, right) => ({ kind: "logical", operator: "and", left, right })),
-                then: { kind: "literal", value: 1 },
-              },
-            ],
-            otherwise: { kind: "literal", value: 1 },
-          },
-          right: guardParameterizedScalarBounds(
-            { kind: "literal", value: 1 },
-            lateralLimitParameter,
-            lateralOffsetParameter,
-          ),
-        }
-      : undefined;
-    if (boundValidationCondition !== undefined && join.kind !== "inner") {
-      block.predicates.push({
-        left: boundValidationCondition.left,
-        operator: "=",
-        right: boundValidationCondition.right,
-      });
-    }
-    const conditions = [
-      ...correlations,
-      ...(original === undefined ? [] : [original]),
-      ...(boundValidationCondition !== undefined && join.kind === "inner"
-        ? [boundValidationCondition]
-        : []),
-    ];
-    const first = conditions[0];
-    if (conditions.length === 1 && first?.kind === "condition" && first.operator === "=") {
-      join.left = first.left;
-      join.right = first.right;
-      delete join.on;
-    } else {
-      join.left = { kind: "literal", value: null };
-      join.right = { kind: "literal", value: null };
-      const seed = conditions[0];
-      if (seed === undefined) throw new Error("LATERAL correlation condition is missing");
-      join.on = conditions.slice(1).reduce<Expression>(
-        (combined, condition) => ({
-          kind: "logical",
-          operator: "and",
-          left: combined,
-          right: condition,
-        }),
-        seed,
-      );
-    }
+    setLateralConditions(
+      block,
+      join,
+      cross,
+      keys.map((key, index) => ({
+        kind: "condition",
+        operator: reverseComparison(key.operator),
+        left: key.outer,
+        right: { kind: "column", reference: `${join.alias}.${keyAliases[index] ?? ""}` },
+      })),
+      lateralBoundValidation(
+        keys.map((key) => key.outer),
+        lateralLimitParameter,
+        lateralOffsetParameter,
+      ),
+    );
     available.add(join.alias);
   }
+}
+
+/**
+ * Whether a LATERAL subquery needs the outer values in a source of its own (lateral-probes.ts):
+ * its rows are not the inner rows grouped, numbered or joined by equal keys.
+ */
+function lateralNeedsProbes(
+  inner: CompiledQuery,
+  available: ReadonlySet<string>,
+  cross: boolean,
+): boolean {
+  if (!canExtractCorrelation(inner, available, "LATERAL", true)) return true;
+  const grouped = inner.groupBy.length > 0;
+  const ranked = blockHasRowWindow(inner);
+  const aggregate =
+    !grouped &&
+    (inner.having.length > 0 ||
+      inner.select.some((item) => containsAggregateCall(item.expression)));
+  if (!grouped && !aggregate && !ranked) return false;
+  if (aggregate && (ranked || inner.having.length > 0 || !cross)) return true;
+  return extractCorrelation(clonePlanTree(inner), available, "LATERAL", true).some(
+    (key) => key.operator !== "=",
+  );
+}
+
+/** Leaves every `*` in `block` for `bindNativePendingSelectShapes`, which knows the columns. */
+function bindWildcardsLater(block: CompiledQuery): void {
+  if (
+    block.base.union === undefined &&
+    block.pendingSelectShape === undefined &&
+    block.select.some((item) => item.expression.kind === "wildcard")
+  )
+    block.pendingSelectShape = { distinct: false };
+  forEachNestedBlock(block, bindWildcardsLater);
+}
+
+/** Refuses the parameterized LIMIT and OFFSET whose errors could not be raised as PostgreSQL's. */
+function assertParameterizedLateralBounds(
+  block: CompiledQuery,
+  join: JoinPlan,
+  derived: CompiledQuery,
+  inner: CompiledQuery,
+  cross: boolean,
+  isTopLevel: boolean,
+): void {
+  if (!declaredTypesActive()) return;
+  if (inner.limitParameter === undefined && inner.offsetParameter === undefined) return;
+  if (!isTopLevel || !isSafeParameterizedLateralOuter(block, join, cross)) {
+    throw new TypeError(
+      "Correlated LATERAL queries with parameterized LIMIT or OFFSET are supported only for simple top-level single-table queries with CROSS JOIN or ON TRUE",
+    );
+  }
+  if (!isSafeParameterizedLateralBlock(derived, inner)) {
+    throw new TypeError(
+      "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with complex expressions",
+    );
+  }
+  if (
+    block.select.some(isAnonymousExpressionItem) ||
+    derived.select.some(isAnonymousExpressionItem) ||
+    inner.select.some(isAnonymousExpressionItem)
+  ) {
+    throw new TypeError(
+      "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with unnamed output expressions",
+    );
+  }
+  if (
+    hasRepeatedOutputAlias(block) ||
+    hasRepeatedOutputAlias(derived) ||
+    hasRepeatedOutputAlias(inner)
+  ) {
+    throw new TypeError(
+      "Correlated LATERAL queries with parameterized LIMIT or OFFSET are not supported with duplicate output column names",
+    );
+  }
+}
+
+/** The condition that raises a negative LIMIT or OFFSET parameter once an outer row exists. */
+function lateralBoundValidation(
+  outer: readonly Expression[],
+  limitParameter: number | undefined,
+  offsetParameter: number | undefined,
+): Expression | undefined {
+  if (!declaredTypesActive() || outer.length === 0) return undefined;
+  if (limitParameter === undefined && offsetParameter === undefined) return undefined;
+  return {
+    kind: "condition",
+    operator: "=",
+    left: {
+      kind: "case",
+      branches: [
+        {
+          when: outer
+            .map<Expression>((expression) => ({
+              kind: "condition",
+              operator: "IS NULL",
+              left: clonePlanTree(expression),
+              right: { kind: "literal", value: null },
+            }))
+            .reduce((left, right) => ({ kind: "logical", operator: "and", left, right })),
+          then: { kind: "literal", value: 1 },
+        },
+      ],
+      otherwise: { kind: "literal", value: 1 },
+    },
+    right: guardParameterizedScalarBounds(
+      { kind: "literal", value: 1 },
+      limitParameter,
+      offsetParameter,
+    ),
+  };
+}
+
+/** Joins a rewritten LATERAL source by its correlation, its own ON and its bounds' check. */
+function setLateralConditions(
+  block: CompiledQuery,
+  join: JoinPlan,
+  cross: boolean,
+  correlations: readonly Expression[],
+  boundValidation: Expression | undefined,
+): void {
+  const original = cross
+    ? undefined
+    : (join.on ?? {
+        kind: "condition" as const,
+        operator: "=" as const,
+        left: join.left,
+        right: join.right,
+      });
+  if (boundValidation?.kind === "condition" && join.kind !== "inner") {
+    block.predicates.push({
+      left: boundValidation.left,
+      operator: "=",
+      right: boundValidation.right,
+    });
+  }
+  const conditions = [
+    ...correlations,
+    ...(original === undefined ? [] : [original]),
+    ...(boundValidation !== undefined && join.kind === "inner" ? [boundValidation] : []),
+  ];
+  const first = conditions[0];
+  if (first === undefined) throw new Error("LATERAL correlation condition is missing");
+  if (conditions.length === 1 && first.kind === "condition" && first.operator === "=") {
+    join.left = first.left;
+    join.right = first.right;
+    delete join.on;
+    return;
+  }
+  join.left = { kind: "literal", value: null };
+  join.right = { kind: "literal", value: null };
+  join.on = conditions.slice(1).reduce<Expression>(
+    (combined, condition) => ({
+      kind: "logical",
+      operator: "and",
+      left: combined,
+      right: condition,
+    }),
+    first,
+  );
 }
 
 function hasAnonymousExpressionSteal(block: CompiledQuery): boolean {
@@ -1916,7 +2032,7 @@ function rowWindowBoundPredicates(
   return predicates;
 }
 
-function rankLateralRows(
+export function rankLateralRows(
   inner: CompiledQuery,
   keyAliases: readonly string[],
   sequence: number,
@@ -1980,8 +2096,11 @@ function rankLateralRows(
       })),
     },
   ];
-  const { limit, limitParameter, offset, offsetParameter, limitWithTies, ...rows } = inner;
+  const { limit, limitParameter, offset, offsetParameter, limitWithTies, ...unbounded } = inner;
+  const rows: CompiledQuery = unbounded;
   void limitWithTies;
+  // LIMIT 0 reads no row, so none may fail.
+  if (limit === 0 && declaredTypesActive()) rows.limit = 0;
   rows.orderBy = [];
   const rankedAlias = mint("lateral ranked", sequence);
   const rowNumber: Expression = {
@@ -2888,8 +3007,8 @@ interface CorrelationKey {
 }
 
 const comparisonOperators = new Set(["=", "!=", "<>", ">", ">=", "<", "<="]);
-const correlationKeyAlias = (index: number): string => mint("correlation key", index);
-const correlationProbeAlias = (index: number): string => mint("correlation probe", index);
+export const correlationKeyAlias = (index: number): string => mint("correlation key", index);
+export const correlationProbeAlias = (index: number): string => mint("correlation probe", index);
 /** `alias.<key i>` for each entry: the correlation-key columns a derived block selects. */
 const correlationKeyColumns = (alias: string, entries: readonly unknown[]): Expression[] =>
   entries.map((_, index): Expression => ({
@@ -2952,7 +3071,7 @@ function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
   return someChildExpression(expression, expressionHasVolatileOrSequenceCall);
 }
 
-function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
+export function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
   const state = { found: false };
   const visitExpr = (expression: Expression): void => {
     if (!state.found && expressionHasVolatileOrSequenceCall(expression)) state.found = true;
@@ -3627,6 +3746,7 @@ function rewriteCorrelatedExpression(
     return expression;
   }
   if (expression.kind === "case") {
+    if (!expressionHasAnySubquery(expression)) return expression;
     const outerWasConditional = nextAlias.inConditional === true;
     const priorWhens: Expression[] = [];
     const canHoistGuard = (expr: Expression): boolean =>
@@ -7065,7 +7185,7 @@ function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): Readonly
 }
 
 /** Rebinds qualified references everywhere below one plan without touching the probe definition. */
-function replacePlanReferences(
+export function replacePlanReferences(
   block: CompiledQuery,
   replacements: ReadonlyMap<string, Expression | null>,
 ): void {
@@ -8274,7 +8394,7 @@ function sortPredicatesByEvalCost(predicates: readonly Predicate[]): Predicate[]
     .map((entry) => entry.pred);
 }
 
-function isFallibleFreeExpression(expression: Expression): boolean {
+export function isFallibleFreeExpression(expression: Expression): boolean {
   switch (expression.kind) {
     case "literal":
     case "parameter":
@@ -8302,7 +8422,7 @@ function isFallibleFreeExpression(expression: Expression): boolean {
   }
 }
 
-function outerProbeBlockWithMeta(
+export function outerProbeBlockWithMeta(
   block: CompiledQuery,
   outerExpressions: readonly Expression[],
   resolvedNames: boolean,
@@ -9033,13 +9153,13 @@ export function blockReferencesOutside(block: CompiledQuery): boolean {
   return refs.length > 0;
 }
 
-interface StructuredOuterRef {
+export interface StructuredOuterRef {
   readonly key: string;
   readonly reference: string;
   readonly source?: { readonly parts: readonly string[]; readonly quoted: readonly boolean[] };
 }
 
-function structuredRefKey(expression: Extract<Expression, { kind: "column" }>): string {
+export function structuredRefKey(expression: Extract<Expression, { kind: "column" }>): string {
   const src = identifierSource(expression);
   if (src !== undefined) {
     if (src.parts.length === 1) return `1\0${src.parts[0] ?? expression.reference}`;
@@ -9139,7 +9259,7 @@ function combineCols(outer: LocalColsProvider, sources: readonly TableSource[]):
   });
 }
 
-function blockHasOuterOnlyAggregate(block: CompiledQuery): boolean {
+export function blockHasOuterOnlyAggregate(block: CompiledQuery): boolean {
   const checkBlock = (
     query: CompiledQuery,
     enclosingAliases: ReadonlySet<string>,
@@ -9600,7 +9720,7 @@ function collectExpressionOutsideReferences(
 }
 
 /** Collects qualified column references whose alias no enclosing scope inside `block` defines. */
-function collectOutsideReferences(
+export function collectOutsideReferences(
   block: CompiledQuery,
   outer: ReadonlySet<string>,
   refs: string[],
@@ -10492,7 +10612,8 @@ function referencedOutputAliases(
     visit(predicate.right);
   }
   for (const join of block.joins) {
-    if (join.natural === true) return undefined;
+    // A LATERAL source kept for the pass with resolved names reads these outputs too.
+    if (join.natural === true || join.lateral === true) return undefined;
     visit(join.left);
     visit(join.right);
     if (join.on !== undefined) visit(join.on);

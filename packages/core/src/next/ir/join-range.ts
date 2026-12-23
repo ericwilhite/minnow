@@ -81,7 +81,7 @@ export function operandColumns(expr: ScalarExpr): readonly number[] {
 }
 
 /** The one side `expr` reads ("none": a constant), or null: both sides, or a volatile call. */
-function sideOf(expr: ScalarExpr, left: number): "probe" | "build" | "none" | null {
+export function sideOf(expr: ScalarExpr, left: number): "probe" | "build" | "none" | null {
   let side: "probe" | "build" | "none" = "none";
   const single = everyNode(expr, (node) => {
     if (node.op === "call") return !VOLATILE_FUNCTIONS.has(node.fn);
@@ -112,7 +112,7 @@ function booleanLiteral(expr: ScalarExpr): boolean | null {
 }
 
 /** The conditions that must all hold for `expr` to be TRUE, and only those. */
-function conjunctsOf(expr: ScalarExpr, out: ScalarExpr[]): void {
+export function conjunctsOf(expr: ScalarExpr, out: ScalarExpr[]): void {
   if (expr.op === "and") {
     for (const arg of expr.args) conjunctsOf(arg, out);
     return;
