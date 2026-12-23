@@ -216,9 +216,11 @@ for the semver and stored-format compatibility policy.
   - Filters are no longer moved to a place where they change the result: across `FULL OUTER JOIN`,
     into subqueries with an aggregate, `HAVING`, or window function, or when they call `random()`,
     `nextval()`, or `gen_random_uuid()`.
-  - `INSERT INTO t SELECT ..., NULL` works for a column of any type. Before, it failed with `42804`
-    unless the column was text. String literals and `$n` parameters in the `SELECT` list also take
-    the column's type now.
+  - `INSERT INTO t SELECT ..., NULL` works for a column of any type, also with `DISTINCT ON`. Before,
+    it failed with `42804` unless the column was text. String literals and `$n` parameters in the
+    `SELECT` list also take the column's type now.
+  - `INSERT INTO t (SELECT ...)` and `INSERT INTO t (VALUES ...)` work. Before, a query in parentheses
+    right after the table name failed with `42601`.
   - `NATURAL JOIN` works over subqueries and CTEs, filters on `EXTRACT(YEAR FROM ...)` select the
     right rows, and quoted names keep their case. Using a table's original name after giving it an
     alias now fails with `42P01`, as in PostgreSQL.
