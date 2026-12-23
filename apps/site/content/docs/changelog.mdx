@@ -323,6 +323,9 @@ for the semver and stored-format compatibility policy.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
   to `db.reindex()`, migrations, and opening a database whose last change was a new index.
+- **`DROP` undone by a power loss (`@minnowdb/core`).** With relaxed durability, a power loss just after
+  `DROP TABLE` or `DROP SEQUENCE` can undo the `DROP`. The table could then come back without its rows
+  or with empty indexes, and the sequence could repeat values. Both now come back as they were.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
   fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now

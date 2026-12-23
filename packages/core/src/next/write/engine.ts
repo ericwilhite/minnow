@@ -7531,18 +7531,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         if (change.op === "truncateTable") this.#commitTruncate(change.tableId, lsn);
         if (change.op === "dropTable") {
-          // Strict readers pin the durable LSN: keep the state until the drop is durable.
-          const tableId = change.tableId;
-          const wait = this.durability === "strict" ? this.#appender.durable(lsn) : null;
-          if (wait === null) this.#dropTableStateLater(tableId, null);
-          else this.#dropTableStateLater(tableId, wait);
+          // Until the drop is durable a strict reader may pin below it, and under either
+          // durability a root may claim an LSN below it and a power loss then lose the drop: the
+          // root must have the table as its state is (its rows' checkpoint, its index builds).
+          this.#dropTableStateLater(change.tableId, this.#appender.durable(lsn));
         }
         {
           if (change.op === "dropSequence") {
-            // A strict pin can still contain the old definition until this DROP is durable.
-            // Its nontransactional capture must retain the already-emitted horizon meanwhile.
+            // A strict pin, or a root a power loss leaves, can still contain the old definition
+            // until this DROP is durable. Its nontransactional capture must retain the
+            // already-emitted horizon meanwhile.
             const sequenceId = change.sequenceId;
-            const wait = this.durability === "strict" ? this.#appender.durable(lsn) : null;
+            const wait = this.#appender.durable(lsn);
             if (wait === null) this.sequences.drop(sequenceId);
             else
               void wait.then(
