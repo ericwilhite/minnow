@@ -10,6 +10,7 @@ import { OutputArena } from "../kernels/vectors.js";
 import { drive } from "../pipeline.js";
 import { HybridAggregateOperator } from "./hybrid.js";
 import { HashWorkspace, HashHeadroomError } from "./hash-workspace.js";
+import { GroupValues } from "./values.js";
 import { TEXT, I64, texts, dictionary } from "../kernels/test-support.js";
 import type { Batch } from "../../vector/vector.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- captured once; wrapper preserves receiver
@@ -146,3 +147,60 @@ it.each(seedsFor("hash-byte-transition", [0xb7bd, 0xb7be]))(
   },
   120000,
 );
+
+it("bounds GroupValues varlen growthBytes tightly across overwrites and compaction", () => {
+  let held = 0;
+  let peak = 0;
+  let limit = Number.POSITIVE_INFINITY;
+  const charge = {
+    allocate(bytes: number): boolean {
+      if (held + bytes > limit) return false;
+      held += bytes;
+      if (held > peak) peak = held;
+      return true;
+    },
+    free(bytes: number): void {
+      held -= bytes;
+    },
+  };
+  const values = new GroupValues(TEXT, charge);
+  try {
+    // Grow arena to > 2 MiB with 64 groups, then repeatedly overwrite with slightly larger strings
+    // so dead bytes exceed 50% and trigger compaction into current capacity as well as doubling.
+    const groups = 64;
+    let width = 32;
+    for (let round = 0; round < 10; round++) {
+      const nextWidth = width + 400;
+      const rows = Array.from(
+        { length: groups },
+        (_, i) => `${String(round)}-${String(i)}-${"a".repeat(nextWidth)}`,
+      );
+      const vec = texts(rows);
+      const payload = rows.reduce((s, r) => s + r.length, 0);
+      const before = held;
+      const budget = values.growthBytes(groups, payload);
+      // Must stay strictly below the old 4x overestimate once the arena is large.
+      if (round >= 6) expect(budget).toBeLessThan(3.5 * Math.max(before, payload));
+      limit = before + budget;
+      peak = before;
+      for (let i = 0; i < groups; i++) {
+        if (round === 0) values.append(vec, i);
+        else values.set(i, vec, i);
+      }
+      expect(peak - before, `round ${String(round)} peak exceeded growthBytes`).toBeLessThanOrEqual(
+        budget,
+      );
+      width = nextWidth;
+    }
+    // Verify live values survived compaction and growth without corruption.
+    const decoder = new TextDecoder();
+    for (let i = 0; i < groups; i++) {
+      const got = decoder.decode(values.bytes(i));
+      expect(got).toBe(`9-${String(i)}-${"a".repeat(width)}`);
+    }
+    limit = Number.POSITIVE_INFINITY;
+  } finally {
+    values.close();
+    expect(held).toBe(0);
+  }
+});

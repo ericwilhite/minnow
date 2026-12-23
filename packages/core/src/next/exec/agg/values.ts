@@ -104,12 +104,15 @@ export class GroupValues {
   growthBytes(groups: number, payload: number): number {
     const slots = arrayGrowth(this.#capacity, Math.max(groups, 64), 64, true);
     if (this.layout === "varlen" || this.layout === "fixed16") {
-      // Repeated replacements may compact and then resize. Bound both copies;
-      // input payload bounds every new byte written during the batch.
+      // `#bytesFor` either compacts in place (only when live+extra fits `#bytes`) or grows to
+      // `max(1024, live+extra, 2*S)` while `S < target = #used + payload`. Peak simultaneous
+      // bytes are at most `max(B + max(1024, 2*B), 3*target + 1024)`, so extra above `B` is
+      // bounded by `max(1024, 2*B, 3*target - B) + 1024`.
+      const target = this.#used + payload;
       return (
         slots +
-        (this.#used + payload > this.#bytes.length
-          ? 4 * Math.max(1024, this.#used + payload, 2 * this.#bytes.length)
+        (target > this.#bytes.length
+          ? Math.max(1024, 2 * this.#bytes.length, 3 * target - this.#bytes.length) + 1024
           : 0)
       );
     }
@@ -202,33 +205,32 @@ export class GroupValues {
     this.#capacity = next;
   }
 
-  /** Room for `extra` more arena bytes: compacts first when more than half is dead. */
+  /** Room for `extra` more arena bytes: compacts into the current capacity when that fits, else grows directly. */
   #bytesFor(extra: number): void {
     if (this.#used + extra <= this.#bytes.length) return;
-    if (this.#dead > this.#used / 2) this.#compact();
-    if (this.#used + extra <= this.#bytes.length) return;
-    const next = this.#make(Uint8Array, Math.max(1024, this.#used + extra, 2 * this.#bytes.length));
-    next.set(this.#bytes.subarray(0, this.#used));
-    this.#give(this.#bytes.length);
-    this.#bytes = next;
-  }
-
-  /** Copies every live entry into a new arena of exactly the live size (at least 1 KiB). */
-  #compact(): void {
-    const next = this.#make(Uint8Array, Math.max(1024, this.#used - this.#dead));
-    let at = 0;
-    for (let e = 0; e < this.#length; e++) {
-      const start = this.#starts[e] ?? 0;
-      const end = this.#ends[e] ?? 0;
-      next.set(this.#bytes.subarray(start, end), at);
-      this.#starts[e] = at;
-      at += end - start;
-      this.#ends[e] = at;
+    const live = this.#used - this.#dead;
+    const keepSize = this.#dead > this.#used / 2 && live + extra <= this.#bytes.length;
+    const nextSize = keepSize
+      ? this.#bytes.length
+      : Math.max(1024, live + extra, 2 * this.#bytes.length);
+    const next = this.#make(Uint8Array, nextSize);
+    if (this.#dead > 0) {
+      let at = 0;
+      for (let e = 0; e < this.#length; e++) {
+        const start = this.#starts[e] ?? 0;
+        const end = this.#ends[e] ?? 0;
+        next.set(this.#bytes.subarray(start, end), at);
+        this.#starts[e] = at;
+        at += end - start;
+        this.#ends[e] = at;
+      }
+      this.#used = at;
+      this.#dead = 0;
+    } else {
+      next.set(this.#bytes.subarray(0, this.#used));
     }
     this.#give(this.#bytes.length);
     this.#bytes = next;
-    this.#used = at;
-    this.#dead = 0;
   }
 
   /** Appends slot `row` of `vector` (null when that slot is invalid). Returns the new index. */
