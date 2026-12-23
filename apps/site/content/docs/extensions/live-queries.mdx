@@ -66,6 +66,8 @@ for await (const snap of pending) {
 ## Bounds, refresh, and failover
 
 - **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much memory a single subscription can retain.
+- **Many live queries at once:** You can open hundreds or thousands of live queries in one go. Minnow sends the first reads in batches, and the rest wait their turn. Up to 4,096 requests can be unfinished at a time. While a `cursor()` is open that limit is 256, and a live query past it gets a `RangeError`: call `store.refresh()` after you close the cursor. Live queries that are already open are never dropped by these limits.
+- **How many fit:** Even a small live query reserves about 20 KB, both on the page (64 MiB for all its live queries) and in the owner worker (a quarter of `memoryLimitBytes`, shared by all tabs). With the default settings that is room for about 2,500 small live queries, or about 1,000 when one commit changes all of them at once. Past it, a live query reports `MemoryAdmissionError`; close the ones you no longer show.
 - **Manual refresh:** Call `await store.refresh()` if you ever want to force an immediate re-evaluation.
 - **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
 - **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly.

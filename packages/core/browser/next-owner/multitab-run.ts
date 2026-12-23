@@ -293,3 +293,37 @@ export function hangOwner(ms: number): void {
 export async function locks() {
   return navigator.locks.query();
 }
+
+/** Live queries opened by `openLive`, in order. */
+const lives: Array<ReturnType<MinnowDatabaseClient["liveQuery"]>> = [];
+/** Opens `count` live queries on `sql` in one task: more than one request window at once. */
+export function openLive(count: number, sql: string): void {
+  for (let i = 0; i < count; i++) {
+    const store = current().db.liveQuery(sql);
+    store.subscribe(() => undefined);
+    lives.push(store);
+  }
+}
+
+/**
+ * Waits up to `ms` until every live query's rows are `rows` (as JSON), and counts each status with
+ * its error's message. A live query in another state counts by that state.
+ */
+export async function liveStates(rows: string, ms: number): Promise<Record<string, number>> {
+  const deadline = performance.now() + ms;
+  for (;;) {
+    const states: Record<string, number> = {};
+    for (const store of lives) {
+      const snapshot = store.getSnapshot();
+      const state =
+        snapshot.status === "error"
+          ? `error: ${String(snapshot.error)}`
+          : JSON.stringify(snapshot.rows) === rows
+            ? "current"
+            : snapshot.status;
+      states[state] = (states[state] ?? 0) + 1;
+    }
+    if (states.current === lives.length || performance.now() > deadline) return states;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}

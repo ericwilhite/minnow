@@ -124,7 +124,10 @@ for the semver and stored-format compatibility policy.
   from them. Aborting one stops it at once, without delivering rows that were already buffered.
 - **Request bursts (`@minnowdb/core`).** More than 256 requests at once now wait in a queue (up to
   4,096) instead of failing with `RangeError`. While a cursor is open, the limit of 256 unfinished
-  requests still applies.
+  requests still applies. Live queries wait in the same queue: opening 300 at once used to leave 44
+  of them in the `error` state for good, and so did reconnecting with that many open. Waiting live
+  queries never hold up an open transaction. See
+  [many live queries at once](/docs/extensions/live-queries#bounds-refresh-and-failover).
 - **Queries that do not fit in memory (`@minnowdb/core`).** `ORDER BY`, `GROUP BY`, `DISTINCT`, joins,
   and window functions over more data than the memory limit now write to storage in large blocks.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few

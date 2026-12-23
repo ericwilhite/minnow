@@ -23,6 +23,11 @@ package exports stay unchanged until cutover. The unreleased 1.0 behavior notes 
   or refresh its handle; its token is established before the callback, so an outer superseded
   job cannot register another read. Peers retiring during admission close the late handle. Initial `done` settles the ordinary request
   slot. Subsequent `live` updates use a separate handle and acknowledgement token.
+- A subscription waits for a request-window slot like any other request (`client.ts`
+  `#enqueueWindowWaiter`), without the slots kept for transactions. Its handle learns its request
+  id when it is sent; closed or refreshed before, it is never sent. One the client subscribes again
+  itself (a new connection, an ended handle) is under neither the 4,096-request limit nor the
+  256-request limit an open cursor sets: a live query that was open must not end there.
 - `onResult` receives columnar `ClientResult`, acknowledgement version, connection generation,
   and `{ reset, keyChanges }`. Use `result.summary.lsn` for snapshot versions; the callback
   version is only an acknowledgement token. Its promise backpressures delivery. Resolve after

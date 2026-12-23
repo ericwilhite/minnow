@@ -375,3 +375,29 @@ test("F12 3+ tab failover storm converges promptly without missed-wakeup stalls"
   expect(convergeMs).toBeLessThan(3_000);
   expect(statuses.reduce((sum, s) => sum + s.hosted, 0)).toBe(1);
 });
+
+test("F13 400 live queries opened at once in each of two tabs survive the owner tab's close", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("live-window");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  const sql = "SELECT n FROM t WHERE id = 1";
+  // More than the 256-request window, in one task: the rest wait for a slot.
+  await Promise.all([call(a, "openLive", 400, sql), call(b, "openLive", 400, sql)]);
+  const states = (rows: string) =>
+    Promise.all([call(a, "liveStates", rows, 20_000), call(b, "liveStates", rows, 20_000)]);
+  const first = await states('[{"n":0}]');
+  await call(b, "execute", "UPDATE t SET n = 1 WHERE id = 1");
+  const followed = await states('[{"n":1}]');
+  await a.close();
+  const write = await call(b, "execute", "UPDATE t SET n = 2 WHERE id = 1");
+  const survived = await call(b, "liveStates", '[{"n":2}]', 20_000);
+  record("F13-live-window", { first, followed, write, survived });
+  expect(first).toEqual([{ current: 400 }, { current: 400 }]);
+  expect(followed).toEqual([{ current: 400 }, { current: 400 }]);
+  expect(write.ok, JSON.stringify(write)).toBe(true);
+  expect(survived).toEqual({ current: 400 });
+});
