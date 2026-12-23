@@ -1,5 +1,6 @@
 /**
- * Which FOR EACH ROW trigger bodies may run for many rows at once, and what they compute.
+ * Which FOR EACH ROW trigger bodies and explicit foreign-key actions may run for many rows at
+ * once, and what they compute.
  *
  * A row trigger runs its bodies once per row, in order, and each run sees what the earlier ones
  * wrote. Running a body for a batch of rows is right only where that order leaves nothing a
@@ -22,9 +23,14 @@
  * - an INSERT or DELETE of rows other tables reference, or an INSERT whose parent rows the statement
  *   also writes (whether the parent is there would depend on the moment);
  * - subqueries, sequence and full-text calls, and tables that number their own rows.
+ *
+ * ON DELETE SET DEFAULT and the actions ON UPDATE names (`explicitActions`) run for every parent
+ * row together too, in the writer (write/transaction.ts `#actions`). PostgreSQL runs them parent by
+ * parent, so they qualify only where no row is written twice and no table is both written and
+ * asked for references. What depends on the keys themselves is decided there.
  */
-import type { CatalogView, IndexDef, TableDef } from "../access/catalog.js";
-import type { TableRules } from "../access/modify.js";
+import type { CatalogView, ForeignKeyDef, IndexDef, TableDef } from "../access/catalog.js";
+import type { ReferentialActions, TableRules } from "../access/modify.js";
 import type {
   TriggerBinding,
   TriggerBody,
@@ -34,6 +40,7 @@ import type {
 import { tableRuleProgram } from "../exec/rule-program.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
+import type { Vector } from "../vector/vector.js";
 
 /**
  * Expressions read one row of [event columns, then the target's `fixed` columns, then its `state`
@@ -82,6 +89,8 @@ export interface EventBatch {
 
 export interface TriggerBatchPlan {
   readonly events: readonly EventBatch[];
+  /** Null where every action is one the ordinary write path runs anyway. */
+  readonly actions: ReferentialActions | null;
   /** Every table the statement may write. */
   readonly tables: readonly number[];
 }
@@ -89,6 +98,10 @@ export interface TriggerBatchPlan {
 export interface TriggerBatchSource {
   readonly catalog: CatalogView;
   readonly rules: (tableId: number) => TableRules;
+  /** The default expressions of a table's columns; a column without one has none. */
+  readonly defaults: (
+    table: TableDef,
+  ) => ReadonlyArray<{ readonly columnId: number; readonly expr: ScalarExpr }>;
   /** A stored body's plan, or null when it cannot run at all (the row path then says why). */
   readonly lower: (body: TriggerBody) => PhysicalPlan | null;
 }
@@ -105,6 +118,17 @@ interface Write {
   readonly tableId: number;
   readonly event: TriggerEvent;
   readonly assigned: ReadonlySet<number>;
+  /** The foreign key whose action writes; null for the statement's own write. */
+  readonly key: ForeignKeyDef | null;
+}
+
+/** What a statement and its foreign-key actions write and ask. */
+interface Reach {
+  readonly writes: readonly Write[];
+  /** Tables only asked whether they hold a key that leaves (RESTRICT, NO ACTION). */
+  readonly asked: ReadonlySet<number>;
+  /** An action the ordinary write path does not run by itself is among them. */
+  readonly explicit: boolean;
 }
 
 export function triggerBatchPlan(
@@ -124,7 +148,8 @@ export function triggerBatchPlan(
 function build(root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
   const { catalog } = source;
   if (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete") rowByRow();
-  const rows = rowWrites(catalog, root.tableId, root.kind, root.assigned);
+  const reach = rowWrites(catalog, root.tableId, root.kind, root.assigned);
+  const rows = reach.writes;
   const written = new Set(rows.map((write) => write.tableId));
   const fired = rows.flatMap((write) => {
     const triggers = firing(catalog, write);
@@ -141,6 +166,7 @@ function build(root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
         const writer = `${String(write.tableId)}:${write.event}:${trigger.timing}`;
         if (
           written.has(body.targetTableId) ||
+          (reach.explicit && reach.asked.has(body.targetTableId)) ||
           (targets.get(body.targetTableId) ?? writer) !== writer
         )
           rowByRow();
@@ -152,8 +178,51 @@ function build(root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
   const events = fired.map(({ write, triggers }) =>
     eventBatch(source, write, triggers, root.tableId, written, targets),
   );
-  return { events, tables };
+  return { events, tables, actions: reach.explicit ? explicitActions(source, reach) : null };
 }
+
+/** The defaults the actions write, once nothing in the definitions stands against `together`. */
+function explicitActions(source: TriggerBatchSource, { writes, asked }: Reach): ReferentialActions {
+  const { catalog } = source;
+  const written = new Set(writes.map(({ tableId }) => tableId));
+  // A row that two keys reach, or one asked for by one key and written through another, is met in
+  // PostgreSQL's order of the parent rows.
+  if (written.size < writes.length || [...asked].some((id) => written.has(id))) rowByRow();
+  const defaults = new Map<number, readonly Vector[]>();
+  for (const { tableId, event, assigned, key } of writes) {
+    if (key === null || event !== "update") continue;
+    const child = tableOf(catalog, tableId);
+    if (child.columns.some((column) => column.generatedSql !== null && isKey(key, column.id)))
+      rowByRow();
+    // Another reference over the same columns: whether its parent is there depends on the moment.
+    if (
+      child.foreignKeys.some(
+        (other) =>
+          other.id !== key.id &&
+          other.enforced &&
+          written.has(other.parentTableId) &&
+          other.columnIds.some((id) => assigned.has(id)),
+      )
+    )
+      rowByRow();
+    const parentWrite = writes.find((write) => write.tableId === key.parentTableId);
+    if ((parentWrite?.event === "delete" ? key.onDelete : key.onUpdate) !== "setDefault") continue;
+    const own = source.defaults(child);
+    defaults.set(
+      key.id,
+      key.columnIds.map((id) => {
+        const expr = own.find(({ columnId }) => columnId === id)?.expr ?? rowByRow();
+        const type = child.columns.find((column) => column.id === id)?.type ?? rowByRow();
+        // Anything but a constant is left to the row path, which evaluates it for each parent.
+        if (expr.op !== "literal" || !samePhysicalType(expr.type, type)) rowByRow();
+        return expr.value;
+      }),
+    );
+  }
+  return { defaults };
+}
+
+const isKey = (key: ForeignKeyDef, columnId: number): boolean => key.columnIds.includes(columnId);
 
 function tableOf(catalog: CatalogView, id: number): TableDef {
   return catalog.table(id) ?? rowByRow();
@@ -165,10 +234,12 @@ function rowWrites(
   tableId: number,
   event: TriggerEvent,
   assigned: readonly number[],
-): Write[] {
+): Reach {
   const writes: Write[] = [
-    { tableId, event, assigned: changed(tableOf(catalog, tableId), assigned) },
+    { tableId, event, assigned: changed(tableOf(catalog, tableId), assigned), key: null },
   ];
+  const asked = new Set<number>();
+  let explicit = false;
   const seen = new Set<string>();
   // (The walk meets the writes it adds.)
   for (const write of writes) {
@@ -178,25 +249,34 @@ function rowWrites(
       for (const key of child.foreignKeys) {
         if (key.parentTableId !== parent.id) continue;
         const columns = parent.indexes.find((index) => index.id === key.parentIndexId)?.columnIds;
-        let next: TriggerEvent;
-        if (write.event === "delete") {
+        const removed = write.event === "delete";
+        if (removed) {
           if (!key.enforced) continue;
-          if (key.onDelete === "setDefault") rowByRow();
-          if (key.onDelete !== "cascade" && key.onDelete !== "setNull") continue;
-          next = key.onDelete === "cascade" ? "delete" : "update";
+          if (key.onDelete === "setDefault") explicit = true;
         } else {
           if (columns?.some((id) => write.assigned.has(id)) === false) continue;
-          if (key.onUpdate !== "follow" || !key.enforced) rowByRow();
-          next = "update";
+          if (!key.enforced) rowByRow();
+          if (key.onUpdate !== "follow") explicit = true;
         }
+        const action = removed ? key.onDelete : key.onUpdate;
+        if (action === "restrict" || action === "noAction") {
+          asked.add(child.id);
+          continue;
+        }
+        const next: TriggerEvent = removed && action === "cascade" ? "delete" : "update";
         const edge = `${String(key.id)}:${next}`;
         // A cycle of foreign keys: how often a row is written depends on the data.
         if (seen.has(edge)) rowByRow();
         seen.add(edge);
-        writes.push({ tableId: child.id, event: next, assigned: changed(child, key.columnIds) });
+        writes.push({
+          tableId: child.id,
+          event: next,
+          assigned: changed(child, key.columnIds),
+          key,
+        });
       }
   }
-  return writes;
+  return { writes, asked, explicit };
 }
 
 /** Assigned columns with the generated ones, which any assignment may move. */

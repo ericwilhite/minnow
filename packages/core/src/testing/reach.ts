@@ -87,6 +87,37 @@ export const TRIGGER_BATCH_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/referential-batches-pglite.test.ts: explicit foreign-key actions over many rows. */
+export const REFERENTIAL_BATCH_REACH = [
+  "ON DELETE SET DEFAULT",
+  "ON UPDATE CASCADE",
+  "ON UPDATE SET NULL",
+  "ON UPDATE SET DEFAULT",
+  "ON UPDATE RESTRICT, no child",
+  "ON UPDATE NO ACTION, no child",
+  "ON UPDATE NO ACTION, another row took the key",
+  "statement run row by row after all",
+  "refused: a key still referenced",
+  "refused: a default without its parent",
+  "refused by NOT NULL",
+  "refused by a CHECK",
+  "refused by a unique key",
+  "the default is a key that leaves",
+  "children set to the default twice",
+  "a key taken before it leaves",
+  "keys moved one down",
+  "grandchildren",
+  "two referencing tables",
+  "text key",
+  "two-column key",
+  "generated column",
+  "triggers of the children",
+  "children beyond one write",
+  "transaction rolled back",
+  "live query",
+  "reopened",
+] as const;
+
 /** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
 export const KEY_DELTA_BATCH_REACH = [
   "key already there",

@@ -673,7 +673,10 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
   )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
-  if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
+  if (
+    (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false) &&
+    statement.runsReferentialActions !== true
+  )
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
 }
 

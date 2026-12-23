@@ -240,9 +240,45 @@ storage, each engine in its own process):
 | `INSERT INTO audit` before INSERT                  | 1.71   | 0.002 | 0.005  |
 | a condition on NEW that one row in a hundred meets | 2.32   | 0.003 | 0.012  |
 | three statements a row                             | 4.58   | 0.005 | 0.013  |
-| an audit row per row ON DELETE CASCADE deletes     | 2.48   | 0.023 | 0.010  |
+| an audit row per row ON DELETE CASCADE deletes     | 2.48   | 0.010 | 0.010  |
 
 "Before" is over 400 rows.
+
+## Foreign-key actions in batches
+
+A statement that reached ON DELETE SET DEFAULT, or any action ON UPDATE names, ran every row of it as
+a nested command, as a trigger's body did. It now runs on the ordinary write path, where the
+statement's end runs the actions for all its parent rows together (`write/transaction.ts` `#actions`).
+
+- **What may** (`owner/trigger-batch-plan.ts` `explicitActions`): every table the statement and its
+  actions write is written through one foreign key only, and none of them is also asked for references
+  by RESTRICT or NO ACTION. A default is a constant. Row triggers on these tables run in batches
+  beside it, under their own rules. A table that references itself stays row by row.
+- **How.** The children of every changed key are found first, then written together. SET NULL and SET
+  DEFAULT write one value; CASCADE each parent's new key. NO ACTION asks whether another row took the
+  key, RESTRICT does not.
+- **What depends on the keys** is found on the way, and sends the statement back to the row by row
+  run: a CASCADE where a later row leaves the key an earlier one took (its children move twice), a
+  default that is itself a key that leaves, and every row that breaks a rule. As with triggers, that
+  run alone decides the error.
+- **CASCADE and SET NULL on delete** were on this path already, with one write per parent key. The
+  children of many keys are now one write of up to 2,048 rows, unless two foreign keys reach one
+  table or a table references itself. A write asks its rows' rules in row order, so the first
+  parent's child still names the error.
+
+`testing/referential-batches-pglite.test.ts` compares generated modes, keys, defaults and statements
+with PostgreSQL and with the row by row run; `testing/referential-batches-work.test.ts` bounds writes
+and admissions, and covers cancellation and the definitions that stay row by row.
+
+Measured as above, 2,000 parents with one child each, per parent in ms:
+
+| Action                | Before | Now   | PGlite |
+| --------------------- | ------ | ----- | ------ |
+| ON DELETE CASCADE     | 0.031  | 0.009 | 0.009  |
+| ON DELETE SET NULL    | 0.039  | 0.006 | 0.012  |
+| ON DELETE SET DEFAULT | 1.38   | 0.009 | 0.024  |
+| ON UPDATE CASCADE     | 1.43   | 0.012 | 0.017  |
+| ON UPDATE SET NULL    | 1.13   | 0.011 | 0.013  |
 
 ## Write-memory pressure
 

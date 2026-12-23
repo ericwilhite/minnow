@@ -667,6 +667,7 @@ class ComposedEngine implements CatalogOwnerEngine {
       const batches = triggerBatchPlan(plan, {
         catalog,
         rules,
+        defaults: (table) => this.#options.planner.lowerTableRules(table, catalog).defaults ?? [],
         lower: (body) => {
           let lowered = plans.get(body);
           if (lowered === undefined) {

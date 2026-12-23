@@ -14,7 +14,7 @@
  * fails, memory that is not there: whatever goes wrong, the caller rolls the statement back and
  * runs it row by row, which finds the error PostgreSQL's order gives, or none.
  */
-import type { TableRowTriggers } from "../access/modify.js";
+import type { ReferentialActions, TableRowTriggers } from "../access/modify.js";
 import type { TriggerEvent } from "../access/trigger-def.js";
 import { clockParameter } from "../exec/parameters.js";
 import { ColumnStore } from "../exec/column-store.js";
@@ -182,6 +182,10 @@ export class TriggerBatches implements TableRowTriggers {
 
   oldColumns(tableId: number, event: TriggerEvent): ReadonlySet<number> | null {
     return this.#old.get(`${String(tableId)}:${event}`) ?? null;
+  }
+
+  get actions(): ReferentialActions | null {
+    return this.#options.plan.actions;
   }
 
   get pending(): boolean {

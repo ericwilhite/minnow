@@ -84,6 +84,11 @@ Other bodies run once per row and cost a millisecond or more each. The common ca
 A statement that fails also runs its triggers row by row, to report the error of the first row that
 fails.
 
+Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
+the child rows of many parents at once. For `SET DEFAULT` and `ON UPDATE` actions, some schemas still
+take a millisecond or more per parent row: a table that references itself, two foreign keys that reach
+the same child table, a `NOT ENFORCED` foreign key, or a default that is not a constant.
+
 ## Dropping a trigger
 
 ```sql
