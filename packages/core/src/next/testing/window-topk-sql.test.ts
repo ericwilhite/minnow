@@ -62,7 +62,7 @@ for (const seed of seedsFor("next-window-topk-sql", [0xb720, 0xb721]))
           .join(",")}`,
         params,
       );
-      for (const fn of ["rank", "row_number"] as const)
+      for (const fn of ["rank", "row_number", "dense_rank"] as const)
         for (const frame of ["", " ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"])
           for (const empty of [false, true]) {
             reach.beginHistory();
@@ -113,6 +113,92 @@ for (const seed of seedsFor("next-window-topk-sql", [0xb720, 0xb721]))
             }
             if (strict) reach.reach("strict bound");
           }
+      // Equality bounds (r = k and k = r) over row_number, rank, and dense_rank, including
+      // ties, NULLs, empty input, LIMIT, and non-positive constants (r = 0).
+      for (const fn of ["row_number", "rank", "dense_rank"] as const)
+        for (const [k, reversed, empty] of [
+          [1, false, false],
+          [2, true, false],
+          [1, false, true],
+        ] as const) {
+          reach.beginHistory();
+          const desc = random() < 0.5;
+          const predicate = reversed ? `${String(k)} = r` : `r = ${String(k)}`;
+          const sql = `SELECT p,k,id,r FROM (SELECT p,k,id,${fn}() OVER(PARTITION BY p ORDER BY k ${desc ? "DESC" : "ASC"} NULLS LAST${fn === "row_number" ? ",id" : ""}) r FROM wt ${empty ? "WHERE false" : ""}) t WHERE ${predicate} ORDER BY p NULLS LAST,r,id LIMIT 10`;
+          const expected = (await pg.query(sql, [], { rowMode: "array" })).rows;
+          const bounds = rankingBounds(core.prepare(sql).plan.root);
+          expect(bounds.size).toBe(1);
+          const finish = Object.getOwnPropertyDescriptor(WindowOperator.prototype, "finish")
+            ?.value as WindowOperator["finish"];
+          for (const enabled of [false, true]) {
+            let observed: number | undefined;
+            const spy = vi.spyOn(WindowOperator.prototype, "finish").mockImplementation(function (
+              this: WindowOperator,
+            ) {
+              observed = this.spec.topK;
+              return finish.call(this);
+            });
+            const executor = createExecutor({ windowTopK: enabled });
+            core.executor.prepare = executor.prepare.bind(executor);
+            try {
+              const result = await core.execute(sql);
+              if (!("batches" in result)) throw new Error("not query");
+              expect(canon(oracleRows(result).map((row) => Object.values(row)))).toEqual(
+                canon(expected as unknown[][]),
+              );
+              expect(observed).toBe(enabled ? k : undefined);
+            } finally {
+              spy.mockRestore();
+            }
+          }
+          reach.reach(reversed ? "reverse equality bound" : "equality bound");
+        }
+      {
+        reach.beginHistory();
+        const zeroSql =
+          "SELECT p,k,id,r FROM (SELECT p,k,id,row_number() OVER(PARTITION BY p ORDER BY k,id) r FROM wt) t WHERE r = 0";
+        expect(rankingBounds(core.prepare(zeroSql).plan.root).size).toBe(0);
+        const zeroRes = await core.execute(zeroSql);
+        if (!("batches" in zeroRes)) throw new Error("not query");
+        expect(oracleRows(zeroRes)).toEqual([]);
+        reach.reach("non-positive equality guard");
+      }
+      // Parameterized equality and range bounds (also covers auto-parameterized `WHERE rn = 1`).
+      for (const [paramVal, expectedTopK] of [
+        [1, 1],
+        [2, 2],
+        [0, undefined],
+        [null, undefined],
+      ] as const) {
+        reach.beginHistory();
+        const sql =
+          "SELECT p,k,id,r FROM (SELECT p,k,id,row_number() OVER(PARTITION BY p ORDER BY k DESC NULLS LAST,id) r FROM wt) t WHERE r = $1 ORDER BY p NULLS LAST,r,id";
+        const expected = (await pg.query(sql, [paramVal], { rowMode: "array" })).rows;
+        const prepared = core.prepare(sql);
+        expect(rankingBounds(prepared.plan.root, prepared.plan.placeholderCount).size).toBe(1);
+        const finish = Object.getOwnPropertyDescriptor(WindowOperator.prototype, "finish")
+          ?.value as WindowOperator["finish"];
+        let observed: number | undefined;
+        const spy = vi.spyOn(WindowOperator.prototype, "finish").mockImplementation(function (
+          this: WindowOperator,
+        ) {
+          observed = this.spec.topK;
+          return finish.call(this);
+        });
+        const executor = createExecutor({ windowTopK: true });
+        core.executor.prepare = executor.prepare.bind(executor);
+        try {
+          const result = await core.execute(sql, [paramVal]);
+          if (!("batches" in result)) throw new Error("not query");
+          expect(canon(oracleRows(result).map((row) => Object.values(row)))).toEqual(
+            canon(expected as unknown[][]),
+          );
+          expect(observed).toBe(expectedTopK);
+        } finally {
+          spy.mockRestore();
+        }
+        reach.reach("parameterized equality bound");
+      }
       // The SQL optimizer may relocate computed SELECT expressions, and lowering may
       // split clauses. Exercise the conservative physical-IR guards themselves too.
       let window: Extract<Rel, { op: "window" }> | undefined;

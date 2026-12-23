@@ -306,7 +306,8 @@ for the semver and stored-format compatibility policy.
   faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Many
   small partitions, such as a total per customer, are about twice as fast. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
-  PostgreSQL does.
+  PostgreSQL does. Top-N-per-group queries filtered with `WHERE rn = 1` (or `rn = k`) now also prune
+  higher ranks inside the window operator, matching `WHERE rn <= k`.
 - **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
   subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
   by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three

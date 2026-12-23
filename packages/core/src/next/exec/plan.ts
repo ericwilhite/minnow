@@ -90,7 +90,7 @@ import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
 import { JsonRowsOperator, jsonRowsDemand } from "./json-rows.js";
-import { rankingBounds } from "./window-topk-plan.js";
+import { rankingBounds, resolveRankingBound, type RankingBound } from "./window-topk-plan.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
@@ -1503,8 +1503,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
-      ? new Map<number, number>()
-      : rankingBounds(plan.root);
+      ? new Map<number, RankingBound>()
+      : rankingBounds(plan.root, plan.placeholderCount);
   const bindings = new Map<string, ReturnType<typeof bindCall>>();
   const resolveCall: CallResolver = (fn, args) => {
     const key = fn + JSON.stringify(args);
@@ -4435,7 +4435,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             },
             downstream,
           );
-          const bound = windowBounds.get(rel.id);
+          const bound = resolveRankingBound(
+            windowBounds.get(rel.id),
+            runtime?.params.slots,
+          );
           const windowSpec =
             rel.op === "window"
               ? {

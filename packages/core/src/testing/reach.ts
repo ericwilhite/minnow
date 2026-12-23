@@ -4924,6 +4924,11 @@ export const WINDOW_TOPK_SQL_REACH = [
   "shared consumer",
   "reverse comparison",
   "strict bound",
+  "dense_rank",
+  "equality bound",
+  "reverse equality bound",
+  "parameterized equality bound",
+  "non-positive equality guard",
 ] as const;
 
 export const WINDOW_TOPK_LIFECYCLE_REACH = [
