@@ -424,6 +424,16 @@ function parseIntervalFromDomainValue(value: unknown): ScalarExpr {
   return parseNativeInterval(String(stripDomainPrefix(value)));
 }
 
+/** A DATE constant: the ISO spelling is read here, any other text (and its error) by the cast. */
+function dateConstant(text: string): ScalarExpr {
+  try {
+    return dateLiteral(parseDate(text));
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return { op: "cast", input: textLiteral(text), type: { kind: "date" } };
+  }
+}
+
 function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typed {
   const value = expression.value;
   if (value === null)
@@ -454,7 +464,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
         break;
       }
       case "date":
-        return { expr: dateLiteral(parseDate(text)), nullable: false, big: false };
+        return { expr: dateConstant(text), nullable: false, big: false };
       case "json":
       case "jsonb":
         // JSON_TABLE literals have already crossed the shipped front end's

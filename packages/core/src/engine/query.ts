@@ -12528,7 +12528,7 @@ class Parser {
       this.#multiWordTypeTail(word);
       return { value: word.toLowerCase() };
     }
-    if (word === "DOUBLE") {
+    if (word === "DOUBLE" && (!recordDeclaredTypes || this.#isKeyword("PRECISION"))) {
       this.#keyword("PRECISION");
       return { value: "number", ...declaredType(word) };
     }
@@ -15272,6 +15272,51 @@ class Parser {
     return { kind: "parameter", index: number - 1 };
   }
 
+  /**
+   * Whether a type name and then a string follow: PostgreSQL's `type 'text'`, which is the text cast
+   * to the type. DATE, TIME, TIMESTAMP and INTERVAL straight before the string have their own rules.
+   */
+  #atTypedConstant(): boolean {
+    const head = this.#peek();
+    if (head.kind !== "identifier") return false;
+    const word = head.quoted === true ? "" : head.text.toUpperCase();
+    let at = this.#index + 1;
+    const is = (text: string): boolean => {
+      const token = this.tokens[at];
+      if (token?.kind !== "identifier" && token?.kind !== "punctuation") return false;
+      if (token.quoted === true || token.text.toUpperCase() !== text) return false;
+      at++;
+      return true;
+    };
+    if (word === "DOUBLE") is("PRECISION");
+    if (word === "CHARACTER") is("VARYING");
+    if (is("(")) {
+      while (this.tokens[at]?.kind === "number" || this.tokens[at]?.text === ",") at++;
+      if (!is(")")) return false;
+    }
+    if ((word === "TIMESTAMP" || word === "TIME") && (is("WITH") || is("WITHOUT"))) {
+      if (!is("TIME") || !is("ZONE")) return false;
+    }
+    if (this.tokens[at]?.kind !== "string") return false;
+    if (at > this.#index + 1) return true;
+    // `B'101'`, `X'1f'` and `N'x'` are lexical forms, not types.
+    if (/^[BXN]$/u.test(word) && this.tokens[at]?.start === head.end) return false;
+    return (
+      !/^(?:DATE|TIME|TIMESTAMP|DATETIME|INTERVAL|CASE)$/u.test(word) &&
+      !reservedModifierWord.has(word) &&
+      !modifierTypeOrFunction.has(word)
+    );
+  }
+
+  #typedConstant(): Expression {
+    const type = this.#castTargetLiteral();
+    return {
+      kind: "call",
+      name: "CAST",
+      arguments: [{ kind: "literal", value: this.#take("string").text }, type],
+    };
+  }
+
   #primary(): Expression {
     const token = this.#peek();
     if (this.parsingTypeModifiers && (token.kind === "number" || token.kind === "parameter")) {
@@ -15394,6 +15439,8 @@ class Parser {
       reservedModifierWord.has(token.text.toUpperCase())
     )
       throw new TypeError("Expected expression");
+    if (recordDeclaredTypes && !this.parsingTypeModifiers && this.#atTypedConstant())
+      return this.#typedConstant();
     const quotedIdentifier = this.#peek().quoted === true;
     const identifier = this.#identifier();
     const next = this.#peek();
@@ -15702,10 +15749,24 @@ class Parser {
     }
     if ((upper === "TIMESTAMP" || upper === "DATETIME") && this.#peek().kind === "string") {
       const text = this.#take("string").text;
-      const value =
-        this.legacy !== undefined
-          ? this.legacy.timestampLiteral(text)
-          : nativeTimestampLiteral(text);
+      let value: Date;
+      try {
+        value =
+          this.legacy !== undefined
+            ? this.legacy.timestampLiteral(text)
+            : nativeTimestampLiteral(text);
+      } catch (error) {
+        if (!recordDeclaredTypes) throw error;
+        // The cast reads every spelling the type's input does, and reports the others.
+        return {
+          kind: "call",
+          name: "CAST",
+          arguments: [
+            { kind: "literal", value: text },
+            { kind: "literal", value: "datetime", timestamp: true },
+          ],
+        };
+      }
       if (recordDeclaredTypes) timestampLiteralSources.set(value, text.trim());
       return { kind: "literal", value, timestamp: true };
     }

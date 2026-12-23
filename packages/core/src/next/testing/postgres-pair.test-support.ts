@@ -82,9 +82,7 @@ const number = (value: unknown): unknown =>
   value === null ? null : Object.is(Number(value), -0) ? "-0" : String(Number(value));
 
 const plain = (value: unknown): unknown =>
-  JSON.parse(
-    JSON.stringify(value, (_, v: unknown) => (typeof v === "bigint" ? v.toString() : v)) ?? "null",
-  );
+  JSON.parse(JSON.stringify(value, (_, v: unknown) => (typeof v === "bigint" ? v.toString() : v)));
 
 interface Outcome {
   readonly error?: string;
@@ -124,11 +122,16 @@ export class PostgresPair {
       const result = await this.pg.query<unknown[]>(sql, [...params], { rowMode: "array" });
       const types = result.fields.map((field) => field.dataTypeID);
       return {
-        types: types.map((oid) => (oid === BPCHAR || oid === VARCHAR ? 25 : oid)),
+        // User-defined types have no fixed number; both sides report them as 0.
+        types: types.map((oid) => (oid === BPCHAR || oid === VARCHAR ? 25 : oid < 16384 ? oid : 0)),
         rows: plain(
           result.rows.map((row) =>
             row.map((value, at) =>
-              types[at] === 700 || types[at] === 701 ? number(value) : value,
+              types[at] === 700
+                ? number(value === null ? null : Math.fround(Number(value)))
+                : types[at] === 701
+                  ? number(value)
+                  : value,
             ),
           ),
         ),

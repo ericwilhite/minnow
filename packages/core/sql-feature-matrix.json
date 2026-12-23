@@ -119,6 +119,12 @@
       "notes": "TIMESTAMP 'y-m-d h:m:s' with the time optional. A literal without a zone is UTC, as every datetime in a Minnow database is."
     },
     {
+      "id": "literal.typed",
+      "status": "supported",
+      "example": "SELECT region, UUID 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS id, NUMERIC(6, 1) '1.55' AS price FROM rows WHERE joined >= TIMESTAMPTZ '2026-01-01 00:00:00+00' AND active = BOOLEAN 'true'",
+      "notes": "A type name before a string constant reads the text as that type, as a cast does: TIMESTAMPTZ, TIMESTAMP WITH TIME ZONE, UUID, JSON, JSONB, NUMERIC(p, s), BOOLEAN, the integer, floating-point, and text types, and your own enums. CHAR, BYTEA, and TIMETZ constants are not supported."
+    },
+    {
       "id": "parameter.numbered",
       "status": "supported",
       "example": "SELECT region, amount FROM rows WHERE amount >= $1 ORDER BY amount",

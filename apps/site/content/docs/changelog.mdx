@@ -99,6 +99,10 @@ for the semver and stored-format compatibility policy.
 - **More of PostgreSQL's SQL (`@minnowdb/core`).** Each of these returns PostgreSQL's values, types,
   and errors:
   - Casts between `BOOLEAN` and `INTEGER`: `flag::int`, `n::boolean`, `SUM(done::int)`.
+  - A type name before a string constant, for every type Minnow has: `TIMESTAMPTZ '2026-01-01 00:00+00'`,
+    `TIMESTAMP WITH TIME ZONE '...'`, `UUID '...'`, `JSONB '...'`, `NUMERIC(6, 1) '1.5'`,
+    `BOOLEAN 'true'`, and your own enums. A `DATE` or `TIMESTAMP` constant with an invalid value now
+    fails with PostgreSQL's code, `22007` or `22008`.
 
 ### Changed
 
