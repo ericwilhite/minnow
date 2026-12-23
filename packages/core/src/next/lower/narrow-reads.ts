@@ -8,8 +8,8 @@
  * leaves it out; one that has none left reads no row at all, and counts the index's entries
  * (exec/index-access.ts).
  *
- * When the keys of a lookup name many rows, one scan tests them instead (`readKeys` there), and that
- * reads the column: the lookup then says so (`scanOnly`).
+ * When the keys or the range name many rows, a scan tests them instead (`readPlans` there), and that
+ * reads the column: the source then says so (`scanOnly`).
  */
 import type { Rel } from "../ir/ir.js";
 import { columnsIn, mapColumns } from "./plan.js";
@@ -20,10 +20,11 @@ type IndexRead = Extract<Rel, { op: "keyLookup" | "indexRange" }>;
 const isIndexRead = (rel: Rel): rel is IndexRead =>
   rel.op === "indexRange" || rel.op === "keyLookup";
 
-/** Whether a scan may stand in for the lookup. Counting a list's entries is as fast as one. */
-function scansInstead(rel: Extract<Rel, { op: "keyLookup" }>): boolean {
-  return rel.arrayKeys !== undefined || (rel.keys.length > 1 && rel.columns.length > 0);
-}
+/** Whether a scan may stand in for the read. Counting its entries is faster than any scan. */
+const scansInstead = (rel: IndexRead): boolean =>
+  rel.columns.length > 0 ||
+  rel.emitLocator === true ||
+  (rel.op === "keyLookup" && rel.arrayKeys !== undefined);
 
 export function narrowReads(rel: Rel): Rel {
   const node = mapInputs(rel, narrowReads);
@@ -40,7 +41,7 @@ export function narrowReads(rel: Rel): Rel {
   const place = (from: number) => to.get(from) ?? from;
   const output = source.output.filter((_, at) => read.has(at));
   const narrow = { ...source, columns: source.columns.filter((_, at) => read.has(at)), output };
-  if (narrow.op === "keyLookup" && scansInstead(narrow))
+  if (scansInstead(narrow))
     narrow.scanOnly = source.columns.flatMap((id, at) => {
       const type = source.output[at]?.type;
       return read.has(at) || type === undefined ? [] : [{ id, type }];

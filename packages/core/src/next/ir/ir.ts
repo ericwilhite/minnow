@@ -333,7 +333,7 @@ export type Rel =
       readonly columns: readonly number[];
       /**
        * Key columns that are not output, but that the scan reads which execution may run instead
-       * of a lookup of many keys. Memory is reserved for them.
+       * of reading many rows by the index. Memory is reserved for them.
        */
       readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
@@ -354,8 +354,12 @@ export type Rel =
       readonly indexId: number;
       readonly lower: IndexBound | null;
       readonly upper: IndexBound | null;
+      /** How many leading keys the two bounds share: columns held equal. Default 0. */
+      readonly equal?: number;
       readonly descending: boolean;
       readonly columns: readonly number[];
+      /** As in `keyLookup`. */
+      readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       readonly emitLocator: boolean;
       readonly page?: OrderedPage;
     })

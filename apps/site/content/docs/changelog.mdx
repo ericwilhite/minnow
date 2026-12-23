@@ -221,7 +221,11 @@ for the semver and stored-format compatibility policy.
   with about a million tokens (it was 16,384).
 - **Counts by index (`@minnowdb/core`).** `count(*)` whose only condition is on an index, such as the
   unread messages of one chat, now counts index entries and reads no row. 2,500 matches take 0.6 ms
-  instead of 2 ms.
+  instead of 2 ms, and 500,000 matches in a table of a million rows take 7 ms instead of 215.
+- **Common values (`@minnowdb/core`).** `WHERE status = 'active'` with an index on `status` no longer
+  reads the rows one index entry at a time when most rows match: it finds that out quickly and scans
+  the table once. Half of a million rows take 33 ms instead of 270. A `NULL` in an `IN` list no longer
+  keeps the list from using the index.
 - **Pages by index (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order now reads the
   page's rows from the end of the index instead of the whole table. With an index on `(chat_id, sent_at)`,
   the newest 50 messages of a chat take about 3 ms in a table of a million rows, from 50 to 70 ms

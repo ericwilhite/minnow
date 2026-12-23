@@ -100,6 +100,14 @@ async function check(
       } finally {
         skipping.close();
       }
+      // A count: past the range's last entry, and over the entries of deleted rows.
+      const counting = reader.range(range, direction);
+      try {
+        expect(await counting.skip(expected.length + capacity)).toBe(expected.length);
+        expect(await counting.skip(1)).toBe(0);
+      } finally {
+        counting.close();
+      }
     } finally {
       cursor.close();
       cursor.close();

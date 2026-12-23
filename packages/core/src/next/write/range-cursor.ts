@@ -346,18 +346,20 @@ export class StreamingRangeCursor implements IndexCursor {
       return;
     }
   }
-  #less(a: RangeInput, b: RangeInput): boolean {
+  /** Whether `a` comes before `b` (negative), after it, or names the same entry (0). */
+  #order(a: RangeInput, b: RangeInput): number {
     // Prefix summaries cannot order an unresolved descending maximum against a full head.
     // Resolve all pending overflow inputs first; their one head/input is already admitted.
     const left = a instanceof RunRangeInput && a.pending && (a.ref.encoding ?? 1) === 2;
     const right = b instanceof RunRangeInput && b.pending && (b.ref.encoding ?? 1) === 2;
-    if (left !== right) return left;
+    if (left !== right) return left ? -1 : 1;
     return (
       (compareBytes(a.bytes(), a.keyStart(), a.keyEnd(), b.bytes(), b.keyStart(), b.keyEnd()) ||
-        a.rowId - b.rowId) *
-        this.#direction <
-      0
+        a.rowId - b.rowId) * this.#direction
     );
+  }
+  #less(a: RangeInput, b: RangeInput): boolean {
+    return this.#order(a, b) < 0;
   }
 
   #push(input: RangeInput): void {
@@ -372,8 +374,13 @@ export class StreamingRangeCursor implements IndexCursor {
     this.#heap[k] = input;
   }
   #pop(): RangeInput {
-    const head = need(this.#heap[0]),
-      last = need(this.#heap[--this.#size]);
+    const head = need(this.#heap[0]);
+    this.#size--;
+    if (this.#size > 0) this.#sink(need(this.#heap[this.#size]));
+    return head;
+  }
+  /** Puts `last` where it belongs in a heap whose first place is free. */
+  #sink(last: RangeInput): void {
     let k = 0;
     while (k * 2 + 1 < this.#size) {
       let child = k * 2 + 1;
@@ -386,8 +393,15 @@ export class StreamingRangeCursor implements IndexCursor {
       this.#heap[k] = need(this.#heap[child]);
       k = child;
     }
-    if (this.#size > 0) this.#heap[k] = last;
-    return head;
+    this.#heap[k] = last;
+  }
+  /** The input that comes next once the first one's entries reach it, or null without one. */
+  #rival(): RangeInput | null {
+    if (this.#size < 2) return null;
+    const left = need(this.#heap[1]);
+    if (this.#size === 2) return left;
+    const right = need(this.#heap[2]);
+    return this.#less(right, left) ? right : left;
   }
   /** Upper bound on encoded key byte length for this cursor's admitted plan (available before open). */
   get keyCapacity(): number {
@@ -479,15 +493,20 @@ export class StreamingRangeCursor implements IndexCursor {
     }
     return (this.#entryBytes = key === 0 ? 0 : 2 + (key < 128 ? 1 : 2) + key + 7);
   }
-  /** Skip-only work is outside next's hot visibility loop. -1 means ordinary resolution. */
-  *#skipAhead(limit: number): Generator<Promise<unknown>, number, unknown> {
+  /** Whether whole blocks or runs of the first input may be skipped (`#skipAhead`). */
+  #maySkipAhead(): boolean {
     // A current-write-prefix view (Statement.readOwn, checks) sees the statement's own puts
     // before Statement.end checks uniqueness, so a staged run may hold a duplicate key. Only
     // the ordinary merge reports it; counts would step over it.
     if (this.index.def.unique && this.index.table.snapshot.bound >= PENDING_BASE + MAX_STATEMENTS)
-      return -1;
+      return false;
     const head = need(this.#heap[0]);
-    if (!(head instanceof RunRangeInput) || !head.pure || !this.#disjoint(head)) return -1;
+    return head instanceof RunRangeInput && head.pure && this.#disjoint(head);
+  }
+  /** Skip-only work is outside next's hot visibility loop. -1 means ordinary resolution. */
+  *#skipAhead(limit: number): Generator<Promise<unknown>, number, unknown> {
+    const head = need(this.#heap[0]);
+    if (!(head instanceof RunRangeInput)) return -1;
     if (head.pending) {
       if (head.limit !== Infinity) return -1;
       if (head.ref.entryCount <= limit) {
@@ -559,6 +578,10 @@ export class StreamingRangeCursor implements IndexCursor {
     let count = 0,
       checked = 0;
     const unique = this.index.def.unique;
+    // An entry of the first input that comes before the next input's is nobody else's: a run's
+    // entries go out without the heap for as long as they do.
+    let rival: RangeInput | null | undefined;
+    let order = 0;
     while (!this.#stopped() && this.#size > 0 && count < limit) {
       if (keys !== null && count > 0 && keys.pos + keys.maxKeyBytes > keys.bytes.length) break;
       if ((checked++ & 63) === 0) {
@@ -566,7 +589,8 @@ export class StreamingRangeCursor implements IndexCursor {
         if (taskClock.due()) yield yieldTask();
         if (this.#stopped()) break;
       }
-      if (out === null) {
+      if (out === null && this.#maySkipAhead()) {
+        rival = undefined;
         const skipped = yield* this.#skipAhead(limit - count);
         if (skipped >= 0) {
           count += skipped;
@@ -575,6 +599,7 @@ export class StreamingRangeCursor implements IndexCursor {
       }
       const head = need(this.#heap[0]);
       if (head instanceof RunRangeInput && head.pending) {
+        rival = undefined;
         this.#pop();
         const opened = head.open();
         if (opened instanceof Promise) yield opened;
@@ -590,13 +615,20 @@ export class StreamingRangeCursor implements IndexCursor {
         }
         continue;
       }
-      if (this.#size === 1 && head instanceof RunRangeInput) {
+      if (rival === undefined) {
+        rival = this.#rival();
+        order = rival === null ? -1 : this.#order(head, rival);
+      }
+      if (order < 0 && head instanceof RunRangeInput) {
         const key = head.bytes(),
           start = head.keyStart(),
           length = head.keyEnd() - start,
           row = head.rowId,
           dead = head.tombstone;
-        if (!dead) {
+        // Two live rows of a unique key are only seen one entry at a time.
+        if (out === null && !unique && (head.ref.encoding ?? 1) !== 2)
+          count += head.skipBefore(limit - count, rival);
+        else if (!dead) {
           if (unique) {
             if (
               this.#previousLength === length &&
@@ -625,12 +657,20 @@ export class StreamingRangeCursor implements IndexCursor {
         }
         if (this.#stopped()) return count;
         if (!ready) {
-          this.#size = 0;
+          rival = undefined;
+          this.#pop();
           const next = this.#advanceChain(head);
           if (next !== null) this.#push(next);
+        } else if (rival !== null) {
+          order = this.#order(head, rival);
+          if (order > 0) {
+            rival = undefined;
+            this.#sink(head);
+          }
         }
         continue;
       }
+      rival = undefined;
       const first = head,
         key = first.bytes(),
         start = first.keyStart(),

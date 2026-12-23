@@ -138,7 +138,7 @@ function conjunction(conjuncts: readonly ScalarExpr[]): ScalarExpr | null {
 
 /** Key column `id` as the scan that stands in for a lookup reads it, or null when it does not. */
 function keyColumn(
-  rel: Extract<Rel, { op: "keyLookup" }>,
+  rel: IndexRel,
   id: number | undefined,
 ): Extract<ScalarExpr, { op: "column" }> | null {
   const read = id === undefined ? -1 : rel.columns.indexOf(id);
@@ -163,7 +163,7 @@ function prefixConjuncts(
   return conjuncts;
 }
 
-/** The scan filter of a lookup of a list's keys, or null when they differ in more than the last part. */
+/** The scan filter of a lookup of the query's keys, or null when they differ in more than the last part. */
 function listFilter(
   rel: Extract<Rel, { op: "keyLookup" }>,
   indexColumnIds: readonly number[],
@@ -180,6 +180,35 @@ function listFilter(
   const arg = keyColumn(rel, indexColumnIds[prefix.length]);
   if (conjuncts === null || arg === null) return null;
   conjuncts.push({ op: "inList", arg, list, negated: false, collation: null, type: BOOL });
+  return conjunction(conjuncts);
+}
+
+/** The scan filter of a range, or null when its bounds are more than one column's. */
+function rangeFilter(
+  rel: Extract<Rel, { op: "indexRange" }>,
+  indexColumnIds: readonly number[],
+): ScalarExpr | null {
+  const equal = rel.equal ?? 0;
+  const conjuncts: ScalarExpr[] = [];
+  const compare = (at: number, cmp: "=" | "<" | "<=" | ">" | ">=", right: ScalarExpr) => {
+    const left = keyColumn(rel, indexColumnIds[at]);
+    if (left !== null)
+      conjuncts.push({ op: "compare", cmp, left, right, collation: null, type: BOOL });
+    return left !== null;
+  };
+  for (const right of (rel.lower ?? rel.upper)?.keys.slice(0, equal) ?? [])
+    if (!compare(conjuncts.length, "=", right)) return null;
+  for (const [bound, cmp] of [
+    [rel.lower, ">"],
+    [rel.upper, "<"],
+  ] as const) {
+    if (bound === null) continue;
+    const right = bound.keys[equal];
+    // Without a key of its own, a bound that excludes the shared ones leaves an empty range.
+    if (bound.keys.length > equal + 1 || (right === undefined && !bound.inclusive)) return null;
+    if (right !== undefined && !compare(equal, bound.inclusive ? `${cmp}=` : cmp, right))
+      return null;
+  }
   return conjunction(conjuncts);
 }
 
@@ -477,10 +506,11 @@ export function lookupSegments(
   keyMinimum: number,
   bound: number = BATCH_ROWS,
   onOverflow?: (arrayCount: number) => void,
+  onManyRows?: () => void,
 ): Promise<WindowSegments | null> {
   return trackSizing(
     runtime.signal,
-    readLookup(runtime, plan, rel, keyMinimum, bound, onOverflow),
+    readLookup(runtime, plan, rel, keyMinimum, bound, onOverflow, onManyRows),
   ) as Promise<WindowSegments | null>;
 }
 
@@ -516,6 +546,7 @@ async function readLookup(
   keyMinimum: number,
   bound: number,
   onOverflow?: (arrayCount: number) => void,
+  onManyRows?: () => void,
 ): Promise<WindowSegments | null> {
   // A preparation admission (exec/preparation.ts): it never waits while the query holds memory.
   const { governor } = runtime,
@@ -751,6 +782,7 @@ async function readLookup(
     }
     if (state.over) {
       if (selectivityOverflow) onOverflow?.(overflowArrayCount);
+      if (state.filled >= BATCH_ROWS) onManyRows?.();
       return null;
     }
     // The selected locators, distinct and ascending, copied into the charged list.
@@ -828,6 +860,8 @@ export interface IndexReadObserver {
   read(rows: number): void;
   /** `entries` were counted and their rows left unread, by a point count (fast-point.ts) or not. */
   counted?(entries: number, point: boolean): void;
+  /** A scan of the table reads the rows in place of the index. */
+  scanned?(): void;
 }
 let observer: IndexReadObserver | null = null;
 /** Test seam: see `IndexReadObserver`. */
@@ -1398,6 +1432,10 @@ class IndexFetch implements Operator {
       this.#last = locator;
       length++;
     }
+    await this.pushRows(length);
+  }
+  /** `length` rows of no columns, whose entries were counted. */
+  async pushRows(length: number): Promise<void> {
     this.runtime.signal.throwIfAborted();
     noteCounted(length, false);
     if (length === 0 || this.stopped()) return;
@@ -1544,6 +1582,8 @@ export async function runIndexAccess(
   fallbackTargetBytes: number = indexFetchTarget(runtime.governor.capBytes),
   preprobedOverflowCount?: number,
   preprobedLocators?: Float64Array,
+  /** Whether memory was reserved for a scan in place of the lookup. */
+  mayScan = false,
   /** The rows of a page of the range, when only those are needed (ordered-page.ts). */
   pageOf?: (table: TableSnapshot) => Promise<Float64Array | null>,
 ): Promise<void> {
@@ -1566,7 +1606,7 @@ export async function runIndexAccess(
       runtime.pipeline();
     }
   };
-  const scanOnly = (rel.op === "keyLookup" ? rel.scanOnly : undefined) ?? [];
+  const scanOnly = rel.scanOnly ?? [];
   const runArrayFallbackScan = async (
     table: TableSnapshot,
     fallbackFilter: ScalarExpr | null,
@@ -1592,6 +1632,7 @@ export async function runIndexAccess(
     const targetBytes = extra !== null ? desiredTarget : baseTarget;
     const scanBudget: ByteBudget = extra?.budget ?? grant;
     startPipeline();
+    observer?.scanned?.();
     const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
     const scanContext: CompileContext = {
       ...context,
@@ -1721,11 +1762,8 @@ export async function runIndexAccess(
   // When optional sizing already found a lookup's few rows on the same pinned snapshot, they are
   // read without probing the index a second time: its locators are sorted and distinct. A page of
   // the range is likewise a few known rows.
-  const known =
-    rel.op === "indexRange"
-      ? await pageOf?.(await runtime.table(rel.tableId, grant))
-      : preprobedLocators;
-  if (known != null && known.length <= BATCH_ROWS) {
+  const known = (await pageOf?.(await runtime.table(rel.tableId, grant))) ?? preprobedLocators;
+  if (known !== undefined && known.length <= BATCH_ROWS) {
     const fetch = new IndexFetch(
       runtime,
       rel,
@@ -1864,22 +1902,22 @@ export async function runIndexAccess(
   let gathered = 0;
   let step = canStop || rowsNeeded !== undefined ? 32 : locators.length;
   let pushed = false;
-  /** The scan a lookup of several keys could be instead. */
-  let instead: { readonly keys: number; readonly maxRows: number } | null = null;
-  /** Keys looked up so far, and whether they name so many rows that a scan reads them sooner. */
-  let begun = 0;
-  let tooMany = false;
+  /** The rows from which on a scan is sooner than the lookup, when there can be one. */
+  let scanRows = Infinity;
+  /** Once a batch is full, the keys' entries are only counted, up to that number: -1 before. */
+  let entries = -1;
   const pushGathered = async (all = false) => {
     if (gathered === 0 || stopped()) return;
-    // One full batch of the first keys' rows tells about the others'.
-    if (instead !== null && !pushed && !all && gathered === locators.length) {
-      const expected = (gathered * instead.keys) / begun;
-      const needed = rowsNeeded?.() ?? (canStop ? 0 : Infinity);
-      if (Math.min(expected, needed) > instead.maxRows) {
-        tooMany = true;
-        gathered = 0;
-        return;
-      }
+    // Counting entries takes far less than reading the rows they name.
+    if (
+      !pushed &&
+      !all &&
+      gathered === locators.length &&
+      (rowsNeeded?.() ?? (canStop ? 0 : Infinity)) > scanRows
+    ) {
+      entries = gathered;
+      gathered = 0;
+      return;
     }
     const length = gathered;
     gathered = 0;
@@ -1894,6 +1932,9 @@ export async function runIndexAccess(
     step = Math.min(4 * step, locators.length);
     await pushAndWait(sort ?? fetch, { length, selection: null, columns: [vector] });
   };
+  // Without columns, and with no key given twice, entries are rows already.
+  const rowless =
+    rel.columns.length === 0 && rel.emitLocator !== true && seen === null && sort === null;
   const run = async (plan: IndexRangePlan) => {
     runtime.signal.throwIfAborted();
     const cursor = plan.open({ budget: keyGrant, signal: runtime.signal });
@@ -1902,11 +1943,23 @@ export async function runIndexAccess(
       for (;;) {
         runtime.signal.throwIfAborted();
         if (stopped()) break;
+        if (rowless) {
+          const n = await cursor.skip(step);
+          if (n === 0) break;
+          step = Math.min(4 * step, locators.length);
+          await fetch.pushRows(n);
+          continue;
+        }
+        if (entries >= 0) {
+          const n = entries > scanRows ? 0 : await cursor.skip(scanRows + 1 - entries);
+          if (n === 0) break;
+          entries += n;
+          continue;
+        }
         const n = await cursor.next(locators.subarray(gathered, step));
         if (n === 0) break;
         gathered += n;
         if (gathered === step) await pushGathered();
-        if (tooMany) break;
       }
     } finally {
       cursor.close();
@@ -1914,8 +1967,26 @@ export async function runIndexAccess(
     }
   };
   /** Reads the rows of `count` keys, by `scan` when that is sooner and there is room for it. */
-  const readKeys = async (
+  const readKeys = (
     keys: () => AsyncIterable<Uint8Array>,
+    count: number,
+    liveRows: number,
+    scan: (() => Promise<boolean>) | null,
+  ): Promise<void> =>
+    readPlans(
+      async function* () {
+        for await (const key of keys()) {
+          const plan = index.planProbe?.(key);
+          if (!plan) throw new TypeError("Native index has no probe cursor");
+          yield plan;
+        }
+      },
+      count,
+      liveRows,
+      scan,
+    );
+  const readPlans = async (
+    plans: () => AsyncIterable<IndexRangePlan>,
     count: number,
     liveRows: number,
     scan: (() => Promise<boolean>) | null,
@@ -1929,21 +2000,18 @@ export async function runIndexAccess(
         (await scan())
       )
         return;
-      instead = { keys: count, maxRows: lookupRowsLimit(liveRows) };
+      scanRows = lookupRowsLimit(liveRows);
     }
     for (;;) {
-      for await (const key of keys()) {
+      for await (const plan of plans()) {
         if (stopped()) return;
-        begun++;
-        const plan = index.planProbe?.(key);
-        if (!plan) throw new TypeError("Native index has no probe cursor");
         await run(plan);
-        if (tooMany) break;
+        if (entries > scanRows) break;
       }
-      if (!tooMany || (await scan?.()) === true) return;
-      // There is no room for a scan: from the first key again, none of whose rows went on.
-      instead = null;
-      tooMany = false;
+      if (entries < 0 || (entries > scanRows && (await scan?.()) === true)) return;
+      // Not that many, or no room for a scan: from the first key again. None of the rows went on.
+      scanRows = Infinity;
+      entries = -1;
     }
   };
   startPipeline();
@@ -1951,6 +2019,24 @@ export async function runIndexAccess(
   const maxScanFilterBytes = Math.floor(
     (runtime.governor.capBytes - runtime.governor.reserveBytes) / 4,
   );
+  /** The scan with `filter` that may stand in for this read, and the table's rows. */
+  const scanFor = async (
+    filter: ScalarExpr | null,
+  ): Promise<{ liveRows: number; scan: (() => Promise<boolean>) | null }> => {
+    const filterBytes = expressions.length * 256 + BATCH_ROWS * 32 + 65_536;
+    if (!mayScan || filter === null || filterBytes > maxScanFilterBytes)
+      return { liveRows: 0, scan: null };
+    const table = await runtime.table(rel.tableId, grant);
+    return {
+      liveRows: table.liveRowCount,
+      scan: async () => {
+        // The filter reads keys a subquery gives, which must have run by then.
+        if ((runtime.params.pendingInitSlots?.size ?? 0) > 0)
+          for (const tuple of expressions) await encode(tuple, secondKey);
+        return runArrayFallbackScan(table, filter, filterBytes, false);
+      },
+    };
+  };
   try {
     if (rel.op === "keyLookup" && rel.arrayKeys !== undefined) {
       const arrayExpr = rel.arrayKeys;
@@ -2118,22 +2204,7 @@ export async function runIndexAccess(
           yield key;
         }
       };
-      let scan: (() => Promise<boolean>) | null = null;
-      let liveRows = 0;
-      // Counting entries reads no rows, nor a column to scan for: a scan would not be sooner.
-      const filter = expressions.length > 1 ? listFilter(rel, index.def.columnIds) : null;
-      if (filter !== null) {
-        const table = await runtime.table(rel.tableId, grant);
-        const filterBytes = expressions.length * 256 + BATCH_ROWS * 32 + 65_536;
-        liveRows = table.liveRowCount;
-        if (filterBytes <= maxScanFilterBytes)
-          scan = async () => {
-            // The filter reads keys a subquery gives, which must have run by then.
-            if ((runtime.params.pendingInitSlots?.size ?? 0) > 0)
-              for (const tuple of expressions) await encode(tuple, secondKey);
-            return runArrayFallbackScan(table, filter, filterBytes, false);
-          };
-      }
+      const { liveRows, scan } = await scanFor(listFilter(rel, index.def.columnIds));
       await readKeys(listKeys, expressions.length, liveRows, scan);
     } else {
       const lower = rel.lower === null ? null : await encode(expressions[0] ?? [], firstKey);
@@ -2149,9 +2220,19 @@ export async function runIndexAccess(
               ? null
               : { kind: rel.upper?.inclusive ? "through" : "before", key: upper },
         };
-        const plan = index.planRange?.(range, rel.descending ? "desc" : "asc");
-        if (!plan) throw new TypeError("Native index has no range plan");
-        await run(plan);
+        const { liveRows, scan } = await scanFor(
+          rel.descending ? null : rangeFilter(rel, index.def.columnIds),
+        );
+        await readPlans(
+          async function* () {
+            const plan = index.planRange?.(range, rel.descending ? "desc" : "asc");
+            if (!plan) throw new TypeError("Native index has no range plan");
+            yield plan;
+          },
+          1,
+          liveRows,
+          scan,
+        );
       }
     }
     await pushGathered(true);

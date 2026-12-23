@@ -198,7 +198,7 @@ histories beside PGlite) and `write/key-sort.test.ts` / `write/key-delta-batch.t
 - **An index read leaves out the columns only its own condition used** (`lower/narrow-reads.ts`). When
   none is left, as in `count(*) WHERE chat = 7`, the entries are counted and no row is read: by the
   point count (`exec/fast-point.ts`), which holds one cursor for as long as it takes, or as rows of no
-  columns (`IndexFetch.#count`). An index cursor gives visible rows only, so the entries are the rows.
+  columns (`IndexFetch.pushRows`). An index cursor gives visible rows only, so the entries are the rows.
 - **MERGE writes a batch's rows by clause** (`MergeWriter.#writeTogether`) when the target has no
   trigger, full-text index, generated column or closed text set (`allowedValues`) and no clause calls a sequence. Every
   value is computed and checked before the first write; if one is refused, the batch is done again
@@ -734,6 +734,8 @@ in primary, unique and non-unique indexes over both stores, then checks retry an
 ## Streaming index ranges
 
 Ordered range cursors merge one head per durable run, memtable delta and visible staging run.
+While a run's next entries come before every other input's, they leave without the heap, and a count
+passes that stretch of the block by a search for its end (`skipBefore`, `write/range-input.ts`).
 They stop when the caller's output fills. `IndexCursor.skip(n)` advances the same visibility
 merge without producing locators and returns the number skipped. A primary-index coverage
 witness (stored entry count equals stored live-row count) proves that its runs contain distinct
@@ -2389,10 +2391,11 @@ encoded-key duplicate checks; larger complete query lists mark the rows they rea
 bitmap, which grows in memory while there is room (up to a sixteenth of the cap) and then uses one
 spill file (`exec/modify-target-set.ts`). The rows of many keys gather into batches, so each page is
 decoded once. The planner has no count of distinct values, so execution decides between the index and
-a scan (`readKeys` in `exec/index-access.ts`), for `IN` and `= ANY(array)` alike: a list longer than
-one key per 1,800 rows is scanned for at once; otherwise, when the first batch of 2,048 rows says
-that the keys name more than one row in 100, that batch is dropped and one scan tests the keys. A
-scan reads the key column, which the lookup itself may not output: its plan says so (`scanOnly`).
+a scan (`readPlans` in `exec/index-access.ts`), for one value, a range, `IN` and `= ANY(array)` alike:
+a list longer than one key per 1,800 rows is scanned for at once; otherwise, when 2,048 rows are found
+before any was read, the other entries are only counted, and past one row in 100 a scan tests the
+condition instead. A scan reads the key column, which the lookup itself may not output: its plan says
+so (`scanOnly`). It also needs more memory: with little room the read stays on the index.
 Partial probes and multi-key modifications sort and deduplicate locators with spill,
 retaining physical target order for writes. Serial join, aggregation and binary EXCEPT inputs reuse
 one prepaid cursor workspace after the preceding cursor has closed and repaid its loan; recursive,

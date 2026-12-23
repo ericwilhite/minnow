@@ -1637,9 +1637,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       (rel.arrayKeys.op === "param" &&
         !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
         rel.arrayKeys.slot < plan.parameters.length));
-  /** A lookup of several keys the query lists. */
-  const isListLookup = (rel: IndexRel): boolean =>
-    rel.op === "keyLookup" && rel.arrayKeys === undefined && rel.keys.length > 1;
+  /** Lookups of keys the query lists whose memory was sized for a scan in their place. */
+  const scannableLookups = new WeakMap<QueryRuntime, Set<number>>();
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
@@ -2515,8 +2514,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           32768 +
           indexFetchTarget(cap) +
           (trackLocators(runtime) ? MODIFY_TARGET_SET_BYTES : 0);
-        const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
-        const scanOnly = (rel.op === "keyLookup" ? rel.scanOnly : undefined) ?? [];
+        const scanOnly = rel.scanOnly ?? [];
         const read = [...input, ...scanOnly.map(({ type }) => type)];
         readSources.set(rel.id, {
           id: rel.id,
@@ -2526,8 +2524,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           stagingBytes: memoryScanBufferBytes(read),
           windowBytes: 0,
           rows: null,
-          // Several keys may be scanned for, a batch at a time, unless sizing finds their rows.
-          ...(dynamicArrayLookup || isListLookup(rel) ? {} : { batchRows: 1, selectedRow: true }),
         });
         fixed(rel, minimum, rel.id);
         const sort =
@@ -2568,11 +2564,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             () => stops.some((stop) => stop()),
             stops.length > 0,
             rowsNeeded,
-            dynamicArrayLookup
-              ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
-              : indexFetchTarget(runtime.sizingBytes),
+            Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024),
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
+            scannableLookups.get(runtime)?.has(rel.id) === true,
             rel.op === "indexRange" && rel.page !== undefined
               ? (table) => pageLocators(runtime, rel, table)
               : undefined,
@@ -6657,6 +6652,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           caches,
         );
       };
+      // Whether lookups of many rows may become scans: not once a sizing with them was over the cap.
+      let scanLookups = true;
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
@@ -6677,6 +6674,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         bounds.clear();
         arrayLookupOverflows.delete(runtime);
         arrayLookupLocators.delete(runtime);
+        scannableLookups.delete(runtime);
         // Each lookup's segment list stays held (charged, a preparation admission) through every
         // sizing of its source in this pass, so none of them sizes the whole table.
         const held: Array<{ release(): void }> = [];
@@ -6704,9 +6702,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 runtime.sourceView(),
                 {
                   ...source,
-                  ...(selectedRows && found?.locators !== undefined
-                    ? { batchRows: 1 as const, selectedRow: true as const }
-                    : {}),
+                  ...(selectedRows ? { batchRows: 1 as const, selectedRow: true as const } : {}),
                   windowBytes: windows ? source.windowBytes : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
@@ -6736,6 +6732,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               scanRecipes.has(source.id) && !(windows && source.windowBytes > 0)
                 ? boundSpan(runtime.sizingBytes / 16, (span) => sizeInterval(span, found))
                 : sizeInterval(BATCH_ROWS, found, selectedRows);
+            const matches = { many: false };
             // A lookup's keys name its segments. The list and the sizing that follows are
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
@@ -6762,16 +6759,19 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                         }
                         map.set(source.id, arrayCount);
                       },
+                      () => {
+                        matches.many = true;
+                      },
                     ),
                   );
             const pureArrayLookup = lookup !== undefined && isPureArrayLookup(lookup.rel, runtime);
+            const readsArray = lookup?.rel.op === "keyLookup" && lookup.rel.arrayKeys !== undefined;
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
               // Execution reads a few rows found here without looking their keys up again.
               if (
-                lookup?.rel.op === "keyLookup" &&
-                (pureArrayLookup || lookup.rel.arrayKeys === undefined) &&
+                (pureArrayLookup || !readsArray) &&
                 found.locators !== undefined &&
                 found.locators.length <= MAX_REUSED_LOCATORS
               ) {
@@ -6813,12 +6813,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               }
             }
             const segments = selection(found ?? undefined);
-            const bound: ReadBound = yield* readValue(
-              sizeMain(
-                found ?? undefined,
-                pureArrayLookup || (lookup !== undefined && isListLookup(lookup.rel)),
-              ),
-            );
+            // An index read takes a row at a time, unless a scan of batches may stand in for it.
+            let selectedRows = false;
+            if (lookup !== undefined)
+              if (readsArray) selectedRows = pureArrayLookup && found?.locators !== undefined;
+              else if (
+                scanLookups &&
+                found === null &&
+                (lookup.rel.columns.length > 0 || lookup.rel.emitLocator === true) &&
+                (matches.many || (lookup.rel.op === "keyLookup" && lookup.rel.keys.length > 1))
+              ) {
+                const scannable = scannableLookups.get(runtime) ?? new Set();
+                scannableLookups.set(runtime, scannable.add(source.id));
+              } else selectedRows = true;
+            const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined, selectedRows));
             bounds.set(source.id, bound);
             if (bound.batchRows === 1) {
               if (boundedColumns === null) {
@@ -7055,6 +7063,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // recipe or wait for memory the statement does not need: measure the values first.
         if (coarseValues && !exactValues && 2 * (minimum + progress) > budgetRoom) {
           exactValues = true;
+          continue;
+        }
+        if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {
+          scanLookups = false;
           continue;
         }
         if (

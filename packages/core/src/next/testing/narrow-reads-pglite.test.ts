@@ -20,11 +20,13 @@ import { StorageCore } from "./storage-core.js";
 type Source = Extract<Rel, { op: "keyLookup" | "indexRange" }>;
 
 const counted: Array<{ entries: number; point: boolean }> = [];
+let scans = 0;
 beforeAll(() => {
   observeIndexReads({
     take: (rows) => rows,
     read: () => undefined,
     counted: (entries, point) => counted.push({ entries, point }),
+    scanned: () => scans++,
   });
 });
 afterAll(() => {
@@ -116,6 +118,12 @@ describe("against PostgreSQL", () => {
       fc.oneof({ weight: 1, arbitrary: fc.constant(0) }, { weight: 3, arbitrary: fc.nat(62) }),
       { minLength: 3, maxLength: 3 },
     ),
+    /** The comparisons of a range, with its first and its second value. */
+    bounds: fc.constantFrom(
+      ...([">= <", "> <=", ">= <=", "> <", ">=", ">", "<", "<="] as const).map((ops) =>
+        ops.split(" "),
+      ),
+    ),
     beside: fc.constantFrom("none", "none", "none", "same column", "other column"),
     parameters: fc.boolean(),
     shape: fc.constantFrom(
@@ -152,21 +160,20 @@ describe("against PostgreSQL", () => {
           };
           const narrow = second ?? lead;
           const first = second === undefined ? "" : `${lead} = ${value(0, lead)} AND `;
-          const tail = [q.values[1] ?? 0, q.values[2] ?? 0].sort((x, y) => x - y);
+          const [low, high] = [1, 2].sort((x, y) => (q.values[x] ?? 0) - (q.values[y] ?? 0));
+          const range = (at: number) => value((at === 0 ? low : high) ?? 0, narrow);
           const where =
             q.condition === "null"
               ? `${first}${narrow} = NULL`
               : q.condition === "one value"
                 ? `${first}${narrow} = ${value(1, narrow)}`
                 : q.condition === "values"
-                  ? `${first}${narrow} IN (${value(1, narrow)}, ${value(2, narrow)}, ${value(1, narrow)})`
+                  ? `${first}${narrow} IN (${value(1, narrow)}, ${value(2, narrow)}, ${value(1, narrow)}${(q.values[0] ?? 0) % 2 === 0 ? ", NULL" : ""})`
                   : q.condition === "many values"
                     ? `${first}${narrow} IN (${Array.from({ length: 40 }, (_, at) => value(at + 1, narrow)).join(", ")})`
                     : q.condition === "any of an array"
                       ? `${first}${narrow} = ANY(ARRAY[${value(1, narrow)}, ${value(2, narrow)}, NULL])`
-                      : q.condition === "range" || second === undefined
-                        ? `${first}${narrow} >= ${narrow === "s" ? value(1, narrow) : String(tail[0])} AND ${narrow} ${narrow === "s" ? "IS NOT NULL" : `< ${String(tail[1])}`}`
-                        : `${first}${narrow} > ${value(1, narrow)}`;
+                      : `${first}${q.bounds.map((op, at) => `${narrow} ${op} ${range(at)}`).join(" AND ")}`;
           const beside =
             q.beside === "none"
               ? ""
@@ -199,6 +206,7 @@ describe("against PostgreSQL", () => {
           if (lowered.kind !== "query") throw new Error("Expected a query");
           checkPlan(lowered.plan, core.context().catalog);
           counted.length = 0;
+          scans = 0;
           const result = await core.execute(sql, parameters);
           if (!("batches" in result)) throw new Error("Expected rows");
           const text = (rows: ReadonlyArray<Record<string, unknown>>) =>
@@ -214,6 +222,11 @@ describe("against PostgreSQL", () => {
           reach.reach(q.parameters ? "keys from parameters" : "keys from the statement");
           reach.reach(`condition: ${q.condition}`);
           reach.reach(`beside: ${q.beside}`);
+          if (scans > 0 && q.condition !== "null") {
+            reach.reach(`scanned: ${q.condition}`);
+            if (q.condition.endsWith("range"))
+              for (const op of q.bounds) reach.reach(`scanned: ${op}`);
+          }
           if (source.columns.length > 0) {
             // A comparison with NULL stays a condition, and an array may be tested by a scan.
             const kept = q.condition === "null" || q.condition === "any of an array";

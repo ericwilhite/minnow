@@ -37,7 +37,13 @@ import {
 } from "../temporal.js";
 import { arrayValueCount } from "../vector/array-value.js";
 import type { Typed } from "./coerce.js";
-import { dateLiteral, integerLiteralValue, textLiteral, timestampLiteral } from "./literals.js";
+import {
+  dateLiteral,
+  integerLiteralValue,
+  isNullLiteral,
+  textLiteral,
+  timestampLiteral,
+} from "./literals.js";
 import {
   andOf,
   columnsIn,
@@ -100,6 +106,9 @@ function isKey(expr: ScalarExpr): boolean {
     expr.type.kind !== "text"
   );
 }
+
+const isNullKey = (expr: ScalarExpr): boolean =>
+  isNullLiteral(expr) || (expr.op === "cast" && isNullKey(expr.input));
 
 const sameBaseKind = (a: ScalarExpr, b: ScalarExpr) => a.type.kind === b.type.kind;
 
@@ -682,13 +691,14 @@ export function factsOf(conjuncts: readonly Typed[]): Facts {
     if (expr.op === "inList" && !expr.negated && expr.arg.op === "column") {
       const position = expr.arg.index;
       if (expr.list.length > 0) facts.nonNull.add(position);
+      // A NULL in the list selects no row.
+      const keys = expr.list.filter((item) => !isNullKey(item));
       if (
-        expr.list.length > 0 &&
+        keys.length > 0 &&
         byteCollation(expr.collation) &&
-        expr.list.every((item) => isKey(item) && sameBaseKind(item, expr.arg))
+        keys.every((item) => isKey(item) && sameBaseKind(item, expr.arg))
       )
-        if (!facts.lists.has(position))
-          facts.lists.set(position, { keys: expr.list, conjunct: index });
+        if (!facts.lists.has(position)) facts.lists.set(position, { keys, conjunct: index });
       continue;
     }
     if (expr.op === "like") {
@@ -1016,6 +1026,7 @@ export function accessPath(
       indexId: index.id,
       lower: bound(lower),
       upper: bound(upper),
+      equal: prefix.length,
       descending: false,
       columns: [...read.columns],
       emitLocator: locator,

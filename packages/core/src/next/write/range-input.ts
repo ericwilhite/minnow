@@ -328,6 +328,46 @@ export class RunRangeInput implements RangeInput {
    * Leave the generator at the last consumed ordinal; advance resumes at its successor.
    */
   skipBlock(max: number): number {
+    return this.#skipEntries(max, this.direction > 0 ? this.#count - 1 : 0);
+  }
+  /** Consumes the entries of the current block that come before `rival`'s (all, without one) and
+   * within the range, up to `max` puts, and returns how many are puts. The current entry must be
+   * one of them. As after `skipBlock`, advance resumes at the successor. */
+  skipBefore(max: number, rival: RangeInput | null): number {
+    const step = this.direction,
+      end = step > 0 ? this.#count : -1;
+    // Steps that double, then halve: a few entries cost a few comparisons.
+    let last = this.#ordinal,
+      width = 1;
+    while ((last + width * step - end) * step < 0 && this.#before(last + width * step, rival)) {
+      last += width * step;
+      width *= 2;
+    }
+    for (; width >= 1; width = width >>> 1)
+      if ((last + width * step - end) * step < 0 && this.#before(last + width * step, rival))
+        last += width * step;
+    return this.#skipEntries(max, last);
+  }
+  /** Whether the block's entry at `ordinal` is within the range and before `rival`'s entry. */
+  #before(ordinal: number, rival: RangeInput | null): boolean {
+    const view = this.#view,
+      bytes = this.#bytes,
+      end = ordinal + 1 < this.#count ? view.getUint16(4 + ordinal * 2, true) : bytes.length;
+    let at = view.getUint16(2 + ordinal * 2, true);
+    if (at < 2 + this.#count * 2 || end > bytes.length || end - at < 8)
+      throw new StoreCorruptionError("Invalid index entry bounds");
+    while ((bytes[at++] ?? 0) >= 128 && at < end - 7);
+    if (rangeSide(this.range, bytes, at, end - 7) * this.direction > 0) return false;
+    if (rival === null) return true;
+    const row = view.getUint32(end - 7, true) + view.getUint16(end - 3, true) * 2 ** 32;
+    return (
+      (compareBytes(bytes, at, end - 7, rival.bytes(), rival.keyStart(), rival.keyEnd()) ||
+        row - rival.rowId) *
+        this.direction <
+      0
+    );
+  }
+  #skipEntries(max: number, end: number): number {
     if (this.#keys !== null) throw new TypeError("Overflow runs require exact key iteration");
     const bytes = this.#bytes,
       view = this.#view;
@@ -335,13 +375,13 @@ export class RunRangeInput implements RangeInput {
       last = this.#ordinal,
       visible = -1;
     if (this.pure && this.limit === Infinity) {
-      count = Math.min(max, this.direction > 0 ? this.#count - this.#ordinal : this.#ordinal + 1);
+      count = Math.min(max, (end - this.#ordinal) * this.direction + 1);
       last = this.#ordinal + (count - 1) * this.direction;
       visible = last;
     } else
       for (
         let ordinal = this.#ordinal;
-        ordinal >= 0 && ordinal < this.#count && count < max;
+        (end - ordinal) * this.direction >= 0 && count < max;
         ordinal += this.direction
       ) {
         const start = view.getUint16(2 + ordinal * 2, true);

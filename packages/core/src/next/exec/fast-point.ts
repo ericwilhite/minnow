@@ -70,8 +70,8 @@ type ProjectRel = Extract<Rel, { op: "project" }>;
 type AggRel = Extract<Rel, { op: "aggregate" }>;
 
 const FAST_MAX_ROWS = 64;
-/** Index entries a longer count reads at a time: their 16 KiB are in `FAST_SCRATCH_BASE_BYTES`. */
-const COUNT_STEP_ROWS = 2048;
+/** Index entries a longer count passes at a time. */
+const COUNT_STEP_ROWS = 65_536;
 const FAST_MAX_KEYS = 16;
 const FAST_MAX_VARLEN_BYTES = 32 * 1024;
 const FAST_SCRATCH_BASE_BYTES = 128 * 1024;
@@ -1701,15 +1701,13 @@ function tryFastCount(
 
 /** The entries `cursor` has left, `counted` before them included. */
 async function countOn(cursor: IndexCursor, counted: number, signal: AbortSignal): Promise<number> {
-  const entries = new Float64Array(COUNT_STEP_ROWS);
   for (;;) {
-    const pause = pauseIfDue({ signal });
-    if (pause !== undefined) await pause;
-    const next = cursor.next(entries);
-    const read = isPromise(next) ? await next : next;
+    const read = await cursor.skip(COUNT_STEP_ROWS);
     signal.throwIfAborted();
     if (read === 0) return counted;
     counted += read;
+    const pause = pauseIfDue({ signal });
+    if (pause !== undefined) await pause;
   }
 }
 
