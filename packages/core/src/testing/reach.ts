@@ -15914,6 +15914,88 @@ export const SIZING_READS_REACH = [
 ] as const;
 
 /**
+ * Range joins against PostgreSQL (next/testing/range-join-pglite.test.ts): the join kinds, the
+ * shapes of a condition the sorted index reads differently, and the values that order specially.
+ */
+export const RANGE_JOIN_SQL_REACH = [
+  "inner",
+  "left",
+  "right",
+  "exists",
+  "not exists",
+  "count per row",
+  "one bound",
+  "both bounds on one value",
+  "bounds on two values",
+  "equality too",
+  "another condition",
+  "computed build side",
+  "computed probe side",
+  "index built",
+  "exact runs",
+  "narrowed runs",
+  "matches",
+  "no match for a row",
+  "integer",
+  "bigint past 2^53",
+  "double with NaN and infinity",
+  "numeric",
+  "numeric past 15 digits",
+  "date",
+  "timestamptz with infinity",
+] as const;
+
+/**
+ * Nearest rows against PostgreSQL (next/testing/range-join-pglite.test.ts): the consumers that need
+ * only the ends of a range join's runs, and the joins that kept only those.
+ */
+export const NEAREST_ROWS_REACH = [
+  "scalar",
+  "min",
+  "max",
+  "min and max",
+  "row_number",
+  "rank",
+  "row_number by another value first",
+  "by group",
+  "by the other side's group",
+  "ASC",
+  "DESC",
+  "another condition",
+  "ends kept",
+  "ends kept per key",
+  "ends kept without a key",
+  "ends kept on a left join",
+  "several rows kept",
+  "ties",
+] as const;
+
+/**
+ * Range joins at the operator (next/exec/join-range.test.ts): every kind against the nested-loop
+ * oracle, resident and spilled, sorted before, during and never.
+ */
+export const RANGE_JOIN_OPERATOR_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "keyless",
+  "keyed",
+  "one bound",
+  "two bounds",
+  "stabbing bounds",
+  "sorted build order",
+  "sorted before the probe",
+  "sorted during the probe",
+  "spilled",
+  "chunked",
+  "NULL operand",
+  "resumed run",
+] as const;
+
+/**
  * Filter pushdown against PostgreSQL (next/testing/filter-pushdown-pglite.test.ts): the derived
  * rows a condition is put over, how they are used, and the operators it moved below.
  */

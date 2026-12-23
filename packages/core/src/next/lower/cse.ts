@@ -27,6 +27,7 @@
 import { NUL } from "../../engine/minted-names.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
+import { joinRangeShape } from "../ir/join-range.js";
 import type { PhysicalType } from "../types.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
 
@@ -960,7 +961,12 @@ export function eliminateCommonSubexpressions(
         right = eliminateCommonSubexpressions(rel.right, nextId, initSlots, false);
       }
       const updated = left === rel.left && right === rel.right ? rel : { ...rel, left, right };
-      if ((updated.kind === "inner" || updated.kind === "cross") && updated.residual !== null) {
+      if (
+        (updated.kind === "inner" || updated.kind === "cross") &&
+        updated.residual !== null &&
+        // The join searches a sorted build with these bounds; above it they would see every pair.
+        joinRangeShape(updated.residual, updated.left.output.length) === null
+      ) {
         const baseJoin: Extract<Rel, { op: "join" }> = { ...updated, residual: null };
         const optimized = optimizeFilterExpr(
           baseJoin,

@@ -391,6 +391,7 @@ export interface RunOptions extends BatchOptions {
   readonly blockEvery?: number;
   readonly direct?: boolean;
   readonly probeBatchRows?: number;
+  readonly rangeIndex?: "auto" | "eager" | "never";
 }
 
 export interface RunResult {
@@ -421,6 +422,7 @@ export async function runJoin(
     spill,
     queryId: 1,
     ...(options.direct === undefined ? {} : { direct: options.direct }),
+    ...(options.rangeIndex === undefined ? {} : { rangeIndex: options.rangeIndex }),
   });
   await drive(new ArraySource(batchesOf(spec.buildTypes, build, options)), join.build);
   const sink = new CollectSink(options.blockEvery ?? 0);

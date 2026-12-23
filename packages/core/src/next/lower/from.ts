@@ -2808,25 +2808,42 @@ function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilde
   };
 }
 
+/** One equality between a join's sides; `nullSafe` is IS NOT DISTINCT FROM. */
+interface JoinKey {
+  readonly left: ScalarExpr;
+  readonly right: ScalarExpr;
+  readonly nullSafe: boolean;
+}
+
+/** Whether a hash join can key on both operands (exec/join-keys.ts): not semantic equality. */
+function hashableKeys(expr: { readonly left: ScalarExpr; readonly right: ScalarExpr }): boolean {
+  const { kind } = expr.left.type;
+  return kind === expr.right.type.kind && kind !== "json" && kind !== "array" && kind !== "locator";
+}
+
 /** Equality conditions between `left` and `right` (as key pairs) and the rest. */
 function splitConditions(
   conditions: readonly Typed[],
   left: ReadonlySet<number>,
   right: ReadonlySet<number>,
-): { keys: Array<{ left: ScalarExpr; right: ScalarExpr }>; rest: Typed[] } {
-  const keys: Array<{ left: ScalarExpr; right: ScalarExpr }> = [];
+): { keys: JoinKey[]; rest: Typed[] } {
+  const keys: JoinKey[] = [];
   const rest: Typed[] = [];
   for (const typed of conditions) {
     const expr = typed.expr;
-    if (expr.op === "compare" && expr.cmp === "=" && byteCollation(expr.collation)) {
+    const nullSafe = expr.op === "distinctFrom" && expr.negated;
+    if (
+      (nullSafe || (expr.op === "compare" && expr.cmp === "=" && byteCollation(expr.collation))) &&
+      hashableKeys(expr)
+    ) {
       const l = sourcesOf(expr.left);
       const r = sourcesOf(expr.right);
       if (l.size > 0 && r.size > 0 && subset(l, left) && subset(r, right)) {
-        keys.push({ left: expr.left, right: expr.right });
+        keys.push({ left: expr.left, right: expr.right, nullSafe });
         continue;
       }
       if (l.size > 0 && r.size > 0 && subset(l, right) && subset(r, left)) {
-        keys.push({ left: expr.right, right: expr.left });
+        keys.push({ left: expr.right, right: expr.left, nullSafe });
         continue;
       }
     }
@@ -3526,7 +3543,7 @@ function joinUnits(
       right: right.rel,
       leftKeys,
       rightKeys,
-      nullSafe: keys.map(() => false),
+      nullSafe: keys.map((key) => key.nullSafe),
       ...(skipEmptyProbe ? { skipEmptyProbe: true as const } : {}),
       residual,
       publishes: [],

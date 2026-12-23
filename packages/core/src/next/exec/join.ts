@@ -111,6 +111,7 @@ import {
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { DeferredInitPlanError } from "./kernels/compile.js";
 import { JoinRuntimeFilter, kindPublishes } from "./join-filter.js";
+import { RangeIndex, type JoinRange } from "./join-range.js";
 
 const BATCH_ROWS = IMPORTED_BATCH_ROWS;
 import {
@@ -208,6 +209,8 @@ export interface HashJoinSpec {
   readonly correlated?: number;
   /** Remaining ON conditions over probe columns ++ build columns, after the key match. */
   readonly residual: VectorPredicate | null;
+  /** The residual's bounds on a build value, for the sorted index of a range join (join-range.ts). */
+  readonly range?: JoinRange | null;
   /**
    * Mark joins only (ruling R20.5): the subquery's own WHERE, correlated conditions included. A
    * build row takes part only where it is TRUE (FALSE and NULL exclude it); `residual` is then
@@ -245,6 +248,12 @@ export interface HashJoinContext {
    * the linked walk. Results are the same under every policy.
    */
   readonly chainPacking?: "auto" | "always" | "eager" | "never";
+  /**
+   * Test seam: when a join whose residual bounds a build value sorts its build rows. `auto` (the
+   * default) once the probe has compared enough pairs to have paid for the sort; `eager` before
+   * the first probe row; `never` keeps comparing every pair. Results are the same.
+   */
+  readonly rangeIndex?: "auto" | "eager" | "never";
   /** Resolves a lazily evaluated initPlan parameter slot on demand before re-running residual/filter. */
   readonly resolveInitPlan?: (slot: number) => Promise<void>;
 }
@@ -283,6 +292,8 @@ export interface HashJoinProfile {
    * linked walk answered throughout). Charged to the join's grant like the table while held.
    */
   packedChainBytes?: number;
+  /** Bytes of the largest sorted range index built (0: none), charged to the grant while held. */
+  rangeIndexBytes?: number;
 }
 
 const FANOUT_BITS = 4;
@@ -646,6 +657,7 @@ class Shared {
     peakHeldBytes: 0,
     table: null,
     packedChainBytes: 0,
+    rangeIndexBytes: 0,
   };
   downstream: Operator | null = null;
   aborted: unknown = undefined;
@@ -1059,6 +1071,15 @@ class Level {
   csrPending = false;
   /** Candidates the pre-filtered linked walk has scanned on this level while `csrPending`. */
   csrScanned = 0;
+  /** The build rows sorted for a range residual (join-range.ts), once built. */
+  range: RangeIndex | null = null;
+  /** The residual has a range form this level may still sort for. */
+  rangePending = false;
+  /** Pairs the walks of this level have compared while `rangePending`. */
+  rangeScanned = 0;
+  /** Pairs to compare before the sort is paid for. */
+  #rangeRent = 0;
+  #rangeJob: SlicedJob<RangeIndex | null> | null = null;
   /** What the build rows held when they stopped fitting. */
   #fittedBytes = 0;
   #csrJob: SlicedJob<void> | null = null;
@@ -1658,7 +1679,7 @@ class Level {
     if (n === 0) {
       this.#syncGatherMasks();
       this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
-      this.#planCsr();
+      this.#planRange();
       return true;
     }
     const store = this.store;
@@ -1720,8 +1741,90 @@ class Level {
     }
     this.#syncGatherMasks();
     this.preFilterCols = extractPreFilterBuildCols(shared.preFilter, this.store, this.buildFast);
-    this.#planCsr();
+    this.#planRange();
     return true;
+  }
+
+  /** Decides whether a range residual may sort this build's rows, else plans packed chains. */
+  #planRange(): void {
+    const { spec, context, kind } = this.shared;
+    const policy = context.rangeIndex ?? "auto";
+    const next = this.table?.next ?? null;
+    const rows = this.store.rows;
+    this.rangeScanned = 0;
+    this.rangePending =
+      policy !== "never" &&
+      (spec.range ?? null) !== null &&
+      kind !== "mark" &&
+      spec.oldestFirst !== true &&
+      this.table?.multiplicity === false &&
+      next !== null &&
+      rows > 0;
+    if (!this.rangePending || next === null) {
+      this.#planCsr();
+      return;
+    }
+    const long = policy === "eager" || rangeLongChains(next, rows);
+    // A one-comparison pre-filter walks short chains faster than a search in each.
+    if (!long && this.preFilterCols !== null) {
+      this.rangePending = false;
+      this.#planCsr();
+      return;
+    }
+    this.#rangeRent = policy === "eager" ? 0 : rows * (long ? 1 : RANGE_SHORT_RENT);
+  }
+
+  /** The walks have compared enough pairs to have paid for sorting the build. */
+  get rangeDue(): boolean {
+    return this.rangePending && this.rangeScanned >= this.#rangeRent;
+  }
+
+  /**
+   * Sorts the build rows in slices: false while more work remains, true once `range` is built or
+   * given up for good (refused bytes, or an operand that failed: the residual decides then).
+   */
+  buildRange(slice: Slice): boolean {
+    const { shared, store } = this;
+    const range = shared.spec.range ?? null;
+    const next = this.table?.next ?? null;
+    if (range !== null && next !== null) {
+      this.#rangeJob ??= RangeIndex.buildJob(
+        range,
+        {
+          rows: store.rows,
+          next,
+          chunkRows: store.chunkRows,
+          chunkCount: store.chunkCount,
+          chunkVector: (c, k) => this.chunkVector(c, k),
+        },
+        shared.charge,
+        slice,
+      );
+      try {
+        const step = this.#rangeJob.next();
+        if (step.done !== true) return false;
+        this.range = step.value;
+        if (step.value !== null)
+          shared.profile.rangeIndexBytes = Math.max(
+            shared.profile.rangeIndexBytes ?? 0,
+            step.value.bytes,
+          );
+      } catch {
+        this.range = null;
+      }
+    }
+    this.#rangeJob = null;
+    this.rangePending = false;
+    if (this.range === null) this.#planCsr();
+    return true;
+  }
+
+  #releaseRange(): void {
+    this.#rangeJob?.return(null);
+    this.#rangeJob = null;
+    this.rangePending = false;
+    if (this.range !== null) this.shared.charge.free(this.range.bytes);
+    this.range = null;
   }
 
   /**
@@ -1903,6 +2006,7 @@ class Level {
   }
 
   #dropMatchState(): void {
+    this.#releaseRange();
     this.releaseOptionalBuildDicts(true);
     this.buildFast = [];
     this.preFilterCols = null;
@@ -2168,6 +2272,14 @@ class Prober {
    * always take over, and the sweep resumes only while the two agree.
    */
   #csrPos = -1;
+  /** The level's range index has found this batch's runs (`RangeIndex.locate`). */
+  #rangeLocated = false;
+  /** Those runs are exactly the residual's pairs. */
+  #rangeExact = false;
+  /** Next position in the run of probe key `#pk`, or -1 before it. */
+  #rangePos = -1;
+  /** InitPlan slots resolved when this batch's probe operands failed (-1: they have not). */
+  #rangeFailed = -1;
   /** InitPlan slots already resolved for the current probe batch (prevents infinite retry loops). */
   readonly #resolvedInitSlots = new Set<number>();
   #groupsLooked = false;
@@ -2278,6 +2390,9 @@ class Prober {
     this.#carry = 0;
     this.#carryPreFiltered = false;
     this.#csrPos = -1;
+    this.#rangeLocated = false;
+    this.#rangePos = -1;
+    this.#rangeFailed = -1;
     this.#resolvedInitSlots.clear();
     this.#groupsLooked = false;
     this.#candidate = 0;
@@ -3487,6 +3602,15 @@ class Prober {
     let n = this.#carry;
     let pk = this.#pk;
     let chain = this.#chain;
+    if (level.rangeDue || level.range !== null) {
+      const step = this.#emitRanges(batch, level);
+      if (step !== null) return step;
+    }
+    // A semi or anti join is done with a probe row at its first match.
+    if (chain !== 0 && this.#settled(pk)) {
+      chain = 0;
+      pk++;
+    }
     const preFilter = shared.preFilter;
     if (
       preFilter !== null &&
@@ -3687,8 +3811,9 @@ class Prober {
               chain = CHAIN_CURSOR.chain;
               n = CHAIN_CURSOR.n;
               if (level.csrPending) level.csrScanned += CHAIN_CURSOR.scanned;
+              if (level.rangePending) level.rangeScanned += CHAIN_CURSOR.scanned;
               if (n > 0 || (pk >= count && chain === 0)) break;
-              if (shared.slice.due()) {
+              if (level.rangeDue || shared.slice.due()) {
                 this.#pk = pk;
                 this.#chain = chain;
                 this.#carry = 0;
@@ -3797,6 +3922,7 @@ class Prober {
           }
           if (n > startN) {
             if (level.csrPending) level.csrScanned += n - startN;
+            if (level.rangePending) level.rangeScanned += n - startN;
             n = filterPairsPre(
               preFilter,
               pCols,
@@ -3810,7 +3936,7 @@ class Prober {
             );
           }
           if (n >= BATCH_ROWS || (pk >= count && chain === 0)) break;
-          if ((++refillIters & 15) === 0 && shared.slice.due()) {
+          if (level.rangeDue || ((++refillIters & 15) === 0 && shared.slice.due())) {
             if (n > 0) break;
             this.#pk = pk;
             this.#chain = chain;
@@ -4111,6 +4237,7 @@ class Prober {
         pk++;
       }
     }
+    if (level.rangePending) level.rangeScanned += n - this.#carry;
     this.#pk = pk;
     this.#chain = chain;
     if (n === 0) {
@@ -4122,6 +4249,107 @@ class Prober {
       this.#phase =
         shared.kind === "mark" ? 4 : shared.kind === "inner" || shared.kind === "right" ? 9 : 5;
     }
+    return step;
+  }
+
+  /** A semi or anti join whose probe key `pk` has already matched. */
+  #settled(pk: number): boolean {
+    const { kind, resident, rowState } = this.shared;
+    if (kind !== "semi" && kind !== "anti") return false;
+    return rowState[this.#identity ? pk : (resident.rows[pk] ?? 0)] === TRUE_CLASS;
+  }
+
+  /**
+   * Phase 3 over the level's range index: each probe key's pairs are its run of the sorted build
+   * rows (join-range.ts), after the rest of a chain the linked walk had begun. Null when the
+   * index cannot serve this batch: the linked walk goes on.
+   */
+  #emitRanges(batch: Batch, level: Level): Step | null {
+    const shared = this.shared;
+    const { resident, pairProbe, pairBuild } = shared;
+    const count = resident.count;
+    if (level.range === null && !level.buildRange(shared.slice)) return this.#yieldStep();
+    const index = level.range;
+    const next = level.table?.next ?? null;
+    if (index === null || next === null) return null;
+    if (!this.#rangeLocated) {
+      // A lazy subquery an operand needs is resolved by the residual; try again after it.
+      if (this.#rangeFailed === this.#resolvedInitSlots.size) return null;
+      try {
+        this.#rangeExact = index.locate(
+          batch,
+          this.#identity ? null : resident,
+          shared.heads,
+          this.#pk,
+          count,
+        );
+      } catch {
+        this.#rangeFailed = this.#resolvedInitSlots.size;
+        return null;
+      }
+      this.#rangeLocated = true;
+    }
+    const { rows, from, to } = index;
+    let n = this.#carry;
+    let exact = this.#rangeExact && (n === 0 || this.#carryPreFiltered);
+    let pk = this.#pk;
+    let chain = this.#chain;
+    let pos = this.#rangePos;
+    if (chain !== 0) {
+      if (this.#settled(pk)) chain = 0;
+      else {
+        const row = this.#identity ? pk : (resident.rows[pk] ?? 0);
+        exact = false;
+        while (chain !== 0 && n < BATCH_ROWS) {
+          pairProbe[n] = row;
+          pairBuild[n] = chain - 1;
+          n++;
+          chain = next[chain - 1] ?? 0;
+        }
+      }
+      if (chain === 0) pk++;
+    }
+    if (chain === 0) {
+      const existence = shared.kind === "semi" || shared.kind === "anti";
+      if (pos >= 0 && this.#settled(pk)) {
+        pos = -1;
+        pk++;
+      }
+      while (pk < count && n < BATCH_ROWS) {
+        const begin = pos >= 0 ? pos : (from[pk] ?? 0);
+        const all = to[pk] ?? 0;
+        const end = existence && this.#rangeExact ? Math.min(all, begin + 1) : all;
+        const taken = Math.min(end - begin, BATCH_ROWS - n);
+        if (taken > 0) {
+          const row = this.#identity ? pk : (resident.rows[pk] ?? 0);
+          if (taken > 16) {
+            pairProbe.fill(row, n, n + taken);
+            pairBuild.set(rows.subarray(begin, begin + taken), n);
+          } else
+            for (let i = 0; i < taken; i++) {
+              pairProbe[n + i] = row;
+              pairBuild[n + i] = rows[begin + i] ?? 0;
+            }
+          n += taken;
+          if (begin + taken < end) {
+            pos = begin + taken;
+            break;
+          }
+        }
+        pos = -1;
+        pk++;
+      }
+    }
+    this.#pk = pk;
+    this.#chain = chain;
+    this.#rangePos = pos;
+    if (n === 0) {
+      this.#phase = 5;
+      return DONE;
+    }
+    const step = this.#pairBatch(batch, level, n, TRUE_CLASS, exact);
+    if (this.#carry === 0 && pk >= count && chain === 0)
+      this.#phase = shared.kind === "inner" || shared.kind === "right" ? 9 : 5;
     return step;
   }
 
@@ -7285,6 +7513,10 @@ const CSR_STRIDE = 32_768;
 const CSR_SAMPLES = 2048;
 /** Packing starts once the linked walk has scanned this many candidates per build row. */
 const CSR_RENT_FACTOR = 1;
+/** Average rows per key from which a range residual sorts them as soon as one scan of them. */
+const RANGE_CHAIN_ROWS = 64;
+/** Pairs compared per build row before shorter chains are sorted too. */
+const RANGE_SHORT_RENT = 16;
 /** A link to a row at most this far away stays in memory the walk has just touched. */
 const CSR_NEAR_ROWS = 256;
 /** Candidates one packed sweep call scans before its caller checks the slice (as the linked walk). */
@@ -7315,6 +7547,15 @@ function csrWorthPacking(next: Int32Array, rows: number): boolean {
     if (Math.abs(link - 1 - row) <= CSR_NEAR_ROWS) near++;
   }
   return linked * 4 >= samples * 3 && near * 2 < linked;
+}
+
+/** Whether a build's keys hold `RANGE_CHAIN_ROWS` rows each on average, from an even sample. */
+function rangeLongChains(next: Int32Array, rows: number): boolean {
+  const samples = Math.min(rows, CSR_SAMPLES);
+  const stride = rows / samples;
+  let ends = 0;
+  for (let i = 0; i < samples; i++) if ((next[Math.floor(i * stride)] ?? 0) === 0) ends++;
+  return ends * RANGE_CHAIN_ROWS <= samples;
 }
 
 /** Valid slots among build rows `[from, to)` of a chunked column's validity bitmaps. */

@@ -198,6 +198,7 @@ import {
   type HashJoinSpec,
   type VectorPredicate,
 } from "./join.js";
+import { joinRangeOf } from "./join-range.js";
 import {
   compileExpr,
   DeferredInitPlanError,
@@ -4267,6 +4268,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               rt.length,
               conditionOptions,
             ),
+            range:
+              rel.residual === null || rel.kind === "mark"
+                ? null
+                : joinRangeOf(
+                    rel.residual,
+                    lt.length,
+                    (expr) => compileExpr(expr, predicateContext),
+                    rel.nearest ?? null,
+                  ),
             filter: condition(
               rel.filter ?? null,
               predicateContext,

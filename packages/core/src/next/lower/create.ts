@@ -46,6 +46,7 @@ import {
 } from "../../engine/catalog-ddl-sources.js";
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
+import { markNearestRows } from "./nearest-rows.js";
 import type { OuterResolver } from "./from.js";
 import { expressionObjects } from "./expression-objects.js";
 import type {
@@ -179,15 +180,18 @@ function physicalPlan(
   const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
   const nextId = () => plan.builder.id();
   const optimized = (rel: Rel): Rel =>
-    eliminateCommonSubexpressions(
-      optimizePlannerRewrites(
-        pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
-        catalog,
+    markNearestRows(
+      eliminateCommonSubexpressions(
+        optimizePlannerRewrites(
+          pushFilters(rel, { catalog, builder: plan.builder, initSlots }),
+          catalog,
+          nextId,
+          initSlots,
+        ),
         nextId,
         initSlots,
       ),
-      nextId,
-      initSlots,
+      plan.builder,
     );
   const optimizedRoot = optimized(root);
   const optimizedInitPlans = plan.builder.initPlans.map((entry) => ({

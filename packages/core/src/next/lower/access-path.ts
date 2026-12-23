@@ -144,7 +144,7 @@ function literalArrayCount(expr: ScalarExpr): number | null {
 }
 
 /** Upper bound on column distinctness from statistics (`distinct`, or integer/date `max - min + 1`). */
-function estimatedDistinct(
+export function estimatedDistinct(
   table: TableRead["table"],
   columnId: number,
   builder: PlanBuilder,

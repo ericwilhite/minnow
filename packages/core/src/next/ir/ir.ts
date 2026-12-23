@@ -372,6 +372,13 @@ export type Rel =
        * join, only the quantified comparison, evaluated three-valued (R20.5).
        */
       readonly residual: ScalarExpr | null;
+      /**
+       * Inner and left joins: the operators above use, of each left row's pairs, only the `rows`
+       * with the lowest or highest build operand of the residual's range (ir/join-range.ts
+       * `JoinRangeShape.key`) and every pair that ties with them. The executor may leave out the
+       * others and need not (lower/nearest-rows.ts).
+       */
+      readonly nearest?: { readonly end: "lowest" | "highest"; readonly rows: number };
       /** Filters this join's build side publishes into scans under `left`. */
       readonly publishes: readonly RuntimeFilter[];
     })

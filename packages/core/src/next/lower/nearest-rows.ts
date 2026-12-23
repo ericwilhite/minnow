@@ -1,0 +1,277 @@
+/**
+ * "Nearest row" joins: the previous reading, the next event, the price as of a time.
+ *
+ *     SELECT t.id, (SELECT q.price FROM q
+ *                   WHERE q.sym = t.sym AND q.at <= t.at
+ *                   ORDER BY q.at DESC LIMIT 1) FROM t
+ *
+ * Decorrelation makes this a range join of every pair, ranked or reduced per outer row. Where the
+ * operator above the join keeps only the pairs with the lowest or highest build value, the join
+ * says so (`JoinRel.nearest`, ir.ts): the executor's sorted range index then hands over the ends
+ * of each run instead of all of it.
+ *
+ * Two operators need no other pairs. Both group by probe columns, so a group's extreme is the
+ * extreme of one of its probe rows' extremes:
+ * - `min(b)` (or `max(b)`) as the only aggregates;
+ * - `row_number()` or `rank()` ordered first by `b`, kept up to a constant. Every pair that ties
+ *   with the last one stays, for the later sort keys to order.
+ *
+ * The index sorts the join's build side, so that has to be the side with `b`. Join ordering
+ * builds on the smaller side; where the pairs would far outnumber the rows, the sides change
+ * places.
+ */
+import type { Rel, ScalarExpr } from "../ir/ir.js";
+import { joinRangeShape } from "../ir/join-range.js";
+import { estimatedDistinct } from "./access-path.js";
+import { integerLiteralValue } from "./literals.js";
+import { column, DEFAULT_TABLE_ROWS, mapColumns, type PlanBuilder } from "./plan.js";
+import { mapInputs, sameColumn } from "./tree.js";
+
+type JoinRel = Extract<Rel, { op: "join" }>;
+type Nearest = NonNullable<JoinRel["nearest"]>;
+
+/** Ranks above this keep whole runs: most are shorter. */
+const MOST_ROWS = 1000;
+/** Pairs per input row from which the sides change places so the pairs need not be formed. */
+const SWAP_PAIRS = 4;
+/** Distinct keys assumed without statistics (PostgreSQL's DEFAULT_NUM_DISTINCT). */
+const DEFAULT_DISTINCT = 200;
+
+/** Rows of `node`, roughly. */
+function rowsOf(node: Rel, builder: PlanBuilder): number {
+  switch (node.op) {
+    case "scan": {
+      const rows = builder.rowsOf(node.tableId);
+      return node.filter === null ? rows : rows / 3;
+    }
+    case "keyLookup":
+      return Math.max(1, node.keys.length);
+    case "indexRange":
+      return builder.rowsOf(node.tableId) / (node.lower === null || node.upper === null ? 3 : 200);
+    case "filter":
+      return rowsOf(node.input, builder) / 3;
+    case "aggregate":
+      return node.groupBy.length === 0 ? 1 : rowsOf(node.input, builder);
+    case "project":
+    case "window":
+    case "distinct":
+      return rowsOf(node.input, builder);
+    case "sort":
+    case "limit": {
+      const rows = rowsOf(node.input, builder);
+      return node.limit?.kind === "const" ? Math.min(rows, node.limit.value) : rows;
+    }
+    case "join":
+      return node.kind === "inner"
+        ? Math.max(rowsOf(node.left, builder), rowsOf(node.right, builder))
+        : rowsOf(node.left, builder);
+    default:
+      return DEFAULT_TABLE_ROWS;
+  }
+}
+
+/** Distinct values of `node`'s column `index`, or null when unknown. */
+function distinctOf(node: Rel, index: number, builder: PlanBuilder): number | null {
+  switch (node.op) {
+    case "scan":
+    case "indexRange":
+    case "keyLookup": {
+      const table = builder.catalog.table(node.tableId);
+      const id = node.columns[index];
+      return table === undefined || id === undefined ? null : estimatedDistinct(table, id, builder);
+    }
+    case "project": {
+      const expr = node.exprs[index];
+      return expr?.op === "column" ? distinctOf(node.input, expr.index, builder) : null;
+    }
+    case "aggregate": {
+      const from = node.groupBy[index];
+      return from === undefined ? null : distinctOf(node.input, from, builder);
+    }
+    case "filter":
+    case "window":
+    case "distinct":
+    case "sort":
+      return distinctOf(node.input, index, builder);
+    default:
+      return null;
+  }
+}
+
+/** The inner join with its sides exchanged; its output is the other side's columns first. */
+function swapped(node: JoinRel): JoinRel {
+  const left = node.left.output.length;
+  const right = node.right.output.length;
+  const { skipEmptyProbe, ...rest } = node;
+  void skipEmptyProbe;
+  return {
+    ...rest,
+    left: node.right,
+    right: node.left,
+    leftKeys: node.rightKeys,
+    rightKeys: node.leftKeys,
+    residual:
+      node.residual === null
+        ? null
+        : mapColumns(node.residual, (index) => (index < left ? index + right : index - left)),
+    output: [...node.right.output, ...node.left.output],
+  };
+}
+
+/** Whether `node`'s pairs far outnumber its rows, so sorting its left side is worth it. */
+function manyPairs(node: JoinRel, builder: PlanBuilder): boolean {
+  const left = rowsOf(node.left, builder);
+  const right = rowsOf(node.right, builder);
+  let keys = 1;
+  for (const key of node.leftKeys) {
+    const distinct = key.op === "column" ? distinctOf(node.left, key.index, builder) : null;
+    keys *= distinct ?? DEFAULT_DISTINCT;
+  }
+  builder.dependsOnStatistics();
+  return (left * right) / Math.max(1, Math.min(keys, left)) >= SWAP_PAIRS * (left + right);
+}
+
+/** A tagged input and, when its columns moved, where each one went. */
+interface Tagged {
+  readonly rel: Rel;
+  readonly moved: ((index: number) => number) | null;
+}
+
+/**
+ * `node` with its join told that only the `nearest` pairs per row matter, by the build column that
+ * `key` shows, when `group` are all columns of the join's other input; or null.
+ */
+function tagged(
+  node: Rel,
+  key: number,
+  group: readonly number[],
+  nearest: Nearest,
+  builder: PlanBuilder,
+): Tagged | null {
+  if (node.op === "project") {
+    const from = (index: number): number => {
+      const expr = node.exprs[index];
+      return expr?.op === "column" ? expr.index : -1;
+    };
+    const input = tagged(node.input, from(key), group.map(from), nearest, builder);
+    if (input === null) return null;
+    const { rel, moved } = input;
+    const exprs = moved === null ? node.exprs : node.exprs.map((expr) => mapColumns(expr, moved));
+    return { rel: { ...node, input: rel, exprs }, moved: null };
+  }
+  if (node.op !== "join" || (node.kind !== "inner" && node.kind !== "left")) return null;
+  const width = node.left.output.length;
+  if (key < 0 || node.residual === null) return null;
+  const grouped = (from: number, to: number) => group.every((index) => index >= from && index < to);
+  if (key < width) {
+    if (node.kind !== "inner" || !grouped(width, node.output.length)) return null;
+    const right = node.right.output.length;
+    const moved = (index: number) => (index < width ? index + right : index - width);
+    const join = marked(swapped(node), moved(key), nearest);
+    return join === null || !manyPairs(node, builder) ? null : { rel: join, moved };
+  }
+  if (!grouped(0, width)) return null;
+  const join = marked(node, key, nearest);
+  return join === null ? null : { rel: join, moved: null };
+}
+
+/** `node` marked, when its whole residual bounds its output column `key` of the build side. */
+function marked(node: JoinRel, key: number, nearest: Nearest): JoinRel | null {
+  const width = node.left.output.length;
+  const shape = node.residual === null ? null : joinRangeShape(node.residual, width);
+  if (shape?.whole !== true || shape.key.op !== "column") return null;
+  // Lowering may project the compared column and the selected one apart.
+  if (!sameColumn(node.right, shape.key.index - width, key - width)) return null;
+  return { ...node, nearest };
+}
+
+/** As `tagged`, with `node`'s own column order. */
+function taggedInput(
+  node: Rel,
+  key: number,
+  group: readonly number[],
+  nearest: Nearest,
+  builder: PlanBuilder,
+): Rel | null {
+  const found = tagged(node, key, group, nearest, builder);
+  if (found === null) return null;
+  const { rel, moved } = found;
+  if (moved === null) return rel;
+  const exprs = node.output.map(({ type }, index) => column(moved(index), type));
+  return { op: "project", id: builder.id(), input: rel, exprs, output: node.output };
+}
+
+/** The most rows per partition that `predicate` keeps of rank column `rank`, or null. */
+function rankLimit(predicate: ScalarExpr, rank: (index: number) => boolean): number | null {
+  if (predicate.op === "and") {
+    for (const arg of predicate.args) {
+      const limit = rankLimit(arg, rank);
+      if (limit !== null) return limit;
+    }
+    return null;
+  }
+  if (predicate.op !== "compare" || predicate.left.op !== "column") return null;
+  if (!rank(predicate.left.index)) return null;
+  const value = integerLiteralValue(predicate.right);
+  if (value === null || value < 1n || value > BigInt(MOST_ROWS)) return null;
+  const { cmp } = predicate;
+  return cmp === "<=" || cmp === "=" ? Number(value) : cmp === "<" ? Number(value) - 1 : null;
+}
+
+function ofAggregate(node: Extract<Rel, { op: "aggregate" }>, builder: PlanBuilder): Rel {
+  const [first] = node.aggregates;
+  const arg = first?.args[0];
+  if (
+    node.groupingSets !== null ||
+    first === undefined ||
+    (first.fn !== "min" && first.fn !== "max") ||
+    arg?.op !== "column" ||
+    !node.aggregates.every(
+      (call) =>
+        call.fn === first.fn &&
+        call.filter === null &&
+        call.args[0]?.op === "column" &&
+        call.args[0].index === arg.index,
+    )
+  )
+    return node;
+  const nearest: Nearest = { end: first.fn === "min" ? "lowest" : "highest", rows: 1 };
+  const input = taggedInput(node.input, arg.index, node.groupBy, nearest, builder);
+  return input === null ? node : { ...node, input };
+}
+
+function ofRank(node: Extract<Rel, { op: "filter" }>, builder: PlanBuilder): Rel {
+  /** The window's output column that shows as `index` above `below`, or −1. */
+  const trace = (below: Rel, index: number): number => {
+    if (below.op !== "project") return index;
+    const expr = below.exprs[index];
+    return expr?.op === "column" ? trace(below.input, expr.index) : -1;
+  };
+  let window: Rel = node.input;
+  while (window.op === "project") window = window.input;
+  if (window.op !== "window" || window.functions.length !== 1) return node;
+  const [call] = window.functions;
+  const [order] = window.orderBy;
+  if ((call?.fn !== "row_number" && call?.fn !== "rank") || order?.expr.op !== "column")
+    return node;
+  const rank = window.input.output.length;
+  const limit = rankLimit(node.predicate, (index) => trace(node.input, index) === rank);
+  if (limit === null || limit < 1) return node;
+  const nearest: Nearest = { end: order.direction === "asc" ? "lowest" : "highest", rows: limit };
+  const input = taggedInput(window.input, order.expr.index, window.partitionBy, nearest, builder);
+  if (input === null) return node;
+  const replaced = { ...window, input };
+  const rebuild = (below: Rel): Rel => (below === window ? replaced : mapInputs(below, rebuild));
+  return { ...node, input: rebuild(node.input) };
+}
+
+/** `rel` with the joins marked whose pairs only matter at one end of a range. */
+export function markNearestRows(rel: Rel, builder: PlanBuilder): Rel {
+  const node =
+    rel.op === "aggregate"
+      ? ofAggregate(rel, builder)
+      : rel.op === "filter"
+        ? ofRank(rel, builder)
+        : rel;
+  return mapInputs(node, (input) => markNearestRows(input, builder));
+}

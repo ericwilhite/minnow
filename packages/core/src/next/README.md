@@ -2919,6 +2919,15 @@ shipped-engine or stored-format change.
 - The build store and table are allocated from the join's spillable grant. A dense integer key
   is direct-addressed; others use open addressing with the key's words inline. Matched outputs
   reuse probe key vectors for build key columns that are identical in representation.
+- A residual that bounds a build value by a probe value (`o.at >= d.day AND o.at < d.day + …`)
+  sorts each key's build rows by it once the walk has compared enough pairs to pay for the sort
+  (`exec/join-range.ts`, `ir/join-range.ts`); a binary search then finds each probe row's run. The
+  index only narrows: where doubles do not stand exactly for the values, the residual still
+  decides every pair. When the operators above use only the lowest or highest build value per
+  probe row (`min`, `max`, `ORDER BY … LIMIT n`), lowering marks the join (`nearest`,
+  `lower/nearest-rows.ts`) and each run is cut to that end and its ties. Mark joins and UPDATE …
+  FROM (first match in build order) do not use the index. `range-join-pglite.test.ts` and
+  `join-range.test.ts` check it against PostgreSQL and the nested loop.
 - Output demand: an inner join without a residual or filter gathers only the build columns its
   consumer reads, and emits the rest as typed NULL constants nothing reads. The consumer is a
   projection directly above it, or a parent inner join, which passes on its own demand plus the
