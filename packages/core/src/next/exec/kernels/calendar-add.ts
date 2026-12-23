@@ -70,8 +70,34 @@ export function addCalendar(value: bigint, months: number, days: number, micros:
     throw new DatetimeOverflowError("timestamp out of range");
   return result;
 }
+const DAY = Number(MICROS_PER_DAY_BIG);
+/** Shifts whose every step stays inside PostgreSQL's timestamp range from a safe start. */
+const NUMBER_MONTHS = 12_000;
+const NUMBER_DAYS = 365_000;
+const NUMBER_MICROS = NUMBER_DAYS * DAY;
+/** The interval's exact microseconds as a number, or NaN where only `addCalendar` applies. */
+function numberShift(months: number, days: number, micros: bigint): number {
+  const time = Number(micros);
+  return Math.abs(months) <= NUMBER_MONTHS &&
+    Math.abs(days) <= NUMBER_DAYS &&
+    Math.abs(time) <= NUMBER_MICROS
+    ? days * DAY + time
+    : Number.NaN;
+}
+/** `addCalendar`'s month step over a safe timestamp. */
+function addMonths(value: number, months: number): number {
+  const day = Math.floor(value / DAY),
+    [year, month, date] = civilFromDays(day),
+    total = year * 12 + month - 1 + months,
+    y = Math.floor(total / 12),
+    m = total - y * 12 + 1,
+    first = daysFromCivil(y, m, 1),
+    next = m === 12 ? daysFromCivil(y + 1, 1, 1) : daysFromCivil(y, m + 1, 1);
+  return (first + Math.min(date, next - first) - 1) * DAY + (value - day * DAY);
+}
 class CalendarAdd implements Compiled {
   readonly #output: FlatVector;
+  readonly #safe: FlatVector;
   readonly #validity: Uint32Array;
   readonly #values: BigInt64Array;
   constructor(
@@ -81,7 +107,7 @@ class CalendarAdd implements Compiled {
     readonly right: Compiled,
     arena: OutputArena,
   ) {
-    arena.take(arena.capacity * 8 + 4096);
+    arena.take(arena.capacity * 16 + 4096);
     this.#values = new BigInt64Array(arena.capacity);
     this.#validity = arena.validity();
     this.#output = {
@@ -91,6 +117,54 @@ class CalendarAdd implements Compiled {
       validity: this.#validity,
       data: { layout: "int64", values: { repr: "int64", values: this.#values } },
     };
+    this.#safe = {
+      ...this.#output,
+      data: {
+        layout: "int64",
+        values: { repr: "safe", values: new Float64Array(arena.capacity) },
+      },
+    };
+  }
+  /**
+   * One interval for the whole batch over dates or safe timestamps, in numbers; null when a value
+   * needs the exact path. PostgreSQL's stage checks cannot fail for these shifts (`numberShift`).
+   */
+  #shifted(a: Vector, b: Vector, batch: Batch, rows: Selection | null): Vector | null {
+    if (b.form !== "constant" || this.#safe.data.layout !== "int64") return null;
+    const flat = flatOf(a);
+    const shift = b.value.data;
+    const target = this.#safe.data.values;
+    if (shift.layout !== "interval" || target.repr !== "safe") return null;
+    const data = flat.data;
+    const dates = data.layout === "i32";
+    if (!dates && (data.layout !== "int64" || data.values.repr !== "safe")) return null;
+    const source = dates ? data.values : (data.values.values as Float64Array);
+    const sign = this.fn === "sub" ? -1 : 1;
+    const months = sign * (shift.months[0] ?? 0);
+    const days = sign * (shift.days[0] ?? 0);
+    const micros = numberShift(months, days, BigInt(sign) * int64At(shift.micros, 0));
+    if (Number.isNaN(micros)) return null;
+    const scale = dates ? DAY : 1;
+    const values = target.values;
+    const validity = this.#validity;
+    validity.fill(0);
+    const indexes = rowsIn(rows),
+      count = countIn(rows, batch.length);
+    const shiftValid = isValidSlot(b, 0);
+    for (let k = 0; k < count && shiftValid; k++) {
+      const row = indexes[k] ?? 0;
+      if (!isValidSlot(a, row)) continue;
+      const value = (source[slotIndex(a, row)] ?? 0) * scale;
+      // An infinite date is far outside: only `addCalendar` knows it.
+      if (value < -Number.MAX_SAFE_INTEGER || value > Number.MAX_SAFE_INTEGER) return null;
+      const moved = months === 0 ? value : addMonths(value, months);
+      const sum = moved + micros;
+      if (!Number.isSafeInteger(moved) || !Number.isSafeInteger(sum)) return null;
+      values[row] = sum + 0;
+      validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
+    this.#safe.length = batch.length;
+    return this.#safe;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const a = this.left.evaluate(batch, rows),
@@ -99,6 +173,8 @@ class CalendarAdd implements Compiled {
       bd = flatOf(b).data;
     if ((ad.layout !== "i32" && ad.layout !== "int64") || bd.layout !== "interval")
       throw new TypeError("calendar arithmetic needs date/timestamp and interval");
+    const shifted = this.#shifted(a, b, batch, rows);
+    if (shifted !== null) return shifted;
     this.#validity.fill(0);
     const indexes = rowsIn(rows),
       count = countIn(rows, batch.length),

@@ -4088,6 +4088,19 @@ export const CALENDAR_VECTOR_REACH = [
   "exact text",
   "returned charge",
 ] as const;
+/** One interval over a batch of dates or timestamps (`calendar-add-pglite.test.ts`). */
+export const CALENDAR_BATCH_REACH = [
+  "timestamp",
+  "date",
+  "numbers",
+  "exact",
+  "months",
+  "NULL",
+  "selected rows",
+  "every row",
+  "values",
+  "PG error",
+] as const;
 /** Every in-flight I/O/consumer borrow outlives cancellation and precedes resource release. */
 export const RECURSIVE_LIFECYCLE_REACH = [
   "append",

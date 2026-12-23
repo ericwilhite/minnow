@@ -297,7 +297,8 @@ export type Rel =
       readonly emitLocator?: boolean;
     })
   /**
-   * Rows of an `ordered` index between two bounds, in key order (additive, R17.5). `lower` and
+   * Rows of an `ordered` index between two bounds (additive, R17.5). Their order is open: no plan
+   * relies on it, and the executor reads the rows in storage order when it can. `lower` and
    * `upper` are key prefixes (constants or params of the key columns' exact types, as for
    * `keyLookup`), `inclusive` per bound; null is unbounded. Equality on a prefix is
    * `lower = upper`, both inclusive. Lowering uses it only for an `ordered` index and comparisons

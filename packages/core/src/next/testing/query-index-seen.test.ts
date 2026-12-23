@@ -151,3 +151,20 @@ for (const seed of seedsFor("next-query-index-seen", [47813, 47814]))
       await pg.close();
     }
   }, 180000);
+
+it("returns the row of a repeated key once, many rows to a page", async () => {
+  const core = await new StorageCore().open();
+  try {
+    await core.execute("CREATE TABLE q(id INT PRIMARY KEY,v INT)");
+    await core.execute("INSERT INTO q SELECT g,g*7 FROM generate_series(1,500) AS s(g)");
+    const once = Array.from({ length: 120 }, (_, i) => 4 * i + 1);
+    const ids = [...once, ...once];
+    const sql = `SELECT id FROM q WHERE id IN(${ids.map((_, i) => `$${String(i + 1)}`).join(",")})`;
+    const result = await core.execute(sql, ids);
+    if (!("batches" in result)) throw Error("rows");
+    const found = oracleRows(result).map((row) => (row as { id: number }).id);
+    expect(found.sort((a, b) => a - b)).toEqual(once);
+  } finally {
+    await core.close();
+  }
+}, 60_000);

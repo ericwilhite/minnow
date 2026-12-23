@@ -13,7 +13,9 @@
 import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
 import { compileBoundedTextcat, compileConcat } from "./concat.js";
-import { boundedTextcat } from "../../ir/json-expression.js";
+import { ftsExpression } from "../../ir/fts-expression.js";
+import { VOLATILE_FUNCTIONS } from "../../ir/functions.js";
+import { boundedTextcat, jsonExpression } from "../../ir/json-expression.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
 import type { ScalarExpr } from "../../ir/ir.js";
@@ -57,7 +59,7 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import { isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import { flatOf, isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -198,6 +200,74 @@ class ConstantNode implements Compiled {
     this.#vector.length = batch.length;
     return this.#vector;
   }
+}
+
+/** One row, for an expression that reads no column. */
+const ONE_ROW: Batch = { length: 1, columns: [], selection: null };
+
+/**
+ * An expression over constants and parameters, such as `CAST($1 AS TIMESTAMPTZ)`: evaluated for
+ * one row of a batch instead of every row. A batch without rows evaluates nothing, so an error in
+ * it stays hidden there, as in PostgreSQL.
+ */
+class SingleNode implements Compiled {
+  readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
+  constructor(readonly inner: Compiled) {
+    this.#vector = {
+      form: "constant",
+      type: inner.type,
+      length: 0,
+      value: allocateFlat(inner.type, 1),
+    };
+  }
+  get type(): PhysicalType {
+    return this.inner.type;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    if ((rows?.count ?? batch.length) <= 1) return this.inner.evaluate(batch, rows);
+    this.#vector.value = flatOf(this.inner.evaluate(ONE_ROW, null));
+    this.#vector.length = batch.length;
+    return this.#vector;
+  }
+}
+
+/** Results held in fixed-width buffers a node reuses, never in charged per-batch ones. */
+const SINGLE_KINDS: ReadonlySet<PhysicalType["kind"]> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+  "date",
+  "time",
+  "timestamp",
+  "interval",
+  "uuid",
+] as const);
+
+/** A computed fixed-width value that is the same in every row. */
+function computedConstant(expr: ScalarExpr): boolean {
+  const constant = (part: ScalarExpr): boolean => {
+    switch (part.op) {
+      case "literal":
+      case "param":
+        return true;
+      case "cast":
+        return part.jsonCanonical !== true && constant(part.input);
+      case "call":
+        return !VOLATILE_FUNCTIONS.has(part.fn) && part.args.every(constant);
+      default:
+        return false;
+    }
+  };
+  return (
+    (expr.op === "cast" || expr.op === "call") &&
+    SINGLE_KINDS.has(expr.type.kind) &&
+    constant(expr) &&
+    !jsonExpression(expr) &&
+    !ftsExpression(expr)
+  );
 }
 
 class ParamNode implements Compiled {
@@ -512,6 +582,12 @@ function compileSequence(
 }
 
 export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled {
+  return computedConstant(expr)
+    ? new SingleNode(compileNode(expr, context))
+    : compileNode(expr, context);
+}
+
+function compileNode(expr: ScalarExpr, context: CompileContext): Compiled {
   const { arena } = context;
   const sub = (child: ScalarExpr) => compileExpr(child, context);
   switch (expr.op) {

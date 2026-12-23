@@ -14,7 +14,7 @@ import { ReadDeniedError, type ByteBudget, type SpaceReader } from "../access/sp
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { encodeKeyBatch, KeyBatch, type KeyWriter } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
-import { MemoryAdmissionError, batchTargetFor } from "../memory/governor.js";
+import { MemoryAdmissionError, OBJECT_OVERHEAD_BYTES, batchTargetFor } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { trackSizing } from "../page/read-bounds.js";
@@ -779,14 +779,90 @@ async function readLookup(
   }
 }
 
+/** Rows from which one selection scan is cheaper than reading each row on its own. */
+const SELECTION_ROWS = 8;
+/** The most output bytes a selection scan's batch aims at. */
+const SELECTION_TARGET_BYTES = 256 * 1024;
+
+interface ExtraBudget {
+  /** `grant` and the extra room as one account. */
+  readonly budget: ByteBudget;
+  close(): void;
+}
+
+/**
+ * Room beside `grant` for steps larger than the one it was admitted for, or null when the cap has
+ * none free now. Never waits.
+ */
+function admitExtra(
+  runtime: QueryRuntime,
+  grant: Grant,
+  label: string,
+  bytes: number,
+): ExtraBudget | null {
+  const extra = runtime.governor.tryAdmit({
+    label: `query#${String(runtime.request.queryId)}/${label}`,
+    minimumBytes: bytes,
+    spillable: false,
+  });
+  if (extra === null) return null;
+  let primaryCharged = 0;
+  return {
+    budget: {
+      allocate(need: number): boolean {
+        if (need <= 0) return true;
+        if (extra.allocate(need)) return true;
+        if (grant.allocate(need)) {
+          primaryCharged += need;
+          return true;
+        }
+        const extraRoom = Math.max(0, extra.held - extra.allocated);
+        const primaryRoom = Math.max(0, grant.held - grant.allocated);
+        if (extraRoom + primaryRoom < need) return false;
+        const takeExtra = Math.min(extraRoom, need);
+        const takePrimary = need - takeExtra;
+        if (takeExtra > 0 && !extra.allocate(takeExtra)) return false;
+        if (takePrimary > 0 && !grant.allocate(takePrimary)) {
+          if (takeExtra > 0) extra.free(takeExtra);
+          return false;
+        }
+        primaryCharged += takePrimary;
+        return true;
+      },
+      free(freed: number): void {
+        // Free primary grant bytes first so any progress loan on `grant` stays repayable.
+        const fromPrimary = Math.min(freed, primaryCharged, grant.allocated);
+        if (fromPrimary > 0) {
+          grant.free(fromPrimary);
+          primaryCharged -= fromPrimary;
+        }
+        const fromExtra = Math.min(freed - fromPrimary, extra.allocated);
+        if (fromExtra > 0) extra.free(fromExtra);
+      },
+    },
+    close() {
+      if (extra.allocated > 0) extra.free(extra.allocated);
+      extra.close();
+    },
+  };
+}
+
 /** Input locators are unique and sorted, or belong to one cursor (one row per index tuple).
- * This deliberately keeps at most one physical read borrow through downstream readiness. */
+ * With room beside its one-row step, a batch of them is read by one scan in storage order (no plan
+ * relies on key order here); else each row or run of neighbours on its own. Either way at most one
+ * physical read borrow is held through downstream readiness. */
 class IndexFetch implements Operator {
   readonly #locator;
   #table: TableSnapshot | null = null;
   #scan: TableScan | null = null;
   #pending: Promise<void> = Promise.resolve();
   #last = -1;
+  /** Room for selection scans, kept between batches. */
+  #extra: ExtraBudget | null = null;
+  /** The batch's locators to read, distinct and ascending (charged to `#extra`). */
+  #chosen: Float64Array | null = null;
+  /** False once a selection scan met pages its room does not hold: rows come one at a time. */
+  #selecting = true;
   constructor(
     readonly runtime: QueryRuntime,
     readonly rel: IndexRel,
@@ -1106,6 +1182,154 @@ class IndexFetch implements Operator {
       }
     }
   }
+  #releaseExtra(): void {
+    this.#extra?.close();
+    this.#extra = null;
+    this.#chosen = null;
+  }
+  /** Room for a batch: its locators and positions, page buffers and `SELECTION_TARGET_BYTES`. */
+  #admitSelection(): Float64Array | null {
+    if (this.#chosen !== null) return this.#chosen;
+    const target = this.#selectionTarget();
+    this.#extra ??= admitExtra(
+      this.runtime,
+      this.grant,
+      `index-rows#${String(this.rel.id)}`,
+      3 * target + 32 * BATCH_ROWS,
+    );
+    if (this.#extra?.budget.allocate(8 * BATCH_ROWS) !== true) {
+      this.#releaseExtra();
+      return null;
+    }
+    return (this.#chosen = new Float64Array(BATCH_ROWS));
+  }
+  #selectionTarget(): number {
+    const cap = this.runtime.governor.capBytes;
+    return Math.min(SELECTION_TARGET_BYTES, batchTargetFor(cap, 8));
+  }
+  /**
+   * The batch's distinct unseen locators, ascending in `#chosen`; their count, or -1 when they
+   * have to be read one at a time: too few of them, or no room.
+   */
+  async #choose(batch: Batch, values: Float64Array, count: number): Promise<number> {
+    if (count < SELECTION_ROWS || !this.#selecting) return -1;
+    const chosen = this.#admitSelection();
+    if (chosen === null) return -1;
+    let length = 0;
+    let ascending = true;
+    for (let k = 0; k < count; k++) {
+      const locator = values[batch.selection?.rows[k] ?? k] ?? -1;
+      if (this.unique && locator === this.#last) continue;
+      if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
+      if (length > 0 && locator < (chosen[length - 1] ?? 0)) ascending = false;
+      this.#last = locator;
+      chosen[length++] = locator;
+    }
+    if (!ascending) chosen.subarray(0, length).sort();
+    return length;
+  }
+  /**
+   * Reads `count` ascending, distinct locators: each page once, in batches. Returns how many it
+   * read: fewer than `count` when the rest needs more room than a selection scan has.
+   */
+  async #readSelection(
+    table: TableSnapshot,
+    values: Float64Array,
+    count: number,
+    directories: ReturnType<typeof directoryCacheFor>,
+    pages: SpaceReader,
+  ): Promise<number> {
+    const budget = this.#extra?.budget ?? this.grant;
+    let segmentCount = 0;
+    for (let k = 0, last = -1; k < count; k++) {
+      const index = locatorSegment(values[k] ?? -1);
+      if (index !== last) segmentCount++;
+      last = index;
+    }
+    const scratch = 2 * count + segmentCount * 8 * OBJECT_OVERHEAD_BYTES;
+    if (!budget.allocate(scratch)) return 0;
+    try {
+      const segments: Segment[] = [];
+      for (let from = 0; from < count;) {
+        const index = locatorSegment(values[from] ?? -1);
+        const source = table.segments[index];
+        let to = from + 1;
+        while (to < count && locatorSegment(values[to] ?? -1) === index) to++;
+        const positions = new Uint16Array(to - from);
+        for (let k = from; k < to; k++) positions[k - from] = locatorPosition(values[k] ?? -1);
+        if (!source || (positions[positions.length - 1] ?? 0) >= source.rowCount)
+          throw new RangeError("Index locator outside snapshot");
+        segments.push(selectedSegment(source, segments.length, positions));
+        from = to;
+      }
+      const demand = this.rowsNeeded;
+      const scan = new TableScan({
+        table: {
+          tableId: table.tableId,
+          schemaVersion: table.schemaVersion,
+          columns: table.columns,
+          segments,
+          liveRowCount: count,
+        },
+        columns: this.rel.columns,
+        filter: null,
+        emitLocator: false,
+        pages,
+        ...(directories === undefined ? {} : { directories }),
+        reads: this.runtime.request.reads,
+        budget,
+        context: this.context,
+        targetBytes: this.#selectionTarget(),
+        boundedMemory: true,
+        singleRows: true,
+        ...(demand === undefined ? {} : { rowsNeeded: demand }),
+        loans: { borrow: (bytes) => this.grant.borrow(bytes, this.runtime.signal) },
+        retire: (work) => {
+          trackSizing(this.runtime.signal, work);
+        },
+      });
+      this.#scan = scan;
+      try {
+        for (let at = 0; at < count;) {
+          this.runtime.signal.throwIfAborted();
+          if (this.stopped() || demand?.() === 0) return count;
+          this.#checkPin();
+          let item;
+          try {
+            item = await scan.next();
+          } catch (error) {
+            if (error instanceof ReadDeniedError || error instanceof MemoryAdmissionError)
+              return at;
+            throw error;
+          }
+          if (item === null) throw new RangeError("Index omitted physical row");
+          try {
+            const got = item.batch.selection?.count ?? item.batch.length;
+            if (got === 0) continue;
+            let output = item.batch;
+            if (this.rel.emitLocator) {
+              const data = this.#locator.data;
+              if (data.layout !== "f64") throw new TypeError("Index locator output layout");
+              for (let k = 0; k < got; k++)
+                data.values[output.selection?.rows[k] ?? k] = values[at + k] ?? -1;
+              this.#locator.length = output.length;
+              output = { ...output, columns: [...output.columns, this.#locator] };
+            }
+            at += got;
+            await pushAndWait(this.sink, output);
+          } finally {
+            item.transfer?.release();
+          }
+        }
+      } finally {
+        scan.close();
+        this.#scan = null;
+      }
+      return count;
+    } finally {
+      budget.free(scratch);
+    }
+  }
   async #read(batch: Batch): Promise<void> {
     const input = batch.columns[0];
     if (input?.form !== "flat" || input.data.layout !== "f64")
@@ -1115,7 +1339,19 @@ class IndexFetch implements Operator {
     const directories = directoryCacheFor(this.runtime.view.pages);
     const pages = this.runtime.readPages(this.runtime.view.pages);
     const targetBytes = indexFetchTarget(this.runtime.governor.capBytes);
-    const count = batch.selection?.count ?? batch.length;
+    let count = batch.selection?.count ?? batch.length;
+    let { values } = input.data;
+    let rows = batch.selection?.rows ?? null;
+    const chosen = await this.#choose(batch, values, count);
+    const selected = chosen >= 0 ? this.#chosen : null;
+    if (selected !== null) {
+      const done = await this.#readSelection(table, selected, chosen, directories, pages);
+      if (done === chosen) return;
+      this.#selecting = false;
+      values = selected.subarray(done, chosen);
+      rows = null;
+      count = chosen - done;
+    }
     const colIds = this.rel.columns;
     const memState = {
       colTypes: null as PhysicalType[] | null,
@@ -1129,10 +1365,12 @@ class IndexFetch implements Operator {
       for (let k = 0; k < count; k++) {
         this.runtime.signal.throwIfAborted();
         if (this.stopped()) return;
-        const row = batch.selection?.rows[k] ?? k,
-          locator = input.data.values[row] ?? -1;
-        if (this.unique && locator === this.#last) continue;
-        if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
+        const locator = values[rows?.[k] ?? k] ?? -1;
+        // Chosen locators are already distinct and marked as seen.
+        if (selected === null) {
+          if (this.unique && locator === this.#last) continue;
+          if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
+        }
         this.runtime.signal.throwIfAborted();
         this.#checkPin();
         const source = table.segments[locatorSegment(locator)];
@@ -1166,7 +1404,7 @@ class IndexFetch implements Operator {
           while (
             k + length < count &&
             position + length < source.rowCount &&
-            input.data.values[batch.selection?.rows[k + length] ?? k + length] === locator + length
+            values[rows?.[k + length] ?? k + length] === locator + length
           )
             length++;
 
@@ -1194,9 +1432,11 @@ class IndexFetch implements Operator {
       this.#releaseGroupScan(groupScanState);
       this.#scan = null;
       this.#releaseMemoryFetch(memState);
+      if (selected !== null) this.#releaseExtra();
     }
   }
   finish() {
+    this.#releaseExtra();
     return this.sink.finish();
   }
   abort(reason: unknown): void {
@@ -1204,6 +1444,7 @@ class IndexFetch implements Operator {
     this.sink.abort(reason);
   }
   close(): void {
+    this.#releaseExtra();
     this.#table = null;
   }
 }
@@ -1262,51 +1503,12 @@ export async function runIndexAccess(
     const baseTarget = indexFetchTarget(runtime.governor.capBytes);
     const desiredTarget = Math.max(baseTarget, fallbackTargetBytes);
     const extraTarget = desiredTarget - baseTarget;
-    const extraGrant =
+    const extra =
       extraTarget > 0
-        ? runtime.governor.tryAdmit({
-            label: `query#${String(runtime.request.queryId)}/keyLookup-batch#${String(rel.id)}`,
-            minimumBytes: 2 * extraTarget,
-            spillable: false,
-          })
+        ? admitExtra(runtime, grant, `keyLookup-batch#${String(rel.id)}`, 2 * extraTarget)
         : null;
-    const targetBytes = extraGrant !== null ? desiredTarget : baseTarget;
-    let primaryCharged = 0;
-    const scanBudget: ByteBudget =
-      extraGrant === null
-        ? grant
-        : {
-            allocate(bytes: number): boolean {
-              if (bytes <= 0) return true;
-              if (extraGrant.allocate(bytes)) return true;
-              if (grant.allocate(bytes)) {
-                primaryCharged += bytes;
-                return true;
-              }
-              const extraRoom = Math.max(0, extraGrant.held - extraGrant.allocated);
-              const primaryRoom = Math.max(0, grant.held - grant.allocated);
-              if (extraRoom + primaryRoom < bytes) return false;
-              const takeExtra = Math.min(extraRoom, bytes);
-              const takePrimary = bytes - takeExtra;
-              if (takeExtra > 0 && !extraGrant.allocate(takeExtra)) return false;
-              if (takePrimary > 0 && !grant.allocate(takePrimary)) {
-                if (takeExtra > 0) extraGrant.free(takeExtra);
-                return false;
-              }
-              primaryCharged += takePrimary;
-              return true;
-            },
-            free(bytes: number): void {
-              // Free primary grant bytes first so any progress loan on `grant` stays repayable.
-              const fromPrimary = Math.min(bytes, primaryCharged, grant.allocated);
-              if (fromPrimary > 0) {
-                grant.free(fromPrimary);
-                primaryCharged -= fromPrimary;
-              }
-              const fromExtra = Math.min(bytes - fromPrimary, extraGrant.allocated);
-              if (fromExtra > 0) extraGrant.free(fromExtra);
-            },
-          };
+    const targetBytes = extra !== null ? desiredTarget : baseTarget;
+    const scanBudget: ByteBudget = extra?.budget ?? grant;
     startPipeline();
     const scanArena = new OutputArena(scanGrant, BATCH_ROWS);
     const scanContext: CompileContext = { ...context, arena: scanArena };
@@ -1356,10 +1558,7 @@ export async function runIndexAccess(
       fallbackScan?.abort();
       scanArena.close();
       scanGrant.close();
-      if (extraGrant !== null) {
-        if (extraGrant.allocated > 0) extraGrant.free(extraGrant.allocated);
-        extraGrant.close();
-      }
+      extra?.close();
     }
   };
 
@@ -1562,12 +1761,15 @@ export async function runIndexAccess(
     runtime.signal.throwIfAborted();
     const cursor = plan.open({ budget: keyGrant, signal: runtime.signal });
     activeCursor = cursor;
+    // A consumer that may stop early gets a few rows first, then larger batches.
+    let step = canStop || rowsNeeded !== undefined ? 32 : locators.length;
     try {
       for (;;) {
         runtime.signal.throwIfAborted();
         if (stopped()) break;
-        const n = await cursor.next(locators);
+        const n = await cursor.next(step < locators.length ? locators.subarray(0, step) : locators);
         if (n === 0) break;
+        step = Math.min(4 * step, locators.length);
         vector.length = n;
         await pushAndWait(sort ?? fetch, { length: n, selection: null, columns: [vector] });
       }

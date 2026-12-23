@@ -139,6 +139,8 @@ for the semver and stored-format compatibility policy.
   work. `UNION`, `INTERSECT`, and `EXCEPT` without `ALL` are about ten times faster, and
   `string_agg`, `array_agg`, and the JSON aggregates with `ORDER BY` about twice as fast over many
   groups. The packages also ship less unused code.
+- **Reading part of a table by index (`@minnowdb/core`).** A query that reads many rows through a
+  secondary index reads each stored page once instead of once per row.
 - **Snapshot import writes in larger units (`@minnowdb/core`).** An import used to write separate row
   groups and index data for every 256 rows. It now fills row groups and index runs of the normal
   size, so importing 16,000 rows into IndexedDB takes about 50 transactions instead of thousands,
