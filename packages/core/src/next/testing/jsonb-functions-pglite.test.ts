@@ -250,3 +250,46 @@ it("tells the key operator from a placeholder", async () => {
 it("refuses containment of arrays by name", async () => {
   expect((await pair.engine("SELECT ARRAY[1, 2] @> ARRAY[1] AS v")).error).toBe("0A000");
 });
+
+it("matches PostgreSQL on constant-pattern @> with key order, escapes, numbers, arrays, and deep nesting", async () => {
+  await pair.run("DROP TABLE IF EXISTS cdocs");
+  await pair.run("CREATE TABLE cdocs (id INT PRIMARY KEY, a JSONB)");
+  const deep = (depth: number, leaf: string) =>
+    `${'{"x":'.repeat(depth)}${leaf}${"}".repeat(depth)}`;
+  const rows = [
+    `(1, '{"a":1,"k":"k3","m":"mid","z":9,"extra":"v"}'::jsonb)`,
+    `(2, '{"a":1,"b":"no","m":"mid"}'::jsonb)`,
+    `(3, '{"\\u0001":1,"aa":2,"q\\"\\\\":3,"😀":4}'::jsonb)`,
+    `(4, '{"n":1.50,"nested":{"p":true,"q":[1,2,3]}}'::jsonb)`,
+    `(5, '[1, 1.50, "k3", {"k":"k3"}, null, false]'::jsonb)`,
+    `(6, '{}'::jsonb)`,
+    `(7, NULL)`,
+    `(8, '${deep(70, "1")}'::jsonb)`,
+  ];
+  await pair.run(`INSERT INTO cdocs VALUES ${rows.join(", ")}`);
+  for (const rhs of [
+    `'{"k":"k3"}'`,
+    `'{"a":1,"k":"k3"}'`,
+    `'{"b":"no"}'`,
+    `'{"aa":2}'`,
+    `'{"\\u0001":1,"aa":2}'`,
+    `'{"q\\"\\\\":3}'`,
+    `'{"😀":4}'`,
+    `'{"n":1.5}'`,
+    `'{"nested":{"p":true,"q":[2]}}'`,
+    `'1.5'`,
+    `'"k3"'`,
+    `'{}'`,
+    `'${deep(70, "1")}'`,
+    `'${deep(70, "2")}'`,
+  ]) {
+    expect(
+      await pair.compare(`SELECT id, a @> ${rhs}::jsonb AS v FROM cdocs ORDER BY id`),
+      rhs,
+    ).toBeNull();
+    expect(
+      await pair.compare(`SELECT id FROM cdocs WHERE a @> ${rhs}::jsonb ORDER BY id`),
+      rhs,
+    ).toBeNull();
+  }
+});
