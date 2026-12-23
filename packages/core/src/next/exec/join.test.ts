@@ -624,6 +624,45 @@ describe("hash join: spill", () => {
       }
     }, 120_000);
 
+  // `HashJoinSpec.oldestFirst`: each probe row meets its build rows in the order they came in.
+  // UPDATE … FROM keeps the first, so a spill that changed the order would change what it writes.
+  for (const seed of SEEDS)
+    it(`seed ${String(seed)}: oldest first holds through a spill`, async () => {
+      const random = mulberry32(seed + 31);
+      const types = [INT, TEXT, INT];
+      const shapes = [
+        { rows: 12_000, domain: 3000, width: () => 40 },
+        // Several chunks of rows are in memory when the spill starts.
+        { rows: 60_000, domain: 9000, width: () => 40, slack: 2048 * 1024 },
+        // One heavy key: chunks.
+        { rows: 12_000, domain: 1, width: () => 100 },
+        // Wide values among narrow ones: a page of one wide row goes down a level whole.
+        { rows: 60, domain: 3, width: () => (random() < 0.4 ? 450 * 1024 : 40) },
+      ];
+      let forwarded = 0;
+      for (const { rows, domain, width, slack = 64 * 1024 } of shapes) {
+        const build = Array.from({ length: rows }, (_, i): Row => {
+          return [Math.floor(random() * domain), "w".repeat(width()), i];
+        });
+        const probe = Array.from({ length: 5 }, (_, i): Row => [i, "p", i]);
+        const result = await check(
+          spec("inner", types, types, 1, { oldestFirst: true }),
+          build,
+          probe,
+          { cap: "tight", slack },
+        );
+        expect(result.join.profile.spilledBytes).toBeGreaterThan(0);
+        forwarded += result.join.profile.forwardedPages;
+        const last = new Map<unknown, number>();
+        for (const row of result.rows) {
+          const id = row[5] as number;
+          expect(id).toBeGreaterThan(last.get(row[2]) ?? -1);
+          last.set(row[2], id);
+        }
+      }
+      expect(forwarded).toBeGreaterThan(0);
+    }, 120_000);
+
   it("recursion splits a partition that is still too large", async () => {
     // 90 % of the build lands in level-0 partition 0 (chosen by hash), so that partition cannot
     // fit and must split again one level down with independent hash bits.

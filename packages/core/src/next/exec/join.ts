@@ -1301,6 +1301,10 @@ class Level {
         if (side === "probe" && parts.resident[p] === true) return false;
         const run = side === "build" ? parts.build[p] : parts.probe[p];
         if (run === undefined) return false;
+        const staged = side === "build" ? parts.buildStaging[p] : null;
+        // Rows of this partition that came earlier go first (`oldestFirst`).
+        if (shared.spec.oldestFirst === true && staged && staged.rows > 0)
+          await shared.flush(staged, run, { run: this.level, partition: p });
         shared.keyPage(run, columns, rows, side);
         await shared.files.append(run, bytes, rows);
         shared.profile.spilledBytes = shared.files.written;
@@ -1333,15 +1337,17 @@ class Level {
       probeStaging: new Array<ColumnStore | null>(fanout).fill(null),
       resident: new Array<boolean>(fanout).fill(false),
     };
-    // Spill the resident rows chunk by chunk from the end, freeing each chunk as it goes.
+    // Spill the resident rows chunk by chunk, freeing each chunk as it goes. The first rows go
+    // first: a partition's pages keep the order the rows came in, which `oldestFirst` needs.
     const store = this.store;
     this.#fittedBytes = store.retainedBytes;
-    for (let k = store.chunkCount - 1; k >= 0; k--) {
+    for (let k = 0; k < store.chunkCount; k++) {
       const vectors = store.types.map((_, c) => this.chunkVector(c, k));
       const count = vectors[0]?.length ?? 0;
       await this.#route(vectors, null, 0, count);
-      store.truncate(k * store.chunkRows);
+      store.dropChunk(k);
     }
+    store.restart();
     this.#closeCaptures();
     this.#dropTable();
   }
@@ -1763,7 +1769,8 @@ class Level {
       policy !== "never" &&
       (spec.range ?? spec.either ?? null) !== null &&
       kind !== "mark" &&
-      spec.oldestFirst !== true &&
+      // An either-or index offers the rows of one arm after the other's.
+      (spec.oldestFirst !== true || (spec.either ?? null) === null) &&
       this.table?.multiplicity === false &&
       next !== null &&
       rows > 0;
@@ -1806,7 +1813,13 @@ class Level {
         if (either !== null)
           this.#rangeJob = EitherIndex.buildJob(either, build, shared.charge, slice);
         else if (range !== null)
-          this.#rangeJob = RangeIndex.buildJob(range, build, shared.charge, slice);
+          this.#rangeJob = RangeIndex.buildJob(
+            range,
+            build,
+            shared.charge,
+            slice,
+            shared.spec.oldestFirst === true,
+          );
         else return true;
       }
       try {
@@ -2287,6 +2300,8 @@ class Prober {
   #rangeExact = false;
   /** Next position in the run of probe key `#pk`, or -1 before it. */
   #rangePos = -1;
+  /** The rows of the run that position is in, and where the run starts in them. */
+  #rangeRun: ReturnType<RangeIndex["run"]> | null = null;
   /** The same, by arm, in an either-or index. */
   readonly #either: EitherCursor = { pk: -1, arm: 0, pos: -1, looked: 0 };
   /** InitPlan slots resolved when this batch's probe operands failed (-1: they have not). */
@@ -4330,26 +4345,29 @@ class Prober {
         }
       }
     } else if (chain === 0) {
-      const { rows, from, to } = index;
+      const { from, to } = index;
       const existence = shared.kind === "semi" || shared.kind === "anti";
       if (pos >= 0 && this.#settled(pk)) {
         pos = -1;
         pk++;
       }
       while (pk < count && n < BATCH_ROWS) {
-        const begin = pos >= 0 ? pos : (from[pk] ?? 0);
+        const start = from[pk] ?? 0;
+        const begin = pos >= 0 ? pos : start;
         const all = to[pk] ?? 0;
         const end = existence && this.#rangeExact ? Math.min(all, begin + 1) : all;
         const taken = Math.min(end - begin, BATCH_ROWS - n);
         if (taken > 0) {
           const row = this.#identity ? pk : (resident.rows[pk] ?? 0);
+          const run = (this.#rangeRun = (pos >= 0 ? this.#rangeRun : null) ?? index.run(pk));
+          const at = run.at + begin - start;
           if (taken > 16) {
             pairProbe.fill(row, n, n + taken);
-            pairBuild.set(rows.subarray(begin, begin + taken), n);
+            pairBuild.set(run.rows.subarray(at, at + taken), n);
           } else
             for (let i = 0; i < taken; i++) {
               pairProbe[n + i] = row;
-              pairBuild[n + i] = rows[begin + i] ?? 0;
+              pairBuild[n + i] = run.rows[at + i] ?? 0;
             }
           n += taken;
           if (begin + taken < end) {

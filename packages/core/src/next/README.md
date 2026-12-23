@@ -3159,13 +3159,16 @@ shipped-engine or stored-format change.
   decides every pair. When the operators above use only the lowest or highest build value per
   probe row (`min`, `max`, `ORDER BY … LIMIT n`, also after columns all pairs of a probe row share,
   as in `DISTINCT ON (q.sym) … ORDER BY q.sym, q.at DESC`), lowering marks the join (`nearest`,
-  `lower/nearest-rows.ts`) and each run is cut to that end and its ties. Mark joins and UPDATE …
-  FROM (first match in build order) do not use the index. `range-join-pglite.test.ts` and
+  `lower/nearest-rows.ts`) and each run is cut to that end and its ties. Mark joins do
+  not use the index. UPDATE … FROM takes the first match in build order (`oldestFirst`), so there a
+  run is put in that order first: sorted when it is short, through a bit per build row when it is not.
+  A spill keeps the order too: resident rows leave from the first chunk on, and a page forwarded
+  whole waits for the rows staged before it. `range-join-pglite.test.ts` and
   `join-range.test.ts` check it against PostgreSQL and the nested loop.
 - A residual with an OR of equalities (`a = b OR c = d AND …`) gets one hash index of the build
   rows per arm (`exec/join-either.ts`; lowering marks the join `either`, `lower/either-joins.ts`,
   `ir/join-either.ts`). A probe row's candidates are the rows its arms find, a row two arms find
-  once, in build order as in the nested loop. The index only narrows: the whole residual still
+  once, one arm after the other (so UPDATE … FROM, which needs build order, does not use it). The index only narrows: the whole residual still
   decides every pair, so every join kind keeps its NULL rules. A join is not marked when an arm
   has no equality between the sides, when a type's equality is not that of its hashed bytes, or when a
   condition that would no longer run for every pair could fail. `join-either.test.ts` and

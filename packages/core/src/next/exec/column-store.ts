@@ -1127,7 +1127,7 @@ export class ColumnStore {
 
   /**
    * Frees chunk k once its rows were read for the last time, front to back, where `truncate` goes
-   * back to front. The store takes no more rows and is only closed afterwards; chunk k is gone.
+   * back to front. The store takes no more rows until every chunk is gone and `restart` empties it.
    */
   dropChunk(k: number): void {
     this.#draining = true;
@@ -1144,6 +1144,21 @@ export class ColumnStore {
       column.used[k] = 0;
     }
     if (bytes > 0) this.#free(bytes);
+  }
+
+  /** Empties a store whose chunks were all dropped (`dropChunk`), so it can take rows again. */
+  restart(): void {
+    for (const column of this.#columns) {
+      if (this.#transfers !== null || column.chunks.some((chunk) => chunk !== undefined))
+        throw new TypeError("Cannot restart a store that still holds chunks");
+      column.chunks.length = 0;
+      column.bitmaps.length = 0;
+      column.used.length = 0;
+      column.arrays.length = 0;
+    }
+    this.#draining = false;
+    this.rows = 0;
+    this.#chunkCount = 0;
   }
 
   /** Drops rows past `rows`, freeing whole chunks beyond it. */

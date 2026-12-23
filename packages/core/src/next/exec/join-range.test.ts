@@ -60,6 +60,7 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
         fc.constantFrom<"auto" | "eager" | "never">("auto", "eager", "never"),
         fc.boolean(),
         fc.nat({ max: 0xffff }),
+        fc.boolean(),
         async (
           kind,
           keyed,
@@ -73,6 +74,7 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
           policy,
           tight,
           salt,
+          oldestFirst,
         ) => {
           reach.beginHistory();
           let state = salt * 2 + 1;
@@ -138,6 +140,7 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
           const context = { arena, input: [...PROBE, ...BUILD], params: { slots: [] } };
           const keys = keyed ? [P.k] : [];
           const spec: HashJoinSpec = {
+            oldestFirst,
             kind,
             probeTypes: PROBE,
             buildTypes: BUILD,
@@ -175,6 +178,18 @@ it.each(seedsFor("next-range-join-operator", [0x7a11, 0x7a12]))(
           expect(canonical(result.rows)).toEqual(canonical(expected));
           expect(result.governor.usedBytes).toBe(0);
           if (policy === "never") expect(built).toBe(0);
+          if (oldestFirst && kind !== "semi" && kind !== "anti") {
+            // A modification takes the first pair of a row it changes.
+            const seen = new Map<unknown, number>();
+            for (const row of result.rows) {
+              const id = row[width + B.id];
+              if (row[P.id] === null || typeof id !== "number") continue;
+              expect(id).toBeGreaterThan(seen.get(row[P.id]) ?? -1);
+              if (seen.has(row[P.id]) && built > 0 && !ordered)
+                reach.reach("a run put in build order");
+              seen.set(row[P.id], id);
+            }
+          }
           reach.reach(kind);
           reach.reach(keyed ? "keyed" : "keyless");
           reach.reach(

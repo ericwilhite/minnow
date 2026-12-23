@@ -68,7 +68,9 @@ it.each(seedsFor("next-either-join-operator", [0x7b11, 0x7b12]))(
         fc.constantFrom<"auto" | "eager" | "never">("auto", "eager", "never"),
         fc.boolean(),
         fc.nat({ max: 0xffff }),
-        async (kind, keyed, arms, probes, builds, domain, policy, tight, salt) => {
+        fc.nat({ max: 3 }),
+        async (kind, keyed, arms, probes, builds, domain, policy, tight, salt, order) => {
+          const oldestFirst = order === 0;
           reach.beginHistory();
           let state = salt * 2 + 1;
           const random = (below: number) => {
@@ -131,6 +133,7 @@ it.each(seedsFor("next-either-join-operator", [0x7b11, 0x7b12]))(
             residual: residualOf(width, residual),
             either: joinEitherOf(condition, width, (expr) => compileExpr(expr, context)),
             publishes: [],
+            oldestFirst,
           };
           expect(spec.either).not.toBeNull();
           let built = 0;
@@ -163,6 +166,17 @@ it.each(seedsFor("next-either-join-operator", [0x7b11, 0x7b12]))(
           expect(result.governor.usedBytes).toBe(0);
           if (policy === "never") expect(built).toBe(0);
           if (built === 0) expect(offered).toBe(0);
+          if (oldestFirst && kind !== "semi" && kind !== "anti") {
+            // A modification takes the first pair of a row it changes.
+            const seen = new Map<unknown, number>();
+            for (const row of result.rows) {
+              const id = row[width];
+              if (row[0] === null || typeof id !== "number") continue;
+              expect(id).toBeGreaterThan(seen.get(row[0]) ?? -1);
+              if (seen.has(row[0])) reach.reach("oldest rows first");
+              seen.set(row[0], id);
+            }
+          }
           // Each pair at most once, and only pairs some arm's equalities accept.
           const possible = probe.reduce(
             (sum, p) =>

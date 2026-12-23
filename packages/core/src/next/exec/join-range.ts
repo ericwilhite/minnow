@@ -354,6 +354,9 @@ export class RangeIndex {
   readonly from = new Int32Array(BATCH_ROWS);
   readonly to = new Int32Array(BATCH_ROWS);
   readonly #operand = new Float64Array(BATCH_ROWS);
+  /** The run `run` put in build order, and a bit per build row to do so. */
+  readonly #ordered: Int32Array | null;
+  readonly #marks: Int32Array | null;
 
   private constructor(
     readonly range: JoinRange,
@@ -368,20 +371,55 @@ export class RangeIndex {
     /** The extreme is the operand itself: a run's other end is exact. */
     readonly monotone: boolean,
     readonly bytes: number,
+    oldestFirst: boolean,
   ) {
     this.rows = rows;
+    this.#ordered = oldestFirst ? new Int32Array(rows.length) : null;
+    this.#marks = oldestFirst ? new Int32Array((start.length + 31) >>> 5) : null;
   }
 
-  /** Builds the index in slices; null when the charge refuses its bytes. The caller frees `bytes`. */
+  /**
+   * The build rows of key `k`'s run where the join visits them: `at` is where they start in `rows`.
+   * With `oldestFirst` they are in build order, and stay until the next call.
+   */
+  run(k: number): { readonly rows: Int32Array; readonly at: number } {
+    const lo = this.from[k] as number;
+    const size = (this.to[k] as number) - lo;
+    const ordered = this.#ordered;
+    const marks = this.#marks;
+    if (ordered === null || marks === null || size < 2) return { rows: this.rows, at: lo };
+    if (8 * size < marks.length) {
+      ordered.set(this.rows.subarray(lo, lo + size));
+      ordered.subarray(0, size).sort();
+      return { rows: ordered, at: 0 };
+    }
+    for (let i = lo; i < lo + size; i++) {
+      const row = this.rows[i] as number;
+      marks[row >>> 5] = (marks[row >>> 5] as number) | (1 << (row & 31));
+    }
+    for (let word = 0, n = 0; n < size; word++) {
+      let bits = marks[word] as number;
+      marks[word] = 0;
+      for (; bits !== 0; bits &= bits - 1) ordered[n++] = 32 * word + 31 - Math.clz32(bits & -bits);
+    }
+    return { rows: ordered, at: 0 };
+  }
+
+  /**
+   * Builds the index in slices; null when the charge refuses its bytes. The caller frees `bytes`.
+   * With `oldestFirst` a run's rows are visited in build order (`run`).
+   */
   static *buildJob(
     range: JoinRange,
     build: RangeBuild,
     charge: ByteCharge,
     slice: Slice,
+    oldestFirst = false,
   ): SlicedJob<RangeIndex | null> {
     const { rows, next } = build;
     const extremeBytes = range.other === null ? 0 : 8 * rows;
-    const kept = LOCATE_BYTES + 4 * (rows + 1) + 12 * rows + extremeBytes;
+    const orderBytes = oldestFirst ? 4 * rows + 4 * ((rows + 32) >>> 5) : 0;
+    const kept = LOCATE_BYTES + 4 * (rows + 1) + 12 * rows + extremeBytes + orderBytes;
     // Operands by row, the radix's spare pair, each row's chain and a cursor per chain.
     const working = 8 * rows + extremeBytes + 12 * rows + 8 * rows;
     if (!charge.allocate(kept + working)) return null;
@@ -493,6 +531,7 @@ export class RangeIndex {
         otherRounded,
         monotone,
         kept,
+        oldestFirst,
       );
     } finally {
       charge.free(held);

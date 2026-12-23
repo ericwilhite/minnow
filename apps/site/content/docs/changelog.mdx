@@ -197,7 +197,8 @@ for the semver and stored-format compatibility policy.
 - **Queries that compared every pair of rows (`@minnowdb/core`).** These grew with the product of two
   table sizes, and could take from seconds to minutes. They now grow with the rows they match:
   - Joins, `EXISTS`, and per-row counts on a range, such as
-    `ON o.placed_at >= d.day AND o.placed_at < d.day + INTERVAL '1 day'`.
+    `ON o.placed_at >= d.day AND o.placed_at < d.day + INTERVAL '1 day'`. `UPDATE ... FROM` on a range,
+    such as `FROM bands b WHERE p.total BETWEEN b.low AND b.high`, is included.
   - The nearest row for each row: the previous reading, the next event, or the price at a time, with
     `max()`, `min()`, or `ORDER BY ... LIMIT 1` in a subquery.
   - Joins on `IS NOT DISTINCT FROM`.
@@ -412,6 +413,10 @@ for the semver and stored-format compatibility policy.
   `alterColumn()` for defaults and `NOT NULL`, `dropType()`, `createView().temporary()`, and
   `thenDoNothing()` in a merge. The adapter still refused them after the engine learned them. Two or
   more changes in one `alterTable()` are now refused by name instead of failing to parse.
+- **`UPDATE ... FROM` with several matches (`@minnowdb/core`).** When more than one source row matches a
+  row, Minnow uses the first one it reads. If the statement did not fit in memory, it could use
+  another one. It now always uses the same row. PostgreSQL does not say which row it uses, so make the
+  match unique if the value matters.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

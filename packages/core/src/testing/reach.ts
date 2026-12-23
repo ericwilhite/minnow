@@ -16477,6 +16477,7 @@ export const RANGE_JOIN_OPERATOR_REACH = [
   "chunked",
   "NULL operand",
   "resumed run",
+  "a run put in build order",
 ] as const;
 
 /**
@@ -16503,6 +16504,7 @@ export const EITHER_JOIN_OPERATOR_REACH = [
   "NULL operand",
   "a pair of several arms",
   "resumed group",
+  "oldest rows first",
 ] as const;
 
 /**
