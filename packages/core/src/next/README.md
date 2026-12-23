@@ -2663,7 +2663,9 @@ shipped-engine or stored-format change.
   casts to TEXT, `concat`, `concat_ws` with a constant separator, `format` with plain `%s`) from
   column bytes to result bytes, with one writer a column and constants encoded once; `digits.ts`
   writes dates and timestamps of years 1 to 9999. As for JSON, what a writer declines goes to the
-  resumable kernel, which stays the definition of the text. Array `||` supports concatenation and typed element append/prepend,
+  resumable kernel, which stays the definition of the text. TO_CHAR (`to-char.ts`) parses its
+  template once, into one step per field (`datetime-template.ts`) or PostgreSQL's walk of digits
+  and pattern (`number-template.ts`), and writes a batch the same way. Array `||` supports concatenation and typed element append/prepend,
   including PostgreSQL's non-strict NULL-array behavior. These kernels copy native array
   headers, bitmaps and payload views without a growing decoded element list. Expanding
   projection output uses the existing resumable complete-row phase; copying and NULL-bitmap

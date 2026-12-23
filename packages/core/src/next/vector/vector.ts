@@ -58,7 +58,7 @@
  */
 import { VALUE_CODECS } from "../durable-value-format.js";
 import { layoutOf, type Layout, type PhysicalType } from "../types.js";
-import { int128At } from "./int128.js";
+import { int128At, smallInt128 } from "./int128.js";
 
 /** Most rows in a batch: keeps selections in Uint16Array and a narrow column in L1/L2. */
 export const BATCH_ROWS = 2048;
@@ -155,6 +155,19 @@ export function coefficientAt(data: DecimalData, index: number): bigint {
     case "wide":
       return c.values[index] ?? 0n;
   }
+}
+
+/** Coefficient of decimal slot `index` when it is below 2^53, without a bigint; else NaN. */
+export function smallCoefficient(data: DecimalData, index: number): number {
+  const c = data.coefficients;
+  const value =
+    c.repr === "safe"
+      ? (c.values[index] ?? 0)
+      : c.repr === "int128"
+        ? smallInt128(c.limbs, index)
+        : Number(c.values[index] ?? 0n);
+  // A bigint outside the range may round to its edge.
+  return Math.abs(value) < Number.MAX_SAFE_INTEGER ? value : NaN;
 }
 
 /** `DecimalSpecial` of slot `index` (0 finite, 1 NaN, 2 +Infinity, 3 −Infinity). */

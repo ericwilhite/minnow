@@ -10,13 +10,12 @@
  */
 import type { PhysicalType } from "../../types.js";
 import type { Int64Values, Validity, Vector } from "../../vector/vector.js";
-import { smallInt128 } from "../../vector/int128.js";
 import { int64At } from "../../vector/int64.js";
 import { formatDate } from "../../temporal.js";
 import { formatSqlInterval, formatSqlTimestamp, isInfiniteInterval } from "../../temporal-text.js";
 import { writeDate, writeSmall, writeTimestamp } from "./digits.js";
 import { jsonFloatText } from "./json-float.js";
-import type { DecimalData } from "./numeric.js";
+import { smallCoefficient, type DecimalData } from "./numeric.js";
 import { validateJsonSync } from "./json-scan.js";
 import {
   canonicalJsonbSync,
@@ -114,15 +113,8 @@ export function writeDecimalSlot(
 ): number {
   const scale = data.scale ?? data.scales?.[slot] ?? 0;
   if (scale > DOUBLE_SCALE) return DECLINED;
-  const { coefficients } = data;
-  const value =
-    coefficients.repr === "safe"
-      ? (coefficients.values[slot] ?? 0)
-      : coefficients.repr === "int128"
-        ? smallInt128(coefficients.limbs, slot)
-        : Number(coefficients.values[slot] ?? 0n);
-  // A bigint outside the range may round to its edge.
-  if (!(Math.abs(value) < Number.MAX_SAFE_INTEGER)) return DECLINED;
+  const value = smallCoefficient(data, slot);
+  if (Number.isNaN(value)) return DECLINED;
   if (out.length - at < FLOAT_TEXT) return NO_ROOM;
   return writeDecimal(value, scale, out, at);
 }

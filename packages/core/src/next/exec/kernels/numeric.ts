@@ -5,7 +5,13 @@
 import { NumericOutOfRangeError } from "../errors.js";
 import type { FlatVector, Int64Values, Validity, Vector } from "../../vector/vector.js";
 
-export { coefficientAt, scaleAt, specialAt, type DecimalData } from "../../vector/vector.js";
+export {
+  coefficientAt,
+  scaleAt,
+  smallCoefficient,
+  specialAt,
+  type DecimalData,
+} from "../../vector/vector.js";
 
 /** 10^0 … 10^15 as doubles (all exact). */
 export const POW10: Float64Array = Float64Array.from({ length: 16 }, (_, k) => 10 ** k);

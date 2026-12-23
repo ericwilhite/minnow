@@ -3,11 +3,10 @@
  * - EXTRACT / DATE_PART over date, time, timestamp, timestamptz
  * - MAKE_DATE, MAKE_TIMESTAMP
  * - AGE(timestamp[tz], timestamp[tz])
- * - TO_CHAR (datetime and numeric templates)
+ * - TO_CHAR (to-char.ts)
  * - TO_DATE, TO_TIMESTAMP (template and Unix epoch)
  */
 import type { PhysicalType } from "../../types.js";
-import { roundDecimalCoefficient } from "../../types.js";
 import { int64At } from "../../vector/int64.js";
 import { setInt128 } from "../../vector/int128.js";
 import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vector/vector.js";
@@ -27,10 +26,22 @@ import {
   daysFromCivil,
 } from "../../temporal.js";
 import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../../types.js";
-import { DatetimeOverflowError, ExecutionError, UnsupportedPlanError } from "../errors.js";
-import { bigAt, coefficientAt, scaleAt, specialAt } from "./numeric.js";
-import { readInt32, readText, VarlenTextOut } from "./text.js";
+import { DatetimeOverflowError, ExecutionError } from "../errors.js";
+import {
+  DAYS,
+  doyFromDays,
+  dowFromDays,
+  isoDowFromDays,
+  isoWeekAndYear,
+  MONTHS,
+  PG_EPOCH_JULIAN_DAY,
+  pgCentury,
+  pgYearFromAstro,
+  templateItems,
+} from "./datetime-template.js";
+import { readInt32, readText } from "./text.js";
 import { ianaOffsetSeconds } from "./text-input.js";
+import { compileToChar } from "./to-char.js";
 import {
   countIn,
   flatOf,
@@ -42,8 +53,6 @@ import {
 } from "./vectors.js";
 
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
-
-const PG_EPOCH_JULIAN_DAY = 2_451_545; // Julian day of 2000-01-01
 
 function daysInMonth(astroYear: number, month: number): number {
   const first = daysFromCivil(astroYear, month, 1);
@@ -63,41 +72,8 @@ function splitTimestamp(micros: bigint): readonly [number, bigint] {
   return [Number(days), rem];
 }
 
-/** 2000-01-01 was Saturday (dow=6, isodow=6). */
-function dowFromDays(days: number): number {
-  return (((days + 6) % 7) + 7) % 7; // 0 = Sunday .. 6 = Saturday
-}
-
-function isoDowFromDays(days: number): number {
-  const dow = dowFromDays(days);
-  return dow === 0 ? 7 : dow; // 1 = Monday .. 7 = Sunday
-}
-
-function doyFromDays(days: number, astroYear: number): number {
-  return days - daysFromCivil(astroYear, 1, 1) + 1;
-}
-
-/** Returns [isoAstroYear, isoWeek (1..53)]. */
-function isoWeekAndYear(days: number): readonly [number, number] {
-  const isoDow = isoDowFromDays(days);
-  const thursdayDays = days + (4 - isoDow);
-  const [isoAstroYear] = civilFromDays(thursdayDays);
-  const jan1 = daysFromCivil(isoAstroYear, 1, 1);
-  const week = Math.floor((thursdayDays - jan1) / 7) + 1;
-  return [isoAstroYear, week];
-}
-
-/** Astronomical year (0 = 1 BC, -1 = 2 BC) -> PostgreSQL EXTRACT year (-1 = 1 BC, -2 = 2 BC). */
-function pgYearFromAstro(astroYear: number): number {
-  return astroYear <= 0 ? astroYear - 1 : astroYear;
-}
-
 function pgDecade(pgYear: number): number {
   return pgYear >= 0 ? Math.trunc(pgYear / 10) : Math.floor((pgYear + 1) / 10);
-}
-
-function pgCentury(pgYear: number): number {
-  return pgYear > 0 ? Math.floor((pgYear - 1) / 100) + 1 : Math.trunc((pgYear + 1) / 100) - 1;
 }
 
 function pgMillennium(pgYear: number): number {
@@ -1286,477 +1262,7 @@ class AgeNode implements Compiled {
   }
 }
 
-// --- TO_CHAR / TO_DATE / TO_TIMESTAMP ----------------------------------------------------
-
-const MONTHS =
-  "January February March April May June July August September October November December".split(
-    " ",
-  );
-const DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
-const ROMAN_MONTHS = "I II III IV V VI VII VIII IX X XI XII".split(" ");
-const CASE_SENSITIVE_DATE_TOKENS = new Set(
-  "MONTH MON DAY DY AM PM A.M. P.M. BC AD B.C. A.D. RM TZ TH".split(" "),
-);
-const UNSUPPORTED_DATE_TOKENS = ["TZD", "TM", "SP"] as const;
-const DATE_TOKENS =
-  "MONTH Y,YYY SSSSS HH24 HH12 YYYY IYYY IDDD SSSS A.M. P.M. B.C. A.D. DDD DAY MON YYY IYY TZH TZM FF1 FF2 FF3 FF4 FF5 FF6 DY IW ID IY WW CC RM OF MS US TZ HH MI SS YY MM DD AM PM BC AD TH Q W D I Y J".split(
-    " ",
-  );
-
-interface TemplateItem {
-  readonly token?: string;
-  readonly rawToken?: string;
-  readonly literal?: string;
-  readonly fill: boolean;
-}
-
-function parseDateTemplate(template: string): TemplateItem[] {
-  const items: TemplateItem[] = [];
-  const upper = template.toUpperCase();
-  let index = 0;
-  let fill = false;
-  while (index < template.length) {
-    if (template[index] === '"') {
-      const close = template.indexOf('"', index + 1);
-      const end = close === -1 ? template.length : close;
-      items.push({ literal: template.slice(index + 1, end), fill: false });
-      index = end + 1;
-      continue;
-    }
-    if (upper.startsWith("FM", index)) {
-      fill = true;
-      index += 2;
-      continue;
-    }
-    if (upper.startsWith("FX", index)) {
-      index += 2;
-      continue;
-    }
-    const unsupported = UNSUPPORTED_DATE_TOKENS.find((c) => upper.startsWith(c, index));
-    if (unsupported !== undefined) {
-      throw new UnsupportedPlanError(
-        `TO_CHAR/TO_DATE does not support datetime template token "${template.slice(index, index + unsupported.length)}"`,
-      );
-    }
-    const token = DATE_TOKENS.find((c) => upper.startsWith(c, index));
-    if (token !== undefined) {
-      const rawToken = template.slice(index, index + token.length);
-      items.push({
-        token,
-        rawToken: CASE_SENSITIVE_DATE_TOKENS.has(token) ? rawToken : token,
-        fill,
-      });
-      fill = false;
-      index += token.length;
-      continue;
-    }
-    items.push({ literal: template[index] ?? "", fill: false });
-    index++;
-  }
-  return items;
-}
-
-function padNum(val: number, width: number, fill: boolean): string {
-  return fill ? String(val) : String(val).padStart(width, "0");
-}
-
-function caseWord(word: string, token: string): string {
-  if (token === token.toUpperCase()) return word.toUpperCase();
-  if (token === token.toLowerCase()) return word.toLowerCase();
-  return word;
-}
-
-function ordinalSuffix(numText: string, upper: boolean): string {
-  const n = Math.abs(Number.parseInt(numText, 10));
-  if (!Number.isFinite(n)) return upper ? "TH" : "th";
-  const mod100 = n % 100;
-  const suffix =
-    mod100 >= 11 && mod100 <= 13
-      ? "th"
-      : n % 10 === 1
-        ? "st"
-        : n % 10 === 2
-          ? "nd"
-          : n % 10 === 3
-            ? "rd"
-            : "th";
-  return upper ? suffix.toUpperCase() : suffix;
-}
-
-function formatDatetimeTemplate(micros: bigint, zoned: boolean, template: string): string | null {
-  if (micros === TIMESTAMP_POS_INFINITY || micros === TIMESTAMP_NEG_INFINITY) return null;
-  const [days, timeMicros] = splitTimestamp(micros);
-  const [astroYear, month, day] = civilFromDays(days);
-  const pgYear = pgYearFromAstro(astroYear);
-  const isBc = astroYear <= 0;
-  const displayYear = isBc ? 1 - astroYear : astroYear;
-  const totalSec = Number(timeMicros / 1_000_000n);
-  const fracMicros = Number(timeMicros % 1_000_000n);
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-  const dow = dowFromDays(days);
-  const doy = doyFromDays(days, astroYear);
-  const [isoAstroYear, isoW] = isoWeekAndYear(days);
-  const isoDisplayYear = isoAstroYear <= 0 ? 1 - isoAstroYear : isoAstroYear;
-  const parts: string[] = [];
-  for (const item of parseDateTemplate(template)) {
-    if (item.literal !== undefined) {
-      parts.push(item.literal);
-      continue;
-    }
-    const token = item.token ?? "";
-    const rawToken = item.rawToken ?? token;
-    const fill = item.fill;
-    switch (token) {
-      case "YYYY":
-        parts.push(padNum(displayYear, 4, fill));
-        break;
-      case "Y,YYY":
-        parts.push(
-          `${String(Math.floor(displayYear / 1000))},${String(displayYear % 1000).padStart(3, "0")}`,
-        );
-        break;
-      case "YYY":
-        parts.push(padNum(displayYear % 1000, 3, fill));
-        break;
-      case "YY":
-        parts.push(padNum(displayYear % 100, 2, fill));
-        break;
-      case "Y":
-        parts.push(String(displayYear % 10));
-        break;
-      case "IYYY":
-        parts.push(padNum(isoDisplayYear, 4, fill));
-        break;
-      case "IYY":
-        parts.push(padNum(isoDisplayYear % 1000, 3, fill));
-        break;
-      case "IY":
-        parts.push(padNum(isoDisplayYear % 100, 2, fill));
-        break;
-      case "I":
-        parts.push(String(isoDisplayYear % 10));
-        break;
-      case "CC": {
-        const cc = pgCentury(pgYear);
-        parts.push(cc < 0 ? `-${padNum(-cc, 2, fill)}` : padNum(cc, 2, fill));
-        break;
-      }
-      case "MM":
-        parts.push(padNum(month, 2, fill));
-        break;
-      case "RM": {
-        const roman = caseWord(ROMAN_MONTHS[month - 1] ?? "", rawToken);
-        parts.push(fill ? roman : roman.padEnd(4, " "));
-        break;
-      }
-      case "DD":
-        parts.push(padNum(day, 2, fill));
-        break;
-      case "DDD":
-        parts.push(padNum(doy, 3, fill));
-        break;
-      case "IDDD": {
-        const isoJan4 = daysFromCivil(isoAstroYear, 1, 4);
-        const isoYearStart = isoJan4 - (isoDowFromDays(isoJan4) - 1);
-        parts.push(padNum(days - isoYearStart + 1, 3, fill));
-        break;
-      }
-      case "D":
-        parts.push(String(dow + 1));
-        break;
-      case "ID":
-        parts.push(String(dow === 0 ? 7 : dow));
-        break;
-      case "Q":
-        parts.push(String(Math.floor((month - 1) / 3) + 1));
-        break;
-      case "IW":
-        parts.push(padNum(isoW, 2, fill));
-        break;
-      case "WW":
-        parts.push(padNum(Math.floor((doy - 1) / 7) + 1, 2, fill));
-        break;
-      case "W":
-        parts.push(String(Math.floor((day - 1) / 7) + 1));
-        break;
-      case "J":
-        parts.push(String(days + PG_EPOCH_JULIAN_DAY));
-        break;
-      case "HH24":
-        parts.push(padNum(hours, 2, fill));
-        break;
-      case "HH12":
-      case "HH":
-        parts.push(padNum(hours % 12 === 0 ? 12 : hours % 12, 2, fill));
-        break;
-      case "MI":
-        parts.push(padNum(minutes, 2, fill));
-        break;
-      case "SS":
-        parts.push(padNum(seconds, 2, fill));
-        break;
-      case "SSSSS":
-      case "SSSS":
-        parts.push(String(totalSec));
-        break;
-      case "MS":
-        parts.push(String(Math.floor(fracMicros / 1000)).padStart(3, "0"));
-        break;
-      case "US":
-        parts.push(String(fracMicros).padStart(6, "0"));
-        break;
-      case "FF1":
-      case "FF2":
-      case "FF3":
-      case "FF4":
-      case "FF5":
-      case "FF6": {
-        const width = Number(token[2]);
-        parts.push(String(fracMicros).padStart(6, "0").slice(0, width));
-        break;
-      }
-      case "TZ":
-        if (zoned) parts.push(rawToken === rawToken.toLowerCase() ? "utc" : "UTC");
-        break;
-      case "TZH":
-        parts.push("+00");
-        break;
-      case "TZM":
-        parts.push("00");
-        break;
-      case "OF":
-        parts.push("+00");
-        break;
-      case "AM":
-      case "PM":
-        parts.push(caseWord(hours < 12 ? "AM" : "PM", rawToken));
-        break;
-      case "A.M.":
-      case "P.M.":
-        parts.push(caseWord(hours < 12 ? "A.M." : "P.M.", rawToken));
-        break;
-      case "BC":
-      case "AD":
-        parts.push(caseWord(isBc ? "BC" : "AD", rawToken));
-        break;
-      case "B.C.":
-      case "A.D.":
-        parts.push(caseWord(isBc ? "B.C." : "A.D.", rawToken));
-        break;
-      case "MONTH": {
-        const w = caseWord(MONTHS[month - 1] ?? "", rawToken);
-        parts.push(fill ? w : w.padEnd(9, " "));
-        break;
-      }
-      case "MON":
-        parts.push(caseWord((MONTHS[month - 1] ?? "").slice(0, 3), rawToken));
-        break;
-      case "DAY": {
-        const w = caseWord(DAYS[dow] ?? "", rawToken);
-        parts.push(fill ? w : w.padEnd(9, " "));
-        break;
-      }
-      case "DY":
-        parts.push(caseWord((DAYS[dow] ?? "").slice(0, 3), rawToken));
-        break;
-      case "TH":
-        parts.push(ordinalSuffix(parts.at(-1) ?? "", rawToken === "TH"));
-        break;
-      default:
-        parts.push(rawToken);
-    }
-  }
-  return parts.join("");
-}
-
-/** Rounds a decimal `(coeff, scale)` half-away-from-zero to `fracDigits` fractional digits. */
-function roundNumericToString(coeff: bigint, scale: number, fracDigits: number): [string, boolean] {
-  const neg = coeff < 0n;
-  const abs = neg ? -coeff : coeff;
-  let scaled: bigint;
-  if (fracDigits >= scale) scaled = abs * 10n ** BigInt(fracDigits - scale);
-  else scaled = roundDecimalCoefficient(abs, scale, fracDigits);
-  const digits = scaled.toString();
-  if (fracDigits === 0) return [digits, neg];
-  const padded = digits.length <= fracDigits ? digits.padStart(fracDigits + 1, "0") : digits;
-  const cut = padded.length - fracDigits;
-  return [`${padded.slice(0, cut)}.${padded.slice(cut)}`, neg];
-}
-
-/** Formats a numeric/float/int value using PostgreSQL numeric TO_CHAR template. */
-function formatNumberTemplate(
-  rounded: string,
-  negative: boolean,
-  template: string,
-  options: {
-    readonly effectiveFractionDigits?: number;
-    readonly omitDecimal?: boolean;
-    readonly special?: "nan" | "inf";
-  } = {},
-): string {
-  const fill = /FM/i.test(template);
-  const body = template.replace(/FM/gi, "");
-  const unsupported = /[^90.,SMIsmi\s]/.exec(body);
-  if (unsupported !== null)
-    throw new ExecutionError(
-      `TO_CHAR does not support the "${unsupported[0]}" numeric template element`,
-      "MINNOW_INVALID_PARAMETER",
-      "22023",
-    );
-  const sIndex = body.search(/S/i);
-  const miIndex = body.search(/MI/i);
-  const firstDigitOrDot = body.search(/[90.]/);
-  const signStyle: "leadingS" | "trailingS" | "leadingMI" | "trailingMI" | "default" =
-    sIndex !== -1
-      ? firstDigitOrDot !== -1 && sIndex > firstDigitOrDot
-        ? "trailingS"
-        : "leadingS"
-      : miIndex !== -1
-        ? firstDigitOrDot !== -1 && miIndex > firstDigitOrDot
-          ? "trailingMI"
-          : "leadingMI"
-        : "default";
-  const pattern = body.replace(/S|MI/gi, "");
-  if (options.special === "nan") return fill ? "NaN" : " NaN";
-  const [integerPattern = "", fractionPattern = ""] = pattern.split(".");
-  const fractionDigits = (fractionPattern.match(/[90]/g) ?? []).length;
-  const integerSlots = (integerPattern.match(/[90]/g) ?? []).length;
-  const [wholeText = "0", fractionText = ""] = rounded.split(".");
-  const overflow =
-    options.special === "inf" ||
-    (wholeText.length > integerSlots && !(wholeText === "0" && integerSlots === 0));
-  if (overflow) {
-    const mask = pattern.replace(/[90]/g, "#");
-    if (signStyle === "leadingS") return (negative ? "-" : "+") + mask;
-    if (signStyle === "trailingS") return mask + (negative ? "-" : "+");
-    if (signStyle === "leadingMI") return (negative ? "-" : fill ? "" : " ") + mask;
-    if (signStyle === "trailingMI") return mask + (negative ? "-" : fill ? "" : " ");
-    return (negative ? "-" : fill ? "" : " ") + mask;
-  }
-  const hasDecimal = pattern.includes(".") && !options.omitDecimal;
-  const targetFracLen = options.effectiveFractionDigits ?? fractionDigits;
-  let renderedFraction =
-    hasDecimal && targetFracLen > 0 ? fractionText.padEnd(targetFracLen, "0") : "";
-  if (fill && hasDecimal && renderedFraction.length > 0) {
-    // Under FM, strip trailing zeros in fractional '9' positions while keeping '0' positions.
-    const fracSlots = fractionPattern.match(/[90]/g) ?? [];
-    let minKeep = 0;
-    for (let i = 0; i < fracSlots.length; i++) {
-      if (fracSlots[i] === "0") minKeep = i + 1;
-    }
-    let end = renderedFraction.length;
-    while (end > minKeep && renderedFraction[end - 1] === "0") end--;
-    renderedFraction = renderedFraction.slice(0, end);
-  }
-  const zeroValue = wholeText === "0" && /^0*$/.test(renderedFraction);
-  const effectiveNegative = zeroValue ? false : negative;
-  const suppressWholeZero =
-    wholeText === "0" &&
-    hasDecimal &&
-    fractionDigits > 0 &&
-    !(fill && zeroValue && integerSlots > 0);
-  const digits = suppressWholeZero ? [] : Array.from(wholeText);
-  // Count literal leading spaces in integerPattern so they stay outside the sign slot.
-  let literalPrefix = "";
-  let patternRest = integerPattern;
-  while (patternRest.startsWith(" ")) {
-    literalPrefix += " ";
-    patternRest = patternRest.slice(1);
-  }
-  const output: string[] = [];
-  let index = digits.length - 1;
-  let forced = false;
-  for (const symbol of Array.from(patternRest).reverse()) {
-    if (symbol === "9" || symbol === "0") {
-      if (index >= 0) {
-        output.unshift(digits[index] ?? "0");
-        index--;
-      } else if (symbol === "0" || forced) {
-        output.unshift("0");
-        forced = true;
-      } else if (!fill) {
-        output.unshift(" ");
-      }
-    } else if (symbol === ",") {
-      if (index >= 0 || forced) output.unshift(",");
-      else if (!fill) output.unshift(" ");
-    } else {
-      output.unshift(symbol);
-    }
-  }
-  let text = output.join("");
-  if (patternRest.includes("0")) {
-    const firstZero = Array.from(patternRest).findIndex((c) => c === "0");
-    const slotsFromFirstZero = (patternRest.slice(firstZero).match(/[90]/g) ?? []).length;
-    const rendered = text.replace(/ /g, "");
-    if (rendered.replace(/,/g, "").length < slotsFromFirstZero) {
-      const needed = slotsFromFirstZero - rendered.replace(/,/g, "").length;
-      text =
-        (fill ? "" : " ".repeat(Math.max(integerSlots - slotsFromFirstZero, 0))) +
-        "0".repeat(needed) +
-        rendered;
-    }
-  }
-  if (hasDecimal) text += `.${renderedFraction}`;
-  if (signStyle === "trailingMI") {
-    const result = literalPrefix + text + (effectiveNegative ? "-" : fill ? "" : " ");
-    return fill ? result.trim() : result;
-  }
-  if (signStyle === "trailingS") {
-    const result = literalPrefix + text + (effectiveNegative ? "-" : "+");
-    return fill ? result.trim() : result;
-  }
-  const leading = text.length - text.trimStart().length;
-  const sign = effectiveNegative
-    ? "-"
-    : signStyle === "leadingS"
-      ? "+"
-      : signStyle === "leadingMI"
-        ? fill
-          ? ""
-          : " "
-        : fill
-          ? ""
-          : " ";
-  const result = literalPrefix + " ".repeat(leading) + sign + text.trimStart();
-  return fill ? result.trim() : result;
-}
-
-function roundFloatForTemplate(
-  value: number,
-  fractionDigits: number,
-  maxSigDigits: number,
-): {
-  readonly rounded: string;
-  readonly effectiveFractionDigits: number;
-  readonly omitDecimal: boolean;
-} {
-  const magnitude = Math.abs(value);
-  let effectiveFrac = fractionDigits;
-  let omitDecimal = false;
-  // PostgreSQL float4_to_char / float8_to_char count the leading '0' for |x| < 1 as 1 digit.
-  const intOrder = magnitude >= 1 ? Math.floor(Math.log10(magnitude)) + 1 : 1;
-  const cap = Math.max(0, maxSigDigits - intOrder);
-  if (cap < effectiveFrac) {
-    effectiveFrac = cap;
-    if (effectiveFrac === 0) omitDecimal = true;
-  }
-  const expansion = magnitude.toFixed(Math.min(effectiveFrac + 30, 100));
-  const cut = expansion.indexOf(".") + 1 + effectiveFrac;
-  const tie = /^50*$/.test(expansion.slice(cut));
-  let rounded = magnitude.toFixed(effectiveFrac);
-  if (tie) {
-    const kept = expansion.slice(0, cut).replace(/\.$/, "");
-    const lastDigit = Number(kept.at(-1) ?? "0");
-    rounded =
-      lastDigit % 2 === 0
-        ? Number(kept).toFixed(effectiveFrac)
-        : (Number(kept) + 10 ** -effectiveFrac).toFixed(effectiveFrac);
-  }
-  return { rounded, effectiveFractionDigits: effectiveFrac, omitDecimal };
-}
+// --- TO_DATE / TO_TIMESTAMP --------------------------------------------------------------
 
 const TZ_REGIONS = "Asia/ America/ Pacific/ Antarctica/ Atlantic/ Indian/ Australia/ Europe/".split(
   " ",
@@ -1845,7 +1351,7 @@ function parseTemplateDatetime(
     cursor += options[found]?.length ?? 0;
     return found;
   };
-  for (const item of parseDateTemplate(template)) {
+  for (const item of templateItems(template)) {
     if (item.literal !== undefined) {
       if (cursor < input.length && !/\d/.test(input[cursor] ?? "")) cursor += item.literal.length;
       continue;
@@ -2105,70 +1611,6 @@ function parseTemplateDatetime(
   if (micros < TIMESTAMP_MIN || micros >= TIMESTAMP_END)
     throw new DatetimeOverflowError(`timestamp out of range: "${input}"`);
   return { days, micros };
-}
-
-class ToCharNode implements Compiled {
-  readonly #out: VarlenTextOut;
-  constructor(
-    readonly type: PhysicalType,
-    readonly value: Compiled,
-    readonly template: Compiled,
-    arena: OutputArena,
-  ) {
-    this.#out = new VarlenTextOut(type, arena);
-  }
-  evaluate(batch: Batch, rows: Selection | null): Vector {
-    const valV = this.value.evaluate(batch, rows);
-    const tplV = this.template.evaluate(batch, rows);
-    const vd = flatOf(valV).data;
-    const valType = this.value.type;
-    return this.#out.build(batch.length, rows, "to_char", (row) => {
-      if (!isValidSlot(valV, row) || !isValidSlot(tplV, row)) return null;
-      const tpl = readText(tplV, row);
-      const slot = slotIndex(valV, row);
-      if (valType.kind === "timestamp" && vd.layout === "int64") {
-        return formatDatetimeTemplate(int64At(vd.values, slot), valType.zoned, tpl);
-      }
-      const body = tpl.replace(/FM|S|MI/gi, "");
-      const fractionDigits = ((body.split(".")[1] ?? "").match(/[90]/g) ?? []).length;
-      if (vd.layout === "decimal") {
-        const sp = specialAt(vd, slot);
-        if (sp === 1) return formatNumberTemplate("0", false, tpl, { special: "nan" });
-        if (sp === 2) return formatNumberTemplate("0", false, tpl, { special: "inf" });
-        if (sp === 3) return formatNumberTemplate("0", true, tpl, { special: "inf" });
-        const [rounded, neg] = roundNumericToString(
-          coefficientAt(vd, slot),
-          scaleAt(vd, slot),
-          fractionDigits,
-        );
-        return formatNumberTemplate(rounded, neg, tpl);
-      }
-      if (vd.layout === "int64") {
-        const v = bigAt(vd.values, slot);
-        const [rounded, neg] = roundNumericToString(v, 0, fractionDigits);
-        return formatNumberTemplate(rounded, neg, tpl);
-      }
-      if (vd.layout === "i32") {
-        const v = vd.values[slot] ?? 0;
-        const [rounded, neg] = roundNumericToString(BigInt(v), 0, fractionDigits);
-        return formatNumberTemplate(rounded, neg, tpl);
-      }
-      if (vd.layout === "f32" || vd.layout === "f64") {
-        const v = vd.values[slot] ?? 0;
-        if (Number.isNaN(v)) return formatNumberTemplate("0", false, tpl, { special: "nan" });
-        if (!Number.isFinite(v)) return formatNumberTemplate("0", v < 0, tpl, { special: "inf" });
-        const neg = v < 0 || Object.is(v, -0);
-        const maxSigDigits = vd.layout === "f32" ? 6 : 15;
-        const { rounded, effectiveFractionDigits, omitDecimal } = roundFloatForTemplate(
-          v,
-          fractionDigits,
-          maxSigDigits,
-        );
-        return formatNumberTemplate(rounded, neg, tpl, { effectiveFractionDigits, omitDecimal });
-      }
-      throw new TypeError(`Unsupported TO_CHAR value layout ${vd.layout}`);
-    });
-  }
 }
 
 class ToDateNode implements Compiled {
@@ -2480,7 +1922,7 @@ export function compileTemporalFunction(
     case "to_char": {
       const [val, tpl] = args;
       if (!val || !tpl) throw new TypeError("TO_CHAR takes two arguments");
-      return new ToCharNode(type, val, tpl, arena);
+      return compileToChar(type, val, tpl, arena);
     }
     case "to_date": {
       const [str, tpl] = args;

@@ -1,8 +1,9 @@
 /**
- * Where values joined into text do their work: a batch at a time, from column bytes to result
- * bytes. The defects were a resumable copy for every operand of every `||`, and a JavaScript string
- * for every argument of `concat` and `format`. joined-text-pglite.test.ts compares the results with
- * PostgreSQL; this suite counts work.
+ * Where text is built: a batch at a time, from column bytes to result bytes. The defects were a
+ * resumable copy for every operand of every `||`, a JavaScript string for every argument of
+ * `concat` and `format`, and a TO_CHAR template parsed again for every row. The results are
+ * compared with PostgreSQL by joined-text-pglite.test.ts and to-char-pglite.test.ts; this suite
+ * counts work.
  */
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { JsonOutput } from "../exec/kernels/json-output.js";
@@ -39,5 +40,20 @@ it.each([
   // The statement's own literals and names decode; its rows do not.
   expect(
     copies.mock.calls.length + puts.mock.calls.length + decodes.mock.calls.length,
+  ).toBeLessThan(ROWS / 10);
+});
+
+it.each([
+  "to_char(d,'YYYY-MM')",
+  "to_char(d,'FMDay, DDth Mon HH24:MI:SS')",
+  "to_char(m,'FM999,990.00')",
+  "to_char(q,'S09999')",
+])("writes %s without a string for each row", async (expression) => {
+  const pads = vi.spyOn(String.prototype, "padStart"),
+    unshifts = vi.spyOn(Array.prototype, "unshift"),
+    decodes = vi.spyOn(TextDecoder.prototype, "decode");
+  await core.execute(`SELECT count(*) c FROM o WHERE ${expression}<>'x'`);
+  expect(
+    pads.mock.calls.length + unshifts.mock.calls.length + decodes.mock.calls.length,
   ).toBeLessThan(ROWS / 10);
 });

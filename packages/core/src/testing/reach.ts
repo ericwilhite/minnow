@@ -6127,6 +6127,25 @@ export const JOINED_TEXT_REACH = [
   "every slice due",
 ] as const;
 
+/** TO_CHAR (next/testing/to-char-pglite.test.ts): what a template holds and the values it takes. */
+export const TO_CHAR_REACH = [
+  "field without padding",
+  "ordinal suffix",
+  "quoted text",
+  "week or day of the year",
+  "number",
+  "number without padding",
+  "anchored sign",
+  "MI",
+  "comma",
+  "zero before the point",
+  "float",
+  "template from a column",
+  "template refused",
+  "grouping key",
+  "spooled plan",
+] as const;
+
 export const JSON_GROUP_REACH = [
   "one row a group",
   "several groups a batch",

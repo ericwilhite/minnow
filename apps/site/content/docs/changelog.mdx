@@ -178,8 +178,8 @@ for the semver and stored-format compatibility policy.
 
 - **Faster text and dates (`@minnowdb/core`).** Joining values into text with `||`, `CONCAT`,
   `CONCAT_WS`, and `FORMAT` is three to eleven times faster, in `SELECT` lists, `WHERE`, `GROUP BY`,
-  and `ORDER BY`. `COALESCE` and `CASE` over text and casts of dates and numbers to text are faster
-  too.
+  and `ORDER BY`. `TO_CHAR` over dates, timestamps, and numbers is four to seven times faster.
+  `COALESCE` and `CASE` over text and casts of dates and numbers to text are faster too.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under
@@ -189,6 +189,11 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **`TO_CHAR` templates (`@minnowdb/core`).** Number templates with a `0` before the point, a comma
+  between zeros, or a sign after the digits now give PostgreSQL's text: `TO_CHAR(5, '0,999.90')` is
+  ` 0,005.00`, not ` 0005.00`. In datetime templates, `TH` now applies only to the number right
+  before it, `FM` only to the field right after it, and a field must be spelled in one case (or as
+  `Month`, `Mon`, `Day`, `Dy`).
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.
