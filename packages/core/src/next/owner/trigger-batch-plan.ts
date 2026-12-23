@@ -22,7 +22,11 @@
  *   own lookups use (a violation or a match could come and go between two rows);
  * - an INSERT or DELETE of rows other tables reference, or an INSERT whose parent rows the statement
  *   also writes (whether the parent is there would depend on the moment);
- * - subqueries, sequence and full-text calls, and tables that number their own rows.
+ * - a sequence that two writers use, the statement being one: PostgreSQL hands its values out event
+ *   by event (`checkSequences`). `random()` and `gen_random_uuid()` have no order to keep, and one
+ *   writer's values follow its rows;
+ * - `UPDATE`/`DELETE` bodies that use a sequence, or choose their rows by a random value;
+ * - subqueries and full-text calls.
  *
  * ON DELETE SET DEFAULT and the actions ON UPDATE names (`explicitActions`) run for every parent
  * row together too, in the writer (write/transaction.ts `#actions`). PostgreSQL runs them parent by
@@ -41,6 +45,7 @@ import { tableRuleProgram } from "../exec/rule-program.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { Vector } from "../vector/vector.js";
+import { callsVolatile, sequenceCalls, sequencesMeet, sequenceUse } from "./sequence-order.js";
 
 /**
  * Expressions read one row of [event columns, then the target's `fixed` columns, then its `state`
@@ -63,6 +68,9 @@ export interface InsertTarget {
   readonly table: TableDef;
   /** One value per table column, for each row the bodies insert per event, in firing order. */
   readonly tuples: ReadonlyArray<readonly ScalarExpr[]>;
+  /** Columns some tuple takes from a sequence, where several tuples share the table: their values
+   * are asked for one event and tuple at a time. */
+  readonly ordered: ReadonlySet<number>;
 }
 
 export interface KeyedTarget {
@@ -138,24 +146,31 @@ export function triggerBatchPlan(
   try {
     const { root } = plan;
     if (root.op !== "modify") return null;
-    return build(root, source);
+    return build(plan, root, source);
   } catch (error) {
     if (error instanceof RowByRow) return null;
     throw error;
   }
 }
 
-function build(root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
+function build(plan: PhysicalPlan, root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
   const { catalog } = source;
-  if (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete") rowByRow();
-  const reach = rowWrites(catalog, root.tableId, root.kind, root.assigned);
+  const reach = rowWrites(catalog, root.tableId, ownWrites(catalog, root));
   const rows = reach.writes;
   const written = new Set(rows.map((write) => write.tableId));
   const fired = rows.flatMap((write) => {
     const triggers = firing(catalog, write);
     // Rows that two foreign keys reach, or that the statement writes itself too, may be written
-    // twice, by either first.
-    if (triggers.length > 0 && rows.filter((other) => other.tableId === write.tableId).length > 1)
+    // twice, by either first. (ON CONFLICT inserts or updates a row, never both.)
+    if (
+      triggers.length > 0 &&
+      rows.some(
+        (other) =>
+          other !== write &&
+          other.tableId === write.tableId &&
+          (other.key !== null || write.key !== null),
+      )
+    )
       rowByRow();
     return triggers.length === 0 ? [] : [{ write, triggers }];
   });
@@ -173,12 +188,34 @@ function build(root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
         targets.set(body.targetTableId, writer);
       }
   const tables = [...written, ...targets.keys()];
-  for (const id of tables)
-    if (tableOf(catalog, id).columns.some((column) => column.autoIncrement === true)) rowByRow();
+  checkSequences(plan, fired, source);
   const events = fired.map(({ write, triggers }) =>
     eventBatch(source, write, triggers, root.tableId, written, targets),
   );
   return { events, tables, actions: reach.explicit ? explicitActions(source, reach) : null };
+}
+
+/**
+ * One sequence, one writer: the statement, or the bodies that insert into one table. Rows of one
+ * writer take their values in PostgreSQL's order; between two, the order would show.
+ */
+function checkSequences(
+  plan: PhysicalPlan,
+  fired: ReadonlyArray<{ readonly write: Write; readonly triggers: readonly TriggerDef[] }>,
+  { catalog, lower }: TriggerBatchSource,
+): void {
+  const writers = [{ writer: "", use: sequenceUse(plan, catalog) }];
+  for (const { write, triggers } of fired)
+    for (const { statements } of triggers)
+      for (const body of statements) {
+        const use = sequenceUse(lower(body) ?? rowByRow(), catalog);
+        if (use.advanced.size + use.read.size === 0) continue;
+        if (body.kind !== "insert") rowByRow();
+        const writer = `${String(write.tableId)}:${write.event}:${String(body.targetTableId)}`;
+        for (const other of writers)
+          if (other.writer !== writer && sequencesMeet(other.use, use)) rowByRow();
+        writers.push({ writer, use });
+      }
 }
 
 /** The defaults the actions write, once nothing in the definitions stands against `together`. */
@@ -228,16 +265,41 @@ function tableOf(catalog: CatalogView, id: number): TableDef {
   return catalog.table(id) ?? rowByRow();
 }
 
-/** The statement's own write and those of its foreign-key actions, one entry per foreign key. */
+/** What the statement itself does to its table's rows. */
+function ownWrites(
+  catalog: CatalogView,
+  root: Modify,
+): ReadonlyArray<{ readonly event: TriggerEvent; readonly assigned: readonly number[] }> {
+  const { kind, onConflict } = root;
+  if (kind === "insert" || kind === "update" || kind === "delete")
+    return [{ event: kind, assigned: root.assigned }];
+  if (kind !== "upsert" || onConflict === null) rowByRow();
+  // BEFORE INSERT fires for the rows that conflict too, and only written rows are captured.
+  if (
+    catalog.triggers.some(
+      ({ tableId, event, timing }) =>
+        tableId === root.tableId && event === "insert" && timing === "before",
+    )
+  )
+    rowByRow();
+  const insert = { event: "insert" as const, assigned: root.assigned };
+  return onConflict.action === "nothing"
+    ? [insert]
+    : [insert, { event: "update", assigned: onConflict.assignments.map(({ column }) => column) }];
+}
+
+/** The statement's own writes and those of its foreign-key actions, one entry per foreign key. */
 function rowWrites(
   catalog: CatalogView,
   tableId: number,
-  event: TriggerEvent,
-  assigned: readonly number[],
+  own: ReturnType<typeof ownWrites>,
 ): Reach {
-  const writes: Write[] = [
-    { tableId, event, assigned: changed(tableOf(catalog, tableId), assigned), key: null },
-  ];
+  const writes: Write[] = own.map(({ event, assigned }) => ({
+    tableId,
+    event,
+    assigned: changed(tableOf(catalog, tableId), assigned),
+    key: null,
+  }));
   const asked = new Set<number>();
   let explicit = false;
   const seen = new Set<string>();
@@ -391,11 +453,10 @@ function eventBatch(
     targets: [...byTarget].map(([id, list]) => {
       const target = tableOf(catalog, id);
       return list.every(({ body }) => body.kind === "insert")
-        ? {
-            kind: "insert" as const,
-            table: target,
-            tuples: list.flatMap(({ body, plan }) => insertTuples(target, body, plan, eventColumn)),
-          }
+        ? insertTarget(
+            target,
+            list.flatMap(({ body, plan }) => insertTuples(target, body, plan, eventColumn)),
+          )
         : keyedTarget(source, target, list, types.length, eventColumn);
     }),
   };
@@ -407,13 +468,32 @@ function referenced(catalog: CatalogView, tableId: number): boolean {
   );
 }
 
-/** Their values depend on when they are called, and a batch given up would have called them. */
-const SEQUENCE_FUNCTIONS: ReadonlySet<string> = new Set([
-  "nextval",
-  "setval",
-  "currval",
-  "lastval",
-]);
+/** Whether `expr` is a sequence's next value and nothing else. */
+function plainNextval(expr: ScalarExpr): boolean {
+  if (expr.op === "cast") return plainNextval(expr.input);
+  return expr.op === "call" && expr.fn === "nextval";
+}
+
+function insertTarget(table: TableDef, tuples: ReadonlyArray<readonly ScalarExpr[]>): InsertTarget {
+  const ordered = new Set<number>();
+  for (const cells of tuples) {
+    const used = cells.map((cell) => sequenceCalls(cell).map(({ id }) => id));
+    const ids = used.flat();
+    // Two calls for one row: which comes first is the row path's to say.
+    if (new Set(ids).size < ids.length) rowByRow();
+    if (tuples.length > 1)
+      for (const [at, own] of used.entries()) if (own.length > 0) ordered.add(at);
+  }
+  // A typed schema's identity column follows the values written into it (`autoIncrement`), which a
+  // batch does once for all its rows: right where the rows bring all their values or none.
+  for (const [at, column] of table.columns.entries()) {
+    if (column.autoIncrement !== true) continue;
+    const cells = tuples.map((tuple) => tuple[at] ?? rowByRow());
+    if (!cells.every(plainNextval) && cells.some((cell) => sequenceCalls(cell).length > 0))
+      rowByRow();
+  }
+  return { kind: "insert", table, tuples, ordered };
+}
 
 /** Replaces columns and parameters; every other node is kept. */
 function rebind(
@@ -434,7 +514,6 @@ function rebind(
     case "cast":
       return { ...expr, input: map(expr.input) };
     case "call":
-      if (SEQUENCE_FUNCTIONS.has(expr.fn)) rowByRow();
       return { ...expr, args: expr.args.map(map) };
     case "and":
     case "or":
@@ -495,10 +574,16 @@ function insertTuples(
   if (values.op !== "values") rowByRow();
   return values.rows.map((row) => {
     const tuple = row.map((expr) => rebind(expr, none, param));
+    // A value read twice would be computed twice.
+    const taken = new Set<number>();
+    const cell = (index: number): ScalarExpr => {
+      const value = tuple[index] ?? rowByRow();
+      if (taken.has(index) && callsVolatile(value)) rowByRow();
+      taken.add(index);
+      return value;
+    };
     const cells =
-      input.op === "project"
-        ? input.exprs.map((expr) => rebind(expr, (index) => tuple[index] ?? rowByRow(), param))
-        : tuple;
+      input.op === "project" ? input.exprs.map((expr) => rebind(expr, cell, param)) : tuple;
     if (cells.length !== table.columns.length) rowByRow();
     return cells;
   });
@@ -617,7 +702,8 @@ function locate(
   if (
     (read.op === "keyLookup" && (read.keys.length !== 1 || read.arrayKeys !== undefined)) ||
     index.columnIds.length !== keys.length ||
-    index.invalid === true
+    index.invalid === true ||
+    callsVolatile([keys, filters])
   )
     rowByRow();
   return {

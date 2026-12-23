@@ -13,9 +13,7 @@
  * refuses only because it checks a unique key at each row (Minnow checks at the end,
  * access/modify.ts) are compared with the row-by-row run alone.
  *
- * Limits: where one DELETE breaks a RESTRICT and a NO ACTION key of two parent indexes, Minnow asks
- * index by index and PostgreSQL row by row, so either may be named; no history has both. One row
- * reached by two keys, a table that references itself and defaults that are not
+ * Limits: one row reached by two keys, a table that references itself and defaults that are not
  * constants run row by row (referential-batches-work.test.ts); memory refusals are
  * referential-pressure.test.ts's.
  */
@@ -103,6 +101,8 @@ const CHOSEN: Readonly<
       readonly childless?: boolean;
       /** Every parent has children, whose triggers log each time an action writes one. */
       readonly logged?: boolean;
+      /** The mode of a second table's key, of another parent index. */
+      readonly second?: Mode;
     }
   >
 > = {
@@ -121,6 +121,8 @@ const CHOSEN: Readonly<
   12: { mode: "NO ACTION", statement: "down", childless: true },
   // The first parent's children take the key the second one leaves, and the third one takes.
   13: { mode: "SET DEFAULT", statement: "down", fallback: "leaves", logged: true },
+  14: { mode: "NO ACTION", statement: "delete", second: "RESTRICT" },
+  15: { mode: "RESTRICT", statement: "delete", second: "NO ACTION" },
 };
 
 for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03, 0xfa04]))
@@ -148,7 +150,11 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
 
       const parents = chosen?.rows ?? (chosen?.childless === true ? 40 : one([12, 40]));
       const kind: KeyKind =
-        chosen?.rule === "check" ? "int" : one(["int", "int", "text", "pair"] as const);
+        chosen?.rule === "check"
+          ? "int"
+          : chosen?.second !== undefined
+            ? "text"
+            : one(["int", "int", "text", "pair"] as const);
       const key = KEYS[kind];
       const deleted = chosen?.statement === "delete" ? chosen.mode : one(MODES);
       const updated =
@@ -172,10 +178,20 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const checked = chosen?.rule === "check" || (free && kind !== "text" && chance(0.3));
       const fired = chosen?.logged === true || chance(0.35);
       const second =
-        free && chance(0.4) ? { on: one(["int", "text"] as const), mode: one(MODES) } : null;
+        chosen?.second !== undefined
+          ? { on: "int" as const, mode: chosen.second }
+          : free && chance(0.4)
+            ? { on: one(["int", "text"] as const), mode: one(MODES) }
+            : null;
       const refusing: readonly Mode[] = ["RESTRICT", "NO ACTION"];
-      if (second !== null && refusing.includes(second.mode) && refusing.includes(deleted))
-        second.mode = deleted;
+      // Of a RESTRICT and a NO ACTION key of two parent indexes, the error names the one of the
+      // first row PostgreSQL asks, and of that row the key made first.
+      const mixed =
+        second !== null &&
+        second.mode !== deleted &&
+        refusing.includes(second.mode) &&
+        refusing.includes(deleted) &&
+        KEYS[second.on].columns[0] !== key.columns[0];
       const third = chain ? one(MODES) : null;
       const fk = key.columns.map((_, c) => `f${String(c)}`);
       await pg.exec("ROLLBACK");
@@ -329,6 +345,8 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         if (work.fallbacks > 0) reach.reach("statement run row by row after all");
         const mode = deletes ? deleted : updated;
         const states: State[] = [];
+        if (mixed && deletes && "state" in native && ["23001", "23503"].includes(native.state))
+          states.push("refused by a RESTRICT or a NO ACTION key of two parent indexes");
         if (work.fallbacks > 0 && done && chosen?.logged === true && first)
           states.push("children set to the default twice");
         if (together && done && native.count > 0) {

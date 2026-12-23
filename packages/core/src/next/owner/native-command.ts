@@ -140,11 +140,14 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
     ? tableRuleMinimumBytes(binding.program, 1)
     : columnRuleMinimumBytes(binding.table, 1);
 }
-/** What no row trigger runtime supports: 0A000. Also asked before a batched run. */
+/** What `rowHookTables` (row-trigger-hooks.ts) turns down. */
+export const rowHooksRefusal = (clause: string): string =>
+  `${clause} with cascaded or nested triggers, or with a BEFORE trigger that writes rows referencing the table`;
+
+/** What no row trigger runtime supports: 0A000. Also asked of a body before a batched run. */
 export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
-  if (root.op === "modify" && root.kind === "merge")
-    refuse("MERGE with cascaded or nested triggers");
+  if (root.op === "modify" && root.kind === "merge") refuse(rowHooksRefusal("MERGE"));
   if (
     root.op !== "modify" ||
     !["insert", "update", "delete"].includes(root.kind) ||
@@ -152,9 +155,13 @@ export function checkPlan(plan: PhysicalPlan): void {
     root.returning ||
     plan.columns.length
   )
-    refuse("native modification RETURNING or conflict action");
-  if (plan.volatile || plan.ftsQueries?.length || plan.initPlans.length)
-    refuse("volatile, FTS or init-plan native modification input");
+    refuse(rowHooksRefusal("RETURNING or ON CONFLICT"));
+  checkInput(plan);
+}
+/** What a batched run refuses of a statement's own input, as the row path does. */
+export function checkInput(plan: PhysicalPlan): void {
+  if (plan.ftsQueries?.length || plan.initPlans.length)
+    refuse("FTS or init-plan native modification input");
 }
 interface Want {
   readonly metadata: number;
@@ -440,8 +447,6 @@ async function executeNativeCommandAttempt(
         );
         for (const table of tables) {
           signal.throwIfAborted();
-          if (table.columns.some((c) => c.autoIncrement === true))
-            refuse("native trigger auto-increment preflight");
           meter.charge(rulePreparationBound(table));
           const expr = withCopyMeter(meter, () => request.planner.lowerTableRules(table, catalog)),
             program = compileTableRules(table, catalog.version, expr);

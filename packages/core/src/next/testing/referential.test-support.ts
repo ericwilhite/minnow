@@ -263,6 +263,8 @@ export async function referentialFixture(
       clock: clockParameter({ kind: "timestamp", zoned: true }, 0n),
       charge,
       signal,
+      sequences: null,
+      sequenceSession: null,
       prepare: (bytes, stop) => ensure(charge, bytes, stop),
     }),
     restrictions = new NativeReferentialChecks({

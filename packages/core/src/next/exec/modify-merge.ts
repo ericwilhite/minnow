@@ -25,24 +25,10 @@ import {
 import type { ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
 import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import type { Pool } from "./spill-pool.js";
 import type { StatementRules } from "./statement-rules.js";
-
-export interface MergeTriggerHooks {
-  before(
-    event: "insert" | "update" | "delete",
-    oldRow: readonly Vector[] | null,
-    newRow: readonly Vector[] | null,
-  ): Promise<void>;
-  after(
-    event: "insert" | "update" | "delete",
-    oldRow: readonly Vector[] | null,
-    newRow: readonly Vector[] | null,
-  ): Promise<void>;
-  flushAfter(): Promise<void>;
-  close(): void;
-}
 
 const selectionOf = (rows: readonly number[]): Selection => ({
   rows: Uint16Array.from(rows),
@@ -52,16 +38,6 @@ const selectionOf = (rows: readonly number[]): Selection => ({
 function need<T>(value: T | null | undefined): T {
   if (value == null) throw new TypeError("Missing MERGE state");
   return value;
-}
-
-const mergeHooks = new WeakMap<Statement, MergeTriggerHooks>();
-
-export function registerMergeHooks(statement: Statement, hooks: MergeTriggerHooks): void {
-  mergeHooks.set(statement, hooks);
-}
-
-export function mergeHooksFor(statement: Statement): MergeTriggerHooks | undefined {
-  return mergeHooks.get(statement);
 }
 
 interface CompiledMergeAction {
@@ -142,7 +118,7 @@ export class MergeWriter implements Operator {
   readonly #rowHost: RowExpressionHost | undefined;
   readonly #columnIds: readonly number[];
   readonly #columnPositions = new Map<number, number>();
-  readonly #hooks: MergeTriggerHooks | undefined;
+  readonly #hooks: RowTriggerHooks | undefined;
   /** Whether a batch's rows may be written together (`#writeTogether`). */
   readonly #together: boolean;
   #pending: Promise<void> = Promise.resolve();
@@ -172,7 +148,7 @@ export class MergeWriter implements Operator {
       requireTrackedTargets: true,
     });
     this.#rowHost = rowHost;
-    this.#hooks = mergeHooksFor(statement);
+    this.#hooks = rowHooksFor(statement);
     this.#kernels = new MergeExpressions(rel, {
       ...context,
       sequenceAttempt: this.#sequenceAttempt,
@@ -456,6 +432,7 @@ export class MergeWriter implements Operator {
     const total = batch.selection?.count ?? batch.length;
     for (let k = 0; k < total; k++) {
       this.signal.throwIfAborted();
+      this.#hooks?.row();
       const rowIndex = batch.selection?.rows[k] ?? k;
       const row: Vector[] = batch.columns.map((column) => sortRowView(column, rowIndex));
       const locatorCol = row[spec.sourceColumns];
@@ -493,7 +470,7 @@ export class MergeWriter implements Operator {
               if (deleted > 0) {
                 this.statement.noteFtsMutation(this.table.id, "delete");
                 this.counts.deleted += deleted;
-                if (this.#hooks) await this.#hooks.after("delete", oldRow, null);
+                if (this.#hooks) this.#hooks.after("delete", oldRow, null);
               }
               break;
             }
@@ -545,7 +522,7 @@ export class MergeWriter implements Operator {
             if (updated > 0) {
               this.statement.noteFtsMutation(this.table.id, "update");
               this.counts.updated += updated;
-              if (this.#hooks) await this.#hooks.after("update", oldRow, next);
+              if (this.#hooks) this.#hooks.after("update", oldRow, next);
             }
             break;
           }
@@ -576,7 +553,7 @@ export class MergeWriter implements Operator {
           if (inserted > 0) {
             this.statement.noteFtsMutation(this.table.id, "upsert");
             this.counts.inserted += inserted;
-            if (this.#hooks) await this.#hooks.after("insert", null, proposed);
+            if (this.#hooks) this.#hooks.after("insert", null, proposed);
           }
           break;
         }

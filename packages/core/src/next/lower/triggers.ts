@@ -53,13 +53,8 @@ export function createTriggerChange(
     if (!target) throw new PlanningError(`relation "${parsed.table}" does not exist`, "42P01");
     if (target.id === owner.id)
       throw new PlanningError("A trigger cannot write to its own table", "0A000");
-    if (parsed.kind === "insert" ? target.primaryKey !== null : target.primaryKey === null)
-      throw unsupported(
-        "trigger",
-        parsed.kind === "insert"
-          ? "trigger INSERT into a keyed table"
-          : "trigger mutation of a keyless table",
-      );
+    if (parsed.kind !== "insert" && target.primaryKey === null)
+      throw unsupported("trigger", "trigger mutation of a keyless table");
     const columns = new Map<number, TriggerColumn>(),
       insertColumnIds: number[] = [],
       defaults = new Set<number>(),

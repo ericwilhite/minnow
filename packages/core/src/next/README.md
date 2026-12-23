@@ -241,8 +241,20 @@ runs on the ordinary write path, and its bodies run for up to 2,048 rows at a ti
   and by nothing else in the statement. The plan is kept with the statement's plan, per catalog.
 - **What may not**, each because a later row could see it: a target with triggers of its own, BEFORE
   and AFTER bodies writing one target, a body that moves a key, a deleted row others reference,
-  subqueries, sequences, generated columns. Those run row by row ("Ordinary native SQL row
-  triggers").
+  subqueries, generated columns. Those run row by row ("Ordinary native SQL row triggers").
+- **Values made as they run.** `random()` and `gen_random_uuid()` have no order to keep, so each cell
+  is computed once, for the batch. A sequence's numbers have one: a batch is allowed only where one
+  writer uses the sequence, which is the statement or the bodies of one event that insert into one
+  table (`checkSequences`); several rows per event then draw event by event. A value that is read twice, or that decides which row
+  is found, runs row by row. The run after a failed batch computes everything again: nothing of the
+  batch was shown, so a sequence only has a gap.
+- **RETURNING, ON CONFLICT and MERGE** keep the ordinary writer: its rows are what RETURNING shows.
+  Where no batch may run, `owner/row-trigger-hooks.ts` fires the triggers around each row it writes
+  (`RowTriggerHooks`, exec/row-hooks.ts). That is refused (0A000) for triggers of triggers, actions
+  that fire triggers, and a BEFORE body whose rows reference the row not yet there.
+- **A sequence shared with a BEFORE body.** The row path reads all input rows before the first BEFORE
+  body, so with two rows its numbers would come in another order than PostgreSQL's: refused
+  (`owner/sequence-order.ts`), and exact for one row.
 - **How** (`owner/trigger-batches.ts`): the table writer copies the OLD and NEW columns the bodies
   read (`TableRowTriggers`, access/modify.ts). INSERT bodies become one insert, in the order of
   events, then of bodies. UPDATE and DELETE bodies look up every target at once and apply the events
@@ -5868,10 +5880,10 @@ Each input's catalog/schema version is fixed, and native command mode refuses in
 Statement input and OLD capture finish before writes. Body parameter copies and execution-local
 operators retire before apply; cancellation also fences an accepted asynchronous sink before
 retiring its batch, arenas or credit. Command-local paged target bitmaps preserve first-match
-root joins without a resident target-ID collection. Volatile producers, FTS prefix reads,
-RETURNING and upsert remain outside this private host's supported preparation boundary.
-Body INSERT remains keyless and VALUES-only; body UPDATE/DELETE remain keyed and refuse FROM/USING,
-as enforced by the shared trigger lowering contract. No existing SQL guard is removed.
+root joins without a resident target-ID collection. FTS prefix reads, RETURNING and upsert remain
+outside this private host's supported preparation boundary.
+Body INSERT is VALUES-only, into any other table; body UPDATE/DELETE remain keyed and refuse
+FROM/USING, as enforced by the shared trigger lowering contract.
 
 ### Native command graph assembly
 

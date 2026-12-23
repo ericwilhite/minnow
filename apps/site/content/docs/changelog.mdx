@@ -255,15 +255,22 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
+  fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
+  `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now
+  work on tables with triggers, and trigger bodies can insert into tables with a primary key. See
+  [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.
   - Filters are no longer moved to a place where they change the result: across `FULL OUTER JOIN`,
     into subqueries with an aggregate, `HAVING`, or window function, or when they call `random()`,
     `nextval()`, or `gen_random_uuid()`.
-  - `INSERT INTO t SELECT ..., NULL` works for a column of any type. Before, it failed with `42804`
-    unless the column was text. String literals and `$n` parameters in the `SELECT` list also take
-    the column's type now.
+  - `INSERT INTO t SELECT ..., NULL` works for a column of any type, also with `DISTINCT ON`. Before,
+    it failed with `42804` unless the column was text. String literals and `$n` parameters in the
+    `SELECT` list also take the column's type now.
+  - `INSERT INTO t (SELECT ...)` and `INSERT INTO t (VALUES ...)` work. Before, a query in parentheses
+    right after the table name failed with `42601`.
   - `NATURAL JOIN` works over subqueries and CTEs, filters on `EXTRACT(YEAR FROM ...)` select the
     right rows, and quoted names keep their case. Using a table's original name after giving it an
     alias now fails with `42P01`, as in PostgreSQL.
@@ -271,7 +278,8 @@ for the semver and stored-format compatibility policy.
     `ON a.x < b.x AND 1 / (a.id - b.id) > 0` could fail with `22012` for a pair whose `x` is `NULL`.
   - A `DELETE` refused by an `ON DELETE RESTRICT` foreign key now always fails with
     `RestrictViolationError` (SQLSTATE `23001`), as in PostgreSQL 18. Before, it reported `23503`
-    unless the table had a trigger. `NO ACTION` still reports `23503`.
+    unless the table had a trigger. `NO ACTION` still reports `23503`. If a row breaks one key of each
+    kind, the error names the same key as PostgreSQL.
   - `VARIANCE`, `STDDEV`, and their `_SAMP` and `_POP` forms match PostgreSQL. A group with a single
     value gives `NULL` for the sample forms, large integers no longer overflow, and equal floating
     point values give `0`; before, each of these could fail the query. Floating point values that

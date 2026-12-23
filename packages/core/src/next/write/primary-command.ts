@@ -39,11 +39,6 @@ interface Prepared {
 function invalid(message: string): never {
   throw new TypeError(`Invalid native primary ${message}`);
 }
-/** Auto-increment still requires a separate identity preflight phase before root writes. */
-function supported(table: TableDef): void {
-  if (table.columns.some((column) => column.autoIncrement === true))
-    invalid("auto-increment preflight is unavailable");
-}
 export class NativePrimaryAdapter {
   readonly #stop = ownedController();
   #scope: NativePrimaryScope | null;
@@ -55,7 +50,7 @@ export class NativePrimaryAdapter {
   #closing: Promise<void> | null = null;
   constructor(scope: NativePrimaryScope) {
     scope.signal.throwIfAborted();
-    for (const id of scope.tables) supported(scope.statement.catalog.table(id) ?? invalid("table"));
+    for (const id of scope.tables) if (!scope.statement.catalog.table(id)) invalid("table");
     if (!scope.charge.allocate(NATIVE_PRIMARY_BYTES))
       throw new RangeError("Native primary must be admitted");
     this.#scope = scope;

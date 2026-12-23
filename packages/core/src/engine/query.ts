@@ -12826,7 +12826,7 @@ class Parser {
     }
     const aliased = alias === undefined ? {} : { alias };
     const columns: string[] = [];
-    if (this.#punctuation("(")) {
+    if (!this.#parenthesizedQueryAhead() && this.#punctuation("(")) {
       for (;;) {
         columns.push(this.#identifier());
         if (!this.#punctuation(",")) break;
@@ -12850,7 +12850,12 @@ class Parser {
         ...this.#returningClause(table, alias),
       };
     }
-    if (this.#isKeyword("SELECT") || this.#isKeyword("WITH") || this.#peek().text === "(") {
+    const wrapped = this.#parenthesizedValuesAhead();
+    if (
+      this.#isKeyword("SELECT") ||
+      this.#isKeyword("WITH") ||
+      (this.#peek().text === "(" && wrapped === 0)
+    ) {
       // Any query expression feeds INSERT: a plain SELECT, a WITH, a set operation, or a
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
       const insertSource = this.#queryExpression("(insert select)");
@@ -12887,6 +12892,7 @@ class Parser {
         ...this.#returningClause(table, alias),
       };
     }
+    for (let k = 0; k < wrapped; k += 1) this.#expectPunctuation("(");
     this.#keyword("VALUES");
     const rows: InsertValue[][] = [];
     for (;;) {
@@ -12903,6 +12909,7 @@ class Parser {
       rows.push(values);
       if (!this.#punctuation(",")) break;
     }
+    for (let k = 0; k < wrapped; k += 1) this.#expectPunctuation(")");
     return {
       kind: "insert",
       table,
@@ -12912,6 +12919,52 @@ class Parser {
       ...this.#onConflictClause(table, alias),
       ...this.#returningClause(table, alias),
     };
+  }
+
+  /**
+   * The parentheses around an INSERT's `(VALUES …)` when nothing but ON CONFLICT or RETURNING
+   * follows them: the same as no parentheses. Else 0: `(VALUES …) UNION …` is a query.
+   */
+  #parenthesizedValuesAhead(): number {
+    const at = (index: number): string | undefined => {
+      const token = this.tokens[index];
+      if (token?.kind === "punctuation") return token.text;
+      if (token?.kind === "identifier" && token.quoted !== true) return token.text.toUpperCase();
+      return token?.kind === "eof" ? "" : undefined;
+    };
+    let wrapped = 0;
+    while (at(this.#index + wrapped) === "(") wrapped += 1;
+    if (wrapped === 0 || at(this.#index + wrapped) !== "VALUES") return 0;
+    let depth = 0;
+    let index = this.#index;
+    do {
+      const text = at(index);
+      if (text === "" || index >= this.tokens.length) return 0;
+      if (text === "(") depth += 1;
+      else if (text === ")") depth -= 1;
+      index += 1;
+      // Between the last row and the last parenthesis only the others close.
+      if (depth > 0 && depth < wrapped && index > this.#index + wrapped && at(index) !== ")")
+        return 0;
+    } while (depth > 0);
+    const next = at(index);
+    return next === "" || next === "ON" || next === "RETURNING" ? wrapped : 0;
+  }
+
+  /** `( SELECT …`, `( VALUES (…`, `( WITH …` or `( (`: a query, where a column list may stand. */
+  #parenthesizedQueryAhead(): boolean {
+    const open = this.#peek();
+    if (open.kind !== "punctuation" || open.text !== "(") return false;
+    const first = this.tokens[this.#index + 1];
+    if (first?.kind === "punctuation") return first.text === "(";
+    if (first?.kind !== "identifier" || first.quoted === true) return false;
+    const keyword = first.text.toUpperCase();
+    // `values` may name a column; SELECT and WITH are reserved.
+    if (keyword === "VALUES") {
+      const next = this.tokens[this.#index + 2];
+      return next?.kind === "punctuation" && next.text === "(";
+    }
+    return keyword === "SELECT" || keyword === "WITH";
   }
 
   #onConflictClause(
@@ -13937,12 +13990,25 @@ class Parser {
       },
       alias: rowNumberAlias,
     });
+    // A constant that no key names is the outer block's own item, not a column of the derived
+    // table: what takes the query's rows (INSERT, a set operation) still sees it untyped.
+    const keys = distinctOn.map((key) => encodeQueryIdentity(windowExpression(key)));
+    const late = new Set(
+      parts.select.filter(
+        ({ expression, alias }) =>
+          (expression.kind === "literal" || expression.kind === "parameter") &&
+          !keys.includes(encodeQueryIdentity(expression)) &&
+          !outerOrderBy.some(
+            (order) => order.expression.kind === "column" && order.expression.reference === alias,
+          ),
+      ),
+    );
     const inner = assembleBlock(
       {
         sql: "(distinct on)",
         base: parts.base,
         joins: parts.joins,
-        select: innerSelect,
+        select: innerSelect.filter((item) => !late.has(item)),
         distinct: false,
         predicates: parts.predicates,
         groupBy: parts.groupBy,
@@ -13954,7 +14020,7 @@ class Parser {
     );
     const outerAlias = mint("distinct on");
     const outerSelect: SelectItem[] = parts.select.map((item) =>
-      item.expression.kind === "wildcard"
+      item.expression.kind === "wildcard" || late.has(item)
         ? item
         : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
     );

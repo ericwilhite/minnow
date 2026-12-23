@@ -14,11 +14,13 @@
  * fails, memory that is not there: whatever goes wrong, the caller rolls the statement back and
  * runs it row by row, which finds the error PostgreSQL's order gives, or none.
  */
+import type { SequenceAccess } from "../access/write-path.js";
+import type { SequenceSession } from "../exec/executor.js";
 import type { ReferentialActions, TableRowTriggers } from "../access/modify.js";
 import type { TriggerEvent } from "../access/trigger-def.js";
 import { clockParameter } from "../exec/parameters.js";
 import { ColumnStore } from "../exec/column-store.js";
-import { compileExpr, type CompileContext } from "../exec/kernels/compile.js";
+import { compileExpr, PendingSequenceError, type CompileContext } from "../exec/kernels/compile.js";
 import {
   flatOf,
   isValidSlot,
@@ -136,6 +138,9 @@ export interface TriggerBatchOptions {
   readonly governor: MemoryGovernor;
   readonly label: string;
   readonly statementTime: bigint;
+  /** What `nextval` and `currval` in a body work on. */
+  readonly sequences: SequenceAccess | null;
+  readonly sequenceSession: SequenceSession | null;
   readonly signal: AbortSignal;
 }
 
@@ -149,6 +154,9 @@ export class TriggerBatches implements TableRowTriggers {
   #kernels: Kernels | null = null;
   #keys: KeyBatch | null = null;
   #running: Promise<void> | null = null;
+  /** Raised for each batch of rows a sequence numbers: asked again with the same value, a kernel
+   * answers what it answered. */
+  readonly #sequenceAttempt = { value: 0 };
 
   /** Null when its memory is not free at once. */
   static start(options: TriggerBatchOptions): TriggerBatches | null {
@@ -298,7 +306,14 @@ export class TriggerBatches implements TableRowTriggers {
             ? batch.types
             : [...batch.types, ...target.fixed.map(typeOf), ...target.state.map(typeOf)];
         const used = new Set<number>();
-        const context: CompileContext = { arena, params, input };
+        const context: CompileContext = {
+          arena,
+          params,
+          input,
+          sequences: this.#options.sequences,
+          sequenceSession: this.#options.sequenceSession,
+          sequenceAttempt: this.#sequenceAttempt,
+        };
         const compile = (expr: ScalarExpr): Compiled => compileExpr(expr, context);
         const row = (expr: ScalarExpr): Compiled => {
           eventColumns(expr, batch.types.length, used);
@@ -337,6 +352,24 @@ export class TriggerBatches implements TableRowTriggers {
       : kernels.host.evalAsync(() => kernel.evaluate(batch, rows));
   }
 
+  /** `#evaluate`, waiting where a sequence must first store that its values are taken. */
+  async #numbered(
+    kernels: Kernels,
+    kernel: Compiled,
+    batch: Batch,
+    rows: Selection | null,
+  ): Promise<Vector> {
+    for (;;) {
+      this.#options.signal.throwIfAborted();
+      try {
+        return await this.#evaluate(kernels, kernel, batch, rows);
+      } catch (error) {
+        if (!(error instanceof PendingSequenceError)) throw error;
+        await error.wait;
+      }
+    }
+  }
+
   /** The rows of `batch` (within `rows`) where `kernel` is true. */
   async #matching(
     kernels: Kernels,
@@ -356,10 +389,13 @@ export class TriggerBatches implements TableRowTriggers {
   ): Promise<void> {
     const statement = need(this.#statement);
     const batch: Batch = { length: count, selection: null, columns: events };
+    const { ordered } = target;
     const tuples: Vector[][] = [];
+    this.#sequenceAttempt.value++;
     for (const cells of compiled.tuples) {
       const columns: Vector[] = [];
-      for (const cell of cells) columns.push(await this.#evaluate(kernels, cell, batch, null));
+      for (const [at, cell] of cells.entries())
+        if (!ordered.has(at)) columns[at] = await this.#numbered(kernels, cell, batch, null);
       tuples.push(columns);
     }
     const writer = statement.table(target.table.id);
@@ -379,8 +415,13 @@ export class TriggerBatches implements TableRowTriggers {
       { chunkRows: powerOfTwo(Math.min(BATCH_ROWS, count * tuples.length), 16) },
     );
     try {
+      const one = { rows: new Uint16Array(1), count: 1 };
       for (let row = 0; row < count; row++)
-        for (const columns of tuples) {
+        for (const [k, columns] of tuples.entries()) {
+          one.rows[0] = row;
+          if (ordered.size > 0) this.#sequenceAttempt.value++;
+          for (const at of ordered)
+            columns[at] = await this.#numbered(kernels, need(compiled.tuples[k]?.[at]), batch, one);
           if (rows.append(columns, null, row, 1) !== 1)
             throw new BatchRefusedError("no memory for the inserted rows");
           if (rows.rows < rows.chunkRows) continue;

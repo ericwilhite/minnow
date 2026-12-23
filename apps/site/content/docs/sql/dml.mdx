@@ -133,4 +133,4 @@ await db.update("products", {
 });
 ```
 
-Batch writes honor every constraint, default, generated column, trigger, and full-text index. `db.upsert()` is refused on a table with an `INSERT` or `UPDATE` [trigger](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger). See [Batch writes & options](/docs/engine).
+Batch writes honor every constraint, default, generated column, trigger, and full-text index. A few [triggers](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger) do not work with `db.upsert()` yet. See [Batch writes & options](/docs/engine).

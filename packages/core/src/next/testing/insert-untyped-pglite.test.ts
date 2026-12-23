@@ -7,9 +7,10 @@
  * subquery or a VALUES list used as a table settle first are text, and text is not assignable
  * (42804).
  *
- * Limits: DISTINCT ON (rewritten into a derived table before planning) and a query that
- * starts with a parenthesis still refuse what PostgreSQL accepts; a literal of the wrong form is only refused when a
- * row reaches it.
+ * Limits: `(SELECT …) ORDER BY …` and `(SELECT …) LIMIT …` are not read at all (42601). A one-row
+ * VALUES in a set operation is a SELECT here, and its untyped values take the other side's type
+ * where PostgreSQL makes them text. A literal of the wrong form is only refused when a row reaches
+ * it.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -73,6 +74,32 @@ const SOURCES = [
   "SELECT id, CASE WHEN id = 0 THEN ? ELSE x END FROM p",
   "SELECT 1, COALESCE(NULL, ?)",
   "SELECT 1, CAST(? AS TEXT)",
+  // DISTINCT ON settles its keys and what ORDER BY names, and nothing else.
+  "SELECT DISTINCT ON (g) g, ? FROM generate_series(1, 3) s(g)",
+  "SELECT DISTINCT ON (g) g, ? FROM generate_series(1, 3) s(g) ORDER BY g DESC LIMIT 2",
+  "SELECT DISTINCT ON (g % 2) g, ? AS z FROM generate_series(1, 3) s(g) ORDER BY g % 2, g DESC",
+  "SELECT DISTINCT ON (g) g, ? AS z FROM generate_series(1, 3) s(g) ORDER BY g, z",
+  "SELECT DISTINCT ON (z) g, ? AS z FROM generate_series(1, 1) s(g)",
+  "SELECT DISTINCT ON (2) g, ? AS z FROM generate_series(1, 1) s(g)",
+  "SELECT DISTINCT ON (g) g, ? FROM generate_series(1, 3) s(g) UNION ALL SELECT 2, x FROM p",
+  "SELECT * FROM (SELECT DISTINCT ON (g) g, ? AS z FROM generate_series(1, 3) s(g)) q",
+  // Parentheses change nothing.
+  "(SELECT 1, ?)",
+  "((SELECT 1, ?))",
+  "(SELECT 1, ? ORDER BY 1 LIMIT 1)",
+  "(SELECT 1, ? ORDER BY 2)",
+  "(SELECT DISTINCT 1, ?)",
+  "(SELECT DISTINCT ON (g) g, ? FROM generate_series(1, 3) s(g) ORDER BY g)",
+  "(SELECT 1, ?) UNION ALL SELECT 2, x FROM p",
+  "(SELECT 1, ?) UNION ALL (SELECT 2, ?)",
+  "(SELECT 1, ? UNION ALL SELECT 2, x FROM p)",
+  "(VALUES (1, ?))",
+  "(VALUES (1, ?), (2, ?))",
+  "((VALUES (1, ?), (2, ?)))",
+  "(VALUES (1, ?), (2, ?)) UNION ALL SELECT 2, x FROM p",
+  "(VALUES (1, ?), (2, DEFAULT)) ON CONFLICT DO NOTHING",
+  "WITH q AS (SELECT 1 AS a) (SELECT a, ? FROM q)",
+  "(WITH q AS (SELECT 1 AS a) SELECT a, ? FROM q)",
 ] as const;
 
 let pg: PGlite;
@@ -115,7 +142,8 @@ for (const [type, text] of TYPES)
       };
       for (const source of SOURCES)
         for (const value of ["NULL", `'${text}'`])
-          await both(`INSERT INTO p ${source.replaceAll("?", value)}`);
+          for (const columns of source.startsWith("(") ? ["", " (id, x)"] : [""])
+            await both(`INSERT INTO p${columns} ${source.replaceAll("?", value)}`);
       // PostgreSQL takes a parameter's text in the column's own form, Minnow its value.
       if (type === "TEXT" || type === "VARCHAR(5)")
         await both("INSERT INTO p SELECT 1, $1", [text]);
@@ -132,6 +160,23 @@ it("an INSERT gives a parameter its query yields the type of its column", async 
     expect((await db.query("SELECT id, n, day FROM p ORDER BY id")).tuples()).toEqual([
       [1, 7, null],
       [2, 7, null],
+    ]);
+  } finally {
+    await db.close();
+  }
+});
+
+it("reads `(values)` after an INSERT's table as its columns", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await db.execute('CREATE TABLE v ("values" INT, b INT)');
+    await db.execute("INSERT INTO v (values) VALUES (1)");
+    await db.execute("INSERT INTO v (values, b) (VALUES (2, 3)) RETURNING b");
+    await db.execute("INSERT INTO v (values) (SELECT 4)");
+    expect((await db.query("SELECT * FROM v ORDER BY 1")).tuples()).toEqual([
+      [1, null],
+      [2, 3],
+      [4, null],
     ]);
   } finally {
     await db.close();

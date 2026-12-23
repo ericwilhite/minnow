@@ -7,7 +7,7 @@ import type { PhysicalPlan } from "../ir/ir.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { BoundParameters, ExecuteRequest } from "../exec/executor.js";
-import { PlanStaleError, type ExecutionError } from "../exec/errors.js";
+import { PlanStaleError, UnsupportedPlanError, type ExecutionError } from "../exec/errors.js";
 import type { TriggerBodyHost, TriggerBodyInput } from "../exec/trigger-body.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import { sourceSlot } from "../write/columns.js";
@@ -21,6 +21,7 @@ import type { NativeRows } from "./native-rows.js";
 import type { RegistryTargets } from "./registry-targets.js";
 import { PrepaidQueryGovernor, type PrepaidQueryScope } from "./prepaid-query.js";
 import { nativePlanCatalogCompatible } from "./native-input.js";
+import { rowsMeetSequences, SHARED_SEQUENCE } from "./sequence-order.js";
 import type { NativeBodyPrograms, NativeBodyProgram } from "./body-programs.js";
 const INPUT = 12,
   ROW = 13;
@@ -446,6 +447,16 @@ export class NativeBodyHost implements TriggerBodyHost {
         query = null;
         this.scope.releaseIdleStep();
         this.#identity(request, frame);
+        // Every row was computed before the first BEFORE trigger runs. One row is in PostgreSQL's
+        // order anyway; more are not when both sides take values from one sequence.
+        if (
+          frame.count > 1 &&
+          (root.kind === "insert" || root.kind === "update" || root.kind === "delete") &&
+          rowsMeetSequences(request.plan, [root.kind], this.scope.statement.catalog, (body) =>
+            this.scope.programs.planOf(body),
+          )
+        )
+          throw new UnsupportedPlanError(SHARED_SEQUENCE);
         pin.checkRead();
         for (let offset = 0; offset < frame.count; offset++) {
           await this.scope.checkpoint();

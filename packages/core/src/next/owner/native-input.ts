@@ -89,9 +89,6 @@ export class NativeInputProgram {
     charge: ByteCharge,
     readonly transient = false,
   ) {
-    // Eager source materialization must not move volatile side effects before an earlier
-    // BEFORE/CHECK. These kernels remain refused until there is an ordered provider.
-    if (plan.volatile) throw new UnsupportedPlanError("volatile native modification input");
     if (plan.ftsQueries?.length)
       throw new UnsupportedPlanError("native body FTS prefix preparation");
     this.#bytes = transient ? NATIVE_INPUT_HANDLE_BYTES : nativeInputProgramBytes(plan);
