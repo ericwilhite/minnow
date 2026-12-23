@@ -6146,6 +6146,24 @@ export const TO_CHAR_REACH = [
   "spooled plan",
 ] as const;
 
+/** Text functions (next/testing/text-functions-pglite.test.ts): arguments and the text they take. */
+export const TEXT_FUNCTION_REACH = [
+  "case past ASCII",
+  "argument from a column",
+  "NULL argument",
+  "empty argument",
+  "negative argument",
+  "argument past ASCII",
+  "few distinct values",
+  "long values",
+  "field from the end",
+  "digest",
+  "call refused",
+  "grouping key",
+  "some rows of a batch",
+  "spooled plan",
+] as const;
+
 export const JSON_GROUP_REACH = [
   "one row a group",
   "several groups a batch",

@@ -25,7 +25,9 @@ import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { slotOrder } from "./compare.js";
 import { intervalSlotOrder } from "./interval-compare.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
-import { IS_NULL, TextColumn, type JsonRowWriter } from "./json-parts.js";
+import { DECLINED, IS_NULL, TextColumn, type JsonRowWriter } from "./json-parts.js";
+import { md5Into } from "./md5.js";
+import { indexOfBytes, TEXT_WRITERS, textWriter } from "./text-bytes.js";
 import { JOINED_TEXT, joinedTextWriter } from "./text-parts.js";
 import {
   ascendingSelection,
@@ -250,39 +252,63 @@ export class VarlenTextOut {
     });
   }
 
-  /**
-   * The rows by a one-pass writer, or null to `build` them: `writer` declined a row, or there is
-   * no room at once for its bound, which can be more than the exact result.
-   */
-  write(length: number, selection: Selection | null, writer: JsonRowWriter): FlatVector | null {
-    const { bound } = writer;
-    if (bound > MAX_TEXT_OUTPUT_BYTES) return null;
-    if (this.#bytes.length < bound) {
-      const size = this.#arena.exactVarlenGrowth ? bound : Math.max(bound, 2 * this.#bytes.length);
-      try {
-        this.#arena.take(size);
-      } catch (error) {
-        if (error instanceof ExpressionMemoryError) return null;
-        throw error;
-      }
-      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
-      this.#bytes = new Uint8Array(size);
-      this.#data.bytes = this.#bytes;
+  /** Room for `size` bytes, keeping `kept` of them; false when it is refused. */
+  #grow(size: number, kept: number): boolean {
+    if (size > MAX_TEXT_OUTPUT_BYTES) return false;
+    if (!this.#arena.exactVarlenGrowth) size = Math.max(size, 2 * this.#bytes.length);
+    try {
+      this.#arena.take(size);
+    } catch (error) {
+      if (error instanceof ExpressionMemoryError) return false;
+      throw error;
     }
+    const grown = new Uint8Array(size);
+    if (kept > 0) grown.set(this.#bytes.subarray(0, kept));
+    if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+    this.#bytes = grown;
+    this.#data.bytes = grown;
+    return true;
+  }
+  /**
+   * The rows by a one-pass writer, or null to `build` them: there is no room at once for its
+   * bound, which can be more than the exact result, or it declined a row and no `rest` is given.
+   * `rest` computes one declined row.
+   */
+  write(
+    length: number,
+    selection: Selection | null,
+    writer: JsonRowWriter,
+    rest?: (row: number) => string | Uint8Array | null,
+  ): FlatVector | null {
+    const { bound } = writer;
+    if (this.#bytes.length < bound && !this.#grow(bound, 0)) return null;
     const ascending = ascendingSelection(selection),
       rows = rowsIn(ascending),
       count = countIn(ascending, length),
-      bytes = this.#bytes,
       offsets = this.#offsets,
       validity = this.#validity;
     validity.fill(0);
     let at = 0,
-      filled = 0;
+      filled = 0,
+      /** What the declined rows took: no part of the bound was meant for them. */
+      extra = 0;
     offsets[0] = 0;
     for (let k = 0; k < count; k++) {
       const row = rows[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
-      const next = writer.write(row, bytes, at);
+      let next = writer.write(row, this.#bytes, at);
+      if (next === DECLINED && rest !== undefined) {
+        const value = rest(row);
+        if (value === null) next = IS_NULL;
+        else {
+          const size = typeof value === "string" ? utf8ByteLength(value) : value.length;
+          extra += size;
+          if (this.#bytes.length < bound + extra && !this.#grow(bound + extra, at)) return null;
+          if (typeof value === "string") encodeUtf8Into(value, this.#bytes.subarray(at), size);
+          else this.#bytes.set(value, at);
+          next = at + size;
+        }
+      }
       if (next >= 0) {
         at = next;
         validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
@@ -354,69 +380,6 @@ export class VarlenTextOut {
     this.#out.validity = this.#validity;
     return this.#out;
   }
-}
-
-// --- MD5 (RFC 1321 over raw UTF-8 / bytea bytes) -----------------------------------------
-
-const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-const MD5_K = Uint32Array.from(
-  { length: 64 },
-  (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x1_0000_0000) >>> 0,
-);
-
-function md5Bytes(bytes: Uint8Array): string {
-  const words = new Uint32Array(((bytes.length + 8) >> 6) * 16 + 16);
-  for (let i = 0; i < bytes.length; i++) {
-    words[i >> 2] = (words[i >> 2] ?? 0) | ((bytes[i] ?? 0) << ((i & 3) * 8));
-  }
-  words[bytes.length >> 2] = (words[bytes.length >> 2] ?? 0) | (0x80 << ((bytes.length & 3) * 8));
-  const bitLen = bytes.length * 8;
-  words[words.length - 2] = bitLen >>> 0;
-  words[words.length - 1] = Math.floor(bitLen / 0x1_0000_0000);
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-  for (let chunk = 0; chunk < words.length; chunk += 16) {
-    let a = a0,
-      b = b0,
-      c = c0,
-      d = d0;
-    for (let r = 0; r < 64; r++) {
-      let f: number, g: number;
-      if (r < 16) {
-        f = (b & c) | (~b & d);
-        g = r;
-      } else if (r < 32) {
-        f = (d & b) | (~d & c);
-        g = (5 * r + 1) & 15;
-      } else if (r < 48) {
-        f = b ^ c ^ d;
-        g = (3 * r + 5) & 15;
-      } else {
-        f = c ^ (b | ~d);
-        g = (7 * r) & 15;
-      }
-      const shift = MD5_SHIFTS[(r >> 4) * 4 + (r & 3)] ?? 0;
-      const sum = (a + f + (MD5_K[r] ?? 0) + (words[chunk + g] ?? 0)) >>> 0;
-      a = d;
-      d = c;
-      c = b;
-      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) >>> 0;
-    }
-    a0 = (a0 + a) >>> 0;
-    b0 = (b0 + b) >>> 0;
-    c0 = (c0 + c) >>> 0;
-    d0 = (d0 + d) >>> 0;
-  }
-  let out = "";
-  for (const w of [a0, b0, c0, d0]) {
-    for (let shift = 0; shift < 32; shift += 8) {
-      const byte = (w >>> shift) & 0xff;
-      out += HEX.charAt(byte >>> 4) + HEX.charAt(byte & 15);
-    }
-  }
-  return out;
 }
 
 // --- Pure string operation helpers -------------------------------------------------------
@@ -836,8 +799,12 @@ function strictTextCompute(fn: string): TextCompute {
             checkTextLimit(total, fn);
             return prefix + placing + suffix;
           }
-          case "md5":
-            return md5Bytes(readBytes(a0, row));
+          case "md5": {
+            const bytes = readBytes(a0, row),
+              digest = new Uint8Array(32);
+            md5Into(bytes, 0, bytes.length, digest, 0);
+            return digest;
+          }
           case "reverse":
             return codePointsOf(readText(a0, row)).reverse().join("");
           case "repeat": {
@@ -940,7 +907,7 @@ class TextOutNode implements Compiled {
   readonly #out: VarlenTextOut;
   readonly #compute: TextCompute;
   readonly #perValue: boolean;
-  readonly #joins: boolean;
+  readonly #writes: boolean;
   /** One batch's results by dictionary code (per-value functions only). */
   readonly #memo = new Map<number, string | Uint8Array | null>();
   constructor(
@@ -952,12 +919,25 @@ class TextOutNode implements Compiled {
     this.#out = new VarlenTextOut(type, arena);
     this.#compute = textCompute(fn);
     this.#perValue = PER_VALUE.has(fn);
-    this.#joins = JOINED_TEXT.has(fn);
+    this.#writes = JOINED_TEXT.has(fn) || TEXT_WRITERS.has(fn);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const vecs = this.args.map((arg) => arg.evaluate(batch, rows));
     const compute = this.#compute;
     const first = vecs[0];
+    if (this.#writes) {
+      const ascending = ascendingSelection(rows),
+        active = rowsIn(ascending),
+        count = countIn(ascending, batch.length);
+      const writer = JOINED_TEXT.has(this.fn)
+        ? joinedTextWriter(this.fn, vecs, active, count)
+        : textWriter(this.fn, vecs, active, count);
+      const written =
+        writer === null
+          ? null
+          : this.#out.write(batch.length, ascending, writer, (row) => compute(vecs, row));
+      if (written !== null) return written;
+    }
     if (
       this.#perValue &&
       first?.form === "dictionary" &&
@@ -983,17 +963,6 @@ class TextOutNode implements Compiled {
       } finally {
         memo.clear();
       }
-    }
-    if (this.#joins) {
-      const ascending = ascendingSelection(rows);
-      const writer = joinedTextWriter(
-        this.fn,
-        vecs,
-        rowsIn(ascending),
-        countIn(ascending, batch.length),
-      );
-      const written = writer === null ? null : this.#out.write(batch.length, ascending, writer);
-      if (written !== null) return written;
     }
     return this.#out.build(batch.length, rows, this.fn, (row) => compute(vecs, row));
   }
@@ -1075,12 +1044,12 @@ class TextScalarNode implements Compiled {
       switch (fn) {
         case "strpos": {
           if (!a1) throw new TypeError("strpos requires two arguments");
-          const hay = readText(a0, row);
-          const needle = readText(a1, row);
+          const hay = readBytes(a0, row);
+          const needle = readBytes(a1, row);
           if (needle.length === 0) out[row] = 1;
           else {
-            const idx = hay.indexOf(needle);
-            out[row] = idx === -1 ? 0 : codePointsOf(hay.slice(0, idx)).length + 1;
+            const at = indexOfBytes(hay, 0, hay.length, needle);
+            out[row] = at < 0 ? 0 : utf8CodePointCount(hay, 0, at) + 1;
           }
           break;
         }

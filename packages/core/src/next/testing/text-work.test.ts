@@ -57,3 +57,20 @@ it.each([
     pads.mock.calls.length + unshifts.mock.calls.length + decodes.mock.calls.length,
   ).toBeLessThan(ROWS / 10);
 });
+
+it.each([
+  "split_part(n,' ',2)",
+  "replace(n,'o','00')",
+  "btrim(n)",
+  "lpad(n,12,'*')",
+  "initcap(n)",
+  "upper(n)",
+  "reverse(n)",
+  "translate(n,'net','abc')",
+  "md5(n)",
+])("computes %s from bytes", async (expression) => {
+  const decodes = vi.spyOn(TextDecoder.prototype, "decode"),
+    encodes = vi.spyOn(TextEncoder.prototype, "encodeInto");
+  await core.execute(`SELECT count(*) c FROM o WHERE ${expression}<>'x'`);
+  expect(decodes.mock.calls.length + encodes.mock.calls.length).toBeLessThan(ROWS / 10);
+});
