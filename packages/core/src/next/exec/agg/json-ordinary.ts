@@ -116,13 +116,13 @@ export class JsonOrdinaryTransition implements JsonTransition {
     state.grow(1);
     return state;
   }
-  async add(
+  add(
     batch: Batch,
     ids: Uint16Array,
     from: number,
     count: number,
     ordinal: Vector,
-  ): Promise<void> {
+  ): Promise<void> | undefined {
     const value = this.call.args.length
       ? (batch.columns[jsonArgument(this.call, 0)] ?? null)
       : null;
@@ -132,16 +132,15 @@ export class JsonOrdinaryTransition implements JsonTransition {
       if (this.#sort && value && !isValidSlot(value, row)) continue;
       if (jsonFilter(this.call, batch, row)) this.#ids[n++] = row;
     }
-    if (!n) return;
-    if (!this.#sort || !value) await this.#update(value, n);
-    else if (
-      this.#sort.push({
-        length: batch.length,
-        columns: [value, ordinal],
-        selection: { rows: this.#ids, count: n },
-      }) === "blocked"
-    )
-      await this.#sort.ready();
+    if (!n) return undefined;
+    if (!this.#sort || !value) return this.#update(value, n);
+    return this.#sort.push({
+      length: batch.length,
+      columns: [value, ordinal],
+      selection: { rows: this.#ids, count: n },
+    }) === "blocked"
+      ? this.#sort.ready()
+      : undefined;
   }
   /** Equal values are neighbours, so a row is new when it differs from the row before it. */
   async #distinct(batch: Batch): Promise<void> {
@@ -169,26 +168,42 @@ export class JsonOrdinaryTransition implements JsonTransition {
     if (n) await this.#update(value, n);
     if (beforeRow >= 0) await this.host.capture(previous, values, beforeRow);
   }
-  async #update(value: Vector | null, n: number): Promise<void> {
+  #update(value: Vector | null, n: number): Promise<void> | undefined {
     const need = this.#state.growthBytes?.(1, value, n) ?? 0;
-    if (need)
-      await runSliced(this.host.memory.take(need), this.host.slice, () => this.host.check());
+    const step = this.#take(need);
+    if (step) return step.then(() => this.#apply(value, n, need));
+    this.#apply(value, n, need);
+    return undefined;
+  }
+  #take(bytes: number): Promise<void> | undefined {
+    if (bytes === 0) return undefined;
+    const taken = runSliced(this.host.memory.take(bytes), this.host.slice, () => this.host.check());
+    return taken instanceof Promise ? taken : undefined;
+  }
+  #apply(value: Vector | null, n: number, need: number): void {
     this.host.pool.withStep(() => {
       if (need) this.host.pool.free(need);
       this.#state.update(value, this.#gids, this.#ids, n, true);
     });
   }
-  async result(): Promise<Vector> {
+  result(): Vector | Promise<Vector> {
     if (this.#output) return this.#output;
-    if (this.#sort) {
-      await this.#sort.finish();
-      await this.#sort.closed;
-      if (this.#grant) this.host.resetSort(this.#grant);
-    }
+    if (this.#sort) return this.#sorted(this.#sort);
     this.#outputBytes = this.#state.outputBytes(0, 1);
-    await runSliced(this.host.memory.take(this.#outputBytes), this.host.slice, () =>
-      this.host.check(),
-    );
+    const taken = this.#take(this.#outputBytes);
+    return taken || this.#state.prepare
+      ? this.#prepared(taken)
+      : (this.#output = this.#state.emit(0, 1));
+  }
+  async #sorted(sort: SortOperator): Promise<Vector> {
+    await sort.finish();
+    await sort.closed;
+    if (this.#grant) this.host.resetSort(this.#grant);
+    this.#outputBytes = this.#state.outputBytes(0, 1);
+    return this.#prepared(this.#take(this.#outputBytes));
+  }
+  async #prepared(taken: Promise<void> | undefined): Promise<Vector> {
+    await taken;
     while (this.#state.prepare && this.#state.prepare(0, 1, () => this.host.slice.due()) === 0)
       await this.host.pace();
     return (this.#output = this.#state.emit(0, 1));
@@ -199,14 +214,14 @@ export class JsonOrdinaryTransition implements JsonTransition {
     this.#output = null;
     this.#state.close();
   }
-  restart(): Promise<void> {
+  restart(): undefined {
     this.#reset();
     this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
     this.#previous?.reset(true);
     this.#pending = null;
     this.#sort = this.#makeSort();
     this.#state = this.#create();
-    return Promise.resolve();
+    return undefined;
   }
   abort(reason: unknown): void {
     this.#sort?.abort(reason);

@@ -13,6 +13,8 @@ import {
   arrayHeader,
   nativeArray,
   valueBytes,
+  writeArrayElement,
+  writeVarlen,
 } from "../array-data.js";
 import { ColumnStore } from "../column-store.js";
 import { ExecutionError } from "../errors.js";
@@ -22,11 +24,12 @@ import type { Operator } from "../pipeline.js";
 import type { SortColumn } from "../sort-keys.js";
 import { SortOperator, sortMinimumBytes } from "../sort.js";
 import { isValidSlot } from "../kernels/vectors.js";
-import { JsonBlobs } from "./json-blobs.js";
 import { JsonStream } from "./json-stream.js";
 import {
   jsonArgument,
   jsonFilter,
+  streamedField,
+  takeRows,
   type JsonAggregateHost,
   type JsonTransition,
 } from "./json-values.js";
@@ -46,13 +49,12 @@ export class SequenceTransition implements JsonTransition {
   readonly #distinct: readonly SortColumn[];
   readonly #equal: JsonGroupKeys | null;
   readonly #element: PhysicalType | null;
-  #log: JsonBlobs;
-  #bits: JsonBlobs;
-  #out: JsonStream;
-  #bitmap: JsonStream;
+  readonly #out: JsonStream;
+  readonly #bitmap: JsonStream;
   #sort: SortOperator | null = null;
   #pending: Promise<void> | null = null;
-  #result: StreamedJsonField | null = null;
+  #result: StreamedJsonField | Promise<StreamedJsonField> | null = null;
+  #args: readonly Vector[] = [];
   #seen = 0;
   #count = 0;
   #nulls = false;
@@ -117,15 +119,14 @@ export class SequenceTransition implements JsonTransition {
         : null;
     this.#element = call.type.kind === "array" ? call.type.element : null;
     if (this.#element) arrayElementTag(this.#element);
-    this.#log = new JsonBlobs(host.io, host.shared.spill);
-    this.#bits = new JsonBlobs(host.io, host.shared.spill);
-    this.#out = this.#stream(this.#log);
-    this.#bitmap = this.#stream(this.#bits, false);
+    this.#out = this.#stream();
+    this.#bitmap = this.#stream(false);
     this.#makeSort();
   }
-  #stream(log: JsonBlobs, check = true): JsonStream {
+  #stream(check = true): JsonStream {
     return new JsonStream(
-      log,
+      this.host.io,
+      this.host.shared.spill,
       this.host.slice,
       () => this.host.check(),
       check ? (n) => this.host.checkValueLength(n, 1) : undefined,
@@ -148,13 +149,13 @@ export class SequenceTransition implements JsonTransition {
       sink,
     );
   }
-  async add(
+  add(
     batch: Batch,
     ids: Uint16Array,
     from: number,
     count: number,
     ordinal: Vector,
-  ): Promise<void> {
+  ): Promise<void> | undefined {
     const args = this.call.args.map((_, i) => {
       const v = batch.columns[jsonArgument(this.call, i)];
       if (!v) throw new Error("Missing sequence argument");
@@ -172,50 +173,91 @@ export class SequenceTransition implements JsonTransition {
         continue;
       this.#rows[n++] = row;
     }
-    if (!n) return;
-    if (this.#sort) {
-      const columns = [
-        ...args,
-        ...this.call.orderBy.map((k) => {
-          if (k.expr.op !== "column") throw new Error("Unprojected sequence order");
-          const v = batch.columns[k.expr.index];
-          if (!v) throw new Error("Missing sequence order");
-          return v;
-        }),
-        ordinal,
-      ];
-      if (
-        this.#sort.push({
-          length: batch.length,
-          columns,
-          selection: { rows: this.#rows, count: n },
-        }) === "blocked"
-      )
-        await this.#sort.ready();
-    } else
-      for (let k = 0; k < n; k++) {
-        await this.host.pace();
-        await this.#append(args, this.#rows[k] ?? 0);
-      }
+    if (!n) return undefined;
+    if (!this.#sort) return this.#appendRows(args, n);
+    const columns = [
+      ...args,
+      ...this.call.orderBy.map((k) => {
+        if (k.expr.op !== "column") throw new Error("Unprojected sequence order");
+        const v = batch.columns[k.expr.index];
+        if (!v) throw new Error("Missing sequence order");
+        return v;
+      }),
+      ordinal,
+    ];
+    return this.#sort.push({
+      length: batch.length,
+      columns,
+      selection: { rows: this.#rows, count: n },
+    }) === "blocked"
+      ? this.#sort.ready()
+      : undefined;
   }
+  /** Sorted rows: repeats are neighbours, so DISTINCT compares each with the one before. */
   async #consume(batch: Batch): Promise<void> {
     const args = batch.columns.slice(0, this.call.args.length),
       n = batch.selection?.count ?? batch.length;
+    let selected = 0,
+      before: readonly Vector[] = this.#previous.vectors(),
+      beforeRow = this.#previous.rows ? 0 : -1;
     for (let k = 0; k < n; k++) {
-      await this.host.pace();
+      if (this.host.slice.tick()) await this.host.pace();
       const row = batch.selection?.rows[k] ?? k;
-      if (this.call.distinct) {
-        if (
-          this.#previous.rows &&
-          (await this.#equal?.equal(this.#previous.vectors(), 0, args, row))
-        )
-          continue;
-        await this.host.capture(this.#previous, args, row);
-      }
-      await this.#append(args, row);
+      if (!this.#equal || beforeRow < 0 || !(await this.#equal.equal(before, beforeRow, args, row)))
+        this.#rows[selected++] = row;
+      before = args;
+      beforeRow = row;
     }
+    if (this.#equal && beforeRow >= 0) await this.host.capture(this.#previous, args, beforeRow);
+    await this.#appendRows(args, selected);
   }
-  async #nullBit(nullValue: boolean): Promise<void> {
+  #appendRows(args: readonly Vector[], count: number): Promise<void> | undefined {
+    this.#args = args;
+    return takeRows(this.host, this.#out, count, this.#now, this.#later);
+  }
+  /** One value that fits the fragments, with nothing awaited or allocated. */
+  readonly #now = (at: number): boolean => {
+    const row = this.#rows[at] ?? 0,
+      out = this.#out,
+      [value, delimiter] = this.#args;
+    if (value === undefined || out.pending || this.#bitmap.pending) return false;
+    if (this.#element === null) {
+      let end = out.filled;
+      if (this.#seen && delimiter && isValidSlot(delimiter, row))
+        end = writeVarlen(delimiter, row, out.fragment, end);
+      if (end >= 0) end = writeVarlen(value, row, out.fragment, end);
+      if (end < 0) return false;
+      out.advance(end);
+      this.#seen++;
+      return true;
+    }
+    if (value.type.kind === "array") return false;
+    if (isValidSlot(value, row)) {
+      const end = writeArrayElement(value, row, out.fragment, out.filled);
+      if (end < 0) return false;
+      out.advance(end);
+      this.#nullBit(false);
+    } else this.#nullBit(true);
+    this.#seen++;
+    this.#checkLength();
+    return true;
+  };
+  readonly #later = async (at: number): Promise<void> => {
+    if (this.#bitmap.pending) await this.#bitmap.flush();
+    if (this.#out.pending) await this.#out.flush();
+    if (!this.#now(at)) await this.#append(this.#args, this.#rows[at] ?? 0);
+  };
+  #checkLength(): void {
+    this.host.checkValueLength(
+      this.#out.position +
+        (this.#nulls ? Math.ceil(this.#count / 8) : 0) +
+        4 +
+        8 * (this.#shape.length + 1),
+      1,
+    );
+  }
+  /** One more element. The caller flushes the bitmap once it is pending. */
+  #nullBit(nullValue: boolean): void {
     if (nullValue) {
       this.#nulls = true;
       this.#bit |= 1 << this.#bitCount;
@@ -226,7 +268,6 @@ export class SequenceTransition implements JsonTransition {
       this.#bitmap.put(this.#bit);
       this.#bit = 0;
       this.#bitCount = 0;
-      if (this.#bitmap.pending) await this.#bitmap.flush();
     }
     if (this.#count > 0x7fffffff)
       throw new ExecutionError("array size exceeds maximum", "MINNOW_ARRAY_SIZE", "54000");
@@ -273,15 +314,14 @@ export class SequenceTransition implements JsonTransition {
           "2202E",
         );
       for (let i = 0; i < array.count; i++) {
-        await this.#nullBit(
-          array.nulls !== null && ((array.nulls[i >>> 3] ?? 0) & (1 << (i & 7))) !== 0,
-        );
+        this.#nullBit(array.nulls !== null && ((array.nulls[i >>> 3] ?? 0) & (1 << (i & 7))) !== 0);
+        if (this.#bitmap.pending) await this.#bitmap.flush();
         if ((i & 1023) === 0) await this.host.pace();
       }
       await this.#out.run(this.#out.copy(array.payload));
     } else {
       const valid = isValidSlot(value, row);
-      await this.#nullBit(!valid);
+      this.#nullBit(!valid);
       if (valid) {
         // The scalar codec owns only one element's temporary representation.
         // Large text/byte fields remain borrowed views and stream in fragments.
@@ -294,56 +334,52 @@ export class SequenceTransition implements JsonTransition {
         }
       }
     }
-    this.host.checkValueLength(
-      this.#out.position +
-        (this.#nulls ? Math.ceil(this.#count / 8) : 0) +
-        4 +
-        8 * (this.#shape.length + 1),
-      1,
-    );
+    this.#checkLength();
   }
-  async result(): Promise<StreamedJsonField> {
-    if (this.#result) return this.#result;
-    if (this.#sort) {
-      await this.#sort.finish();
-      await this.#sort.closed;
-      if (this.#grant) this.host.resetSort(this.#grant);
-    }
+  result(): StreamedJsonField | Promise<StreamedJsonField> {
+    return (this.#result ??= this.#sort ? this.#sorted(this.#sort) : this.#finish());
+  }
+  async #sorted(sort: SortOperator): Promise<StreamedJsonField> {
+    await sort.finish();
+    await sort.closed;
+    if (this.#grant) this.host.resetSort(this.#grant);
+    return this.#finish();
+  }
+  #finish(): StreamedJsonField | Promise<StreamedJsonField> {
+    const { type } = this.call;
+    if (!this.#seen || !this.#element) return streamedField(type, this.#out, this.#seen > 0);
     if (this.#bitCount) this.#bitmap.put(this.#bit);
-    const payload = await this.#out.finish(),
-      bitmap = await this.#bitmap.finish(),
-      log = this.#log,
-      bits = this.#bits;
-    if (this.#element && this.#seen)
-      arrayFunctionBounds([this.#seen, ...this.#shape], [1, ...this.#lower]);
-    const header =
-      this.#element && this.#seen
-        ? arrayHeader(this.#element, [this.#seen, ...this.#shape], [1, ...this.#lower], this.#nulls)
-        : null;
-    const length = this.#seen
-      ? payload.bytes + (header?.length ?? 0) + (this.#nulls ? bitmap.bytes : 0)
-      : null;
-    if (length !== null) this.host.checkValueLength(length, 1);
-    const nulls = this.#nulls;
-    return (this.#result = {
-      stream: true,
-      type: this.call.type,
+    const dimensions = [this.#seen, ...this.#shape],
+      lower = [1, ...this.#lower];
+    arrayFunctionBounds(dimensions, lower);
+    const header = arrayHeader(this.#element, dimensions, lower, this.#nulls);
+    const length = header.length + (this.#nulls ? this.#bitmap.position : 0) + this.#out.position;
+    this.host.checkValueLength(length, 1);
+    const field = (payload: StreamedJsonField, bitmap: StreamedJsonField | null) => ({
+      stream: true as const,
+      type,
       length,
-      read: async (visit) => {
-        if (length === null) return;
-        if (header) await visit(header);
-        if (nulls) await bits.read(bitmap, visit);
-        await log.read(payload, visit);
+      read: async (visit: (bytes: Uint8Array) => Promise<void>) => {
+        await visit(header);
+        if (bitmap) await bitmap.read(visit);
+        await payload.read(visit);
       },
     });
+    // The streams share one page writer, so one finishes before the other starts.
+    const payload = streamedField(type, this.#out, true);
+    if (!(payload instanceof Promise)) {
+      const bitmap = this.#nulls ? streamedField(type, this.#bitmap, true) : null;
+      if (!(bitmap instanceof Promise)) return field(payload, bitmap);
+      return bitmap.then((bits) => field(payload, bits));
+    }
+    return payload.then(async (bytes) =>
+      field(bytes, this.#nulls ? await streamedField(type, this.#bitmap, true) : null),
+    );
   }
-  async restart(): Promise<void> {
-    await this.#retire();
+  restart(): Promise<void> | undefined {
+    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
+    this.#sort = null;
     this.#previous.reset(true);
-    this.#log = new JsonBlobs(this.host.io, this.host.shared.spill);
-    this.#bits = new JsonBlobs(this.host.io, this.host.shared.spill);
-    this.#out = this.#stream(this.#log);
-    this.#bitmap = this.#stream(this.#bits, false);
     this.#seen = 0;
     this.#count = 0;
     this.#nulls = false;
@@ -353,25 +389,29 @@ export class SequenceTransition implements JsonTransition {
     this.#lower = [];
     this.#result = null;
     this.#pending = null;
-    this.#makeSort();
+    const out = this.#out.restart(),
+      bitmap = this.#bitmap.restart();
+    if (out === 0 && bitmap === 0) {
+      this.#makeSort();
+      return undefined;
+    }
+    return Promise.all([out, bitmap]).then((bytes) => {
+      this.host.spilled(bytes[0] + bytes[1]);
+      this.#makeSort();
+    });
   }
   abort(reason: unknown): void {
     this.#sort?.abort(reason);
-  }
-  async #retire(): Promise<void> {
-    this.#out.close();
-    this.#bitmap.close();
-    this.host.spilled(
-      this.#log.files.written + this.#bits.files.written + (this.#sort?.profile.spilledBytes ?? 0),
-    );
-    await this.#log.close();
-    await this.#bits.close();
   }
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     const settled = await Promise.allSettled([this.#pending, this.#sort?.closed]);
-    await this.#retire();
+    this.host.spilled(
+      (this.#sort?.profile.spilledBytes ?? 0) +
+        (await this.#out.close()) +
+        (await this.#bitmap.close()),
+    );
     this.#previous.close();
     this.host.pool.free(2 * BATCH_ROWS + 8192);
     const failed = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");

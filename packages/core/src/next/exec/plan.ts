@@ -56,9 +56,11 @@ import {
   expansionDeliveredBytes,
   expansionMinimumBytes,
   expansionProgressBytes,
+  expansionQuickBytes,
   expansionStepBytes,
   makesValues,
   expansionSites,
+  sitesUnderAggregates,
 } from "./expansion.js";
 import { KeyLayout } from "./join-keys.js";
 import { byteArrayGroupKey } from "./agg/json-array-key.js";
@@ -1236,6 +1238,8 @@ interface RecipeOptions extends CompileOptions {
   readonly controls: CompileOptions;
   /** A direct plan's other plan, for an execution whose cap cannot hold the direct one. */
   readonly spooled?: Program;
+  /** The sites a spooled plan still runs as batches (exec/expansion.ts `sitesUnderAggregates`). */
+  readonly directSites?: ReadonlySet<number>;
 }
 // Page capability is selected at the aggregate recipe, then propagated only
 // through its proved direct-column projections. No ordinary scan/project
@@ -1300,8 +1304,10 @@ function compileExpansion(
 ): Program {
   const sites = options.expansion !== undefined || plan.volatile ? [] : expansionSites(plan.root);
   const recipe = { ...options, controls: options };
-  const compile = (expansion: "direct" | "spooled", other: { readonly spooled?: Program } = {}) =>
-    compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
+  const compile = (
+    expansion: "direct" | "spooled",
+    other: { readonly spooled?: Program; readonly directSites?: ReadonlySet<number> } = {},
+  ) => compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
   // A phase's memory is sized from stored values, and a recursion's values grow with its levels.
   if (options.expansion === undefined && !plan.volatile && recursesOverWideValues(plan.root)) {
     try {
@@ -1328,7 +1334,11 @@ function compileExpansion(
   }
   try {
     const direct = compile("direct", { spooled });
-    return chooseExpansion(plan, sites, direct, spooled);
+    const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
+    if (inner.length === 0) return chooseExpansion(plan, sites, direct, spooled);
+    const directSites = new Set(inner.map((site) => site.id));
+    const mixed = compile("spooled", { spooled, directSites });
+    return chooseExpansion(plan, sites, direct, spooled, { sites: inner, program: mixed });
   } catch (error) {
     // Some kernels exist only as a resumable phase.
     if (error instanceof UnsupportedPlanError) return spooled;
@@ -1389,7 +1399,8 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
 
 function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
   // Volatile plans always run the ordinary batch operators.
-  const direct = plan.volatile || options.expansion === "direct";
+  const allDirect = plan.volatile || options.expansion === "direct";
+  const isDirect = (rel: Rel): boolean => allDirect || options.directSites?.has(rel.id) === true;
   if (!plan.volatile && options.expansion !== "spooled")
     plan = { ...plan, root: aggregateSetOperations(plan.root) };
   if (options.aggregateInputPacking !== false)
@@ -1733,7 +1744,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const hybridDescendants = new Set<number>();
   const findPhases = (rel: Rel): { readonly json: boolean; readonly hybrid: boolean } => {
     let json =
-      (!direct &&
+      (!isDirect(rel) &&
         ((rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
           (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
@@ -3103,7 +3114,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const hasJsonExpr =
           rel.op !== "limit" &&
           (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
-        if (hasJsonExpr && !direct) {
+        if (hasJsonExpr && !isDirect(rel)) {
           const paramSlots = new Set<number>();
           if (
             rel.op === "project"
@@ -3184,6 +3195,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       spill: runtime.request.spill,
                       queryId: runtime.request.queryId,
                       capacity,
+                      quickBytes: expansionQuickBytes(runtime),
                       retainedBytes,
                       ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
                       stopped: () => stops.some((stop) => stop()),

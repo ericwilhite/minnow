@@ -146,22 +146,30 @@ export class JsonRecords {
     await this.#record(-2, 0, 0);
     this.#rows++;
   }
-  /** Same native row format, without assembling a complete growing JSON value in memory. */
-  async writeStreamed(fields: ReadonlyArray<Vector | StreamedJsonField>, row = 0): Promise<void> {
+  /**
+   * Same native row format, without assembling a complete growing JSON value in memory. The first
+   * `keys` fields are read at `row`; the others hold one value each.
+   */
+  async writeStreamed(
+    fields: ReadonlyArray<Vector | StreamedJsonField>,
+    row = 0,
+    keys = fields.length,
+  ): Promise<void> {
     if (fields.length !== this.types.length) throw new Error("JSON streamed schema mismatch");
     let payload = 0,
       extra = 0,
       copies = 0;
     for (const [column, field] of fields.entries()) {
-      const before = payload;
+      const before = payload,
+        at = column < keys ? row : 0;
       if ("stream" in field) {
         if (field.length !== null) {
           payload = align(payload) + field.length;
           this.#bound(column, field.length);
         }
-      } else if (isValidSlot(field, row)) {
+      } else if (isValidSlot(field, at)) {
         payload = align(payload);
-        const [flat, slot] = slotOf(field, row),
+        const [flat, slot] = slotOf(field, at),
           data = flat.data;
         if (data.layout === "varlen") {
           const length = (data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0);
@@ -191,7 +199,7 @@ export class JsonRecords {
       const field = fields[c];
       if (!field) throw new Error("Missing JSON streamed field");
       if (!("stream" in field)) {
-        await this.#field(c, field, row);
+        await this.#field(c, field, c < keys ? row : 0);
         continue;
       }
       if (field.length === null) {

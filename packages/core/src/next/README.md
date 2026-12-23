@@ -70,6 +70,15 @@ execution from the widths of the values it reads (`exec/expansion.ts`): small kn
 the ordinary batch operators, wide or unknown ones in the spooled phase described next. A phase
 must bound a JSON document before it parses it, so a document computed from other values
 (`('{"a":' || x || '}')::jsonb`) always runs in the batch operators and grows with its value.
+Extraction and `text::json` make the same choice, although their output cannot expand. When the
+only values without a width bound come out of a JSON, array or text aggregate, a third plan spools
+what reads the aggregate and still runs what is below it in batches (`sitesUnderAggregates`).
+A JSON kernel (`exec/kernels/json.ts`) writes its whole batch in one pass, with a writer chosen
+once per column (`exec/kernels/json-parts.ts`): constant text and constant keys are encoded once,
+and integers, short decimals, plain text and JSONB up to 64 KiB (`jsonb-canonical-sync.ts`) go
+straight into the output buffer. The buffer needs more room than the exact result, so it is asked
+for without waiting; when it is refused, or a writer declines a row, the resumable path measures
+and writes instead. That path stays the definition of the text: `json-parts.test.ts` compares both.
 Expanding JSON uses bounded native spill fragments, retires its producer, then waits cancellably
 for complete re-admission through the shared idle pool. Completed rows are delivered once from
 files using a separately funded row buffer. JSON and eligible hybrid-aggregate producers use
@@ -2638,6 +2647,10 @@ shipped-engine or stored-format change.
   array inputs must be non-NULL, nonempty and identically shaped. Empty input returns NULL.
   Grouped calls (these and the JSON ones) with the same ORDER BY take their order from the sort by
   group (`sharedOrder`, json.ts); a call with another order, or DISTINCT, sorts each group itself.
+  Consecutive rows of a group append to one buffer that lives as long as the operator
+  (`json-stream.ts`); its spill log opens only when a value outgrows the buffer. `jsonb_object_agg`
+  holds a group's members in memory (`json-members.ts`, 1,024 members and 24 KiB of keys) and sorts
+  them there; a larger group goes through the external sort by key and ordinal.
   Growing output streams into charged bounded spill fragments. Once measured, the complete
   native result row is admitted before reconstruction; direct output aliases reserve their
   extra independent copies from the same measured row. Cancellation closes every fragment.

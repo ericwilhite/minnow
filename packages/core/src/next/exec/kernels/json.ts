@@ -11,6 +11,7 @@ import {
   validateJsonSync,
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
+import { IS_NULL, jsonRowWriter, NO_ROOM } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import { fillVarlenOffsetGap } from "./text.js";
 import {
@@ -65,6 +66,11 @@ export function installJsonHost(arena: OutputArena, host: JsonHost): void {
 const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
 const EVERY_WORD = -2;
+/** Rows, and output bytes, a batch writer runs between deadline checks. */
+const CHECK_ROWS = 64;
+const CHECK_BYTES = 32768;
+/** Offsets are int32. */
+const MAX_OUTPUT = 0x7fff_ffff;
 
 export class JsonNode implements Compiled {
   readonly #output: FlatVector;
@@ -556,6 +562,87 @@ export class JsonNode implements Compiled {
     }
     throw new TypeError("Unknown JSON kernel " + this.fn);
   }
+  #tryTake(bytes: number): boolean {
+    return this.#memory.tryTake?.(bytes) === true;
+  }
+  /**
+   * The whole batch in one pass, by the column writers of `json-parts.ts`: false when there is
+   * none for these arguments, or no room for a buffer that holds more than the exact result (the
+   * caller then measures it first). A row the writers decline goes through `#row`.
+   */
+  *#writeRows(
+    vectors: readonly Vector[],
+    batch: Batch,
+    indexes: Uint16Array,
+    count: number,
+  ): SlicedJob<boolean> {
+    const writer = this.rowWriter
+      ? null
+      : jsonRowWriter(this.fn, this.type, vectors, indexes, count);
+    if (writer === null || writer.bound > MAX_OUTPUT || !this.#tryTake(writer.bound)) return false;
+    this.#bytes = writer.bound;
+    let bytes = new Uint8Array(this.#bytes);
+    /** Room for `least` more bytes past `at`; false when it is refused. */
+    const grow = (at: number, least: number): boolean => {
+      const next = Math.max(2 * bytes.length, at + least);
+      if (next > MAX_OUTPUT || !this.#tryTake(next)) return false;
+      const grown = new Uint8Array(next);
+      grown.set(bytes.subarray(0, at));
+      bytes = grown;
+      this.#memory.free(this.#bytes);
+      this.#bytes = next;
+      return true;
+    };
+    const refused = (): false => {
+      this.reset();
+      return false;
+    };
+    const { offsets } = this.#data;
+    let at = 0,
+      filled = 0,
+      checked = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, at);
+      let next = writer.write(row, bytes, at);
+      while (next === NO_ROOM) {
+        if (!grow(at, 1024)) return refused();
+        next = writer.write(row, bytes, at);
+      }
+      if (next === IS_NULL) next = at;
+      else {
+        if (next < 0) {
+          const counter = new JsonOutput(null, this.host.slice);
+          this.#writing = false;
+          if (yield* this.#row(vectors, row, counter)) {
+            if (bytes.length - at < counter.position && !grow(at, counter.position))
+              return refused();
+            this.#writing = true;
+            const output = new JsonOutput(bytes, this.host.slice);
+            output.position = at;
+            yield* this.#row(vectors, row, output);
+            next = output.position;
+          }
+        }
+        if (next >= 0)
+          this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+        else next = at;
+      }
+      if ((k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 || next - checked > CHECK_BYTES) {
+        checked = next;
+        if (this.host.slice.due()) yield;
+      }
+      at = next;
+      offsets[row + 1] = at;
+      filled = row + 1;
+    }
+    fillVarlenOffsetGap(offsets, filled, batch.length, at);
+    this.#data.bytes = bytes;
+    this.#output.length = batch.length;
+    this.#output.validity = this.#validity;
+    return true;
+  }
   *run(batch: Batch, rows: Selection | null): SlicedJob<Vector> {
     this.reset();
     this.#writing = false;
@@ -568,6 +655,8 @@ export class JsonNode implements Compiled {
       count = countIn(ascending, batch.length);
     this.#validity.fill(0);
     this.#dirtyWord = EVERY_WORD;
+    if (yield* this.#writeRows(vectors, batch, indexes, count)) return this.#output;
+    this.#validity.fill(0);
     const counter = new JsonOutput(null, this.host.slice);
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;
@@ -578,7 +667,7 @@ export class JsonNode implements Compiled {
     // children can now retire before final canonical output, avoiding a third full copy.
     if (this.type.kind === "json" && this.type.binary && this.#rawBytes > 0)
       this.host.inputsConsumed?.(this);
-    if (counter.position > 0x7fff_ffff)
+    if (counter.position > MAX_OUTPUT)
       throw new ExecutionError("JSON result is too large", "MINNOW_JSON_SIZE", "54000");
     yield* this.#memory.take(counter.position);
     this.#bytes = counter.position;

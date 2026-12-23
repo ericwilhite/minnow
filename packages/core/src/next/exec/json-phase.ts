@@ -61,6 +61,8 @@ export interface JsonPhaseContext {
   readonly spill: SpillService;
   readonly queryId: number;
   readonly capacity: number;
+  /** The most room the row workspace asks for only to run faster (`JsonWorkspace.quick`). */
+  readonly quickBytes?: number;
   readonly retainedBytes: number;
   readonly progressBytes: number;
   readonly signal: AbortSignal;
@@ -160,7 +162,12 @@ export class JsonPhaseOperator implements Operator {
       : new JsonExpressions(
           exprs,
           context,
-          { bytes: shared.capacity, expanding: true, signal: this.#controller.signal },
+          {
+            bytes: shared.capacity,
+            expanding: true,
+            quickBytes: shared.quickBytes ?? 0,
+            signal: this.#controller.signal,
+          },
           collector,
         );
     this.#parentAbort = () => this.abort(shared.signal.reason);

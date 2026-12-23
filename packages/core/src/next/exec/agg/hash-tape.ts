@@ -14,7 +14,7 @@ import type { SpillIo } from "../spill-pool.js";
 
 const F64: PhysicalType = { kind: "float64" };
 const TYPES = Array.from({ length: 6 }, () => F64);
-const METADATA_BYTES = 4096;
+export const TAPE_DIRECTORY_BYTES = 4096;
 const DIRECTORY_PAGE_BYTES = 224;
 /** Page references a tape keeps, and a directory record holds: 384 bytes. */
 export const CHUNK_REFS = 16;
@@ -65,7 +65,7 @@ export class TapeDirectory {
   }
   attach(io: SpillIo, charge: ByteCharge): void {
     if (this.#io !== null) throw new Error("Directory already attached");
-    if (!charge.allocate(METADATA_BYTES)) throw new Error("Tape directory was not admitted");
+    if (!charge.allocate(TAPE_DIRECTORY_BYTES)) throw new Error("Tape directory was not admitted");
     this.#charge = charge;
     this.#io = io;
     this.#values = new Float64Array(6);
@@ -211,7 +211,7 @@ export class TapeDirectory {
     this.#columns = [];
     this.#values = null;
     this.#io = null;
-    this.#charge.free(METADATA_BYTES);
+    this.#charge.free(TAPE_DIRECTORY_BYTES);
     this.#charge = null;
   }
 }

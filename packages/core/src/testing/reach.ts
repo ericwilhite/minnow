@@ -6031,6 +6031,37 @@ export const JSON_AGGREGATE_GROUP_REACH = [
   "zero resources",
 ] as const;
 
+export const JSON_PART_REACH = [
+  "short float",
+  "float with an exponent",
+  "special float",
+  "single float",
+  "small numeric",
+  "numeric declined",
+  "special numeric",
+  "wide integer",
+  "escaped text",
+  "long text",
+  "JSON document",
+  "JSONB document",
+  "NULL value",
+  "flat vector",
+  "constant vector",
+  "dictionary vector",
+  "no room, then room",
+  "array element",
+] as const;
+
+export const JSONB_SYNC_REACH = [
+  "canonical text",
+  "reordered keys",
+  "duplicate keys",
+  "escaped key",
+  "exponent",
+  "malformed input declined",
+  "no room",
+] as const;
+
 export const JSONB_MEMBERS_REACH = [
   "a scan for each member",
   "one window for the object",
@@ -6038,6 +6069,47 @@ export const JSONB_MEMBERS_REACH = [
   "nested windows",
   "escaped key",
   "long keys",
+  "every slice due",
+] as const;
+
+export const JSON_BATCH_REACH = [
+  "constant keys",
+  "column keys",
+  "duplicate constant keys",
+  "record",
+  "array",
+  "array without NULLs",
+  "document cast",
+  "JSON read",
+  "escapes past the batch's bound",
+  "wide coefficient",
+  "selected rows",
+  "row error",
+  "spooled plan",
+  "every slice due",
+] as const;
+
+export const JSON_GROUP_REACH = [
+  "one row a group",
+  "several groups a batch",
+  "group across batches",
+  "group longer than a fragment",
+  "value longer than a fragment",
+  "ordered members in memory",
+  "externally sorted members",
+  "repeated member keys",
+  "repeated member keys in memory",
+  "omitted NULL members",
+  "ordered input",
+  "array",
+  "array of arrays",
+  "string",
+  "NULL elements",
+  "empty group",
+  "NULL key error",
+  "repeated key error",
+  "constructor over an aggregate",
+  "spooled plan",
   "every slice due",
 ] as const;
 

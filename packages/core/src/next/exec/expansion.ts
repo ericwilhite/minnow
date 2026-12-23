@@ -24,8 +24,8 @@
  * The bounds decide between two correct plans. They are not limits: a value past its bound still
  * grows its operator's grant like any other.
  */
-import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
-import { expandingJsonExpression } from "../ir/json-expression.js";
+import type { AggregateCall, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
+import { expandingJsonExpression, jsonExpression } from "../ir/json-expression.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { boundSource, readValue } from "../page/read-bounds.js";
 import { utf8Length } from "../utf8.js";
@@ -65,14 +65,51 @@ function childrenOf(value: object, out: ScalarExpr[] = []): ScalarExpr[] {
   return out;
 }
 
-/** The projections and filters of `root` that evaluate an expanding expression. */
+/**
+ * The projections and filters of `root` that evaluate an expanding expression. In a plan with
+ * none, those of the other resumable ones (`data->>'key'` over JSON, `text::json`): their output
+ * is no longer than their input, so no phase spools them, but they too run a row at a time
+ * unless their values are known to be small.
+ */
 export function expansionSites(root: Rel): readonly Site[] {
+  const expanding = sitesOf(root, expandingJsonExpression);
+  return expanding.length > 0 ? expanding : sitesOf(root, jsonExpression);
+}
+/**
+ * The `sites` below an aggregate that builds JSON, an array or text, when others are above it.
+ * Its result has no width bound, so what reads that result is spooled; but each of its input rows
+ * may still be small, and there are many more of them.
+ */
+export function sitesUnderAggregates(
+  root: Rel,
+  sites: readonly Site[],
+  builds: (call: AggregateCall) => boolean,
+): readonly Site[] {
+  const inner: Site[] = [];
+  const visit = (rel: Rel, under: boolean): void => {
+    if (under) {
+      const site = sites.find(({ id }) => id === rel.id);
+      if (site !== undefined) inner.push(site);
+    }
+    under ||= rel.op === "aggregate" && rel.aggregates.some(builds);
+    if ("input" in rel) visit(rel.input, under);
+    if ("left" in rel && "right" in rel) {
+      visit(rel.left, under);
+      visit(rel.right, under);
+    }
+    if ("inputs" in rel) for (const input of rel.inputs) visit(input, under);
+    if (rel.op === "recursive") {
+      visit(rel.base, under);
+      visit(rel.step, under);
+    }
+  };
+  visit(root, false);
+  return inner.length < sites.length ? inner : [];
+}
+function sitesOf(root: Rel, evaluates: (expr: ScalarExpr) => boolean): readonly Site[] {
   const sites: Site[] = [];
   const visit = (rel: Rel): void => {
-    if (
-      (rel.op === "project" || rel.op === "filter") &&
-      siteExprs(rel).some(expandingJsonExpression)
-    )
+    if ((rel.op === "project" || rel.op === "filter") && siteExprs(rel).some(evaluates))
       sites.push(rel);
     if ("input" in rel) visit(rel.input);
     if ("left" in rel && "right" in rel) {
@@ -303,13 +340,16 @@ function* rowBounds(
     },
   });
   const sizes = sizesIn(new Set());
+  const counts = sites.some((site) => siteExprs(site).some(expandingJsonExpression))
+    ? expandingJsonExpression
+    : jsonExpression;
   const size = (): Map<number, number> | null => {
     const rows = new Map<number, number>();
     for (const site of sites) {
       // Infinite once an expression has no bound or a large one.
       let row = 0;
       const visit = (expr: ScalarExpr): void => {
-        if (row === Infinity || !expandingJsonExpression(expr)) return;
+        if (row === Infinity || !counts(expr)) return;
         // Every expanding part holds its own output until the row is delivered.
         const bytes = expressionInputBytes(expr, site.input, sizes) ?? Infinity;
         row = bytes <= limit ? row + bytes : Infinity;
@@ -399,6 +439,11 @@ export function expansionStepBytes(runtime: QueryRuntime, rel: number, computes 
   );
 }
 
+/** `JsonWorkspace.quick`: a fourth of a batch's step, or less under a small cap. */
+export function expansionQuickBytes(runtime: QueryRuntime): number {
+  return Math.min(STEP_BYTES / 4, Math.floor(runtime.sizingBytes / DIRECT_SHARE));
+}
+
 /** Expanded bytes in the widest row a direct plan's projections deliver (0 for other plans). */
 export function expansionDeliveredBytes(runtime: QueryRuntime): number {
   return chosen.get(runtime)?.delivered ?? 0;
@@ -430,30 +475,52 @@ export function expansionMinimumBytes(
 
 /**
  * The program of a plan with expanding expressions: `direct` when this execution's values are
- * known to be small, else `spooled`. `spooled` is null for a plan no phase can evaluate; its
- * wide values run in `direct` too, admitted as the widest small ones and grown from there.
+ * known to be small, else `spooled`. `mixed` is for an execution whose only values without a
+ * bound come out of an aggregate: its program runs `mixed.sites` as batches and spools the rest.
+ * `spooled` is null for a plan no phase can evaluate; its wide values run in `direct` too, admitted
+ * as the widest small ones and grown from there.
  */
 export function chooseExpansion(
   plan: PhysicalPlan,
   sites: readonly Site[],
   direct: Program,
   spooled: Program | null,
+  mixed: { readonly sites: readonly Site[]; readonly program: Program } | null = null,
 ): Program {
-  const program: Program = (runtime, sink): MaybePromise<void> => {
+  const attempt = (
+    runtime: QueryRuntime,
+    sink: Parameters<Program>[1],
+    candidates: readonly Site[],
+    batched: Program,
+    otherwise: (() => MaybePromise<void>) | null,
+  ): MaybePromise<void> => {
     const run = (bounds: ReadonlyMap<number, number> | null): MaybePromise<void> => {
-      if (bounds === null && spooled !== null) return spooled(runtime, sink);
+      if (bounds === null && otherwise !== null) return otherwise();
       const limit = Math.floor(runtime.sizingBytes / DIRECT_SHARE);
-      const rows = bounds ?? new Map(sites.map((site) => [site.id, limit]));
+      const rows = bounds ?? new Map(candidates.map((site) => [site.id, limit]));
       chosen.set(runtime, { rows, delivered: deliveredBytes(plan.root, rows) });
-      return direct(runtime, sink);
+      return batched(runtime, sink);
     };
     const rows = runSliced(
-      rowBounds(runtime, plan, sites, spooled === null),
+      rowBounds(runtime, plan, candidates, otherwise === null),
       new Slice(Infinity),
       () => undefined,
     );
     return rows instanceof Promise ? rows.then(run) : run(rows);
   };
+  const program: Program = (runtime, sink) =>
+    attempt(
+      runtime,
+      sink,
+      sites,
+      direct,
+      spooled === null
+        ? null
+        : () =>
+            mixed === null
+              ? spooled(runtime, sink)
+              : attempt(runtime, sink, mixed.sites, mixed.program, () => spooled(runtime, sink)),
+    );
   // Admission is atomic for every compiled plan (`FtsPlan.wrap`).
   return Object.assign(program, { atomic: direct.atomic === true });
 }

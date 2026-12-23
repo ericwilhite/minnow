@@ -9,13 +9,15 @@ import {
   type ArrayElement,
 } from "../vector/array-value.js";
 import type { PhysicalType } from "../types.js";
-import type { Vector } from "../vector/vector.js";
+import type { Int64Values, Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { bigintBytes } from "../memory/governor.js";
 import { ExecutionError } from "./errors.js";
 import { int64At } from "../vector/int64.js";
 import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
-import { isValidSlot, slotOf } from "./kernels/vectors.js";
+import { DECLINED, NO_ROOM } from "./kernels/jsonb-canonical-sync.js";
+import { writeBytes } from "./kernels/json-parts.js";
+import { flatOf, isValidSlot, slotIndex, slotOf } from "./kernels/vectors.js";
 export interface NativeArray {
   readonly dimensions: readonly number[];
   readonly lowerBounds: readonly number[];
@@ -28,6 +30,13 @@ export function valueBytes(value: Vector, row: number): Uint8Array {
     d = flat.data;
   if (d.layout !== "varlen") throw new TypeError("Expected variable bytes");
   return d.bytes.subarray(d.offsets[slot] ?? 0, d.offsets[slot + 1] ?? 0);
+}
+/** `valueBytes` at `out[at]`: the position after them, or a refusal. */
+export function writeVarlen(value: Vector, row: number, out: Uint8Array, at: number): number {
+  const { data } = flatOf(value),
+    slot = slotIndex(value, row);
+  if (data.layout !== "varlen") return DECLINED;
+  return writeBytes(data.bytes, data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0, out, at);
 }
 export function nativeArray(element: PhysicalType, bytes: Uint8Array): NativeArray {
   requireHeader("arrayValue", bytes, MalformedArrayError);
@@ -87,6 +96,95 @@ export function arrayHeader(
     view.setInt32(8 + 8 * i, lowerBounds[i] ?? 1, true);
   }
   return bytes;
+}
+const FIXED = new DataView(new ArrayBuffer(8));
+function putFixed(bytes: number, out: Uint8Array, at: number): number {
+  for (let k = 0; k < bytes; k++) out[at++] = FIXED.getUint8(k);
+  return at;
+}
+function putInt32(value: number, out: Uint8Array, at: number): number {
+  out[at] = value;
+  out[at + 1] = value >>> 8;
+  out[at + 2] = value >>> 16;
+  out[at + 3] = value >>> 24;
+  return at + 4;
+}
+function putInt64(values: Int64Values, slot: number, out: Uint8Array, at: number): number {
+  if (values.repr === "safe") {
+    const value = values.values[slot] ?? 0,
+      high = Math.floor(value / 0x1_0000_0000);
+    return putInt32(high, out, putInt32(value - high * 0x1_0000_0000, out, at));
+  }
+  FIXED.setBigInt64(0, values.values[slot] ?? 0n, true);
+  return putFixed(8, out, at);
+}
+/**
+ * One non-null scalar in the element encoding of vector/array-value.ts, at `out[at]`: the bytes
+ * `ArrayElementBytes` gives, with nothing allocated. Returns the position after it, `NO_ROOM`, or
+ * `DECLINED` for a wide coefficient and for a value its type cannot hold (the codec's error).
+ */
+export function writeArrayElement(value: Vector, row: number, out: Uint8Array, at: number): number {
+  const { data } = flatOf(value),
+    slot = slotIndex(value, row),
+    { type } = value;
+  if (data.layout === "varlen") {
+    const start = data.offsets[slot] ?? 0,
+      length = (data.offsets[slot + 1] ?? 0) - start;
+    if (out.length - at < 4 + length) return NO_ROOM;
+    return writeBytes(data.bytes, start, start + length, out, putInt32(length, out, at));
+  }
+  // The widest fixed element: a NUMERIC's tag, scale, length and eight coefficient bytes.
+  if (out.length - at < 16) return NO_ROOM;
+  switch (data.layout) {
+    case "bool":
+      out[at] = data.values[slot] === 0 ? 0 : 1;
+      return at + 1;
+    case "i32": {
+      const item = data.values[slot] ?? 0;
+      if (type.kind === "int32" && type.bits === 16 && (item << 16) >> 16 !== item) return DECLINED;
+      return putInt32(item, out, at);
+    }
+    case "f32":
+      FIXED.setFloat32(0, data.values[slot] ?? 0, true);
+      return putFixed(4, out, at);
+    case "f64":
+      FIXED.setFloat64(0, data.values[slot] ?? 0, true);
+      return putFixed(8, out, at);
+    case "int64":
+      return type.kind === "time" ? DECLINED : putInt64(data.values, slot, out, at);
+    case "fixed16":
+      return writeBytes(data.bytes, 16 * slot, 16 * (slot + 1), out, at);
+    case "interval":
+      at = putInt32(data.days[slot] ?? 0, out, putInt32(data.months[slot] ?? 0, out, at));
+      return putInt64(data.micros, slot, out, at);
+    case "decimal": {
+      const special = data.specials?.[slot] ?? 0;
+      if (special !== 0) {
+        out[at] = special;
+        return at + 1;
+      }
+      if (data.coefficients.repr !== "safe") return DECLINED;
+      const scale = scaleAt(data, slot),
+        coefficient = data.coefficients.values[slot] ?? 0,
+        negative = coefficient < 0;
+      out[at] = 0;
+      out[at + 1] = scale;
+      out[at + 2] = scale >>> 8;
+      // Minimal two's complement: for a negative value the complement of −value − 1's bytes.
+      const start = at + 7;
+      let end = start,
+        rest = negative ? -coefficient - 1 : coefficient,
+        byte: number;
+      do {
+        byte = rest % 256;
+        out[end++] = negative ? ~byte : byte;
+        rest = (rest - byte) / 256;
+      } while (rest > 0);
+      if (byte >= 128) out[end++] = negative ? 255 : 0;
+      putInt32(end - start, out, at + 3);
+      return end;
+    }
+  }
 }
 /** Hex spelling, sign normalization, codec writer and final bytes coexist for one
  * coefficient. Twelve times its native size covers those linear copies, including

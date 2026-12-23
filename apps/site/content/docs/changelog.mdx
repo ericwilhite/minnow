@@ -160,6 +160,8 @@ for the semver and stored-format compatibility policy.
   index when there is one. Before, every group was computed first. The same goes for `HAVING` on a
   group column, for `UNION` subqueries, and for `LATERAL` and per-row subqueries when the outer query
   selects a few rows by key.
+- **Building JSON (`@minnowdb/core`).** `json_build_object`, `to_jsonb`, `row_to_json`, `json_agg`,
+  `jsonb_object_agg`, and casts between text and JSON are several times to tens of times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.

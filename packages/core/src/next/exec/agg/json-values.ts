@@ -9,6 +9,7 @@ import type { JsonPhaseContext } from "../json-phase.js";
 import type { StreamedJsonField } from "../json-records.js";
 import type { Pool, SpillIo } from "../spill-pool.js";
 import type { JsonMemory } from "../kernels/json.js";
+import { jsonPart, NO_ROOM, type JsonPart } from "../kernels/json-parts.js";
 import { jsonValue } from "../kernels/json-value.js";
 import { jsonFloatText } from "../kernels/json-float.js";
 import { jsonbNumber } from "../kernels/jsonb-number.js";
@@ -19,7 +20,6 @@ import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
 import type { Slice } from "../slices.js";
 import type { Operator } from "../pipeline.js";
-import { JsonBlobs } from "./json-blobs.js";
 import { JsonStream } from "./json-stream.js";
 
 const INT8: PhysicalType = { kind: "int64" };
@@ -30,6 +30,8 @@ export interface JsonAggregateHost {
   readonly shared: JsonPhaseContext;
   readonly slice: Slice;
   readonly memory: JsonMemory;
+  /** Grouped batches so far. A writer made from a batch's vectors is good for that batch only. */
+  readonly batches: number;
   check(): void;
   pace(): Promise<void>;
   groupKeys(types: readonly PhysicalType[], keys: readonly SortColumn[]): JsonGroupKeys;
@@ -41,9 +43,16 @@ export interface JsonAggregateHost {
   spilled(bytes: number): void;
 }
 export interface JsonTransition {
-  add(batch: Batch, ids: Uint16Array, from: number, count: number, ordinal: Vector): Promise<void>;
-  result(): Promise<StreamedJsonField | Vector>;
-  restart(): Promise<void>;
+  /** Each returns a Promise only when it has something to wait for: most groups have nothing. */
+  add(
+    batch: Batch,
+    ids: Uint16Array,
+    from: number,
+    count: number,
+    ordinal: Vector,
+  ): Promise<void> | undefined;
+  result(): StreamedJsonField | Vector | Promise<StreamedJsonField | Vector>;
+  restart(): Promise<void> | undefined;
   abort(reason: unknown): void;
   close(): Promise<void>;
 }
@@ -98,18 +107,99 @@ export async function streamJsonValue(
 export function jsonArraySortTypes(call: AggregateCall): readonly PhysicalType[] {
   return [call.args[0]?.type ?? { kind: "bool" }, ...call.orderBy.map((k) => k.expr.type), INT8];
 }
+const NO_ROWS = new Uint16Array(0);
+/** `jsonPart` for one column of the current batch, made once per batch however many groups it has. */
+export class BatchPart {
+  #vector: Vector | null = null;
+  #batch = -1;
+  #part: JsonPart | null = null;
+  constructor(readonly binary: boolean) {}
+  of(vector: Vector, batch: number): JsonPart | null {
+    if (vector !== this.#vector || batch !== this.#batch) {
+      this.#vector = vector;
+      this.#batch = batch;
+      this.#part = jsonPart(vector, this.binary, NO_ROWS, 0);
+    }
+    return this.#part;
+  }
+}
+/**
+ * Gives rows 0 … `count` to `now`, which writes one without waiting or refuses it, and a refused
+ * row to `later`. The rows are one synchronous loop while the slice lasts: no Promise, and so
+ * nothing to return, unless a row is refused or the event loop is due a turn.
+ */
+export function takeRows(
+  host: JsonAggregateHost,
+  out: JsonStream,
+  count: number,
+  now: (at: number) => boolean,
+  later: (at: number) => Promise<void>,
+): Promise<void> | undefined {
+  const advance = (at: number): number => {
+    while (at < count && !out.due() && now(at)) at++;
+    return at;
+  };
+  const stopped = advance(0);
+  if (stopped === count) return undefined;
+  return (async () => {
+    for (let at = stopped; at < count; at = advance(at + 1)) {
+      await host.pace();
+      if (!now(at)) await later(at);
+    }
+  })();
+}
+/** `write` after a refusal: again with an empty fragment, if room was all that it lacked. */
+export async function writeLater(
+  out: JsonStream,
+  part: JsonPart | null,
+  row: number,
+): Promise<boolean> {
+  if (part === null) return false;
+  let end = out.write(part, row);
+  if (end === NO_ROOM) {
+    await out.flush();
+    end = out.write(part, row);
+  }
+  return end >= 0;
+}
+/** The finished text of `stream` as a field; NULL when no row came. */
+export function streamedField(
+  type: PhysicalType,
+  stream: JsonStream,
+  seen: boolean,
+): StreamedJsonField | Promise<StreamedJsonField> {
+  const bytes = seen ? stream.resident : EMPTY;
+  if (bytes !== null)
+    return {
+      stream: true,
+      type,
+      length: seen ? bytes.length : null,
+      read: (visit) => visit(bytes),
+    };
+  return stream.finish().then((blob) => ({
+    stream: true,
+    type,
+    length: blob.bytes,
+    read: (visit) => stream.read(blob, visit),
+  }));
+}
+const EMPTY = new Uint8Array(0);
 export class JsonArrayTransition implements JsonTransition {
   readonly #rows: Uint16Array;
   readonly #previous: ColumnStore;
   readonly #grant: Grant | null;
   readonly #sortTypes: readonly PhysicalType[];
   readonly #keys: readonly SortColumn[];
+  readonly #out: JsonStream;
+  readonly #parts: BatchPart;
+  /** A record starts a line of its own in `json_agg`. */
+  readonly #lines: boolean;
   #sort: SortOperator | null = null;
-  #log: JsonBlobs;
-  #out: JsonStream;
+  #value: Vector | null = null;
+  #part: JsonPart | null = null;
   #seen = 0;
   #emitted = 0;
-  #result: StreamedJsonField | null = null;
+  #result: StreamedJsonField | Promise<StreamedJsonField> | null = null;
   #pending: Promise<void> | null = null;
   #closed = false;
   constructor(
@@ -148,17 +238,19 @@ export class JsonArrayTransition implements JsonTransition {
       call.distinct || call.orderBy.length
         ? host.forkSort(sortMinimumBytes(this.#sortTypes), slot)
         : null;
-    this.#log = new JsonBlobs(host.io, host.shared.spill);
+    this.#parts = new BatchPart(call.fn === "jsonb_agg");
+    this.#lines = call.json?.record === true && call.fn === "json_agg";
     this.#out = new JsonStream(
-      this.#log,
+      host.io,
+      host.shared.spill,
       host.slice,
       () => host.check(),
       (n) => host.checkValueLength(n),
     );
-    this.#out.put(91);
-    this.#makeSort();
+    this.#begin();
   }
-  #makeSort(): void {
+  #begin(): void {
+    this.#out.put(91);
     if (!this.#grant) return;
     const sink: Operator = {
       push: (batch) => {
@@ -175,13 +267,13 @@ export class JsonArrayTransition implements JsonTransition {
       sink,
     );
   }
-  async add(
+  add(
     batch: Batch,
     ids: Uint16Array,
     from: number,
     count: number,
     ordinal: Vector,
-  ): Promise<void> {
+  ): Promise<void> | undefined {
     const value = batch.columns[jsonArgument(this.call, 0)];
     if (!value) throw new Error("Missing JSON value");
     let selected = 0;
@@ -192,93 +284,118 @@ export class JsonArrayTransition implements JsonTransition {
       if (this.call.json?.skipNulls && !isValidSlot(value, row)) continue;
       this.#rows[selected++] = row;
     }
-    if (!selected) return;
-    if (this.#sort) {
-      const columns = [
-        value,
-        ...this.call.orderBy.map((k) => {
-          if (k.expr.op !== "column") throw new Error("JSON ORDER BY not projected");
-          const v = batch.columns[k.expr.index];
-          if (!v) throw new Error("Missing JSON order key");
-          return v;
-        }),
-        ordinal,
-      ];
-      if (
-        this.#sort.push({
-          length: batch.length,
-          columns,
-          selection: { rows: this.#rows, count: selected },
-        }) === "blocked"
-      )
-        await this.#sort.ready();
-    } else for (let at = 0; at < selected; at++) await this.#append(value, this.#rows[at] ?? 0);
+    if (!selected) return undefined;
+    if (!this.#sort) {
+      this.#part = this.#parts.of(value, this.host.batches);
+      return this.#append(value, selected);
+    }
+    const columns = [
+      value,
+      ...this.call.orderBy.map((k) => {
+        if (k.expr.op !== "column") throw new Error("JSON ORDER BY not projected");
+        const v = batch.columns[k.expr.index];
+        if (!v) throw new Error("Missing JSON order key");
+        return v;
+      }),
+      ordinal,
+    ];
+    return this.#sort.push({
+      length: batch.length,
+      columns,
+      selection: { rows: this.#rows, count: selected },
+    }) === "blocked"
+      ? this.#sort.ready()
+      : undefined;
   }
+  /** Sorted rows: repeats are neighbours, so DISTINCT compares each with the one before. */
   async #consume(batch: Batch): Promise<void> {
     const value = batch.columns[0];
     if (!value) throw new Error("Missing sorted JSON value");
-    const key: SortColumn = { column: 0, direction: "asc", nulls: "last", collation: null };
-    for (let row = 0; row < batch.length; row++) {
-      await this.host.pace();
-      if (this.call.distinct) {
-        if (
-          this.#previous.rows &&
-          keysEqual([value.type], [key], this.#previous.vectors(), 0, [value], row)
-        )
-          continue;
-        await this.host.capture(this.#previous, [value], row);
+    let selected = 0;
+    if (!this.call.distinct)
+      for (; selected < batch.length; selected++) this.#rows[selected] = selected;
+    else {
+      const key: SortColumn = { column: 0, direction: "asc", nulls: "last", collation: null };
+      let before: readonly Vector[] = this.#previous.vectors(),
+        at = this.#previous.rows ? 0 : -1;
+      for (let row = 0; row < batch.length; row++) {
+        if (this.host.slice.tick()) await this.host.pace();
+        if (at < 0 || !keysEqual([value.type], [key], before, at, [value], row))
+          this.#rows[selected++] = row;
+        before = [value];
+        at = row;
       }
-      await this.#append(value, row);
+      if (at >= 0) await this.host.capture(this.#previous, [value], at);
     }
+    this.#part = jsonPart(value, this.call.fn === "jsonb_agg", NO_ROWS, 0);
+    await this.#append(value, selected);
   }
-  async #append(value: Vector, row: number): Promise<void> {
-    this.host.check();
-    if (this.#emitted++) {
-      this.#out.put(44);
+  #append(value: Vector, count: number): Promise<void> | undefined {
+    this.#value = value;
+    return takeRows(this.host, this.#out, count, this.#now, this.#later);
+  }
+  #separate(row: number): void {
+    if (this.#emitted === 0) return;
+    this.#out.put(44);
+    this.#out.put(32);
+    if (this.#lines && this.#value !== null && isValidSlot(this.#value, row)) {
+      this.#out.put(10);
       this.#out.put(32);
-      if (this.call.json?.record && this.call.fn === "json_agg" && isValidSlot(value, row)) {
-        this.#out.put(10);
-        this.#out.put(32);
-      }
     }
-    await streamJsonValue(this.host, this.#out, value, row, this.call.fn === "jsonb_agg");
   }
-  async result(): Promise<StreamedJsonField> {
-    if (this.#result) return this.#result;
-    if (this.#sort) {
-      await this.#sort.finish();
-      await this.#sort.closed;
-      if (this.#grant) this.host.resetSort(this.#grant);
+  readonly #now = (at: number): boolean => {
+    const out = this.#out,
+      row = this.#rows[at] ?? 0,
+      mark = out.filled;
+    if (this.#part === null || out.pending) return false;
+    this.#separate(row);
+    if (out.write(this.#part, row) < 0) {
+      out.rewind(mark);
+      return false;
     }
+    this.#emitted++;
+    return true;
+  };
+  readonly #later = async (at: number): Promise<void> => {
+    const out = this.#out,
+      row = this.#rows[at] ?? 0,
+      value = this.#value;
+    if (value === null) throw new Error("Missing JSON value");
+    this.#separate(row);
+    this.#emitted++;
+    if (await writeLater(out, this.#part, row)) return;
+    await streamJsonValue(this.host, out, value, row, this.call.fn === "jsonb_agg");
+  };
+  result(): StreamedJsonField | Promise<StreamedJsonField> {
+    return (this.#result ??= this.#sort ? this.#sorted(this.#sort) : this.#finish());
+  }
+  async #sorted(sort: SortOperator): Promise<StreamedJsonField> {
+    await sort.finish();
+    await sort.closed;
+    if (this.#grant) this.host.resetSort(this.#grant);
+    return this.#finish();
+  }
+  #finish(): StreamedJsonField | Promise<StreamedJsonField> {
     this.#out.put(93);
-    const blob = await this.#out.finish(),
-      log = this.#log,
-      seen = this.#seen;
-    return (this.#result = {
-      stream: true,
-      type: this.call.type,
-      length: seen ? blob.bytes : null,
-      read: (visit) => (seen ? log.read(blob, visit) : Promise.resolve()),
-    });
+    return streamedField(this.call.type, this.#out, this.#seen > 0);
   }
-  async restart(): Promise<void> {
-    this.#out.close();
-    this.host.spilled(this.#log.files.written + (this.#sort?.profile.spilledBytes ?? 0));
-    await this.#log.close();
+  restart(): Promise<void> | undefined {
+    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
+    this.#sort = null;
     this.#previous.reset(true);
-    this.#log = new JsonBlobs(this.host.io, this.host.shared.spill);
-    this.#out = new JsonStream(
-      this.#log,
-      this.host.slice,
-      () => this.host.check(),
-      (n) => this.host.checkValueLength(n),
-    );
-    this.#out.put(91);
     this.#seen = 0;
     this.#emitted = 0;
     this.#result = null;
     this.#pending = null;
-    this.#makeSort();
+    const spilled = this.#out.restart();
+    if (typeof spilled === "number") {
+      this.#begin();
+      return undefined;
+    }
+    return spilled.then((bytes) => {
+      this.host.spilled(bytes);
+      this.#begin();
+    });
   }
   abort(reason: unknown): void {
     this.#sort?.abort(reason);
@@ -287,9 +404,7 @@ export class JsonArrayTransition implements JsonTransition {
     if (this.#closed) return;
     this.#closed = true;
     const results = await Promise.allSettled([this.#pending, this.#sort?.closed]);
-    this.host.spilled(this.#log.files.written + (this.#sort?.profile.spilledBytes ?? 0));
-    this.#out.close();
-    await this.#log.close();
+    this.host.spilled((this.#sort?.profile.spilledBytes ?? 0) + (await this.#out.close()));
     this.#previous.close();
     this.host.pool.free(2 * BATCH_ROWS + 4096);
     const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
