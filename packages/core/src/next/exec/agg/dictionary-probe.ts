@@ -144,7 +144,6 @@ export function probeDictionaryGroups(
           return type;
         });
         const arena = new OutputArena(budget, 2048);
-        const batchRows = read.batchRows;
         let scan: TableScan | null = null;
         try {
           scan = new TableScan({
@@ -158,7 +157,11 @@ export function probeDictionaryGroups(
             context: { arena, input, params: { slots: [] } },
             targetBytes: read.targetBytes ?? batchTargetFor(governor.capBytes, 4),
             boundedMemory: true,
-            ...(batchRows === undefined ? {} : { rowsNeeded: () => batchRows }),
+            // One-row steps are for out-of-line values only, as in the statement's own scan. A
+            // recent row's step opens the published column again, so a step per row read 6,000
+            // rows in five seconds beside a full page cache.
+            singleRows: read.batchRows !== undefined,
+            intervalRows: read.spanRows ?? BATCH_ROWS,
             loans: {
               borrow: () =>
                 Promise.reject(new Error("Domain probe exceeded its admitted read bound")),

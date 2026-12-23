@@ -14832,6 +14832,7 @@ export const WRITER_DICTIONARY_FLIP_REACH = [
   "codebook entries exact",
   "abort inside plain windows",
   "one-row windows read each page once",
+  "recent rows probed in batches",
   "abort on codebook read",
 ] as const;
 

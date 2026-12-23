@@ -507,6 +507,50 @@ for (const cap of [12 << 20, 24 << 20, 40 << 20])
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 120000);
 
+it("a one-row read bound still probes recent rows a batch at a time", async () => {
+  // Law (`TableScanOptions.singleRows`): only out-of-line values are read one row at a time.
+  // The rows below were flushed after the snapshot, so each step opens their column again: a
+  // step per row took five seconds for 6,000 rows beside a full page cache.
+  reach.beginHistory();
+  const core = await new StorageCore(16384).open();
+  try {
+    await core.execute(`CREATE TABLE t${DDL}`);
+    const rows = Array.from({ length: 6000 }, (_, id) => ({ id, d: `d${String(id % 7)}`, v: id }));
+    await core.writeBatch("insertBatch", "t", rows);
+    const table = core.harness.path.catalog.tableByName("t");
+    const column = table?.columns.find((c) => c.name === "d");
+    if (!table || !column) throw new Error("Missing fixture table");
+    const view = core.harness.path.pin();
+    const open = vi.spyOn(ChunkReader, "open");
+    try {
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+      open.mockClear();
+      const bounds = await probeDictionaryGroups(
+        view,
+        { tableId: table.id, keys: [column.id], types: [column.type], payloads: [] },
+        directChunkReads,
+        core.harness.governor,
+        { batchRows: 1, bytes: 4 << 20, io: 1 << 20, progress: 1 << 20, windowBytes: 1 << 20 },
+        new AbortController().signal,
+      );
+      expect(bounds?.groups).toBe(7);
+      expect(open.mock.calls.length, "the rows were read from their stored group").toBeGreaterThan(
+        0,
+      );
+      // Three batches of rows, each measured and then read.
+      expect(open.mock.calls.length).toBeLessThanOrEqual(3 * 3);
+      reach.reach("recent rows probed in batches");
+    } finally {
+      open.mockRestore();
+      view.release();
+    }
+  } finally {
+    await core.close();
+  }
+  expect(core.harness.governor.usedBytes).toBe(0);
+}, 120000);
+
 it("the probe stops at once on abort and reports only real codebook entries", async () => {
   reach.beginHistory();
   const core = await new StorageCore(16384).open();
