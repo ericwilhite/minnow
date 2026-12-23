@@ -22,7 +22,6 @@
  */
 import type { IndexDef, TableDef } from "../access/catalog.js";
 import { ftsExpression } from "../ir/fts-expression.js";
-import { jsonExpression } from "../ir/json-expression.js";
 import type { IndexBound, OrderedPage, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { byteCollation, factsOf, type Facts, type KeyBound } from "./access-path.js";
@@ -300,13 +299,11 @@ function pageOf(
 
 const NO_SLOTS: ReadonlySet<number> = new Set();
 /**
- * Whether a scan can test `condition`. Full-text conditions, and those that build text or JSON of
- * any size, need an operator of their own.
+ * Whether a page walk can test `condition`. Full-text conditions need their own workspace;
+ * variable JSON/text conditions are evaluated via `RowExpressionHost` in `exec/ordered-page.ts`.
  */
 const scanTests = (condition: ScalarExpr) =>
-  isPureNonVolatileExpr(condition, NO_SLOTS) &&
-  !ftsExpression(condition) &&
-  !jsonExpression(condition);
+  isPureNonVolatileExpr(condition, NO_SLOTS) && !ftsExpression(condition);
 
 /** Follows a column reference through `project` chains to the underlying column index, or null. */
 function underlyingColumn(node: Rel, index: number): number | null {

@@ -163,7 +163,18 @@ const statement = fc.record({
   range: fc.constantFrom("", "", "<", ">=", "both", "row", "or", "null", "subquery"),
   at: fc.nat(),
   equal: fc.boolean(),
-  filter: fc.constantFrom("", "", "most", "few", "none", "not null", "subquery", "text", "json"),
+  filter: fc.constantFrom(
+    "",
+    "",
+    "most",
+    "few",
+    "none",
+    "not null",
+    "subquery",
+    "text",
+    "json",
+    "volatile",
+  ),
   limit: fc.integer({ min: 1, max: 40 }),
   offset: fc.constantFrom(0, 0, 3, 60),
   shape: fc.constantFrom(
@@ -216,6 +227,7 @@ it.each(
         if (q.filter === "subquery") where.push("id > (SELECT count(*) FROM g)");
         if (q.filter === "text") where.push("upper(s) LIKE 'A%' AND s IN ('a', 'ab', 'abc')");
         if (q.filter === "json") where.push("jsonb_build_object('k', k) ->> 'k' <> '1'");
+        if (q.filter === "volatile") where.push("random() >= 0");
         if (q.filter === "most") where.push("id % 7 <> 3");
         if (q.filter === "few") where.push("id % 37 = 5");
         if (q.filter === "none") where.push("id < 0");
@@ -266,7 +278,7 @@ it.each(
         if (total) expect(text(page.rows), sql).toEqual(text(expected));
 
         if (page.found === undefined) {
-          if (q.filter === "json") reach.reach("a condition with an operator of its own");
+          if (q.filter === "volatile") reach.reach("a condition with an operator of its own");
           if (q.nulls !== "" || name === "n" || name === "d" || name === "s")
             reach.reach("nulls the index does not hold come first");
           return;
@@ -450,4 +462,52 @@ it("skips the full index-range sizing pre-scan when OrderedPage reads the same i
   } finally {
     spy.mockRestore();
   }
+});
+
+it("evaluates JSON residual filters (->> and @>) inside OrderedPage and matches PostgreSQL", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS jdocs");
+  await both("CREATE TABLE jdocs (id INT PRIMARY KEY, j JSONB, raw_j TEXT)");
+  const rows: string[] = [];
+  for (let i = 1; i <= 500; i++) {
+    const j = i % 17 === 0 ? "NULL" : `'{"k":"k${String(i % 5)}","n":${String(i)}}'::jsonb`;
+    const raw = i === 12 ? "'not-json'" : `'{"k":"k${String(i % 5)}"}'`;
+    rows.push(`(${String(i)}, ${j}, ${raw})`);
+  }
+  await both(`INSERT INTO jdocs VALUES ${rows.join(", ")}`);
+  for (const [sql, expectEarly] of [
+    ["SELECT id, j->>'k' AS k FROM jdocs WHERE j->>'k' = 'k3' ORDER BY id LIMIT 10", true],
+    [
+      "SELECT id, j->>'k' AS k FROM jdocs WHERE j @> '{\"k\":\"k3\"}' ORDER BY id DESC LIMIT 10 OFFSET 5",
+      true,
+    ],
+    ["SELECT id FROM jdocs WHERE (j->>'n')::int > 400 ORDER BY id DESC LIMIT 8", true],
+    ["SELECT id FROM jdocs WHERE j->>'k' = 'missing' ORDER BY id LIMIT 10", false],
+  ] as const) {
+    const page = await paged(sql, Infinity);
+    const scan = await paged(sql, 0);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows), sql).toEqual(text(scan.rows));
+    expect(text(page.rows), sql).toEqual(text(expected));
+    expect(page.found, sql).not.toBeUndefined();
+    expect(page.found, sql).not.toBeNull();
+    if (expectEarly) expect(page.tested, sql).toBeLessThan(150);
+    else expect(page.found, sql).toBe(0);
+  }
+  // Invalid JSON inside a JSON filter falls back to the full scan and reports PostgreSQL's 22P02.
+  const badSql = "SELECT id FROM jdocs WHERE (raw_j::jsonb)->>'k' = 'k1' ORDER BY id LIMIT 5";
+  let pgCode: string | null = null;
+  try {
+    await pg.query(badSql);
+  } catch (e) {
+    pgCode = (e as { code?: string }).code ?? null;
+  }
+  let mCode: string | null = null;
+  try {
+    await core.execute(badSql);
+  } catch (e) {
+    mCode = (e as { sqlState?: string }).sqlState ?? null;
+  }
+  expect(pgCode).toBe("22P02");
+  expect(mCode).toBe("22P02");
 });

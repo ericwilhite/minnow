@@ -165,6 +165,9 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Index-ordered paging with JSON filters (`@minnowdb/core`).** `WHERE j->>'k' = …` and
+  `WHERE j @> …` queries with `ORDER BY … LIMIT` now walk the ordering index and test only the
+  needed prefix of rows instead of scanning the whole table.
 - **Faster filtered ordered-page queries (`@minnowdb/core`).** `WHERE prefix = … ORDER BY … LIMIT`
   and `SELECT min(x), max(x) WHERE prefix = …` queries no longer pre-scan up to 2,048 index entries
   during sizing when `OrderedPage` already probes the same index (still falling back to segment

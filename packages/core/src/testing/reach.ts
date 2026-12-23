@@ -16884,6 +16884,7 @@ export const ORDERED_PAGE_REACH = [
   "another condition: not null",
   "another condition: subquery",
   "another condition: text",
+  "another condition: json",
   "a condition with an operator of its own",
   "within one value of another column",
   "offset",

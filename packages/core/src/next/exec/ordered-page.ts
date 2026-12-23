@@ -20,16 +20,20 @@
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
 import type { Segment, TableReadRecipe, TableSnapshot } from "../access/snapshot.js";
 import type { IndexBound, OrderedPage, Rel, ScalarExpr } from "../ir/ir.js";
+import { jsonExpression } from "../ir/json-expression.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
 import { batchTargetFor, type Grant } from "../memory/governor.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { trackSizing } from "../page/read-bounds.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
-import { BATCH_ROWS, type Batch } from "../vector/vector.js";
+import type { ByteCharge } from "../vector/varlen.js";
+import { BATCH_ROWS, type Batch, type Selection } from "../vector/vector.js";
+import { Predicate } from "./filter.js";
 import { encodeIndexKey, INDEX_KEY_FIXED_SLACK } from "./index-access.js";
 import { DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { OutputArena } from "./kernels/vectors.js";
 import { selectedSegment } from "./late-fetch.js";
+import { ensureRowExpressionHost, grantGrow, type RowExpressionHost } from "./row-expr-host.js";
 import type { QueryRuntime } from "./run.js";
 import { TableScan, memoryScanBufferBytes } from "./table-scan.js";
 
@@ -165,6 +169,12 @@ class PageWalk {
   #scan: TableScan | null = null;
   /** The table's rows still in memory, held there: a read of them needs no room for pages. */
   #held: TableReadRecipe | null = null;
+  /** Compiled JSON/variable residual predicate, reused across batches of one walk. */
+  #jsonFilter: {
+    readonly arena: OutputArena;
+    readonly host: RowExpressionHost;
+    readonly predicate: Predicate;
+  } | null = null;
   readonly #target: number;
   readonly #entries = new Float64Array(BATCH_ROWS);
 
@@ -189,6 +199,11 @@ class PageWalk {
       return null;
     } finally {
       this.#stop();
+      if (this.#jsonFilter !== null) {
+        this.#jsonFilter.host.retire();
+        this.#jsonFilter.arena.close();
+        this.#jsonFilter = null;
+      }
       this.#held?.close();
       const grant = this.#grant;
       if (grant !== null) {
@@ -413,15 +428,85 @@ class PageWalk {
     if (this.#spent > this.budget) return undefined;
     this.tested += rows.length;
     const passing = new Set<number>();
-    await this.#read(rows, this.page.columns, filter, (batch) => {
+    if (!jsonExpression(filter)) {
+      await this.#read(rows, this.page.columns, filter, (batch) => {
+        const locators = batch.columns[this.page.columns.length];
+        if (locators?.form !== "flat" || locators.data.layout !== "f64")
+          throw new TypeError("Scan locator layout");
+        const count = batch.selection?.count ?? batch.length;
+        for (let k = 0; k < count; k++)
+          passing.add(locators.data.values[batch.selection?.rows[k] ?? k] ?? -1);
+      });
+      return passing;
+    }
+    const { host, predicate } = this.#compileJsonFilter(filter);
+    await this.#read(rows, this.page.columns, null, async (batch) => {
       const locators = batch.columns[this.page.columns.length];
       if (locators?.form !== "flat" || locators.data.layout !== "f64")
         throw new TypeError("Scan locator layout");
-      const count = batch.selection?.count ?? batch.length;
-      for (let k = 0; k < count; k++)
-        passing.add(locators.data.values[batch.selection?.rows[k] ?? k] ?? -1);
+      let kept: Selection;
+      try {
+        for (;;) {
+          try {
+            kept = await host.evalAsync(() => predicate.select(batch));
+            break;
+          } catch (error) {
+            if (!(error instanceof DeferredInitPlanError)) throw error;
+            host.retire();
+            await this.runtime.resolveInitPlan(error.slot);
+            this.runtime.signal.throwIfAborted();
+          }
+        }
+        for (let k = 0; k < kept.count; k++)
+          passing.add(locators.data.values[kept.rows[k] ?? 0] ?? -1);
+      } finally {
+        host.retire();
+      }
     });
     return passing;
+  }
+
+  #compileJsonFilter(filter: ScalarExpr): {
+    readonly arena: OutputArena;
+    readonly host: RowExpressionHost;
+    readonly predicate: Predicate;
+  } {
+    if (this.#jsonFilter !== null) return this.#jsonFilter;
+    const grant = this.#room();
+    const grow = grantGrow(grant);
+    const charge: ByteCharge = {
+      allocate(bytes: number): boolean {
+        if (grant.allocate(bytes)) return true;
+        return grow(bytes) && grant.allocate(bytes);
+      },
+      free(bytes: number): void {
+        grant.free(bytes);
+      },
+    };
+    const arena = new OutputArena(charge, BATCH_ROWS);
+    const host = ensureRowExpressionHost(arena, {
+      signal: this.runtime.signal,
+      grow,
+    });
+    try {
+      const input = this.page.columns.map((id) => {
+        const def = this.table.columns.find((column) => column.id === id);
+        if (def === undefined) throw new RangeError(`Column ${String(id)} is not in the table`);
+        return def.type;
+      });
+      const predicate = new Predicate(filter, {
+        arena,
+        input,
+        params: this.runtime.params,
+        resolveInitPlan: (slot) => this.runtime.resolveInitPlan(slot),
+      });
+      this.#jsonFilter = { arena, host, predicate };
+      return this.#jsonFilter;
+    } catch (error) {
+      host.retire();
+      arena.close();
+      throw error;
+    }
   }
 
   /** Gives `take` each batch of the rows at `locators`, their locators last. */
@@ -429,7 +514,7 @@ class PageWalk {
     locators: Float64Array,
     columns: readonly number[],
     filter: ScalarExpr | null,
-    take: (batch: Batch) => void,
+    take: (batch: Batch) => MaybePromise<void>,
   ): Promise<void> {
     const { runtime, table } = this;
     const grant = this.#room();
@@ -456,8 +541,11 @@ class PageWalk {
     try {
       for (let item = await scan.next(); item !== null; item = await scan.next()) {
         runtime.signal.throwIfAborted();
-        take(item.batch);
-        item.transfer?.release();
+        try {
+          await take(item.batch);
+        } finally {
+          item.transfer?.release();
+        }
       }
     } finally {
       scan.close();
