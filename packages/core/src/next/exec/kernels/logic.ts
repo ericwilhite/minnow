@@ -384,6 +384,16 @@ class TestNode implements Compiled {
         }
       }
       /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    } else if (value.form === "flat" && value.validity === null) {
+      const truths = (value.data as { values: Uint8Array }).values;
+      const tVal = ifTrue ? 1 : 0;
+      const fVal = ifFalse ? 1 : 0;
+      if (rows === null) for (let i = 0; i < count; i++) values[i] = truths[i] === 1 ? tVal : fVal;
+      else
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          values[i] = truths[i] === 1 ? tVal : fVal;
+        }
     } else
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;

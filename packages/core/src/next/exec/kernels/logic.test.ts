@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import { DATE_POS_INFINITY, TIMESTAMP_POS_INFINITY } from "../../temporal.js";
+import type { Vector } from "../../vector/vector.js";
 import { DivisionByZeroError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
 import {
   BOOL,
@@ -261,6 +262,43 @@ describe("three-valued logic", () => {
     expect(() =>
       evaluate(call("div", I32, lit(numbers(I32, [10])), col(0, I32)), batchOf([x])),
     ).toThrow(DivisionByZeroError);
+  });
+
+  // PostgreSQL's truth table: NULL is neither TRUE nor FALSE.
+  it("IS [NOT] TRUE and IS [NOT] FALSE of every vector form, with and without NULLs", () => {
+    const truths = (value: boolean | null, of: boolean, not: boolean) => (value === of) !== not;
+    const nulls = Array.from({ length: 70 }, (_, k) => (k % 7 === 3 ? null : k % 3 === 0));
+    const none = nulls.map((value) => value ?? false);
+    const forms: ReadonlyArray<readonly [Vector, ReadonlyArray<boolean | null>]> = [
+      [bools(nulls), nulls],
+      [bools(none), none],
+      [constant(bools([true]), 70), nulls.map(() => true)],
+      [constant(bools([null]), 70), nulls.map(() => null)],
+      [
+        dictionary(
+          bools([true, false]),
+          nulls.map((value) => (value === null ? null : value ? 0 : 1)),
+        ),
+        nulls,
+      ],
+    ];
+    const some = { rows: Uint16Array.from([0, 3, 10, 40, 69]), count: 5 };
+    for (const [vector, values] of forms)
+      for (const of of [true, false])
+        for (const negated of [true, false])
+          for (const selection of [null, some]) {
+            const expr: ScalarExpr = {
+              op: "distinctFrom",
+              negated,
+              left: col(0, BOOL),
+              right: lit(bools([of])),
+              type: BOOL,
+            };
+            const rows = selection === null ? [...values.keys()] : [...some.rows];
+            expect(evaluate(expr, batchOf([vector], selection))).toEqual(
+              rows.map((row) => truths(values[row] ?? null, of, !negated)),
+            );
+          }
   });
 
   it("IS [NOT] NULL / TRUE / FALSE are never null", () => {

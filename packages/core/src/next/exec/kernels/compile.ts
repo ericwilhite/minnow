@@ -615,6 +615,18 @@ function compileNode(expr: ScalarExpr, context: CompileContext): Compiled {
     case "compare":
       return compileCompare(expr.cmp, sub(expr.left), sub(expr.right), expr.collation, arena);
     case "distinctFrom":
+      // IS [NOT] TRUE and IS [NOT] FALSE: also what a bare boolean column in a WHERE is.
+      if (expr.right.op === "literal" && expr.right.type.kind === "bool") {
+        const { value } = expr.right;
+        if (value.data.layout === "bool" && isValidSlot(value, 0)) {
+          const truth = value.data.values[0] === 1;
+          return compileTest(
+            sub(expr.left),
+            expr.negated ? [truth, !truth, false] : [!truth, truth, true],
+            arena,
+          );
+        }
+      }
       return compileDistinctFrom(expr.negated, sub(expr.left), sub(expr.right), arena);
     case "and":
     case "or":
