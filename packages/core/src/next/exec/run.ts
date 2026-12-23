@@ -2604,6 +2604,7 @@ export class QueryRuntime {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.
     if (account) this.#grants.push(grant);
+    if (this.request.endsByItself === true) grant.takesIdle = true;
     const profile = rel === undefined ? undefined : this.profile(rel);
     let operatorGrants: Grant[] | undefined;
     if (profile !== undefined) {

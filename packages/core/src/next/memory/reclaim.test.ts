@@ -250,7 +250,8 @@ it.each(seedsFor("next-fresh-read-admission", [0xc41b, 0xc41c]))(
 /**
  * Law (governor.ts, `Grant.onIdleRequest`): a growth that would be refused first takes back, at
  * once, what another holder keeps while it does nothing, after the caches and before any breaker
- * has to spill; the holder's own growth never asks it, and a closed holder is not asked.
+ * has to spill. Only a grant that `takesIdle` gets it; the holder's own growth never asks it, and a
+ * closed holder is not asked.
  */
 it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
   "takes idle memory back before it refuses a growth (seed %i)",
@@ -312,6 +313,11 @@ it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
           const reader = await gov.admit({ label: "sort", minimumBytes: 0, spillable: true });
           const held = holders.reduce((sum, { idle, busy }) => sum + idle + busy, 0);
           const busy = holders.reduce((sum, holder) => sum + holder.busy, 0);
+          if (wanted + held > usable) {
+            expect(reader.tryGrow(wanted), "a grant that may not take it").toBe(false);
+            expect(asked).toEqual([]);
+          }
+          reader.takesIdle = true;
           const grown = reader.tryGrow(wanted);
           expect(grown).toBe(wanted + busy <= usable);
           if (wanted + held + charged <= usable) {
@@ -328,6 +334,7 @@ it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
           // Its own growth does not take back what it holds.
           const [first] = grants;
           asked.length = 0;
+          if (first) first.takesIdle = true;
           first?.tryGrow(16 * MiB);
           expect(asked).not.toContain(0);
           reach.reach("own growth");

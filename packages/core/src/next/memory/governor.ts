@@ -284,11 +284,16 @@ export interface Grant {
   onReclaimRequest(callback: (bytes: number) => unknown): void;
   /**
    * Memory the holder keeps while it does nothing (the write path between statements): asked for
-   * whenever another grant's growth (`tryGrow`) is refused, as the caches are, so no sort, join or
-   * group goes to disk beside it. Synchronous: it returns what it can at once, never waits, and
-   * never touches memory a running statement needs.
+   * whenever the growth (`tryGrow`) of a grant that `takesIdle` is refused, as the caches are, so
+   * no sort, join or group goes to disk beside it. Synchronous: it returns what it can at once,
+   * never waits, and never touches memory a running statement needs.
    */
   onIdleRequest?(callback: (bytes: number) => void): void;
+  /**
+   * Its growth may take other holders' idle memory. Only for work that ends by itself: a cursor
+   * keeps what it holds until its caller reads on, and a write beside it would then be refused.
+   */
+  takesIdle?: boolean;
   /** Rule 8. Idempotent. */
   close(): void;
 }
@@ -1396,6 +1401,7 @@ class GrantImpl implements Grant {
   reclaim: ((bytes: number) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
   idleRequest: ((bytes: number) => void) | null = null;
+  takesIdle = false;
   constructor(
     readonly governor: Governor,
     readonly label: string,
@@ -3628,7 +3634,8 @@ export class Governor implements MemoryGovernor {
       this.#admissions.length > 0
     )
       return false;
-    if (!this.#room(bytes, false) && !this.#idleRoom(grant, bytes)) return false;
+    if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes)))
+      return false;
     this.#take(bytes);
     grant.held += bytes;
     this.#observeGrant(grant.label, "grow", bytes);
