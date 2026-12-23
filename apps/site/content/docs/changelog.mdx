@@ -250,6 +250,27 @@ for the semver and stored-format compatibility policy.
   worker: 766 chunks for a 3.2 MB archive. It now yields chunks of 512 KiB to 1 MiB (7 for that
   archive) in the same memory. `onProgress` reports once per chunk, so a small export reports once.
 
+- **Faster text and dates (`@minnowdb/core`).** Joining values into text with `||`, `CONCAT`,
+  `CONCAT_WS`, and `FORMAT` is three to eleven times faster, in `SELECT` lists, `WHERE`, `GROUP BY`,
+  and `ORDER BY`. `TO_CHAR` over dates, timestamps, and numbers is four to seven times faster.
+  `COALESCE` and `CASE` over text and casts of dates and numbers to text are faster too.
+  `SPLIT_PART`, `REPLACE`, `TRIM`, `LPAD`, `RPAD`, `INITCAP`, `TRANSLATE`, `REVERSE`, and `REPEAT`
+  are two to six times faster over many distinct values, and `MD5` is one and a half times faster.
+  Regular expressions (`~`, `SUBSTRING ... FROM`, `REGEXP_REPLACE`, `SIMILAR TO`) are two to twelve
+  times faster.
+- **Faster aggregates (`@minnowdb/core`).** Aggregates with `DISTINCT` or their own `ORDER BY`, such
+  as `STRING_AGG(DISTINCT name, ',')` and `SUM(DISTINCT price)`, are two to thirty times faster over
+  many small groups. `MODE`, `PERCENTILE_CONT`, and `PERCENTILE_DISC` are two to four times faster over
+  a whole table, and twenty times or more over many small groups, such as a median per customer.
+- **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
+  column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times
+  faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Window
+  `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
+  PostgreSQL does.
+- **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
+  subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
+  by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three
+  times faster. Several aggregates of one table in separate scalar subqueries read the table once too.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under
@@ -264,6 +285,11 @@ for the semver and stored-format compatibility policy.
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now
   work on tables with triggers, and trigger bodies can insert into tables with a primary key. See
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
+- **`TO_CHAR` templates (`@minnowdb/core`).** Number templates with a `0` before the point, a comma
+  between zeros, or a sign after the digits now give PostgreSQL's text: `TO_CHAR(5, '0,999.90')` is
+  ` 0,005.00`, not ` 0005.00`. In datetime templates, `TH` now applies only to the number right
+  before it, `FM` only to the field right after it, and a field must be spelled in one case (or as
+  `Month`, `Mon`, `Day`, `Dy`).
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.

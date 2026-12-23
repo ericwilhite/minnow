@@ -9,11 +9,13 @@
  * resumable kernel over the same rows, so an error is raised by one implementation, in its order.
  */
 import type { PhysicalType } from "../../types.js";
-import type { Validity, Vector } from "../../vector/vector.js";
+import type { Int64Values, Validity, Vector } from "../../vector/vector.js";
 import { int64At } from "../../vector/int64.js";
 import { formatDate } from "../../temporal.js";
 import { formatSqlInterval, formatSqlTimestamp, isInfiniteInterval } from "../../temporal-text.js";
+import { writeDate, writeSmall, writeTimestamp } from "./digits.js";
 import { jsonFloatText } from "./json-float.js";
+import { smallCoefficient, type DecimalData } from "./numeric.js";
 import { validateJsonSync } from "./json-scan.js";
 import {
   canonicalJsonbSync,
@@ -34,13 +36,13 @@ const COPIED_BYTES = 1 << 20;
 /** The largest object `CanonicalObject` orders. */
 const ORDERED_BYTES = 8192;
 /** An int4, an int8 and a finite float in PostgreSQL's notation; dates and timestamps fit 48. */
-const INT32_TEXT = 11;
-const INT64_TEXT = 20;
-const FLOAT_TEXT = 25;
-const TEMPORAL_TEXT = 48;
-const INTERVAL_TEXT = 128;
+export const INT32_TEXT = 11;
+export const INT64_TEXT = 20;
+export const FLOAT_TEXT = 25;
+export const TEMPORAL_TEXT = 48;
+export const INTERVAL_TEXT = 128;
 /** Coefficients below 2^53 and scales up to this print from doubles, exactly. */
-const DOUBLE_SCALE = 15;
+export const DOUBLE_SCALE = 15;
 
 /**
  * One column's values as JSON. `write` puts row `row`'s text at `out[at]` and returns the
@@ -52,7 +54,7 @@ export interface JsonPart {
   write(row: number, out: Uint8Array, at: number): number;
 }
 
-function writeAscii(text: string, out: Uint8Array, at: number): number {
+export function writeAscii(text: string, out: Uint8Array, at: number): number {
   if (out.length - at < text.length) return NO_ROOM;
   for (let k = 0; k < text.length; k++) out[at++] = text.charCodeAt(k);
   return at;
@@ -66,19 +68,6 @@ function writeNull(out: Uint8Array, at: number): number {
   return at + 4;
 }
 
-/** The digits of an int32-sized value from 0 up, left-padded with zeros to `width`. */
-function writeSmall(value: number, width: number, out: Uint8Array, at: number): number {
-  let digits = 1;
-  for (let power = 10; power <= value; power *= 10) digits++;
-  if (digits < width) digits = width;
-  let rest = value | 0;
-  for (let k = at + digits - 1; k >= at; k--) {
-    const next = (rest / 10) | 0;
-    out[k] = 48 + rest - 10 * next;
-    rest = next;
-  }
-  return at + digits;
-}
 /** The digits of an integer in 0 … 2^53. The caller has the room. */
 function writeDigits(value: number, width: number, out: Uint8Array, at: number): number {
   if (value < 1e9) return writeSmall(value, width, out, at);
@@ -87,8 +76,51 @@ function writeDigits(value: number, width: number, out: Uint8Array, at: number):
   return writeSmall(value - high * 1e9, 9, out, at);
 }
 
+/** The text of an integer within ±2^53. The caller has the room. */
+export function writeInteger(value: number, out: Uint8Array, at: number): number {
+  if (value < 0) {
+    out[at++] = 45;
+    value = -value;
+  }
+  return writeDigits(value, 0, out, at);
+}
+/** NUMERIC's text: a coefficient within ±2^53, a scale up to `DOUBLE_SCALE`, `FLOAT_TEXT` room. */
+export function writeDecimal(value: number, scale: number, out: Uint8Array, at: number): number {
+  if (value < 0) {
+    out[at++] = 45;
+    value = -value;
+  }
+  if (scale === 0) return writeDigits(value, 0, out, at);
+  const unit = 10 ** scale;
+  let whole = Math.floor(value / unit),
+    fraction = value - whole * unit;
+  // The quotient can round up to the next integer.
+  if (fraction < 0) {
+    whole--;
+    fraction += unit;
+  }
+  at = writeDigits(whole, 0, out, at);
+  out[at++] = 46;
+  return writeDigits(fraction, scale, out, at);
+}
+
+/** Slot `slot` of finite decimals; declined past 2^53 or `DOUBLE_SCALE`. */
+export function writeDecimalSlot(
+  data: DecimalData,
+  slot: number,
+  out: Uint8Array,
+  at: number,
+): number {
+  const scale = data.scale ?? data.scales?.[slot] ?? 0;
+  if (scale > DOUBLE_SCALE) return DECLINED;
+  const value = smallCoefficient(data, slot);
+  if (Number.isNaN(value)) return DECLINED;
+  if (out.length - at < FLOAT_TEXT) return NO_ROOM;
+  return writeDecimal(value, scale, out, at);
+}
+
 /** A finite double's text where PostgreSQL's notation has no exponent, or JSONB drops it. */
-function writeFloat(
+export function writeFloat(
   value: number,
   single: boolean,
   binary: boolean,
@@ -190,7 +222,7 @@ const bytesOf = (vector: Vector, row: number): number => {
   return data.layout === "varlen" ? (data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0) : 0;
 };
 /** The values' bytes, `each` more a row and, for canonical JSONB, the last one's room to grow. */
-function varlenBound(
+export function varlenBound(
   vector: Vector,
   rows: Uint16Array,
   count: number,
@@ -209,7 +241,7 @@ function varlenBound(
 }
 
 /** A column's values by row, whatever its form. */
-abstract class Slots {
+export abstract class Slots {
   readonly #validity: Validity | null;
   readonly #codes: Int32Array | null;
   readonly #constant: boolean;
@@ -223,6 +255,27 @@ abstract class Slots {
     if (this.#constant) row = 0;
     if (!validAt(this.#validity, row)) return -1;
     return this.#codes === null ? row : (this.#codes[row] ?? 0);
+  }
+}
+/** A TEXT column read by row without a view or a tuple: `read`, then `bytes[start … end)`. */
+export class TextColumn extends Slots {
+  readonly bytes: Uint8Array;
+  readonly #offsets: Int32Array;
+  start = 0;
+  end = 0;
+  constructor(vector: Vector) {
+    super(vector);
+    const { data } = flatOf(vector);
+    if (data.layout !== "varlen") throw new TypeError("Expected a TEXT column");
+    this.bytes = data.bytes;
+    this.#offsets = data.offsets;
+  }
+  /** False, with an empty range, for NULL. */
+  read(row: number): boolean {
+    const slot = this.slot(row);
+    this.start = slot < 0 ? 0 : (this.#offsets[slot] ?? 0);
+    this.end = slot < 0 ? 0 : (this.#offsets[slot + 1] ?? 0);
+    return slot >= 0;
   }
 }
 class TextPart extends Slots implements JsonPart {
@@ -290,12 +343,7 @@ class IntegerPart extends Slots implements JsonPart {
     const slot = this.slot(row);
     if (slot < 0) return writeNull(out, at);
     if (out.length - at < this.width) return NO_ROOM;
-    let value = this.values[slot] ?? 0;
-    if (value < 0) {
-      out[at++] = 45;
-      value = -value;
-    }
-    return writeDigits(value, 0, out, at);
+    return writeInteger(this.values[slot] ?? 0, out, at);
   }
 }
 class FloatPart extends Slots implements JsonPart {
@@ -320,10 +368,7 @@ class FloatPart extends Slots implements JsonPart {
 class DecimalPart extends Slots implements JsonPart {
   constructor(
     vector: Vector,
-    readonly values: Float64Array,
-    readonly scale: number | null,
-    readonly scales: Uint16Array | null,
-    readonly specials: Uint8Array | null,
+    readonly data: DecimalData,
     readonly bound: number,
   ) {
     super(vector);
@@ -331,33 +376,60 @@ class DecimalPart extends Slots implements JsonPart {
   write(row: number, out: Uint8Array, at: number): number {
     const slot = this.slot(row);
     if (slot < 0) return writeNull(out, at);
-    const special = this.specials?.[slot] ?? 0;
+    const special = this.data.specials?.[slot] ?? 0;
     if (special !== 0)
       return writeAscii(
         special === 1 ? '"NaN"' : special === 2 ? '"Infinity"' : '"-Infinity"',
         out,
         at,
       );
-    const scale = this.scale ?? this.scales?.[slot] ?? 0;
-    if (scale > DOUBLE_SCALE) return DECLINED;
-    if (out.length - at < FLOAT_TEXT) return NO_ROOM;
-    let value = this.values[slot] ?? 0;
-    if (value < 0) {
-      out[at++] = 45;
-      value = -value;
+    return writeDecimalSlot(this.data, slot, out, at);
+  }
+}
+/** `2024-02-29`, quoted. */
+class DatePart extends Slots implements JsonPart {
+  constructor(
+    vector: Vector,
+    readonly values: Int32Array,
+    readonly bound: number,
+  ) {
+    super(vector);
+  }
+  write(row: number, out: Uint8Array, at: number): number {
+    const slot = this.slot(row);
+    if (slot < 0) return writeNull(out, at);
+    const days = this.values[slot] ?? 0,
+      end = writeDate(days, out, at + 1);
+    if (end < 0) return writeAscii(`"${formatDate(days)}"`, out, at);
+    out[at] = 34;
+    out[end] = 34;
+    return end + 1;
+  }
+}
+/** `2024-02-29T01:02:03.45+00:00`, quoted. */
+class TimestampPart extends Slots implements JsonPart {
+  constructor(
+    vector: Vector,
+    readonly values: Int64Values,
+    readonly zoned: boolean,
+    readonly bound: number,
+  ) {
+    super(vector);
+  }
+  write(row: number, out: Uint8Array, at: number): number {
+    const slot = this.slot(row);
+    if (slot < 0) return writeNull(out, at);
+    if (this.values.repr === "safe") {
+      let end = writeTimestamp(this.values.values[slot] ?? 0, 84, out, at + 1);
+      if (end >= 0 && out.length - end >= 7) {
+        if (this.zoned) end = writeAscii("+00:00", out, end);
+        out[at] = 34;
+        out[end] = 34;
+        return end + 1;
+      }
     }
-    if (scale === 0) return writeDigits(value, 0, out, at);
-    const unit = 10 ** scale;
-    let whole = Math.floor(value / unit),
-      fraction = value - whole * unit;
-    // The quotient can round up to the next integer.
-    if (fraction < 0) {
-      whole--;
-      fraction += unit;
-    }
-    at = writeDigits(whole, 0, out, at);
-    out[at++] = 46;
-    return writeDigits(fraction, scale, out, at);
+    const text = formatSqlTimestamp(int64At(this.values, slot), this.zoned).replace(" ", "T");
+    return writeAscii(`"${this.zoned ? text.replace(/\+00(?= BC|$)/u, "+00:00") : text}"`, out, at);
   }
 }
 /** Kinds whose text the shared formatters give as a short string. */
@@ -423,16 +495,7 @@ export function jsonPart(
         ? new FloatPart(vector, data.values, binary, fixed(FLOAT_TEXT))
         : null;
     case "decimal":
-      return data.layout === "decimal" && data.coefficients.repr === "safe"
-        ? new DecimalPart(
-            vector,
-            data.coefficients.values,
-            data.scale,
-            data.scales,
-            data.specials,
-            fixed(FLOAT_TEXT),
-          )
-        : null;
+      return data.layout === "decimal" ? new DecimalPart(vector, data, fixed(FLOAT_TEXT)) : null;
     case "bool":
       return data.layout === "bool"
         ? new FormattedPart(
@@ -442,24 +505,10 @@ export function jsonPart(
           )
         : null;
     case "date":
-      return data.layout === "i32"
-        ? new FormattedPart(
-            vector,
-            (row) => `"${formatDate(data.values[slotIndex(vector, row)] ?? 0)}"`,
-            fixed(TEMPORAL_TEXT),
-          )
-        : null;
+      return data.layout === "i32" ? new DatePart(vector, data.values, fixed(TEMPORAL_TEXT)) : null;
     case "timestamp":
       return data.layout === "int64"
-        ? new FormattedPart(
-            vector,
-            (row) => {
-              const micros = int64At(data.values, slotIndex(vector, row));
-              const text = formatSqlTimestamp(micros, type.zoned).replace(" ", "T");
-              return `"${type.zoned ? text.replace(/\+00(?= BC|$)/u, "+00:00") : text}"`;
-            },
-            fixed(TEMPORAL_TEXT),
-          )
+        ? new TimestampPart(vector, data.values, type.zoned, fixed(TEMPORAL_TEXT))
         : null;
     case "interval":
       return data.layout === "interval"
@@ -548,7 +597,7 @@ const EMPTY = new Uint8Array(0);
 const encoder = new TextEncoder();
 
 /** Collects constant text and columns; a constant's value becomes constant text. */
-class TemplateBuilder {
+export class TemplateBuilder {
   readonly #fixed: Uint8Array[] = [];
   readonly #parts: JsonPart[] = [];
   #pending: Uint8Array[] = [];

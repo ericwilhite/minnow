@@ -40,6 +40,7 @@ import type { CatalogView } from "../access/catalog.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
+import { groupDistinctArguments } from "./distinct-aggregates.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
@@ -69,7 +70,7 @@ const NON_THROWING_CALL_FNS: ReadonlySet<string> = new Set(["coalesce", "nullif"
  * - `interval`: `INTERVAL '1 day' = INTERVAL '24 hours'`, yet `EXTRACT(DAY FROM x)` differs.
  * - `json` / `array` / `locator`: raw/composite/internal representations may carry non-canonical detail.
  */
-function hasCanonicalEquality(type: PhysicalType): boolean {
+export function hasCanonicalEquality(type: PhysicalType): boolean {
   switch (type.kind) {
     case "bool":
     case "int32":
@@ -1683,7 +1684,8 @@ export function optimizePlannerRewrites(
         const input = walk(node.input, false);
         const updated: AggregateRel = input === node.input ? node : { ...node, input };
         if (preserveExists) return updated;
-        return tryPushAggregate(updated, catalog, nextId, initSlots, factsCache);
+        const pushed = tryPushAggregate(updated, catalog, nextId, initSlots, factsCache);
+        return pushed === updated ? groupDistinctArguments(updated, nextId) : pushed;
       }
       case "join": {
         const left = walk(node.left, false);

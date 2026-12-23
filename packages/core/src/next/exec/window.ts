@@ -34,12 +34,12 @@ import { NumericOutOfRangeError } from "./errors.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { bigintBytes } from "../memory/governor.js";
-import { integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
+import { decimalAverages, integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
 import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
-import { BATCH_ROWS } from "../vector/vector.js";
+import { BATCH_ROWS, scaleAt, smallCoefficient, specialAt } from "../vector/vector.js";
 import { ColumnStore, nullConstant } from "./column-store.js";
 import {
   YIELD_INTERVAL_MS,
@@ -1087,6 +1087,8 @@ class Evaluator implements Operator {
   #emitPage: WindowPage | null = null;
   readonly #hasDecimal: boolean;
   #decimalFrame: DecimalFrame | null = null;
+  /** Per argument column: see `#findScales`. −1 where excluded rows need `DecimalFrame`. */
+  readonly #scales: Array<number | null>;
   #decimalResults: WindowOwner<Array<Array<DecimalResult | null> | undefined>> | null = null;
   /** Reservation for the kernel's exact arrays, including the results it leaves in scratch. */
   #wideResults: WindowOwner<Array<bigint[] | null>> | null = null;
@@ -1223,6 +1225,7 @@ class Evaluator implements Operator {
     if (rangeKey !== undefined && spec.functions.some((call) => call.frame?.unit === "range"))
       columns.add(rangeKey.column);
     this.#argColumns = [...columns];
+    this.#scales = this.#argColumns.map(() => null);
     this.#args = new ColumnStore(
       this.#argColumns.map((c) => spec.types[c] ?? { kind: "int32", bits: 32 }),
       this.charge,
@@ -2049,6 +2052,7 @@ class Evaluator implements Operator {
     if (this.#needsPeers)
       fillPeers(scratch.peers, groupedBreaks ?? this.#newGroup?.value ?? new Uint8Array(0), n);
     else scratch.peers.n = n;
+    if (this.#hasDecimal) yield* this.#findScales(n);
     // Exact arguments and potentially unsafe sums keep charged bigint arrays before they exist.
     const bytes = yield* this.#bigReservation(n);
     if (bytes > 0) {
@@ -2268,6 +2272,53 @@ class Evaluator implements Operator {
     yield* this.#reset();
   }
 
+  /**
+   * NUMERIC arguments that are safe integers of one scale, such as any column of prices: their
+   * frames are then computed as integer frames are, and only the results get the scale. Where a
+   * sum of all rows might not be safe, or a scale or special value differs, `DecimalFrame` reads
+   * each value; also for the extremes of a frame with rows excluded, which it finds in fewer steps.
+   */
+  *#findScales(n: number): SlicedJob<void> {
+    const store = this.#argsMaterialized ? this.#args : this.#held;
+    this.#scales.fill(null);
+    for (const call of this.spec.functions) {
+      if (call.arg === null || !isDecimalWindow(call.fn, this.spec.types[call.arg]?.kind)) continue;
+      const a = this.#argColumns.indexOf(call.arg);
+      const excluded = (call.frame?.exclude ?? "no-others") !== "no-others";
+      if (excluded && (call.fn === "min" || call.fn === "max")) this.#scales[a] = -1;
+    }
+    for (const [a, column] of this.#argColumns.entries()) {
+      if (this.spec.types[column]?.kind !== "decimal" || this.#scales[a] === -1) continue;
+      let scale: number | null = null;
+      let max = 0;
+      scan: for (let k = 0; k < store.chunkCount; k++) {
+        const vector = store.chunk(this.#argsMaterialized ? a : column, k);
+        const data = vector.data;
+        if (data.layout !== "decimal") throw new TypeError("Expected NUMERIC values");
+        const bits = vector.validity;
+        for (let i = 0; i < vector.length; i++) {
+          if (bits !== null && ((bits[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
+          const own = scaleAt(data, i);
+          scale ??= own;
+          const magnitude = Math.abs(smallCoefficient(data, i));
+          if (own !== scale || specialAt(data, i) !== 0 || !(magnitude * n < SAFE_PREFIX)) {
+            scale = null;
+            break scan;
+          }
+          if (magnitude > max) max = magnitude;
+        }
+        if (this.slice.due()) yield;
+      }
+      this.#scales[a] = scale;
+    }
+  }
+
+  /** The one scale of a NUMERIC argument whose coefficients are read as integers, else null. */
+  #scaleOf(column: number | null): number | null {
+    const scale = column === null ? null : this.#scales[this.#argColumns.indexOf(column)];
+    return scale === undefined || scale === -1 ? null : scale;
+  }
+
   #extract(scratch: Scratch, n: number): NumberArg[] {
     const store = this.#argsMaterialized ? this.#args : this.#held;
     return this.#argColumns.map((origCol, a) => {
@@ -2320,6 +2371,10 @@ class Evaluator implements Operator {
                 if (big !== null) big[base + i] = v;
               }
               break;
+            case "decimal":
+              // Only count reads a NUMERIC without one scale here: validity.
+              values[base + i] = (this.#scales[a] ?? -1) >= 0 ? smallCoefficient(data, i) : 0;
+              break;
             default:
               // Only count reads other types (check() keeps sums and extremes numeric): validity.
               values[base + i] = 0;
@@ -2356,9 +2411,10 @@ class Evaluator implements Operator {
     return { values, valid, big: null };
   }
 
-  #integerAverage(call: WindowFunctionSpec): boolean {
+  /** Whether the call's argument is read as integers, which a NUMERIC's coefficients may be. */
+  #exact(call: WindowFunctionSpec): boolean {
     const type = call.arg === null ? undefined : this.spec.types[call.arg];
-    return call.fn === "avg" && type !== undefined && integral(type);
+    return type !== undefined && (integral(type) || this.#scaleOf(call.arg) !== null);
   }
 
   *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<boolean> {
@@ -2392,7 +2448,7 @@ class Evaluator implements Operator {
         errors: errorFlags.subarray(0, n),
         allValid: false,
         // Only value functions gather by `targets`; an integer AVG keeps its divisors there.
-        ...(this.#integerAverage(call)
+        ...(call.fn === "avg" && this.#exact(call)
           ? { counts: (scratch.targets[f] ?? new Int32Array(0)).subarray(0, n) }
           : {}),
       };
@@ -2428,7 +2484,11 @@ class Evaluator implements Operator {
       }
       const arg = call.arg === null ? null : this.#argOf(args, call.arg);
       const type = call.arg === null ? null : spec.types[call.arg];
-      if (call.arg !== null && isDecimalWindow(call.fn, type?.kind)) {
+      if (
+        call.arg !== null &&
+        isDecimalWindow(call.fn, type?.kind) &&
+        this.#scaleOf(call.arg) === null
+      ) {
         out.errors?.fill(0);
         scratch.hasErrors = true;
         const initial = 8 * n + 32 * Math.min(n, BATCH_ROWS);
@@ -2487,7 +2547,7 @@ class Evaluator implements Operator {
         }
         continue;
       }
-      const exact = type !== null && type !== undefined && integral(type);
+      const exact = this.#exact(call);
       const mayOverflow = !exact && (call.fn === "sum" || isFloat8Final(call.fn));
       if (mayOverflow) {
         out.errors?.fill(0);
@@ -2854,7 +2914,8 @@ class Evaluator implements Operator {
       at,
       count,
       scratch.resultAllValid[f] === true,
-      this.#integerAverage(call) ? (scratch.targets[f] ?? null) : null,
+      call.fn === "avg" && this.#exact(call) ? (scratch.targets[f] ?? null) : null,
+      this.#scaleOf(call.arg) ?? 0,
     );
   }
 
@@ -2869,6 +2930,8 @@ class Evaluator implements Operator {
     count: number,
     knownAllValid = false,
     divisors: Int32Array | Float64Array | null = null,
+    /** The scale of a NUMERIC result, whose coefficient or sum `values` holds. */
+    scale = 0,
   ): FlatVector {
     let validity: Uint32Array | null;
     if (knownAllValid) {
@@ -2935,6 +2998,19 @@ class Evaluator implements Operator {
         };
       }
       case "decimal": {
+        if (divisors !== null && scale > 0)
+          return decimalAverages(
+            type,
+            values,
+            scale,
+            divisors,
+            valid,
+            validity,
+            at,
+            count,
+            output.limbs.subarray(0, 4 * count),
+            new Uint16Array(output.f32.buffer, 0, count),
+          );
         if (divisors !== null) {
           return integerAverages(
             type,
@@ -2949,7 +3025,7 @@ class Evaluator implements Operator {
             new Uint16Array(output.f32.buffer, 0, count),
           );
         }
-        // An exact sum (scale 0): doubles while safe, else int64, else 128-bit limbs.
+        // An exact sum or extreme: doubles while safe, else int64, else 128-bit limbs.
         let wide = false;
         let beyond64 = false;
         if (big !== null)
@@ -2981,7 +3057,7 @@ class Evaluator implements Operator {
           type,
           length: count,
           validity,
-          data: { layout: "decimal", scale: 0, scales: null, coefficients, specials: null },
+          data: { layout: "decimal", scale, scales: null, coefficients, specials: null },
         };
       }
       default:

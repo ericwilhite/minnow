@@ -2773,6 +2773,14 @@ shipped-engine or stored-format change.
   array inputs must be non-NULL, nonempty and identically shaped. Empty input returns NULL.
   Grouped calls (these and the JSON ones) with the same ORDER BY take their order from the sort by
   group (`sharedOrder`, json.ts); a call with another order, or DISTINCT, sorts each group itself.
+  `GroupSort` (`group-sort.ts`) does that for every aggregate with an order or DISTINCT: one charged
+  store of at most 1,024 rows and 256 KiB, used again for each group, which keeps no repeat of a
+  DISTINCT value and is sorted in place of an external sort. A group that outgrows it, or whose
+  memory is refused, goes on in the external sort.
+  Where every aggregate is DISTINCT over the same arguments, `groupDistinctArguments`
+  (`lower/distinct-aggregates.ts`) first groups by the keys and those arguments, so repeats go in
+  a hash table and SUM, AVG and COUNT need no DISTINCT. It needs types whose equal values are
+  alike (not floats, nor NUMERIC without a scale), and no FILTER or grouping sets.
   Consecutive rows of a group append to one buffer that lives as long as the operator
   (`json-stream.ts`); its spill log opens only when a value outgrows the buffer. `jsonb_object_agg`
   holds a group's members in memory (`json-members.ts`, 1,024 members and 24 KiB of keys) and sorts
@@ -2784,7 +2792,23 @@ shipped-engine or stored-format change.
   until transition errors (including NULL array inputs) have been considered. Row-local
   data and value-size errors preserve the cursor's complete earlier rows, including under
   pressure and through grouped aggregate delivery.
-- Text `||` is strict. Array `||` supports concatenation and typed element append/prepend,
+- Regular expressions (`kernels/regex.ts`): a parsed pattern's NFA defines its matches and groups
+  (PostgreSQL's leftmost-longest match and `cdissect`). After eight values, `regex-dfa.ts` answers
+  from the bytes of a value: each step from a set of NFA places over a class of characters is
+  computed once and then read from a table, and a step reads the character ahead, so assertions see
+  both sides. A pattern's tables hold at most 256 KiB, charged to the expression's arena. When they are full
+  or refused, or one value takes more than 16 steps a byte, the NFA answers instead.
+- Text `||` is strict. A whole `a || b || c` tree is one call, whatever its nesting, and an operand
+  cast to TEXT is read as the value itself. `text-parts.ts` prints a batch of joined values (`||`,
+  casts to TEXT, `concat`, `concat_ws` with a constant separator, `format` with plain `%s`) from
+  column bytes to result bytes, with one writer a column and constants encoded once; `digits.ts`
+  writes dates and timestamps of years 1 to 9999. As for JSON, what a writer declines goes to the
+  resumable kernel, which stays the definition of the text. TO_CHAR (`to-char.ts`) parses its
+  template once, into one step per field (`datetime-template.ts`) or PostgreSQL's walk of digits
+  and pattern (`number-template.ts`), and writes a batch the same way. `text-bytes.ts` does so for
+  `split_part`, `replace`, trims, pads, case, `translate`, `reverse`, `repeat` and `md5` when every
+  argument but the first is constant; the case of a row with a non-ASCII letter is computed for
+  that row alone. Array `||` supports concatenation and typed element append/prepend,
   including PostgreSQL's non-strict NULL-array behavior. These kernels copy native array
   headers, bitmaps and payload views without a growing decoded element list. Expanding
   projection output uses the existing resumable complete-row phase; copying and NULL-bitmap
@@ -3084,8 +3108,13 @@ shipped-engine or stored-format change.
   complete input. NULL values are ignored, NaN sorts after infinity (before it for DESC), and
   continuous interpolation uses PostgreSQL's `lo + weight * (hi - lo)` operation order.
   Introselect has a paced heapsort fallback for adversarial pivots. Unknown domains, computed
-  sources, other numeric types, mode, or a resident minimum that cannot fit keep the external
-  recipe; no partly applied push is retried. `groupedPercentiles:false` retains that recipe for
+  sources, types that are not `int4`, `date`, `float8` or a `NUMERIC` of at most 15 digits, mode,
+  or a resident minimum that cannot fit keep the external
+  recipe; no partly applied push is retried. That recipe orders a percentile's group with
+  `GroupSort` (a `NUMERIC` of at most 15 digits as the number its coefficient is), and MODE sorts
+  nothing: `ValueCounts` (`agg/value-counts.ts`) counts each different value in a charged hash
+  table of at most 131,072 values and 8 MiB. A value it has no room or no cheap hash for ends the
+  counting, and every value goes on to the external sort as often as it was counted. `groupedPercentiles:false` retains that recipe for
   diagnostics. The quiet driver includes a decoded, dictionary-keyed percentile component
   alongside the whole `win_median_pct` frames and materialized-row boundaries. Acceptance
   requires paired gains in both that isolated component and the whole frames, with no accepted
@@ -3497,6 +3526,14 @@ the target dataset and the separate 1M-row component runs.
 - A few combinations cannot stream: a column-valued lag, lead, ntile or nth_value amount;
   nth_value past 4,096; and float sums or non-NUMERIC MIN/MAX over a moving frame that ends at UNBOUNDED
   FOLLOWING. Such a partition must fit the grant.
+- A NUMERIC argument whose values in the partition share one scale, with no NaN or infinity, and
+  whose largest coefficient times the row count stays below 2^52, is read as integers: sums are
+  prefix sums, and AVG divides them in 32-bit words with PostgreSQL's scale (`decimalAverages`).
+  Any other NUMERIC partition is computed value by value (`DecimalFrame`), as are MIN and MAX of
+  NUMERIC under EXCLUDE.
+- Resident MIN and MAX over a sliding frame without EXCLUDE keep a queue of candidates in the
+  partition's prefix array, so a row is read once however long the frame is. Of 0 and -0, which
+  compare equal, the result is the last in the frame on every path, as in PostgreSQL.
 - Partition and peer boundaries are found a batch at a time, column by column. Integer sums
   and counts use prefix arrays reused across partitions; float frames follow the transition
   rules above.
@@ -4206,6 +4243,19 @@ not require a home cache directory.
   with GROUP BY / HAVING inside them (INVENTORY.md "Still needed" 4). Typed preparation
   supports multiple FULL joins, FULL joins under windows, and NATURAL FULL JOIN; the shipped
   executor retains its separate sole-FULL-join rewrite and NATURAL FULL refusal.
+- Repeated subplans (`shared-rows.ts`, last): a CTE, view or subquery is lowered once per use. Where
+  uses need the same aggregation, DISTINCT or window (one with an order or partitions), each keeps
+  its own operator with a `shared` mark, and `PhysicalPlan.sharedPlans` has one plan that computes
+  the rows of all. Aggregations over the same input and groups share even if each use reads other aggregates: the plan computes
+  every one. Not shared: a use that a pushed filter narrowed, volatile functions, slots an `apply`
+  or a join binds, aggregates whose values grow (STRING_AGG, ARRAY_AGG, JSON), and plans that read
+  fewer than 1,000 rows. So a CTE with a volatile function still runs once per use, where
+  PostgreSQL runs it once.
+  At execution (`exec/shared-rows.ts`) the first operator to run computes the plan and the rows are
+  kept for all, in at most a sixteenth of the cap for one statement. A window over a whole table
+  that statistics say takes more (`leastBytes`) is not tried. Keeping is optional: it never
+  waits for memory, the rows go when anyone needs the room and nobody reads them, and an error in
+  the plan ends it. Then every operator runs its own copy, which raises that error if it gets there.
 - Page first (`page-first.ts`, after the planner rewrites, before common subexpressions): a page of
   parents with values from correlated subqueries costs what the page costs.
   1. LIMIT / OFFSET, and an ORDER BY … LIMIT whose keys read the outer side only, move below

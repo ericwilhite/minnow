@@ -5,11 +5,11 @@ import type { PhysicalType } from "../../types.js";
 import { BATCH_ROWS, type Batch, type Vector } from "../../vector/vector.js";
 import { ColumnStore } from "../column-store.js";
 import { isValidSlot } from "../kernels/vectors.js";
-import type { Operator } from "../pipeline.js";
 import { runSliced } from "../slices.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
-import { SortOperator, sortMinimumBytes } from "../sort.js";
+import { sortMinimumBytes } from "../sort.js";
+import { GroupSort } from "./group-sort.js";
 import type { JsonGroupKeys } from "./json-group-keys.js";
 import { accumulatorFor, type Accumulator } from "./states.js";
 import {
@@ -62,8 +62,7 @@ export class JsonOrdinaryTransition implements JsonTransition {
   /** The last value of the previous sorted batch. */
   readonly #previous: ColumnStore | null = null;
   readonly #semantic: JsonGroupKeys | null = null;
-  #sort: SortOperator | null;
-  #pending: Promise<void> | null = null;
+  readonly #sort: GroupSort | null;
   #state: Accumulator;
   #output: Vector | null = null;
   #outputBytes = 0;
@@ -86,25 +85,16 @@ export class JsonOrdinaryTransition implements JsonTransition {
       if (type.kind === "json" || type.kind === "array")
         this.#semantic = host.groupKeys([type], [KEY]);
     }
-    this.#sort = this.#makeSort();
+    this.#sort =
+      this.#types &&
+      this.#grant &&
+      new GroupSort(
+        { types: this.#types, keys: ORDER, distinct: [KEY] },
+        host,
+        this.#grant,
+        (batch) => this.#distinct(batch),
+      );
     this.#state = this.#create();
-  }
-  #makeSort(): SortOperator | null {
-    if (!this.#types || !this.#grant) return null;
-    const sink: Operator = {
-      push: (batch) => {
-        this.#pending = this.#distinct(batch);
-        return "blocked";
-      },
-      ready: () => this.#pending ?? Promise.resolve(),
-      finish: () => undefined,
-      abort: () => undefined,
-    };
-    return new SortOperator(
-      { types: this.#types, keys: ORDER, limit: null, offset: 0, withTies: false },
-      this.host.sortContext(this.#grant),
-      sink,
-    );
   }
   #create(): Accumulator {
     const state = accumulatorFor(
@@ -134,13 +124,8 @@ export class JsonOrdinaryTransition implements JsonTransition {
     }
     if (!n) return undefined;
     if (!this.#sort || !value) return this.#update(value, n);
-    return this.#sort.push({
-      length: batch.length,
-      columns: [value, ordinal],
-      selection: { rows: this.#ids, count: n },
-    }) === "blocked"
-      ? this.#sort.ready()
-      : undefined;
+    const input = { length: batch.length, columns: [value, ordinal], selection: null };
+    return this.#sort.push(input, this.#ids, n);
   }
   /** Equal values are neighbours, so a row is new when it differs from the row before it. */
   async #distinct(batch: Batch): Promise<void> {
@@ -195,10 +180,8 @@ export class JsonOrdinaryTransition implements JsonTransition {
       ? this.#prepared(taken)
       : (this.#output = this.#state.emit(0, 1));
   }
-  async #sorted(sort: SortOperator): Promise<Vector> {
+  async #sorted(sort: GroupSort): Promise<Vector> {
     await sort.finish();
-    await sort.closed;
-    if (this.#grant) this.host.resetSort(this.#grant);
     this.#outputBytes = this.#state.outputBytes(0, 1);
     return this.#prepared(this.#take(this.#outputBytes));
   }
@@ -216,10 +199,8 @@ export class JsonOrdinaryTransition implements JsonTransition {
   }
   restart(): undefined {
     this.#reset();
-    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
+    this.#sort?.restart();
     this.#previous?.reset(true);
-    this.#pending = null;
-    this.#sort = this.#makeSort();
     this.#state = this.#create();
     return undefined;
   }
@@ -229,8 +210,7 @@ export class JsonOrdinaryTransition implements JsonTransition {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const settled = await Promise.allSettled([this.#pending, this.#sort?.closed]);
-    this.host.spilled(this.#sort?.profile.spilledBytes ?? 0);
+    const settled = await Promise.allSettled([this.#sort?.close()]);
     this.#reset();
     this.#previous?.close();
     this.host.pool.free(6 * BATCH_ROWS);

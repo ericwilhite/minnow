@@ -11,7 +11,7 @@ import {
   validateJsonSync,
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
-import { IS_NULL, jsonRowWriter, NO_ROOM } from "./json-parts.js";
+import { IS_NULL, jsonRowWriter, NO_ROOM, type JsonRowWriter } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import { fillVarlenOffsetGap } from "./text.js";
 import {
@@ -53,6 +53,12 @@ export type ByteRowWriter = (
   output: JsonOutput,
   memory: JsonMemory,
 ) => SlicedJob<boolean>;
+/** The one-pass writer of a `ByteRowWriter`'s rows, or null when only that has one. */
+export type ByteBatchWriter = (
+  vectors: readonly Vector[],
+  rows: Uint16Array,
+  count: number,
+) => JsonRowWriter | null;
 export interface JsonHost {
   readonly slice: Slice;
   memory(node: JsonNode): JsonMemory;
@@ -105,6 +111,7 @@ export class JsonNode implements Compiled {
     readonly host: JsonHost,
     arena: OutputArena,
     readonly rowWriter?: ByteRowWriter,
+    readonly batchWriter?: ByteBatchWriter,
   ) {
     // Charge kernel wrappers, frame metadata and bounded cursor temporaries before allocation.
     const rawCapacity =
@@ -613,7 +620,7 @@ export class JsonNode implements Compiled {
     return this.#memory.tryTake?.(bytes) === true;
   }
   /**
-   * The whole batch in one pass, by the column writers of `json-parts.ts`: false when there is
+   * The whole batch in one pass, by the column writers of `json-parts.ts` and `text-parts.ts`: false when there is
    * none for these arguments, or no room for a buffer that holds more than the exact result (the
    * caller then measures it first). A row the writers decline goes through `#row`.
    */
@@ -624,7 +631,7 @@ export class JsonNode implements Compiled {
     count: number,
   ): SlicedJob<boolean> {
     const writer = this.rowWriter
-      ? null
+      ? (this.batchWriter?.(vectors, indexes, count) ?? null)
       : jsonRowWriter(this.fn, this.type, vectors, indexes, count);
     if (writer === null || writer.bound > MAX_OUTPUT || !this.#tryTake(writer.bound)) return false;
     this.#bytes = writer.bound;
@@ -747,6 +754,7 @@ export function compileJson(
   args: readonly Compiled[],
   arena: OutputArena,
   rowWriter?: ByteRowWriter,
+  batchWriter?: ByteBatchWriter,
 ): Compiled {
   if (CONSTRUCTORS.has(fn) && args.some((arg) => !JSON_VALUE_KINDS.has(arg.type.kind)))
     throw new UnsupportedPlanError("JSON construction value type", { construct: "function" });
@@ -755,7 +763,7 @@ export function compileJson(
     throw new UnsupportedPlanError("variable expression outside a resumable projection/filter", {
       construct: "function",
     });
-  return new JsonNode(type, fn, args, host, arena, rowWriter);
+  return new JsonNode(type, fn, args, host, arena, rowWriter, batchWriter);
 }
 
 function valueBytes(vector: Vector, row: number): Uint8Array {

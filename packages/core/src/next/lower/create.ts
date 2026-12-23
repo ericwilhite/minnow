@@ -51,6 +51,7 @@ import {
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
 import { markNearestRows } from "./nearest-rows.js";
+import { shareRepeatedRows } from "./shared-rows.js";
 import type { OuterResolver } from "./from.js";
 import { expressionObjects } from "./expression-objects.js";
 import type {
@@ -202,8 +203,12 @@ function physicalPlan(
     slot: entry.slot,
     plan: optimized(entry.plan, false),
   }));
+  // Slots with one value for the whole statement: placeholders, the clock and init plans.
+  const constantSlots = new Set(initSlots);
+  for (let slot = 0; slot < plan.placeholders; slot++) constantSlots.add(slot);
+  if (plan.builder.clockSlot !== null) constantSlots.add(plan.builder.clockSlot);
   return {
-    root: optimizedRoot,
+    ...shareRepeatedRows(optimizedRoot, optimizedInitPlans, constantSlots, plan.builder),
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
       ? {
@@ -217,7 +222,6 @@ function physicalPlan(
     parameters: [...plan.state.parameters.settled(), ...plan.builder.slots],
     placeholderCount: plan.placeholders,
     clockSlot: plan.builder.clockSlot,
-    initPlans: optimizedInitPlans,
     catalogVersion: catalog.version,
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,

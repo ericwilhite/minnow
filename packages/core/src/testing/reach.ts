@@ -6152,6 +6152,7 @@ export const JSON_PART_REACH = [
   "special float",
   "single float",
   "small numeric",
+  "small numeric in a wide column",
   "numeric declined",
   "special numeric",
   "wide integer",
@@ -6202,6 +6203,177 @@ export const JSON_BATCH_REACH = [
   "row error",
   "spooled plan",
   "every slice due",
+] as const;
+
+/**
+ * Values joined into text (next/testing/joined-text-pglite.test.ts): the operators and functions,
+ * the kinds of their operands, and where the text is used.
+ */
+export const JOINED_TEXT_REACH = [
+  "several operators",
+  "nested on the right",
+  "cast operand",
+  "computed operand",
+  "constant operand",
+  "NULL constant",
+  "cast",
+  "concat",
+  "concat_ws",
+  "separator from a column",
+  "format",
+  "format with other fields",
+  "length",
+  "coefficient past a double",
+  "year outside 1 to 9999",
+  "selected",
+  "filter",
+  "group",
+  "order",
+  "stored rows",
+  "recent rows",
+  "row error",
+  "spooled plan",
+  "every slice due",
+] as const;
+
+/** TO_CHAR (next/testing/to-char-pglite.test.ts): what a template holds and the values it takes. */
+export const TO_CHAR_REACH = [
+  "field without padding",
+  "ordinal suffix",
+  "quoted text",
+  "week or day of the year",
+  "number",
+  "number without padding",
+  "anchored sign",
+  "MI",
+  "comma",
+  "zero before the point",
+  "float",
+  "template from a column",
+  "template refused",
+  "grouping key",
+  "spooled plan",
+] as const;
+
+/** Text functions (next/testing/text-functions-pglite.test.ts): arguments and the text they take. */
+export const TEXT_FUNCTION_REACH = [
+  "case past ASCII",
+  "argument from a column",
+  "NULL argument",
+  "empty argument",
+  "negative argument",
+  "argument past ASCII",
+  "few distinct values",
+  "long values",
+  "field from the end",
+  "digest",
+  "call refused",
+  "grouping key",
+  "some rows of a batch",
+  "spooled plan",
+] as const;
+
+/** Regular expressions against PostgreSQL (next/testing/regex-pglite.test.ts). */
+export const REGEX_REACH = [
+  "match",
+  "substring",
+  "replace",
+  "every match replaced",
+  "group in the replacement",
+  "groups",
+  "anchored",
+  "word boundary",
+  "pattern past ASCII",
+  "pattern from a column",
+  "grouping key",
+  "spooled plan",
+] as const;
+
+/** Regular expressions over bytes against the NFA (next/exec/kernels/regex-bytes.test.ts). */
+export const REGEX_BYTES_REACH = [
+  "no match",
+  "later match",
+  "empty match",
+  "groups",
+  "group not matched",
+  "word boundary",
+  "newline-sensitive",
+  "match past ASCII",
+] as const;
+
+/** DISTINCT and ORDER BY aggregates in groups (next/testing/distinct-groups-pglite.test.ts). */
+export const DISTINCT_GROUPS_REACH = [
+  "sum of a set",
+  "joined",
+  "array",
+  "JSON array",
+  "ordered set",
+  "ordered values",
+  "several over one argument",
+  "set of pairs",
+  "a set before a set of pairs",
+  "beside a plain aggregate",
+  "FILTER",
+  "one group",
+  "group sorted on disk or in runs",
+  "spooled plan",
+] as const;
+
+export const ORDERED_SET_GROUPS_REACH = [
+  "mode",
+  "a value at a rank",
+  "between two values",
+  "NUMERIC expression",
+  "more digits than a number holds",
+  "interval",
+  "descending",
+  "NULL fraction",
+  "fraction refused",
+  "one group",
+  "counted",
+  "counting ended",
+  "group sorted on disk or in runs",
+  "spooled plan",
+] as const;
+
+export const VALUE_COUNTS_REACH = [
+  "small group",
+  "used again",
+  "table freed after a long group",
+  "ended in a batch",
+  "values left in the batch",
+] as const;
+
+export const WINDOW_NUMERIC_REACH = [
+  "as integers",
+  "value by value",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "sum past a safe integer",
+  "running frame",
+  "ROWS",
+  "GROUPS",
+  "RANGE",
+  "rows excluded",
+  "long frame",
+  "empty frame",
+  "partitions",
+  "stops and resumes",
+  "zeros as extremes",
+  "zeros as extremes, running",
+] as const;
+
+export const DECIMAL_AVERAGES_REACH = [
+  "zero",
+  "negative",
+  "negative with a zero word",
+  "one number",
+  "above 53 bits",
+  "above 64 bits",
+  "more than 16 places",
+  "exact half",
 ] as const;
 
 export const JSON_GROUP_REACH = [
@@ -16854,3 +17026,31 @@ export const IN_LIST_REACH = ["short", "long"].flatMap((length) =>
     ...["NULL listed", "NOT IN", "some rows"],
   ].map((state) => `${length}: ${state}`),
 );
+
+/**
+ * Subqueries a statement names several times (next/testing/shared-rows-pglite.test.ts): how they
+ * are written, what their uses do, which rows were kept for all uses, and how the keeping ended.
+ */
+export const SHARED_ROWS_REACH = [
+  "a CTE",
+  "a view",
+  "subqueries",
+  "scalar subqueries",
+  "compared with its own average",
+  "joined with itself",
+  "set operation",
+  "one use narrowed",
+  "a use per row",
+  "stops early",
+  "a CTE over the CTE",
+  "correlated",
+  "groups kept",
+  "grouping sets kept",
+  "distinct rows kept",
+  "windows kept",
+  "growing values",
+  "an error",
+  "refused part way",
+  "given back between uses",
+  "stops and resumes",
+] as const;

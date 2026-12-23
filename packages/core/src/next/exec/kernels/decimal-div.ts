@@ -277,6 +277,145 @@ export function integerAverages(
   };
 }
 
+const POWERS = Array.from({ length: 7 }, (_, i) => 10 ** i);
+const LIMB = 0x1_0000_0000;
+
+/** A natural number below 2^128 as 32-bit words, low first, each in a number. */
+const words = new Float64Array(4);
+function splitWords(value: number): void {
+  const high = Math.floor(value / LIMB);
+  words[0] = value - high * LIMB;
+  words[1] = high;
+  words[2] = 0;
+  words[3] = 0;
+}
+/** Times `factor`, at most 10^6, plus `add`, below it: every step stays a safe integer. */
+function extendWords(factor: number, add: number): void {
+  let carry = add;
+  for (let i = 0; i < 4; i++) {
+    const part = (words[i] ?? 0) * factor + carry;
+    carry = Math.floor(part / LIMB);
+    words[i] = part - carry * LIMB;
+  }
+}
+/** Two's complement: the words above the lowest that is not zero are only inverted. */
+function negateWords(): void {
+  let carry = 1;
+  for (let i = 0; i < 4; i++) {
+    const part = LIMB - 1 - (words[i] ?? 0) + carry;
+    carry = part >= LIMB ? 1 : 0;
+    words[i] = part - carry * LIMB;
+  }
+}
+
+/** `divisionScale` of the mean of `count` values whose sum is `magnitude`·10^−scale. */
+function meanScale(magnitude: number, scale: number, count: number): number {
+  let weight = 0,
+    first = magnitude;
+  if (magnitude > 0) {
+    // PostgreSQL's digits start at the decimal point, so the last one may have fewer places.
+    const last = ((scale + 3) % 4) + 1;
+    weight = -Math.ceil(scale / 4);
+    if (scale > 0) {
+      const unit = 10 ** last;
+      if (magnitude < unit) first = magnitude * 10 ** (4 - last);
+      else {
+        first = Math.floor(magnitude / unit);
+        weight++;
+      }
+    }
+    while (first >= 10000) {
+      first = Math.floor(first / 10000);
+      weight++;
+    }
+  }
+  const divisor = integerLeading(count);
+  const qweight = weight - Math.floor(divisor / 10000) - (first <= divisor % 10000 ? 1 : 0);
+  return Math.min(
+    Math.max(NUMERIC_MIN_SIG_DIGITS - 4 * qweight, scale, 0),
+    NUMERIC_MAX_DISPLAY_SCALE,
+  );
+}
+
+/**
+ * NUMERIC AVG for rows [from, from + rows), as `numericDivide` gives it: row k's mean is the safe
+ * integer `sums[from + k]`·10^−scale over its count, below 2^31. The quotient is found by long
+ * division, six digits at a time, in numbers: a mean has 16 digits or more, too many for one
+ * number, and a bigint for each step of each row costs far more than the division. It has at most
+ * 28 digits, so 128 bits hold it. The other arguments are those of `integerAverages`.
+ */
+export function decimalAverages(
+  type: PhysicalType,
+  sums: Float64Array,
+  scale: number,
+  counts: Int32Array | Float64Array,
+  valid: Uint8Array,
+  validity: Uint32Array | null,
+  from: number,
+  rows: number,
+  limbs = new Uint32Array(4 * rows),
+  scales = new Uint16Array(rows),
+): FlatVector {
+  for (let k = 0; k < rows; k++) {
+    const row = from + k,
+      at = 4 * k;
+    if (valid[row] !== 1) {
+      scales[k] = 0;
+      limbs.fill(0, at, at + 4);
+      continue;
+    }
+    const sum = sums[row] ?? 0,
+      count = counts[row] ?? 1,
+      magnitude = Math.abs(sum),
+      digits = meanScale(magnitude, scale, count);
+    let rest = magnitude % count,
+      head = (magnitude - rest) / count,
+      split = false,
+      left = digits - scale,
+      rounded = false;
+    while (!rounded) {
+      let factor = 1,
+        add = 0;
+      if (left > 0) {
+        const places = Math.min(left, 6);
+        left -= places;
+        factor = POWERS[places] ?? 1;
+        const expanded = rest * factor;
+        rest = expanded % count;
+        add = (expanded - rest) / count;
+      } else {
+        // Half away from zero.
+        rounded = true;
+        if (2 * rest >= count) add = 1;
+      }
+      const next = head * factor + add;
+      if (!split && Number.isSafeInteger(next)) head = next;
+      else {
+        if (!split) splitWords(head);
+        split = true;
+        extendWords(factor, add);
+      }
+    }
+    if (!split) splitWords(head);
+    if (sum < 0) negateWords();
+    limbs.set(words, at);
+    scales[k] = digits;
+  }
+  return {
+    form: "flat",
+    type,
+    length: rows,
+    validity,
+    data: {
+      layout: "decimal",
+      scale: null,
+      scales,
+      coefficients: { repr: "int128", limbs },
+      specials: null,
+    },
+  };
+}
+
 /**
  * NUMERIC variance or deviation as PostgreSQL's numeric_stddev_internal computes it: with
  * S = N·sum(x²) − sum(x)², S / (N·N) for the population form and S / (N·(N − 1)) for the sample
