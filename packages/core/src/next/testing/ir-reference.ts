@@ -16,7 +16,14 @@
  * Tables are arrays of rows in catalog order; a locator is the row's index.
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { Rel, ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
+import type {
+  PhysicalPlan,
+  Rel,
+  ScalarExpr,
+  SortKey,
+  WindowCall,
+  WindowFrameBound,
+} from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import {
   INT16_MAX,
@@ -329,6 +336,8 @@ export interface Environment {
    * keeps its value, so a query whose rows never reach the read never runs it.
    */
   readonly initPlans?: ReadonlyMap<number, () => Value>;
+  /** CTEs by slot (ir.ts `ctePlans`): each runs when it is first read, and keeps its rows. */
+  readonly ctes?: ReadonlyMap<number, () => readonly Row[]>;
   /** Join key slots in scope (`JoinRel.keySlots`): the distinct non-NULL build keys. */
   readonly keySets?: ReadonlyMap<number, readonly Value[]>;
 }
@@ -338,13 +347,21 @@ function keySetOf(expr: ScalarExpr | undefined, env: Environment): readonly Valu
   return expr?.op === "param" ? env.keySets?.get(expr.slot) : undefined;
 }
 
-/** `env` with `plan`'s init plans evaluated lazily, once each, on the first read of their slot. */
+/** `env` with `plan`'s init plans and CTEs run lazily, once each, on the first read of their slot. */
 export function withInitPlans(
-  plan: { readonly initPlans: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }> },
+  plan: {
+    readonly initPlans: PhysicalPlan["initPlans"];
+    readonly ctePlans?: PhysicalPlan["ctePlans"];
+  },
   env: Environment,
 ): Environment {
   const thunks = new Map<number, () => Value>();
-  const lazy: Environment = { ...env, initPlans: thunks };
+  const ctes = new Map<number, () => readonly Row[]>();
+  const lazy: Environment = { ...env, initPlans: thunks, ctes };
+  for (const cte of plan.ctePlans ?? []) {
+    let rows: readonly Row[] | null = null;
+    ctes.set(cte.slot, () => (rows ??= run(cte.plan, lazy)));
+  }
   for (const init of plan.initPlans) {
     let done = false;
     let value: Value = null;
@@ -793,6 +810,11 @@ export function run(rel: Rel, env: Environment): Row[] {
       return recursiveRows(rel, env);
     case "workTableScan":
       return (env.workTables?.get(rel.workTable) ?? []).map((row) => [...row]);
+    case "cteScan": {
+      const rows = env.ctes?.get(rel.slot);
+      if (rows === undefined) throw new ReferenceUnsupportedError("a CTE without a plan");
+      return rows().map((row) => [...row]);
+    }
     case "indexRange":
       return indexRangeRows(rel, env);
     case "input":

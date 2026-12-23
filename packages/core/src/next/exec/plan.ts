@@ -227,6 +227,7 @@ import {
   keySlotBytes,
   type KeySlotSource,
 } from "./key-slots.js";
+import { runCtePlan } from "./cte-rows.js";
 import { rowsBudget, runSharedPlan } from "./shared-rows.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
@@ -1489,6 +1490,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     ...compileInner(entry),
     leastBytes: entry.leastBytes,
   }));
+  const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -2631,6 +2633,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (recursion === undefined) throw new TypeError("work table outside its recursion");
           return recursion.scan(counted(runtime, rel, downstream));
         };
+      case "cteScan":
+        return (runtime, downstream, stops) =>
+          then(runtime.cteRows(rel.slot), (rows) =>
+            rows.read(
+              counted(runtime, rel, downstream),
+              () => stops.some((stop) => stop()),
+              runtime.signal,
+            ),
+          );
       case "series": {
         const input = types(rel.input),
           child = prepare(rel.input);
@@ -7286,6 +7297,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const program: Program =
     compiledInitPlans.length === 0 &&
     compiledSharedPlans.length === 0 &&
+    compiledCtePlans.length === 0 &&
     !planHasVolatile &&
     keySlots.size === 0
       ? runOuter
@@ -7297,7 +7309,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           for (const init of compiledInitPlans) {
             runtime.registerPendingInitPlan(
               init.slot,
-              () => runInitPlan(runtime, init.plan, init.program, init.slot, init.referencedSlots),
+              () => runInitPlan(runtime, init),
               init.originalRoot,
             );
           }
@@ -7306,6 +7318,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             for (const shared of compiledSharedPlans)
               runtime.registerSharedPlan(shared.slot, () => runSharedPlan(runtime, shared, budget));
           }
+          for (const cte of compiledCtePlans)
+            runtime.registerSharedPlan(cte.slot, () => runCtePlan(runtime, cte));
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
           }
@@ -7429,6 +7443,7 @@ function visitRel(
   const checkAll = (list: readonly ScalarExpr[] | null | undefined): boolean =>
     list?.some(onExpr) === true;
   if ("shared" in node) onSlot?.(node.shared.slot);
+  if (node.op === "cteScan") onSlot?.(node.slot);
   switch (node.op) {
     case "scan":
       return check(node.filter);
@@ -7732,6 +7747,8 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
       return { ...node, input: mapR(node.input) };
     case "setOp":
       return { ...node, inputs: node.inputs.map(mapR) };
+    case "cteScan":
+      return { ...node, slot: slotMap.get(node.slot) ?? node.slot };
     default:
       return node;
   }

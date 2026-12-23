@@ -1006,6 +1006,7 @@ export function eliminateCommonSubexpressions(
     case "input":
     case "values":
     case "workTableScan":
+    case "cteScan":
       return rel;
   }
 }

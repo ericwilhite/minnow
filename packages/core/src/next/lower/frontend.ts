@@ -1,5 +1,5 @@
 import { installWindowInputs } from "./window-inputs.js";
-import { mint, NUL } from "../../engine/minted-names.js";
+import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
 import { rememberRowField } from "../../engine/json-call-sources.js";
@@ -46,6 +46,7 @@ import {
   rememberDecorrelatedOrigin,
   renamedOrderTargetsOf,
   replaceDiscardedExists,
+  sharedCtesParsed,
   transparentProjectionSource,
 } from "../../engine/query.js";
 import {
@@ -55,7 +56,7 @@ import {
   qualifyCorrelatedReferences,
   validateRecordedJoinScopes,
 } from "../../engine/optimizer.js";
-import type { CompiledQuery, Expression } from "../../plan/model.js";
+import type { CompiledQuery, Expression, SharedCte } from "../../plan/model.js";
 
 /** The catalog facts the passes read, derived once per (catalog version) and cached. */
 export interface FrontEndCatalog {
@@ -94,6 +95,107 @@ function physicalToMergedJoinType(type: PhysicalType): MergedJoinType | undefine
 }
 
 const facts = new WeakMap<CatalogView, FrontEndCatalog>();
+
+/** What the passes ask of the CTEs a statement computes once (lower/shared-ctes.ts). */
+export interface StatementCtes {
+  /** Makes the columns of a CTE known, by its name. */
+  declare(cte: SharedCte): void;
+  columns(name: string): ReadonlyArray<{ name: string; type: PhysicalType }> | undefined;
+}
+
+/** `base`, and the entries `extra` finds for the names that `base` lacks. */
+class Extended<V> implements ReadonlyMap<string, V> {
+  constructor(
+    readonly base: ReadonlyMap<string, V>,
+    readonly extra: (name: string) => V | undefined,
+  ) {}
+  get size(): number {
+    // Passes skip work for a catalog that is empty.
+    return this.base.size + 1;
+  }
+  get(name: string): V | undefined {
+    return this.base.get(name) ?? this.extra(name);
+  }
+  has(name: string): boolean {
+    return this.get(name) !== undefined;
+  }
+  forEach(visit: (value: V, key: string, map: ReadonlyMap<string, V>) => void): void {
+    this.base.forEach((value, key) => {
+      visit(value, key, this);
+    });
+  }
+  entries() {
+    return this.base.entries();
+  }
+  keys() {
+    return this.base.keys();
+  }
+  values() {
+    return this.base.values();
+  }
+  [Symbol.iterator]() {
+    return this.base.entries();
+  }
+}
+
+/** The facts of the catalog and of the CTEs the statement computes once. */
+export function statementCatalog(
+  catalog: CatalogView,
+  ctes: StatementCtes | undefined,
+): FrontEndCatalog {
+  const front = frontEndCatalog(catalog);
+  if (ctes === undefined || !sharedCtesParsed()) return front;
+  return {
+    ...front,
+    columns: new Extended(front.columns, (name) =>
+      isMinted(name) ? ctes.columns(name)?.map((column) => column.name) : undefined,
+    ),
+    columnTypes: new Extended(front.columnTypes, (name) => {
+      const columns = isMinted(name) ? ctes.columns(name) : undefined;
+      return (
+        columns &&
+        new Map(
+          columns.flatMap((column) => {
+            const tag = physicalToMergedJoinType(column.type);
+            return tag === undefined ? [] : [[column.name, tag] as const];
+          }),
+        )
+      );
+    }),
+  };
+}
+
+/** Declares the CTEs that `root` refers to, in its expressions and in what they replaced too. */
+function declareCtes(root: CompiledQuery, ctes: StatementCtes | undefined): void {
+  if (ctes === undefined || !sharedCtesParsed()) return;
+  const seen = new Set<object>();
+  const visitExpression = (node: Expression): void => {
+    const origin = decorrelatedOriginOf(node);
+    if (origin !== undefined && !seen.has(origin)) {
+      seen.add(origin);
+      visitExpression(origin);
+    }
+    if (node.kind === "subquery" || node.kind === "exists") visitBlock(node.block);
+    else for (const child of childExpressions(node)) visitExpression(child);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    if (seen.has(block)) return;
+    seen.add(block);
+    for (const source of [block.base, ...block.joins])
+      if (source.cte !== undefined) ctes.declare(source.cte);
+    for (const { expression } of block.select) visitExpression(expression);
+    for (const condition of [...block.predicates, ...block.having, ...block.joins]) {
+      visitExpression(condition.left);
+      visitExpression(condition.right);
+    }
+    for (const join of block.joins) if (join.on !== undefined) visitExpression(join.on);
+    for (const group of block.groupBy) visitExpression(group);
+    for (const { expression } of block.orderBy) visitExpression(expression);
+    forEachNestedBlock(block, visitBlock);
+    for (const discarded of discardedExistsOf(block)) visitBlock(discarded);
+  };
+  visitBlock(root);
+}
 
 export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
   let cached = facts.get(catalog);
@@ -245,20 +347,30 @@ function markPreparedQuery(root: CompiledQuery): void {
 export function prepareQuery(
   parsed: CompiledQuery,
   catalog: CatalogView,
-  options?: { readonly nested?: boolean },
+  options?: PrepareOptions,
 ): CompiledQuery {
   return compileWithDeclaredTypes(() => prepareTypedQuery(parsed, catalog, options));
+}
+
+interface PrepareOptions {
+  readonly nested?: boolean;
+  readonly ctes?: StatementCtes | undefined;
 }
 
 /**
  * Prepares an unprepared nested subquery block (such as DML `VALUES`, `RETURNING`, or `MERGE`
  * action subqueries) without rejecting outer correlated references, then marks it prepared.
  */
-export function prepareNestedQuery(parsed: CompiledQuery, catalog: CatalogView): CompiledQuery {
+export function prepareNestedQuery(
+  parsed: CompiledQuery,
+  catalog: CatalogView,
+  ctes?: StatementCtes,
+): CompiledQuery {
   return compileWithDeclaredTypes(() => {
-    const front = frontEndCatalog(catalog);
+    declareCtes(parsed, ctes);
+    const front = statementCatalog(catalog, ctes);
     const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
-    const viewBody = createViewBodyResolver(catalog, front, columnsOf);
+    const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
     const prepared = prepareNestedBlock(parsed, front, columnsOf, viewBody);
     markPreparedQuery(prepared);
     return prepared;
@@ -459,10 +571,21 @@ function bindQuotedIdentifiers(
   for (const order of plan.orderBy) visit(order.expression, "prefer");
 }
 
+/** Whether `root` refers to a CTE computed once. */
+function holdsSharedCte(root: CompiledQuery): boolean {
+  let found = false;
+  declareCtes(root, {
+    declare: () => (found = true),
+    columns: () => undefined,
+  });
+  return found;
+}
+
 function createViewBodyResolver(
   catalog: CatalogView,
   front: FrontEndCatalog,
   columnsOf: (name: string) => readonly string[] | undefined,
+  ctes: StatementCtes | undefined,
 ): (name: string) => CompiledQuery | undefined {
   const bodies = new Map<string, CompiledQuery>();
   return (name: string): CompiledQuery | undefined => {
@@ -472,7 +595,9 @@ function createViewBodyResolver(
     if (body === undefined) {
       const projection = viewSources(catalog).views.get(name);
       const view = projection?.view ?? catalog.views.find((v) => v.name === name);
-      body = foldIdentifierCase(parseQuery(sql), front.columns);
+      const parsed = parseQuery(sql);
+      declareCtes(parsed, ctes);
+      body = foldIdentifierCase(parsed, front.columns);
       if (view) bindViewSources(body, view, catalog);
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
@@ -495,7 +620,8 @@ function createViewBodyResolver(
         });
         body = wrapper;
       }
-      bodies.set(name, body);
+      // Each use of a view computes the view's own volatile CTEs: parsed again, they are others.
+      if (!holdsSharedCte(body)) bodies.set(name, body);
     }
     return body;
   };
@@ -504,15 +630,17 @@ function createViewBodyResolver(
 function prepareTypedQuery(
   parsed: CompiledQuery,
   catalog: CatalogView,
-  options?: { readonly nested?: boolean },
+  options?: PrepareOptions,
 ): CompiledQuery {
-  const front = frontEndCatalog(catalog);
+  const ctes = options?.ctes;
+  declareCtes(parsed, ctes);
+  const front = statementCatalog(catalog, ctes);
   const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
   plan = expandRowReferences(plan, columnsOf);
-  const viewBody = createViewBodyResolver(catalog, front, columnsOf);
+  const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
   const lockBodies = new Map<string, CompiledQuery>();
   const lockViewBody = (name: string): CompiledQuery | undefined => {
     const body = viewBody(name);

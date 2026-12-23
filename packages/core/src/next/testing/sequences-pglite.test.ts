@@ -578,6 +578,26 @@ describe("1.0 sequences against PGlite 18.3", () => {
         "SELECT k FROM nums WHERE nextval('s') > 0 AND currval('s') % 2 = 0 ORDER BY k",
       );
       expect(filt2.rows).toEqual([[10], [30]]);
+
+      // Numbers taken in a plan of their own, that of a subquery or of a CTE: the frame waits for
+      // their reservation too. counter is at 9.
+      for (const [sql, rows] of [
+        ["SELECT (SELECT nextval('s'))", [[9n]]],
+        [
+          "WITH c AS (SELECT nextval('s') n FROM nums) SELECT a.n,b.n FROM c a JOIN c b ON a.n=b.n ORDER BY 1",
+          [
+            [10n, 10n],
+            [11n, 11n],
+            [12n, 12n],
+          ],
+        ],
+      ] as const) {
+        const inner = await runQuery(sql);
+        expect(inner.rows, sql).toEqual(rows);
+        expect(inner.observedLsn, sql).toBeLessThan(reservedLsn);
+        expect(Math.min(...inner.frameLsns), sql).toBe(reservedLsn);
+        expect(inner.summary.requiresLsn, sql).toBe(reservedLsn);
+      }
     } finally {
       await harness.close();
     }

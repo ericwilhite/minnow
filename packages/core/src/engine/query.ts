@@ -105,6 +105,7 @@ import type {
   SelectItem,
   SelectTail,
   SetOperator,
+  SharedCte,
   TableSource,
   WindowFrame,
   WindowFrameBound,
@@ -1209,6 +1210,20 @@ export function isNoFromSource(source: TableSource): boolean {
   return recordDeclaredTypes ? source.noFrom === true : source.table === DUAL_TABLE;
 }
 
+/** `SELECT * FROM source`. */
+function wholeSourceBlock(source: TableSource): CompiledQuery {
+  return {
+    sql: "(cte)",
+    base: source,
+    joins: [],
+    select: [{ expression: { kind: "wildcard" }, alias: "*" }],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+}
+
 /** The dual source's single row, shared by every resolution path. */
 export function dualTableRows(): DatabaseRow[] {
   return [{ [DUAL_TABLE]: 1 }];
@@ -1269,6 +1284,30 @@ export function compileWithDeclaredTypes<T>(compile: () => T): T {
     recordDeclaredTypes = outer;
     setNativeNames(outer);
   }
+}
+
+let volatileRelations: ReadonlySet<string> | undefined;
+
+/**
+ * Runs `compile` knowing the views whose queries call a volatile function: a CTE that reads one
+ * is volatile too, and is computed once (plan/model.ts `SharedCte`).
+ */
+export function compileWithVolatileRelations<T>(names: ReadonlySet<string>, compile: () => T): T {
+  const outer = volatileRelations;
+  volatileRelations = names;
+  try {
+    return compile();
+  } finally {
+    volatileRelations = outer;
+  }
+}
+
+/** Numbers the names of shared CTEs, for the life of the process. */
+let sharedCtes = 0;
+
+/** Whether any statement ever had a shared CTE; if not, no parsed statement holds one. */
+export function sharedCtesParsed(): boolean {
+  return sharedCtes > 0;
 }
 
 /**
@@ -4110,7 +4149,9 @@ function cloneTreeValue(
   const copy: Record<string, unknown> = {};
   memo.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneTreeValue((value as Record<string, unknown>)[key], memo, budget);
+    const child = (value as Record<string, unknown>)[key];
+    // Every copy of a reference to a shared CTE is a reference to that CTE.
+    copy[key] = key === "cte" ? child : cloneTreeValue(child, memo, budget);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
@@ -11250,6 +11291,10 @@ class Parser {
   readonly #cteRefCounts = new WeakMap<CompiledQuery, number>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
+  /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds (next/ only). */
+  readonly #sharedCtes = new WeakMap<CompiledQuery, SharedCte>();
+  /** Whether the CTE query being parsed called a volatile function so far. */
+  #volatileCte = false;
   /** Named windows of the block being parsed: `WINDOW w AS (...)`, referenced by `OVER w`. */
   #namedWindows = new Map<string, { start: number; end: number }>();
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
@@ -11305,7 +11350,8 @@ class Parser {
       // because the step refers to the working set by these names and not by the base's.
       const columns = this.#cteColumnList();
       this.#keyword("AS");
-      // [NOT] MATERIALIZED is PostgreSQL's planner hint; the block is planned the same way.
+      // [NOT] MATERIALIZED is PostgreSQL's planner hint; it changes no rows. PostgreSQL ignores
+      // NOT MATERIALIZED where it would: on a CTE that calls a volatile function.
       if (this.#isKeyword("NOT")) {
         this.#keyword("NOT");
         this.#keyword("MATERIALIZED");
@@ -11315,6 +11361,8 @@ class Parser {
       this.#expectPunctuation("(");
       const outerLocking = this.rowLocking;
       const outerCtes = this.rowLockingCtes;
+      const outerVolatile = this.#volatileCte;
+      this.#volatileCte = false;
       this.rowLocking = undefined;
       this.rowLockingCtes = [];
       if (recursive) {
@@ -11344,7 +11392,22 @@ class Parser {
         withRowLockCtes(body, this.rowLockingCtes);
         withRowLock(body, expandRowLockCteViews(body));
         declarations.push(body);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Parsing the query sets it.
+        if (this.#volatileCte && recordDeclaredTypes)
+          this.#sharedCtes.set(body, {
+            name: mint("shared cte", ++sharedCtes, name),
+            body:
+              recursiveBody === undefined || this.#ctes.has(name)
+                ? body
+                : wholeSourceBlock({
+                    table: mint("recursive source", this.nextDerivedSequence(), name),
+                    alias: name,
+                    recursive: recursiveBody,
+                  }),
+          });
       }
+      // The rows of a volatile CTE are the same for every reader, so its readers are not volatile.
+      this.#volatileCte = outerVolatile;
       this.rowLocking = outerLocking;
       this.rowLockingCtes = outerCtes;
       if (!this.#punctuation(",")) break;
@@ -14686,6 +14749,8 @@ class Parser {
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
       this.rowLocking = strongestRowLock([this.rowLocking, cte.rowLocking]);
+      const shared = this.#sharedCtes.get(cte);
+      if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
       const source = clonePlanTreeBudgeted(
         cte,
         this.#cteCloneBudget,
@@ -14709,6 +14774,8 @@ class Parser {
         recursive.base.rowLocking,
         recursive.step.rowLocking,
       ]);
+      const shared = this.#sharedCtes.get(recursive.base);
+      if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
       const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
@@ -14727,13 +14794,23 @@ class Parser {
       // kept on the source because the table's own column order is only known at execution.
       this.#expectPunctuation("(");
       const columnAliases = this.#columnAliases();
+      if (volatileRelations?.has(table) === true) this.#volatileCte = true;
       const aliasedSource: TableSource = { table, alias, columnAliases };
       if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
       return aliasedSource;
     }
+    if (volatileRelations?.has(table) === true) this.#volatileCte = true;
     const plainSource: TableSource = { table, alias };
     if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
     return plainSource;
+  }
+
+  /** A reference to a volatile CTE: like a table's, whose rows the statement computes once. */
+  #sharedCteSource(cte: SharedCte, name: string, parsedAlias: string | undefined): TableSource {
+    const source: TableSource = { table: cte.name, alias: parsedAlias ?? name, cte };
+    if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
+    if (parsedAlias !== undefined) markExplicitSourceAlias(source);
+    return source;
   }
 
   /** A column label written without AS: an identifier that no clause or operator can claim. */
@@ -16032,8 +16109,10 @@ class Parser {
       }
       if (!aggregateNames.has(name as AggregateName) && !scalarFunctionNames.has(name))
         throw new TypeError(`Unsupported function: ${identifier}`);
-      if (name === "NEXTVAL" || name === "CURRVAL") this.usesSequenceCalls = true;
-      if (volatileScalarFunctionNames.has(name)) this.usesVolatileFunctions = true;
+      if (name === "NEXTVAL" || name === "CURRVAL")
+        this.usesSequenceCalls = this.#volatileCte = true;
+      if (volatileScalarFunctionNames.has(name))
+        this.usesVolatileFunctions = this.#volatileCte = true;
       let distinct = false;
       if (this.#isKeyword("DISTINCT")) {
         if (!aggregateNames.has(name as AggregateName)) {

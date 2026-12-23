@@ -67,6 +67,7 @@ import {
 } from "./coerce.js";
 import { evalActiveScalarConst } from "./const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { outerRowsRefusal } from "./shared-ctes.js";
 import {
   asBool,
   lowerCondition,
@@ -447,8 +448,13 @@ export function lowerFrom(
       return derived(lowerRecursive(source.recursive, builder, lowerInner));
     if (source.windowed !== undefined)
       return derived(lowerWindowed(source.windowed, builder, lowerInner, options.outer));
+    if (source.cte !== undefined) {
+      if (builder.ctes === undefined) throw new PlanningError("unbound shared CTE", "XX000");
+      return derived(builder.ctes.scan(source.cte, options.outer));
+    }
     if (source.workTable) {
       const work = builder.workTables.get(source.table);
+      if (!work && builder.ctes?.lowering) throw outerRowsRefusal();
       if (!work) throw new PlanningError("unbound recursive work table", "XX000");
       return derived({
         rel: {
@@ -514,7 +520,7 @@ export function lowerFrom(
             return typedOf(entry, found);
           }),
       ),
-    base.derived === undefined && base.union === undefined,
+    base.derived === undefined && base.union === undefined && base.cte === undefined,
   );
   const makeScope = (subset: readonly Entry[]): Scope => {
     const subsetByQualifier = (qualifier: string) =>
@@ -706,7 +712,7 @@ export function lowerFrom(
     state.volatile = false;
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
     const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
@@ -1774,7 +1780,8 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
         source.derived !== undefined ||
         source.union !== undefined ||
         source.recursive !== undefined ||
-        source.windowed !== undefined,
+        source.windowed !== undefined ||
+        source.cte !== undefined,
     )
   );
 }

@@ -69,6 +69,7 @@ function collectRels(root: Rel, predicate: (rel: Rel) => boolean): Rel[] {
       case "values":
       case "series":
       case "workTableScan":
+      case "cteScan":
         return;
     }
   };

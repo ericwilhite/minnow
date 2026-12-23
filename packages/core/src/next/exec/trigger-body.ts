@@ -99,7 +99,9 @@ export function planCatalogCompatible(
     invalidated !== undefined &&
     invalidated.size > 0 &&
     !planUsesAnyIndex(plan.root, invalidated) &&
-    !plan.initPlans.some((init) => planUsesAnyIndex(init.plan, invalidated))
+    ![...plan.initPlans, ...(plan.ctePlans ?? [])].some((inner) =>
+      planUsesAnyIndex(inner.plan, invalidated),
+    )
   );
 }
 

@@ -24,6 +24,7 @@ import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
 import type { OuterResolver } from "./from.js";
+import type { SharedCtes } from "./shared-ctes.js";
 
 /** An output column of a lowered relation, with what result descriptors need. */
 export interface RelColumn {
@@ -95,6 +96,8 @@ export class PlanBuilder {
   readonly columnDependencies = new Map<number, Set<number>>();
   /** Declaration-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
+  /** The CTEs computed once for the statement, whichever builder lowers a reference. */
+  ctes: SharedCtes | undefined;
   depend(table: TableDef, columnId: number): void {
     let columns = this.columnDependencies.get(table.id);
     if (columns === undefined) this.columnDependencies.set(table.id, (columns = new Set()));

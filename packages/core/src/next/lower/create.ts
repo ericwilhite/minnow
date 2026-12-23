@@ -11,6 +11,7 @@ import type {
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import {
   compileWithDeclaredTypes,
+  compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
   type CompiledStatement,
@@ -48,6 +49,7 @@ import {
 import type { TableSource } from "../../plan/model.js";
 import { pushFilters } from "./filter-pushdown.js";
 import { markNearestRows } from "./nearest-rows.js";
+import { placeCtes, SharedCtes } from "./shared-ctes.js";
 import { shareRepeatedRows } from "./shared-rows.js";
 import type { OuterResolver } from "./from.js";
 import { expressionObjects } from "./expression-objects.js";
@@ -169,6 +171,7 @@ function planning(
     sequences: false,
   };
   builder = new PlanBuilder(context.catalog, state, context.statistics, context.costs);
+  builder.ctes = new SharedCtes(builder, lowerBlock);
   installSubqueries(builder);
   return { builder, state, placeholders };
 }
@@ -179,6 +182,10 @@ function physicalPlan(
   plan: Planning,
   catalog: CatalogView,
 ): PhysicalPlan {
+  const { ctes } = plan.builder;
+  // A CTE that is computed on its own makes the statement as volatile as it is.
+  plan.state.volatile ||= ctes?.volatile === true;
+  plan.state.sequences ||= ctes?.sequences === true;
   const initSlots = new Set(plan.builder.initPlans.map((entry) => entry.slot));
   const nextId = () => plan.builder.id();
   // Slots a join fills while the statement runs; like an init plan's, no expression may read one
@@ -197,12 +204,20 @@ function physicalPlan(
     slot: entry.slot,
     plan: optimized(entry.plan, false),
   }));
-  // Slots with one value for the whole statement: placeholders, the clock and init plans.
+  const { ctePlans, ...placed } = placeCtes(
+    optimizedRoot,
+    optimizedInitPlans,
+    new Map([...(ctes?.plans() ?? [])].map(([slot, rel]) => [slot, optimized(rel, false)])),
+    () => plan.builder.slot({ kind: "bool" }),
+  );
+  // Slots with one value for the whole statement: placeholders, the clock, init plans and CTEs.
   const constantSlots = new Set(initSlots);
+  for (const { slot } of ctePlans ?? []) constantSlots.add(slot);
   for (let slot = 0; slot < plan.placeholders; slot++) constantSlots.add(slot);
   if (plan.builder.clockSlot !== null) constantSlots.add(plan.builder.clockSlot);
   return {
-    ...shareRepeatedRows(optimizedRoot, optimizedInitPlans, constantSlots, plan.builder),
+    ...shareRepeatedRows(placed.root, placed.initPlans, constantSlots, plan.builder),
+    ...(ctePlans === undefined ? {} : { ctePlans }),
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
       ? {
@@ -276,8 +291,9 @@ function bindCatalogDeclarations(
       probe.base = source as TableSource;
       const child = planning(plan.placeholders, context, undefined, plan.state.parameters);
       child.builder.catalogDeclarations = bind;
+      child.builder.ctes = plan.builder.ctes;
       const block = lowerBlock(
-        prepareQuery(probe, context.catalog, { nested: true }),
+        prepareQuery(probe, context.catalog, { nested: true, ctes: plan.builder.ctes }),
         child.builder,
         outer,
       );
@@ -300,7 +316,10 @@ function lowerSelect(text: string, parsed: CompiledQuery, context: LoweringConte
     ),
   );
   if (catalogDeclarations(parsed) !== undefined) bindCatalogDeclarations(plan, context);
-  const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
+  const block = lowerBlock(
+    prepareQuery(parsed, context.catalog, { ctes: plan.builder.ctes }),
+    plan.builder,
+  );
   return {
     kind: "query",
     text,
@@ -381,8 +400,45 @@ const TRANSACTION_ACTIONS = {
   release: "release",
 } as const;
 
+const VOLATILE_CALL = /\b(?:random|gen_random_uuid|nextval|currval)\b/iu;
+const volatileViewNames = new WeakMap<CatalogView, ReadonlySet<string>>();
+
+/** The views whose queries call a volatile function, themselves or in a view they read. */
+function volatileViews(catalog: CatalogView): ReadonlySet<string> {
+  let names = volatileViewNames.get(catalog);
+  if (names === undefined) {
+    const found = catalog.views.filter((view) => VOLATILE_CALL.test(view.bodySql));
+    const ids = new Set(found.map((view) => view.id));
+    if (found.length > 0) {
+      const readers = new Map<number, Array<(typeof found)[number]>>();
+      for (const view of catalog.views)
+        for (const { kind, objectId } of view.dependencies ?? []) {
+          if (kind !== "view") continue;
+          const list = readers.get(objectId);
+          if (list === undefined) readers.set(objectId, [view]);
+          else list.push(view);
+        }
+      for (const { id } of found)
+        for (const view of readers.get(id) ?? []) {
+          if (ids.has(view.id)) continue;
+          ids.add(view.id);
+          found.push(view);
+        }
+    }
+    names = new Set(found.map((view) => view.name));
+    volatileViewNames.set(catalog, names);
+  }
+  return names;
+}
+
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
+  return compileWithVolatileRelations(volatileViews(context.catalog), () =>
+    lowerStatementText(text, context),
+  );
+}
+
+function lowerStatementText(text: string, context: LoweringContext): LoweredStatement {
   // CREATE TABLE … AS … WITH [NO] DATA: the front end does not parse the clause (and keeps
   // refusing it); lowering strips it and decides whether the follow-up INSERT runs.
   const ctasData = ctasDataClause(text);
@@ -546,7 +602,10 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         visit(probe);
         metadataPlans.push({ block, builder, parsed: probe });
       });
-      const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
+      const block = lowerBlock(
+        prepareQuery(parsed, context.catalog, { ctes: plan.builder.ctes }),
+        plan.builder,
+      );
       const addDependency = (kind: "sequence" | "type", objectId: number) => {
         if (!dependencies.some((dep) => dep.kind === kind && dep.objectId === objectId))
           dependencies.push({ kind, objectId, columnIds: [] });
@@ -579,6 +638,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       for (const item of [{ block, builder: plan.builder }, ...metadataPlans]) {
         semantic(item.block.rel);
         semantic(item.block.columns);
+        for (const query of item.builder.ctes?.plans().values() ?? []) semantic(query);
         for (const id of item.builder.reads) {
           let dep = dependencies.find((dep) => dep.kind === "table" && dep.objectId === id);
           if (!dep) {
@@ -710,7 +770,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       if (catalogDeclarations(statement.query) !== undefined)
         bindCatalogDeclarations(plan, context);
       const block = lowerBlock(
-        prepareQuery(statement.query, context.catalog, { nested: true }),
+        prepareQuery(statement.query, context.catalog, { nested: true, ctes: plan.builder.ctes }),
         plan.builder,
       );
       if (relationExists(context.catalog, statement.table)) {

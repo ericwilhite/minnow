@@ -40,7 +40,7 @@ export interface RowsBudget {
 export const rowsBudget = (capBytes: number): RowsBudget => ({ bytes: Math.floor(capBytes / 16) });
 
 /** Bytes of the numbers past 38 digits, or kept as those are, in the rows a batch gives. */
-function wideBytes({ columns, selection, length }: Batch): number {
+export function wideBytes({ columns, selection, length }: Batch): number {
   let bytes = 0;
   for (const vector of columns) {
     const { data } =

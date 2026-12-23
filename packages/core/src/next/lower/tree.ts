@@ -10,6 +10,7 @@ export function mapInputs(node: Rel, map: (input: Rel, at: number) => Rel): Rel 
     case "input":
     case "values":
     case "workTableScan":
+    case "cteScan":
       return node;
     case "join": {
       const left = map(node.left, 0);

@@ -365,6 +365,19 @@ export interface TableSource {
   windowed?: { block: CompiledQuery; windows: WindowSpec[] };
   columnAliases?: string[];
   lateral?: true;
+  /** A CTE whose rows every reference reads, computed once (next/ only). */
+  cte?: SharedCte;
+}
+
+/**
+ * A CTE that calls a volatile function. PostgreSQL computes it once and never inlines it, so a
+ * reference is a source of its own, named by `name`, with no copy of the query: every reference,
+ * and every copy of one, holds the same `body`.
+ */
+export interface SharedCte {
+  /** Unique in the process (engine/minted-names.ts). */
+  readonly name: string;
+  readonly body: CompiledQuery;
 }
 
 export interface JoinPlan extends TableSource {

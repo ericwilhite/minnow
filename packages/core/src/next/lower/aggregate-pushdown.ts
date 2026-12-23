@@ -1739,6 +1739,7 @@ export function optimizePlannerRewrites(
       case "input":
       case "values":
       case "workTableScan":
+      case "cteScan":
         return node;
     }
   };

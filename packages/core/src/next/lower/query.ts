@@ -1007,7 +1007,7 @@ export function installSubqueries(builder: PlanBuilder): void {
       throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
     const inner = lowerBlock(block, builder, uncorrelated);
     const init =
       request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
@@ -1114,6 +1114,7 @@ export function validateDiscardedExists(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     if (builder.catalogDeclarations !== undefined) {
       child.catalogDeclarations = builder.catalogDeclarations;
     }
@@ -1461,6 +1462,7 @@ function lowerBlockBody(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
     const boundOuter = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const slotToOuter = new Map<number, ScalarExpr>();

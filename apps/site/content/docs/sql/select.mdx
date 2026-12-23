@@ -164,6 +164,24 @@ FROM monthly
 ORDER BY month
 ```
 
+A CTE that calls `RANDOM()`, `gen_random_uuid()`, or `NEXTVAL()` is computed once, and every place that uses it reads the same rows. This draws one ticket for each order and lists the orders close to the lowest one:
+
+```sql
+WITH draw AS (
+  SELECT order_id, RANDOM() AS ticket FROM orders
+)
+SELECT order_id, ticket
+FROM draw
+WHERE ticket <= (SELECT MIN(ticket) + 0.01 FROM draw)
+ORDER BY ticket
+```
+
+- **`MATERIALIZED` and `NOT MATERIALIZED`** do not change this, as in PostgreSQL. Without such a function, Minnow accepts both words and plans the query the same way.
+- **Views and subqueries** are different: each use of a view, or each copy of a subquery, is computed separately and has its own random values.
+- **A CTE that nothing uses** is not computed, so it takes no numbers from a sequence.
+- **Memory:** the rows of a CTE that is used more than once are kept while the query runs. Rows that take more than a sixteenth of the memory cap go to temporary storage. If there is no room to read them back, the query fails with `53200`.
+- **Outer rows:** such a CTE inside a `LATERAL` subquery cannot use columns of the query around it (`0A000`).
+
 Generate calendars and number series with `WITH RECURSIVE`:
 
 ```sql

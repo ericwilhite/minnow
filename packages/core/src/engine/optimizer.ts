@@ -23,6 +23,7 @@ import {
   daysFromCivil,
   epochDays,
 } from "../date-value.js";
+import type { SharedCte } from "../plan/model.js";
 import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
   blockHasRowWindow,
@@ -9465,7 +9466,23 @@ function visitSourceOutsideRefs(source: TableSource, ctx: OutsideRefContext): vo
     collectOutsideReferencesWithContext(source.recursive.base, ctx);
     collectOutsideReferencesWithContext(source.recursive.step, ctx);
   }
+  if (source.cte !== undefined) {
+    // Every reference to the CTE names the same query, which no rewrite changes.
+    let found = sharedCteOutsideRefs.get(source.cte);
+    if (found === undefined) {
+      found = [];
+      collectOutsideReferences(source.cte.body, new Set(), [], found);
+      sharedCteOutsideRefs.set(source.cte, found);
+    }
+    for (const ref of found) {
+      if (ctx.counts.has(ref.source?.parts[0] ?? ref.reference.split(".")[0] ?? "")) continue;
+      ctx.refs.push(ref.reference);
+      ctx.structured?.push(ref);
+    }
+  }
 }
+
+const sharedCteOutsideRefs = new WeakMap<SharedCte, StructuredOuterRef[]>();
 
 function collectOutsideReferencesWithContext(block: CompiledQuery, ctx: OutsideRefContext): void {
   const { counts, sourceStack, visitExpr } = ctx;

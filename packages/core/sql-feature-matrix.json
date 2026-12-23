@@ -239,7 +239,7 @@
       "id": "cte.materialized",
       "status": "supported",
       "example": "WITH w AS MATERIALIZED (SELECT region, amount FROM rows) SELECT region FROM w",
-      "notes": "[NOT] MATERIALIZED is PostgreSQL's planner hint on a CTE; the block is planned the same way either way."
+      "notes": "[NOT] MATERIALIZED is PostgreSQL's planner hint on a CTE; the block is planned the same way either way. A CTE that calls a volatile function is computed once with either word or none, as in PostgreSQL."
     },
     {
       "id": "cte.chained",

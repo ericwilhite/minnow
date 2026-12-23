@@ -197,6 +197,14 @@ for the semver and stored-format compatibility policy.
   subquery more than once, its `GROUP BY`, `DISTINCT`, and window results are computed once and read
   by every use, as in PostgreSQL. Comparing the groups of a CTE with their own average is two to three
   times faster. Several aggregates of one table in separate scalar subqueries read the table once too.
+- **CTEs with random or sequence values (`@minnowdb/core`).** A CTE that calls `RANDOM()`,
+  `gen_random_uuid()`, or `NEXTVAL()` is now computed once, and every use reads the same rows, as in
+  PostgreSQL. Before, each use computed its own rows, so
+  `WITH r AS (SELECT gen_random_uuid() AS id) SELECT a.id = b.id FROM r a, r b` returned `false`, and
+  a sequence advanced once for each use. If the rows of such a CTE do not fit under the memory cap,
+  even with temporary storage, the query fails with `53200`. A statement that takes a sequence value
+  inside a scalar subquery now also waits until that value is stored before it returns, as other
+  statements do. Stored data does not change.
 - **Faster first queries on IndexedDB (`@minnowdb/core`).** The first query on a table now reads its
   data in a few large IndexedDB transactions instead of one per page. For example,
   `ORDER BY ... LIMIT 20` on a compacted table with 12,000 rows takes 24 transactions, not 375. Under

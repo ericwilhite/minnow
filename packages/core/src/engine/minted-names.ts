@@ -88,6 +88,8 @@ export const UPDATE_DEFAULT_MARKER = "\u0000default";
 /** Kinds only next/ makes (the lowering's own sources and IR columns): no 0.x spelling. */
 type NativeKind =
   | "bound view"
+  /** A CTE computed once (plan/model.ts `SharedCte`). */
+  | "shared cte"
   | "view binding"
   | "row presence"
   | "view source"

@@ -468,6 +468,8 @@ export type Rel =
       readonly step: Rel;
     })
   | (RelBase & { readonly op: "workTableScan"; readonly workTable: number })
+  /** The rows of a CTE that is computed once (`PhysicalPlan.ctePlans`), in the order it gave them. */
+  | (RelBase & { readonly op: "cteScan"; readonly slot: number })
   /**
    * A correlated subquery the decorrelator left in place. For each outer row, `bindings` write
    * outer expressions into parameter slots and `inner` runs. Output: the outer columns plus one:
@@ -648,6 +650,14 @@ export interface PhysicalPlan {
     readonly plan: Rel;
     readonly leastBytes: number;
   }>;
+  /**
+   * CTEs that call a volatile function and are read more than once (lower/shared-ctes.ts). The
+   * first `cteScan` of `slot` that runs has `plan` computed to its end, once for the statement,
+   * and every `cteScan` of the slot reads those rows: never computed again, whatever they take.
+   * Absent when there are none. `slot` is no value: no expression reads it. The plan of a CTE may
+   * read others, but not itself.
+   */
+  readonly ctePlans?: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }>;
   /** Catalog version the plan was lowered against; a mismatch means re-lower. */
   readonly catalogVersion: number;
   /**
