@@ -6268,12 +6268,27 @@ export const JSON_BATCH_REACH = [
   "array without NULLs",
   "document cast",
   "JSON read",
+  "column selector",
   "escapes past the batch's bound",
   "wide coefficient",
   "selected rows",
   "row error",
   "spooled plan",
   "every slice due",
+] as const;
+
+/** Columns of number text cast to each number type (next/testing/text-casts-pglite.test.ts). */
+export const NUMBER_TEXT_REACH = [
+  "integers",
+  "floating point",
+  "numeric",
+  "a declared scale",
+  "plain digits",
+  "past 15 digits",
+  "negative zero",
+  "another spelling",
+  "refused 22P02",
+  "refused 22003",
 ] as const;
 
 /**

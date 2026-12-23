@@ -100,7 +100,10 @@ const DOCUMENTS = [
   '"plain"',
   "null",
   " 12.340 ",
+  '{"":7,"a":1}',
   '{"id":5,"name":"x\\"y","deep":{"id":[true,false]}}',
+  `{"name":"${"long ".repeat(60)}\\u6c49\\ud83d\\ude00","a":[${"7,".repeat(90)}8]}`,
+  `{"b":"${"past one step ".repeat(400)}\\t","name":null}`,
 ];
 function cell(column: Column, random: () => number, escapes: boolean): string {
   if (random() < 0.15) return "NULL";
@@ -209,6 +212,35 @@ const expression: fc.Arbitrary<Built> = fc.oneof(
     sql: `to_${kind}(${column})`,
     state: "array",
   })),
+  fc
+    .tuple(
+      fc.constantFrom("j", "jb"),
+      fc.array(
+        fc.constantFrom(
+          "'b'",
+          "'a'",
+          "'id'",
+          "'name'",
+          "'deep'",
+          "'none'",
+          "s",
+          "0",
+          "-1",
+          "nullif(id%3,1)",
+        ),
+        { minLength: 1, maxLength: 2 },
+      ),
+      fc.constantFrom("->", "->>"),
+    )
+    .map(([document, path, last]) => ({
+      sql: path.reduce<string>(
+        (sql, key, k) => `(${sql}${k === path.length - 1 ? last : "->"}(${key}))`,
+        document,
+      ),
+      state: path.some((key) => key === "s" || key.startsWith("nullif"))
+        ? "column selector"
+        : "JSON read",
+    })),
   fc.constantFrom(
     { sql: "row_to_json(q)", state: "record" },
     { sql: "row_to_json(q,true)", state: "record" },
@@ -276,6 +308,21 @@ it.each(seedsFor("next-json-batch", [0xb724, 0xb725]))(
   },
   120000,
 );
+
+it("reads no field of a JSON document with an escape it cannot hold, as PostgreSQL", async () => {
+  await both("CREATE TABLE escapes_nul(id INTEGER PRIMARY KEY,j JSON)");
+  await both(
+    String.raw`INSERT INTO escapes_nul VALUES (1,'{"a":1}'),(2,'{"a":2,"z":"\u0000"}'),(3,'{"a":3}')`,
+  );
+  for (const read of ["j->'a'", "j->>'a'"])
+    for (const [where, state] of [
+      ["", "22P05"],
+      [" WHERE id<>2", undefined],
+    ] as const) {
+      const result = await compare(`SELECT id,(${read})::text v FROM escapes_nul${where}`, PLAIN);
+      expect("state" in result ? result.state : undefined).toBe(state);
+    }
+});
 
 const AGGREGATES = [
   "json_agg(V)",

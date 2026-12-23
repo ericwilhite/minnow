@@ -16,7 +16,7 @@ import { formatSqlInterval, formatSqlTimestamp, isInfiniteInterval } from "../..
 import { writeDate, writeSmall, writeTimestamp } from "./digits.js";
 import { jsonFloatText } from "./json-float.js";
 import { smallCoefficient, type DecimalData } from "./numeric.js";
-import { validateJsonSync } from "./json-scan.js";
+import { decodeJsonStringSync, extractJsonFieldSync, validateJsonSync } from "./json-scan.js";
 import {
   canonicalJsonbSync,
   DECLINED,
@@ -33,6 +33,10 @@ export const IS_NULL = -3;
 /** The widest string quoted, and JSON copied, in one step: some tens of microseconds. */
 const QUOTED_BYTES = 65536;
 const COPIED_BYTES = 1 << 20;
+/** The widest document a field is read from in one step. */
+export const READ_BYTES = 4096;
+/** Room for a field's text, a row, before the buffer grows. */
+const FIELD_BYTES = 32;
 /** The largest object `CanonicalObject` orders. */
 const ORDERED_BYTES = 8192;
 /** An int4, an int8 and a finite float in PostgreSQL's notation; dates and timestamps fit 48. */
@@ -889,6 +893,66 @@ function array(
   return template.build();
 }
 
+/** `document -> key` and `->> key`: a field, or an array's element, of documents up to 4 KiB. */
+class FieldPart extends Slots implements JsonPart {
+  readonly bound: number;
+  readonly #documents: TextColumn;
+  readonly #names: TextColumn | null;
+  readonly #indexes: Int32Array | null;
+  readonly #binary: boolean;
+  readonly #depth = new Uint8Array(64);
+  readonly #span = new Int32Array(2);
+  constructor(
+    document: Vector,
+    key: Vector,
+    readonly text: boolean,
+    rows: Uint16Array,
+    count: number,
+  ) {
+    super(key);
+    const { data } = flatOf(key);
+    this.#documents = new TextColumn(document);
+    this.#names = data.layout === "varlen" ? new TextColumn(key) : null;
+    this.#indexes = data.layout === "i32" ? data.values : null;
+    this.#binary = document.type.kind === "json" && document.type.binary;
+    this.bound = Math.min(varlenBound(document, rows, count, 0), FIELD_BYTES * count);
+  }
+  write(row: number, out: Uint8Array, at: number): number {
+    const documents = this.#documents,
+      names = this.#names,
+      slot = this.slot(row);
+    if (!documents.read(row) || slot < 0) return IS_NULL;
+    names?.read(row);
+    const { bytes, start, end } = documents;
+    if (end - start > READ_BYTES) return DECLINED;
+    // Stored JSONB is canonical; text and JSON are validated whole before a field is read.
+    if (!this.#binary && !validateJsonSync(bytes, start, end, true, this.#depth)) return DECLINED;
+    const found = extractJsonFieldSync(
+      bytes,
+      start,
+      end,
+      names?.bytes ?? null,
+      names?.start ?? 0,
+      names?.end ?? 0,
+      this.#indexes?.[slot] ?? 0,
+      this.#binary,
+      this.#span,
+    );
+    if (found < 0) return DECLINED;
+    if (found === 0) return IS_NULL;
+    const from = this.#span[0] ?? 0,
+      to = this.#span[1] ?? 0;
+    if (this.text) {
+      if (bytes[from] === 110) return IS_NULL;
+      if (bytes[from] === 34) {
+        const next = decodeJsonStringSync(bytes, from, to, out, at);
+        return next < 0 ? NO_ROOM : next;
+      }
+    }
+    return writeBytes(bytes, from, to, out, at);
+  }
+}
+
 /** The batch writer of a JSON kernel over these rows, or null when only the slow path has one. */
 export function jsonRowWriter(
   fn: string,
@@ -914,6 +978,13 @@ export function jsonRowWriter(
     case "to_jsonb": {
       const part = first === undefined ? null : jsonPart(first, binary, rows, count);
       return part === null || first === undefined ? null : new PresentOnly(part, first, false);
+    }
+    case "json_get":
+    case "json_get_text": {
+      const key = vectors[1];
+      return first === undefined || key === undefined
+        ? null
+        : new FieldPart(first, key, fn === "json_get_text", rows, count);
     }
     case "validate_jsonb": {
       const data = first === undefined ? null : flatOf(first).data;
