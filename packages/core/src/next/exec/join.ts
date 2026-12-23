@@ -1419,7 +1419,7 @@ class Level {
    * Ensures staging partition `keepPartition` on `side` has room in `shared.pool` or via lazy
    * overflow into `shared.charge`. Under tight caps where lazy overflow is refused, flushes and
    * closes other open staging partitions on demand so spilling stays bounded without holding all
-   * `FANOUT` staging stores simultaneously.
+   * `FANOUT` staging stores simultaneously. A step's extra bytes do not count as room.
    */
   async #ensureStagingRoom(side: "build" | "probe", keepPartition: number): Promise<void> {
     const shared = this.shared;
@@ -1432,7 +1432,10 @@ class Level {
       existing !== null && existing !== undefined
         ? STAGING_TARGET_BYTES
         : stagingBytes(types) + STAGING_TARGET_BYTES;
-    if (shared.pool.room >= needed) return;
+    // A step's extra bytes are not room for staging: the other partitions' stores would fill it past the
+    // step, it could not be repaid, and the next page that needs one would be refused.
+    const enough = () => !shared.pool.owes && shared.pool.room >= needed;
+    if (enough()) return;
     let hasOther = false;
     for (let q = 0; q < parts.fanout; q++) {
       if (q !== keepPartition && list[q] !== null && list[q] !== undefined) {
@@ -1461,7 +1464,7 @@ class Level {
       await shared.flush(other, run, { run: runTag, partition: q });
       other.close();
       list[q] = null;
-      if (shared.pool.room >= needed) return;
+      if (enough()) return;
     }
   }
 

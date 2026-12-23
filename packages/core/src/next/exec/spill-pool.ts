@@ -130,8 +130,17 @@ export class Pool implements ByteCharge {
     return false;
   }
 
+  /**
+   * Gives `bytes` back, overflow first. While a loan is out, the bytes that lie in it go first, so
+   * that freeing as much as a step borrowed repays it. Not with `splitOverflow`: there a step
+   * prepays all its room, and overflow freed within the step must not return it early.
+   */
   free(bytes: number): void {
-    const fromOverflow = Math.min(bytes, this.#overflow);
+    const lent =
+      this.#loan === null || this.splitOverflow
+        ? 0
+        : Math.max(0, this.#used - Math.max(0, this.#size - this.#extra));
+    const fromOverflow = Math.min(Math.max(0, bytes - lent), this.#overflow);
     if (fromOverflow > 0) {
       this.charge.free(fromOverflow);
       this.#overflow -= fromOverflow;

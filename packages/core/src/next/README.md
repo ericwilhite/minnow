@@ -2967,6 +2967,9 @@ shipped-engine or stored-format change.
   arbitrary and partition-strided gathers with prebuilt input, untimed warmup and result
   checks. Compare revisions in at least seven interleaved rounds, recording process CPU
   medians, max-minus-min spreads and host load for each run.
+- A step's extra room is not room for staging: `#ensureStagingRoom` flushes the other partitions
+  until the step's bytes are back, and `Pool.free` returns lent bytes before ordinary overflow. A
+  page write's loan is repaid before the next page needs one (`join-staging-loan.test.ts`).
 - Inner, semi and right joins publish runtime filters (exact bitmap, split-block Bloom, bounds)
   when the build stays resident; a filter never drops a row that can match, and stops testing
   when it keeps over 90 % of probes.
