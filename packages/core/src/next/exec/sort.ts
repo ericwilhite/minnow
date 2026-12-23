@@ -506,6 +506,14 @@ class Sorter {
   #checkpointWork: Promise<void> | null = null;
   #checkpointClose: Promise<void> | null = null;
   readonly #keyStorage: boolean;
+  /**
+   * When true, spilled runs omit the redundant normalized `BYTES` key column (keeping only the
+   * 4 integer prefix words alongside the payload columns) and break prefix ties with `compareRows`.
+   * Halves spilled bytes, staging copies, and checksum work for varlen byte-collated sorts while
+   * keeping in-memory MSD radix sort untouched.
+   */
+  readonly #omitSpillKey: boolean;
+  readonly #spillColumns: readonly number[];
   readonly #emptyTail: readonly Vector[];
   #wideOutputBytes = 0;
   #pageKeyBytes = 0;
@@ -654,6 +662,14 @@ class Sorter {
     };
     this.direct =
       this.mode === "keys" && spec.partition === 0 && directWidth(spec.types, spec.keys) !== null;
+    this.#omitSpillKey =
+      this.#keyStorage && !this.direct && spec.partition === 0 && !spec.heldRow && !spec.withTies;
+    this.#spillColumns = this.#omitSpillKey
+      ? [
+          ...spec.types.map((_, c) => c),
+          ...Array.from({ length: PREFIX_WORDS }, (_, w) => this.width + 1 + w),
+        ]
+      : this.storeTypes.map((_, c) => c);
     const first = spec.keys[0];
     this.#firstThreshold =
       this.mode === "keys" &&
@@ -742,6 +758,16 @@ class Sorter {
       return new ColumnStore(this.storeTypes, this.charge, { chunkRows: rows, varlenBytes: 512 });
     }
     return new ColumnStore(this.storeTypes, this.charge, { fitWidth: true });
+  }
+
+  /** Spill-run column types: omits the redundant normalized BYTES key when `#omitSpillKey`. */
+  get spillTypes(): PhysicalType[] {
+    if (!this.#omitSpillKey) return this.storeTypes;
+    return [...this.spec.types, ...Array.from({ length: PREFIX_WORDS }, () => INT)];
+  }
+
+  get spillPrefixColumn(): number {
+    return this.#omitSpillKey ? this.width : this.prefixColumn;
   }
 
   get keyColumn(): number {
@@ -1795,7 +1821,7 @@ class Sorter {
       if (this.#rowStep !== null) throw new RangeError("A prepaid sort row could not be stored");
       this.#releaseCompaction();
       const options = this.#stagingOptions();
-      const staging = new ColumnStore(this.storeTypes, this.pool, options);
+      const staging = new ColumnStore(this.spillTypes, this.pool, options);
       // Staging metadata, bounded payload/page resize overlap and fixed bookkeeping are
       // reserved together with the resident chunk and its sorting scratch. The pool takes
       // its share from that SAME loan; no second resource is requested while it is held.
@@ -1822,7 +1848,7 @@ class Sorter {
     }
     const run = new SpilledRun();
     this.#observeWide(columns, row);
-    await this.#writeRow(run, columns, row, tail, k);
+    await this.#writeRow(run, columns, row, this.#omitSpillKey ? tail.slice(1) : tail, k);
     this.runs.push(run);
     this.profile.runs++;
     this.profile.spilledBytes = this.files.written;
@@ -1837,13 +1863,13 @@ class Sorter {
     let bytes = 0;
     for (const column of this.#varlenColumns)
       bytes += varlenBytes(store.chunk(column, chunk), slot);
-    if (this.#keyStorage && !this.direct)
+    if (this.#keyStorage && !this.direct && !this.#omitSpillKey)
       bytes += varlenBytes(store.chunk(this.keyColumn, chunk), slot);
     return bytes;
   }
 
   #observePageKeys(columns: readonly Vector[], rows: number): void {
-    if (!this.#keyStorage || this.direct) return;
+    if (!this.#keyStorage || this.direct || this.#omitSpillKey) return;
     const keys = columns[this.keyColumn];
     if (keys !== undefined)
       for (let row = 0; row < rows; row++)
@@ -2166,9 +2192,10 @@ class Sorter {
     }
     if (ids === null) throw new RangeError("Sort scratch could not be allocated");
     const run = new SpilledRun();
-    const charge = new StagingCharge(this.pool, this.pages, store.types.length);
-    const staging = new ColumnStore(store.types, charge, this.#stagingOptions());
-    const columns = store.types.map((_, c) => c);
+    const spillTypes = this.spillTypes;
+    const charge = new StagingCharge(this.pool, this.pages, spillTypes.length);
+    const staging = new ColumnStore(spillTypes, charge, this.#stagingOptions());
+    const columns = this.#spillColumns;
     const header = { run: this.runs.length, partition: 0 };
     // Each page is one step. Buffers staged inside a step's room would hold the step, and its
     // loan, until the run ends, and the next page's step could not borrow its own.
@@ -2190,8 +2217,15 @@ class Sorter {
           await flush();
           staging.reset(true);
           const source = chunkColumns(store, row >>> store.chunkShift);
-          this.#observeWide(source, row & store.chunkMask);
-          await this.#writeRow(run, source, row & store.chunkMask);
+          const spillSource = this.#omitSpillKey
+            ? columns.map((c) => {
+                const col = source[c];
+                if (!col) throw new Error(`Missing sort spill column ${String(c)}`);
+                return col;
+              })
+            : source;
+          this.#observeWide(spillSource, row & store.chunkMask);
+          await this.#writeRow(run, spillSource, row & store.chunkMask);
           at++;
           continue;
         }
@@ -2283,7 +2317,7 @@ class Sorter {
         sortMergeWorkspaceBytes(
           page,
           this.#wideOutputBytes,
-          SORT_ROW_VIEW_BYTES * this.storeTypes.length,
+          SORT_ROW_VIEW_BYTES * this.spillTypes.length,
           this.#pageOperands,
           this.spec.heldRow ? this.#pageKeyBytes : undefined,
         ),
@@ -2293,7 +2327,7 @@ class Sorter {
     while (this.runs.length > fanIn) {
       const inputs = this.runs.splice(0, fanIn);
       const run = new SpilledRun();
-      const staging = new ColumnStore(this.storeTypes, this.pool, this.#stagingOptions());
+      const staging = new ColumnStore(this.spillTypes, this.pool, this.#stagingOptions());
       const header = { run: this.runs.length + fanIn, partition: 0 };
       try {
         for await (const part of this.merge(inputs)) {
@@ -2323,7 +2357,7 @@ class Sorter {
   async *merge(
     runs: readonly SpilledRun[] = this.runs,
   ): AsyncGenerator<Extract<Range, { kind: "page" }>> {
-    const types = this.storeTypes;
+    const types = this.spillTypes;
     const cursors: Cursor[] = [];
     try {
       for (const run of runs) {
@@ -2476,12 +2510,16 @@ class Sorter {
         b.operands,
       );
     }
+    const prefixCol = this.spillPrefixColumn;
     for (let w = 0; w < PREFIX_WORDS; w++) {
-      const x = int32At(a.columns[this.prefixColumn + w], i) >>> 0;
-      const y = int32At(b.columns[this.prefixColumn + w], j) >>> 0;
+      const x = int32At(a.columns[prefixCol + w], i) >>> 0;
+      const y = int32At(b.columns[prefixCol + w], j) >>> 0;
       if (x !== y) return x < y ? -1 : 1;
     }
     if (this.direct) return 0;
+    if (this.#omitSpillKey) {
+      return compareRows(this.spec.types, this.spec.keys, a.columns, i, b.columns, j);
+    }
     const ka = varlenOf(a.columns[this.keyColumn]);
     const kb = varlenOf(b.columns[this.keyColumn]);
     return compareRanges(
@@ -2517,7 +2555,7 @@ class Sorter {
             await this.io.need(6 * ref.length + 64 * 1024);
             const page = await this.io.readPage(run, at);
             try {
-              const decoded = await this.io.decode(page, this.storeTypes);
+              const decoded = await this.io.decode(page, this.spillTypes);
               await records.write(decoded.columns, 0, decoded.rows);
             } finally {
               this.io.releasePage(page);

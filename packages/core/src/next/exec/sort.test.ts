@@ -604,4 +604,23 @@ describe("sort: ownership across statements and errors", () => {
       [...data].sort(oracleCompare(topTypes, topKeys)).slice(0, 50),
     );
   });
+
+  it("omits duplicate normalized keys on spilled runs and breaks >16-byte prefix ties accurately", async () => {
+    const types: PhysicalType[] = [INT, TEXT];
+    const keys: SortColumn[] = [
+      { column: 1, direction: "desc", nulls: "first", collation: null },
+      { column: 0, direction: "asc", nulls: "last", collation: null },
+    ];
+    const prefix = "p".repeat(32);
+    const tail = "q".repeat(260);
+    const data: Row[] = Array.from({ length: 2400 }, (_, i) => [
+      i,
+      i % 17 === 0 ? null : `${prefix}${String(i % 200).padStart(4, "0")}${tail}`,
+    ]);
+    const res = await runSort(types, keys, data, { tight: 256 * 1024 });
+    expect(res.profile.spilledBytes).toBeGreaterThan(0);
+    checkOrder(types, keys, data, res.rows, [...data].sort(oracleCompare(types, keys)));
+    // Raw text is ~700 KiB; omitting the duplicate normalized key keeps spilled bytes well below 2x raw.
+    expect(res.profile.spilledBytes).toBeLessThan(1_150_000);
+  });
 });
