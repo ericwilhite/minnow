@@ -16028,6 +16028,7 @@ export const RANGE_JOIN_SQL_REACH = [
   "bounds on two values",
   "equality too",
   "another condition",
+  "a condition that fails beside NULL",
   "computed build side",
   "computed probe side",
   "index built",

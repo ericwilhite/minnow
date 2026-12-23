@@ -147,7 +147,8 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
         condition,
         fc.constantFrom("inner", "left", "right", "exists", "not exists", "count per row"),
         fc.constantFrom(["few", "many"], ["many", "few"], ["many", "many"]),
-        async (c, kind, [x = "", y = ""]) => {
+        fc.boolean(),
+        async (c, kind, [x = "", y = ""], guarded) => {
           reach.beginHistory();
           const side = (alias: string, [column, offset]: readonly [string, string]) =>
             offset === "" ? `${alias}.${column}` : `${alias}.${column} ${offset}`;
@@ -159,6 +160,12 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
                 : [`${side("y", c.build)} ${c.cmp} ${side("x", c.probe)}`];
           if (c.key) conjuncts.unshift("x.k = y.k");
           if (c.rest) conjuncts.push("(x.id + y.id) % 3 <> 1");
+          // Fails for the pairs whose bound is NULL, which PostgreSQL has dropped by then: it tests
+          // conditions by their cost, and this one costs the most.
+          if (guarded)
+            conjuncts.push(
+              `100 / CASE WHEN y.${c.build[0]} IS NULL OR x.${c.probe[0]} IS NULL THEN 0 ELSE 1 END + 1 - 1 + 1 - 1 > 0`,
+            );
           const on = conjuncts.join(" AND ");
           const pairs = `count(*) AS n, count(x.id) AS xs, count(y.id) AS ys, min(y.id) AS lo, max(y.id) AS hi, sum(y.id * 7 + x.id) AS total`;
           const sql =
@@ -196,6 +203,7 @@ it.each(seedsFor("next-range-join-sql", [0x7a01, 0x7a02]))(
           );
           if (c.key) reach.reach("equality too");
           if (c.rest) reach.reach("another condition");
+          if (guarded) reach.reach("a condition that fails beside NULL");
           if (c.build[1] !== "") reach.reach("computed build side");
           if (c.probe[1] !== "") reach.reach("computed probe side");
           if (kind === "left" && expected.some((row) => row.lo === null))

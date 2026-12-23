@@ -195,7 +195,7 @@ import {
   OrderedSetOperator,
 } from "./agg/ordered-set.js";
 import { ExecutionError, UnsupportedPlanError } from "./errors.js";
-import { FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
+import { conjuncts, FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
 import {
   HashJoin,
   hashJoinMinimumBytes,
@@ -212,7 +212,13 @@ import {
   type CallResolver,
 } from "./kernels/compile.js";
 import { bindCall } from "./kernels/bindings.js";
-import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
+import {
+  ExpressionMemoryError,
+  OutputArena,
+  isValidSlot,
+  slotOf,
+  type Compiled,
+} from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
 import { LimitOperator } from "./limit.js";
 import { numbersRows, RowOrdinalOperator, type RowCounter } from "./row-ordinal.js";
@@ -821,7 +827,11 @@ function order(keys: readonly SortKey[], indexes: readonly number[]): SortColumn
   }));
 }
 
-/** A compiled join condition observes original left ++ right positions, excluding hidden keys. */
+/**
+ * A compiled join condition observes original left ++ right positions, excluding hidden keys. As in
+ * a filter, each conjunct sees only the pairs the ones before it hold for: a NULL ends a pair like
+ * a FALSE, though not inside an AND. With `threeValued`, the condition is one value instead.
+ */
 function condition(
   expr: ScalarExpr | null,
   context: CompileContext,
@@ -832,13 +842,15 @@ function condition(
     readonly host?: RowExpressionHost | null | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly capBytes?: number | undefined;
+    readonly threeValued?: boolean;
   },
 ): VectorPredicate | null {
   if (expr === null) return null;
   const host = jsonExpression(expr)
     ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
     : null;
-  const compiled = compileExpr(expr, context);
+  const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
+  const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
   const projected: { length: number; selection: Selection | null; columns: Vector[] } = {
     length: 0,
@@ -846,14 +858,20 @@ function condition(
     columns: cols,
   };
   const one: Selection = { rows: new Uint16Array(1), count: 1 };
-  const select = (batch: Batch, out: Selection, unknown: boolean): Selection => {
+  /** Narrows `sel` into `out`, which may be the same selection. */
+  const select = (
+    compiled: Compiled,
+    batch: Batch,
+    sel: Selection | null,
+    out: Selection,
+    unknown: boolean,
+  ): Selection => {
     for (let c = 0; c < left; c++) cols[c] = at(batch.columns, c);
     for (let c = 0; c < right; c++) cols[left + c] = at(batch.columns, extendedLeft + c);
     projected.length = batch.length;
-    projected.selection = batch.selection;
+    projected.selection = sel;
     try {
-      const vector = compiled.evaluate(projected, batch.selection);
-      const sel = batch.selection;
+      const vector = compiled.evaluate(projected, sel);
       const n = sel !== null ? sel.count : batch.length;
       const target = out.rows;
       let count = 0;
@@ -942,11 +960,11 @@ function condition(
     } catch (error) {
       if (!(error instanceof ExpressionMemoryError) || host === null) throw error;
       context.arena.retireVarlen();
-      const n = batch.selection?.count ?? batch.length;
+      const n = sel?.count ?? batch.length;
       let count = 0;
       for (let k = 0; k < n; k++) {
         options?.signal?.throwIfAborted();
-        const row = batch.selection?.rows[k] ?? k;
+        const row = sel?.rows[k] ?? k;
         one.rows[0] = row;
         projected.selection = one;
         try {
@@ -971,11 +989,19 @@ function condition(
       if (host !== null) context.arena.retireVarlen();
     }
   };
+  const run = (batch: Batch, out: Selection, unknown: boolean): Selection => {
+    let from = batch.selection;
+    for (const term of terms) {
+      from = select(term, batch, from, out, unknown);
+      if (from.count === 0) break;
+    }
+    return out;
+  };
   return {
     expr,
     leftColumns: left,
-    filter: (batch, out) => select(batch, out, false),
-    unknown: (batch, out) => select(batch, out, true),
+    filter: (batch, out) => run(batch, out, false),
+    ...(terms.length > 1 ? {} : { unknown: (batch, out) => run(batch, out, true) }),
   };
 }
 
@@ -4486,7 +4512,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               lt.length,
               lk.types.length,
               rt.length,
-              conditionOptions,
+              // [NOT] IN tells NULL from FALSE.
+              { ...conditionOptions, threeValued: rel.kind === "mark" },
             ),
             range:
               rel.residual === null || rel.kind === "mark"
