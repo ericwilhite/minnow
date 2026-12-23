@@ -71,6 +71,8 @@ export function validAt(validity: Validity | null, row: number): boolean {
 
 /** Internal allocation denial; only this condition may select pressure sub-batching. */
 export class ExpressionMemoryError extends RangeError {
+  /** PostgreSQL's out_of_memory. */
+  readonly sqlState = "53200";
   constructor(readonly bytes: number) {
     super(`An expression's ${String(bytes)}-byte buffer was refused by its grant`);
     this.name = "ExpressionMemoryError";

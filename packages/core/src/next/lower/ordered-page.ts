@@ -28,12 +28,13 @@ import { BATCH_ROWS } from "../vector/vector.js";
 import { byteCollation, factsOf, type Facts, type KeyBound } from "./access-path.js";
 import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
-import { column, columnsIn, mapColumns, type PlanBuilder } from "./plan.js";
+import { column, columnsIn, EQUALS, mapColumns, type PlanBuilder } from "./plan.js";
 import { conjunctsOf, identity, mapInputs } from "./tree.js";
 
 /** What a page is of: a top-N sort, or as much of one. */
 type Order = Pick<Extract<Rel, { op: "sort" }>, "input" | "keys" | "limit" | "offset" | "withTies">;
-type Source = Extract<Rel, { op: "scan" | "indexRange" }>;
+type Source = Extract<Rel, { op: "scan" | "indexRange" | "keyLookup" }>;
+type IndexSource = Exclude<Source, { op: "scan" }>;
 
 const BOOL = { kind: "bool" } as const;
 
@@ -64,7 +65,11 @@ function shapeOf(sort: Order): Shape | null {
   }
   const conditions = node.op === "filter" ? [...conjunctsOf(node.predicate)] : [];
   if (node.op === "filter") node = node.input;
-  if (keys.length === 0 || (node.op !== "scan" && node.op !== "indexRange")) return null;
+  if (
+    keys.length === 0 ||
+    (node.op !== "scan" && node.op !== "indexRange" && node.op !== "keyLookup")
+  )
+    return null;
   if (node.op === "scan") {
     if (node.runtimeFilters.length > 0) return null;
     for (const condition of conjunctsOf(node.filter)) conditions.push(condition);
@@ -72,23 +77,54 @@ function shapeOf(sort: Order): Shape | null {
   return { source: node, keys, conditions };
 }
 
-/** The conditions `range`'s bounds stand for, over its columns; null when they are not a column's. */
-function rangeConditions(
-  range: Extract<Rel, { op: "indexRange" }>,
-  table: TableDef,
-): readonly ScalarExpr[] | null {
-  const index = table.indexes.find(({ id }) => id === range.indexId);
-  const lower = range.lower?.keys ?? [];
-  const upper = range.upper?.keys ?? [];
+/** The conditions `source`'s keys or bounds stand for, over its columns; null when they are not a column's. */
+function indexConditions(source: IndexSource, table: TableDef): readonly ScalarExpr[] | null {
+  const index = table.indexes.find(({ id }) => id === source.indexId);
   const conditions: ScalarExpr[] = [];
+  const keyColumn = (at: number): ScalarExpr | null => {
+    const position = source.columns.indexOf(index?.columnIds[at] ?? -1);
+    const type = source.output[position]?.type;
+    return type === undefined ? null : column(position, type);
+  };
   const compare = (at: number, cmp: "=" | "<" | "<=" | ">" | ">=", key: ScalarExpr): boolean => {
-    const position = range.columns.indexOf(index?.columnIds[at] ?? -1);
-    const type = range.output[position]?.type;
-    if (type === undefined) return false;
-    const left = column(position, type);
+    const left = keyColumn(at);
+    if (left === null) return false;
     conditions.push({ op: "compare", cmp, left, right: key, collation: null, type: BOOL });
     return true;
   };
+  if (source.op === "keyLookup") {
+    const [first = []] = source.keys;
+    if (source.nullArrayReadsAll === true) return null;
+    const several = source.arrayKeys === undefined && source.keys.length > 1;
+    // Several keys that differ in their last part only: a list of values for its column.
+    const prefix = several ? first.slice(0, -1) : first;
+    if (!prefix.every((key, at) => compare(at, "=", key))) return null;
+    const last = keyColumn(prefix.length);
+    if (source.arrayKeys !== undefined) {
+      if (last === null) return null;
+      const args = [last, source.arrayKeys, EQUALS];
+      conditions.push({ op: "call", fn: "array_any", args, type: BOOL });
+    } else if (several) {
+      const list: ScalarExpr[] = [];
+      for (const tuple of source.keys) {
+        const key = tuple[prefix.length];
+        if (key === undefined || prefix.some((expr, at) => expr !== tuple[at])) return null;
+        list.push(key);
+      }
+      if (last === null) return null;
+      conditions.push({
+        op: "inList",
+        arg: last,
+        list,
+        negated: false,
+        collation: null,
+        type: BOOL,
+      });
+    }
+    return conditions;
+  }
+  const lower = source.lower?.keys ?? [];
+  const upper = source.upper?.keys ?? [];
   let equal = 0;
   for (; equal < Math.min(lower.length, upper.length); equal++) {
     const [low, high] = [lower[equal], upper[equal]];
@@ -96,11 +132,11 @@ function rangeConditions(
     if (!compare(equal, "=", low)) return null;
   }
   // Both ends exclude the key they share: the range is empty, not a set of equal rows.
-  if (equal === lower.length && range.lower?.inclusive === false) return null;
-  if (equal === upper.length && range.upper?.inclusive === false) return null;
+  if (equal === lower.length && source.lower?.inclusive === false) return null;
+  if (equal === upper.length && source.upper?.inclusive === false) return null;
   for (const [keys, cmp, inclusive] of [
-    [lower, ">", range.lower?.inclusive],
-    [upper, "<", range.upper?.inclusive],
+    [lower, ">", source.lower?.inclusive],
+    [upper, "<", source.upper?.inclusive],
   ] as const) {
     if (keys.length > equal + 1) return null;
     const key = keys[equal];
@@ -209,18 +245,24 @@ function pageOf(sort: Order, builder: PlanBuilder): { source: Source; page: Orde
   const { source, keys } = shape;
   const table = builder.catalog.table(source.tableId);
   if (table === undefined || source.columns.some((id) => id < 0)) return null;
-  const bounds = source.op === "indexRange" ? rangeConditions(source, table) : [];
+  const bounds = source.op === "scan" ? [] : indexConditions(source, table);
   if (bounds === null) return null;
   const conditions = [...bounds, ...shape.conditions];
   if (!conditions.every(scanTests)) return null;
   const facts = factsOf(conditions.map((expr): Typed => ({ expr, nullable: true, big: false })));
+  // A source that reads an index range is cheap already: only a page of that range can beat it.
+  // Where the range holds many rows after all, and a scan would stand in for it, any page can.
   let best: Choice | null = null;
+  let later: Choice | null = null;
   for (const index of table.indexes) {
     const choice = choiceOf(index, table, source, keys, facts);
-    if (choice === null || !better(choice, best)) continue;
-    // A source that reads an index range is cheap already: only a page of that range can beat it.
-    if (bounds.every((_, at) => choice.used.has(at))) best = choice;
+    if (choice === null) continue;
+    if (bounds.every((_, at) => choice.used.has(at))) {
+      if (better(choice, best)) best = choice;
+    } else if (better(choice, later)) later = choice;
   }
+  const instead = best === null;
+  best ??= later;
   if (best === null) return null;
   const { used, indexId, lower, upper, descending, width, whole } = best;
   const rest = conditions.filter((_, at) => !used.has(at));
@@ -246,6 +288,7 @@ function pageOf(sort: Order, builder: PlanBuilder): { source: Source; page: Orde
             ? only
             : { op: "and", args: over, type: BOOL },
       columns: read.map((position) => source.columns[position] ?? -1),
+      ...(instead ? { instead } : {}),
     },
   };
 }

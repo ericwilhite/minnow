@@ -9,7 +9,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { createReach, ORDERED_PAGE_REACH } from "../../testing/reach.js";
+import { createReach, ORDERED_PAGE_REACH, PAGE_INSTEAD_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { observeOrderedPages } from "../exec/ordered-page.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -274,6 +274,129 @@ it.each(
         if (page.tested > 2 * wanted) reach.reach("read on for more rows");
       }),
       { seed, numRuns: 450 },
+    );
+    reach.assertReached();
+  },
+  240_000,
+);
+
+/**
+ * The conditions are one index's, and the order another's. The first is read when its rows are few.
+ * When they are many a scan would stand in for it, and the page is tried before that.
+ */
+const instead = fc.record({
+  condition: fc.constantFrom(
+    "one value",
+    "values",
+    "any of an array",
+    "any of a parameter",
+    "range",
+    "prefix and values",
+    "few rows",
+  ),
+  order: fc.constantFrom("i", "i", "n", "t", "id"),
+  descending: fc.boolean(),
+  then: fc.constantFrom("id", "id", "nothing", "k * 7 % 3, id"),
+  filter: fc.constantFrom("", "", "id % 7 <> 3", "id % 811 = 5", "n IS NOT NULL", "id < 9000"),
+  limit: fc.integer({ min: 1, max: 60 }),
+  offset: fc.constantFrom(0, 0, 3, 100),
+  shape: fc.constantFrom("rows", "rows", "counted", "left join"),
+  /** Whether a column the condition names is output too. */
+  shows: fc.boolean(),
+  pick: fc.nat({ max: 3 }),
+  budget: fc.constantFrom(Infinity, Infinity, Infinity, 4000),
+});
+
+it.each(
+  seedsFor("next-ordered-page-instead", [0x0b11, 0x0b12]).flatMap((seed) => [
+    { seed, stored: false },
+    { seed, stored: true },
+  ]),
+)(
+  "reads a page where another index has many rows (seed $seed, stored rows: $stored)",
+  async ({ seed, stored }) => {
+    const reach = createReach<string>("pages instead of ranges", PAGE_INSTEAD_REACH);
+    core = await new StorageCore().open();
+    await pg.exec("DROP TABLE IF EXISTS w; DROP TABLE IF EXISTS g");
+    await both("CREATE TABLE g (id INT PRIMARY KEY, label TEXT NOT NULL)");
+    await both("INSERT INTO g VALUES (0, 'zero'), (1, 'one'), (2, 'two')");
+    await both(
+      "CREATE TABLE w (id INT PRIMARY KEY, k INT NOT NULL, s TEXT, i INT NOT NULL, n INT, t TIMESTAMPTZ NOT NULL)",
+    );
+    // The seed moves which rows have which values.
+    const at = `((g::bigint * 7919 + ${String(seed)}) % 16001)`;
+    const rows = (from: number, to: number) =>
+      `INSERT INTO w SELECT g, ${at} % 4, CASE WHEN ${at} % 9 = 0 THEN NULL ELSE 's' || ${at} % 5 END,
+        (${at} % 700) - 300, CASE WHEN ${at} % 23 = 0 THEN NULL ELSE ${at} % 5000 END,
+        TIMESTAMPTZ '2024-01-01 00:00:00+00' + (${at} % 3000) * INTERVAL '1 hour'
+       FROM generate_series(${String(from)}, ${String(to)}) AS x(g)`;
+    await both(rows(1, 9000));
+    for (const columns of ["k", "s", "i", "n", "t", "k, s"])
+      await both(`CREATE INDEX w_${columns.replace(", ", "_")} ON w (${columns})`);
+    await both("DELETE FROM w WHERE id % 11 = 3");
+    if (stored) await core.harness.path.recycleLog();
+    await both(rows(9001, 16_000));
+    await both("UPDATE w SET i = -i, n = NULL WHERE id % 97 = 5");
+    await fc.assert(
+      fc.asyncProperty(instead, async (q) => {
+        reach.beginHistory();
+        const parameters: unknown[] = [];
+        const k = String(q.pick);
+        const other = String((q.pick + 1) % 4);
+        const where = {
+          "one value": `k = ${k}`,
+          values: q.pick === 0 ? "s IN ('s1', 's3', 's4')" : `k IN (${k}, ${other}, ${k})`,
+          "any of an array": `k = ANY('{${k},NULL,${other}}')`,
+          "any of a parameter": "k = ANY($1)",
+          range: q.pick === 0 ? "s >= 's2'" : `k BETWEEN 1 AND ${k}`,
+          "prefix and values": `k = ${k} AND s IN ('s0', 's1', 's2', 's3')`,
+          "few rows": `i = ${String(q.pick * 7 - 40)}`,
+        }[q.condition];
+        if (q.condition === "any of a parameter") parameters.push([q.pick, (q.pick + 1) % 4]);
+        const way = q.descending ? "DESC" : "ASC";
+        const then = q.then === "nothing" ? "" : `, ${q.then}`;
+        // Rows without a value come last either way, as the index leaves them out.
+        const order = `ORDER BY ${q.order} ${way} NULLS LAST${then}`;
+        const from = `FROM w WHERE ${where}${q.filter === "" ? "" : ` AND ${q.filter}`}`;
+        const cut = `LIMIT ${String(q.limit)}${q.offset === 0 ? "" : ` OFFSET ${String(q.offset)}`}`;
+        const shown = `id, ${q.order}::text AS v${q.shows ? ", k, s" : ""}`;
+        const sql =
+          q.shape === "counted"
+            ? `SELECT count(*) AS n, sum(id) AS ids FROM (SELECT id ${from} ${order} ${cut}) q`
+            : q.shape === "left join"
+              ? `SELECT w.id, w.${q.order}::text AS v, g.label FROM (SELECT * ${from}) w LEFT JOIN g ON g.id = w.k ${order.replaceAll(/\b(id|k|i|n|t)\b/g, "w.$1")} ${cut}`
+              : `SELECT ${shown} ${from} ${order} ${cut}`;
+        const bound = parameters as readonly number[];
+        const page = await paged(sql, q.budget, bound);
+        const scan = await paged(sql, 0, bound);
+        expect(scan.found).toBeUndefined();
+        expect(text(page.rows), sql).toEqual(text(scan.rows));
+        if (q.then !== "nothing") {
+          const expected = await pg.query<Record<string, unknown>>(sql, parameters);
+          expect(text(page.rows), sql).toEqual(text(expected.rows));
+        }
+        if (page.found === undefined) {
+          if (q.condition === "few rows" && q.order !== "i")
+            reach.reach("few rows: the index's own");
+          return;
+        }
+        if (q.condition === "few rows") return;
+        if (page.found === null) {
+          reach.reach("gave up");
+          return;
+        }
+        reach.reach(q.condition);
+        reach.reach(q.shape);
+        reach.reach(q.descending ? "descending" : "ascending");
+        if (q.filter !== "") reach.reach("another condition");
+        if (q.offset > 0) reach.reach("offset");
+        if (q.order === "n") reach.reach("nulls");
+        const wanted = q.limit + q.offset;
+        if (page.found > wanted) reach.reach("ties past the page");
+        if (page.found < wanted) reach.reach("the range ended first");
+        if (q.then === "nothing") reach.reach("ties in no order");
+      }),
+      { seed, numRuns: 220 },
     );
     reach.assertReached();
   },

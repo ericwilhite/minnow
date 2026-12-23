@@ -16783,6 +16783,32 @@ export const ORDERED_PAGE_REACH = [
   "gave up after testing rows",
 ] as const;
 
+/**
+ * Pages read in one index's order where the conditions are another's, which holds many of the
+ * table's rows (next/testing/ordered-page-pglite.test.ts).
+ */
+export const PAGE_INSTEAD_REACH = [
+  "one value",
+  "values",
+  "any of an array",
+  "any of a parameter",
+  "range",
+  "prefix and values",
+  "few rows: the index's own",
+  "another condition",
+  "rows",
+  "counted",
+  "left join",
+  "ascending",
+  "descending",
+  "offset",
+  "ties past the page",
+  "ties in no order",
+  "the range ended first",
+  "nulls",
+  "gave up",
+] as const;
+
 /** Index reads without the columns only their own condition used (narrow-reads-pglite.test.ts). */
 export const NARROW_READ_REACH = [
   "counted: none",

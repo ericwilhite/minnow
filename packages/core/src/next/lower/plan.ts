@@ -503,3 +503,20 @@ export function required<T>(value: T | null | undefined, what = "a planned value
 export function at<T>(items: ArrayLike<T>, index: number): T {
   return required(items[index], `item ${String(index)}`);
 }
+
+/** The operator `=` as `array_any` and `array_all` take it. */
+export const EQUALS: ScalarExpr = {
+  op: "literal",
+  type: { kind: "text" },
+  value: {
+    form: "flat",
+    type: { kind: "text" },
+    length: 1,
+    validity: null,
+    data: {
+      layout: "varlen",
+      bytes: new Uint8Array([0x3d]),
+      offsets: new Int32Array([0, 1]),
+    },
+  },
+};

@@ -59,6 +59,7 @@ const TABLE = Array.from({ length: ROWS }, (_, at) => {
   const id = at + 1;
   return { id, chat: id % 40, at: (id * 7919) % ROWS, seen: id % 3 === 0 ? id : null };
 });
+const FIBONACCI = new Set([1, 2, 3, 5, 8, 13, 21, 34]);
 const ids = (list: typeof TABLE) => list.map(({ id }) => [id]);
 const newest = [...TABLE].sort((a, b) => b.at - a.at);
 
@@ -118,13 +119,43 @@ describe.each([
     expect(pages).toEqual([]);
   });
 
-  it("leaves a source that reads another index's range alone", async () => {
+  it("leaves a source that reads another index's few rows alone", async () => {
     expect(
-      await rows("SELECT id FROM m WHERE seen > 20000 AND seen < 29990 ORDER BY at DESC LIMIT 5"),
+      await rows("SELECT id FROM m WHERE seen > 26000 AND seen < 29990 ORDER BY at DESC LIMIT 5"),
     ).toEqual(
-      ids(newest.filter(({ seen }) => seen !== null && seen > 20_000 && seen < 29_990).slice(0, 5)),
+      ids(newest.filter(({ seen }) => seen !== null && seen > 26_000 && seen < 29_990).slice(0, 5)),
     );
     expect(pages).toEqual([]);
+    expect(
+      await rows("SELECT id FROM m WHERE seen IN (3, 9, 300, 29999) ORDER BY at LIMIT 2"),
+    ).toEqual(
+      ids(
+        [...newest]
+          .reverse()
+          .filter(({ id }) => [3, 9, 300].includes(id))
+          .slice(0, 2),
+      ),
+    );
+    expect(pages).toEqual([]);
+  });
+
+  it.each([
+    ["a range", "seen > 3000 AND seen < 29990", (id: number) => id % 3 === 0 && id > 3000],
+    ["several keys", "chat IN (1, 2, 3, 5, 8, 13, 21, 34)", (id: number) => FIBONACCI.has(id % 40)],
+    [
+      "an array's keys",
+      "chat = ANY('{1,2,3,5,8,13,21,34}')",
+      (id: number) => FIBONACCI.has(id % 40),
+    ],
+  ])("reads the page where another index has many rows: %s", async (_, condition, passes) => {
+    const expected = newest.filter(({ id }) => passes(id) && id < 29_990).slice(0, 5);
+    expect(
+      await rows(`SELECT id FROM m WHERE ${condition} AND id < 29990 ORDER BY at DESC LIMIT 5`),
+    ).toEqual(ids(expected));
+    const [[found, tested] = [0, 0]] = pages;
+    expect(pages).toHaveLength(1);
+    expect(found).toBe(5);
+    expect(tested).toBeLessThan(100);
   });
 
   it("leaves a full-text condition to its own operator", async () => {

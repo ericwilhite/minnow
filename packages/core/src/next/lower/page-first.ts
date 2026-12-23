@@ -70,7 +70,7 @@ import { accessPath, estimatedDistinct } from "./access-path.js";
 import { atMostOneMatch, isNonThrowingPureExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
 import { rowsOf, swapped } from "./nearest-rows.js";
-import { at, column, columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
+import { at, column, columnsIn, EQUALS, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type FilterRel = Extract<Rel, { op: "filter" }>;
@@ -130,22 +130,6 @@ function keyExpr(expr: ScalarExpr): boolean {
 function mayBeNull(expr: ScalarExpr, input: readonly OutputColumn[]): boolean {
   return [...columnsIn(expr)].some((index) => input[index]?.nullable !== false);
 }
-
-const EQUALS: ScalarExpr = {
-  op: "literal",
-  type: { kind: "text" },
-  value: {
-    form: "flat",
-    type: { kind: "text" },
-    length: 1,
-    validity: null,
-    data: {
-      layout: "varlen",
-      bytes: new Uint8Array([0x3d]),
-      offsets: new Int32Array([0, 1]),
-    },
-  },
-};
 
 /** The predicate a restricted relation's rows must meet, over that relation's output. */
 interface KeyFilter {

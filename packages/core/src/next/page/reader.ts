@@ -147,6 +147,8 @@ export interface ChunkReadOptions {
 /** The reader could not charge bytes it must hold (a peeked, inflated or parsed structure). */
 export class PageBudgetError extends Error {
   readonly code = "MINNOW_PAGE_BUDGET";
+  /** PostgreSQL's out_of_memory. */
+  readonly sqlState = "53200";
   constructor(readonly bytes: number) {
     super(`The chunk reader needs ${String(bytes)} bytes the budget does not have`);
     this.name = "PageBudgetError";

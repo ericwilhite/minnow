@@ -172,6 +172,11 @@ export interface OrderedPage {
   /** What a row between the bounds must also satisfy, over `columns` (catalog ids). */
   readonly residual: ScalarExpr | null;
   readonly columns: readonly number[];
+  /**
+   * The source reads another index's rows, which may be few: the page is only tried where a scan
+   * would stand in for them. Its `residual` includes that index's keys or bounds.
+   */
+  readonly instead?: true;
 }
 
 export interface SortKey {
@@ -376,6 +381,7 @@ export type Rel =
       readonly scanOnly?: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
       /** Also output a row locator (type `locator`, last), as `scan.emitLocator` (additive). */
       readonly emitLocator?: boolean;
+      readonly page?: OrderedPage;
       readonly ends?: KeyEnds;
     })
   /**

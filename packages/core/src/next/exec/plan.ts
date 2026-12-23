@@ -2615,9 +2615,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
             scannableLookups.get(runtime)?.has(rel.id) === true,
-            rel.op === "indexRange" && rel.page !== undefined
+            rel.page !== undefined && rel.page.instead !== true
               ? (table) => pageLocators(runtime, rel, table)
               : undefined,
+            rel.page?.instead === true ? (table) => pagedTable(runtime, rel, table) : undefined,
           );
         };
       }
@@ -7635,7 +7636,11 @@ function visitRel(
     case "scan":
       return check(node.filter) || visitPage(node.page, onExpr, onSlot);
     case "keyLookup":
-      return node.keys.some((t) => checkAll(t)) || check(node.arrayKeys);
+      return (
+        node.keys.some((t) => checkAll(t)) ||
+        check(node.arrayKeys) ||
+        visitPage(node.page, onExpr, onSlot)
+      );
     case "indexRange":
       return (
         checkAll(node.lower?.keys) ||
@@ -7829,6 +7834,7 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         ...node,
         keys: node.keys.map((tuple) => tuple.map(mapE)),
         ...(node.arrayKeys === undefined ? {} : { arrayKeys: mapE(node.arrayKeys) }),
+        ...mapPage(node),
       };
     case "indexRange":
       return {

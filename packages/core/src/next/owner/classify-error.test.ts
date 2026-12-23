@@ -7,6 +7,7 @@ import {
   UniqueViolationError,
 } from "../access/modify.js";
 import { DivisionByZeroError, QueryCancelledError } from "../exec/errors.js";
+import { ExpressionMemoryError } from "../exec/kernels/vectors.js";
 import { PlanningError } from "../lower/errors.js";
 import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
 import { SequenceExhaustedError } from "../access/write-path.js";
@@ -16,6 +17,7 @@ import { UnsupportedEncodingError } from "../format/encoding.js";
 import { Governor, ValueTooLargeError } from "../memory/governor.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { UnsupportedPageLayoutError } from "../page/format.js";
+import { PageBudgetError } from "../page/reader.js";
 import { DatetimeSyntaxError } from "../temporal.js";
 import {
   LegacySnapshotError,
@@ -24,6 +26,7 @@ import {
   SnapshotVersionError,
 } from "../snapshot-errors.js";
 import { OwnershipLostError, StoreClosedError } from "../storage/contract.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { classifyError, type ErrorClassification } from "./classify-error.js";
 import { ProtocolClient } from "./client.js";
@@ -503,6 +506,13 @@ describe("1.0 classifyError()", () => {
         connectionUsable: true,
         sqlState: "53200",
       });
+    // Memory refused below a statement, without a loan left to retry with, is the same error.
+    for (const err of [
+      new ReadDeniedError(1024),
+      new PageBudgetError(1024),
+      new ExpressionMemoryError(1024),
+    ])
+      expect(classifyError(err), err.message).toEqual(classifyError(pressure));
     // Its figures cross as fields; a plain-object cause never becomes Error("[object Object]").
     const wiredOverCap = wireRoundTrip(overCap);
     expect(overCap.cause).toEqual({ requestedBytes: 1024, admittedBytes: 512 });

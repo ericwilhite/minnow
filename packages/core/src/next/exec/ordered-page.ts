@@ -33,7 +33,7 @@ import { selectedSegment } from "./late-fetch.js";
 import type { QueryRuntime } from "./run.js";
 import { TableScan, memoryScanBufferBytes } from "./table-scan.js";
 
-type Source = Extract<Rel, { op: "scan" | "indexRange" }>;
+type Source = Extract<Rel, { op: "scan" | "indexRange" | "keyLookup" }>;
 
 /** Tests see each page read, and may set what one may cost. */
 export interface OrderedPageObserver {

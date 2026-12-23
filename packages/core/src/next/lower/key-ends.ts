@@ -122,7 +122,9 @@ function within(node: Rel, wanted: Wanted, builder: PlanBuilder): Rel | null {
 /** How many leading columns of its index `lookup` holds equal. */
 function heldEqual(lookup: Lookup): number {
   if (lookup.op === "indexRange")
-    return lookup.page === undefined && !lookup.descending ? (lookup.equal ?? 0) : 0;
+    return (lookup.page === undefined || lookup.page.instead === true) && !lookup.descending
+      ? (lookup.equal ?? 0)
+      : 0;
   return (lookup.keys[0]?.length ?? 0) + (lookup.arrayKeys === undefined ? 0 : 1);
 }
 

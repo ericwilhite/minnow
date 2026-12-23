@@ -1591,6 +1591,8 @@ export async function runIndexAccess(
   mayScan = false,
   /** The rows of a page of the range, when only those are needed (ordered-page.ts). */
   pageOf?: (table: TableSnapshot) => Promise<Float64Array | null>,
+  /** What a scan must read of the table when only a page is needed: another index may have it. */
+  scanned?: (table: TableSnapshot) => MaybePromise<TableSnapshot>,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -1613,11 +1615,12 @@ export async function runIndexAccess(
   };
   const scanOnly = rel.scanOnly ?? [];
   const runArrayFallbackScan = async (
-    table: TableSnapshot,
+    whole: TableSnapshot,
     fallbackFilter: ScalarExpr | null,
     filterCacheBytes: number,
     abortSinkOnCancel: boolean,
   ): Promise<boolean> => {
+    const table = (await scanned?.(whole)) ?? whole;
     const scanGrant = runtime.governor.tryAdmit({
       label: `query#${String(runtime.request.queryId)}/keyLookup-filter#${String(rel.id)}`,
       minimumBytes: filterCacheBytes,

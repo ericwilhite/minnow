@@ -244,8 +244,10 @@ for the semver and stored-format compatibility policy.
 - **Pages by index (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order now reads the
   page's rows from the end of the index instead of the whole table. With an index on `(chat_id, sent_at)`,
   the newest 50 messages of a chat take about 3 ms in a table of a million rows, from 50 to 70 ms
-  before. Every page costs the same with keyset paging, `(sent_at, id) < ($1, $2)`. `max(sent_at)` and
-  `min(sent_at)` read one row. Rows that tie keep the order they had.
+  before. Every page costs the same with keyset paging, `(sent_at, id) < ($1, $2)`. A condition on
+  another indexed column, such as `status = 'open'` or `status IN (...)`, no longer keeps a page from
+  its index when many rows match: the newest 20 of 500,000 matches take 4 ms instead of 28.
+  `max(sent_at)` and `min(sent_at)` read one row. Rows that tie keep the order they had.
 - **Pages over joins and the newest row of each key (`@minnowdb/core`).** The usual list screens now
   read what the page shows, not the whole joined table. With 5,000 chats and 300,000 messages, 20
   chats with the latest message of each take 2 ms instead of 80, the newest 20 messages joined to their

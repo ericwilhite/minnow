@@ -72,7 +72,7 @@ export function planUsesAnyIndex(rel: Rel, indexIds: ReadonlySet<number>): boole
   if (indexIds.size === 0) return false;
   if ((rel.op === "keyLookup" || rel.op === "indexRange") && indexIds.has(rel.indexId)) return true;
   if (
-    (rel.op === "scan" || rel.op === "indexRange") &&
+    (rel.op === "scan" || rel.op === "indexRange" || rel.op === "keyLookup") &&
     rel.page !== undefined &&
     indexIds.has(rel.page.indexId)
   )

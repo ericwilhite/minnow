@@ -684,6 +684,8 @@ export { SpaceFailedError } from "../storage-errors.js";
 /** The caller's budget could not hold a read's lease. Borrow a loan of `bytes`, then retry. */
 export class ReadDeniedError extends Error {
   readonly code = "MINNOW_READ_DENIED";
+  /** PostgreSQL's out_of_memory, for the statement that had no loan left to retry with. */
+  readonly sqlState = "53200";
   constructor(readonly bytes: number) {
     super(`A read needs ${String(bytes)} bytes the budget does not have`);
     this.name = "ReadDeniedError";

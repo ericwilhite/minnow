@@ -28,7 +28,7 @@
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
 import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
-import { bigintBytes } from "../memory/governor.js";
+import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
 import {
   DecimalFrame,
@@ -1263,7 +1263,12 @@ export class PartitionStream {
     const averages = this.#calls.filter((s) => s.exact && s.call.fn === "avg").length;
     const bytes = BATCH_ROWS * (this.#calls.length * (9 + BIGINT_BYTES) + averages * 8);
     if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window's result batch does not fit");
+      throw new MemoryAdmissionError(
+        "window results",
+        bytes,
+        0,
+        "need memory the query does not have",
+      );
     const values = this.#calls.map(() => new Float64Array(BATCH_ROWS));
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
     const bigs: Array<bigint[] | null> = this.#calls.map(() => null);
