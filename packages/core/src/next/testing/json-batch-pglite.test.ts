@@ -10,6 +10,7 @@ import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, JSON_BATCH_REACH, JSON_GROUP_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
 import { Slice } from "../exec/slices.js";
 import { oracleRows } from "./differential-adapter.js";
 import { spooledCore, StorageCore } from "./storage-core.js";
@@ -44,16 +45,52 @@ interface Run {
   readonly spool: boolean;
   /** Every deadline check yields, so work stops and resumes wherever it can. */
   readonly hurried: boolean;
+  /** Which of the growths the writers only try for is refused (`refuseGrowth`), from 1. */
+  readonly refused?: number | undefined;
 }
 const run: fc.Arbitrary<Run> = fc.record({
   spool: fc.integer({ min: 0, max: 3 }).map((x) => x === 0),
   hurried: fc.integer({ min: 0, max: 3 }).map((x) => x === 0),
+  refused: fc.option(fc.integer({ min: 1, max: 12 }), { nil: undefined }),
 });
+/** Growths refused since the last comparison began. */
+let refusals = 0;
 const PLAIN: Run = { spool: false, hurried: false };
+/**
+ * Refuses the `at`-th growth a writer only tries for: it then falls back to a pass that measures
+ * first. Memory a step needs is still granted. Returns what ends it.
+ */
+function refuseGrowth(at: number): () => void {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with their receiver below
+  const { takeBytes, tryTakeBytes } = RowExpressionHost.prototype;
+  let needed = false,
+    tries = 0;
+  const needs = vi.spyOn(RowExpressionHost.prototype, "takeBytes");
+  needs.mockImplementation(function (this: RowExpressionHost, bytes) {
+    needed = true;
+    try {
+      return takeBytes.call(this, bytes);
+    } finally {
+      needed = false;
+    }
+  });
+  const wishes = vi.spyOn(RowExpressionHost.prototype, "tryTakeBytes");
+  wishes.mockImplementation(function (this: RowExpressionHost, bytes) {
+    if (needed || ++tries !== at) return tryTakeBytes.call(this, bytes);
+    refusals++;
+    return false;
+  });
+  return () => {
+    needs.mockRestore();
+    wishes.mockRestore();
+  };
+}
 /** Compares rows, or the SQLSTATE both refuse with. */
-async function compare(sql: string, { spool, hurried }: Run): Promise<Outcome> {
+async function compare(sql: string, { spool, hurried, refused }: Run): Promise<Outcome> {
   const expected = await outcome(async () => (await pg.query(sql)).rows);
   const due = hurried ? vi.spyOn(Slice.prototype, "due").mockReturnValue(true) : undefined;
+  refusals = 0;
+  const allowGrowth = refused === undefined ? undefined : refuseGrowth(refused);
   try {
     const actual = await outcome(async () => {
       const result = await (spool ? spooled : direct).execute(sql);
@@ -62,6 +99,7 @@ async function compare(sql: string, { spool, hurried }: Run): Promise<Outcome> {
     });
     expect(actual, sql).toEqual(expected);
   } finally {
+    allowGrowth?.();
     due?.mockRestore();
   }
   return expected;
@@ -278,6 +316,7 @@ it.each(seedsFor("next-json-batch", [0xb724, 0xb725]))(
           );
           if (how.hurried) reach.reach("every slice due");
           if (how.spool) reach.reach("spooled plan");
+          if (refusals > 0) reach.reach("a refused growth");
           for (const { sql, state } of built) {
             if (state !== "row error" && "rows" in result) reach.reach(state);
             if ("rows" in result && /\b[mb]\b/u.test(sql)) reach.reach("wide coefficient");
@@ -309,6 +348,51 @@ it.each(seedsFor("next-json-batch", [0xb724, 0xb725]))(
   },
   120000,
 );
+
+it("falls back to the measured pass wherever a growth is refused", async () => {
+  // Every third row is one the batch writer leaves to the resumable kernel, and the escapes of
+  // the others outgrow its first buffer: a refusal comes before, between and after such rows.
+  await both("CREATE TABLE refused_growth(id INTEGER PRIMARY KEY,s TEXT,n NUMERIC,d TEXT)");
+  await both(
+    `INSERT INTO refused_growth SELECT g,repeat(chr(1),50),CASE WHEN g%3=1 THEN 0.000000000000000000012 ELSE g END,CASE WHEN g%3=1 THEN '{"k":"'||repeat('w',5000)||'"}' ELSE '{"k":"'||repeat('v',90)||'"}' END FROM generate_series(1,60) x(g)`,
+  );
+  let reached = 0;
+  for (const value of [
+    "json_build_object('n',n,'s',s)",
+    "jsonb_build_object('n',n,'s',s)",
+    "json_build_array(n,s)",
+    "to_jsonb(q)",
+    "d::json->>'k'",
+    "d::json->'k'",
+  ])
+    for (let refused = 1; refused <= 12; refused++) {
+      const result = await compare(
+        `SELECT id,(${value})::text v FROM refused_growth q ORDER BY id`,
+        { ...PLAIN, refused },
+      );
+      expect(result).toHaveProperty("rows");
+      reached += refusals;
+    }
+  expect(reached).toBeGreaterThan(30);
+  // Reading a JSON column validates each document, in the fallback too. One batch: a document that
+  // nests too deep for its writer, plain ones whose growth is refused, and one with an escape no
+  // text can hold.
+  await both("CREATE TABLE refused_read(id INTEGER PRIMARY KEY,j JSON)");
+  const plain = `{"k":"${"v".repeat(900)}"}`,
+    deep = `{"k":"v","d":${"[".repeat(600)}${"]".repeat(600)}}`,
+    invalid = String.raw`{"k":"v","z":"\u0000"}`;
+  await both(
+    `INSERT INTO refused_read VALUES (1,'${deep}'),(2,'${plain}'),(3,'${plain}'),(4,'${invalid}')`,
+  );
+  for (let refused = 1; refused <= 12; refused++)
+    for (const read of ["j->>'k'", "j->'k'"])
+      expect(
+        await compare(`SELECT id,(${read})::text v FROM refused_read ORDER BY id`, {
+          ...PLAIN,
+          refused,
+        }),
+      ).toEqual({ state: "22P05" });
+});
 
 it("reads no field of a JSON document with an escape it cannot hold, as PostgreSQL", async () => {
   await both("CREATE TABLE escapes_nul(id INTEGER PRIMARY KEY,j JSON)");

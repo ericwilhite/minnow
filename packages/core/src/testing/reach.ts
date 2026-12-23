@@ -6275,6 +6275,7 @@ export const JSON_BATCH_REACH = [
   "row error",
   "spooled plan",
   "every slice due",
+  "a refused growth",
 ] as const;
 
 /** Columns of number text cast to each number type (next/testing/text-casts-pglite.test.ts). */
