@@ -274,6 +274,18 @@ SELECT customer_id,
 FROM orders
 ```
 
+A frame can span a length of time. The offset is an `INTERVAL`, and the `ORDER BY` is one `DATE`,
+`TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` expression. Give the shared part of a window a name with
+`WINDOW`, and add an order or a frame where you use it:
+
+```sql
+SELECT customer_id, placed_at,
+       SUM(total) OVER (w RANGE BETWEEN INTERVAL '30 days' PRECEDING AND CURRENT ROW) AS last_30_days,
+       COUNT(*) OVER (w ROWS UNBOUNDED PRECEDING) AS order_number
+FROM orders
+WINDOW w AS (PARTITION BY customer_id ORDER BY placed_at)
+```
+
 Top-N per group (`ROW_NUMBER()`, `RANK()`, or `DENSE_RANK() <= k`) uses a dedicated bounded fast path:
 
 ```sql

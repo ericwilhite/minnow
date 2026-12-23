@@ -1,3 +1,5 @@
+import type { Expression } from "../plan/model.js";
+
 /** Parser-owned frame precision and literal types, kept outside the logical plan fields. */
 export interface FrameOffsetMetadata {
   readonly text?: string;
@@ -9,6 +11,8 @@ export interface FrameOffsetMetadata {
   readonly numeric?: true;
   /** Rounded ROWS/GROUPS integer, or integer RANGE literal, beyond the safe double range. */
   readonly exact?: bigint;
+  /** An offset that is not a plain number, parameter or NULL (`INTERVAL '1 day'`, `'1 day'`). */
+  readonly expression?: Expression;
 }
 
 const frameOffsets = new WeakMap<object, FrameOffsetMetadata>();

@@ -89,7 +89,7 @@ import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
 import { columnsRead } from "../ir/columns-read.js";
-import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey, WindowFrameBound } from "../ir/ir.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
@@ -250,6 +250,8 @@ import {
   validateWindowSpec,
   type WindowFunctionSpec,
 } from "./window.js";
+import type { FrameBound } from "./window-frames.js";
+import { intervalSign, temporalKey } from "./window-interval.js";
 
 import { windowSuppliesOrder } from "./window-order.js";
 
@@ -1004,12 +1006,28 @@ function setupWindow(
         fallback !== undefined && fallback.op !== "literal" && fallback.op !== "param"
           ? compileExpr(fallback, context)
           : null;
-      const scalar = (expr: ScalarExpr | null): number | null => {
-        if (expr === null) return null;
-        if (expr.op !== "literal" && expr.op !== "param")
-          throw new UnsupportedPlanError("a row-dependent window frame offset", {
+      const frameBound = (bound: WindowFrameBound): FrameBound => {
+        const expr = bound.offset;
+        if (expr?.type.kind !== "interval") return { kind: bound.kind, offset: scalar(expr) };
+        const compiled = compileExpr(expr, context);
+        if (validating) return { kind: bound.kind, offset: 0 };
+        const [flat, at] = slotOf(compiled.evaluate(EMPTY, null), 0);
+        if (!isValidSlot(flat, at) || flat.data.layout !== "interval")
+          return { kind: bound.kind, offset: null };
+        const interval = {
+          months: flat.data.months[at] ?? 0,
+          days: flat.data.days[at] ?? 0,
+          micros: int64At(flat.data.micros, at),
+        };
+        const key = temporalKey(rel.orderBy[0]?.expr.type);
+        if (key === null)
+          throw new UnsupportedPlanError("an INTERVAL frame offset over this key", {
             construct: "window",
           });
+        return { kind: bound.kind, offset: intervalSign(interval, key), interval };
+      };
+      const scalar = (expr: ScalarExpr | null): number | null => {
+        if (expr === null) return null;
         if (!["int32", "int64", "float32", "float64"].includes(expr.type.kind))
           throw new UnsupportedPlanError("a non-numeric window frame offset", {
             construct: "window",
@@ -1017,7 +1035,7 @@ function setupWindow(
         const range = call.frame?.unit === "range";
         // B7 represents RANGE offsets as doubles. A parameter might require more than 53 bits;
         // refuse that capability at prepare rather than discovering it after reading input.
-        if (range && expr.type.kind === "int64" && expr.op === "param")
+        if (range && expr.type.kind === "int64" && expr.op !== "literal")
           throw new UnsupportedPlanError("an int64 RANGE offset parameter", {
             construct: "window",
           });
@@ -1071,8 +1089,8 @@ function setupWindow(
             ? null
             : {
                 ...call.frame,
-                start: { kind: call.frame.start.kind, offset: scalar(call.frame.start.offset) },
-                end: { kind: call.frame.end.kind, offset: scalar(call.frame.end.offset) },
+                start: frameBound(call.frame.start),
+                end: frameBound(call.frame.end),
               },
       };
     });

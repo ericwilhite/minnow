@@ -1618,7 +1618,7 @@ export const RANGE_KEY_STATES = [
   "numeric special",
   "float infinite",
   "float NaN",
-  "temporal refused",
+  "temporal",
 ] as const;
 
 /** Frame offset errors against PostgreSQL (review B6-p2b-3 finding 3). */
@@ -1626,7 +1626,9 @@ export const FRAME_OFFSET_STATES = [
   "accepted",
   "null offset",
   "negative offset",
-  "refused",
+  // A constant string takes the type its unit or key wants; an INTERVAL suits no numeric key.
+  "string offset accepted",
+  "interval offset refused",
   // Review B6-p2b-4: a minus sign on zero is zero; ROWS / GROUPS round decimals to bigint; a
   // decimal on an integer RANGE key is PostgreSQL's 0A000.
   "signed zero accepted",
@@ -16015,6 +16017,24 @@ export const PREDICATE_PRECEDENCE_REACH = [
   "where",
   "case",
   "join",
+] as const;
+
+/** next/testing/window-interval-pglite.test.ts: each key, direction and spelling of an offset. */
+export const WINDOW_INTERVAL_REACH = [
+  ...["d", "ts", "tz", "t"].flatMap((column) =>
+    ["PRECEDING", "FOLLOWING"].flatMap((kind) => [`${column} ${kind}`, `${column} ${kind} DESC`]),
+  ),
+  "INTERVAL '$'",
+  "'$'",
+  "'$'::interval",
+  "CAST('$' AS INTERVAL)",
+  "months",
+  "infinite offset",
+  "exclude",
+  "partitioned",
+  "22008",
+  "22013",
+  "42P20",
 ] as const;
 
 /** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */

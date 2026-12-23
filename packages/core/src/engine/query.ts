@@ -11235,6 +11235,12 @@ function rewriteUpsertExpression(
   return rewrite(expression);
 }
 
+interface OverClause {
+  partitionBy: Expression[];
+  orderBy: Array<{ expression: Expression; direction: "asc" | "desc"; nulls?: "first" | "last" }>;
+  frame?: WindowFrame;
+}
+
 const LIKE_OPERATORS: ReadonlyMap<string, PredicateOperator> = new Map([
   ["~~", "LIKE"],
   ["!~~", "NOT LIKE"],
@@ -13622,6 +13628,13 @@ class Parser {
     const enclosingWindows = this.#namedWindows;
     this.#namedWindows = this.#scanNamedWindows();
     try {
+      if (recordDeclaredTypes) {
+        // PostgreSQL also checks the definitions no OVER names, before any OVER that extends one.
+        // A `?` in a definition is numbered where the definition is used.
+        const placeholders = this.#positionalParameters;
+        for (const { start } of this.#namedWindows.values()) this.#windowAt(start);
+        this.#positionalParameters = placeholders;
+      }
       return this.#selectBlockBody(sql);
     } finally {
       this.#namedWindows = enclosingWindows;
@@ -16827,32 +16840,62 @@ class Parser {
     return call;
   }
 
-  #overClause(): {
-    partitionBy: Expression[];
-    orderBy: Array<{ expression: Expression; direction: "asc" | "desc"; nulls?: "first" | "last" }>;
-    frame?: WindowFrame;
-  } {
+  /**
+   * The window a specification starts from: `(w ORDER BY x)` takes w's PARTITION BY and ORDER BY.
+   * `start` is the specification's own place: a definition sees only the ones before it.
+   */
+  #baseWindow(start: number): (OverClause & { name: string }) | undefined {
+    const token = this.#peek();
+    if (
+      token.kind !== "identifier" ||
+      (token.quoted !== true && /^(?:PARTITION|ORDER|ROWS|RANGE|GROUPS)$/iu.test(token.text))
+    )
+      return undefined;
+    const name = this.#identifier();
+    const base = this.#namedWindows.get(name);
+    const inDefinitions = [...this.#namedWindows.values()].some((w) => w.start === start);
+    if (base === undefined || (inDefinitions && base.start >= start))
+      throw new TypeError(`Unknown window name: ${name}`);
+    return { name, ...this.#windowAt(base.start) };
+  }
+
+  /** The window specification written at a token, read again without moving on. */
+  #windowAt(start: number): OverClause {
+    const resume = this.#index;
+    this.#index = start;
+    try {
+      return this.#overClause();
+    } finally {
+      this.#index = resume;
+    }
+  }
+
+  #overClause(): OverClause {
     if (this.#peek().kind === "identifier") {
       // T620: OVER w re-enters the definition the WINDOW clause gave that name.
       const name = this.#identifier();
       const definition = this.#namedWindows.get(name);
       if (definition === undefined) throw new TypeError(`Unknown window name: ${name}`);
-      const resume = this.#index;
-      this.#index = definition.start;
-      try {
-        return this.#overClause();
-      } finally {
-        this.#index = resume;
-      }
+      return this.#windowAt(definition.start);
     }
+    const start = this.#index;
     this.#expectPunctuation("(");
     const partitionBy: Expression[] = [];
+    const base = this.#baseWindow(start);
+    if (base !== undefined) partitionBy.push(...base.partitionBy);
     if (this.#isKeyword("PARTITION")) {
+      if (base !== undefined)
+        throw new TypeError(`cannot override PARTITION BY clause of window "${base.name}"`);
       this.#keyword("PARTITION");
       this.#keyword("BY");
       partitionBy.push(...this.#expressionList());
     }
-    const orderBy = this.#orderByClause();
+    if (base !== undefined && base.orderBy.length > 0 && this.#isKeyword("ORDER"))
+      throw new TypeError(`cannot override ORDER BY clause of window "${base.name}"`);
+    if (base?.frame !== undefined)
+      throw new TypeError(`cannot copy window "${base.name}" because it has a frame clause`);
+    const orderBy =
+      base !== undefined && base.orderBy.length > 0 ? base.orderBy : this.#orderByClause();
     let frame: WindowFrame | undefined;
     if (this.#isKeyword("ROWS") || this.#isKeyword("RANGE") || this.#isKeyword("GROUPS")) {
       const unit = this.#isKeyword("ROWS") ? "rows" : this.#isKeyword("RANGE") ? "range" : "groups";
@@ -16930,6 +16973,12 @@ class Parser {
       this.#keyword("CURRENT");
       this.#keyword("ROW");
       return { kind: "current-row" };
+    }
+    if (recordDeclaredTypes && !this.#plainFrameOffset()) {
+      const expression = this.#additive();
+      const kind = this.#isKeyword("PRECEDING") ? "preceding" : "following";
+      this.#keyword(kind.toUpperCase());
+      return rememberFrameOffset<WindowFrame["start"]>({ kind, offset: 0 }, { expression });
     }
     if (recordDeclaredTypes && (this.#peek().kind === "parameter" || this.#isKeyword("NULL"))) {
       let metadata;
@@ -17033,6 +17082,20 @@ class Parser {
     }
     this.#keyword("FOLLOWING");
     return rememberFrameOffset<WindowFrame["start"]>({ kind: "following", offset }, metadata);
+  }
+
+  /** Whether a frame offset is one number, parameter or NULL, which have their own handling. */
+  #plainFrameOffset(): boolean {
+    const first = this.#peek();
+    const signed = first.kind === "operator" && (first.text === "-" || first.text === "+");
+    const token = signed ? this.tokens[this.#index + 1] : first;
+    if (
+      token?.kind !== "number" &&
+      (signed || (first.kind !== "parameter" && !this.#isKeyword("NULL")))
+    )
+      return false;
+    const after = this.tokens[this.#index + (signed ? 2 : 1)];
+    return after?.kind === "identifier" && /^(?:PRECEDING|FOLLOWING)$/iu.test(after.text);
   }
 
   /**

@@ -4,8 +4,8 @@
  * testing/ir-reference.ts on rebuild/lower-p2b, follows them too):
  *
  * - **Peers** are rows with equal ORDER BY keys; without ORDER BY every row is a peer.
- * - **Frames.** ROWS counts rows, GROUPS counts peer groups, RANGE compares the (single, numeric)
- *   ORDER BY key with the offset along the sort direction; a NULL key frames only its NULL peers.
+ * - **Frames.** ROWS counts rows, GROUPS counts peer groups, RANGE compares the (single) ORDER BY
+ *   key with the offset along the sort direction (an INTERVAL offset: window-interval.ts); a NULL key frames only its NULL peers.
  *   CURRENT ROW is the row (ROWS) or its peer group's edge (RANGE, GROUPS). A null frame is
  *   PostgreSQL's default: RANGE UNBOUNDED PRECEDING to CURRENT ROW with ORDER BY, the whole
  *   partition without. EXCLUDE CURRENT ROW / GROUP / TIES remove the row, its peers, or its
@@ -25,6 +25,16 @@
 import type { VarianceFn } from "../ir/ir.js";
 import { isVariance, WindowFloat, type Float8Final } from "./window-float.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
+import {
+  compareTarget,
+  exactKeyMicros,
+  IntervalTarget,
+  keyMicros,
+  pastSafe,
+  targetOverflow,
+  type IntervalOffset,
+  type TemporalKey,
+} from "./window-interval.js";
 
 /** Fixed-cost prefix/frame work between task-clock checks. */
 export const WINDOW_STEP_ROWS = 1024;
@@ -37,6 +47,8 @@ export interface FrameBound {
   readonly kind: FrameBoundKind;
   /** The offset of `preceding` / `following` (a constant of the query); null otherwise. */
   readonly offset: number | null;
+  /** The offset over a DATE, TIMESTAMP or TIME key; `offset` is then its sign. */
+  readonly interval?: IntervalOffset;
 }
 
 export interface Frame {
@@ -80,6 +92,8 @@ export interface RangeKey {
   readonly descending: boolean;
   /** Whether NULLs sort first (they then precede every number). */
   readonly nullsFirst: boolean;
+  /** The key's kind when INTERVAL offsets can apply to it. */
+  readonly temporal?: TemporalKey | null;
 }
 
 /** Fills the group arrays from per-row "starts a new peer group" flags (`newGroup[0]` is 1). */
@@ -176,6 +190,18 @@ export function* frameBounds(
       continue;
     }
     if (key === null) throw new TypeError("RANGE with an offset needs one numeric ORDER BY key");
+    if (bound.interval !== undefined) {
+      yield* intervalBounds(
+        key,
+        peers,
+        bound.interval,
+        bound.kind === "preceding",
+        end,
+        out,
+        slice,
+      );
+      continue;
+    }
     yield* rangeBounds(key, peers, sign * offset, end, out, slice);
   }
 }
@@ -246,6 +272,49 @@ function* rangeBounds(
       out[i] = p - 1;
     } else {
       while (p < n && !contains(p)) p++;
+      out[i] = p;
+    }
+    if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+  }
+}
+
+/** `rangeBounds` for an INTERVAL offset: the same walk against each row's own target. */
+function* intervalBounds(
+  key: RangeKey,
+  peers: Peers,
+  offset: IntervalOffset,
+  preceding: boolean,
+  end: boolean,
+  out: Int32Array,
+  slice: Slice,
+): SlicedJob<void> {
+  const n = peers.n;
+  const { values, valid, descending, nullsFirst } = key;
+  const kind = key.temporal ?? null;
+  if (kind === null) throw new TypeError("An INTERVAL frame offset needs a temporal ORDER BY key");
+  const big = key.big ?? null;
+  const target = new IntervalTarget(offset, kind, preceding, end, descending);
+  const bigAt = (j: number) => (big === null ? null : (big[j] ?? 0n));
+  // −1, 0, 1: row j's key (along the direction) against the target; NULLs below or above.
+  const cmp = (j: number): number => {
+    if (valid[j] !== 1) return nullsFirst ? -1 : 1;
+    const micros = keyMicros(kind, values[j] ?? 0, bigAt(j));
+    const exact = pastSafe(micros) ? exactKeyMicros(micros, bigAt(j)) : 0n;
+    return compareTarget(micros, exact, target.value, target.big, descending);
+  };
+  let p = 0;
+  for (let i = 0; i < n; i++) {
+    if (valid[i] === 0) {
+      out[i] = (end ? peers.end[i] : peers.start[i]) ?? i;
+      continue;
+    }
+    target.next(keyMicros(kind, values[i] ?? 0, bigAt(i)), bigAt(i));
+    if (Number.isNaN(target.value)) throw targetOverflow();
+    if (end) {
+      while (p < n && cmp(p) <= 0) p++;
+      out[i] = p - 1;
+    } else {
+      while (p < n && cmp(p) < 0) p++;
       out[i] = p;
     }
     if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;

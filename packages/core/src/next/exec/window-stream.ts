@@ -44,6 +44,16 @@ import { ColumnStore, nullConstant } from "./column-store.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import type { Slice, SlicedJob } from "./slices.js";
 import type { SpilledRun } from "./spill-pages.js";
+import {
+  compareTarget,
+  exactKeyMicros,
+  IntervalTarget,
+  keyMicros,
+  pastSafe,
+  targetOverflow,
+  temporalKey,
+  type TemporalKey,
+} from "./window-interval.js";
 import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
@@ -136,6 +146,14 @@ function needsCount(call: StreamFunction, ordered: boolean): boolean {
   return effective(call, ordered).end.kind === "unbounded-following";
 }
 
+/** One INTERVAL frame bound's targets by ring row (window-interval.ts). */
+interface RowTargets {
+  readonly next: IntervalTarget;
+  values: Float64Array;
+  /** Exact targets, live with `#keyBig`. */
+  big: bigint[] | null;
+}
+
 /** Per-call state over the ring. */
 interface CallState {
   readonly call: StreamFunction;
@@ -173,6 +191,8 @@ interface CallState {
   runCount: number;
   runExtreme: number;
   runSeen: boolean;
+  /** Each ring row's targets for an INTERVAL frame offset: the start's, then the end's. */
+  readonly targets: ReadonlyArray<RowTargets | null>;
   /** Pass A totals. */
   totalSum: number;
   totalBig: bigint | null;
@@ -284,6 +304,8 @@ export class PartitionStream {
   #keyBig: bigint[] | null = null;
   /** Whether a call has a RANGE frame (its offsets compare the first key). */
   readonly #ranged: boolean;
+  /** The first key's kind when a frame has an INTERVAL offset: `#key` then holds microseconds. */
+  readonly #temporal: TemporalKey | null;
   #defaultRow: WindowOwner<Uint16Array> | null = null;
   /** Bigint ring arrays live (each charged BIGINT_BYTES a ring slot). */
   #bigArrays = 0;
@@ -305,6 +327,11 @@ export class PartitionStream {
     this.#groups = this.#groupBase = retiredGroups;
     this.#ordered = spec.orderBy.length > 0;
     this.#ranged = spec.functions.some((call) => call.frame?.unit === "range");
+    this.#temporal = spec.functions.some(
+      (call) => call.frame?.start.interval !== undefined || call.frame?.end.interval !== undefined,
+    )
+      ? temporalKey(spec.types[spec.orderBy[0]?.column ?? 0])
+      : null;
     this.#orderColumns = spec.orderBy.map((key) => key.column);
     this.#prev = new ColumnStore(
       this.#orderColumns.map((c) => spec.types[c] ?? { kind: "int32", bits: 32 }),
@@ -363,6 +390,21 @@ export class PartitionStream {
         runCount: 0,
         runExtreme: Number.NaN,
         runSeen: false,
+        targets: [frame.start, frame.end].map((bound, index) =>
+          bound.interval === undefined || this.#temporal === null
+            ? null
+            : {
+                next: new IntervalTarget(
+                  bound.interval,
+                  this.#temporal,
+                  bound.kind === "preceding",
+                  index === 1,
+                  spec.orderBy[0]?.direction === "desc",
+                ),
+                values: new Float64Array(0),
+                big: null,
+              },
+        ),
         totalSum: floating && call.fn === "sum" ? -0 : 0,
         totalBig: null,
         totalCount: 0,
@@ -641,6 +683,8 @@ export class PartitionStream {
       s.count = grow(s.count, (n) => new Float64Array(n));
       s.extreme = grow(s.extreme, (n) => new Float64Array(n));
       if (s.squares !== null) s.squares = grow(s.squares, (n) => new Float64Array(n));
+      for (const target of s.targets)
+        if (target !== null) target.values = grow(target.values, (n) => new Float64Array(n));
     }
     // Bigint backing arrays also grow at explicit capacities: no uncharged push/splice
     // spare capacity. Their replacements overlap the old arrays under the charge above.
@@ -656,6 +700,7 @@ export class PartitionStream {
       s.big = growBig(s.big);
       s.vBig = growBig(s.vBig);
       s.extremeBig = growBig(s.extremeBig);
+      for (const target of s.targets) if (target !== null) target.big = growBig(target.big);
     }
     this.#capacity = capacity;
     old?.release();
@@ -668,6 +713,7 @@ export class PartitionStream {
       9 +
       this.#calls.length * (8 + 1 + 8 + 8 + 8) +
       this.#calls.filter((s) => s.squares !== null).length * 8 +
+      this.#calls.reduce((sum, s) => sum + s.targets.filter((t) => t !== null).length, 0) * 8 +
       this.#bigArrays * BIGINT_BYTES
     );
   }
@@ -722,6 +768,11 @@ export class PartitionStream {
       moveBig(s.big);
       moveBig(s.vBig);
       moveBig(s.extremeBig);
+      for (const target of s.targets) {
+        if (target === null) continue;
+        move(target.values);
+        moveBig(target.big);
+      }
     }
     moveBig(this.#keyBig);
     this.#base += drop;
@@ -791,14 +842,17 @@ export class PartitionStream {
         columns[this.#orderColumns[0] ?? 0] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
         r,
       );
+      if (this.#temporal !== null) key.value = keyMicros(this.#temporal, key.value, key.big);
       this.#key[at] = key.value;
       this.#keyOk[at] = key.ok ? 1 : 0;
+      if (this.#temporal !== null) this.#setTargets(at, key);
       // A RANGE key past 2^53 keeps its exact value (review B7-p2d-1 #3).
-      if (this.#keyBig === null && key.ok && wide(key)) {
+      else if (this.#keyBig === null && key.ok && wide(key)) {
         this.#keyBig = this.#newBigArray();
         for (let k = 0; k < at; k++) this.#keyBig[k] = BigInt(this.#key[k] ?? 0);
       }
-      if (this.#keyBig !== null) this.#keyBig[at] = key.ok ? (key.big ?? BigInt(key.value)) : 0n;
+      if (this.#keyBig !== null)
+        this.#keyBig[at] = key.ok ? exactKeyMicros(key.value, key.big) : 0n;
     }
     for (const s of this.#calls) {
       const arg = s.call.arg;
@@ -851,6 +905,31 @@ export class PartitionStream {
       if (s.extremeBig !== null) s.extremeBig[at] = s.runExtremeBig ?? 0n;
     }
     this.#read++;
+  }
+
+  /** A row's targets for each INTERVAL bound; exact arrays go live when one needs them. */
+  #setTargets(at: number, key: { ok: boolean; value: number; big: bigint | null }): void {
+    let exact = key.ok && pastSafe(key.value);
+    for (const s of this.#calls)
+      for (const target of s.targets) {
+        if (target === null) continue;
+        if (key.ok) target.next.next(key.value, key.big);
+        target.values[at] = key.ok ? target.next.value : 0;
+        exact ||= key.ok && pastSafe(target.next.value);
+      }
+    const widen = (values: Float64Array): bigint[] => {
+      const big = this.#newBigArray();
+      for (let k = 0; k < at; k++) big[k] = exactKeyMicros(values[k] ?? 0, null);
+      return big;
+    };
+    if (exact) this.#keyBig ??= widen(this.#key);
+    if (this.#keyBig === null) return;
+    for (const s of this.#calls)
+      for (const target of s.targets) {
+        if (target === null) continue;
+        target.big ??= widen(target.values);
+        target.big[at] = key.ok ? target.next.big : 0n;
+      }
   }
 
   /** The first row of group g, or −1 when not known yet. */
@@ -928,6 +1007,9 @@ export class PartitionStream {
         const st = this.#groupStart(target);
         return st < 0 ? null : st;
       }
+      const target = s.targets[end ? 1 : 0];
+      if (target !== null && target !== undefined)
+        return this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g));
       return this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
     }
   }
@@ -941,6 +1023,49 @@ export class PartitionStream {
     const b = this.#bound(s, i, s.frame.end, true);
     if (a === null || b === null) return null;
     return [a, b];
+  }
+
+  /** `#rangeBound` for an INTERVAL offset: a search of the sorted keys for row i's own target. */
+  #targetBound(
+    i: number,
+    targets: RowTargets,
+    end: boolean,
+    ps: number,
+    pe: number,
+  ): number | null {
+    const at = i - this.#base;
+    if (this.#keyOk[at] !== 1) return end ? (pe < 0 ? null : pe) : ps;
+    const target = targets.values[at] ?? 0;
+    if (Number.isNaN(target)) throw targetOverflow();
+    // The row's own key: its peers' edge, whatever peers have left the ring.
+    if (target === this.#key[at] && !pastSafe(target)) return end ? (pe < 0 ? null : pe) : ps;
+    const targetBig = targets.big?.[at] ?? 0n;
+    const descending = this.spec.orderBy[0]?.direction === "desc";
+    const nullLow = this.spec.orderBy[0]?.nulls === "first";
+    // −1, 0, 1: row j's key (along the direction) against the target; NULLs below or above.
+    const cmp = (j: number): number => {
+      const k = j - this.#base;
+      if (this.#keyOk[k] !== 1) return nullLow ? -1 : 1;
+      return compareTarget(
+        this.#key[k] ?? 0,
+        this.#keyBig?.[k] ?? 0n,
+        target,
+        targetBig,
+        descending,
+      );
+    };
+    // The first ring row past the target (an end) or not before it (a start).
+    let low = this.#base;
+    let high = this.#read;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const order = cmp(middle);
+      if (end ? order <= 0 : order < 0) low = middle + 1;
+      else high = middle;
+    }
+    if (low >= this.#read && !this.#ended) return null;
+    if (end) return low - 1;
+    return low >= this.#read ? this.#total() : low;
   }
 
   /** RANGE offset bound of row i (keys sorted along the direction; NULLs frame their peers). */

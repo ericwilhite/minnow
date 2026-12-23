@@ -379,7 +379,7 @@ export function canImplicitlyCast(from: PhysicalType, to: PhysicalType): boolean
 const NUMERIC_KINDS = new Set(["int32", "int64", "float32", "float64", "decimal"]);
 
 /** PostgreSQL's assignment context: implicit casts, numeric narrowing, anything to text. */
-function canAssign(from: PhysicalType, to: PhysicalType): boolean {
+export function canAssign(from: PhysicalType, to: PhysicalType): boolean {
   if (canImplicitlyCast(from, to)) return true;
   if (NUMERIC_KINDS.has(from.kind) && NUMERIC_KINDS.has(to.kind)) return true;
   if (to.kind === "text") return true;

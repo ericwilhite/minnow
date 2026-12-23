@@ -1,6 +1,7 @@
 import {
   childExpressions,
   expressionSignatureWithIdentifiers,
+  hasAggregate,
   hasExplicitOrderDirection,
 } from "../../engine/query.js";
 import { mint, NUL } from "../../engine/minted-names.js";
@@ -32,8 +33,11 @@ import type {
 } from "../../plan/model.js";
 import {
   baseType,
+  canAssign,
+  canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  operandName,
   rememberWindowWrapperInfo,
   sameOrderExpression,
   type Typed,
@@ -55,6 +59,7 @@ const NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const INT8: PhysicalType = { kind: "int64" };
 const INT4: PhysicalType = { kind: "int32", bits: 32 };
 const FLOAT8: PhysicalType = { kind: "float64" };
+const INTERVAL: PhysicalType = { kind: "interval" };
 
 const RANKING: Readonly<Record<string, string>> = {
   ROW_NUMBER: "row_number",
@@ -182,6 +187,84 @@ function fallbackOf(
   return coerce(typed, type, "implicit", builder.parameters).expr;
 }
 
+/** The ordering types whose RANGE offset is an INTERVAL (PostgreSQL's in_range for each). */
+function temporalKey(type: PhysicalType): boolean {
+  return type.kind === "date" || type.kind === "timestamp" || type.kind === "time";
+}
+
+/** Whether PostgreSQL has an in_range function for a key's type. */
+function hasRange(type: PhysicalType): boolean {
+  return (
+    temporalKey(type) ||
+    ["int32", "int64", "float32", "float64", "decimal", "interval"].includes(type.kind)
+  );
+}
+
+function noRange(key: PhysicalType, offset?: PhysicalType): PlanningError {
+  return new PlanningError(
+    `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${operandName(key)}${
+      offset === undefined ? "" : ` and offset type ${operandName(offset)}`
+    }`,
+    "0A000",
+  );
+}
+
+/** A frame offset written as an expression: a constant of the query, as PostgreSQL requires. */
+function offsetExpression(
+  expression: Expression,
+  unit: WindowFrame["unit"],
+  builder: PlanBuilder,
+): Typed {
+  const check = (node: Expression): void => {
+    if (node.kind === "column")
+      throw new PlanningError(
+        `argument of ${unit.toUpperCase()} must not contain variables`,
+        "42P10",
+      );
+    if (node.kind === "subquery" || node.kind === "exists")
+      throw unsupported("window", "a subquery in a window frame offset");
+    if (node.kind === "window")
+      throw new PlanningError(
+        `window functions are not allowed in window ${unit.toUpperCase()}`,
+        "42P20",
+      );
+    childExpressions(node).forEach(check);
+  };
+  check(expression);
+  if (hasAggregate(expression))
+    throw new PlanningError(
+      `aggregate functions are not allowed in window ${unit.toUpperCase()}`,
+      "42803",
+    );
+  return lowerExpression(expression, { column: () => undefined }, builder.state);
+}
+
+/** ROWS and GROUPS take a bigint, as an assignment would. */
+function countOffset(written: Typed, unit: WindowFrame["unit"], builder: PlanBuilder): ScalarExpr {
+  if (written.pending === undefined && !canAssign(written.expr.type, INT8))
+    throw new PlanningError(
+      `argument of ${unit.toUpperCase()} must be type bigint, not type ${operandName(written.expr.type)}`,
+      "42804",
+    );
+  return coerce(written, INT8, "assignment", builder.parameters).expr;
+}
+
+/** A RANGE offset in the type of its key's in_range function; an untyped constant takes it. */
+function rangeOffset(
+  written: Typed,
+  key: PhysicalType,
+  type: PhysicalType,
+  builder: PlanBuilder,
+): ScalarExpr {
+  if (written.pending === undefined) {
+    const from = written.expr.type;
+    // PostgreSQL also supplies cross-width in_range(int4,int4,int8).
+    if (key.kind === "int32" && from.kind === "int64") return written.expr;
+    if (!canImplicitlyCast(from, type)) throw noRange(key, from);
+  }
+  return coerce(written, type, "implicit", builder.parameters).expr;
+}
+
 function frameOf(
   frame: WindowFrame | undefined,
   orderType: PhysicalType | null,
@@ -194,9 +277,13 @@ function frameOf(
       ? FLOAT8
       : orderType?.kind === "decimal"
         ? baseType(orderType)
-        : orderType;
+        : orderType !== null && temporalKey(orderType)
+          ? INTERVAL
+          : orderType;
   const bound = (input: WindowFrame["start"]): WindowFrameBound => {
     if (input.offset === undefined) return { kind: input.kind, offset: null };
+    if (frame.unit === "range" && orderType !== null && !hasRange(orderType))
+      throw noRange(orderType);
     // Parser-owned metadata preserves the exact literal without adding public model fields.
     const metadata = frameOffsetMetadata(input);
     if (metadata?.nullOffset === true)
@@ -213,10 +300,26 @@ function frameOf(
       );
       return { kind: input.kind, offset: { op: "param", slot: metadata.parameter, type } };
     }
+    if (metadata?.expression !== undefined) {
+      const written = offsetExpression(metadata.expression, frame.unit, builder);
+      if (frame.unit !== "range")
+        return { kind: input.kind, offset: countOffset(written, frame.unit, builder) };
+      if (orderType === null || rangeOffsetType === null)
+        throw new PlanningError("RANGE with offset requires exactly one ORDER BY column", "42P20");
+      return {
+        kind: input.kind,
+        offset: rangeOffset(written, orderType, rangeOffsetType, builder),
+      };
+    }
     const exact = metadata?.exact ?? input.offset;
     if (frame.unit !== "range") return { kind: input.kind, offset: int(exact, INT8) };
     if (orderType === null)
       throw new PlanningError("RANGE with offset requires exactly one ORDER BY column", "42P20");
+    if (temporalKey(orderType))
+      throw noRange(
+        orderType,
+        metadata?.numeric === true ? NUMERIC : typeof exact === "bigint" ? INT8 : INT4,
+      );
     // PostgreSQL's in_range takes an integer key with an integer offset only: a decimal literal
     // (`0.5`, `-0.0`) is numeric there, refused before its value is checked.
     if (metadata?.numeric === true && (orderType.kind === "int32" || orderType.kind === "int64"))

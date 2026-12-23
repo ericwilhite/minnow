@@ -159,6 +159,16 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT count(*) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM a",
     "GROUPS frames require ORDER BY inside",
   ],
+  ["SELECT count(*) OVER w FROM a", "Unknown window name: w"],
+  ["SELECT count(*) OVER w FROM a WINDOW w AS (), w AS ()", "Duplicate window name: w"],
+  [
+    "SELECT count(*) OVER (w PARTITION BY id) FROM a WINDOW w AS (ORDER BY id)",
+    'cannot override PARTITION BY clause of window "w"',
+  ],
+  [
+    "SELECT count(*) OVER (w) FROM a WINDOW w AS (ORDER BY id ROWS 1 PRECEDING)",
+    'cannot copy window "w" because it has a frame clause',
+  ],
   // Review B6-p2b-3 finding 3: an unknown HAVING name, and invalid frame offsets.
   ["SELECT id FROM a GROUP BY id HAVING nope > 0", 'column "nope" does not exist'],
   ["SELECT id FROM a GROUP BY id HAVING a.nope > 0", "column a.nope does not exist"],
@@ -215,6 +225,7 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
   [
     "SELECT count(*) OVER (ORDER BY id RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) FROM a",
     "Window frame offsets other than numeric literals are not supported",
+    "published",
   ],
 ];
 

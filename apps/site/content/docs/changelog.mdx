@@ -119,6 +119,10 @@ for the semver and stored-format compatibility policy.
   - `IS` after a comparison without parentheses: `a > 3 IS NULL`, `t LIKE 'a%' IS NOT TRUE`,
     `x IN (1, 2) IS NULL`. `ISNULL` and `NOTNULL` are accepted. `~~` and its variants now bind as
     tightly as `||`, as in PostgreSQL.
+  - Window frames over time: `RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW` with one
+    `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` key. A frame offset can be a string (`'1 month'`) or
+    any expression without columns. `OVER (w ORDER BY … ROWS …)` and `WINDOW w2 AS (w …)` extend a
+    named window.
 
 ### Changed
 

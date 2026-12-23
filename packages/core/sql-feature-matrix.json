@@ -699,7 +699,7 @@
       "id": "window.frame-range-offset",
       "status": "supported",
       "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS windowed FROM rows",
-      "notes": "Numeric RANGE offsets measure ordering-value distance and require one numeric ORDER BY expression. Temporal interval offsets are not supported."
+      "notes": "A numeric RANGE offset measures ordering-value distance and needs one INTEGER, BIGINT, REAL or DOUBLE PRECISION ORDER BY expression. A NUMERIC or INTERVAL key takes no offset yet."
     },
     {
       "id": "window.frame-range-integer-fractional",
@@ -717,17 +717,15 @@
     },
     {
       "id": "window.frame-range-interval-offset",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT amount, COUNT(*) OVER (ORDER BY joined RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS recent FROM rows",
-      "error": "Window frame offsets other than numeric literals are not supported",
-      "notes": "PostgreSQL measures a date or timestamp RANGE frame with an interval offset. Minnow takes only numeric literal offsets, so interval offsets are refused."
+      "notes": "One DATE, TIMESTAMP, TIMESTAMPTZ or TIME ORDER BY expression. The offset may be a constant, a string ('1 month') or a parameter. Months follow the calendar, as in timestamp arithmetic."
     },
     {
       "id": "window.frame-range-string-offset",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT amount, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) AS windowed FROM rows",
-      "error": "Window frame offsets other than numeric literals are not supported",
-      "notes": "PostgreSQL reads a quoted offset as a value of the ORDER BY type. Write the offset as a number literal: RANGE BETWEEN 1 PRECEDING."
+      "notes": "A quoted offset takes the type the ORDER BY expression needs; ROWS and GROUPS read it as a BIGINT. An offset may be any expression without columns or subqueries."
     },
     {
       "id": "window.frame-negative-offset",
@@ -1296,6 +1294,12 @@
       "id": "window.named",
       "status": "supported",
       "example": "SELECT SUM(amount) OVER w AS running FROM rows WINDOW w AS (ORDER BY amount)"
+    },
+    {
+      "id": "window.named-extended",
+      "status": "supported",
+      "example": "SELECT SUM(amount) OVER (w ORDER BY amount, region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS recent FROM rows WINDOW w AS (PARTITION BY region)",
+      "notes": "OVER (w ...) and WINDOW w2 AS (w ...) add an ORDER BY and a frame to a window defined before. As in PostgreSQL, they cannot change its PARTITION BY or ORDER BY, and a window with a frame cannot be extended (42P20)."
     },
     {
       "id": "window.frame-groups",

@@ -489,14 +489,11 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
                 reach.reach("bigint maximum accepted");
               if (state === "22013" && offset.startsWith("-922337203685477580"))
                 reach.reach("bigint minimum negative");
+              if (state === "accepted" && offset === "'1'") reach.reach("string offset accepted");
+              if (offset.startsWith("INTERVAL")) reach.reach("interval offset refused");
               if (state === "accepted") reach.reach("accepted");
               else if (state === "22004") reach.reach("null offset");
               else if (state === "22013") reach.reach("negative offset");
-              continue;
-            }
-            // A refusal (0A000) of SQL PostgreSQL runs: interval and string offsets.
-            if ("rows" in expected && "error" in actual && actual.error === "0A000") {
-              reach.reach("refused");
               continue;
             }
             failures.push(

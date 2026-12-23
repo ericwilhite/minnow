@@ -461,6 +461,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Duplicate window name: X",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
     "message": "Right-nested FULL or RIGHT JOIN is not supported",
     "state": "0A000"
   },
@@ -613,6 +618,26 @@
     "file": "query.ts",
     "message": "DISTINCT window aggregates are not supported",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "Unknown window name: X",
+    "state": "42704"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot override PARTITION BY clause of window \"X\"",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot override ORDER BY clause of window \"X\"",
+    "state": "42P20"
+  },
+  {
+    "file": "query.ts",
+    "message": "cannot copy window \"X\" because it has a frame clause",
+    "state": "42P20"
   },
   {
     "file": "query.ts",

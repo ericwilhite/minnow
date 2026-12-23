@@ -51,6 +51,7 @@ import {
 } from "./pipeline.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import { PartitionStream, streamable, type StreamHost } from "./window-stream.js";
+import { temporalKey } from "./window-interval.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
   GroupedRows,
@@ -275,7 +276,7 @@ export function validateWindowSpec(spec: WindowSpec): void {
       const key = spec.orderBy[0];
       const type = key === undefined ? undefined : spec.types[key.column];
       if (offsets && (spec.orderBy.length !== 1 || type === undefined || !rangeable(type)))
-        throw new TypeError("RANGE with an offset needs one numeric ORDER BY key");
+        throw new TypeError("RANGE with an offset needs one numeric or temporal ORDER BY key");
     }
   }
 }
@@ -304,7 +305,7 @@ function partitionRead(spec: WindowSpec): boolean {
 }
 
 function rangeable(type: PhysicalType): boolean {
-  return numeric(type) || type.kind === "date";
+  return numeric(type) || temporalKey(type) !== null;
 }
 
 /** A grant whose `close` is the evaluator's (the sort finishes first and must not close it). */
@@ -2363,6 +2364,7 @@ class Evaluator implements Operator {
         big: arg.big,
         descending: first.direction === "desc",
         nullsFirst: first.nulls === "first",
+        temporal: temporalKey(spec.types[first.column]),
       };
     }
     scratch.hasErrors = false;

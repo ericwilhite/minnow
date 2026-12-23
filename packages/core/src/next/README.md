@@ -3215,7 +3215,10 @@ the target dataset and the separate 1M-row component runs.
     NUMERIC variances from count(x), sum(x) and sum(x²) (`lower/variance.ts`).
     NUMERIC results are exact on both routes, with PostgreSQL's display scales and no typmod.
 - Frames follow PostgreSQL:
-  - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC ordering key with an offset is not yet supported, independently of the aggregate argument;
+  - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC or INTERVAL ordering key with an offset is not yet supported, independently of the aggregate argument;
+  - an INTERVAL offset over a DATE, TIMESTAMP or TIME key (`window-interval.ts`): each row's target
+    (key ± offset) is computed when the row is read, and never falls behind the one before it, as
+    PostgreSQL's frame edges only move forward. The streamed route keeps the targets in its ring;
   - EXCLUDE CURRENT ROW, GROUP and TIES;
   - for a non-NULL row, RANGE offsets treat NULL keys as below every value (NULLS FIRST) or
     above every value (NULLS LAST).
