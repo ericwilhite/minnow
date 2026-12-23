@@ -2,7 +2,8 @@
  * Sequences (access/write-path.ts `SequenceAccess`, ruling R4): values handed out from in-memory
  * blocks, each block reserved by a standalone sequence frame (a one-effect transaction) appended
  * to the log outside any open transaction. Calls stay synchronous when the bounded log queue
- * fits and otherwise wait for its drain before making values visible.
+ * fits and otherwise wait for its drain before making values visible. They never wait for memory:
+ * the statement that asks may hold all of it.
  *
  * - **State.** Per sequence: `next` (the next value to hand out) and `reservedThrough` (values
  *   strictly before it, in the sequence's direction, are covered by logged reservations). Replay
@@ -180,6 +181,10 @@ export class Sequences implements SequenceAccess {
 
   #mustWaitForTxReset(owner: object | null, sequenceId: number): boolean {
     return this.#txResets.has(sequenceId) && (owner !== this.#txOwner || this.#txResetsLocked);
+  }
+
+  waitsForTransaction(sequenceId: number): boolean {
+    return this.#mustWaitForTxReset(null, sequenceId);
   }
 
   #waitForTxReset(signal?: AbortSignal): Promise<void> {

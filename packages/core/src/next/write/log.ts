@@ -254,6 +254,24 @@ export class LogAppender {
     return this.#lastLsn;
   }
 
+  /**
+   * Buffer bytes that appending a one-frame body of `length` bytes takes now, and that it and
+   * what is already queued or deferred still take until written: the frames of deferred bodies and
+   * the buffer that joins a group's frames.
+   */
+  appendNeeds(length: number): number {
+    const framed = frameLength(length) + COMMIT_BUFFER_OVERHEAD;
+    return 3 * framed + this.#queuedBytes + this.#deferredBytes;
+  }
+
+  /** The end of the work that holds buffers now: a streamed append, a recycle, or the writes of
+   * what is queued. Null when none does. */
+  drain(): Promise<unknown> | null {
+    if (this.#streaming !== null) return this.#streaming;
+    if (this.#deferredBytes > 0) return this.#recycled;
+    return this.#queuedBytes + this.#inFlightBytes > 0 ? this.flushEncoded() : null;
+  }
+
   /** Encodes one transaction's frames at `first …` and queues them (all or nothing). */
   #encode(body: Uint8Array, first: number, parts: number, seal?: AppendSeal): void {
     // Frames are encoded first and committed together: a failure leaves the log unchanged.
@@ -446,7 +464,9 @@ export class LogAppender {
     this.#release(deferred);
   }
 
-  /** Ends a recycle that did not switch: the deferred bodies go to the current log. */
+  /** Ends a recycle that did not switch: the deferred bodies go to the current log. Before its
+   * root is prepared the engine may call it at any time (`#yieldRecycle`); the recycle then finds
+   * `recycling` false and gives up. */
   abandonRecycle(): void {
     const deferred = this.#deferred;
     if (deferred === null) return;

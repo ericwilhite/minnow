@@ -1315,12 +1315,24 @@ class ComposedSession implements EngineSession {
       plan.clockSlot === null && plan.initPlans.length === 0 && plan.ctePlans === undefined
         ? 0n
         : this.#statementTime();
+    let execution: Execution | undefined;
+    // A read outside the writing transaction: while its nextval() waits for that transaction to
+    // end, the transaction must not wait for what the read holds.
+    const reportHeld = (sequenceId: number) =>
+      this.#tx === null && options.writePath.sequences.waitsForTransaction?.(sequenceId) === true
+        ? options.governor.waitForCaller?.(() => execution?.callerHoldings?.() ?? { grants: [] })
+        : undefined;
     const sequences =
       context.queryOnly === true
         ? this.#readSequences
-        : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal);
+        : guardedSequences(
+            this.#sequenceAccess,
+            () => this.#modes.readOnly,
+            context.signal,
+            reportHeld,
+          );
     if (target.statement === null) {
-      return prepared.execute({
+      execution = prepared.execute({
         parameters: params,
         statementTime,
         reads: options.reads,
@@ -1338,6 +1350,7 @@ class ComposedSession implements EngineSession {
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
       });
+      return execution;
     }
     return prepared.execute({
       parameters: params,

@@ -1,5 +1,6 @@
 /** Owner policy over lowering's public mode/effect metadata; no SQL is parsed here. */
 import type { TransactionModeItem, TransactionModes } from "../lower/lowerer.js";
+import type { MaybePromise } from "../access/key-index.js";
 import type { SequenceAccess } from "../access/write-path.js";
 import { ReadOnlyTransactionError, TransactionModeError } from "./errors.js";
 
@@ -50,18 +51,35 @@ export function guardedSequences(
   access: SequenceAccess,
   readOnly: () => boolean,
   signal?: AbortSignal,
+  /** Called before each call, for the end of what it began: a call that will wait for another
+   * transaction reports what its query holds (`SequenceAccess.waitsForTransaction`). */
+  begin?: (sequenceId: number) => (() => void) | undefined,
 ): SequenceAccess {
   const writable = (command: string) => {
     if (readOnly()) throw new ReadOnlyTransactionError(command);
   };
+  const during = (id: number, call: () => MaybePromise<number>): MaybePromise<number> => {
+    const end = begin?.(id);
+    if (end === undefined) return call();
+    let result: MaybePromise<number>;
+    try {
+      result = call();
+    } catch (error) {
+      end();
+      throw error;
+    }
+    if (result instanceof Promise) return result.finally(end);
+    end();
+    return result;
+  };
   return {
     next: (id, count, out, offset, callSignal) => {
       writable("nextval()");
-      return access.next(id, count, out, offset, callSignal ?? signal);
+      return during(id, () => access.next(id, count, out, offset, callSignal ?? signal));
     },
     set: (id, value, isCalled, callSignal) => {
       writable("setval()");
-      return access.set(id, value, isCalled, callSignal ?? signal);
+      return during(id, () => access.set(id, value, isCalled, callSignal ?? signal));
     },
   };
 }

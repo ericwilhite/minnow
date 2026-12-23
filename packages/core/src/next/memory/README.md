@@ -848,16 +848,22 @@ them. `#bank`, `#allFit`, `#needsSession` and `#knotInputs` see the grants and t
 sets join the per-space unions as pseudo-members, so older row versions a cursor's snapshot still
 pins are counted once). `quiescentBeside` ignores parked grants, so a write that waits beside a
 cursor is not kept alive by the cursor's quiet. A request that cannot fit beside them is refused
-at once (`overCap: false`, retryable: "open cursors keep while they wait for their caller") instead
+at once (`overCap: false`, retryable: "open cursors keep until they are read") instead
 of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
 cursor itself is untouched. `callerHeldBytes` reports the parked total.
+
+A read whose `nextval` waits for the writing transaction to end (it restarted the sequence:
+`SequenceAccess.waitsForTransaction`) reports itself the same way for that wait
+(`Execution.callerHoldings`): the transaction may not wait for memory that comes back only after it.
 
 Owner work is no member of a knot, but a statement can wait for it: every writer growth an
 executing statement awaits is admitted with `statementWaits`. That is its commit's preparation
 (`write/credits.ts` `prepareCommit`) and its metadata minimum, rows, catalog, FTS and staging growth
 (`WritePathImpl.#prepareMinimum`, `#metadataRetry`, `WriteCredits.growTo`, each called with
 `statementWaits` from `begin`, a step's admission, `reserveCommandRows`, `prepareCatalog`,
-`prepareFtsMutation`, staging and commit). Under load, an UPDATE's commit preparation queued while
+`prepareFtsMutation`, staging and commit), with what the statement keeps (`holdings`). A commit
+always names holdings, the writer's own when no statement keeps anything beside it (`COMMIT`, DDL,
+`CREATE TABLE AS`): counted as the owner's own work, it waited for good for its own rows. Under load, an UPDATE's commit preparation queued while
 a second client's cursor ran; the cursor parked, and the UPDATE waited until that cursor's reader
 finished. Then a statement's metadata minimum did the same: two clients' parked wide cursors, and
 a third client's 100-row UPDATE waited 43 s; 13 parked cursors, and a 1-row UPDATE or INSERT waited
@@ -865,6 +871,24 @@ a third client's 100-row UPDATE waited 43 s; 13 parked cursors, and a 1-row UPDA
 job the safety order never serves when it would fit without the outside bytes (parked cursors,
 pinned cache bytes): transient, like a member. Only the owner's background work (a flush, a merge,
 recovery) leaves `statementWaits` unset, and waits for those events.
+
+Three waits of a statement never ask the governor themselves, and could still end up waiting for
+the statement's own memory:
+
+- **Its sequence log.** `nextval` logs a reservation in the middle of the statement, beside all it
+  holds. It never waits in the governor: the commit account keeps `SEQUENCE_LOG_BYTES` (16 KiB) from
+  the end of the open to close, a lifetime holding, and while queued frames use it the reservation
+  waits for the log to drain, which needs no memory (`WritePathImpl.#logSequence`).
+- **A log recycle.** It keeps back the frames appended while it flushes every table, and a strict
+  read waits for its reservation to be durable. When the owner's work waits in the governor, the
+  recycle gives those frames back to the old log and gives up (`#yieldRecycle`).
+- **A flush.** A write step under backpressure waits for the running flushes, whose growth is the
+  owner's and is never refused. The step asks `ownerWorkBlocked(chain, holdings)`: when the safety
+  order can never serve that growth beside what the statement keeps, the statement is refused
+  (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#awaitFlushes`).
+
+`write/statement-own-memory.test.ts` holds these for each step beside each state of the writer;
+`testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.
 `memory/caller-wait.test.ts` holds the governor laws; `testing/cursor-caller-wait-memory.test.ts`
 the production repros.
 

@@ -393,6 +393,13 @@ export interface SequenceAccess {
     isCalled: boolean,
     signal?: AbortSignal,
   ): MaybePromise<number>;
+  /**
+   * Whether a call for `sequenceId` from outside the writing transaction waits for that
+   * transaction to end now: it restarted the sequence (TRUNCATE … RESTART IDENTITY). What the
+   * caller holds meanwhile comes back only after the transaction, so the caller reports it
+   * (`MemoryGovernor.waitForCaller`): the transaction must not wait for it.
+   */
+  waitsForTransaction?(sequenceId: number): boolean;
 }
 
 /** A table's planning summary (shape of lower/statistics.ts `TablePlanningStatistics`). */

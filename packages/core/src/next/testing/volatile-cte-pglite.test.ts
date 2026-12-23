@@ -261,8 +261,7 @@ it.each(seedsFor("next-volatile-cte", [0x5b01, 0x5b02]))(
           // Those match rows of the target by `k`.
           fc.pre(use.repeats !== true || (wrap !== "UPDATE" && wrap !== "MERGE"));
           reach.beginHistory();
-          // The log of a sequence and a statement that has all the memory wait for one another.
-          const small = where === "small cap" && body.random === true,
+          const small = where === "small cap",
             store = small ? stores.small : stores.roomy;
           if (store === undefined) throw new TypeError("No store");
           const ctes = `WITH ${body.recursive || use.recursive ? "RECURSIVE " : ""}c${body.recursive ? "(k,n,w)" : ""} AS ${word}(${body.sql})${use.also === undefined ? "" : `,${use.also}`}`;

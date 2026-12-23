@@ -460,6 +460,11 @@ export class TransactionImpl implements WriteTransaction {
     if (this.state !== "open") throw new TransactionStateError(`The transaction is ${this.state}`);
   }
 
+  /** How a wait of the open statement goes (`StatementImpl.memoryWait`); undefined with none. */
+  memoryWait(): RowsWait | undefined {
+    return this.#open?.memoryWait();
+  }
+
   statement(options: StatementOptions): StatementImpl {
     this.#requireOpen();
     if (this.#open !== null)

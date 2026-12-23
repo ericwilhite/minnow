@@ -195,9 +195,42 @@ export class WriteCredits {
     );
   }
 
-  /** Commit credit no reclaim may return: an active step's window and a funded commit's. */
+  /** Commit credit no reclaim may return: an active step's window, a funded commit's, and what
+   * logs a sequence reservation beside any statement (`sequenceLogBytes`). */
   #commitFloor(): number {
-    return Math.max(this.#workingMinimum().commits ?? 0, this.#commitFunding);
+    const { held, allocated, loaned } = this.commits;
+    return Math.max(
+      this.#workingMinimum().commits ?? 0,
+      this.#commitFunding,
+      Math.min(held, allocated + loaned + this.#sequenceLog),
+    );
+  }
+
+  /** What of the idle commit credit stays for sequence reservations (`keepSequenceLog`). */
+  #sequenceLog = 0;
+
+  /**
+   * Keeps `bytes` of commit credit from here to close, beyond what is allocated there, for the
+   * reservations a statement logs beside all it holds (commit-buffers.ts `SEQUENCE_LOG_BYTES`).
+   * Taken from the owner's other idle credit, so it neither waits nor grows what the owner holds:
+   * called when the open ends, with the log scan's buffer returned and its credit still held.
+   */
+  keepSequenceLog(bytes: number): void {
+    this.#sequenceLog = bytes;
+    for (const source of [this.rows, this.merge, this.metadata]) {
+      const missing = this.commits.allocated + this.commits.loaned + bytes - this.commits.held;
+      const idle = source.held - source.allocated - source.loaned;
+      if (missing <= 0) return;
+      if (idle <= 0) continue;
+      if (!this.governor.transferCredit(source, this.commits, Math.min(missing, idle)))
+        throw new Error("Idle native phase credit was not transferred");
+    }
+  }
+
+  /** The idle commit credit that stays with the writer until close (`keepSequenceLog`), beside
+   * `resident` bytes of buffers it keeps there: a lifetime holding, like those. */
+  sequenceLogBytes(resident: number): number {
+    return Math.max(0, Math.min(this.#sequenceLog, this.commits.held - resident));
   }
 
   /** A native step's own workspace is funded: its row step and the commit window (no row or
@@ -566,9 +599,10 @@ export class WriteCredits {
    *   Left out, the FTS records a checkpoint had not covered, then a transaction's rollback pin,
    *   were counted as finite: a write path row read asked for the last bytes the order said would
    *   come back, and waited forever beside its own writer (60 rows of 5 MiB at the default cap).
-   * - Commits and merge: all they hold, less allocations (the resident commit writers are
-   *   lifetime; merge buffers end with their merge). Their forecasts, minimum or grown, return
-   *   only through `reclaimIdleForecasts`, which needs the turn free. Returning the idle merge
+   * - Commits and merge: all they hold, less allocations and the sequence log's room (that and the
+   *   resident commit writers are lifetime; merge buffers end with their merge). Their forecasts,
+   *   minimum or grown, return only through `reclaimIdleForecasts`, which needs the turn free.
+   *   Returning the idle merge
    *   forecast to a statement's own query was measured (review #51): it admits queries while
    *   another holder still holds memory, whose progress lanes are then sized from what is left
    *   and whose step loans refuse (the result lane's sizing, statement-sizing PR 2), turning
@@ -606,7 +640,7 @@ export class WriteCredits {
           this.#mergeMetadataFunding,
         ),
       ) +
-      idle(this.commits, this.commits.held) +
+      Math.max(0, idle(this.commits, this.commits.held) - this.#sequenceLog) +
       idle(this.merge, this.merge.held)
     );
   }

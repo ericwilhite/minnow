@@ -16510,3 +16510,51 @@ export const VOLATILE_CTE_REACH = [
   "no room for a statement",
   "stops and resumes",
 ] as const;
+
+/** What a statement that numbers rows while it holds much memory is (`sequence-memory-pglite`). */
+export const SEQUENCE_MEMORY_REACH = [
+  "a sort",
+  "a join",
+  "groups",
+  "a window",
+  "a volatile CTE",
+  "a recursion",
+  "INSERT with a serial key",
+  "INSERT RETURNING",
+  "UPDATE",
+  "CREATE TABLE AS",
+  "two statements at once",
+  "a cap below 48 MiB",
+  "a cap of 48 MiB or more",
+  "memory held for good beside it",
+  "a log recycle",
+  "the writer's idle memory was given away",
+  "no room for a statement",
+  "completes",
+] as const;
+
+/** What the writer does for a statement that keeps nearly all memory (`statement-own-memory`). */
+export const STATEMENT_OWN_MEMORY_REACH = [
+  "insert",
+  "insert many",
+  "wide insert",
+  "update",
+  "delete",
+  "create table",
+  "sequence in a write",
+  "sequence in a read",
+  "commit",
+  "beside a running flush",
+  "beside a recycle",
+  "beside a flush that needs more memory",
+  "nothing free",
+  "some memory free",
+  "kept by the statement",
+  "kept by another owner",
+  "the writer's idle memory was given away",
+  "completes",
+  "refused",
+  "a recycle gave its frames back",
+  "rows staged",
+  "refused beside a flush that waits for it",
+] as const;

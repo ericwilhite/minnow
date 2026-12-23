@@ -457,6 +457,13 @@ export interface MemoryGovernor {
     chain: HolderChain,
     onBlocked: (error: MemoryAdmissionError) => void,
   ): () => void;
+  /**
+   * The refusal for a statement that waits, holding `holdings`, for work of `chain`'s owner (a
+   * flush), when that work's queued growth can never be served while the statement keeps them: the
+   * two would wait for each other for good. Null while every such growth may still be served. Asked
+   * without side effects; the queued growth stays, and is served once the statement unwinds.
+   */
+  ownerWorkBlocked?(chain: HolderChain, holdings: WaitingHoldings): MemoryAdmissionError | null;
 }
 
 /** What a statement keeps held while one of its requests waits (`servableNow`). */
@@ -3353,6 +3360,37 @@ export class Governor implements MemoryGovernor {
     return null;
   }
 
+  ownerWorkBlocked(chain: HolderChain, holdings: WaitingHoldings): MemoryAdmissionError | null {
+    const blocked = (job: Request) =>
+      job.chain === chain && job.holdings === null && job.pending.size === 0 && job.reclaimTried;
+    if (!this.#holders.some(blocked)) return null;
+    const guarded = guardedHoldings(holdings);
+    if ("fault" in guarded)
+      throw callbackFault("ownerWorkBlocked", guarded.callback, guarded.fault);
+    // The statement, as a member that never finishes: what it keeps stays through the order.
+    const self: Member = {
+      request: null,
+      holdings: guarded.holdings,
+      demand: Infinity,
+      whole: false,
+      unasked: false,
+      tier: TIER_SESSION,
+      seq: Infinity,
+    };
+    const { state, left, without } = this.#bank([...this.#members(false), self], false);
+    const job = left.find(blocked);
+    if (job === undefined) return null;
+    const room = Math.max(0, roomMost(this, state, job.includesProgress));
+    const outside = job.bytes <= roomMost(this, without(), job.includesProgress);
+    return this.#refusal(
+      job.label,
+      job.bytes,
+      job.includesProgress,
+      room,
+      outside ? "external" : "own",
+    );
+  }
+
   #notifyOutsideBlockWatchers(members: readonly Member[]): void {
     const outside = this.pinnedCacheBytes + this.callerHeldBytes;
     if (outside <= 0) return;
@@ -3462,7 +3500,7 @@ export class Governor implements MemoryGovernor {
         bytes,
         capacity,
         cursors && !live
-          ? "needs memory open cursors keep while they wait for their caller to read: read or close them, or retry once they finish"
+          ? "needs memory that open cursors keep until they are read, or queries until this transaction ends: read or close the cursors, or retry once they finish"
           : cursors
             ? "needs memory open live queries and cursors waiting for their caller keep: close unused live queries, read or close open cursors, or retry once they finish"
             : "needs memory open live queries keep: close unused live queries, or retry once they close",
