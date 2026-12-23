@@ -7389,6 +7389,8 @@ export const EXPANSION_CHOICE_REACH = [
   "UPDATE",
   "stored groups",
   "memtable",
+  "every slice due",
+  "NULL read after a suspended one",
   "32 MiB",
   "256 MiB",
 ] as const;

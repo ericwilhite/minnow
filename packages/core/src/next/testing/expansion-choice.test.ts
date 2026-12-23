@@ -9,6 +9,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { createReach, EXPANSION_CHOICE_REACH, SINGLE_ROW_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
+import { JsonNode } from "../exec/kernels/json.js";
+import { isValidSlot } from "../exec/kernels/vectors.js";
+import { Slice } from "../exec/slices.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillFile } from "../spill/memory-spill.js";
 import { BATCH_ROWS } from "../vector/vector.js";
@@ -152,7 +155,8 @@ function statement(shape: Shape, e: string, f: string): string {
 describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed %i", (seed) => {
   it("matches PostgreSQL in whichever plan the values choose", async () => {
     const reach = createReach<string>("expansion choice", EXPANSION_CHOICE_REACH);
-    let phases = 0;
+    let phases = 0,
+      replaced = 0;
     // eslint-disable-next-line @typescript-eslint/unbound-method -- receiver supplied with apply
     const push = JsonPhaseOperator.prototype.push;
     vi.spyOn(JsonPhaseOperator.prototype, "push").mockImplementation(function (
@@ -161,6 +165,18 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
     ) {
       phases++;
       return push.apply(this, args);
+    });
+    // One-row batches reuse a slot: a read's NULL takes the place of the value before it.
+    const held = new WeakSet<JsonNode>();
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- receiver supplied with apply
+    const evaluate = JsonNode.prototype.evaluate;
+    vi.spyOn(JsonNode.prototype, "evaluate").mockImplementation(function (this: JsonNode, ...args) {
+      const value = evaluate.apply(this, args);
+      if (args[0].length === 1 && this.fn.startsWith("json_get")) {
+        if (isValidSlot(value, 0)) held.add(this);
+        else if (held.delete(this)) replaced++;
+      }
+      return value;
     });
     // Widths on both sides of a page's inline limit (64 KiB) and of the direct plan's share of
     // each cap (512 KiB of 32 MiB, 1 MiB of 64 MiB, 4 MiB of 256 MiB).
@@ -180,7 +196,12 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
           minLength: 3,
           maxLength: 6,
         }),
-        async (wide, count, mib, stored, parameter, statements) => {
+        // Every deadline check yields: a kernel stops and resumes, and hands a value over to its
+        // resumable path, wherever it can.
+        fc.boolean(),
+        // Which rows have which NULLs: the document of row (4 - shift) * 3 % 5 is NULL.
+        fc.constantFrom(2, 2, 0, 1, 3, 4),
+        async (wide, count, mib, stored, parameter, statements, hurried, shift) => {
           reach.beginHistory();
           const { core, governor } = await openCore(wide > 100_000 ? Math.max(mib, 64) : mib);
           const cap = governor.capBytes >> 20;
@@ -189,7 +210,7 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
             await pg.exec(`DROP TABLE IF EXISTS docs; ${DDL}`);
             const rows = wide > 0 ? Math.min(count, 6) : count;
             for (let id = 0; id < rows; id++) {
-              const pick = (id * 7 + seed) % 5;
+              const pick = (id * 7 + shift) % 5;
               const row = [
                 id,
                 pick === 0 ? null : `a${String(id % 4)}` + (id === 1 ? "w".repeat(wide) : ""),
@@ -211,7 +232,8 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
             for (const [shape, e, f] of statements) {
               const sql = statement(shape, e.sql, f.sql);
               const params = sql.includes("$1") ? [parameter] : [];
-              const before = phases;
+              const before = phases,
+                earlier = replaced;
               const modifies = shape === "INSERT SELECT" || shape === "UPDATE";
               // Each write is undone, so widths never compound across a history.
               const check = modifies
@@ -223,8 +245,18 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
               }
               const expected = (await pg.query(check, modifies ? [] : params)).rows;
               if (modifies) await pg.query("ROLLBACK");
-              if (modifies) await core.execute(sql, params);
-              const actual = await core.execute(check, modifies ? [] : params);
+              const due = hurried
+                ? vi.spyOn(Slice.prototype, "due").mockReturnValue(true)
+                : undefined;
+              let actual;
+              try {
+                if (modifies) await core.execute(sql, params);
+                actual = await core.execute(check, modifies ? [] : params);
+              } finally {
+                due?.mockRestore();
+              }
+              if (hurried) reach.reach("every slice due");
+              if (hurried && replaced > earlier) reach.reach("NULL read after a suspended one");
               if (!("batches" in actual)) throw new Error("Expected rows");
               expect(oracleRows(actual), sql).toEqual(expected);
               expect(governor.usedBytes, sql).toBe(0);
@@ -256,7 +288,22 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
           }
         },
       ),
-      { seed, numRuns: 60 },
+      {
+        seed,
+        numRuns: 60,
+        examples: [
+          [
+            300_000,
+            2,
+            32,
+            false,
+            null,
+            [["SELECT", text("(j->'k')::text||a", "JSON text"), text("(j->>'k')", "JSON text")]],
+            true,
+            2,
+          ],
+        ],
+      },
     );
     reach.assertReached();
   }, 240000);
