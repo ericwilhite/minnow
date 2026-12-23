@@ -83,6 +83,8 @@ export class Pool implements ByteCharge {
   #loan: Loan | null = null;
   /** Bytes added to the pool for the current step (from the grant or the loan). */
   #extra = 0;
+  /** The part of `#extra` the loan paid for. */
+  #lent = 0;
   /** The step allocated since it made room (until then, its room is held, not given back). */
   #consumed = false;
   #steps = 0;
@@ -204,6 +206,7 @@ export class Pool implements ByteCharge {
       if (shortfall <= this.#trimmed && this.charge.allocate(shortfall)) {
         this.#trimmed -= shortfall;
         this.#size += shortfall;
+        this.#lent += shortfall;
         this.#beginStep(shortfall);
         return;
       }
@@ -218,6 +221,7 @@ export class Pool implements ByteCharge {
     }
     this.#loan = loan;
     this.#size += shortfall;
+    this.#lent = shortfall;
     this.#beginStep(shortfall);
   }
 
@@ -259,19 +263,28 @@ export class Pool implements ByteCharge {
   /**
    * Returns extra bytes once the step has allocated and all live pool usage fits without
    * them. Fixed buffers first created during the step may remain inside the admitted pool.
+   *
+   * A loan goes back on its own once its bytes are free, even while room the grant gave to an
+   * earlier step is still in use (a key encoder keeps its buffers for the operator's life): the
+   * next step may need a loan of its own.
    */
   settle(): void {
-    if (
-      this.#steps !== 0 ||
-      this.#pins > 0 ||
-      this.#extra === 0 ||
-      !this.#consumed ||
-      this.#used > this.#size - this.#extra
-    )
-      return;
+    if (this.#steps !== 0 || this.#pins > 0 || this.#extra === 0 || !this.#consumed) return;
+    const lent = this.#lent;
+    if (lent > 0 && lent < this.#extra && this.#trimmed === 0 && this.#used <= this.#size - lent) {
+      this.charge.free(lent);
+      this.#size -= lent;
+      this.#extra -= lent;
+      this.#lent = 0;
+      const loan = this.#loan;
+      this.#loan = null;
+      loan?.repay();
+    }
+    if (this.#used > this.#size - this.#extra) return;
     this.charge.free(this.#extra);
     this.#size -= this.#extra;
     this.#extra = 0;
+    this.#lent = 0;
     this.#trimmed = 0;
     const loan = this.#loan;
     this.#loan = null;
@@ -290,6 +303,7 @@ export class Pool implements ByteCharge {
       this.charge.free(unused);
       this.#size -= unused;
       this.#extra -= unused;
+      this.#lent -= Math.min(this.#lent, unused);
       if (this.#loan !== null) this.#trimmed += unused;
     }
     if (this.#extra === 0) {
@@ -308,8 +322,36 @@ export class Pool implements ByteCharge {
     this.#pins = 0;
     this.#trimmed = 0;
     this.#extra = 0;
+    this.#lent = 0;
     this.#consumed = false;
     this.#loan = null;
+  }
+}
+
+/**
+ * A staging store's charge. While the pool holds a step, staged rows leave the room their own page
+ * will take: the step's one loan is out, so nothing more could be borrowed for that page.
+ */
+export class StagingCharge implements ByteCharge {
+  #held = 0;
+  constructor(
+    readonly pool: Pool,
+    readonly pages: PageWriter,
+    readonly columns: number,
+  ) {}
+  allocate(bytes: number): boolean {
+    const page = this.pool.owes ? this.pageBytes(bytes) : 0;
+    if (!this.pool.allocate(bytes, page)) return false;
+    this.#held += bytes;
+    return true;
+  }
+  free(bytes: number): void {
+    this.#held -= bytes;
+    this.pool.free(bytes);
+  }
+  /** The most the page of what is staged, with `more` bytes of buffers, can add to the pool. */
+  pageBytes(more: number): number {
+    return this.pages.growthBound(this.#held + more, this.columns);
   }
 }
 

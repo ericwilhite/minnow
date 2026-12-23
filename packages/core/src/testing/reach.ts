@@ -59,6 +59,36 @@ export const BULK_WRITE_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/wide-text-scan-pglite.test.ts: what met a finished read the scan had no room for. */
+export const WIDE_TEXT_SCAN_REACH = [
+  "a finished read refused",
+  "refused over settled rows",
+  "refused over segments as written",
+  "refused beside deleted rows",
+  "refused under an aggregate",
+  "refused with the text projected",
+  "refused under a sort",
+  "refused under a LIMIT",
+  "one step refused with 53200",
+  "read values of a megabyte",
+] as const;
+
+/** next/exec/spill-pool.test.ts: what a step's loan met. */
+export const SPILL_POOL_REACH = [
+  "loan",
+  "loan beside granted room",
+  "granted room in use past its step",
+] as const;
+
+/** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
+export const SORT_RUN_STEP_REACH = [
+  "page written inside a step",
+  "page of several rows inside a step",
+  "page written on a loan",
+  "very wide rows among the others",
+  "several runs merged",
+] as const;
+
 /** next/testing/index-build-pglite.test.ts: how an index of existing rows was built, and what met it. */
 export const INDEX_BUILD_REACH = [
   "built in memory",
