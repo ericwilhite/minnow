@@ -443,6 +443,17 @@ export function* aggregate(
     }
     return;
   }
+  if (
+    (kind === "min" || kind === "max") &&
+    exclude === "no-others" &&
+    !running &&
+    valid !== null &&
+    values !== null &&
+    arg?.big == null
+  ) {
+    yield* slidingExtreme(kind === "max", values, valid, starts, ends, out, n, slice, work);
+    return;
+  }
   let runningExtreme = Number.NaN;
   let runningSeen = 0;
   let runningAt = -1;
@@ -1152,11 +1163,57 @@ function* bigExtremes(
   }
 }
 
-function better(v: number, best: number, max: boolean): boolean {
+/**
+ * Whether `v`, read after `best`, replaces it as the extreme. The later of two equal values does,
+ * as in PostgreSQL's float8larger and float8smaller: of 0 and -0, the result is the last one.
+ */
+export function better(v: number, best: number, max: boolean): boolean {
   // NaN sorts above every number (PostgreSQL's float order).
-  if (Number.isNaN(v)) return max && !Number.isNaN(best);
+  if (Number.isNaN(v)) return max || Number.isNaN(best);
   if (Number.isNaN(best)) return !max;
-  return max ? v > best : v < best;
+  return max ? v >= best : v <= best;
+}
+
+/**
+ * MIN / MAX over sliding frames of any length in one pass. A frame's offsets are constants, so no
+ * frame starts or ends before the frame of the row above it. The queue holds the rows of the frame
+ * that may still become the extreme: each is better than all after it. So the first is the frame's,
+ * and of equal values only the last is there (`better`).
+ */
+function* slidingExtreme(
+  max: boolean,
+  values: Float64Array,
+  valid: Uint8Array,
+  starts: Int32Array,
+  ends: Int32Array,
+  out: NumberResult,
+  n: number,
+  slice: Slice,
+  work: AggregateScratch | null,
+): SlicedJob<void> {
+  // A row enters once, so the queue never needs more places than there are rows.
+  const queue = work !== null && work.prefix.length >= n ? work.prefix : new Float64Array(n);
+  let head = 0,
+    tail = 0,
+    next = 0;
+  for (let i = 0; i < n; i++) {
+    const s = starts[i] ?? 0,
+      e = ends[i] ?? -1;
+    if (next < s) next = s;
+    for (; next <= e; next++) {
+      if (valid[next] === 1) {
+        const v = values[next] ?? 0;
+        while (tail > head && better(v, values[queue[tail - 1] ?? 0] ?? 0, max)) tail--;
+        queue[tail++] = next;
+      }
+      if ((next & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+    }
+    while (head < tail && (queue[head] ?? 0) < s) head++;
+    const some = head < tail && e >= s;
+    out.values[i] = some ? (values[queue[head] ?? 0] ?? 0) : 0;
+    out.valid[i] = some ? 1 : 0;
+    if ((i & 1023) === 1023 && slice.due()) yield;
+  }
 }
 
 /** Whether every frame starts at the partition's first row. */

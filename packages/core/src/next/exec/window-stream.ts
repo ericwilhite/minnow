@@ -47,6 +47,7 @@ import type { SpilledRun } from "./spill-pages.js";
 import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
+  better,
   SAFE_PREFIX,
   WINDOW_STEP_ROWS,
   floatRangeContains,
@@ -1971,12 +1972,6 @@ function exactOut(
     bigs[f] = out;
   }
   return out;
-}
-
-function better(v: number, best: number, max: boolean): boolean {
-  if (Number.isNaN(v)) return max && !Number.isNaN(best);
-  if (Number.isNaN(best)) return !max;
-  return max ? v > best : v < best;
 }
 
 /** Members that still require a scan (prefix ranges were already handled by cumulative state). */

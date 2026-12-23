@@ -6235,6 +6235,38 @@ export const VALUE_COUNTS_REACH = [
   "values left in the batch",
 ] as const;
 
+export const WINDOW_NUMERIC_REACH = [
+  "as integers",
+  "value by value",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "sum past a safe integer",
+  "running frame",
+  "ROWS",
+  "GROUPS",
+  "RANGE",
+  "rows excluded",
+  "long frame",
+  "empty frame",
+  "partitions",
+  "stops and resumes",
+  "zeros as extremes",
+  "zeros as extremes, running",
+] as const;
+
+export const DECIMAL_AVERAGES_REACH = [
+  "zero",
+  "negative",
+  "negative with a zero word",
+  "one number",
+  "above 53 bits",
+  "above 64 bits",
+  "more than 16 places",
+  "exact half",
+] as const;
+
 export const JSON_GROUP_REACH = [
   "one row a group",
   "several groups a batch",

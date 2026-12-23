@@ -3388,6 +3388,14 @@ the target dataset and the separate 1M-row component runs.
 - A few combinations cannot stream: a column-valued lag, lead, ntile or nth_value amount;
   nth_value past 4,096; and float sums or non-NUMERIC MIN/MAX over a moving frame that ends at UNBOUNDED
   FOLLOWING. Such a partition must fit the grant.
+- A NUMERIC argument whose values in the partition share one scale, with no NaN or infinity, and
+  whose largest coefficient times the row count stays below 2^52, is read as integers: sums are
+  prefix sums, and AVG divides them in 32-bit words with PostgreSQL's scale (`decimalAverages`).
+  Any other NUMERIC partition is computed value by value (`DecimalFrame`), as are MIN and MAX of
+  NUMERIC under EXCLUDE.
+- Resident MIN and MAX over a sliding frame without EXCLUDE keep a queue of candidates in the
+  partition's prefix array, so a row is read once however long the frame is. Of 0 and -0, which
+  compare equal, the result is the last in the frame on every path, as in PostgreSQL.
 - Partition and peer boundaries are found a batch at a time, column by column. Integer sums
   and counts use prefix arrays reused across partitions; float frames follow the transition
   rules above.
