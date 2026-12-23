@@ -136,7 +136,9 @@ for the semver and stored-format compatibility policy.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
-  work. The packages also ship less unused code.
+  work. `UNION`, `INTERSECT`, and `EXCEPT` without `ALL` are about ten times faster, and
+  `string_agg`, `array_agg`, and the JSON aggregates with `ORDER BY` about twice as fast over many
+  groups. The packages also ship less unused code.
 - **Snapshot import writes in larger units (`@minnowdb/core`).** An import used to write separate row
   groups and index data for every 256 rows. It now fills row groups and index runs of the normal
   size, so importing 16,000 rows into IndexedDB takes about 50 transactions instead of thousands,

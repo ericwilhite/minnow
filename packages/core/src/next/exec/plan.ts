@@ -91,6 +91,7 @@ import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js"
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
+import { aggregateSetOperations } from "./set-operations.js";
 import { outputCopyLayout, checkpointDeliveryCopies } from "./output-copies.js";
 import {
   ExceptOperator,
@@ -1350,6 +1351,8 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
 function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
   // Volatile plans always run the ordinary batch operators.
   const direct = plan.volatile || options.expansion === "direct";
+  if (!plan.volatile && options.expansion !== "spooled")
+    plan = { ...plan, root: aggregateSetOperations(plan.root) };
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
   const fastPoint = inputOnly ? null : compileFastPoint(plan);

@@ -11720,6 +11720,51 @@ export const DML_COMPUTED_REACH = [
   "delete returning",
 ] as const;
 
+/** ordered-aggregate-sharing-pglite.test.ts: ordered aggregates that share a sort, or cannot. */
+export const ORDERED_AGGREGATE_SHARING_REACH = [
+  "string_agg",
+  "string_agg by row",
+  "array_agg integer",
+  "array_agg text",
+  "json_agg",
+  "jsonb_agg",
+  "jsonb_object_agg, last key wins",
+  "filtered",
+  "distinct",
+  "one group",
+  "one key",
+  "two keys",
+  "one shared order",
+  "different orders",
+  "a call without an order",
+] as const;
+
+/** set-operation-types-pglite.test.ts: UNION, INTERSECT and EXCEPT over every key type. */
+export const SET_OPERATION_TYPES_REACH = [
+  "bool",
+  "int2",
+  "int4",
+  "int8",
+  "date",
+  "time",
+  "timestamp",
+  "uuid",
+  "text",
+  "varchar",
+  "numeric",
+  "float8",
+  "interval",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "UNION ALL",
+  "INTERSECT ALL",
+  "EXCEPT ALL",
+  "one key",
+  "two keys",
+  "a chain of UNION in one aggregation",
+] as const;
+
 /** Set operations against PostgreSQL (set-operation-differential). */
 export const SET_OPERATION_REACH = [
   "union all",

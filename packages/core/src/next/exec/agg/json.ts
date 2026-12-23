@@ -140,6 +140,43 @@ export const jsonAggregateLoans = (rel: AggregateRel): number =>
     0,
   );
 
+const sameOrder = (a: AggregateCall["orderBy"], b: AggregateCall["orderBy"]): boolean =>
+  a.length === b.length &&
+  a.every((key, i) => {
+    const other = b[i];
+    return (
+      other !== undefined &&
+      key.expr.op === "column" &&
+      other.expr.op === "column" &&
+      key.expr.index === other.expr.index &&
+      key.direction === other.direction &&
+      key.nulls === other.nulls &&
+      key.collation === other.collation
+    );
+  });
+/** Whether the call takes its rows in the order they come, with no sort of its own. */
+const takesInputOrder = (call: AggregateCall): boolean =>
+  isJsonAggregate(call)
+    ? !call.distinct && call.orderBy.length === 0
+    : // A float sum rounds by order, and the least of equal values is the first one.
+      !call.distinct &&
+      call.fn !== "count_star" &&
+      call.fn !== "count" &&
+      call.args.some(({ type }) =>
+        ["float32", "float64", "decimal", "interval"].includes(type.kind),
+      );
+/**
+ * The ORDER BY the sort by group can give its rows as well, so that the calls with that order need
+ * no sort of their own (as PostgreSQL presorts them): a sort per group and call costs more than the
+ * aggregation itself when groups are small. Empty when another call takes the rows as they come.
+ */
+function sharedOrder(rel: AggregateRel): AggregateCall["orderBy"] {
+  if (rel.groupBy.length === 0 || rel.aggregates.some(takesInputOrder)) return [];
+  return rel.aggregates.find(presortable)?.orderBy ?? [];
+}
+const presortable = (call: AggregateCall): boolean =>
+  isJsonAggregate(call) && !call.distinct && call.orderBy.length > 0;
+
 export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   readonly pool: Pool;
   readonly io: SpillIo;
@@ -258,7 +295,12 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
       free: (bytes) => this.pool.free(bytes),
     };
     let loanSlot = rel.groupBy.length ? 2 : 1;
-    for (const call of rel.aggregates) {
+    const presorted = sharedOrder(rel);
+    for (const declared of rel.aggregates) {
+      const call =
+        presorted.length > 0 && presortable(declared) && sameOrder(declared.orderBy, presorted)
+          ? { ...declared, orderBy: [] }
+          : declared;
       if (!isJsonAggregate(call))
         this.#transitions.push(
           new JsonOrdinaryTransition(call, this, ordinaryJsonSortTypes(call) ? loanSlot++ : 0),
@@ -306,6 +348,10 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
                 nulls: "last" as const,
                 collation: null,
               })),
+              ...presorted.map(({ expr, direction, nulls, collation }) => {
+                if (expr.op !== "column") throw new Error("Unprojected aggregate order");
+                return { column: expr.index, direction, nulls, collation };
+              }),
               { column: inputLength(context), direction: "asc", nulls: "last", collation: null },
             ],
             limit: null,

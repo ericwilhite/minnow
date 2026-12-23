@@ -139,7 +139,7 @@ async function measure(
 }
 
 for (const name of Object.keys(SHAPES) as Array<keyof typeof SHAPES>)
-  it.each(seedsFor(`spill-cost-${name}`, [0x51c0, 0x51c1]))(
+  it.each(seedsFor("next-spill-cost", [0x51c0, 0x51c1]))(
     `${name} spills in blocks (seed %i)`,
     async (seed) => {
       await fc.assert(

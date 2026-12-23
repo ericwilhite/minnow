@@ -2569,6 +2569,8 @@ shipped-engine or stored-format change.
   are ignored; each contributing row supplies its delimiter, and a NULL delimiter adds
   nothing. Arrays retain scalar types, element NULLs, dimensions and lower bounds;
   array inputs must be non-NULL, nonempty and identically shaped. Empty input returns NULL.
+  Grouped calls (these and the JSON ones) with the same ORDER BY take their order from the sort by
+  group (`sharedOrder`, json.ts); a call with another order, or DISTINCT, sorts each group itself.
   Growing output streams into charged bounded spill fragments. Once measured, the complete
   native result row is admitted before reconstruction; direct output aliases reserve their
   extra independent copies from the same measured row. Cancellation closes every fragment.
@@ -3959,9 +3961,11 @@ not require a home cache directory.
   JSON aggregate, or a hybrid aggregate) — including ROLLUP, CUBE and GROUPING SETS lowered to a
   UNION ALL of grouped aggregates — `UnionAllOperator` (`exec/set.ts`) checkpoints completed arms
   and skips them across phase cuts so earlier arms are neither replayed nor lost in
-  non-checkpointing parents. EXCEPT, INTERSECT and distinct UNION share one hash-count operator (exec/except.ts) that
-  counts every distinct row's copies on each side and emits PostgreSQL's count for the kind;
-  their arms are phase parents, so such expressions run there. They compare rows, so json arms
+  non-checkpointing parents. UNION, INTERSECT and EXCEPT without ALL run as a hash aggregation of
+  their arms (exec/set-operations.ts), an order of magnitude faster per row. The ALL forms, and the
+  cases that file names, share one hash-count operator (exec/except.ts) that counts every distinct
+  row's copies on each side and emits PostgreSQL's count for the kind; its arms are phase parents,
+  so expanding expressions run there. They compare rows, so json arms
   are refused with PostgreSQL's 42883 and blank-padded CHAR arms with 0A000.
 - A FULL JOIN with no hash-joinable condition lowers, though PostgreSQL refuses it (0A000): an
   intended extension (R24.2), checked against PostgreSQL's LEFT JOIN UNION ALL anti-join rewrite.
