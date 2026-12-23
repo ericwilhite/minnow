@@ -146,6 +146,7 @@ export const REFERENTIAL_BATCH_REACH = [
   "statement run row by row after all",
   "refused: a key still referenced",
   "refused: a default without its parent",
+  "refused by a RESTRICT or a NO ACTION key of two parent indexes",
   "refused by NOT NULL",
   "refused by a CHECK",
   "refused by a unique key",

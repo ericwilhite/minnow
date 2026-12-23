@@ -228,7 +228,8 @@ for the semver and stored-format compatibility policy.
     `ON a.x < b.x AND 1 / (a.id - b.id) > 0` could fail with `22012` for a pair whose `x` is `NULL`.
   - A `DELETE` refused by an `ON DELETE RESTRICT` foreign key now always fails with
     `RestrictViolationError` (SQLSTATE `23001`), as in PostgreSQL 18. Before, it reported `23503`
-    unless the table had a trigger. `NO ACTION` still reports `23503`.
+    unless the table had a trigger. `NO ACTION` still reports `23503`. If a row breaks one key of each
+    kind, the error names the same key as PostgreSQL.
   - `VARIANCE`, `STDDEV`, and their `_SAMP` and `_POP` forms match PostgreSQL. A group with a single
     value gives `NULL` for the sample forms, large integers no longer overflow, and equal floating
     point values give `0`; before, each of these could fail the query. Floating point values that
