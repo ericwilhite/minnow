@@ -2147,7 +2147,7 @@
           "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
         },
         "W50K/agg_3dims_20aggs": {
-          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+          "pending": "The cell failed on #105 until AVG over integers became NUMERIC, so no hosted run has timed it. Set the limit from hosted runs."
         },
         "W50K/agg_count_distinct": {
           "workload": "4e97447695936c2d64a5f5c23cb49e4c20ef5156d93f62482dada1cc10bb3849",
@@ -2231,7 +2231,7 @@
           "warmMs": 72.8
         },
         "W50K/scan_proj3_agg": {
-          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+          "pending": "The cell failed on #105 until AVG over integers became NUMERIC, so no hosted run has timed it. Set the limit from hosted runs."
         },
         "W50K/scan_selective_30col": {
           "workload": "6cbab463fe04560a5a3107c21bb0fb47cf2e993da862d7be45c7fc1190c30282",
@@ -2438,7 +2438,7 @@
           "pending": "Known slow when this cell was added. Set the limit from hosted runs after the fixes for text, JSON and spill speed merge."
         },
         "W50K/agg_3dims_20aggs": {
-          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+          "pending": "The cell failed on #105 until AVG over integers became NUMERIC, so no hosted run has timed it. Set the limit from hosted runs."
         },
         "W50K/agg_count_distinct": {
           "workload": "4e97447695936c2d64a5f5c23cb49e4c20ef5156d93f62482dada1cc10bb3849",
@@ -2522,7 +2522,7 @@
           "warmMs": 964
         },
         "W50K/scan_proj3_agg": {
-          "pending": "The cell fails on #105 today, so no run has timed it. Set the limit from hosted runs after that fix merges."
+          "pending": "The cell failed on #105 until AVG over integers became NUMERIC, so no hosted run has timed it. Set the limit from hosted runs."
         },
         "W50K/scan_selective_30col": {
           "workload": "6cbab463fe04560a5a3107c21bb0fb47cf2e993da862d7be45c7fc1190c30282",
