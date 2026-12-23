@@ -404,7 +404,9 @@ export class ColumnStore {
 
   /** Single-chunk mode: the chunk's vectors, `length` = rows. Valid until the next append/reset. */
   vectors(): FlatVector[] {
-    if (this.chunkCount === 0 && !this.#addChunk()) throw new RangeError("Store has no chunk");
+    // A store without columns counts rows and never holds a chunk.
+    if (this.#columns.length > 0 && this.chunkCount === 0 && !this.#addChunk())
+      throw new RangeError("Store has no chunk");
     return this.#columns.map((_, c) => this.chunk(c, 0));
   }
 

@@ -4048,6 +4048,20 @@ export const RECURSIVE_TAPE_REACH = [
   "returned bytes",
 ] as const;
 
+/** Joins of repeated keys over several output batches (next/testing/join-output-columns). */
+export const JOIN_OUTPUT_REACH = [
+  "JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "FULL JOIN",
+  "left columns",
+  "right columns",
+  "both sides",
+  "no columns",
+  "stored",
+  "recent",
+] as const;
+
 /** UNION ALL includes all seed duplicates and NULL values until the step predicate empties. */
 export const RECURSIVE_SQL_REACH = [
   "limited demand",
