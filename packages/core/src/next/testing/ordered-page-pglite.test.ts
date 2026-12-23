@@ -511,3 +511,80 @@ it("evaluates JSON residual filters (->> and @>) inside OrderedPage and matches 
   expect(pgCode).toBe("22P02");
   expect(mCode).toBe("22P02");
 });
+
+it("reads only the page of a window's input when order matches and functions do not look ahead", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS wt");
+  await both("CREATE TABLE wt (id INT PRIMARY KEY, g INT NOT NULL, k INT, v INT NOT NULL)");
+  await both("CREATE INDEX wt_g_id ON wt (g, id)");
+  await both("CREATE INDEX wt_k_id ON wt (k, id)");
+  await both(
+    "INSERT INTO wt SELECT id, (id - 1) % 25, CASE WHEN id % 20 = 0 THEN NULL ELSE (id - 1) / 4 END, (id * 7) % 100 FROM generate_series(1, 500) AS s(id)",
+  );
+
+  // Should use OrderedPage and read far fewer than 500 rows, matching both full scan and PGlite.
+  for (const [sql, maxFound] of [
+    ["SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 10", 10],
+    ["SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 10 OFFSET 15", 25],
+    ["SELECT id, sum(v) OVER (ORDER BY id DESC) AS r FROM wt ORDER BY id DESC LIMIT 10", 10],
+    [
+      "SELECT id, k, sum(v) OVER (ORDER BY k) AS r, rank() OVER (ORDER BY k) AS rk FROM wt ORDER BY k, id LIMIT 10",
+      16,
+    ],
+    [
+      "SELECT id, g, sum(v) OVER (PARTITION BY g ORDER BY id) AS r, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM wt ORDER BY g, id LIMIT 12",
+      12,
+    ],
+    [
+      "SELECT id, g, last_value(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS lv FROM wt ORDER BY g, id LIMIT 12",
+      25,
+    ],
+    [
+      "SELECT id, lag(v, 2, -1) OVER (ORDER BY id) AS lg, first_value(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS fv FROM wt ORDER BY id LIMIT 12",
+      12,
+    ],
+    [
+      "SELECT id, k, sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) AS r FROM wt ORDER BY k, id LIMIT 10",
+      16,
+    ],
+  ] as const) {
+    const page = await paged(sql, Infinity);
+    const scan = await paged(sql, 0);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows), sql).toEqual(text(scan.rows));
+    expect(text(page.rows), sql).toEqual(text(expected));
+    expect(page.found, sql).toBeDefined();
+    expect(page.found, sql).not.toBeNull();
+    expect(page.found ?? Infinity, sql).toBeLessThanOrEqual(maxFound);
+  }
+
+  // Must NOT cut the partition (lookahead functions, FOLLOWING frames, order mismatch, NULLS FIRST on nullable k).
+  for (const sql of [
+    "SELECT id, lead(v) OVER (ORDER BY id) AS ld FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, lag(v, -1) OVER (ORDER BY id) AS lg FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, ntile(4) OVER (ORDER BY id) AS nt FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, last_value(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS lv FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS r FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, sum(v) OVER () AS r FROM wt ORDER BY id LIMIT 10",
+    "SELECT id, sum(v) OVER (ORDER BY id DESC) AS r FROM wt ORDER BY id ASC LIMIT 10",
+    "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY r, id LIMIT 10",
+    "SELECT id, k, sum(v) OVER (ORDER BY k NULLS FIRST) AS r FROM wt ORDER BY k NULLS FIRST, id LIMIT 10",
+  ]) {
+    const page = await paged(sql, Infinity);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows), sql).toEqual(text(expected));
+    expect(page.found, sql).toBeUndefined();
+  }
+
+  // LIMIT 0 and empty table.
+  for (const sql of [
+    "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 0",
+  ]) {
+    const page = await paged(sql, Infinity);
+    expect(text(page.rows)).toEqual(text((await pg.query<Record<string, unknown>>(sql)).rows));
+  }
+  await both("DELETE FROM wt");
+  const emptySql = "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY id LIMIT 10";
+  const emptyPage = await paged(emptySql, Infinity);
+  expect(text(emptyPage.rows)).toEqual(text((await pg.query<Record<string, unknown>>(emptySql)).rows));
+});

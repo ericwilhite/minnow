@@ -22,11 +22,12 @@
  */
 import type { IndexDef, TableDef } from "../access/catalog.js";
 import { ftsExpression } from "../ir/fts-expression.js";
-import type { IndexBound, OrderedPage, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type { IndexBound, OrderedPage, Rel, ScalarExpr, SortKey, WindowCall } from "../ir/ir.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { byteCollation, factsOf, type Facts, type KeyBound } from "./access-path.js";
 import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
+import { integerLiteralValue } from "./literals.js";
 import { column, columnsIn, EQUALS, mapColumns, type PlanBuilder } from "./plan.js";
 import { conjunctsOf, identity, mapInputs } from "./tree.js";
 
@@ -357,6 +358,130 @@ function extremeOf(
   };
 }
 
+const SAFE_RANKING: ReadonlySet<string> = new Set(["row_number", "rank", "dense_rank"]);
+const LOOKAHEAD_WINDOW: ReadonlySet<string> = new Set([
+  "percent_rank",
+  "cume_dist",
+  "ntile",
+  "lead",
+  "last_value",
+  "nth_value",
+]);
+
+/** Whether `call`'s value for a row never depends on rows after that row's peer group. */
+function windowCallNoLookahead(call: WindowCall, hasOrderBy: boolean): boolean {
+  if (SAFE_RANKING.has(call.fn)) return true;
+  if (LOOKAHEAD_WINDOW.has(call.fn)) return false;
+  if (call.fn === "lag") {
+    if (call.args.length <= 1) return true;
+    const offset = call.args[1];
+    if (offset === undefined) return true;
+    const value = integerLiteralValue(offset);
+    return value !== null && value >= 0n;
+  }
+  if (call.frame === null) return hasOrderBy;
+  return (
+    call.frame.start.kind !== "following" &&
+    call.frame.start.kind !== "unbounded-following" &&
+    call.frame.end.kind !== "following" &&
+    call.frame.end.kind !== "unbounded-following"
+  );
+}
+
+function sameSortKey(a: SortKey, b: SortKey, input: Rel): boolean {
+  if (
+    a.direction !== b.direction ||
+    a.nulls !== b.nulls ||
+    a.collation !== b.collation ||
+    a.expr.op !== "column" ||
+    b.expr.op !== "column"
+  )
+    return false;
+  const aBase = underlyingColumn(input, a.expr.index);
+  return aBase !== null && aBase === underlyingColumn(input, b.expr.index);
+}
+
+/**
+ * A top-N sort directly over a window whose order matches the sort: an index walk for the
+ * window's input needs only the page (plus ties on the walked prefix). When any window function
+ * may look past the current peer group, only complete partitions (the PARTITION BY prefix) may
+ * be cut.
+ */
+function windowOrderOf(sort: Extract<Rel, { op: "sort" }>): Order | null {
+  if (sort.limit === null || sort.withTies) return null;
+  let keys: SortKey[] = [];
+  for (const key of sort.keys) {
+    if (key.expr.op !== "column") break;
+    keys.push(key);
+  }
+  let node = sort.input;
+  for (; node.op === "project"; node = node.input) {
+    const { exprs } = node;
+    const below: SortKey[] = [];
+    for (const key of keys) {
+      if (key.expr.op !== "column") break;
+      const expr = exprs[key.expr.index];
+      if (expr?.op !== "column") break;
+      below.push({ ...key, expr });
+    }
+    keys = below;
+  }
+  if (node.op !== "window" || keys.length === 0) return null;
+  const inputCols = node.input.output.length;
+  const inputKeys: SortKey[] = [];
+  for (const key of keys) {
+    if (key.expr.op !== "column" || key.expr.index >= inputCols) break;
+    inputKeys.push(key);
+  }
+  if (inputKeys.length === 0) return null;
+
+  const partSet = new Set<number>();
+  for (const col of node.partitionBy) {
+    const base = underlyingColumn(node.input, col);
+    if (base === null) return null;
+    partSet.add(base);
+  }
+  const seenPart = new Set<number>();
+  let at = 0;
+  while (at < inputKeys.length && seenPart.size < partSet.size) {
+    const key = inputKeys[at];
+    if (key === undefined || key.expr.op !== "column") break;
+    const base = underlyingColumn(node.input, key.expr.index);
+    if (base === null || !partSet.has(base)) break;
+    if (seenPart.has(base)) return null;
+    seenPart.add(base);
+    at++;
+  }
+  if (at === 0 && partSet.size > 0) return null;
+  let walked = at;
+  if (seenPart.size === partSet.size) {
+    const canCutPartition = node.functions.every((call) =>
+      windowCallNoLookahead(call, node.orderBy.length > 0),
+    );
+    if (canCutPartition) {
+      let ordAt = 0;
+      while (walked < inputKeys.length && ordAt < node.orderBy.length) {
+        const sk = inputKeys[walked];
+        const wk = node.orderBy[ordAt];
+        if (sk === undefined || wk === undefined || !sameSortKey(sk, wk, node.input)) break;
+        walked++;
+        ordAt++;
+      }
+      if (partSet.size === 0 && ordAt === 0) return null;
+    } else if (partSet.size === 0) {
+      return null;
+    }
+  }
+  if (walked === 0) return null;
+  return {
+    input: node.input,
+    keys: inputKeys.slice(0, walked),
+    limit: sort.limit,
+    offset: sort.offset,
+    withTies: false,
+  };
+}
+
 /** `rel` with the sources marked whose rows one page of an index holds. */
 export function orderedPages(rel: Rel, builder: PlanBuilder): Rel {
   // These run a part again for new parameter values (`QueryRuntime.bounds` is read once).
@@ -364,7 +489,11 @@ export function orderedPages(rel: Rel, builder: PlanBuilder): Rel {
     return mapInputs(rel, (input, at) => (at === 0 ? orderedPages(input, builder) : input));
   const extreme = rel.op === "aggregate" ? extremeOf(rel) : null;
   const order = rel.op === "sort" ? rel : extreme?.order ?? null;
-  const found = order === null ? null : pageOf(order, builder, extreme?.bothEnds ?? false);
+  let found = order === null ? null : pageOf(order, builder, extreme?.bothEnds ?? false);
+  if (found === null && rel.op === "sort") {
+    const windowOrder = windowOrderOf(rel);
+    if (windowOrder !== null) found = pageOf(windowOrder, builder);
+  }
   if (found === null) return mapInputs(rel, (input) => orderedPages(input, builder));
   const { source, page } = found;
   const mark = (node: Rel): Rel => (node === source ? { ...source, page } : mapInputs(node, mark));
