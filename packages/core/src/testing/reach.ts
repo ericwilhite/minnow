@@ -32,6 +32,46 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
+export const BULK_WRITE_REACH = [
+  "table cleared at once",
+  "rows of an index read together",
+  "tombstones added together",
+  "MERGE clauses written together",
+  "whole-table DELETE with a trigger",
+  "whole-table DELETE with a child table",
+  "whole-table DELETE beside a live query",
+  "whole-table DELETE beside an older reader",
+  "whole-table DELETE in a transaction",
+  "whole-table DELETE with RETURNING",
+  "bulk UPDATE beside a live query",
+  "bulk UPDATE refused by a CHECK",
+  "bulk UPDATE refused by a unique key",
+  "savepoint rolled back",
+  "transaction rolled back",
+  "wide rows",
+  "reopened",
+] as const;
+
+/** next/write/key-delta-batch.test.ts: what a batch of delta entries met. */
+export const KEY_DELTA_BATCH_REACH = [
+  "key already there",
+  "key twice in a batch",
+  "skipped entry",
+  "keys after all others",
+  "refused partway",
+  "popped after a batch",
+] as const;
+
+/** next/write/key-sort.test.ts: what the prefix sort met. */
+export const KEY_SORT_REACH = [
+  "tie past the first digit",
+  "one key a prefix of another",
+  "trailing zero bytes",
+  "many keys apart in trailing zeros alone",
+  "small run",
+] as const;
+
 export const B9_DECIMAL_SUFFIX_REACH = [
   "flat",
   "dictionary",

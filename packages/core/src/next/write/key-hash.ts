@@ -20,6 +20,7 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import { compareBytes } from "../vector/varlen.js";
 import { charged, copyRange, MemtableMemoryError, UNCHARGED, type Charge } from "./bytes.js";
 
+import { keySortBytes, sortKeySlots } from "./key-sort.js";
 import { OrderedEntries, type OrderHost } from "./ordered-entries.js";
 
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
@@ -114,6 +115,12 @@ const INITIAL_BYTES = 64 * 4 + 5 * 16 * 4 + 256 + 16 * 25;
 export const KEY_DELTA_INITIAL_BYTES = INITIAL_BYTES;
 const ENTRY_BYTES = 25;
 const NO_ENTRIES = new Int32Array(0);
+/** The entries `KeyDelta.addBatch` places in order at once: a power of two. */
+const BATCH_ENTRIES = 2048;
+/** Its slice's sort keys and order: one slice's worth for the worker, used and done within one
+ * synchronous call, whatever the size of any delta. */
+const SLICE_KEYS = new Float64Array(BATCH_ENTRIES);
+const SLICE_ORDER = new Int32Array(BATCH_ENTRIES);
 
 /**
  * The most a delta charges at once beyond its current arrays while it takes `keys` new keys,
@@ -729,6 +736,171 @@ export class KeyDelta implements OrderHost {
     if (this.entryCount > entryBase) this.#recordSeq(entryBase, seq);
   }
 
+  /**
+   * Adds an entry for each key `offsets[k] … offsets[k + 1]` of `bytes`, as `add` would one at a
+   * time, but places the new entries in key order together: they are sorted by their first
+   * distinguishing bytes and merged leaf by leaf. `rowIds` lists the rows' ids from `rowOffset`, or
+   * is the first of consecutive ids. `skip` names keys that get no entry (a NULL). All of a slice
+   * of `BATCH_ENTRIES` is in, or, when memory is refused, none of it is.
+   */
+  addBatch(
+    bytes: Uint8Array,
+    offsets: Int32Array,
+    count: number,
+    rowIds: readonly number[] | number,
+    rowOffset: number,
+    seq: number,
+    tombstone: boolean,
+    skip?: (k: number) => boolean,
+  ): void {
+    for (let from = 0; from < count; from += BATCH_ENTRIES) {
+      const to = Math.min(count, from + BATCH_ENTRIES);
+      this.#addSlice(bytes, offsets, from, to, rowIds, rowOffset, seq, tombstone, skip);
+    }
+  }
+
+  #addSlice(
+    bytes: Uint8Array,
+    offsets: Int32Array,
+    from: number,
+    to: number,
+    rowIds: readonly number[] | number,
+    rowOffset: number,
+    seq: number,
+    tombstone: boolean,
+    skip: ((k: number) => boolean) | undefined,
+  ): void {
+    const entryBase = this.entryCount;
+    const prefixBase = this._ascendingEntryPrefix;
+    const computed = this._computed;
+    const mark = tombstone ? 1 : 0;
+    // Whether every entry so far opened the next key of an ascending arena: then the slice sorts
+    // after all there is, in the order it was added.
+    let after = true;
+    try {
+      if (this._ordered === null) {
+        this.#reserve(ORDER_OBJECT_BYTES);
+        this._ordered = new OrderedEntries(this);
+      }
+      for (let k = from; k < to; k++) {
+        if (skip?.(k) === true) continue;
+        const start = offsets[k] ?? 0;
+        const end = offsets[k + 1] ?? 0;
+        hashKey(bytes, start, end, computed);
+        const hash = computed.first | 0;
+        const bloomHash = computed.second | 0;
+        let keySlot = this.find(bytes, start, end, hash);
+        const newKey = keySlot < 0;
+        if (newKey) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash);
+        const entry = this.entryCount;
+        if (entry >= this._rowIds.length) this.#growEntries();
+        this._rowIds[entry] =
+          typeof rowIds === "number" ? rowIds + rowOffset + k : (rowIds[rowOffset + k] ?? 0);
+        this._seqs[entry] = seq;
+        this._tombstones[entry] = mark;
+        this._next[entry] = this._head[keySlot] ?? -1;
+        this._keyOf[entry] = keySlot;
+        this._head[keySlot] = entry;
+        this.entryCount = entry + 1;
+        if (!newKey || !this._ascendingKeys) after = false;
+        else if (entry === this._ascendingEntryPrefix && keySlot === entry)
+          this._ascendingEntryPrefix++;
+      }
+      this.#orderSlice(entryBase, this.entryCount - entryBase, after);
+    } catch (error) {
+      for (let entry = this.entryCount - 1; entry >= entryBase; entry--) {
+        if (this._ordered?.has(entry) === true) this._ordered.remove(entry);
+        const keySlot = this._keyOf[entry] ?? 0;
+        this._head[keySlot] = this._next[entry] ?? -1;
+      }
+      // Its keys keep their slots, as a popped entry's do.
+      if (this.entryCount > entryBase) this._hasPopped = true;
+      this.entryCount = entryBase;
+      this._ascendingEntryPrefix = prefixBase;
+      throw error;
+    }
+    if (this.entryCount > entryBase) this.#recordSeq(entryBase, seq);
+  }
+
+  /** Puts entries `base … base + count − 1` in the order; `after`: each sorts after all before. */
+  #orderSlice(base: number, count: number, after: boolean): void {
+    const ordered = this._ordered;
+    if (ordered === null || count === 0) return;
+    if (count < 4) {
+      for (let k = 0; k < count; k++) ordered.add(base + k, after);
+      return;
+    }
+    if (after) {
+      if (ordered.addLinearBatch(base, count)) return;
+      for (let k = 0; k < count; k++) SLICE_ORDER[k] = base + k;
+      ordered.appendSortedBatch(SLICE_ORDER, count);
+      return;
+    }
+    this.#sortSlice(base, count);
+    // Repeats of one key in row order are an implicit run too, as `OrderedEntries.add` keeps them.
+    if (ordered.canAddLinear(base) && (base === 0 || this.#compareEntry(base - 1, base) < 0)) {
+      let k = 0;
+      while (k < count && SLICE_ORDER[k] === base + k) k++;
+      if (k === count && ordered.addLinearBatch(base, count)) return;
+    }
+    ordered.mergeSortedBatch(SLICE_ORDER, count);
+  }
+
+  /**
+   * Leaves entries `base … base + count − 1` in key order in `SLICE_ORDER`. Each sorts as one
+   * number: the five bytes after the prefix every key of the slice shares, then its place in the
+   * slice. Entries those bytes do not tell apart are compared whole.
+   */
+  #sortSlice(base: number, count: number): void {
+    const arena = this._arena,
+      starts = this._keyStart,
+      ends = this._keyEnd,
+      keyOf = this._keyOf;
+    const first = keyOf[base] ?? 0,
+      firstStart = starts[first] ?? 0;
+    let shared = (ends[first] ?? 0) - firstStart;
+    for (let k = 1; k < count && shared > 0; k++) {
+      const slot = keyOf[base + k] ?? 0,
+        start = starts[slot] ?? 0;
+      const most = Math.min(shared, (ends[slot] ?? 0) - start);
+      let same = 0;
+      while (same < most && arena[start + same] === arena[firstStart + same]) same++;
+      shared = same;
+    }
+    for (let k = 0; k < count; k++) {
+      const slot = keyOf[base + k] ?? 0,
+        end = ends[slot] ?? 0,
+        at = (starts[slot] ?? 0) + shared;
+      const high = at < end ? (arena[at] ?? 0) : 0;
+      const low =
+        ((at + 1 < end ? (arena[at + 1] ?? 0) : 0) << 24) |
+        ((at + 2 < end ? (arena[at + 2] ?? 0) : 0) << 16) |
+        ((at + 3 < end ? (arena[at + 3] ?? 0) : 0) << 8) |
+        (at + 4 < end ? (arena[at + 4] ?? 0) : 0);
+      SLICE_KEYS[k] = (high * 0x1_0000_0000 + (low >>> 0)) * BATCH_ENTRIES + k;
+    }
+    SLICE_KEYS.subarray(0, count).sort();
+    let runFrom = 0,
+      runKey = -1,
+      runSorted = true;
+    const compare = (a: number, b: number): number => this.#compareEntry(a, b);
+    for (let k = 0; k < count; k++) {
+      const packed = SLICE_KEYS[k] ?? 0;
+      const key = Math.floor(packed / BATCH_ENTRIES);
+      const entry = base + (packed - key * BATCH_ENTRIES);
+      SLICE_ORDER[k] = entry;
+      if (key === runKey) {
+        if (runSorted && this.#compareEntry(SLICE_ORDER[k - 1] ?? 0, entry) > 0) runSorted = false;
+        continue;
+      }
+      if (!runSorted) SLICE_ORDER.subarray(runFrom, k).sort(compare);
+      runFrom = k;
+      runKey = key;
+      runSorted = true;
+    }
+    if (!runSorted) SLICE_ORDER.subarray(runFrom, count).sort(compare);
+  }
+
   /** Upper bound on transient + retained bytes `buildBulkOrder()` may reserve from `_charge`. */
   bulkOrderBytes(): number {
     if (this._ordered !== null || this.entryCount === 0) return 0;
@@ -738,7 +910,7 @@ export class KeyDelta implements OrderHost {
       : Math.max(1, this.entryCount - this.keyCount + 1);
     const chainCap = grownTo(64, maxChain);
     const chainPeak = chainCap > 64 ? chainCap * 4 + (chainCap / 2) * 4 : 64 * 4;
-    return order + this.keyCount * 4 + 1024 * 4 + chainPeak;
+    return order + this.keyCount * 4 + keySortBytes(this.keyCount) + 1024 * 4 + chainPeak;
   }
 
   /**
@@ -774,12 +946,13 @@ export class KeyDelta implements OrderHost {
       const keyOrder = new Int32Array(keyCount);
       for (let i = 0; i < keyCount; i++) keyOrder[i] = i;
       if (!this._ascendingKeys && keyCount > 1) {
-        const arena = this._arena;
-        const starts = this._keyStart;
-        const ends = this._keyEnd;
-        keyOrder.sort((a, b) =>
-          compareBytes(arena, starts[a] ?? 0, ends[a] ?? 0, arena, starts[b] ?? 0, ends[b] ?? 0),
-        );
+        const sortBytes = keySortBytes(keyCount);
+        this.#reserve(sortBytes);
+        scratchBytes += sortBytes;
+        const scratch = sortBytes === 0 ? null : new Float64Array(keyCount);
+        sortKeySlots(keyOrder, scratch, this._arena, this._keyStart, this._keyEnd);
+        this.#free(sortBytes);
+        scratchBytes -= sortBytes;
       }
       const heads = this._head;
       const nexts = this._next;
@@ -1226,18 +1399,26 @@ export class KeyDelta implements OrderHost {
       const ends = this._keyEnd;
       const compareSlots = (a: number, b: number) =>
         compareBytes(arena, starts[a] ?? 0, ends[a] ?? 0, arena, starts[b] ?? 0, ends[b] ?? 0);
-      const keyCount = this.keyCount;
+      let keyCount = this.keyCount;
       let order: Int32Array | null = null;
       if (!this._ascendingKeys) {
         const orderBytes = keyCount * 4;
         this.#reserve(orderBytes, workspace);
         workspaceBytes += orderBytes;
         order = new Int32Array(keyCount);
-        for (let from = 0; from < keyCount; from += 128) {
-          yield* checkpoint(check);
-          for (let k = from; k < Math.min(from + 128, keyCount); k++) order[k] = k;
+        if (this._ordered !== null) {
+          // Writes keep every entry in key order: read the slots off it, no sort.
+          order = order.subarray(0, yield* this.#slotsInOrder(this._ordered, order, check));
+        } else {
+          for (let from = 0; from < keyCount; from += 128) {
+            yield* checkpoint(check);
+            for (let k = from; k < Math.min(from + 128, keyCount); k++) order[k] = k;
+          }
+          KeyDelta.sortedSlots += keyCount;
+          yield* sortIndices(order, order.length, compareSlots, check);
         }
-        yield* sortIndices(order, order.length, compareSlots, check);
+        // A key whose entries were all popped keeps its slot, but holds nothing to visit.
+        keyCount = order.length;
       }
       const rowIds = this._rowIds;
       const seqs = this._seqs;
@@ -1374,6 +1555,47 @@ export class KeyDelta implements OrderHost {
       this.#finishTraversal();
     }
   }
+
+  /**
+   * Writes the slot of every key that holds entries into `out`, in key order, and returns how
+   * many: the maintained order's implicit prefix merged with its leaves, each run of one key's
+   * entries once. Linear in the entries.
+   */
+  *#slotsInOrder(
+    ordered: OrderedEntries,
+    out: Int32Array,
+    check: (() => void) | null,
+  ): Generator<Promise<void>, number, unknown> {
+    const keyOf = this._keyOf;
+    const linear = ordered.linearCount;
+    let prefix = 0,
+      count = 0,
+      last = -1,
+      steps = 0;
+    for (let leaf = 0; leaf < ordered.leafCount; leaf++) {
+      yield* checkpoint(check);
+      const { slab, from, to } = ordered.leafEntries(leaf);
+      for (let at = from; at < to; at++) {
+        const entry = slab[at] ?? 0;
+        while (prefix < linear && this.#compareEntry(prefix, entry) < 0) {
+          const slot = keyOf[prefix++] ?? 0;
+          if (slot !== last) out[count++] = last = slot;
+          if ((++steps & 1023) === 0) yield* checkpoint(check);
+        }
+        const slot = keyOf[entry] ?? 0;
+        if (slot !== last) out[count++] = last = slot;
+      }
+    }
+    while (prefix < linear) {
+      const slot = keyOf[prefix++] ?? 0;
+      if (slot !== last) out[count++] = last = slot;
+      if ((++steps & 1023) === 0) yield* checkpoint(check);
+    }
+    return count;
+  }
+
+  /** Key slots sorted by a traversal because no order was kept for them, for tests. */
+  static sortedSlots = 0;
 
   /** Re-read ownership after suspension; release may have been requested by another task. */
   #finishTraversal(): void {

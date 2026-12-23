@@ -883,22 +883,22 @@ function gatherInt32(
     return;
   }
   const checkpoints = view.checkpoints;
-  let cursor = -1;
+  // The rows from `cursor` to `blockEnd` are reached by adding deltas; others start at a checkpoint.
+  let cursor = 0;
+  let blockEnd = 0;
   let value = 0;
   for (let k = start; k < end; k++) {
     const row = (rows[k] ?? 0) - base0;
-    if (
-      cursor < 0 ||
-      row < cursor ||
-      Math.floor(row / DELTA_BLOCK) !== Math.floor(cursor / DELTA_BLOCK)
-    ) {
+    if (row >= blockEnd || row < cursor) {
       cursor = row - (row % DELTA_BLOCK);
+      blockEnd = cursor + DELTA_BLOCK;
       value = checkpoints[(cursor / DELTA_BLOCK) * 2] ?? 0;
     }
-    while (cursor < row) {
-      cursor++;
-      value = (value + (base + (deltas === null ? 0 : (deltas[cursor] ?? 0)))) | 0;
-    }
+    if (deltas === null) value = (value + Math.imul(row - cursor, base)) | 0;
+    else
+      for (let next = cursor + 1; next <= row; next++)
+        value = (value + base + (deltas[next] ?? 0)) | 0;
+    cursor = row;
     out[at + k - start] = value;
   }
 }

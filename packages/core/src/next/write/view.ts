@@ -901,6 +901,13 @@ function columnIndex(def: TableDef): ReadonlyMap<number, number> {
 /** Segments a view builds one at a time (`segmentAt`) before it builds its list instead. */
 export const SPARSE_SEGMENTS = 16;
 
+/** The first row id past segment `segment` of `view` that `rowLocator` answers for another one. */
+export function segmentEnd({ memtables, groups }: TableView, segment: number): number {
+  const next = segment + 1;
+  if (next < groups.count) return groups.firstRowId(next);
+  return memtables[next - groups.count]?.firstRowId ?? Infinity;
+}
+
 /** Locates a row in the groups then memtables without pinning or building segment wrappers. */
 export function rowLocator({ memtables, groups }: TableView, rowId: number): number {
   for (let k = memtables.length - 1; k >= 0; k--) {

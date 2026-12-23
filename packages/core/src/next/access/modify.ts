@@ -118,6 +118,9 @@ export interface Statement {
    * may take long; `rules` validates new CHECKs. Later statements see the new catalog.
    */
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
+  /** Whether a change feed is open, so that each row this statement writes is owed to it (a live
+   * query's re-keys). Absent: not known, so assume it is. */
+  readonly changesWatched?: boolean;
   /** After an accepted UPDATE/DELETE/upsert (including its INSERT arm). Native delete undo
    * independently invalidates FTS. No accepted rows means no effect. Rolls back with rows. */
   noteFtsMutation(tableId: number, kind: "update" | "delete" | "upsert"): void;

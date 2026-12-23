@@ -205,7 +205,7 @@ for (const seed of seedsFor("next-modify-fts", [0xb613, 0xb614]))
                     this.tx.undo.some(
                       (e) =>
                         e.statement === this.ordinal &&
-                        (e.kind === "rows" || e.kind === "memDelete" || e.kind === "groupDelete") &&
+                        (e.kind === "rows" || e.kind === "deletes") &&
                         e.tableId === id,
                     ),
                     "notification follows an accepted native write",

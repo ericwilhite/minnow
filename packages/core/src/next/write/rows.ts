@@ -21,7 +21,7 @@ import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { ColumnChunk, gatherExactColumn, MEMORY_CHUNK_ROWS, sourceSlot } from "./columns.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
-import type { TableSnapshotImpl } from "./view.js";
+import { segmentEnd, type TableSnapshotImpl } from "./view.js";
 
 const ONE = new Uint16Array(1);
 
@@ -56,6 +56,30 @@ export function readRows(
   /** Optional early cap check invoked after directory/header discovery before allocating output. */
   checkKnown?: () => void,
 ): MaybePromise<FlatVector[]> {
+  return readRowColumns(
+    table,
+    rowIds,
+    null,
+    budget,
+    shareDirectories,
+    known,
+    checkKnown,
+  ) as MaybePromise<FlatVector[]>;
+}
+
+/**
+ * `readRows` of the columns in `read` only (null: all): every other one is its missing value, a
+ * constant, so none of its pages is read (a DELETE needs its rows' index keys and nothing else).
+ */
+export function readRowColumns(
+  table: TableSnapshotImpl,
+  rowIds: readonly number[],
+  read: ReadonlySet<number> | null,
+  budget: ByteBudget = table.snapshot.shared.budget,
+  shareDirectories = true,
+  known?: KnownReadBytes,
+  checkKnown?: () => void,
+): MaybePromise<Vector[]> {
   // Charge the read's workspace and assembled output vectors to `budget` before allocation so
   // `readRows` can never allocate large uncharged output arenas past the governor cap. The
   // temporary output charge is released on return once all columns have fit simultaneously.
@@ -67,12 +91,12 @@ export function readRows(
     rowIds,
     budget,
     shareDirectories,
-    null,
+    read,
     charges,
     false,
     known,
     checkKnown,
-  ) as MaybePromise<FlatVector[]>;
+  );
 }
 
 /**
@@ -136,14 +160,17 @@ function recordMemtableBytes(
   known: KnownReadBytes,
   segmentIndex: number,
   columns: ReadonlyArray<{ readonly id: number }>,
-  rows: ReadonlyArray<{ readonly position: number }>,
-  views: ReadonlyMap<number, SourceVectors>,
+  run: SegmentRows,
+  slots: Uint16Array,
+  sources: ReadonlyArray<SourceVectors | undefined>,
+  indexes: Int32Array,
 ): void {
   const totals = new Float64Array(columns.length);
-  for (const { position } of rows) {
-    const vectors = views.get(Math.floor(position / MEMORY_CHUNK_ROWS));
+  for (let k = run.from; k < run.to; k++) {
+    const slot = slots[k] ?? 0;
+    const vectors = sources[slot];
     if (vectors === undefined) continue;
-    const index = position % MEMORY_CHUNK_ROWS;
+    const index = indexes[slot] ?? 0;
     for (let c = 0; c < columns.length; c++) {
       const vector = vectors[c];
       if (vector?.form !== "flat" || vector.data.layout !== "varlen") continue;
@@ -217,10 +244,16 @@ export function readIndexedRows(
   return got instanceof Promise ? got.then(done) : done(got);
 }
 
+/** The rows of one segment: slots `slots[from … to − 1]`, by position. */
+interface SegmentRows {
+  readonly segment: number;
+  readonly from: number;
+  to: number;
+}
+
 interface DurableSegmentJob {
   readonly segmentIndex: number;
   readonly positions: Int32Array;
-  readonly order: ReadonlyArray<{ slot: number; position: number }>;
   root: GroupRoot | null;
   readonly rootPromise: Promise<GroupRoot> | null;
   readonly readers: Array<ChunkReader | null>;
@@ -327,32 +360,58 @@ function readColumns(
     workspace = 0;
   };
   fund(rowIds.length * ROW_WORKSPACE_BYTES);
-  // Group the rows by segment, keeping their output slots.
-  const bySegment = new Map<number, Array<{ slot: number; position: number }>>();
-  const groups = new Set<number>();
-  // (A row id that names no row gives back the rows' share.)
-  const located = (rowId: number): number => {
-    try {
-      return table.locator(rowId);
-    } catch (error) {
-      unfund();
-      throw error;
+  // Each row's locator, and the output slots in locator order: a segment's rows are then one run,
+  // and its positions ascend, as a chunk reader needs them.
+  const count = rowIds.length;
+  const locators = new Float64Array(count);
+  let ordered = true;
+  {
+    const { tableView } = table;
+    // The row ids of the segment the last one was in: rows come in runs of one segment.
+    let base = 0;
+    let first = 1;
+    let end = 0;
+    for (let slot = 0; slot < count; slot++) {
+      const rowId = rowIds[slot] ?? 0;
+      if (rowId < first || rowId >= end) {
+        try {
+          base = table.locator(rowId) - rowId;
+        } catch (error) {
+          // (A row id that names no row gives back the rows' share.)
+          unfund();
+          throw error;
+        }
+        first = rowId - ((base + rowId) % 65_536);
+        end = segmentEnd(tableView, Math.floor((base + rowId) / 65_536));
+      }
+      locators[slot] = base + rowId;
+      if (slot > 0 && (locators[slot] ?? 0) < (locators[slot - 1] ?? 0)) ordered = false;
     }
-  };
-  rowIds.forEach((rowId, slot) => {
-    const locator = located(rowId);
+  }
+  const slots = new Uint16Array(count);
+  if (ordered) for (let k = 0; k < count; k++) slots[k] = k;
+  else {
+    // A chunk's rows are fewer than 2^12: a slot rides below its locator, so equal rows keep
+    // their order and one native sort needs no comparator.
+    const packed = new Float64Array(count);
+    for (let k = 0; k < count; k++) packed[k] = (locators[k] ?? 0) * 4096 + k;
+    packed.sort();
+    for (let k = 0; k < count; k++) slots[k] = (packed[k] ?? 0) % 4096;
+  }
+  const runs: SegmentRows[] = [];
+  let groups = 0;
+  for (let k = 0, chunk = -1; k < count; k++) {
+    const locator = locators[slots[k] ?? 0] ?? 0;
     const segment = Math.floor(locator / 65_536);
-    let list = bySegment.get(segment);
-    if (list === undefined) {
-      list = [];
-      bySegment.set(segment, list);
-    }
-    const position = locator % 65_536;
-    list.push({ slot, position });
-    groups.add(segment * 64 + Math.floor(position / MEMORY_CHUNK_ROWS));
-  });
+    let run = runs[runs.length - 1];
+    if (run?.segment !== segment) runs.push((run = { segment, from: k, to: k }));
+    run.to = k + 1;
+    const at = Math.floor(locator / MEMORY_CHUNK_ROWS);
+    if (at !== chunk) groups++;
+    chunk = at;
+  }
   fund(
-    groups.size *
+    groups *
       groupWorkspaceBytes(columns.length, columns.filter((column) => wanted(column.id)).length),
   );
   // Per-slot source maps: resident memtable slots live in `memSources`/`memIndex`; durable slots
@@ -389,32 +448,28 @@ function readColumns(
     unfund();
     throw error;
   };
-  const registerDurable = (
-    segmentIndex: number,
-    rows: ReadonlyArray<{ slot: number; position: number }>,
-    rootOrPromise: MaybePromise<GroupRoot>,
-  ): void => {
-    const order = [...rows].sort((a, b) => a.position - b.position);
-    const positions = Int32Array.from(order, (row) => row.position);
+  const registerDurable = (run: SegmentRows, rootOrPromise: MaybePromise<GroupRoot>): void => {
+    const positions = new Int32Array(run.to - run.from);
     const jobIndex = durableJobs.length;
-    for (let k = 0; k < order.length; k++) {
-      const row = order[k];
-      if (row === undefined) continue;
-      durableSlotSeg[row.slot] = jobIndex;
-      durableSlotPos[row.slot] = row.position;
-      durableSlotOrder[row.slot] = k;
+    for (let k = 0; k < positions.length; k++) {
+      const slot = slots[run.from + k] ?? 0;
+      const position = (locators[slot] ?? 0) % 65_536;
+      positions[k] = position;
+      durableSlotSeg[slot] = jobIndex;
+      durableSlotPos[slot] = position;
+      durableSlotOrder[slot] = k;
     }
     durableJobs.push({
-      segmentIndex,
+      segmentIndex: run.segment,
       positions,
-      order,
       root: rootOrPromise instanceof Promise ? null : rootOrPromise,
       rootPromise: rootOrPromise instanceof Promise ? rootOrPromise : null,
       readers: new Array<ChunkReader | null>(columns.length).fill(null),
     });
   };
   try {
-    for (const [segmentIndex, rows] of bySegment) {
+    for (const run of runs) {
+      const segmentIndex = run.segment;
       const segment = table.segments[segmentIndex];
       if (segment === undefined) throw new RangeError("A row id names no segment");
       if (segment.kind === "memory") {
@@ -425,9 +480,15 @@ function readColumns(
           // build's keys: #70 round 8 review, 96 unsolicited views over 32 rows of four
           // columns); the rest are never read and have no entry.
           const views = new Map<number, SourceVectors>();
-          for (const { slot, position } of rows) {
-            const chunk = Math.floor(position / MEMORY_CHUNK_ROWS);
-            let vectors = views.get(chunk);
+          let chunk = -1;
+          let vectors: SourceVectors | undefined;
+          for (let k = run.from; k < run.to; k++) {
+            const slot = slots[k] ?? 0;
+            const position = (locators[slot] ?? 0) % 65_536;
+            if (Math.floor(position / MEMORY_CHUNK_ROWS) !== chunk) {
+              chunk = Math.floor(position / MEMORY_CHUNK_ROWS);
+              vectors = views.get(chunk);
+            }
             if (vectors === undefined) {
               let chunks = borrowed.get(memtable);
               if (chunks === undefined) borrowed.set(memtable, (chunks = new Set()));
@@ -451,13 +512,14 @@ function readColumns(
             memSources[slot] = vectors;
             memIndex[slot] = position % MEMORY_CHUNK_ROWS;
           }
-          if (known !== undefined) recordMemtableBytes(known, segmentIndex, columns, rows, views);
+          if (known !== undefined)
+            recordMemtableBytes(known, segmentIndex, columns, run, slots, memSources, memIndex);
           continue;
         }
-        registerDurable(segmentIndex, rows, groupRootOf(memtable.published.groupRoot, budget));
+        registerDurable(run, groupRootOf(memtable.published.groupRoot, budget));
         continue;
       }
-      registerDurable(segmentIndex, rows, segment.root(budget));
+      registerDurable(run, segment.root(budget));
     }
 
     const finalize = (vectors: Vector[]): Vector[] => {

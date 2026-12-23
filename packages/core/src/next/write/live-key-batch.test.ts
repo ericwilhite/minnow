@@ -15,6 +15,7 @@
  * - Generated live inserts through the engine: each step allocates, in the row account from its
  *   admission to its end (`stepStored`), within the need its hold keeps (`holdRowsWhileWaiting`).
  */
+import type { Undo } from "./transaction.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { ColumnDef } from "../access/catalog.js";
@@ -123,7 +124,12 @@ const reads = vi.hoisted(() => {
 });
 vi.mock("./rows.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("./rows.js")>();
-  return { ...real, readRows: reads.scope(real.readRows) };
+  // An UPDATE reads whole rows, a DELETE its keys' columns: the same read of the target rows.
+  return {
+    ...real,
+    readRows: reads.scope(real.readRows),
+    readRowColumns: reads.scope(real.readRowColumns),
+  };
 });
 vi.mock("./index-scan.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("./index-scan.js")>();
@@ -497,7 +503,7 @@ function watchSteps(memtables: () => number) {
     set: (this: MarkTable, position: number, seq: number) => MarkTable;
   };
   // The undo log of the statement running (`undoOf`), and where the step began in it.
-  let undo: (() => ReadonlyArray<{ keys?: readonly Uint8Array[] }>) | null = null;
+  let undo: (() => readonly Undo[]) | null = null;
   let undoStart = 0;
   // A delete step's copies are charged as its admission's argument, before `admit` runs.
   let copiesPending = -1;
@@ -575,7 +581,7 @@ function watchSteps(memtables: () => number) {
     if (current !== null) {
       current.opened = memtables() > current.memtables;
       for (const entry of undo?.().slice(undoStart) ?? [])
-        for (const key of entry.keys ?? []) current.copied += key.byteLength;
+        if (entry.kind === "deletes") for (const keys of entry.keys) current.copied += keys.bytes;
     }
     current = null;
     saved.stepStored.call(this, step);
@@ -1023,9 +1029,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
         .current()
         .internalTable(table).segments;
       let parentsNow: number[] = [];
-      watch.undoOf(
-        () => (tx as unknown as { undo: ReadonlyArray<{ keys?: readonly Uint8Array[] }> }).undo,
-      );
+      watch.undoOf(() => (tx as unknown as { undo: Undo[] }).undo);
       watch.arm();
       try {
         if (c.kind === "delete") {
@@ -1110,8 +1114,15 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
           readTally.kind = `${c.kind}, ${String(located.length)} rows`;
         }
       }
-      const undo = (tx as unknown as { undo: Array<{ kind: string; liveRekey?: unknown }> }).undo;
-      if (undo.some((entry) => entry.liveRekey !== undefined && entry.liveRekey !== "reset"))
+      const undo = (tx as unknown as { undo: Undo[] }).undo;
+      if (
+        undo.some(
+          (entry) =>
+            entry.kind === "deletes" &&
+            Array.isArray(entry.liveRekeys) &&
+            entry.liveRekeys.some((effect) => effect !== null && effect !== "reset"),
+        )
+      )
         writerSteps.reach("a re-key capture taken");
       await (
         await tx.commit(null)
@@ -1353,11 +1364,14 @@ for (const seed of seedsFor("next-live-rekey-reservation", [0x7c21, 0x7c22]))
             tx.rollback();
             throw error;
           }
-          const captures = (
-            tx as unknown as { undo: Array<{ kind: string; liveRekey?: unknown }> }
-          ).undo
-            .filter((entry) => entry.kind === "memDelete" || entry.kind === "groupDelete")
-            .map((entry) => entry.liveRekey);
+          // Every row's capture; a record whose rows were reset together says so once.
+          const captures = (tx as unknown as { undo: Undo[] }).undo.flatMap((entry): unknown[] => {
+            if (entry.kind !== "deletes") return [];
+            const { liveRekeys } = entry;
+            return entry.rowIds.map((_, k) =>
+              typeof liveRekeys === "string" ? liveRekeys : liveRekeys?.[k],
+            );
+          });
           await (
             await tx.commit(null)
           ).durable;

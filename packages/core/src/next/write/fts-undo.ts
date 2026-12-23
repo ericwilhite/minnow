@@ -3,9 +3,7 @@ import type { TransactionImpl } from "./transaction.js";
 import type { BodyEffect } from "../format/log-frame.js";
 export type FtsMutationEffect = Extract<BodyEffect, { kind: "ftsMutation" }>;
 export function isFtsKeyedUndo(e: TransactionImpl["undo"][number]): boolean {
-  return (
-    e.kind === "memDelete" || e.kind === "groupDelete" || (e.kind === "rows" && e.ftsKeyed === true)
-  );
+  return e.kind === "deletes" || (e.kind === "rows" && e.ftsKeyed === true);
 }
 /** Progress tokens let the streamed encoder/prepare paths slice the same exact traversal. */
 export function* ftsMutationScan(tx: TransactionImpl): Generator<FtsMutationEffect | null> {

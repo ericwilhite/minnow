@@ -53,6 +53,11 @@ for (const seed of seedsFor("next-write-row-borrow", [0xb300]))
             const table = {
               columns,
               locator: (row: number) => (row === 0 ? 0 : 65536),
+              // Row 0 is the first segment's only row, row 1 the second's.
+              tableView: {
+                groups: { count: 0 },
+                memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+              },
               segments: [
                 { kind: "memory", memtable: m },
                 {

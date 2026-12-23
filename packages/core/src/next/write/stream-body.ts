@@ -9,21 +9,10 @@ import { encodeColumn, MEMORY_CHUNK_ROWS } from "./columns.js";
 import type { Memtable } from "./memtable.js";
 import type { PublishedRows, TransactionImpl, Undo } from "./transaction.js";
 import { need } from "./bytes.js";
+import { uintLength, type DeletedRows } from "./deleted-rows.js";
 import { taskClock, yieldTask } from "../exec/pipeline.js";
 import { ByteWindow } from "./window.js";
 const KIND = DURABLE_CODECS.effect;
-
-const uintLength = (value: number): number => {
-  if (value < 128) return 1;
-  if (value < 16_384) return 2;
-  let bytes = 3;
-  value = Math.floor(value / 16_384);
-  while (value >= 128) {
-    bytes++;
-    value = Math.floor(value / 128);
-  }
-  return bytes;
-};
 
 /** Exact column length, using offsets/layout metadata rather than traversing values. */
 export function columnLength(vector: FlatVector, from: number, count: number): number {
@@ -57,10 +46,6 @@ export function columnLength(vector: FlatVector, from: number, count: number): n
   }
 }
 
-type Delete = Extract<Undo, { kind: "memDelete" | "groupDelete" }>;
-const isDelete = (entry: Undo): entry is Delete =>
-  entry.kind === "memDelete" || entry.kind === "groupDelete";
-
 interface DeleteEffect {
   readonly kind: "deletes";
   readonly tableId: number;
@@ -71,6 +56,13 @@ interface DeleteEffect {
   readonly count: number;
   readonly keyBytes: number;
   readonly ordered: boolean;
+  /** Bits a row of any of its records takes: what a row's place in `sortDeleteOrder` is made of. */
+  readonly rowBits: number;
+}
+
+/** Whether every row of `effect` has a place that fits the order's 32 bits. */
+export function orderFits(effect: DeleteEffect): boolean {
+  return (effect.end - effect.start) * 2 ** effect.rowBits <= 2 ** 32;
 }
 
 type Effect =
@@ -119,6 +111,7 @@ export async function prepareStreamPlan(
         keyBytes: number;
         ordered: boolean;
         lastRowId: number;
+        most: number;
       }
     >();
     let end = start;
@@ -154,9 +147,9 @@ export async function prepareStreamPlan(
         } else {
           existing.to = entry.before + entry.count;
         }
-      } else if (isDelete(entry)) {
-        let kb = uintLength(entry.keys.length);
-        for (const key of entry.keys) kb += uintLength(key.length) + key.length;
+      } else if (entry.kind === "deletes") {
+        const { rowIds } = entry;
+        const lastRowId = rowIds[rowIds.length - 1] ?? 0;
         const existing = deleteItems.get(entry.tableId);
         if (existing === undefined) {
           deleteItems.set(entry.tableId, {
@@ -165,17 +158,19 @@ export async function prepareStreamPlan(
             indexIds: entry.indexIds,
             first: end,
             last: end + 1,
-            count: 1,
-            keyBytes: kb,
-            ordered: true,
-            lastRowId: entry.rowId,
+            count: rowIds.length,
+            keyBytes: entry.keyBytes,
+            ordered: entry.ascending,
+            lastRowId,
+            most: rowIds.length,
           });
         } else {
           existing.last = end + 1;
-          existing.count++;
-          existing.keyBytes += kb;
-          if (entry.rowId < existing.lastRowId) existing.ordered = false;
-          existing.lastRowId = entry.rowId;
+          existing.count += rowIds.length;
+          existing.keyBytes += entry.keyBytes;
+          if (!entry.ascending || (rowIds[0] ?? 0) < existing.lastRowId) existing.ordered = false;
+          existing.lastRowId = lastRowId;
+          existing.most = Math.max(existing.most, rowIds.length);
         }
       }
     }
@@ -201,6 +196,7 @@ export async function prepareStreamPlan(
         count: item.count,
         keyBytes: item.keyBytes,
         ordered: item.ordered,
+        rowBits: 32 - Math.clz32(item.most - 1),
       });
     }
     const catalog = undo[end];
@@ -224,29 +220,36 @@ export async function prepareStreamPlan(
   return { effects, ftsMutations, discarded };
 }
 
-/** Writes delete entries in stable row-id order without per-row Promise/generator allocations. */
+/** Writes row `row`'s part of `record`: its row id, or its key list. */
+function writeDeleted(
+  writer: ByteWindow,
+  record: DeletedRows,
+  row: number,
+  mode: "rowId" | "keys",
+): void {
+  if (mode === "rowId") {
+    writer.f64(record.rowIds[row] ?? 0);
+    return;
+  }
+  writer.varuint(record.keys.length);
+  for (const keys of record.keys) keys.write(row, writer);
+}
+
+/** Writes deleted rows in stable row-id order without per-row Promise/generator allocations. */
 async function emitDeletes(
   undo: readonly Undo[],
   effect: DeleteEffect,
   discarded: (at: number) => boolean,
-  order: Int32Array | undefined,
+  order: Uint32Array | undefined,
   orderOffset: number,
   writer: ByteWindow,
   mode: "rowId" | "keys",
   check: () => void,
 ): Promise<void> {
-  const writeEntry = (entry: Delete): void => {
-    if (mode === "rowId") {
-      writer.f64(entry.rowId);
-    } else {
-      const keys = entry.keys;
-      writer.varuint(keys.length);
-      for (const key of keys) writer.blob(key);
-    }
-  };
+  const { tableId } = effect;
   if (order !== undefined) {
-    const count = effect.count;
-    for (let k = 0; k < count; k++) {
+    const mask = 2 ** effect.rowBits - 1;
+    for (let k = 0; k < effect.count; k++) {
       if ((k & 1023) === 0) {
         check();
         if (taskClock.due()) {
@@ -254,16 +257,16 @@ async function emitDeletes(
           check();
         }
       }
-      const entry = need(undo[order[orderOffset + k] ?? -1]);
-      if (!isDelete(entry)) throw new Error("Invalid deletion order");
-      writeEntry(entry);
+      const place = order[orderOffset + k] ?? 0;
+      const entry = need(undo[effect.start + (place >>> effect.rowBits)]);
+      if (entry.kind !== "deletes") throw new Error("Invalid deletion order");
+      writeDeleted(writer, entry, place & mask, mode);
     }
     return;
   }
   if (effect.ordered) {
-    const tableId = effect.tableId;
     for (let k = effect.start; k < effect.end; k++) {
-      if ((k & 1023) === 0) {
+      if ((k & 255) === 0 || taskClock.due()) {
         check();
         if (taskClock.due()) {
           await yieldTask();
@@ -271,42 +274,50 @@ async function emitDeletes(
         }
       }
       const entry = need(undo[k]);
-      if (isDelete(entry) && entry.tableId === tableId && !discarded(k)) writeEntry(entry);
+      if (entry.kind !== "deletes" || entry.tableId !== tableId || discarded(k)) continue;
+      const rows = entry.rowIds.length;
+      const bytes = mode === "rowId" ? 8 * rows : entry.keyBytes;
+      // A record outside this window is one step, whatever its rows.
+      if (!writer.intersects(bytes)) writer.skip(bytes);
+      else for (let row = 0; row < rows; row++) writeDeleted(writer, entry, row, mode);
     }
     return;
   }
-  let rowId = -Infinity;
-  let position = -1;
-  const tableId = effect.tableId;
+  // No order: a walk of the records for every row, with nothing allocated.
+  let lastId = -Infinity;
+  let lastAt = -1;
+  let work = 0;
   for (let emitted = 0; emitted < effect.count; emitted++) {
-    let best: Delete | null = null;
+    let best: DeletedRows | null = null;
+    let bestId = Infinity;
+    let bestRow = 0;
     let at = -1;
     for (let k = effect.start; k < effect.end; k++) {
-      if ((k & 1023) === 0) {
+      const entry = need(undo[k]);
+      if (--work < 0) {
+        work = 1023;
         check();
         if (taskClock.due()) {
           await yieldTask();
           check();
         }
       }
-      const entry = need(undo[k]);
-      if (
-        !isDelete(entry) ||
-        entry.tableId !== tableId ||
-        discarded(k) ||
-        entry.rowId < rowId ||
-        (entry.rowId === rowId && k <= position)
-      )
-        continue;
-      if (best === null || entry.rowId < best.rowId) {
+      if (entry.kind !== "deletes" || entry.tableId !== tableId || discarded(k)) continue;
+      work -= entry.rowIds.length;
+      // One record names a row once, so two of the same id are in two records.
+      for (let row = 0; row < entry.rowIds.length; row++) {
+        const rowId = entry.rowIds[row] ?? 0;
+        if (rowId < lastId || (rowId === lastId && k <= lastAt)) continue;
+        if (best !== null && rowId >= bestId) continue;
         best = entry;
+        bestId = rowId;
+        bestRow = row;
         at = k;
       }
     }
-    const chosen = need(best);
-    writeEntry(chosen);
-    rowId = chosen.rowId;
-    position = at;
+    writeDeleted(writer, need(best), bestRow, mode);
+    lastId = bestId;
+    lastAt = at;
   }
 }
 
@@ -407,7 +418,7 @@ export async function streamBody(
   staged: (tableId: number) => PublishedRows | null,
   writer: ByteWindow,
   check: () => void = () => undefined,
-  order?: Int32Array,
+  order?: Uint32Array,
   prepared?: StreamBodyPlan,
 ): Promise<number> {
   writer.u8(DURABLE_FORMATS.commitBody.version);
@@ -547,7 +558,7 @@ export async function streamBody(
 export async function sortDeleteOrder(
   tx: TransactionImpl,
   staged: (tableId: number) => PublishedRows | null,
-  order: Int32Array,
+  order: Uint32Array,
   check: () => void,
   prepared?: StreamBodyPlan,
 ): Promise<void> {
@@ -555,17 +566,21 @@ export async function sortDeleteOrder(
   const plan = prepared ?? (await prepareStreamPlan(tx, staged, check));
   const discarded = plan.discarded;
   const undo = tx.undo;
-  const less = (a: number, b: number): boolean => {
-    const left = need(undo[a]);
-    const right = need(undo[b]);
-    if (!isDelete(left) || !isDelete(right)) throw new Error("Invalid deletion order");
-    return left.rowId < right.rowId || (left.rowId === right.rowId && a < b);
-  };
   for (const effect of plan.effects) {
     if (effect.kind !== "deletes") continue;
+    const { start, rowBits } = effect;
+    if (!orderFits(effect)) throw new Error("Deletion order past 32 bits");
+    const mask = 2 ** rowBits - 1;
+    const rowIdOf = (place: number): number =>
+      (undo[start + (place >>> rowBits)] as DeletedRows).rowIds[place & mask] ?? 0;
+    const less = (a: number, b: number): boolean => {
+      const left = rowIdOf(a);
+      const right = rowIdOf(b);
+      return left < right || (left === right && a < b);
+    };
     let length = 0;
-    for (let k = effect.start; k < effect.end; k++) {
-      if ((k & 1023) === 0) {
+    for (let k = start; k < effect.end; k++) {
+      if ((k & 255) === 0 || taskClock.due()) {
         check();
         if (taskClock.due()) {
           await yieldTask();
@@ -573,8 +588,9 @@ export async function sortDeleteOrder(
         }
       }
       const entry = need(undo[k]);
-      if (isDelete(entry) && entry.tableId === effect.tableId && !discarded(k))
-        order[offset + length++] = k;
+      if (entry.kind !== "deletes" || entry.tableId !== effect.tableId || discarded(k)) continue;
+      const base = (k - start) * 2 ** rowBits;
+      for (let row = 0; row < entry.rowIds.length; row++) order[offset + length++] = base + row;
     }
     const sift = (root: number, size: number): void => {
       const value = order[offset + root] ?? 0;

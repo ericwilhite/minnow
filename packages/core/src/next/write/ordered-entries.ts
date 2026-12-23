@@ -61,6 +61,8 @@ function slabsBytes(leaves: number): number {
 /** The leaf list's array (its 4-byte leaf ids) and its headers. */
 const ORDER_HEADER_BYTES = 256;
 const NO_ORDER = new Int32Array(0);
+/** A leaf's entries while a merge rewrites it: one leaf, used and done within one call. */
+const OLD_LEAF = new Int32Array(LEAF);
 /** The leaf list of an order whose one leaf is its solo slab: shared, never written. */
 const SOLO_ORDER = Int32Array.of(0);
 /**
@@ -333,7 +335,9 @@ export class OrderedEntries {
     }
   }
   #grow(): void {
-    if (this.#count < this.#capacity) return;
+    if (this.#count >= this.#capacity) this.#growList();
+  }
+  #growList(): void {
     const capacity = Math.max(4, this.#capacity * 2),
       bytes = ORDER_HEADER_BYTES + capacity * 4;
     this.#allocate(bytes, "list");
@@ -524,6 +528,21 @@ export class OrderedEntries {
     }
     return this.#choose(a, b, direction);
   }
+  /** Entries this order holds in its implicit prefix (their ids are 0 … `linearCount` − 1). */
+  get linearCount(): number {
+    return this.#linear;
+  }
+  /** The entries of the leaf at `i` in order: `slab[from … to − 1]`. Borrowed until a change. */
+  leafEntries(i: number): {
+    readonly slab: Int32Array;
+    readonly from: number;
+    readonly to: number;
+  } {
+    const id = this.#id(i),
+      slab = this.#slab(id),
+      base = this.#base(id);
+    return { slab, from: base + 1, to: base + 1 + (slab[base] ?? 0) };
+  }
   /** Whether `addLinearBatch(startEntry, ...)` can append without allocating leaves. */
   canAddLinear(startEntry: number): boolean {
     return this.#count === 0 && startEntry === this.#linear;
@@ -582,6 +601,145 @@ export class OrderedEntries {
       pos += take;
     }
     this.version += count;
+  }
+
+  /**
+   * Adds `entries[0 … count − 1]`, already in order among themselves, one leaf at a time: each
+   * leaf takes every entry that belongs in it with one merge, so a batch searches for its leaves
+   * and not for its entries. The leaves a merge needs are allocated before it moves anything: a
+   * refusal leaves the entries of earlier leaves in place and none of this one's
+   * (`KeyDelta.addBatch` takes the whole batch out again).
+   */
+  mergeSortedBatch(entries: Int32Array, count: number): void {
+    const host = this.host;
+    let k = 0;
+    let i = 0;
+    while (k < count) {
+      const entry = entries[k] ?? 0;
+      i = this.#leafFrom(i, entry);
+      if (i === this.#count) {
+        this.appendSortedBatch(entries.subarray(k, count), count - k);
+        return;
+      }
+      // Its share: up to the leaf's last entry, or the next leaf's first when there is one (an
+      // entry between the two leaves belongs to either; this one is open).
+      const last = i + 1 === this.#count ? this.#lastEntry(i) : this.#firstEntry(i + 1);
+      let to = k + 1;
+      while (to < count && host.orderCompare(entries[to] ?? 0, last) < 0) to++;
+      this.#mergeLeaf(i, entries, k, to);
+      this.version += to - k;
+      k = to;
+    }
+  }
+
+  #lastEntry(i: number): number {
+    const id = this.#id(i),
+      slab = this.#slab(id),
+      base = this.#base(id);
+    return slab[base + (slab[base] ?? 0)] ?? 0;
+  }
+  #firstEntry(i: number): number {
+    const id = this.#id(i);
+    return this.#slab(id)[this.#base(id) + 1] ?? 0;
+  }
+  /** The first leaf at or after `from` whose last entry sorts after `entry`, or the leaf count. */
+  #leafFrom(from: number, entry: number): number {
+    const count = this.#count,
+      host = this.host;
+    // The next leaf or a near one holds the next entry of a dense batch: gallop, then search.
+    let lo = from,
+      step = 1,
+      hi = from;
+    while (hi < count && host.orderCompare(this.#lastEntry(hi), entry) < 0) {
+      lo = hi + 1;
+      hi += step;
+      step *= 2;
+    }
+    if (hi > count) hi = count;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1;
+      if (host.orderCompare(this.#lastEntry(m), entry) < 0) lo = m + 1;
+      else hi = m;
+    }
+    return lo;
+  }
+
+  /** Merges `entries[from … to − 1]` into the leaf at `i`, over as many leaves as they need. */
+  #mergeLeaf(i: number, entries: Int32Array, from: number, to: number): void {
+    const added = to - from;
+    const id = this.#id(i);
+    const held = this.#countAt(i);
+    const total = held + added;
+    const host = this.host;
+    if (total <= LEAF) {
+      // In place, from the back: entries move once.
+      const slab = this.#slab(id),
+        base = this.#base(id) + 1;
+      let end = held;
+      for (let k = to - 1; k >= from; k--) {
+        const entry = entries[k] ?? 0;
+        let a = 0,
+          b = end;
+        while (a < b) {
+          const m = (a + b) >>> 1;
+          if (host.orderCompare(slab[base + m] ?? 0, entry) < 0) a = m + 1;
+          else b = m;
+        }
+        const moved = k - from + 1;
+        for (let at = end - 1; at >= a; at--) slab[base + at + moved] = slab[base + at] ?? 0;
+        slab[base + a + moved - 1] = entry;
+        end = a;
+      }
+      slab[base - 1] = total;
+      this.#lastLeaf = i;
+      return;
+    }
+    // At least half full each, as a split leaves them, with room left for the next batch.
+    const pieces = Math.ceil(total / 48);
+    this.#openLeaves(i, pieces - 1);
+    const slab = this.#slab(id),
+      base = this.#base(id) + 1;
+    OLD_LEAF.set(slab.subarray(base, base + held));
+    let a = 0,
+      k = from,
+      taken = 0;
+    for (let piece = 0; piece < pieces; piece++) {
+      const target = this.#id(i + piece),
+        out = this.#slab(target),
+        start = this.#base(target);
+      const until = Math.floor((total * (piece + 1)) / pieces);
+      let at = start + 1;
+      for (; taken < until; taken++) {
+        const old = OLD_LEAF[a] ?? 0;
+        const next = entries[k] ?? 0;
+        if (k === to || (a < held && host.orderCompare(old, next) < 0)) {
+          out[at++] = old;
+          a++;
+        } else {
+          out[at++] = next;
+          k++;
+        }
+      }
+      out[start] = at - start - 1;
+    }
+    this.#lastLeaf = i + pieces - 1;
+  }
+
+  /** Opens `leaves` empty leaves after the one at `i`: all of them, or none when refused. */
+  #openLeaves(i: number, leaves: number): void {
+    const opened: number[] = [];
+    try {
+      for (let k = 0; k < leaves; k++) opened.push(this.#leaf());
+      while (this.#count + leaves > this.#capacity) this.#growList();
+    } catch (error) {
+      for (let k = opened.length - 1; k >= 0; k--) this.#freeLeaf(opened[k] ?? 0);
+      // Still on the shared list with one leaf: the directory was made by this batch.
+      if (this.#dir?.live === 1 && this.#count === 1 && this.#capacity === 0) this.#unadopt();
+      throw error;
+    }
+    this.#order.copyWithin(i + 1 + leaves, i + 1, this.#count);
+    for (let k = 0; k < leaves; k++) this.#order[i + 1 + k] = opened[k] ?? 0;
+    this.#count += leaves;
   }
 
   add(entry: number, afterLast = false): void {
@@ -658,6 +816,10 @@ export class OrderedEntries {
     slab[base] = count + 1;
     this.#lastLeaf = i;
     this.version++;
+  }
+  /** Whether `entry` is in the order. */
+  has(entry: number): boolean {
+    return entry < this.#linear || this.#tailAt(this.#tailSeekEntry(entry)) === entry;
   }
   remove(entry: number): void {
     if (entry < this.#linear) {

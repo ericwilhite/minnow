@@ -620,6 +620,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
           schemaVersion: realTable.schemaVersion,
           snapshot: realTable.snapshot,
           locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+          // Row 0 is the first segment's only row, row 1 the second's.
+          tableView: {
+            groups: { count: 0 },
+            memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+          },
           segments: [
             {
               kind: "group",
@@ -695,6 +700,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
       const syncRefusal = new ParseBudgetError(512);
       const table = {
         locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+        // Row 0 is the first segment's only row, row 1 the second's.
+        tableView: {
+          groups: { count: 0 },
+          memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+        },
         segments: [
           {
             kind: "group",
@@ -920,6 +930,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
           schemaVersion: realTable.schemaVersion,
           snapshot: realTable.snapshot,
           locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+          // Row 0 is the first segment's only row, row 1 the second's.
+          tableView: {
+            groups: { count: 0 },
+            memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+          },
           segments: [
             { kind: "group", root: () => root },
             { kind: "group", root: () => root },

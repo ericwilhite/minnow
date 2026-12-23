@@ -223,7 +223,8 @@ export class ChangeFeed {
     undo: Iterable<{
       readonly kind: string;
       readonly tableId?: number;
-      readonly liveRekey?: RekeyEffect | "reset" | null;
+      /** Of a "deletes" entry: every row's, or "reset" for all of them. */
+      readonly liveRekeys?: "reset" | ReadonlyArray<RekeyEffect | "reset" | null> | null;
     }>,
   ): void {
     this.#dropPending();
@@ -232,14 +233,17 @@ export class ChangeFeed {
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
     for (const entry of undo) {
-      if ((entry.kind === "memDelete" || entry.kind === "groupDelete") && entry.liveRekey == null)
-        this.#rekeyReset = true;
-      if (entry.liveRekey === "reset") this.#rekeyReset = true;
-      else if (entry.liveRekey) this.#prepareRekey(entry.liveRekey);
+      if (entry.kind === "deletes") {
+        const rekeys = entry.liveRekeys;
+        if (rekeys == null || rekeys === "reset") this.#rekeyReset = true;
+        else
+          for (const effect of rekeys)
+            if (effect === null || effect === "reset") this.#rekeyReset = true;
+            else this.#prepareRekey(effect);
+      }
       switch (entry.kind) {
         case "rows":
-        case "memDelete":
-        case "groupDelete":
+        case "deletes":
           if (entry.tableId === undefined) this.#event.unknown = true;
           else {
             let found = false;

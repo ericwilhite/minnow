@@ -127,6 +127,16 @@ for (const seed of seedsFor("next-write-partial-delta-rollback", [0xb3d0]))
                 calls += untilFailure;
                 throw error;
               });
+            const originalSlice = delta.addBatch.bind(delta);
+            const sliceSpy = vi
+              .spyOn(delta, "addBatch")
+              .mockImplementation((bytes, offsets, count, ...rest) => {
+                const untilFailure = at - calls;
+                const added = Math.min(count, untilFailure - 1);
+                originalSlice(bytes, offsets, added, ...rest);
+                calls += Math.min(count, untilFailure);
+                if (untilFailure <= count) throw error;
+              });
             const attempt = (st: Statement) =>
               s.remove
                 ? st.table(table).delete(batch(locators(targets, table)), null)
@@ -146,6 +156,7 @@ for (const seed of seedsFor("next-write-partial-delta-rollback", [0xb3d0]))
             } finally {
               spy.mockRestore();
               batchSpy.mockRestore();
+              sliceSpy.mockRestore();
             }
             reach.reach("partial key prefix");
             // Pending markers are reused by later transactions. Its second statement must still

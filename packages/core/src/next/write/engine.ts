@@ -261,7 +261,7 @@ import {
   COMMIT_BUFFER_OVERHEAD,
 } from "./commit-buffers.js";
 import { ByteWindow } from "./window.js";
-import { prepareStreamPlan, sortDeleteOrder, streamBody } from "./stream-body.js";
+import { orderFits, prepareStreamPlan, sortDeleteOrder, streamBody } from "./stream-body.js";
 import { MemtableMemoryError } from "./bytes.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { ByteWriter } from "./bytes.js";
@@ -5658,9 +5658,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return prepared.then(() => this.#heldRows(bytes, growth, step));
   }
 
+  /** The frozen bytes a transaction may keep resident before its memtables stage eagerly. */
+  #eagerStageBytes(): number {
+    return Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 8));
+  }
+
+  /** Whether `#shouldStageEagerly` could answer true: every unstaged frozen memtable counted, a
+   * superset of the candidates it is given. */
+  #frozenPastBound(): boolean {
+    if (this.#memtableRows < MEMTABLE_ROWS) return true;
+    const cap = this.#eagerStageBytes();
+    let total = 0;
+    for (const state of this.#tables.values())
+      for (const memtable of state.view.memtables)
+        if (memtable.state === "frozen" && memtable.staged === null) {
+          total += memtable.bytes;
+          if (total >= cap) return true;
+        }
+    return false;
+  }
+
   #shouldStageEagerly(candidates: ReadonlyMap<TableState, readonly Memtable[]>): boolean {
     if (this.#memtableRows < MEMTABLE_ROWS) return true;
-    const cap = Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 8));
+    const cap = this.#eagerStageBytes();
     let total = 0;
     for (const list of candidates.values())
       for (const memtable of list) {
@@ -5680,12 +5700,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#check();
     // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
     // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
-    const stage = this.#stageCandidates();
-    if (stage !== null && this.#shouldStageEagerly(stage))
-      return this.#stage(stage, signal).then(() =>
+    // Whether a memtable can stage is a walk over the transaction's undo log, so it is asked only
+    // when its answer decides something: past the bound, or once this step is not funded.
+    const eager = this.#frozenPastBound() ? this.#stageCandidates() : null;
+    if (eager !== null && this.#shouldStageEagerly(eager))
+      return this.#stage(eager, signal).then(() =>
         this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
       );
     if (this.#funded(bytes, growth, step)) return;
+    const stage = eager ?? this.#stageCandidates();
     if (stage !== null)
       return this.#stage(stage, signal).then(() =>
         this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
@@ -7099,23 +7122,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const plan = await prepareStreamPlan(tx, staged, () => this.#check());
       let deletes = 0;
       let unordered = false;
+      let fits = true;
       for (const effect of plan.effects) {
         if (effect.kind === "deletes") {
           deletes += effect.count;
           if (!effect.ordered) unordered = true;
+          if (!orderFits(effect)) fits = false;
         }
       }
-      let order: Int32Array | undefined;
-      if (
-        deletes > 0 &&
-        unordered &&
-        deletes * 4 <= this.#credits.governor.reserveBytes &&
-        tx.undo.length <= 0x7fffffff
-      ) {
+      let order: Uint32Array | undefined;
+      if (deletes > 0 && unordered && fits && deletes * 4 <= this.#credits.governor.reserveBytes) {
         loan = await this.#commitBuffers.grant.borrow(deletes * 4, this.#commitAbort.signal);
         this.#check();
         orderBytes = this.#commitBuffers.create(deletes * 4);
-        order = new Int32Array(orderBytes.buffer);
+        order = new Uint32Array(orderBytes.buffer);
         await sortDeleteOrder(tx, staged, order, () => this.#check(), plan);
       }
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
@@ -9860,10 +9880,46 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * Whether each undo entry into `memtable`'s deltas is all own puts (the staged run takes them)
-   * or all other entries (they stay resident): staging remaps entries, never splits one.
+   * or all other entries (they stay resident): staging remaps entries, never splits one. A frozen
+   * memtable gains no entry, so its answer holds until the undo log is rewritten: every admission
+   * past the staging bound asks, and each walk covers the whole transaction.
    */
   #stageable(tx: TransactionImpl, memtable: Memtable): boolean {
     if (memtable.rowCount === 0) return false;
+    let entries = 0;
+    for (const delta of memtable.deltas.values()) entries += delta.entryCount;
+    const known = this.#stageableOf.get(memtable);
+    if (
+      known?.tx === tx &&
+      known.rewrites === tx.undoRewrites &&
+      known.rows === memtable.rowCount &&
+      known.entries === entries
+    )
+      return known.answer;
+    const answer = this.#ownPutsOrOthers(tx, memtable);
+    this.#stageableOf.set(memtable, {
+      tx,
+      rewrites: tx.undoRewrites,
+      rows: memtable.rowCount,
+      entries,
+      answer,
+    });
+    return answer;
+  }
+
+  readonly #stageableOf = new WeakMap<
+    Memtable,
+    {
+      readonly tx: TransactionImpl;
+      readonly rewrites: number;
+      readonly rows: number;
+      readonly entries: number;
+      readonly answer: boolean;
+    }
+  >();
+
+  /** `#stageable`'s walk over the undo log. */
+  #ownPutsOrOthers(tx: TransactionImpl, memtable: Memtable): boolean {
     const first = memtable.firstRowId;
     const end = first + memtable.rowCount;
     const deltas = new Set(memtable.deltas.values());

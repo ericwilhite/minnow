@@ -560,14 +560,14 @@ describe("R7: ChangeFeed.install drops pending and history on reset or owner mis
     };
 
     // Normal install stores rekey in history.
-    feed.prepare("tx1", [{ kind: "memDelete", tableId: 1, liveRekey: rekey }]);
+    feed.prepare("tx1", [{ kind: "deletes", tableId: 1, liveRekeys: [rekey] }]);
     feed.install("tx1", 10);
     expect(feed.historyBytes).toBe(64);
     expect(feed.rekeysSince(9, 10).rekeys.length).toBe(1);
 
     // Case 1: #rekeyReset is true (rekey followed by catalog DDL in same tx).
     feed.prepare("tx2", [
-      { kind: "memDelete", tableId: 1, liveRekey: { ...rekey } },
+      { kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] },
       { kind: "catalog" },
     ]);
     feed.install("tx2", 20);
@@ -577,11 +577,11 @@ describe("R7: ChangeFeed.install drops pending and history on reset or owner mis
     expect(feed.rekeysSince(20, 20)).toEqual({ reset: false, rekeys: [] });
 
     // Re-populate history, then prepare tx4 and install with mismatched owner "wrong".
-    feed.prepare("tx3", [{ kind: "memDelete", tableId: 1, liveRekey: { ...rekey } }]);
+    feed.prepare("tx3", [{ kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] }]);
     feed.install("tx3", 30);
     expect(feed.historyBytes).toBe(64);
 
-    feed.prepare("tx4", [{ kind: "memDelete", tableId: 1, liveRekey: { ...rekey } }]);
+    feed.prepare("tx4", [{ kind: "deletes", tableId: 1, liveRekeys: [{ ...rekey }] }]);
     feed.install("wrong", 40);
     expect(feed.historyBytes).toBe(0);
     expect(bytes).toBe(CHANGE_FEED_BYTES);
