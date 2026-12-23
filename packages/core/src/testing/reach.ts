@@ -15899,3 +15899,15 @@ export const SIZING_READS_REACH = [
   "row prefix",
   "one-row recipe",
 ] as const;
+
+/** next/testing/bool-int-cast-pglite.test.ts. */
+export const BOOL_INT_CAST_REACH = [
+  "small",
+  "last_null",
+  "last_value",
+  "select",
+  "sum",
+  "filter",
+  "group",
+  "round trip",
+] as const;

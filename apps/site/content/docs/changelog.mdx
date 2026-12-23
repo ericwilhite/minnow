@@ -96,6 +96,9 @@ for the semver and stored-format compatibility policy.
   none, and a tab whose version the broker does not support is told at once instead of timing out.
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
+- **More of PostgreSQL's SQL (`@minnowdb/core`).** Each of these returns PostgreSQL's values, types,
+  and errors:
+  - Casts between `BOOLEAN` and `INTEGER`: `flag::int`, `n::boolean`, `SUM(done::int)`.
 
 ### Changed
 

@@ -218,8 +218,6 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
  */
 export const CAST_REFUSALS: ReadonlyMap<string, string> = new Map([
   ["text→bytea", "casts from text to bytea"],
-  ["bool→int4", "bool ↔ int4 casts"],
-  ["int4→bool", "bool ↔ int4 casts"],
   ["time→interval", "time ↔ interval casts"],
   ["interval→time", "time ↔ interval casts"],
   ["json→jsonb", "json ↔ jsonb casts"],

@@ -913,6 +913,12 @@
       "notes": "Integer casts round exact NUMERIC ties away from zero and floating-point ties to even. Integer text may have a sign, surrounding spaces, digit separators (1_000), and a 0x, 0o, or 0b prefix, as in PostgreSQL. Postfix :: and CAST use the same rules."
     },
     {
+      "id": "expression.cast-boolean-integer",
+      "status": "supported",
+      "example": "SELECT SUM((amount > 5)::int) AS large, COUNT(*) FILTER (WHERE CAST(CAST(amount AS INTEGER) AS BOOLEAN)) AS nonzero FROM rows",
+      "notes": "TRUE is 1 and FALSE is 0; as a boolean, 0 is false and any other integer is true. As in PostgreSQL, only INTEGER converts, and only with a cast: SMALLINT, BIGINT, NUMERIC, and floating-point values need a cast to INTEGER first."
+    },
+    {
       "id": "identifier.quoted",
       "status": "supported",
       "example": "SELECT \"region\", \"rows\".\"amount\" FROM \"rows\" WHERE \"amount\" > 5",
