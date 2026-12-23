@@ -1097,10 +1097,15 @@ class Evaluator implements Operator {
   /**
    * The output rows of small partitions, gathered into one batch: a partition of one row went
    * down as a batch of its own, and one sum per customer spent nearly all its time in pushes.
-   * It goes down before a larger partition's rows, a loan or an error, so the rows before those
-   * reach the consumer as they would alone.
+   * Batch targets ramp up from 1 row by 4x per flush up to `BATCH_ROWS` / `PACKED_BYTES`, so a
+   * small `LIMIT` stops after a few partitions while a full query still amortizes pushes.
+   * Partitions gathered into the same batch ARE evaluated before the batch goes down; `#packed`
+   * flushes before a larger partition's rows, a loan, or an error, so if earlier rows already
+   * satisfy a `LIMIT`, the later partition's error is suppressed.
    */
   #packed: ColumnStore | null = null;
+  /** Minimum rows to gather into `#packed` before flushing; grows 4x per flush up to `BATCH_ROWS`. */
+  #packTarget = 1;
   /** Offsets and defaults are evaluated after the rows before them were consumed: never packed. */
   readonly #packs: boolean;
   /** A push is on the stack: an error is the consumer's, which takes no more rows. */
@@ -2190,6 +2195,10 @@ class Evaluator implements Operator {
 
   /** Copies a small partition's output into `#packed`; false when it must go down by itself. */
   *#pack(columns: readonly Vector[], count: number): SlicedJob<boolean> {
+    if (this.#packTarget === 1 && (this.#packed === null || this.#packed.rows === 0)) {
+      this.#packTarget = 4;
+      return false;
+    }
     const packed = (this.#packed ??= new ColumnStore(
       [
         ...this.spec.types,
@@ -2203,7 +2212,10 @@ class Evaluator implements Operator {
     ));
     for (;;) {
       const before = packed.rows;
-      if (packed.append(columns, null, 0, count) === count) return true;
+      if (packed.append(columns, null, 0, count) === count) {
+        if (packed.rows >= this.#packTarget) yield* this.#pushPacked();
+        return true;
+      }
       // Full, or refused by the grant: a partition's rows stay together.
       packed.truncate(before);
       if (before === 0) return false;
@@ -2219,6 +2231,7 @@ class Evaluator implements Operator {
     if (this.context.stopped?.() !== true) yield* this.#deliver(packed.vectors(), packed.rows);
     emptyWideChunks(packed);
     packed.reset();
+    if (this.#packTarget < BATCH_ROWS) this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
   }
 
   /** One progress loan, after the gathered output went down and gave its memory back. */

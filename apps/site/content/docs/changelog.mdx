@@ -304,7 +304,9 @@ for the semver and stored-format compatibility policy.
 - **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
   column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times
   faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Many
-  small partitions, such as a total per customer, are about twice as fast. Window
+  small partitions, such as a total per customer, are about twice as fast on full scans while
+  ramping batch sizes from 1 row up to 2,048 so small `LIMIT` queries still stop after a few
+  partitions. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
   PostgreSQL does. Top-N-per-group queries filtered with `WHERE rn = 1` (or `rn = k`) now also prune
   higher ranks inside the window operator, matching `WHERE rn <= k`.

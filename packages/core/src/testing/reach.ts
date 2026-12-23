@@ -5814,6 +5814,7 @@ export const WINDOW_PACKING_REACH = [
   "a blocked consumer",
   "a lazy default",
   "a column default",
+  "small limit stops early",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */

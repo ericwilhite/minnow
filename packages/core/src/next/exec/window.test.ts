@@ -677,6 +677,7 @@ export async function runWindow(
     int64?: "safe" | "int64";
     allocations?: number[];
     sink?: CollectSink;
+    stopped?: () => boolean;
   } = {},
 ) {
   const minimum = windowMinimumBytes(spec.types, spec.functions.length);
@@ -696,7 +697,16 @@ export async function runWindow(
   const ownedGrant = observeGrant(grant, options.allocations);
   const kept = observeKept(ownedGrant, options.allocations);
   const sink = options.sink ?? new CollectSink(options.blockEvery ?? 0);
-  const op = new WindowOperator(spec, { grant: ownedGrant, spill, queryId: 6 }, sink);
+  const op = new WindowOperator(
+    spec,
+    {
+      grant: ownedGrant,
+      spill,
+      queryId: 6,
+      ...(options.stopped === undefined ? {} : { stopped: options.stopped }),
+    },
+    sink,
+  );
   try {
     await drive(
       new ArraySource(
@@ -1331,16 +1341,61 @@ describe("window: partitions of mixed sizes against the oracle", () => {
         if (blockEvery > 0) reach.reach("a blocked consumer");
         if (lazy) reach.reach(plain ? "a column default" : "a lazy default");
         if (result.profile.streamedPartitions > 0) reach.reach("a streamed partition");
-        // A batch holds 2,048 rows, or fewer of wide text. A large partition goes down by itself,
-        // after the rows gathered before it.
+        // A batch ramps 1 -> 4 -> 16 -> 64 -> 256 -> 1,024 -> 2,048 rows (at most 6 extra pushes),
+        // then holds 2,048 rows (or fewer of wide text). A large partition goes down by itself.
         const alone = sizes.filter((size) => size > 256).length;
         if ((!lazy || plain) && !streams)
           expect(
             result.pushes,
             `${String(rows.length)} rows in ${String(sizes.length)} partitions`,
-          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 1);
+          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 7);
       }
     }, 120_000);
+
+  it("evaluates few partitions before a small LIMIT stops", async () => {
+    for (const [partSize, limit, maxPartitions] of [
+      [1, 5, 5],
+      [2, 5, 3],
+      [20, 5, 1],
+      [200, 5, 1],
+      [2, 100, 180],
+    ] as const) {
+      for (const sortPath of ["grouped", "sort"] as const) {
+        reach.beginHistory();
+        const total = 4096;
+        const rows: Row[] = Array.from({ length: total }, (_, id) => [
+          Math.floor(id / partSize),
+          id,
+          (id % 17) / 2,
+          BigInt(id % 11),
+          `s${String(id % 7)}`,
+          1,
+          id,
+        ]);
+        const spec: WindowSpec = {
+          types: TYPES,
+          partitionBy: [P],
+          orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+          functions: [
+            { fn: "sum", arg: X, frame: null, type: DBL },
+            { fn: "count", arg: X, frame: null, type: BIG },
+            { fn: "min", arg: Y, frame: null, type: BIG },
+            { fn: "max", arg: Y, frame: null, type: BIG },
+          ],
+          sortPath,
+        };
+        const sink = new CollectSink(0);
+        const stopped = () => sink.rows.length >= limit;
+        const result = await runWindow(spec, rows, { sink, stopped });
+        expect(sink.rows.length).toBeGreaterThanOrEqual(limit);
+        expect(
+          result.profile.partitions,
+          `partSize=${String(partSize)} limit=${String(limit)} path=${sortPath}`,
+        ).toBeLessThanOrEqual(maxPartitions);
+        reach.reach("small limit stops early");
+      }
+    }
+  });
 });
 
 describe("window: exact int64, wide floats and long offsets against the oracle", () => {
