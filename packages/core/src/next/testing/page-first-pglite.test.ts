@@ -23,6 +23,7 @@ import type { Rel } from "../ir/ir.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { oracleRows } from "./differential-adapter.js";
+import { checkPlan } from "./ir-check.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -763,4 +764,123 @@ describe("the work of a page", () => {
     );
     expect(Math.min(...reads)).toBeLessThanOrEqual(10);
   });
+
+  it("switches an inner indexRange to a keyLookup by the page's keys", async () => {
+    const local = await new StorageCore().open();
+    try {
+      for (const table of ["pf_u", "pf_o", "pf_comp"])
+        await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+      const execBoth = async (sql: string) => {
+        await pg.exec(sql);
+        await local.execute(sql);
+      };
+      await execBoth("CREATE TABLE pf_u (id INT PRIMARY KEY, grp INT, name TEXT NOT NULL)");
+      await execBoth(
+        "CREATE TABLE pf_o (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, created_at INT, amt INT NOT NULL)",
+      );
+      await execBoth("CREATE INDEX pf_o_status ON pf_o (status, created_at)");
+      await execBoth("CREATE INDEX pf_o_user ON pf_o (user_id)");
+      await execBoth(
+        "CREATE TABLE pf_comp (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, amt INT NOT NULL)",
+      );
+      await execBoth("CREATE INDEX pf_comp_status_user ON pf_comp (status, user_id)");
+
+      await execBoth(
+        "INSERT INTO pf_u SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g END, 'u' || g FROM generate_series(1, 2500) AS s(g)",
+      );
+      await execBoth(
+        "INSERT INTO pf_o SELECT g, (g % 2500) + 1, CASE WHEN g % 3 = 0 THEN 'paid' ELSE 'open' END, CASE WHEN g % 11 = 0 THEN NULL ELSE g END, g % 100 FROM generate_series(1, 10000) AS s(g)",
+      );
+      await execBoth(
+        "INSERT INTO pf_comp SELECT g, (g % 2500) + 1, CASE WHEN g % 3 = 0 THEN 'paid' ELSE 'open' END, g % 100 FROM generate_series(1, 10000) AS s(g)",
+      );
+      local.useStoredStatistics();
+
+      const same = async (sql: string, params: readonly ParameterValue[] = []) => {
+        const res = await local.execute(sql, params);
+        if (!("batches" in res)) throw new Error("Expected rows");
+        const got = oracleRows(res);
+        const expected = (await pg.query<Record<string, unknown>>(sql, [...params])).rows;
+        expect(cells(got), sql).toEqual(cells(expected));
+      };
+      const scanOps = (sql: string) => {
+        const lowered = local.lowerer.lower(sql, local.context());
+        if (lowered.kind !== "query") throw new Error("Expected query");
+        checkPlan(lowered.plan, local.harness.path.catalog);
+        const out: Rel[] = [];
+        const walk = (rel: Rel) => {
+          out.push(rel);
+          if ("input" in rel) walk(rel.input);
+          if ("left" in rel) {
+            walk(rel.left);
+            walk(rel.right);
+          }
+          if ("inputs" in rel) for (const c of rel.inputs) walk(c);
+        };
+        walk(lowered.plan.root);
+        return out;
+      };
+
+      // Low-cardinality status indexRange switches to user_id keyLookup for the 20-row page.
+      const filteredSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'paid' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const plan1 = scanOps(filteredSql);
+      const lookup1 = plan1.find((r) => r.op === "keyLookup" && r.nullArrayReadsAll === true);
+      expect(lookup1, "expected page-first keyLookup on pf_o_user").toBeDefined();
+      await same(filteredSql);
+      const rowsRead1 =
+        local.lastProfile?.operators.find((op) => op.relId === lookup1?.id)?.rowsOut ?? Infinity;
+      expect(rowsRead1).toBeLessThanOrEqual(120);
+
+      // Nullable column on the replaced index: status='paid' AND created_at >= 10 excludes NULL created_at.
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'paid' AND o.created_at >= 10) AS n FROM pf_u u ORDER BY u.id LIMIT 25",
+      );
+      // Composite index (status, user_id): combines prefix 'paid' with page's user_id key slot.
+      const compSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_comp o WHERE o.user_id = u.id AND o.status = 'paid') AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const planComp = scanOps(compSql);
+      const lookupComp = planComp.find(
+        (r) => r.op === "keyLookup" && r.nullArrayReadsAll === true && r.keys.length === 1,
+      );
+      expect(lookupComp, "expected composite prefix + arrayKeys lookup").toBeDefined();
+      await same(compSql);
+      // Parameterized status (including NULL), NULL outer correlation keys, LIMIT 0, and empty inner table.
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.grp AND o.status = $1 AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 60",
+        ["paid"],
+      );
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.grp AND o.status = $1 AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
+        [null],
+      );
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'paid' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 0",
+      );
+      // Fallback when page keys exceed keySlotMaxKeys: nullArrayReadsAll reads all rows safely.
+      const tightCore = new StorageCore(undefined, undefined, local.harness, { keySlotMaxKeys: 5 });
+      tightCore.useStoredStatistics();
+      const tightRes = await tightCore.execute(compSql);
+      if (!("batches" in tightRes)) throw new Error("Expected rows");
+      expect(cells(oracleRows(tightRes))).toEqual(
+        cells((await pg.query<Record<string, unknown>>(compSql)).rows),
+      );
+      // A single-row unique point lookup must stay on the primary key rather than widening to 20 keys.
+      const pointSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.id = 42) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const planPoint = scanOps(pointSql);
+      expect(
+        planPoint.some((r) => r.op === "keyLookup" && r.nullArrayReadsAll === true),
+        "unique point lookup should not switch to page-key array lookup",
+      ).toBe(false);
+      await same(pointSql);
+
+      await execBoth("DELETE FROM pf_o");
+      await same(filteredSql);
+    } finally {
+      await local.close();
+      for (const table of ["pf_u", "pf_o", "pf_comp"])
+        await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
+  }, 60_000);
 });
