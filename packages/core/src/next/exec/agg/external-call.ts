@@ -191,7 +191,9 @@ export class ExternalCall {
       finish: () => undefined,
       abort: () => undefined,
     };
-    this.#values = this.#makeSort(this.#valueGrant, [asc(0), asc(1)], valuesSink);
+    // `sum(DISTINCT x ORDER BY x DESC)` takes its values from the largest down.
+    const direction = this.call.orderBy[0]?.direction ?? "asc";
+    this.#values = this.#makeSort(this.#valueGrant, [{ ...asc(0), direction }, asc(1)], valuesSink);
     if (this.#ordinalGrant !== null) {
       this.#ordinals = this.#makeSort(this.#ordinalGrant, [asc(1)], {
         push: (batch) => {

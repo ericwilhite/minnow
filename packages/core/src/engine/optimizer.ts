@@ -625,7 +625,7 @@ function runJoinScopeAndCorrelation(
     const replacement = scope.byColumnExpr.get(node.reference)?.[0];
     if (replacement !== undefined && replacement.kind !== "column") {
       delete (node as { reference?: string }).reference;
-      Object.assign(node, clonePlanTree(replacement));
+      Object.assign(node, columnValue(replacement));
     } else {
       node.reference =
         replacement?.kind === "column"
@@ -2054,14 +2054,14 @@ function replaceOuterReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(expression.reference);
-      if (replacement !== undefined) return clonePlanTree(replacement);
+      if (replacement !== undefined) return columnValue(replacement);
       const idSource = identifierSource(expression);
       const isUnqualified =
         idSource !== undefined ? idSource.parts.length === 1 : !expression.reference.includes(".");
       if (isUnqualified) {
         const unqualified = replacements.get(`${alias}.${expression.reference}`);
         if (unqualified !== undefined && uniqueToJoin(expression.reference)) {
-          return clonePlanTree(unqualified);
+          return columnValue(unqualified);
         }
       }
       return expression;
@@ -4671,7 +4671,7 @@ function inlineDerivedProjection(
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
       const matches = derived.select.filter((item) => derivedOutputLabel(item.alias) === name);
-      if (matches.length === 1) return clonePlanTree(matches[0]?.expression ?? node);
+      if (matches.length === 1) return columnValue(matches[0]?.expression ?? node);
       if (matches.length > 1) {
         throw new TypeError(`column reference "${name}" is ambiguous`);
       }
@@ -6983,7 +6983,7 @@ function replaceExpressionReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(structuredRefKey(expression));
-      return replacement == null ? expression : clonePlanTree(replacement);
+      return replacement == null ? expression : columnValue(replacement);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       replacePlanReferences(expression.block, replacements);
@@ -8715,13 +8715,34 @@ function mirrorPredicatesThroughKeys(
   return mirrored;
 }
 
+/**
+ * A copy of `expression` to stand where a column that carries its value stood. A column's
+ * collation yields to a COLLATE clause around it, so for next/ one written inside `expression`
+ * must too: MINNOW_COLLATE with one argument keeps its operand's collation as a column's.
+ */
+function columnValue(expression: Expression): Expression {
+  const copy = clonePlanTree(expression);
+  return declaredTypesActive() && copy.kind !== "column" && writesCollation(copy)
+    ? { kind: "call", name: "MINNOW_COLLATE", arguments: [copy] }
+    : copy;
+}
+
+function writesCollation(expression: Expression): boolean {
+  return (
+    (expression.kind === "call" &&
+      expression.name === "MINNOW_COLLATE" &&
+      expression.arguments.length > 1) ||
+    childExpressions(expression).some(writesCollation)
+  );
+}
+
 function substituteColumns(
   expression: Expression,
   substitutions: ReadonlyMap<string, Expression>,
 ): Expression | undefined {
   if (expression.kind === "column") {
     const replacement = substitutions.get(expression.reference);
-    return replacement === undefined ? undefined : clonePlanTree(replacement);
+    return replacement === undefined ? undefined : columnValue(replacement);
   }
   if (expression.kind === "literal" || expression.kind === "parameter") {
     return clonePlanTree(expression);
@@ -10264,7 +10285,7 @@ function rewriteForInner(
         return undefined;
       }
     }
-    return clonePlanTree(item.expression);
+    return columnValue(item.expression);
   }
   if (expression.kind === "binary") {
     const left = rewriteForInner(expression.left, source, derived, singleSource);

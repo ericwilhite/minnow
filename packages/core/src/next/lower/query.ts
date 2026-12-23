@@ -62,9 +62,18 @@ import {
   lowerPredicate,
   lowerExpression,
   lowerJsonValue,
-  type Collated,
   type Scope,
 } from "./expressions.js";
+import {
+  collatable,
+  collatingOf,
+  collationFields,
+  joinCollations,
+  NO_COLLATION,
+  sortCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
 import {
   addSums,
   exactVariance,
@@ -73,6 +82,7 @@ import {
   square,
   varianceOf,
 } from "./variance.js";
+import { aggregateOrder, inputSort, sameExpression, type InputOrder } from "./aggregate-order.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
 import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
 import {
@@ -113,39 +123,23 @@ interface AggregateDraft {
   readonly varchar?: true;
   readonly filter?: Typed;
   readonly json?: AggregateCall["json"];
+  /** The order the input is fed in, for an aggregate that does not order its own. */
+  readonly inputOrder?: InputOrder;
   /** sum(x²) for a variance over the argument x: all rows, or one sign's (DISTINCT). */
   readonly squares?: "all" | "negative" | "other";
 }
 
 const INT8: PhysicalType = { kind: "int64" };
 
-/** Exact structural identity after coercion (including privately normalized
- * temporal casts). No evaluation or reassociation: ORDER BY may reuse its
- * argument slot just as PostgreSQL's aggregate target list does. */
-function sameExpression(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (
-      !ArrayBuffer.isView(a) ||
-      !ArrayBuffer.isView(b) ||
-      a.constructor !== b.constructor ||
-      a.byteLength !== b.byteLength
-    )
-      return false;
-    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
-      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = Object.entries(a),
-    y = Object.entries(b);
-  return (
-    x.length === y.length &&
-    x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
-    )
+/** The collation of an aggregate's result: its arguments', or an ordered set's column's. */
+function draftCollation(draft: AggregateDraft): Collating {
+  if (!collatable(draft.type)) return NO_COLLATION;
+  const inputs =
+    draft.fn === "percentile_disc" || draft.fn === "mode"
+      ? draft.orderBy.map((order) => order.typed)
+      : draft.args;
+  return collationFields(
+    inputs.reduce<Collating>((all, input) => joinCollations(all, collatingOf(input)), NO_COLLATION),
   );
 }
 
@@ -237,16 +231,17 @@ function aggregateDraft(
         big: false,
       };
     const counted = settleArg(first);
+    const order = aggregateOrder(expression, "count", counted, scope, state);
     if (distinct && counted.expr.type.kind === "json" && !counted.expr.type.binary)
       throw new PlanningError("could not identify an equality operator for type json", "42883");
     return {
       fn: "count",
       args: [counted],
       distinct,
-      orderBy: [],
       type: INT8,
       nullable: false,
       big: false,
+      ...order,
     };
   }
   if (name === "BOOL_AND" || name === "BOOL_OR") {
@@ -264,10 +259,10 @@ function aggregateDraft(
       fn,
       args: [arg],
       distinct,
-      orderBy: [],
       type: result,
       nullable: true,
       big: false,
+      ...aggregateOrder(expression, fn, arg, scope, state),
     };
   }
   if (name === "PERCENTILE_CONT" || name === "PERCENTILE_DISC" || name === "MODE") {
@@ -286,6 +281,7 @@ function aggregateDraft(
         throw new PlanningError("function percentile_cont does not exist for these types", "42883");
       value = coerce(input, { kind: "float64" }, "implicit", builder.parameters);
     } else value = settle(input, builder.parameters);
+    sortCollation(value);
     const args: Typed[] = [];
     if (fn !== "mode") {
       const fraction = expression.arguments[1];
@@ -347,6 +343,7 @@ function aggregateDraft(
       ? settled
       : coerce(settled, resolved, "implicit", builder.parameters);
   const type = arg.expr.type;
+  const ordered = (fn: string) => aggregateOrder(expression, fn, arg, scope, state);
   switch (name) {
     case "SUM": {
       // ir/functions.ts AGGREGATES (R19) types every aggregate.
@@ -358,10 +355,10 @@ function aggregateDraft(
         fn: "sum",
         args: [arg],
         distinct,
-        orderBy: [],
         type: result,
         nullable: true,
         big: type.kind === "int64",
+        ...ordered("sum"),
       };
     }
     case "AVG": {
@@ -372,10 +369,10 @@ function aggregateDraft(
         fn: "avg",
         args: [arg],
         distinct,
-        orderBy: [],
         type: result,
         nullable: true,
         big: false,
+        ...ordered("avg"),
       };
     }
     case "MIN":
@@ -396,10 +393,10 @@ function aggregateDraft(
         fn,
         args: [arg],
         distinct,
-        orderBy: [],
         type: outType,
         nullable: true,
         big: arg.big,
+        ...ordered(fn),
       };
     }
     case "STRING_AGG": {
@@ -637,6 +634,7 @@ class Grouping {
       nullable: draft.nullable,
       big: draft.big,
       ...(draft.varchar ? { varchar: true as const } : {}),
+      ...draftCollation(draft),
     };
   }
 
@@ -653,7 +651,7 @@ class Grouping {
       throw new PlanningError(`function ${fn} takes one argument`, "42883");
     const distinct = expression.distinct === true;
     // One key for every form of the same argument: their sums are shared.
-    const key = `variance ${String(distinct)} ${encodeQueryIdentity(first)}`;
+    const key = `variance ${String(distinct)} ${encodeQueryIdentity(first)} ${encodeQueryIdentity(expression.aggregateOrderBy ?? [])}`;
     const place = (part: string): Typed | undefined => {
       const position = this.#aggregateIdentities.get(`${key} ${part}`);
       return position === undefined ? undefined : this.#aggregateColumn(position);
@@ -668,7 +666,12 @@ class Grouping {
           ? raw
           : coerce(raw, { kind: "float64" }, "implicit", this.builder.parameters);
       const type = arg.expr.type;
-      const draft = { args: [arg], distinct, orderBy: [], big: false };
+      const draft = {
+        args: [arg],
+        distinct,
+        big: false,
+        ...aggregateOrder(expression, fn, arg, this.source, this.builder.state),
+      };
       if (!exactVarianceInput(type)) {
         const result = aggregateResult(fn, [type]);
         if (result === null)
@@ -714,6 +717,7 @@ class Grouping {
       nullable: key.nullable,
       big: key.big,
       ...(key.varchar ? { varchar: true as const } : {}),
+      ...collationFields(collatingOf(key)),
     };
   }
 
@@ -901,6 +905,15 @@ class Grouping {
         type: draft.type,
       };
     });
+    const sort = inputSort(
+      this.aggregates.map((draft) => draft.inputOrder),
+      (typed) => {
+        // Aggregates ordered by the same expression share its column, and so one sort.
+        if (!this.builder.state.volatile)
+          for (const [expr, slot] of slots) if (sameExpression(expr, typed.expr)) return slot;
+        return argumentColumn(typed);
+      },
+    );
     let pre: Rel = {
       op: "project",
       id: this.builder.id(),
@@ -908,6 +921,17 @@ class Grouping {
       exprs,
       output: outputColumns(projected),
     };
+    if (sort !== null)
+      pre = {
+        op: "sort",
+        id: this.builder.id(),
+        input: pre,
+        keys: sort,
+        limit: null,
+        offset: null,
+        withTies: false,
+        output: pre.output,
+      };
     // A variance's squares read the argument's slot, in a projection of their own.
     const squared: ScalarExpr[] = [];
     const derive = (expr: ScalarExpr): ScalarExpr =>
@@ -1644,11 +1668,8 @@ function lowerBlockBody(
     }
     let collation: string | null;
     if (position === -1) {
-      const typed = settle(
-        lowerExpression(expression, outputScope, state),
-        builder.parameters,
-      ) as Collated;
-      collation = typed.collation ?? null;
+      const typed = settle(lowerExpression(expression, outputScope, state), builder.parameters);
+      collation = sortCollation(typed);
       const identity = encodeQueryIdentity(expression);
       const existing = select.findIndex(
         (item) => encodeQueryIdentity(item.expression) === identity,
@@ -1671,7 +1692,7 @@ function lowerBlockBody(
         hidden.push(typed);
       }
     } else {
-      collation = items[position]?.collation ?? null;
+      collation = sortCollation(items[position]);
       // If this ORDER BY entry targets a synthetic minted `order` hidden item whose lowered
       // expression matches an earlier visible select item (e.g. `SELECT id ... ORDER BY id::int`),
       // reuse the visible select item so the redundant minted `order` column can be pruned.
@@ -1684,7 +1705,7 @@ function lowerBlockBody(
           const lowered = items[i];
           if (
             lowered !== undefined &&
-            (lowered.collation ?? null) === collation &&
+            sortCollation(lowered) === collation &&
             sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated)
           ) {
             position = i;
@@ -1873,7 +1894,7 @@ function lowerBlockBody(
     big: item.big,
     ...(item.varchar ? { varchar: true as const } : {}),
     ...(item.record ? { record: true as const } : {}),
-    ...(item.collation === undefined ? {} : { collation: item.collation }),
+    ...collationFields(collatingOf(item)),
   }));
   current = {
     rel: {

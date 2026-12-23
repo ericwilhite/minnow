@@ -16037,6 +16037,45 @@ export const WINDOW_INTERVAL_REACH = [
   "42P20",
 ] as const;
 
+/** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */
+export const COLLATION_REACH = [
+  ...["value", "filter", "group", "aggregate", "mode", "string", "window", "order", "union"],
+  ...["upper", "lower", "initcap", "stored", "inlined"],
+  ...["42P21", "42P22"],
+] as const;
+
+/** next/testing/row-count-pglite.test.ts: each clause with each constant it takes, and refusals. */
+export const ROW_COUNT_REACH = [
+  ...["LIMIT", "FETCH", "TIES", "OFFSET"].flatMap((clause) =>
+    [
+      ...(clause === "TIES" ? [] : ["NULL"]),
+      ...["0", "1", "2", "5", "+3", "0.4", "0.5", "1.5", "2.5", "1e1", "100001"],
+      ...["250000000", "9223372036854775807", "-0", "-0.4"],
+    ].map((count) => `${clause} ${count}`),
+  ),
+  ...["LIMIT ALL", "LIMIT $1", "FETCH $1", "OFFSET $2", "OFFSET first", "TIES $1"],
+  ...["2201W", "2201X", "22003"],
+] as const;
+
+/** next/testing/aggregate-order-pglite.test.ts: each aggregate over each kind of input. */
+export const AGGREGATE_ORDER_REACH = [
+  ...["sum", "avg", "min", "max", "count", "stddev", "var_pop"].flatMap((fn) =>
+    ["f", "r", "n", "i", "b"].map((column) => `${fn} ${column}`),
+  ),
+  ...["min t", "max t", "count t", "bool_and q", "every q", "bool_or q"],
+  ...["distinct", "filter", "grouped", "two aggregates"],
+  // A failing key, a variance out of range, an unknown column, a nested aggregate, a window call.
+  ...["22012", "22003", "42703", "42803", "0A000"],
+] as const;
+
+/** next/testing/aggregate-order-pglite.test.ts: FILTER on percentile_cont, percentile_disc, mode. */
+export const ORDERED_SET_FILTER_REACH = [
+  ...["percentile_cont", "percentile_disc", "mode", "grouped"],
+  ...["id % 2 = 0", "i > 0", "i <> 0", "n IS NOT NULL", "f = 1", "id < 0", "true", "NULL"],
+  "EXISTS (SELECT 1)",
+  ...["22012", "42883", "42804", "42803", "42P20", "0A000"],
+] as const;
+
 /** next/testing/interval-arithmetic-pglite.test.ts: each operator, its refusals and its operands. */
 export const INTERVAL_ARITHMETIC_REACH = [
   ...["+", "-", "* double", "* integer", "* numeric", "/ double", "/ integer", "/ numeric"].flatMap(

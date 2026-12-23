@@ -653,7 +653,7 @@
       "id": "aggregate.filter",
       "status": "supported",
       "example": "SELECT region, COUNT(*) FILTER (WHERE amount > 5) AS big FROM rows GROUP BY region",
-      "notes": "Each aggregate reads only the rows its own predicate accepts. It works with DISTINCT, over a window, and on ARRAY_AGG, STRING_AGG, and the JSON aggregates. The ordered-set aggregates (PERCENTILE_CONT, PERCENTILE_DISC, MODE) do not accept it."
+      "notes": "Each aggregate reads only the rows its own predicate accepts. It works with DISTINCT, over a window, and on ARRAY_AGG, STRING_AGG, and the JSON aggregates."
     },
     {
       "id": "window.aggregate-over",
@@ -1650,6 +1650,12 @@
       "notes": "C, POSIX, and host Intl locale names are accepted. Collated ordering does not use a plain string index."
     },
     {
+      "id": "collation.case-functions",
+      "status": "supported",
+      "example": "SELECT upper(max(region COLLATE \"C\")) AS a, initcap(min(region) COLLATE \"C\") AS b FROM rows",
+      "notes": "UPPER, LOWER and INITCAP of text under \"C\" or \"POSIX\" change only ASCII letters. The collation follows a value through functions, aggregates, subqueries and set operations, and two collations that disagree are refused (42P21, 42P22)."
+    },
+    {
       "id": "aggregate.json",
       "status": "supported",
       "example": "SELECT JSON_ARRAYAGG(JSON_OBJECT('region' VALUE region)) AS regions FROM rows",
@@ -1666,6 +1672,18 @@
       "status": "supported",
       "example": "SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median, percentile_disc(0.5) WITHIN GROUP (ORDER BY amount DESC) AS upper_median, mode() WITHIN GROUP (ORDER BY active) AS usual FROM rows GROUP BY region",
       "notes": "PERCENTILE_CONT(f) interpolates between the two inputs around position f × (n − 1) and returns a double; PERCENTILE_DISC(f) returns the first input at or past fraction f of the sorted group; MODE() returns the most frequent input, a tie going to the one that sorts first. NULL inputs are ignored, an empty group is NULL, and a fraction outside 0..1 is an error. The array-of-fractions forms, FILTER, and hypothetical-set aggregates (rank(x) WITHIN GROUP) are not supported."
+    },
+    {
+      "id": "aggregate.ordered-set-filter",
+      "status": "supported",
+      "example": "SELECT region, percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) FILTER (WHERE amount > 5) AS median FROM rows GROUP BY region",
+      "notes": "PERCENTILE_CONT, PERCENTILE_DISC and MODE take FILTER after WITHIN GROUP."
+    },
+    {
+      "id": "aggregate.input-order",
+      "status": "supported",
+      "example": "SELECT region, sum(amount ORDER BY amount DESC) AS total, count(amount ORDER BY amount) AS n FROM rows GROUP BY region",
+      "notes": "Any aggregate takes ORDER BY after its arguments. It changes a floating-point SUM or AVG only in the last digits, and which of two equal values that print differently MIN or MAX returns. Two such aggregates in one SELECT need the same order, and ANY_VALUE takes none."
     },
     {
       "id": "aggregate.corr",
@@ -2042,6 +2060,18 @@
       "status": "supported",
       "example": "SELECT amount FROM rows ORDER BY amount LIMIT ALL OFFSET 1",
       "notes": "LIMIT ALL is PostgreSQL's spelling of no limit, alone or before OFFSET, on a block or a set operation. SQLite has no LIMIT ALL."
+    },
+    {
+      "id": "limit.null",
+      "status": "supported",
+      "example": "SELECT amount FROM rows ORDER BY amount LIMIT NULL OFFSET NULL",
+      "notes": "LIMIT NULL and OFFSET NULL are no limit and no offset. A fraction rounds, as in PostgreSQL. The count is a constant or a parameter, not an expression."
+    },
+    {
+      "id": "limit.after-offset",
+      "status": "supported",
+      "example": "SELECT amount FROM rows ORDER BY amount OFFSET 1 LIMIT 2",
+      "notes": "LIMIT or FETCH FIRST and OFFSET may come in either order."
     },
     {
       "id": "set.trailing-order",

@@ -74,9 +74,15 @@ import {
   lowerPredicate,
   lowerExpression,
   type Scope,
-  type Collated,
   type SubqueryRequest,
 } from "./expressions.js";
+import {
+  collationOf,
+  columnCollation,
+  setCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
 import {
   andOf,
   at,
@@ -145,7 +151,7 @@ interface Unit {
 
 type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 
-interface Resolved {
+interface Resolved extends Collating {
   readonly label?: string;
   readonly record?: true;
   readonly varchar?: true;
@@ -154,7 +160,6 @@ interface Resolved {
   readonly type: PhysicalType;
   readonly nullable: boolean;
   readonly big: boolean;
-  readonly collation?: string;
 }
 
 interface Entry {
@@ -232,7 +237,7 @@ function relationEntry(
           ...(found.varchar ? { varchar: true as const } : {}),
           ...(found.orderOrigin === undefined ? {} : { orderOrigin: found.orderOrigin }),
           ...(found.record ? { record: true as const } : {}),
-          ...(found.collation === undefined ? {} : { collation: found.collation }),
+          ...columnCollation(found),
         };
   };
   return {
@@ -528,7 +533,7 @@ export function lowerFrom(
       big: found.big,
       ...(found.varchar ? { varchar: true as const } : {}),
       ...(found.record ? { record: true as const } : {}),
-      ...(found.collation === undefined ? {} : { collation: found.collation }),
+      ...columnCollation(found),
     };
   };
   const attachments: Attachment[] = [];
@@ -763,10 +768,11 @@ export function lowerFrom(
     if (request.kind === "quantified") {
       if (innerColumn === undefined)
         throw new PlanningError("subquery must return only one column", "42601");
-      const innerTyped: Typed = {
+      const innerTyped: Collated = {
         expr: column(0, innerColumn.type),
         nullable: innerColumn.nullable,
         big: innerColumn.big,
+        ...columnCollation(innerColumn),
       };
       const type = baseType(
         comparisonType(
@@ -791,7 +797,7 @@ export function lowerFrom(
         test: test.expr,
         cmp: request.cmp,
         quantifier: request.quantifier,
-        collation: request.test.collation ?? null,
+        collation: collationOf([request.test, innerTyped], "string comparison"),
       };
     }
     const result: RelColumn =
@@ -802,6 +808,7 @@ export function lowerFrom(
             nullable: true,
             big: innerColumn?.big ?? false,
             ...(innerColumn?.varchar ? { varchar: true as const } : {}),
+            ...columnCollation(innerColumn ?? {}),
           }
         : {
             name: mint("subquery"),
@@ -1112,6 +1119,7 @@ export function lowerFrom(
       nullable: result.nullable,
       big: result.big,
       ...(result.varchar ? { varchar: true as const } : {}),
+      ...columnCollation(result),
     };
   }
 
@@ -1159,7 +1167,7 @@ export function lowerFrom(
     );
     const probeKey = coerce(request.test, type, "implicit", builder.parameters);
     const buildKey = coerce(tested, type, "implicit", builder.parameters);
-    const collation = request.test.collation ?? (tested as Collated).collation ?? null;
+    const collation = collationOf([request.test, tested], "string comparison");
     const hashedTest = byteCollation(collation);
     const correlated: Array<{ probe: ScalarExpr; build: ScalarExpr }> = [];
     const filter: ScalarExpr[] = [];
@@ -4237,14 +4245,18 @@ export function lowerSetOperation(
         unifiedType.kind === "text" &&
         unifiedType.fixed !== true &&
         (unifiedType.maxLength !== undefined || firstKnown?.varchar === true);
-      const { varchar: _ignored, ...baseCol } = col;
-      void _ignored;
+      const collation = setCollation(col, right.columns[position] ?? {}, op !== "union all");
       return {
-        ...baseCol,
+        name: col.name,
+        ...(col.label === undefined ? {} : { label: col.label }),
+        ...(col.record ? { record: true as const } : {}),
+        ...(col.orderOrigin === undefined ? {} : { orderOrigin: col.orderOrigin }),
         type: unifiedType,
         nullable: col.nullable || (right.columns[position]?.nullable ?? true),
         big: col.big || (right.columns[position]?.big ?? false),
         ...(isVarchar ? { varchar: true as const } : {}),
+        // All the rows of VALUES are of one query; another set operation's column is a new one.
+        ...(values ? collation : columnCollation(collation)),
       };
     });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];

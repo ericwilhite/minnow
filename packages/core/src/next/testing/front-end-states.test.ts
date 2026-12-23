@@ -206,6 +206,20 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 1e400 PRECEDING AND CURRENT ROW) FROM a",
     "bigint out of range",
   ],
+  ["SELECT id FROM a LIMIT -1", "LIMIT must not be negative"],
+  [
+    "SELECT id FROM a ORDER BY id FETCH FIRST NULL ROWS WITH TIES",
+    "row count cannot be null in FETCH FIRST",
+  ],
+  ["SELECT id FROM a OFFSET -1", "OFFSET must not be negative"],
+  [
+    "SELECT upper(id::text ORDER BY id) FROM a",
+    "ORDER BY specified, but upper is not an aggregate function",
+  ],
+  [
+    "SELECT sum(id ORDER BY row_number() OVER ()) FROM a",
+    "aggregate function calls cannot contain window function calls",
+  ],
   // Refusals of SQL PostgreSQL runs.
   [
     "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",

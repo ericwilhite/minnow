@@ -138,6 +138,8 @@ GROUP BY p.category
 ORDER BY median_line DESC
 ```
 
+These aggregates also take `FILTER (WHERE ...)` after `WITHIN GROUP (...)`.
+
 ## Building and querying JSON
 
 Shape nested JSON documents right inside SQL with `JSON_OBJECT`, `JSON_ARRAYAGG`, and `json_agg`:

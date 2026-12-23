@@ -54,6 +54,18 @@ import {
   typedAs,
 } from "./coerce.js";
 import {
+  asColumn,
+  caseFunction,
+  collatable,
+  collatingOf,
+  collationOf,
+  joinCollations,
+  NO_COLLATION,
+  withCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
+import {
   lowerDocumentCall,
   lowerJsonbConcat,
   lowerJsonbDelete,
@@ -126,6 +138,9 @@ export interface ExpressionState {
   /** Stable explicit casts are legal in queries/defaults but not stored generation. */
   stable?: boolean;
   sequences: boolean;
+  /** What the inputs of the expression being lowered give it (`lowerExpression`); undefined
+   * outside one. */
+  collating?: Collating | undefined;
   /** Set when any expression lowered in the current query block carries a decorrelated origin. */
   sawDecorrelated?: boolean;
   /**
@@ -136,8 +151,15 @@ export interface ExpressionState {
 }
 
 function requestSubquery(request: SubqueryRequest, scope: Scope, state: ExpressionState): Typed {
-  if (scope.subquery !== undefined) return scope.subquery(request, scope);
-  if (state.subquery !== undefined) return state.subquery(request, scope);
+  // Expressions inside the subquery are none of this expression's inputs.
+  const outer = state.collating;
+  state.collating = undefined;
+  try {
+    if (scope.subquery !== undefined) return scope.subquery(request, scope);
+    if (state.subquery !== undefined) return state.subquery(request, scope);
+  } finally {
+    state.collating = outer;
+  }
   throw unsupported("subquery", "a subquery here");
 }
 
@@ -164,9 +186,6 @@ const QUANTIFIED: Readonly<
   "> ALL": { cmp: ">", quantifier: "all" },
   ">= ALL": { cmp: ">=", quantifier: "all" },
 };
-
-/** A typed value with the explicit collation a `COLLATE` gave it (C8). */
-export type Collated = Typed & { readonly collation?: string };
 
 const BOOL: PhysicalType = { kind: "bool" };
 const CHAR: PhysicalType = { kind: "text", fixed: true };
@@ -640,10 +659,9 @@ export function asBool(typed: Typed, state: ExpressionState): Typed {
   return coerce(typed, BOOL, "implicit", state.parameters);
 }
 
-/** The collation of compared operands: an explicit COLLATE on either side, else the default. */
-function collationOf(values: readonly Collated[]): Collation {
-  for (const value of values) if (value.collation !== undefined) return value.collation;
-  return null;
+/** The collation of compared operands. */
+function compared(...values: readonly Collated[]): Collation {
+  return collationOf(values, "string comparison");
 }
 
 /**
@@ -934,7 +952,7 @@ export function lowerCondition(
       quantified.cmp,
     );
     const coercedLeft = coerce(l, common, "implicit", state.parameters);
-    const collation = collationOf([l, r]);
+    const collation = compared(l, r);
     const args: ScalarExpr[] = [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)];
     if (collation !== null && collation !== "C" && collation !== "default")
       args.push(textLiteral(collation));
@@ -960,7 +978,7 @@ export function lowerCondition(
         cmp,
         left: a.expr,
         right: b.expr,
-        collation: collationOf([l, r]),
+        collation: compared(l, r),
         type: BOOL,
       },
       nullable: a.nullable || b.nullable,
@@ -1076,7 +1094,7 @@ export function lowerCondition(
         const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
         const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
         const coercedLeft = coerce(arg, common, "implicit", state.parameters);
-        const collation = collationOf([arg, ...items]);
+        const collation = compared(arg, ...items);
         const args: ScalarExpr[] = [coercedLeft.expr, multiArray.expr, textLiteral(cmp)];
         if (collation !== null && collation !== "C" && collation !== "default")
           args.push(textLiteral(collation));
@@ -1119,7 +1137,7 @@ export function lowerCondition(
             negated: operator === "NOT IN",
             arg: left.expr,
             list: each.map((item) => item.expr),
-            collation: collationOf([arg, ...items]),
+            collation: compared(arg, ...items),
             type: BOOL,
           },
           nullable: left.nullable || each.some((item) => item.nullable),
@@ -1135,7 +1153,7 @@ export function lowerCondition(
               cmp,
               left: a.expr,
               right: b.expr,
-              collation: collationOf([arg, item]),
+              collation: compared(arg, item),
               type: BOOL,
             } satisfies ScalarExpr,
             nullable: a.nullable || b.nullable,
@@ -1155,7 +1173,7 @@ export function lowerCondition(
           negated: operator === "NOT IN",
           arg: first.expr,
           list: rest.map((item) => item.expr),
-          collation: collationOf([arg, ...items]),
+          collation: compared(arg, ...items),
           type: BOOL,
         },
         nullable: first.nullable || rest.some((item) => item.nullable),
@@ -1203,7 +1221,7 @@ export function lowerCondition(
           arg: arg.expr,
           pattern: pattern.expr,
           escape: escape ?? null,
-          collation: collationOf([arg, pattern]),
+          collation: compared(arg, pattern),
           type: BOOL,
         },
         nullable: arg.nullable || pattern.nullable,
@@ -1536,6 +1554,9 @@ function lowerCall(
     }
     case "MINNOW_COLLATE": {
       const [operand, collation] = args;
+      // The value of a column the front end inlined: its COLLATE is the column's collation.
+      if (operand !== undefined && collation === undefined)
+        return asColumn(lowerExpression(operand, scope, state));
       if (
         operand === undefined ||
         collation?.kind !== "literal" ||
@@ -1548,10 +1569,10 @@ function lowerCall(
         "implicit",
         state.parameters,
       );
-      return {
-        ...typed,
-        collation: collation.value === "default" ? undefined : collation.value,
-      } as Collated;
+      return withCollation(typed, {
+        explicitCollation: true,
+        ...(collation.value === "default" ? {} : { collation: collation.value }),
+      });
     }
     case "MINNOW_TIMESTAMP_TEXT": {
       // Rendering wrapper of the current engine: a zoneless timestamp already renders bare.
@@ -1690,7 +1711,7 @@ function lowerCall(
     return callFunction(fn, lowered, state, false);
   if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
     return { ...callFunction(fn, lowered, state), nullable: true };
-  return callFunction(fn, lowered, state);
+  return callFunction(caseFunction(fn, lowered[0]), lowered, state);
 }
 
 /** One front-end expression as a typed IR expression (pending values stay pending). */
@@ -1699,7 +1720,27 @@ export function lowerExpression(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  const result = lowerExpressionBody(expression, scope, state);
+  const outer = state.collating;
+  state.collating = undefined;
+  let result: Collated;
+  try {
+    const matched = scope.match?.(expression);
+    state.collating = NO_COLLATION;
+    result = matched ?? lowerExpressionBody(expression, scope, state);
+    // A column, a value computed below (a group key, an aggregate) and a subquery carry their own
+    // collation, and COLLATE sets it; any other expression has the one its inputs agree on.
+    if (
+      state.collating !== NO_COLLATION &&
+      matched === undefined &&
+      expression.kind !== "column" &&
+      expression.kind !== "subquery" &&
+      !(expression.kind === "call" && expression.name === "MINNOW_COLLATE")
+    )
+      result = withCollation(result, collatable(result.expr.type) ? state.collating : NO_COLLATION);
+  } finally {
+    state.collating = outer;
+  }
+  if (outer !== undefined) state.collating = joinCollations(outer, collatingOf(result));
   const decorrelated = decorrelatedOriginOf(expression);
   if (decorrelated !== undefined) {
     state.sawDecorrelated = true;
@@ -1713,8 +1754,6 @@ function lowerExpressionBody(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  const matched = scope.match?.(expression);
-  if (matched !== undefined) return matched;
   switch (expression.kind) {
     case "literal":
       return lowerLiteral(expression);

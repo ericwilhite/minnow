@@ -99,6 +99,9 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^frame (starting|ending) offset must not be negative$/u, "22013"],
   [/^frame (starting|ending) offset must not be null$/u, "22004"],
   [/^bigint out of range$/u, "22003"],
+  [/^(LIMIT must not be negative|row count cannot be null in FETCH FIRST)/u, "2201W"],
+  [/^OFFSET must not be negative$/u, "2201X"],
+  [/^ORDER BY specified, but \S+ is not an aggregate function$/u, "42809"],
   [/^Offset RANGE frames require exactly one ORDER BY expression$/u, "42P20"],
   [/^Window frame (bounds are reversed|end cannot precede frame start)$/u, "42P20"],
   [/^GROUPS frames require ORDER BY inside/u, "42P20"],
@@ -108,6 +111,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Duplicate window name: /u, "42P20"],
   [/^cannot (?:override (?:PARTITION|ORDER) BY clause of|copy) window /u, "42P20"],
   [/^aggregate functions are not allowed in /u, "42803"],
+  [/^aggregate function calls cannot contain window function calls$/u, "42803"],
   [/^window functions are not allowed in /u, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
   [

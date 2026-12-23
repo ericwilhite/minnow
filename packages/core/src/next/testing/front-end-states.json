@@ -461,6 +461,26 @@
   },
   {
     "file": "query.ts",
+    "message": "bigint out of range",
+    "state": "22003"
+  },
+  {
+    "file": "query.ts",
+    "message": "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+    "state": "2201W"
+  },
+  {
+    "file": "query.ts",
+    "message": "OFFSET must not be negative",
+    "state": "2201X"
+  },
+  {
+    "file": "query.ts",
+    "message": "LIMIT must not be negative",
+    "state": "2201W"
+  },
+  {
+    "file": "query.ts",
     "message": "Duplicate window name: X",
     "state": "42P20"
   },
@@ -601,8 +621,13 @@
   },
   {
     "file": "query.ts",
-    "message": "FILTER conditions cannot contain aggregates",
-    "state": "0A000"
+    "message": "aggregate functions are not allowed in FILTER",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "window functions are not allowed in FILTER",
+    "state": "42P20"
   },
   {
     "file": "query.ts",
@@ -617,6 +642,31 @@
   {
     "file": "query.ts",
     "message": "DISTINCT window aggregates are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate ORDER BY is not supported for window functions",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "aggregate function calls cannot contain window function calls",
+    "state": "42803"
+  },
+  {
+    "file": "query.ts",
+    "message": "ORDER BY specified, but X is not an aggregate function",
+    "state": "42809"
+  },
+  {
+    "file": "query.ts",
+    "message": "ANY_VALUE ORDER BY is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "OVER is not supported for ordered-set aggregate X",
     "state": "0A000"
   },
   {
@@ -693,11 +743,6 @@
     "file": "query.ts",
     "message": "RANGE frame offsets outside double precision are not supported",
     "state": "0A000"
-  },
-  {
-    "file": "query.ts",
-    "message": "bigint out of range",
-    "state": "22003"
   },
   {
     "file": "query.ts",

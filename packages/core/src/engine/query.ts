@@ -11248,6 +11248,15 @@ const LIKE_OPERATORS: ReadonlyMap<string, PredicateOperator> = new Map([
   ["!~~*", "NOT ILIKE"],
 ]);
 
+/** A block's LIMIT, OFFSET and FETCH FIRST. */
+interface BlockTail {
+  limit?: number;
+  limitParameter?: number;
+  limitWithTies?: boolean;
+  offset?: number;
+  offsetParameter?: number;
+}
+
 class Parser {
   /** The statement text the tokens came from, for the clauses stored verbatim (CHECK bodies). */
   readonly text: string;
@@ -13509,9 +13518,35 @@ class Parser {
         const parameter = this.#parameterExpression();
         return { limitParameter: parameter.index };
       }
-      return { limit: validateLimit(Number(this.#take("number").text)) };
+      const limit = this.#rowCount("LIMIT");
+      return limit === null ? {} : { limit };
     }
     return {};
+  }
+
+  /**
+   * The constant row count of a LIMIT, FETCH FIRST or OFFSET. PostgreSQL reads it as a bigint: a
+   * fraction rounds, and NULL is no bound (null here). 0.x takes an integer within its own range.
+   */
+  #rowCount(clause: "LIMIT" | "OFFSET"): number | null {
+    if (!recordDeclaredTypes) {
+      const count = Number(this.#take("number").text);
+      return clause === "LIMIT" ? validateLimit(count) : validateOffset(count);
+    }
+    if (this.#isKeyword("NULL")) {
+      this.#keyword("NULL");
+      return null;
+    }
+    const sign = this.#peek();
+    const negative = sign.kind === "operator" && sign.text === "-";
+    if (negative || (sign.kind === "operator" && sign.text === "+")) this.#index += 1;
+    const token = this.#take("number");
+    const count = Math.round(Number(token.text));
+    // 2^63 - 1 and 2^63 are one double, so the digits decide between them.
+    if (count > 2 ** 63 || (count === 2 ** 63 && token.text !== "9223372036854775807"))
+      throw new TypeError("bigint out of range");
+    // No table holds more rows than the largest exact number. `#tailClauses` refuses a negative one.
+    return Math.min(count, Number.MAX_SAFE_INTEGER) * (negative ? -1 : 1);
   }
 
   /** The standard fetch clause: FETCH FIRST|NEXT [n] ROW|ROWS ONLY, a spelling of LIMIT. */
@@ -13524,8 +13559,9 @@ class Parser {
     if (this.#peek().kind === "parameter") {
       const parameter = this.#parameterExpression();
       result = { limitParameter: parameter.index };
-    } else if (this.#peek().kind === "number") {
-      result = { limit: validateLimit(Number(this.#take("number").text)) };
+    } else if (!this.#isKeyword("ROW") && !this.#isKeyword("ROWS")) {
+      const limit = this.#rowCount("LIMIT");
+      result = limit === null ? {} : { limit };
     }
     if (this.#isKeyword("ROWS")) this.#keyword("ROWS");
     else this.#keyword("ROW");
@@ -13533,6 +13569,8 @@ class Parser {
     if (this.#isKeyword("WITH")) {
       this.#keyword("WITH");
       this.#keyword("TIES");
+      if (result.limit === undefined && result.limitParameter === undefined)
+        throw new TypeError("row count cannot be null in FETCH FIRST ... WITH TIES clause");
       return { ...result, limitWithTies: true };
     }
     this.#keyword("ONLY");
@@ -13547,7 +13585,8 @@ class Parser {
       const parameter = this.#parameterExpression();
       result = { offsetParameter: parameter.index };
     } else {
-      result = { offset: validateOffset(Number(this.#take("number").text)) };
+      const offset = this.#rowCount("OFFSET");
+      result = offset === null ? {} : { offset };
     }
     // The standard allows OFFSET n ROW[S].
     if (this.#isKeyword("ROWS")) this.#keyword("ROWS");
@@ -13555,7 +13594,6 @@ class Parser {
     return result;
   }
 
-  /** LIMIT/OFFSET in either dialect order: LIMIT n [OFFSET m], or OFFSET m [FETCH FIRST ...]. */
   /**
    * `FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table, …] [NOWAIT | SKIP LOCKED]`: row
    * locks are not acquired. Retain the strongest clause that reaches a relation so a read-only
@@ -13611,17 +13649,22 @@ class Parser {
     return local;
   }
 
-  #tailClauses(): {
-    limit?: number;
-    limitParameter?: number;
-    limitWithTies?: boolean;
-    offset?: number;
-    offsetParameter?: number;
-  } {
-    if (this.#isKeyword("LIMIT")) {
-      return { ...this.#limitClause(), ...this.#offsetClause() };
-    }
-    return { ...this.#offsetClause(), ...this.#fetchClause() };
+  /** LIMIT/OFFSET in either dialect order: LIMIT n [OFFSET m], or OFFSET m [FETCH FIRST ...]. */
+  #tailClauses(): BlockTail {
+    if (!recordDeclaredTypes)
+      return this.#isKeyword("LIMIT")
+        ? { ...this.#limitClause(), ...this.#offsetClause() }
+        : { ...this.#offsetClause(), ...this.#fetchClause() };
+    // PostgreSQL takes the two clauses in either order, each in either spelling.
+    const rowLimit = () => (this.#isKeyword("LIMIT") ? this.#limitClause() : this.#fetchClause());
+    const tail: BlockTail = this.#isKeyword("OFFSET")
+      ? { ...this.#offsetClause(), ...rowLimit() }
+      : { ...rowLimit(), ...this.#offsetClause() };
+    if (tail.offset !== undefined && tail.offset < 0)
+      throw new TypeError("OFFSET must not be negative");
+    if (tail.limit !== undefined && tail.limit < 0)
+      throw new TypeError("LIMIT must not be negative");
+    return tail;
   }
 
   #selectBlock(sql: string): CompiledQuery {
@@ -16325,6 +16368,8 @@ class Parser {
           if (this.#isKeyword("ORDER")) aggregateOrderBy = this.#orderByClause();
         } else {
           args.push(...this.#expressionList());
+          if (recordDeclaredTypes && this.#isKeyword("ORDER") && args[0]?.kind !== "wildcard")
+            aggregateOrderBy = this.#ordinaryAggregateOrder(upper, name);
         }
         this.#expectPunctuation(")");
       }
@@ -16475,8 +16520,14 @@ class Parser {
         const condition = this.#expression();
         this.#expectPunctuation(")");
         if (hasAggregate(condition)) {
-          throw new TypeError("FILTER conditions cannot contain aggregates");
+          throw new TypeError("aggregate functions are not allowed in FILTER");
         }
+        if (recordDeclaredTypes && containsWindow(condition))
+          throw new TypeError("window functions are not allowed in FILTER");
+        const counted = (expression: Expression): Expression => ({
+          kind: "case",
+          branches: [{ when: condition, then: expression }],
+        });
         const argument = args[0];
         const kept: Expression =
           argument === undefined || argument.kind === "wildcard"
@@ -16484,11 +16535,13 @@ class Parser {
             : argument;
         if (name === "JSON_ARRAYAGG" || (name === "STRING_AGG" && recordDeclaredTypes))
           args.push(condition);
-        else
-          args.splice(0, args.length, {
-            kind: "case",
-            branches: [{ when: condition, then: kept }],
-          });
+        else {
+          args.splice(0, args.length, counted(kept));
+          // A dropped row's key is never computed; DISTINCT orders by the argument itself.
+          for (const order of aggregateOrderBy ?? [])
+            if (distinct || !["column", "literal", "parameter"].includes(order.expression.kind))
+              order.expression = counted(order.expression);
+        }
       }
       if (aggregateNames.has(name as AggregateName) && this.#isKeyword("OVER")) {
         if (name === "JSON_ARRAYAGG") {
@@ -16498,6 +16551,8 @@ class Parser {
           throw new TypeError("STRING_AGG window use is not supported");
         }
         if (distinct) throw new TypeError("DISTINCT window aggregates are not supported");
+        if (aggregateOrderBy !== undefined)
+          throw new TypeError("aggregate ORDER BY is not supported for window functions");
         this.#keyword("OVER");
         const { partitionBy, orderBy, frame } = this.#overClause();
         const argument = args[0];
@@ -16513,6 +16568,14 @@ class Parser {
           ...(frame === undefined ? {} : { frame }),
         };
       }
+      if (
+        recordDeclaredTypes &&
+        aggregateNames.has(name as AggregateName) &&
+        [...args, ...(aggregateOrderBy ?? []).map(({ expression }) => expression)].some(
+          containsWindow,
+        )
+      )
+        throw new TypeError("aggregate function calls cannot contain window function calls");
       if (upper === "ARRAY_AGG" && args[0] !== undefined) {
         args[0] = { kind: "call", name: "MINNOW_ARRAY_ELEMENT", arguments: [args[0]] };
       }
@@ -16575,6 +16638,20 @@ class Parser {
     return columns;
   }
 
+  /** ORDER BY after the arguments of a function that is not STRING_AGG or a collecting one. */
+  #ordinaryAggregateOrder(written: string, name: string): CompiledQuery["orderBy"] | undefined {
+    if (!aggregateNames.has(name as AggregateName)) {
+      // These are grammar, where PostgreSQL takes no ORDER BY.
+      if (["COALESCE", "NULLIF", "GREATEST", "LEAST"].includes(name)) return undefined;
+      throw new TypeError(
+        `ORDER BY specified, but ${written.toLowerCase()} is not an aggregate function`,
+      );
+    }
+    // It is lowered as MIN, which cannot say which value comes first.
+    if (written === "ANY_VALUE") throw new TypeError("ANY_VALUE ORDER BY is not supported");
+    return this.#orderByClause();
+  }
+
   /**
    * PERCENTILE_CONT(f), PERCENTILE_DISC(f), and MODE(), each followed by
    * `WITHIN GROUP (ORDER BY x [ASC | DESC])`. The fraction is evaluated once per group.
@@ -16612,6 +16689,24 @@ class Parser {
     if (hasAggregate(sorted.expression) || containsWindow(sorted.expression)) {
       throw new TypeError(`${name} cannot order by another aggregate`);
     }
+    if (recordDeclaredTypes && this.#isKeyword("FILTER")) {
+      this.#keyword("FILTER");
+      this.#expectPunctuation("(");
+      this.#keyword("WHERE");
+      const condition = this.#expression();
+      this.#expectPunctuation(")");
+      if (hasAggregate(condition))
+        throw new TypeError("aggregate functions are not allowed in FILTER");
+      if (containsWindow(condition))
+        throw new TypeError("window functions are not allowed in FILTER");
+      // These aggregates skip NULLs, so a row the filter drops contributes one.
+      sorted.expression = {
+        kind: "case",
+        branches: [{ when: condition, then: sorted.expression }],
+      };
+    }
+    if (recordDeclaredTypes && this.#isKeyword("OVER"))
+      throw new TypeError(`OVER is not supported for ordered-set aggregate ${name.toLowerCase()}`);
     if (this.#isKeyword("FILTER") || this.#isKeyword("OVER")) {
       throw new TypeError(`${name} does not support FILTER or OVER`);
     }

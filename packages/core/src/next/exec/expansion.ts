@@ -147,6 +147,9 @@ function expandedBytes(expr: ScalarExpr, bytesOf: (expr: ScalarExpr) => number):
     case "jsonb_delete":
     case "jsonb_delete_keys":
     case "array_at":
+    case "lower_c":
+    case "upper_c":
+    case "initcap_c":
       return at(0);
     case "json_typeof":
     case "jsonb_typeof":

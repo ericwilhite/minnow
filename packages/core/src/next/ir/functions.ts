@@ -250,6 +250,10 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // String functions.
   lower: text1,
   upper: text1,
+  /** The case functions under collation "C": only ASCII letters have a case. */
+  lower_c: text1,
+  upper_c: text1,
+  initcap_c: text1,
   /** Characters (code points), not bytes. */
   length: sig("t>i4"),
   octet_length: sig("t>i4"),

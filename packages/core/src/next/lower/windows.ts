@@ -44,6 +44,7 @@ import {
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
+import { collatable, collationFields } from "./collation.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
 import { exactVariance, exactVarianceInput, square, varianceOf } from "./variance.js";
 import { floatLiteral, integerLiteral, nullLiteral } from "./literals.js";
@@ -588,6 +589,7 @@ export function lowerWindowed(
         nullable: result.nullable,
         big: result.big,
         ...(result.varchar ? { varchar: true as const } : {}),
+        ...(argument !== null && collatable(result.type) ? collationFields(argument) : {}),
         orderOrigin,
       };
       const [x] = args;
