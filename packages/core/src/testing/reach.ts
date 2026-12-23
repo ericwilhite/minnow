@@ -16859,6 +16859,7 @@ export const ORDERED_PAGE_REACH = [
   "left join",
   "scalar",
   "extreme",
+  "both extremes",
   "counted",
   "parameters",
   "i",

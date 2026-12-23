@@ -149,6 +149,12 @@ function ascending(locators: Iterable<number>): Float64Array {
   return sorted.subarray(0, count);
 }
 
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 class PageWalk {
   /** Entries whose rows the conditions were tested on. */
   tested = 0;
@@ -199,43 +205,74 @@ class PageWalk {
     const upper = page.upper === null ? null : await this.#key(page.upper);
     // A bound that is NULL matches nothing; the source finds that out by itself.
     if (lower === undefined || upper === undefined) return null;
-    this.#start(
-      {
-        lower: lower && { kind: page.lower?.inclusive ? "atLeast" : "after", key: lower },
-        upper: upper && { kind: page.upper?.inclusive ? "through" : "before", key: upper },
-      },
-      page.descending ? "desc" : "asc",
-    );
+    const range: KeyRange = {
+      lower: lower && { kind: page.lower?.inclusive ? "atLeast" : "after", key: lower },
+      upper: upper && { kind: page.upper?.inclusive ? "through" : "before", key: upper },
+    };
     const kept: number[] = [];
-    let last: number | undefined;
-    for (let rows = wanted; last === undefined;) {
+    if (page.bothEnds === true) {
+      const firstMin = await this.#walkEnd(range, "asc", 1, kept);
+      this.#stop();
+      if (firstMin === null) return null;
+      if (firstMin === "empty") return page.whole ? this.#affordable(ascending(kept)) : null;
+      const firstMax = await this.#walkEnd(range, "desc", 1, kept);
+      this.#stop();
+      if (firstMax === null || firstMax === "empty") return null;
+      const minKey = await this.#keyOf(firstMin);
+      if (!(await this.#appendTies(minKey, kept))) return null;
+      if (firstMax !== firstMin) {
+        const maxKey = await this.#keyOf(firstMax);
+        if (!sameBytes(minKey, maxKey) && !(await this.#appendTies(maxKey, kept))) return null;
+      }
+      return this.#affordable(ascending(kept));
+    }
+    const last = await this.#walkEnd(range, page.descending ? "desc" : "asc", wanted, kept);
+    this.#stop();
+    if (last === null) return null;
+    if (last === "empty") return page.whole ? this.#affordable(ascending(kept)) : null;
+    const key = await this.#keyOf(last);
+    if (!(await this.#appendTies(key, kept))) return null;
+    return this.#affordable(ascending(kept));
+  }
+
+  /**
+   * Walks one end of `range` in `direction` until `wanted` passing rows are appended to `kept`.
+   * Returns the last passing locator, `"empty"` if the range ended first, or `null` if over budget.
+   */
+  async #walkEnd(
+    range: KeyRange,
+    direction: "asc" | "desc",
+    wanted: number,
+    kept: number[],
+  ): Promise<number | "empty" | null> {
+    const { page } = this;
+    const base = kept.length;
+    this.#start(range, direction);
+    for (let rows = wanted; ;) {
       const read = await this.#next(rows);
       const passing = page.residual === null ? null : await this.#passing(read, page.residual);
       if (passing === undefined) return null;
       for (const locator of read) {
         if (passing?.has(locator) === false) continue;
-        if (kept.push(locator) === wanted) {
-          last = locator;
-          break;
-        }
+        if (kept.push(locator) - base === wanted) return locator;
       }
-      if (last === undefined && read.length < rows)
-        // The range ended: these are all its rows, and the page's if no others follow them.
-        return page.whole ? this.#affordable(ascending(kept)) : null;
-      if (last !== undefined) break;
+      if (read.length < rows) return "empty";
       // Read on for the missing rows, at the share that passed so far.
       const share = Math.max(kept.length, 0.5) / Math.max(this.tested, 1);
-      const missing = (wanted - kept.length) / share;
+      const missing = (wanted - (kept.length - base)) / share;
       if (this.#spent + this.#expected(missing) > this.budget * scanShare(share)) return null;
       rows = Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
     }
-    this.#stop();
-    const key = await this.#keyOf(last);
+  }
+
+  /** Appends all index entries tying with `key` (on `page.width` columns); false if > BATCH_ROWS. */
+  async #appendTies(key: Uint8Array, kept: number[]): Promise<boolean> {
     this.#start({ lower: { kind: "atLeast", key }, upper: { kind: "through", key } }, "asc");
     const tied = await this.#next(BATCH_ROWS);
-    if (kept.length + tied.length > BATCH_ROWS) return null;
+    this.#stop();
+    if (kept.length + tied.length > BATCH_ROWS) return false;
     for (const locator of tied) kept.push(locator);
-    return this.#affordable(ascending(kept));
+    return true;
   }
 
   /** What testing `rows` more entries costs, when they lie as those before them did. */

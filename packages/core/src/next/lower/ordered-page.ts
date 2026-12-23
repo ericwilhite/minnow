@@ -236,7 +236,11 @@ function better(a: Choice, b: Choice | null): boolean {
 }
 
 /** `sort`'s source told of the index that has its order, or null. */
-function pageOf(sort: Order, builder: PlanBuilder): { source: Source; page: OrderedPage } | null {
+function pageOf(
+  sort: Order,
+  builder: PlanBuilder,
+  bothEnds = false,
+): { source: Source; page: OrderedPage } | null {
   const { limit, offset } = sort;
   if (limit === null || sort.withTies || (limit.kind === "const" && limit.value > BATCH_ROWS))
     return null;
@@ -279,6 +283,7 @@ function pageOf(sort: Order, builder: PlanBuilder): { source: Source; page: Orde
       lower,
       upper,
       descending,
+      ...(bothEnds ? { bothEnds } : {}),
       width,
       whole,
       residual:
@@ -303,8 +308,21 @@ const scanTests = (condition: ScalarExpr) =>
   !ftsExpression(condition) &&
   !jsonExpression(condition);
 
-/** `max(x)` as the first row by `x` descending (`min`: ascending), of the rows that have one. */
-function extremeOf(node: Extract<Rel, { op: "aggregate" }>): Order | null {
+/** Follows a column reference through `project` chains to the underlying column index, or null. */
+function underlyingColumn(node: Rel, index: number): number | null {
+  let at = index;
+  for (let cur = node; cur.op === "project"; cur = cur.input) {
+    const expr = cur.exprs[at];
+    if (expr?.op !== "column") return null;
+    at = expr.index;
+  }
+  return at;
+}
+
+/** `min(x)`, `max(x)`, or both together on one column, as the first row(s) of its index order. */
+function extremeOf(
+  node: Extract<Rel, { op: "aggregate" }>,
+): { order: Order; bothEnds: boolean } | null {
   const [first] = node.aggregates;
   const arg = first?.args[0];
   if (
@@ -312,23 +330,33 @@ function extremeOf(node: Extract<Rel, { op: "aggregate" }>): Order | null {
     node.groupingSets !== null ||
     first === undefined ||
     (first.fn !== "min" && first.fn !== "max") ||
-    arg?.op !== "column" ||
+    arg?.op !== "column"
+  )
+    return null;
+  const base = underlyingColumn(node.input, arg.index);
+  if (
+    base === null ||
     !node.aggregates.every(
       (call) =>
-        call.fn === first.fn &&
+        (call.fn === "min" || call.fn === "max") &&
         call.filter === null &&
         call.args[0]?.op === "column" &&
-        call.args[0].index === arg.index,
+        underlyingColumn(node.input, call.args[0].index) === base,
     )
   )
     return null;
-  const direction = first.fn === "min" ? "asc" : "desc";
+  const hasMin = node.aggregates.some((call) => call.fn === "min");
+  const hasMax = node.aggregates.some((call) => call.fn === "max");
+  const direction = hasMin ? "asc" : "desc";
   return {
-    input: node.input,
-    keys: [{ expr: arg, direction, nulls: "last", collation: null }],
-    limit: { kind: "const", value: 1 },
-    offset: null,
-    withTies: false,
+    order: {
+      input: node.input,
+      keys: [{ expr: arg, direction, nulls: "last", collation: null }],
+      limit: { kind: "const", value: 1 },
+      offset: null,
+      withTies: false,
+    },
+    bothEnds: hasMin && hasMax,
   };
 }
 
@@ -337,8 +365,9 @@ export function orderedPages(rel: Rel, builder: PlanBuilder): Rel {
   // These run a part again for new parameter values (`QueryRuntime.bounds` is read once).
   if (rel.op === "recursive" || rel.op === "apply")
     return mapInputs(rel, (input, at) => (at === 0 ? orderedPages(input, builder) : input));
-  const order = rel.op === "sort" ? rel : rel.op === "aggregate" ? extremeOf(rel) : null;
-  const found = order === null ? null : pageOf(order, builder);
+  const extreme = rel.op === "aggregate" ? extremeOf(rel) : null;
+  const order = rel.op === "sort" ? rel : extreme?.order ?? null;
+  const found = order === null ? null : pageOf(order, builder, extreme?.bothEnds ?? false);
   if (found === null) return mapInputs(rel, (input) => orderedPages(input, builder));
   const { source, page } = found;
   const mark = (node: Rel): Rel => (node === source ? { ...source, page } : mapInputs(node, mark));

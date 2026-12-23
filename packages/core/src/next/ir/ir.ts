@@ -165,6 +165,8 @@ export interface OrderedPage {
   readonly lower: IndexBound | null;
   readonly upper: IndexBound | null;
   readonly descending: boolean;
+  /** Read both ends of the index range (one row each, plus ties), for `min(x), max(x)` together. */
+  readonly bothEnds?: boolean;
   /** Leading index columns that decide a row's place: those held equal, then the sort's. */
   readonly width: number;
   /** The index holds every row between the bounds. Else those it lacks sort after all it holds. */

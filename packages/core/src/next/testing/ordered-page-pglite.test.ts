@@ -164,7 +164,16 @@ const statement = fc.record({
   filter: fc.constantFrom("", "", "most", "few", "none", "not null", "subquery", "text", "json"),
   limit: fc.integer({ min: 1, max: 40 }),
   offset: fc.constantFrom(0, 0, 3, 60),
-  shape: fc.constantFrom("rows", "rows", "left join", "scalar", "extreme", "counted", "parameters"),
+  shape: fc.constantFrom(
+    "rows",
+    "rows",
+    "left join",
+    "scalar",
+    "extreme",
+    "both extremes",
+    "counted",
+    "parameters",
+  ),
   budget: fc.constantFrom(Infinity, Infinity, 4000),
 });
 
@@ -236,7 +245,9 @@ it.each(
               ? `SELECT id, (SELECT ${name}::text ${from} ${order} LIMIT 1) AS v FROM g ORDER BY id`
               : q.shape === "extreme"
                 ? `SELECT ${q.descending ? "max" : "min"}(${name})::text AS v ${from}`
-                : q.shape === "counted"
+                : q.shape === "both extremes"
+                  ? `SELECT min(${name})::text AS lo, max(${name})::text AS hi ${from}`
+                  : q.shape === "counted"
                   ? `SELECT count(*) AS n, sum(id) AS ids FROM (SELECT id ${from} ${order} ${cut}) q`
                   : `SELECT id, ${name}::text AS v, k * 2 AS twice, t::text AS u ${from} ${order} ${cut}`;
         const bound = q.equal ? parameters : parameters.slice(1);
@@ -244,7 +255,11 @@ it.each(
         const scan = await paged(sql, 0, bound);
         expect(scan.found).toBeUndefined();
         expect(text(page.rows), sql).toEqual(text(scan.rows));
-        const total = q.then !== "nothing" || q.shape === "scalar" || q.shape === "extreme";
+        const total =
+          q.then !== "nothing" ||
+          q.shape === "scalar" ||
+          q.shape === "extreme" ||
+          q.shape === "both extremes";
         const expected = (await pg.query<Record<string, unknown>>(sql, bound)).rows;
         if (total) expect(text(page.rows), sql).toEqual(text(expected));
 
