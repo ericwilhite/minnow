@@ -152,8 +152,8 @@ What the suites do and do not cover:
   in `regression-seeds.json` and its reduction in `simulator-regressions.test.ts`. The console's TypeScript snippets are both
   typechecked against the published declarations and executed (`snippets.test.ts`) — that suite
   also proves the whole editor pipeline offline, so a broken `paths` map or a declaration the
-  resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix is a
-  fixture the engine is tested against, so that page cannot drift. `generate-llms.mjs` fails the
+  resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix's examples are a
+  fixture the engine is tested against; its notes are prose that no test reads. `generate-llms.mjs` fails the
   build on a component it cannot render as markdown, and `pnpm run version:check` fails on a
   version claim that no longer matches the manifests or changelog.
 - **Not covered.** Every sentence of prose, every capability claim, every number in the README,

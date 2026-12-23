@@ -26,13 +26,13 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "ddl.alter-table-rename",
     error: "ALTER TABLE RENAME TO is not supported",
     notes:
-      "ALTER TABLE RENAME TO, RENAME CONSTRAINT, ALTER COLUMN TYPE / SET DEFAULT / SET NOT NULL / DROP NOT NULL, ADD CONSTRAINT, and DROP CONSTRAINT are not supported as SQL. ALTER TABLE ADD COLUMN, RENAME COLUMN, and DROP COLUMN are. The schema DSL's migrate() widens nullability through the catalog.",
+      "ALTER TABLE RENAME TO, RENAME CONSTRAINT, ALTER COLUMN TYPE, ADD CONSTRAINT, and DROP CONSTRAINT are not supported as SQL. ALTER TABLE ADD COLUMN, RENAME COLUMN, DROP COLUMN, and ALTER COLUMN SET/DROP DEFAULT and SET/DROP NOT NULL are. The schema DSL's migrate() widens nullability through the catalog.",
   },
   {
     id: "ddl.alter-type",
     error: "Expected TABLE, found TYPE",
     notes:
-      "ALTER TYPE and DROP TYPE are not supported; CREATE TYPE … AS ENUM is, and the schema DSL widens enum values through migrate().",
+      "ALTER TYPE is not supported; CREATE TYPE … AS ENUM and DROP TYPE are, and the schema DSL widens enum values through migrate().",
   },
   {
     id: "ddl.bytea",
@@ -176,7 +176,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "json.concat",
     error: "Not supported yet (function): JSONB concatenation",
     notes:
-      "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || whenever either operand is JSONB rather than inventing a text concatenation PostgreSQL does not have.",
+      "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || with 0A000 whenever either operand is JSONB.",
   },
   {
     id: "json.containment-operators",
@@ -240,7 +240,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "mutation.upsert-rekey-target",
     error: "ON CONFLICT DO UPDATE cannot reassign the conflict key",
     notes:
-      "The DO UPDATE assignments cannot change the conflict target's own columns, which PostgreSQL permits as a key change of the stored row. Change a row's key with UPDATE instead; the engine records the rekey and forwards the old key.",
+      "The DO UPDATE assignments cannot change the conflict target's own columns, which PostgreSQL permits as a key change of the stored row. Change a row's key with UPDATE instead.",
   },
   {
     id: "predicate.regex-backreferences",

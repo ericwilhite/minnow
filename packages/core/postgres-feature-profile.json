@@ -107,12 +107,12 @@
     {
       "id": "type.exact-numeric",
       "classification": "different",
-      "reason": "Minnow preserves exact decimals at the JavaScript boundary as strings, as PGlite's default decoder also does. A declared scale renders at exactly that scale as PostgreSQL does; a bare NUMERIC column, a derived arithmetic result, and a value cast or concatenated to text render canonically, without the trailing fractional zeros PostgreSQL preserves. Division and AVG select their result scale the way PostgreSQL does, so quotient digits agree — including AVG over a column whose declared scale exceeds the selection. The canonical encoding does drop a stored value's display scale, so an explicit arithmetic quotient (such as SUM(v) / COUNT(v)) over a column declared with more than about twenty fractional digits can carry fewer digits than PostgreSQL, which floors the selection at the operand's display scale. An arithmetic or comparison expression mixing a float column with a constant Float64 cannot represent stays exact, where PostgreSQL casts the constant to float8 and rounds it before evaluating."
+      "reason": "Results match PostgreSQL digit for digit, trailing zeros included, and arrive in JavaScript as strings. A stored value holds at most 2^127 - 1 without its decimal point, about 38 digits; storing a wider one is refused with 0A000, where PostgreSQL stores up to 131,072 digits before the decimal point."
     },
     {
       "id": "type.json-jsonb",
       "classification": "different",
-      "reason": "Minnow returns canonical JSON text at the JavaScript boundary while PostgreSQL clients commonly decode JSONB to a native object."
+      "reason": "Minnow returns JSON text at the JavaScript boundary while PostgreSQL clients commonly decode JSON and JSONB to a native object."
     },
     {
       "id": "function.to-date-timestamp",
@@ -137,17 +137,17 @@
     {
       "id": "json.query",
       "classification": "different",
-      "reason": "The JSON value agrees, but Minnow returns compact JSON text while PostgreSQL's text rendering includes spaces."
+      "reason": "The JSON value agrees, but Minnow returns JSON text at the JavaScript boundary while PostgreSQL clients commonly decode it to a native value."
     },
     {
       "id": "json.arrow",
       "classification": "different",
-      "reason": "The JSON value agrees, but Minnow returns compact JSON text at the JavaScript boundary while PostgreSQL clients commonly decode the json result natively. Minnow's parameters carry JavaScript types, so an integer parameter key selects an array element directly where an untyped PostgreSQL placeholder resolves to the text-key operator and needs an explicit ::int cast. Minnow's JSON values also compare as their canonical text, so -> results are valid comparison operands where PostgreSQL has no json = json operator."
+      "reason": "The JSON value agrees, but Minnow returns JSON text at the JavaScript boundary while PostgreSQL clients commonly decode the json result natively."
     },
     {
       "id": "json.object",
       "classification": "different",
-      "reason": "The JSON value agrees, but Minnow returns compact JSON text while PostgreSQL's text rendering includes spaces."
+      "reason": "The JSON value agrees, but Minnow returns JSON text at the JavaScript boundary while PostgreSQL clients commonly decode it to a native object."
     },
     {
       "id": "trigger.create-after",
