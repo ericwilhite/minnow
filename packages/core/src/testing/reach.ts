@@ -7359,7 +7359,7 @@ export const TEXT_OPERATOR_REACH = [
   "left text",
   "right text",
   "unknown text",
-  "JSONB stays unsupported",
+  "JSONB concatenation",
   "undefined operator",
   "zero",
 ] as const;
@@ -15961,4 +15961,32 @@ export const TYPED_CONSTANTS_REACH = [
   "22007",
   "22008",
   "42704",
+] as const;
+
+/** next/testing/jsonb-functions-pglite.test.ts: each form's outcomes, and how its row was read. */
+export const JSONB_FUNCTIONS_REACH = [
+  ...["@>", "<@", "?", "?|", "?&", "||", "typeof"].flatMap((form) => [
+    `${form} value`,
+    `${form} null`,
+  ]),
+  ...[
+    "#>",
+    "#>>",
+    "- key",
+    "- position",
+    "- keys",
+    "jsonb_set",
+    "jsonb_set at an end",
+    "array_length",
+  ].flatMap((form) => [`${form} value`, `${form} null`]),
+  ...["- key", "- position", "- keys", "jsonb_set", "jsonb_set at an end", "array_length"].map(
+    (form) => `${form} 22023`,
+  ),
+  "jsonb_set 22004",
+  "jsonb_set 22P02",
+  "row",
+  "table",
+  "filter",
+  "text",
+  "case",
 ] as const;

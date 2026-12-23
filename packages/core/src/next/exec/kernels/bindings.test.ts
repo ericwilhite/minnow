@@ -317,6 +317,19 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
                 if (index === 0 && type.kind === "text") return texts(['{"a":1}', '{"a":2}']);
                 if (index === 1) return texts(["$.a", "$.a"]);
               }
+              if ("kernel" in binding && ["jsonInspect", "jsonEdit"].includes(binding.kernel)) {
+                // PostgreSQL refuses a scalar document in most of these, and an object where a
+                // position is asked for. Their "any" is a list of keys: text[].
+                if (type.kind === "json")
+                  return texts(
+                    fn.endsWith("array_length") || types[1]?.kind === "int32"
+                      ? ["[]", "[1]"]
+                      : ["{}", "[1]"],
+                    type,
+                  );
+                if (overload.args[index] === "any")
+                  return sample({ kind: "array", element: { kind: "text" } });
+              }
               if (fn === "is_json" && index === 1) return texts(["object", "value"]);
               return sample(type);
             }),

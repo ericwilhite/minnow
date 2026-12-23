@@ -36,6 +36,8 @@ export type CallKernel =
   | "temporalExtract"
   | "temporalFn"
   | "json"
+  | "jsonInspect"
+  | "jsonEdit"
   | "sqlJson"
   | "regex"
   | "array"
@@ -141,6 +143,14 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   ),
   json_get: JSON_GET,
   json_get_text: JSON_GET,
+  ...bindAll(
+    "json_typeof jsonb_typeof json_array_length jsonb_array_length jsonb_contains jsonb_exists jsonb_exists_any jsonb_exists_all",
+    { kernel: "jsonInspect" },
+  ),
+  ...bindAll(
+    "json_extract_path json_extract_path_text jsonb_concat jsonb_delete jsonb_delete_keys jsonb_set",
+    { kernel: "jsonEdit" },
+  ),
   generate_series: refuse("set-returning GENERATE_SERIES requires its relational operator"),
   add: per({
     ...each(NUMERIC, 2, ARITH),

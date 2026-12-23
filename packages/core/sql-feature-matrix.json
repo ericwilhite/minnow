@@ -892,7 +892,7 @@
       "id": "expression.concat",
       "status": "supported",
       "example": "SELECT region || '-' || label AS tag FROM dims",
-      "notes": "|| concatenates strings and propagates NULL; non-string operands are a type error. One operand must be ordinary text, matching PostgreSQL's operator resolution: an array operand concatenates arrays (see array.concat) and a JSONB one is refused (see json.concat), and two non-text domain operands have no || operator. A domain value concatenated with text renders as its cast to TEXT does."
+      "notes": "|| concatenates strings and propagates NULL; non-string operands are a type error. One operand must be ordinary text, matching PostgreSQL's operator resolution: an array operand concatenates arrays (see array.concat), a JSONB operand merges documents (see json.concat), and two non-text domain operands have no || operator. A domain value concatenated with text renders as its cast to TEXT does."
     },
     {
       "id": "expression.integer-division",
@@ -1679,10 +1679,15 @@
     },
     {
       "id": "json.concat",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT CAST('{\"a\":1}' AS JSONB) || CAST('{\"b\":2}' AS JSONB) AS merged",
-      "error": "Not supported yet (function): JSONB concatenation",
-      "notes": "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || with 0A000 whenever either operand is JSONB."
+      "notes": "jsonb || jsonb, as PostgreSQL has it. Two objects merge, and the right one's value wins for a key both have; arrays join; any other value counts as an array of one. A literal beside a JSONB operand is read as JSONB, and a text column makes the operator text concatenation. JSON (not JSONB) has no || operator."
+    },
+    {
+      "id": "json.delete",
+      "status": "supported",
+      "example": "SELECT '{\"a\":1,\"b\":2}'::jsonb - 'b' AS without_b, '[1,2,3]'::jsonb - 0 AS rest, '{\"a\":1,\"b\":2,\"c\":3}'::jsonb - ARRAY['a','c'] AS kept",
+      "notes": "jsonb - text removes a member, or an array's strings equal to it; jsonb - integer removes an array element, counted from the end when negative; jsonb - text[] removes each key. The #- path operator is not supported."
     },
     {
       "id": "json.object-agg",
@@ -1691,32 +1696,35 @@
       "notes": "Aggregates key/value pairs into a JSON object; NULL keys raise 22004, matching PostgreSQL."
     },
     {
+      "id": "json.set",
+      "status": "supported",
+      "example": "SELECT jsonb_set('{\"a\":{\"b\":1}}'::jsonb, '{a,c}', '2') AS added, jsonb_set('{\"a\":1}'::jsonb, '{z}', '2', false) AS unchanged",
+      "notes": "jsonb_set(target, path, new_value [, create_if_missing]) replaces the value at a text[] path. A missing last step is added unless create_if_missing is false; a missing earlier step leaves the document unchanged."
+    },
+    {
       "id": "json.mutation-functions",
       "status": "unsupported",
-      "example": "SELECT jsonb_set('{\"a\":1}'::jsonb, '{a}', '2') AS doc FROM rows",
-      "error": "Unsupported function: jsonb_set",
-      "notes": "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>."
+      "example": "SELECT jsonb_insert('{\"a\":[1]}'::jsonb, '{a,0}', '2') AS doc FROM rows",
+      "error": "Unsupported function: jsonb_insert",
+      "notes": "jsonb_insert, jsonb_strip_nulls, jsonb_set_lax, jsonb_pretty, and json_extract_path are not supported; use jsonb_set, ||, and - to edit a document, and #> to read a path."
     },
     {
       "id": "json.inspection-functions",
-      "status": "unsupported",
-      "example": "SELECT jsonb_typeof('{\"a\":1}'::jsonb) AS kind FROM rows",
-      "error": "Unsupported function: jsonb_typeof",
-      "notes": "jsonb_typeof and jsonb_array_length are not supported; JSON_EXISTS, JSON_VALUE, and JSON_QUERY answer most of the same questions."
+      "status": "supported",
+      "example": "SELECT jsonb_typeof('{\"a\":1}'::jsonb) AS kind, jsonb_array_length('[1,2,3]'::jsonb) AS items, json_typeof('[]'::json) AS json_kind, json_array_length('[1]'::json) AS json_items",
+      "notes": "jsonb_typeof and json_typeof return object, array, string, number, boolean, or null as text; a SQL NULL gives NULL. jsonb_array_length and json_array_length raise 22023 for a value that is not an array."
     },
     {
       "id": "json.path-operators",
-      "status": "unsupported",
+      "status": "supported",
       "example": "SELECT ('{\"a\":{\"b\":[1,2]}}'::jsonb) #>> '{a,b,0}' AS leaf FROM rows",
-      "error": "Unsupported SQL character: #",
-      "notes": "The #> and #>> path operators are not supported; chain -> and ->> or use JSON_VALUE with a path."
+      "notes": "#> and #>> read the value at a text[] path of member names and array positions, as JSON or as text. A path that names nothing gives NULL, and so does a NULL step. The left side must be JSON or JSONB."
     },
     {
       "id": "json.containment-operators",
-      "status": "unsupported",
-      "example": "SELECT region FROM rows WHERE ('{\"theme\":\"dark\"}'::jsonb) @> '{\"theme\":\"dark\"}'",
-      "error": "Unsupported SQL character: @",
-      "notes": "The @>, <@, ?, ?|, and ?& operators are not supported; compare members with ->> or test presence with JSON_EXISTS."
+      "status": "supported",
+      "example": "SELECT region, '{\"theme\":\"dark\",\"tags\":[\"a\",\"b\"]}'::jsonb @> '{\"tags\":[\"b\"]}' AS has_tag, '{\"a\":1}'::jsonb ? 'a' AS has_key FROM rows",
+      "notes": "The JSONB operators @> and <@ (containment), ? (a key or string element exists), ?| and ?& (any or all of a text[] exist). A ? after a complete value is the operator; a ? where a value is expected is still a placeholder. Containment of SQL arrays with @> is not supported. No index serves these operators."
     },
     {
       "id": "type.time",

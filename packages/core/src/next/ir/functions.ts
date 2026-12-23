@@ -165,6 +165,21 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // Operators: `+ - * / %`, unary `-`, and `||`.
   json_get: sig("j,t>j|j,i4>j|jb,t>jb|jb,i4>jb"),
   json_get_text: sig("j,t>t|j,i4>t|jb,t>t|jb,i4>t"),
+  // `#>`, `#>>`, `@>`, `?`, `?|`, `?&`, `||` and `-` over JSON. A list ("any" here) is text[].
+  json_extract_path: sig("j,a>j|jb,a>jb"),
+  json_extract_path_text: sig("j,a>t|jb,a>t"),
+  jsonb_contains: sig("jb,jb>b"),
+  jsonb_exists: sig("jb,t>b"),
+  jsonb_exists_any: sig("jb,a>b"),
+  jsonb_exists_all: sig("jb,a>b"),
+  jsonb_concat: sig("jb,jb>jb"),
+  jsonb_delete: sig("jb,t>jb|jb,i4>jb"),
+  jsonb_delete_keys: sig("jb,a>jb"),
+  jsonb_set: sig("jb,a,jb,b>jb"),
+  json_typeof: sig("j>t"),
+  jsonb_typeof: sig("jb>t"),
+  json_array_length: sig("j>i4"),
+  jsonb_array_length: sig("jb>i4"),
   add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv")],
   sub: [
     ...arithBase,

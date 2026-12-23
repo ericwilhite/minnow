@@ -80,6 +80,10 @@ construction or reads. Bound document parameters are accepted and sized from the
 extents; unbounded foreign document producers, front-end materialized JSON/JSONB without source
 spelling, and JSON paths remain typed refusals.
 Canonical traversal is iterative and charged, with quadratic CPU for wide objects.
+`@>`, `<@`, `?`, `?|`, `?&`, `#>`, `#>>`, `jsonb || jsonb`, `jsonb - …`, `jsonb_set`, `json[b]_typeof`
+and `json[b]_array_length` do not use that frame: they are synchronous batch kernels over the
+canonical bytes (`exec/kernels/json-inspect.ts`, `json-edit.ts`). A result is a list of spans of the
+arguments (`json-spans.ts`), charged at its exact size and copied once.
 
 ## Write-path measurements
 
@@ -2452,7 +2456,8 @@ shipped-engine or stored-format change.
   the shared `array_out` renderer for casts and FTS renderer2: dimensions, lower bounds,
   element NULLs and quoting survive. The FTS document limit applies only to FTS.
   Text `||` accepts a non-array scalar on either side when the other operand is text.
-  JSONB/BYTEA concatenation remains typed-refused; two known non-text operands without
+  `jsonb || jsonb` merges documents (`exec/kernels/json-edit.ts`). BYTEA concatenation remains
+  typed-refused; two known non-text operands without
   their own supported overload raise 42883 rather than being silently stringified.
 - SQL TIMESTAMP literals preserve source microseconds through parsing, plan clones and expression
   identity; lowering uses integer calendar/fraction fields, not the legacy millisecond Date.

@@ -53,6 +53,12 @@ import {
   arrayElementType,
   typedAs,
 } from "./coerce.js";
+import {
+  lowerDocumentCall,
+  lowerJsonbConcat,
+  lowerJsonbDelete,
+  type Call,
+} from "./document-functions.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   boolLiteral,
@@ -233,6 +239,10 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   MINNOW_REGEX_MATCH: "regex_match",
   REGEXP_SUBSTR: "regexp_substr",
   REGEXP_REPLACE: "regexp_replace",
+  JSON_TYPEOF: "json_typeof",
+  JSONB_TYPEOF: "jsonb_typeof",
+  JSON_ARRAY_LENGTH: "json_array_length",
+  JSONB_ARRAY_LENGTH: "jsonb_array_length",
   JSON_VALUE: "json_value",
   JSON_QUERY: "json_query",
   JSON_EXISTS: "json_exists",
@@ -545,6 +555,11 @@ export function callFunction(
     ...(preserveVarchar ? { varchar: true as const } : {}),
   };
 }
+
+const callIn =
+  (state: ExpressionState): Call =>
+  (fn, args, nullable) =>
+    callFunction(fn, args, state, nullable);
 
 const INTEGER_FAMILY = new Set(["int2", "int4", "int8"]);
 const FLOAT_FAMILY = new Set(["float4", "float8"]);
@@ -1630,9 +1645,11 @@ function lowerCall(
       `aggregate function ${name.toLowerCase()} is not allowed here`,
       "42803",
     );
+  const lowered = args.map((arg) => lowerExpression(arg, scope, state));
+  const document = lowerDocumentCall(name, lowered, state.parameters, callIn(state));
+  if (document !== undefined) return document;
   const fn = isDatePart(expression) ? "date_part" : FUNCTION_NAMES[name];
   if (fn === undefined) throw unsupported("function", name.toLowerCase());
-  const lowered = args.map((arg) => lowerExpression(arg, scope, state));
   if (fn === "date_trunc" || fn === "extract") {
     // The unit or field is text; PostgreSQL types the constant as text.
     const [unit, ...rest] = lowered;
@@ -1778,12 +1795,8 @@ function lowerExpressionBody(
         );
         const unknownOperand = left.pending !== undefined || right.pending !== undefined;
         if (!textOperand) {
-          const binaryJson = (v: Typed) => v.expr.type.kind === "json" && v.expr.type.binary;
-          if (
-            (binaryJson(left) && (binaryJson(right) || right.pending !== undefined)) ||
-            (binaryJson(right) && left.pending !== undefined)
-          )
-            throw unsupported("function", "JSONB concatenation");
+          const document = lowerJsonbConcat(left, right, state.parameters, callIn(state));
+          if (document !== undefined) return document;
           if (
             (left.expr.type.kind === "bytes" &&
               (right.expr.type.kind === "bytes" || right.pending !== undefined)) ||
@@ -1805,6 +1818,10 @@ function lowerExpressionBody(
             state.parameters,
           );
         return callFunction("textcat", [asText(left), asText(right)], state);
+      }
+      if (expression.operator === "-") {
+        const document = lowerJsonbDelete(left, right, state.parameters, callIn(state));
+        if (document !== undefined) return document;
       }
       const fn = BINARY_FUNCTIONS[expression.operator];
       if (fn === undefined) throw unsupported("function", `the ${expression.operator} operator`);

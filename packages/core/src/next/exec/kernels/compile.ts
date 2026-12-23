@@ -43,6 +43,8 @@ import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
 import { compileJson } from "./json.js";
 import { compileRegex } from "./regex.js";
+import { compileJsonEdit } from "./json-edit.js";
+import { compileJsonInspect } from "./json-inspect.js";
 import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
 import { compileMath } from "./math.js";
@@ -601,6 +603,10 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
         : compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
+    case "jsonInspect":
+      return compileJsonInspect(expr.fn, expr.type, args, arena);
+    case "jsonEdit":
+      return compileJsonEdit(expr.fn, expr.type, args, arena);
     case "sqlJson":
       return compileSqlJson(expr.fn, expr.type, args, arena);
     case "regex":

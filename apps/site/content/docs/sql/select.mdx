@@ -138,6 +138,24 @@ Extract nested fields with `->` (returns JSON) and `->>` (returns text):
 SELECT '{"sku": "A-1", "dims": {"w": 30, "h": 40}}'::json -> 'dims' ->> 'w' AS width
 ```
 
+`#>` and `#>>` read a whole path at once. On `JSONB`, `@>` tests whether a document contains another,
+and `?` tests whether a key exists:
+
+```sql
+SELECT doc #>> '{dims,w}' AS width, doc @> '{"tags": ["new"]}' AS is_new, doc ? 'sku' AS has_sku
+FROM (SELECT '{"sku": "A-1", "dims": {"w": 30}, "tags": ["new", "sale"]}'::jsonb AS doc) d
+```
+
+Edit a `JSONB` document with `||` (merge), `-` (delete a key), and `jsonb_set` (replace the value at
+a path):
+
+```sql
+SELECT jsonb_set(doc || '{"stock": 4}', '{dims,h}', '40') - 'tags' AS edited
+FROM (SELECT '{"sku": "A-1", "dims": {"w": 30}, "tags": ["new"]}'::jsonb AS doc) d
+```
+
+These operators read every row the rest of the query selects: no index serves them.
+
 Expand a JSON array into relational rows with `JSON_TABLE`:
 
 ```sql

@@ -82,6 +82,27 @@ export function boundedTextcat(expr: ScalarExpr): boolean {
   return bytes !== null && bytes <= BOUNDED_TEXTCAT_BYTES;
 }
 
+/**
+ * JSON functions that run as synchronous batch kernels (exec/kernels/json-inspect.ts and
+ * json-edit.ts), not one row at a time in the resumable frame.
+ */
+const BATCH_JSON_FUNCTIONS: ReadonlySet<string> = new Set([
+  "json_typeof",
+  "jsonb_typeof",
+  "json_array_length",
+  "jsonb_array_length",
+  "json_extract_path",
+  "json_extract_path_text",
+  "jsonb_contains",
+  "jsonb_exists",
+  "jsonb_exists_any",
+  "jsonb_exists_all",
+  "jsonb_concat",
+  "jsonb_delete",
+  "jsonb_delete_keys",
+  "jsonb_set",
+]);
+
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
 export function jsonExpression(expr: ScalarExpr): boolean {
   if (
@@ -114,6 +135,7 @@ export function jsonExpression(expr: ScalarExpr): boolean {
     return true;
   if (
     expr.op === "call" &&
+    !BATCH_JSON_FUNCTIONS.has(expr.fn) &&
     (expr.fn.startsWith("json_") ||
       expr.fn.startsWith("jsonb_") ||
       expr.fn === "to_json" ||

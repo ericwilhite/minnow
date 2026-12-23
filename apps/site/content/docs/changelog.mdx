@@ -103,6 +103,11 @@ for the semver and stored-format compatibility policy.
     `TIMESTAMP WITH TIME ZONE '...'`, `UUID '...'`, `JSONB '...'`, `NUMERIC(6, 1) '1.5'`,
     `BOOLEAN 'true'`, and your own enums. A `DATE` or `TIMESTAMP` constant with an invalid value now
     fails with PostgreSQL's code, `22007` or `22008`.
+  - JSONB operators: `@>` and `<@` (containment), `?`, `?|`, and `?&` (a key exists), `||` (merge), and
+    `-` (delete a key, a position, or a list of keys). `#>` and `#>>` read a path in `JSON` and
+    `JSONB`. New functions: `jsonb_set`, `jsonb_typeof`, `json_typeof`, `jsonb_array_length`, and
+    `json_array_length`. A `?` after a value is the operator, and any other `?` is still a
+    placeholder.
 
 ### Changed
 

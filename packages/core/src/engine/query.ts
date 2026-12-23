@@ -169,6 +169,7 @@ import {
 } from "./sql-semantics.js";
 import { simpleScalarFunctions } from "./sql-functions.js";
 import { simpleScalarFunctionMeta } from "./sql-function-meta.js";
+import { isNextOperator, jsonOperators, nextFunctions } from "./next-functions.js";
 import {
   decodeUnicodeString,
   quoteContinuation,
@@ -15143,7 +15144,13 @@ class Parser {
         continue;
       }
       const opToken = this.#peek();
+      // No placeholder follows a complete operand, so a `?` here is JSONB's key-exists operator.
+      if (recordDeclaredTypes && opToken.kind === "parameter" && opToken.text === "") {
+        opToken.kind = "operator";
+        opToken.text = "?";
+      }
       const operator = opToken.text;
+      const jsonOperator = opToken.kind === "operator" ? jsonOperators.get(operator) : undefined;
       // A bracket after a complete expression is PostgreSQL's array subscript, which has no
       // other reading in this grammar — name the missing feature instead of "Expected eof".
       if (operator === "[") {
@@ -15166,7 +15173,11 @@ class Parser {
               ? 20
               : operator === "+" || operator === "-"
                 ? 10
-                : operator === "||" || operator === "->" || operator === "->>" || regexOperator
+                : operator === "||" ||
+                    operator === "->" ||
+                    operator === "->>" ||
+                    regexOperator ||
+                    jsonOperator !== undefined
                   ? 5
                   : -1;
       if (precedence < minimumPrecedence) break;
@@ -15192,6 +15203,14 @@ class Parser {
         // PostgreSQL's postfix cast binds tighter than every binary operator, so it applies to
         // the term just parsed and rides the same CAST call as the standard spelling.
         left = this.#castTo(left);
+        continue;
+      }
+      if (jsonOperator !== undefined) {
+        left = {
+          kind: "call",
+          name: jsonOperator,
+          arguments: [left, this.#additive(precedence + 1)],
+        };
         continue;
       }
       if (operator === "->" || operator === "->>") {
@@ -16036,7 +16055,11 @@ class Parser {
       ) {
         throw new TypeError(`Unsupported function: ${identifier}`);
       }
-      if (!aggregateNames.has(name as AggregateName) && !scalarFunctionNames.has(name))
+      if (
+        !aggregateNames.has(name as AggregateName) &&
+        !scalarFunctionNames.has(name) &&
+        !(recordDeclaredTypes && nextFunctions.has(name))
+      )
         throw new TypeError(`Unsupported function: ${identifier}`);
       if (name === "NEXTVAL" || name === "CURRVAL") this.usesSequenceCalls = true;
       if (volatileScalarFunctionNames.has(name)) this.usesVolatileFunctions = true;
@@ -20918,7 +20941,7 @@ function defaultAlias(expression: Expression): string {
     const operand = expression.arguments[0];
     if (operand?.kind === "column" || operand?.kind === "call") return defaultAlias(operand);
   }
-  if (expression.kind === "call")
+  if (expression.kind === "call" && !isNextOperator(expression.name))
     return isDatePart(expression)
       ? "date_part"
       : (jsonCallSource(expression) ?? expression.name).toLowerCase();
@@ -21335,6 +21358,17 @@ function tokenize(sql: string): Token[] {
       continue;
     }
     if (code === 63) {
+      // `?|` and `?&` are JSONB operators; `?||` is a placeholder and then `||`. A lone `?` is a
+      // placeholder here, and an operator where one cannot stand (`#additive`).
+      const next = sql.charCodeAt(index + 1);
+      if (
+        recordDeclaredTypes &&
+        (next === 38 || (next === 124 && sql.charCodeAt(index + 2) !== 124))
+      ) {
+        push({ kind: "operator", text: `?${sql[index + 1] ?? ""}`, start: index, end: index + 2 });
+        index += 2;
+        continue;
+      }
       push({ kind: "parameter", text: "", start: index, end: index + 1 });
       index += 1;
       continue;
@@ -21500,6 +21534,9 @@ function tokenize(sql: string): Token[] {
         } else if (next === 62) {
           push({ kind: "operator", text: "<>", start: index, end: index + 2 });
           index += 2;
+        } else if (recordDeclaredTypes && next === 64) {
+          push({ kind: "operator", text: "<@", start: index, end: index + 2 });
+          index += 2;
         } else {
           push({ kind: "operator", text: "<", start: index, end: index + 1 });
           index += 1;
@@ -21534,6 +21571,15 @@ function tokenize(sql: string): Token[] {
           continue;
         }
         break;
+      }
+      case 35: // #> , #>>
+      case 64: {
+        // @>
+        if (!recordDeclaredTypes || sql.charCodeAt(index + 1) !== 62) break;
+        const text = code === 64 ? "@>" : sql.charCodeAt(index + 2) === 62 ? "#>>" : "#>";
+        push({ kind: "operator", text, start: index, end: index + text.length });
+        index += text.length;
+        continue;
       }
       case 126: {
         // ~ , ~* , ~~ , ~~*

@@ -13,7 +13,10 @@ function canonical(expr: ScalarExpr, input: Rel): boolean {
   if (expr.op === "call")
     return (
       ["to_jsonb", "jsonb_build_object", "jsonb_build_array", "json_query"].includes(expr.fn) ||
-      (expr.fn === "coalesce" && expr.args.every((arg) => canonical(arg, input)))
+      (expr.fn === "coalesce" && expr.args.every((arg) => canonical(arg, input))) ||
+      // These copy their JSONB arguments' own bytes (kernels/json-edit.ts).
+      (["jsonb_concat", "jsonb_delete", "jsonb_delete_keys", "jsonb_set"].includes(expr.fn) &&
+        expr.args.every((arg) => arg.type.kind !== "json" || canonical(arg, input)))
     );
   if (expr.op === "case")
     return (

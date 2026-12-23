@@ -173,34 +173,10 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
   },
   {
-    id: "json.concat",
-    error: "Not supported yet (function): JSONB concatenation",
-    notes:
-      "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || with 0A000 whenever either operand is JSONB.",
-  },
-  {
-    id: "json.containment-operators",
-    error: "Unsupported SQL character: @",
-    notes:
-      "The @>, <@, ?, ?|, and ?& operators are not supported; compare members with ->> or test presence with JSON_EXISTS.",
-  },
-  {
-    id: "json.inspection-functions",
-    error: "Unsupported function: jsonb_typeof",
-    notes:
-      "jsonb_typeof and jsonb_array_length are not supported; JSON_EXISTS, JSON_VALUE, and JSON_QUERY answer most of the same questions.",
-  },
-  {
     id: "json.mutation-functions",
-    error: "Unsupported function: jsonb_set",
+    error: "Unsupported function: jsonb_insert",
     notes:
-      "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>.",
-  },
-  {
-    id: "json.path-operators",
-    error: "Unsupported SQL character: #",
-    notes:
-      "The #> and #>> path operators are not supported; chain -> and ->> or use JSON_VALUE with a path.",
+      "jsonb_insert, jsonb_strip_nulls, jsonb_set_lax, jsonb_pretty, and json_extract_path are not supported; use jsonb_set, ||, and - to edit a document, and #> to read a path.",
   },
   {
     id: "json.table-correlated",

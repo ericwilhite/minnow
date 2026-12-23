@@ -71,6 +71,7 @@ import {
   transparentProjectionSource,
 } from "./query.js";
 import { isMinted, mint, NUL } from "./minted-names.js";
+import { isNextFunction } from "./next-functions.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
 /**
@@ -8642,7 +8643,10 @@ function probeSafeExpression(
     case "fts":
       return false;
     case "call":
-      if (!scalarFunctionNames.has(expression.name) || isStatementScopedCall(expression.name)) {
+      if (
+        (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) ||
+        isStatementScopedCall(expression.name)
+      ) {
         return false;
       }
       return expression.arguments.every((argument) =>
@@ -10300,7 +10304,7 @@ function rewriteForInner(
 function containsAggregateOrWindow(expression: Expression): boolean {
   if (expression.kind === "window") return true;
   if (expression.kind === "call") {
-    if (!scalarFunctionNames.has(expression.name)) return true;
+    if (!scalarFunctionNames.has(expression.name) && !isNextFunction(expression.name)) return true;
     return expression.arguments.some(containsAggregateOrWindow);
   }
   if (expression.kind === "binary") {
