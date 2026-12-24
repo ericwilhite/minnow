@@ -417,6 +417,28 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Wrong rows from names, limits, and subqueries (`@minnowdb/core`).** These statements returned
+  wrong rows without an error. Each now returns PostgreSQL's:
+  - Names that differ only in case, such as `SELECT k AS "N", rank() OVER (ORDER BY id) AS n`: one
+    column could show the other's values. A quoted alias such as `"P"` no longer answers for `p`.
+  - An alias that is used again inside a subquery, when a second subquery in that `FROM` reads the
+    outer one. Many such statements were refused before.
+  - A condition with a subquery on renamed columns, such as
+    `FROM (SELECT k AS a, id AS i FROM p) t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)`.
+  - `DISTINCT ON (1)` when the first column is a subquery that reads the outer row.
+  - `EXISTS` and `NOT EXISTS` over a subquery with `ORDER BY` and `LIMIT 0`, or an `OFFSET` past its
+    last row.
+  - `COUNT` in a `LATERAL` subquery whose output has the name of a column it reads: it gave `NULL`,
+    not `0`, for a row without matches.
+  - `LIMIT` over a left join whose filter reads both tables: rows with equal sort values could be
+    left out.
+- **More names and subqueries are accepted (`@minnowdb/core`).** `LATERAL` works inside a subquery and
+  in a trigger body. `LIMIT $1` works after a `VALUES` list and in a `LATERAL` subquery with a column
+  alias (`LATERAL (…) AS x(total)`), unless that subquery groups its rows. A quoted alias can be a
+  keyword (`"order"`), and a quoted table name or alias with a dot (`"a.b"`) also works in `LATERAL`,
+  `HAVING`, `RETURNING`, and `ON CONFLICT`. A `LATERAL` subquery can read a text constant, a condition,
+  or a window function of the query before it, which failed with "The type of … is not known in this
+  correlated query".
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
