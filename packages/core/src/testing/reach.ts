@@ -115,6 +115,19 @@ export const ADMINISTRATION_WINDOW_REACH = [
   "a change not run again",
 ] as const;
 
+/** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
+export const OLDER_READER_REACH = [
+  "a reader older than a memtable that was flushed",
+  "a reader of a memtable that was flushed",
+  "two readers of different ages",
+  "a newer reader closed first",
+  "read by the index after the flush",
+  "rows deleted after the reader opened",
+  "TRUNCATE behind a reader",
+  "a rolled back write behind a reader",
+  "indexes merged behind a reader",
+] as const;
+
 /** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
 export const CATALOG_SIZE_REACH = [
   "large default accepted",
