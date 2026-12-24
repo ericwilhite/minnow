@@ -1007,7 +1007,6 @@ export class WindowOperator implements Operator {
       // Queued behind its fence: an abort may have landed before it started.
       this.#evaluator.checkAborted();
       if (this.spec.checkpointable && !this.#boundedRanking) await this.#enableOrdinals();
-      grouped.prepareFallback();
       const store = grouped.store;
       for (let k = store.chunkCount - 1; k >= 0; k--) {
         let columns = grouped.batchColumns(k, this.#evaluator.pool);
