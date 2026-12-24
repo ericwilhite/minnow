@@ -278,6 +278,8 @@ type NextAlias = (() => string) & {
   rewrittenGroupedLeaves?: Expression[] | undefined;
   /** Correlated subqueries kept for the pass with resolved names (`separatedSubquery`). */
   readonly deferred: WeakSet<CompiledQuery>;
+  /** Set while a subquery of an expression is optimized: a name in it can be a column further out. */
+  inSubquery?: boolean;
 };
 
 /**
@@ -1438,6 +1440,8 @@ function optimizeBlock(
     if (expression.kind === "subquery" || expression.kind === "exists") {
       if (nextCorrelationAlias.deferred.has(expression.block)) return;
       if (deferUnresolvedQuotedDotted(expression.block, nextCorrelationAlias)) return;
+      const outside = nextCorrelationAlias.inSubquery ?? false;
+      nextCorrelationAlias.inSubquery = true;
       optimizeBlock(
         expression.block,
         nextCorrelationAlias,
@@ -1445,6 +1449,7 @@ function optimizeBlock(
         foldConstants,
         false,
       );
+      nextCorrelationAlias.inSubquery = outside;
       return;
     }
     forEachChildExpression(expression, optimizeExpressionBlock);
@@ -3377,6 +3382,29 @@ function expressionHasUnqualifiedColumn(expression: Expression): boolean {
   return someChildExpression(expression, expressionHasUnqualifiedColumn);
 }
 
+/**
+ * Whether a join condition or the query of a source in `block` holds an unqualified name. A probe
+ * repeats both, and inside a subquery such a name can be a column of a query further out.
+ */
+function sourcesHoldUnqualifiedColumn(block: CompiledQuery): boolean {
+  let found = false;
+  const inspect = (expression: Expression): void => {
+    if (found) return;
+    if (expression.kind === "column") found = !expression.reference.includes(".");
+    else if (expression.kind === "subquery" || expression.kind === "exists")
+      inspectBlock(expression.block);
+    else forEachChildExpression(expression, inspect);
+  };
+  const inspectBlock = (nested: CompiledQuery): void => {
+    forEachBlockExpression(nested, inspect);
+    forEachNestedBlock(nested, inspectBlock);
+  };
+  for (const join of block.joins)
+    for (const side of [join.left, join.right, join.on]) if (side !== undefined) inspect(side);
+  forEachNestedBlock(block, inspectBlock);
+  return found;
+}
+
 function expressionHasUnresolvedDerivedColumn(
   expression: Expression,
   derivedLabels: ReadonlySet<string>,
@@ -3429,6 +3457,7 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
           expressionHasUnqualifiedColumn(predicate.left) ||
           expressionHasUnqualifiedColumn(predicate.right),
       ) ||
+        (nextAlias.inSubquery === true && sourcesHoldUnqualifiedColumn(block)) ||
         blockHasUnresolvedDerivedScalar(block))
     ) {
       // A query nested in a correlated subquery may read this block's columns too.

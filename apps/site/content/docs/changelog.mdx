@@ -430,6 +430,8 @@ for the semver and stored-format compatibility policy.
     last row.
   - `COUNT` in a `LATERAL` subquery whose output has the name of a column it reads: it gave `NULL`,
     not `0`, for a row without matches.
+  - A subquery with a further subquery in its `WHERE`, when its `FROM` names an outer column without
+    its table, such as `EXISTS (SELECT 1 FROM e JOIN q ON q.id = a WHERE EXISTS (…))`.
   - `JOIN LATERAL (…) ON` with a condition that holds a subquery, such as `ON EXISTS (…)` or
     `ON a.id IN (SELECT …)`: it gave no rows when no join followed it.
   - `LIMIT` over a left join whose filter reads both tables: rows with equal sort values could be

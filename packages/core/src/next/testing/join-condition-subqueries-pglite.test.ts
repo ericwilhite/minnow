@@ -1,9 +1,12 @@
 /**
- * A subquery in the ON of a join, for every kind of source it joins, against PostgreSQL.
+ * Joins and subqueries that read each other, against PostgreSQL: a subquery in the ON of a join, for
+ * every kind of source it joins, and a subquery whose FROM reads the query around it while its WHERE
+ * holds a subquery too.
  *
  * Law (PostgreSQL documentation, 7.2.1.1 "Joined Tables"): ON takes any condition, as WHERE does. An
  * inner join keeps the pairs for which it is true; a left join also keeps, once, each left row that
- * has none.
+ * has none. (4.2.11 "Scalar Subqueries" and 9.24): a subquery reads the row of the query around it,
+ * whether or not the name is qualified.
  *
  * Every combination runs, and none is refused; there is nothing to draw.
  */
@@ -100,29 +103,77 @@ async function attempt(run: () => Promise<ReadonlyArray<readonly unknown[]>>): P
   }
 }
 
-for (const join of JOINS)
-  it(
-    join("s", "…"),
-    async () => {
-      const wrong: string[] = [];
-      let compared = 0;
-      for (const source of SOURCES)
-        for (const condition of CONDITIONS) {
-          const sql = join(source, condition);
-          const expected = await attempt(
-            async () => (await pg.query<unknown[]>(sql, [], { rowMode: "array" })).rows,
-          );
-          const actual = await attempt(async () => {
-            const result = await core.execute(sql);
-            if (!("batches" in result)) throw new Error("no rows");
-            return oracleRows(result).map((row) => Object.values(row));
-          });
-          compared += "rows" in expected ? 1 : 0;
-          if (JSON.stringify(actual) !== JSON.stringify(expected))
-            wrong.push(`${sql}: ${JSON.stringify(actual)} not ${JSON.stringify(expected)}`);
-        }
-      expect(wrong).toEqual([]);
-      expect(compared).toBe(SOURCES.length * CONDITIONS.length);
-    },
-    60_000,
-  );
+/** The rows a query over `p w` reads from `e t`, with a column `OUT` of `w` in its FROM. */
+const READING_SOURCES = [
+  "e t JOIN q s ON s.id * 10 = OUT",
+  "e t JOIN q s ON s.id * 10 < OUT AND s.k = t.k",
+  "e t LEFT JOIN q s ON s.id * 10 = OUT",
+  "(SELECT id, k FROM e WHERE id * 10 = OUT) t",
+  "(SELECT id * 10 + OUT AS id, k FROM e) t",
+  "(SELECT id, k FROM e WHERE EXISTS (SELECT 1 FROM q WHERE q.id * 10 = OUT)) t",
+] as const;
+const INNER_CONDITIONS = [
+  "EXISTS (SELECT t.k)",
+  "EXISTS (SELECT t.k FROM q)",
+  "EXISTS (SELECT 1 FROM q WHERE t.k = 1)",
+  "NOT EXISTS (SELECT 1 FROM q WHERE t.k = 1)",
+  "EXISTS (SELECT 1 FROM q WHERE t.k > q.k)",
+  "EXISTS (SELECT 1 FROM q WHERE q.k = t.k)",
+  "t.k = (SELECT max(q.k) FROM q WHERE q.k <= t.k)",
+  "t.k IN (SELECT q.k FROM q WHERE q.id >= t.k)",
+  "t.k > ANY (SELECT q.k FROM q WHERE q.id < t.k)",
+] as const;
+const READERS: ReadonlyArray<(from: string, condition: string) => string> = [
+  (from, condition) =>
+    `SELECT w.id FROM p w WHERE EXISTS (SELECT 1 FROM ${from} WHERE ${condition})`,
+  (from, condition) =>
+    `SELECT w.id FROM p w WHERE NOT EXISTS (SELECT 1 FROM ${from} WHERE ${condition})`,
+  (from, condition) =>
+    `SELECT w.id, (SELECT count(*)::int FROM ${from} WHERE ${condition}) AS n FROM p w`,
+  (from, condition) =>
+    `SELECT w.id FROM p w WHERE w.k IN (SELECT t.k FROM ${from} WHERE ${condition})`,
+];
+
+async function compare(statements: readonly string[]): Promise<void> {
+  const wrong: string[] = [];
+  let compared = 0;
+  for (const sql of statements) {
+    const expected = await attempt(
+      async () => (await pg.query<unknown[]>(sql, [], { rowMode: "array" })).rows,
+    );
+    const actual = await attempt(async () => {
+      const result = await core.execute(sql);
+      if (!("batches" in result)) throw new Error("no rows");
+      return oracleRows(result).map((row) => Object.values(row));
+    });
+    compared += "rows" in expected ? 1 : 0;
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+      wrong.push(`${sql}: ${JSON.stringify(actual)} not ${JSON.stringify(expected)}`);
+  }
+  expect(wrong).toEqual([]);
+  expect(compared).toBe(statements.length);
+}
+
+it.each(JOINS.map((join) => [join("s", "…"), join] as const))(
+  "%s",
+  async (_, join) => {
+    await compare(
+      SOURCES.flatMap((source) => CONDITIONS.map((condition) => join(source, condition))),
+    );
+  },
+  60_000,
+);
+
+it.each(READERS.map((read) => [read("…", "…"), read] as const))(
+  "%s",
+  async (_, read) => {
+    await compare(
+      ["a", "w.a"].flatMap((name) =>
+        READING_SOURCES.flatMap((from) =>
+          INNER_CONDITIONS.map((condition) => read(from.replace("OUT", name), condition)),
+        ),
+      ),
+    );
+  },
+  60_000,
+);
