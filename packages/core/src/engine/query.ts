@@ -11672,7 +11672,7 @@ class Parser {
       // A bare VALUES list desugars into a UNION ALL of one-row selects; a trailing ORDER BY
       // or LIMIT applies to that compound, with ordinals resolving against the row shape.
       const tail = this.#compoundTail();
-      if (tail.orderBy.length > 0 || tail.limit !== undefined || tail.offset !== undefined) {
+      if (tail.orderBy.length > 0 || blockHasRowWindow(tail)) {
         const union = plan.base.union;
         plan =
           union === undefined
@@ -11728,7 +11728,7 @@ class Parser {
     for (const member of members) {
       if (
         !member.parenthesized &&
-        (member.block.orderBy.length > 0 || member.block.limit !== undefined)
+        (member.block.orderBy.length > 0 || blockHasRowWindow(member.block))
       ) {
         throw new TypeError("ORDER BY or LIMIT in a UNION member requires parentheses");
       }
@@ -20854,7 +20854,7 @@ function assembleOrderByExpressionBlock(
  * "does this block page its rows" guard goes through here: reading only the literal fields lets
  * `LIMIT ?`, `OFFSET ?`, and a bare `OFFSET n` slip past and the predicate run before the window.
  */
-export function blockHasRowWindow(block: CompiledQuery): boolean {
+export function blockHasRowWindow(block: Omit<SelectTail, "orderBy">): boolean {
   return (
     block.limit !== undefined ||
     block.offset !== undefined ||
