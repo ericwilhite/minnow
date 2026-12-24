@@ -3,7 +3,7 @@
  * index, then replayed by an open; and a transaction larger than the cap into a table emptied
  * after its index was made: the product's own bounds, nothing mocked.
  *
- * Law: as index-root-generated.test.ts. A commit is there whole after a reopen or a power loss,
+ * Law: as index-root-generated.test-support.ts. A commit is there whole after a reopen or a power loss,
  * and the database keeps taking writes and `compact()` whatever its last change was. A large
  * transaction stages its rows within the memory limit (write/engine.ts `#publishStaging`).
  */

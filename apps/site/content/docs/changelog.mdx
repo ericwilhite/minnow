@@ -358,6 +358,14 @@ for the semver and stored-format compatibility policy.
   could fail with `53200`, on every try, when it wrote to a table that was emptied with `TRUNCATE`
   after an index was created on it, while the last changes to another table's new index were not
   saved yet. It now commits.
+- **Rows changed before an index in one transaction (`@minnowdb/core`).** When one transaction
+  created a table (or emptied it with `TRUNCATE`), added rows, deleted or updated some of them, and
+  then created an index, opening the database again could bring the old rows back into that index. A
+  query that used the index returned a deleted row, an `UPDATE` that used it could restore the row,
+  and a unique index could refuse a value that was free. If a deleted value was too long to index,
+  the database did not open at all. The app only had to close or stop before the new table was
+  saved. The index is now built correctly on open. An index that an earlier development build already
+  saved this way fails `checkIntegrity()`; `db.reindex()` repairs it.
 - **Several large indexes on one table (`@minnowdb/core`).** When one transaction created two or more
   indexes too large for memory and the app stopped twice before they were saved, one of them could
   come back empty, so queries that used it missed rows. All of them now come back complete.

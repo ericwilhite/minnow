@@ -69,6 +69,9 @@
  *   checkpoint covers therefore holds `globalLsn` below it (a build on a table with no
  *   unpublished data has no entries, and the next root settles it). A later DROP only removes
  *   that obligation once `globalLsn` covers the DROP: an earlier catalog still needs the build.
+ *   A build on a table its own transaction made or truncated need not hold it: that table's
+ *   checkpoint is below the whole transaction, so replay has every row and builds the index at
+ *   its createIndex, whatever the catalog already has (replay.ts "Rules").
  * - **Exactly once** (ledger.ts): `clients` holds the committed outcomes as of `globalLsn`.
  */
 import { DURABLE_CODECS, DURABLE_FORMATS } from "../durable-format.js";
