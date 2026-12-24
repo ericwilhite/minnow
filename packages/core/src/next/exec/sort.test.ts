@@ -722,4 +722,80 @@ describe("sort: ownership across statements and errors", () => {
       expect(actual.sort()).toEqual(expected.sort());
     }
   });
+
+  it("sets spilled top-N threshold at the k-th row, not k-1 (kills D5 keep-2 mutant)", async () => {
+    // Batch 1 has 4 small keys (1..4) and the rest >= 1000, so the 5th-best key is 1000 while the
+    // 4th-best is 4. Reclaiming spills run 1 and captures the threshold at `ids[keep - 1]` (1000).
+    // Batch 2 delivers key 500 (strictly between 4 and 1000): mutating `keep - 1` to `keep - 2`
+    // tightens the threshold to 4, falsely rejects 500, and outputs 1000 instead of 500.
+    const runCase = async <T extends number | string>(
+      types: readonly PhysicalType[],
+      keys: readonly SortColumn[],
+      batch1: readonly Row[],
+      batch2: readonly Row[],
+      expectedKeys: readonly T[],
+    ) => {
+      const minimum = sortMinimumBytes(types);
+      const governor = new Governor(minimum + (8 << 20));
+      const spill = new MemorySpillService();
+      const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
+      const sink = new CollectSink();
+      const op = new SortOperator(
+        { types, keys, limit: 5, offset: 0, withTies: false },
+        { grant, spill, queryId: 11 },
+        sink,
+      );
+      for (const batch of batchesOf(types, batch1, { batchRows: 512 })) {
+        if (op.push(batch) === "blocked") await op.ready();
+      }
+      // Force `#spillRun()` before batch 2 arrives so the spilled threshold gate governs batch 2.
+      const peer = await governor.admit({ label: "peer", minimumBytes: 1 << 20, spillable: true });
+      try {
+        if (peer.reclaimRoom === undefined) throw new TypeError("spillable grant can reclaim");
+        await peer.reclaimRoom(governor.capBytes - governor.usedBytes + (1 << 20));
+      } finally {
+        peer.close();
+      }
+      expect(op.profile.runs).toBeGreaterThanOrEqual(1);
+      for (const batch of batchesOf(types, batch2, { batchRows: 512 })) {
+        if (op.push(batch) === "blocked") await op.ready();
+      }
+      await op.finish();
+      await op.closed;
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+      expect(sink.rows.map((r) => r[0])).toEqual(expectedKeys);
+    };
+
+    const pad = "w".repeat(180);
+    await runCase<number>(
+      [INT, TEXT],
+      [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      [
+        [1, pad],
+        [2, pad],
+        [3, pad],
+        [4, pad],
+        ...Array.from({ length: 50 }, (_, i): Row => [1000 + i, `${pad}${String(i)}`]),
+      ],
+      [[500, `${pad}target`], [2000, `${pad}tail`]],
+      [1, 2, 3, 4, 500],
+    );
+
+    const longPrefix = "k".repeat(24);
+    const fmt = (n: number) => `${longPrefix}${String(n).padStart(6, "0")}`;
+    await runCase<string>(
+      [TEXT, TEXT],
+      [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      [
+        [fmt(1), pad],
+        [fmt(2), pad],
+        [fmt(3), pad],
+        [fmt(4), pad],
+        ...Array.from({ length: 50 }, (_, i): Row => [fmt(1000 + i), `${pad}${String(i)}`]),
+      ],
+      [[fmt(500), `${pad}target`], [fmt(2000), `${pad}tail`]],
+      [fmt(1), fmt(2), fmt(3), fmt(4), fmt(500)],
+    );
+  });
 });
