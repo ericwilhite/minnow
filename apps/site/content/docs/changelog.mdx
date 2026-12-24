@@ -209,11 +209,14 @@ for the semver and stored-format compatibility policy.
   and per-row tier-upgrade reserves (including 128-bit `NUMERIC` and wide-column joins), chunk
   single-key partitions directly, route unmatchable `NULL` build rows out of hash partitions, and
   build on the smaller side after partitioning, avoiding multi-second stalls and retry livelocks
-  under mixed read/write load. Spilled sorts omit duplicate normalized key bytes on disk, `GROUP BY`
-  coalesces small spilled partitions, bounds dictionary/constant variable-width aggregates per
-  group, and retries refused doubling with exact compacting growth instead of evicting, and unique
-  fixed-width point reads reserve only what a point probe needs so they do not queue behind waiting
-  writers.
+  under mixed read/write load. Spilled sorts now batch rows (including unconstrained `NUMERIC`
+  columns and tight memory caps) instead of writing one run per row, omit duplicate normalized key
+  bytes on disk, keep spill pages bounded on multi-column schemas, merge smallest runs first in
+  balanced widest-fan-in passes, and yield regularly during multi-key radix sorting; `GROUP BY`
+  bounds dictionary/constant variable-width aggregates per group, bulk-copies arenas when mostly
+  live, and retries refused doubling with exact compacting growth instead of evicting; window
+  queries batch consecutive single-row partitions; and unique fixed-width point reads reserve only
+  what a point probe needs so they do not queue behind waiting writers.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
