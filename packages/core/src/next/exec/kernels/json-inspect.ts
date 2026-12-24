@@ -605,9 +605,7 @@ function containsCompiledValue(
     for (const wanted of wantContainers) {
       let found = false;
       for (let i = 0; i < contStarts.length; i++) {
-        if (
-          containsCompiledValue(a, contStarts[i] ?? 0, contEnds[i] ?? 0, wanted, depth + 1)
-        ) {
+        if (containsCompiledValue(a, contStarts[i] ?? 0, contEnds[i] ?? 0, wanted, depth + 1)) {
           found = true;
           break;
         }
@@ -728,9 +726,7 @@ function* containsCompiledJob(
       }
     }
     if (matched < totalScalars) return false;
-    for (let wi = 0; wi < wantContainers.length; wi++) {
-      const wanted = wantContainers[wi];
-      if (wanted === undefined) continue;
+    for (const wanted of wantContainers) {
       let found = false;
       for (let i = 0; i < contStarts.length; i++) {
         if (containsCompiledValue(a, contStarts[i] ?? 0, contEnds[i] ?? 0, wanted, 1)) {
@@ -898,7 +894,16 @@ function containsValueRangeSync(
           }
         }
         const akEnd = ap;
-        const cmp = compareCanonicalKey(a, akStart, akEnd, aHasEscape, b, bkStart, bkEnd, bHasEscape);
+        const cmp = compareCanonicalKey(
+          a,
+          akStart,
+          akEnd,
+          aHasEscape,
+          b,
+          bkStart,
+          bkEnd,
+          bHasEscape,
+        );
         if (cmp > 0) return false;
         if (a[akEnd] === COLON && a[akEnd + 1] === 32) {
           ai = akEnd + 2;
@@ -919,7 +924,8 @@ function containsValueRangeSync(
           if (a[ai] === COMMA) ai++;
         }
         if (cmp === 0) {
-          if (!containsValueRangeSync(a, avStart, avEnd, b, bvStart, bvEnd, depth + 1)) return false;
+          if (!containsValueRangeSync(a, avStart, avEnd, b, bvStart, bvEnd, depth + 1))
+            return false;
           matched = true;
           break;
         }
@@ -942,8 +948,7 @@ function containsValueRangeSync(
     const aContStarts: number[] = [];
     const aContEnds: number[] = [];
     splitArrayElementsSync(a, aStart, aEnd, aScalarStarts, aScalarEnds, aContStarts, aContEnds);
-    const scalarSet =
-      aScalarStarts.length > 0 ? new ScalarSpanSet(a, aScalarStarts.length) : null;
+    const scalarSet = aScalarStarts.length > 0 ? new ScalarSpanSet(a, aScalarStarts.length) : null;
     if (scalarSet !== null) {
       for (let i = 0; i < aScalarStarts.length; i++)
         scalarSet.add(aScalarStarts[i] ?? 0, aScalarEnds[i] ?? 0);
@@ -1106,7 +1111,16 @@ function* containsValueRangeJob(
           }
         }
         const akEnd = ap;
-        const cmp = compareCanonicalKey(a, akStart, akEnd, aHasEscape, b, bkStart, bkEnd, bHasEscape);
+        const cmp = compareCanonicalKey(
+          a,
+          akStart,
+          akEnd,
+          aHasEscape,
+          b,
+          bkStart,
+          bkEnd,
+          bHasEscape,
+        );
         if (cmp > 0) return false;
         if (a[akEnd] === COLON && a[akEnd + 1] === 32) {
           ai = akEnd + 2;
@@ -1424,15 +1438,7 @@ class JsonInspect implements Compiled, SlicedEvalNode {
         const aEnd = aOffsets[aSlot + 1] ?? 0;
         const bStart = bOffsets[bSlot] ?? 0;
         const bEnd = bOffsets[bSlot + 1] ?? 0;
-        values[row] = +(yield* containsRangeJob(
-          aBytes,
-          aStart,
-          aEnd,
-          bBytes,
-          bStart,
-          bEnd,
-          slice,
-        ));
+        values[row] = +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
         validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
         workBytes += aEnd - aStart + (bEnd - bStart);
         if (

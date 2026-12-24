@@ -2002,16 +2002,17 @@ export async function runIndexAccess(
     const fbIndex = runtime.view.index(rel.tableId, fb.indexId);
     const lower = fb.lower === null ? null : await encode(fb.lower.keys, firstKey);
     const upper = fb.upper === null ? null : await encode(fb.upper.keys, secondKey);
-    if ((fb.lower !== null && lower === null) || (fb.upper !== null && upper === null))
-      return true;
+    if ((fb.lower !== null && lower === null) || (fb.upper !== null && upper === null)) return true;
     const range: KeyRange = {
-      lower: lower === null ? null : { kind: fb.lower?.inclusive ? "atLeast" : "after", key: lower },
-      upper: upper === null ? null : { kind: fb.upper?.inclusive ? "through" : "before", key: upper },
+      lower:
+        lower === null ? null : { kind: fb.lower?.inclusive ? "atLeast" : "after", key: lower },
+      upper:
+        upper === null ? null : { kind: fb.upper?.inclusive ? "through" : "before", key: upper },
     };
     const fbPlan = fbIndex.planRange?.(range, "asc");
     if (fbPlan === undefined) return false;
     const cap = Math.min(locators.length, Math.max(1, limitRows));
-    let cursor: IndexCursor | null = null;
+    let cursor: IndexCursor;
     try {
       cursor = fbPlan.open({ budget: keyGrant, signal: runtime.signal });
     } catch (error) {

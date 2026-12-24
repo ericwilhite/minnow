@@ -294,9 +294,7 @@ class PageWalk {
       if (found === 0 && this.#spent >= zeroBudget) return null;
       if (this.#spent + this.#expected(missing) > this.budget * scanShare(share)) return null;
       rows =
-        found === 0
-          ? ZERO_MATCH_STEP_ROWS
-          : Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
+        found === 0 ? ZERO_MATCH_STEP_ROWS : Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
     }
   }
 

@@ -607,13 +607,19 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
           fail(where, `arrayKeys at ${String(position)} of another type`);
       }
       if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) {
-        if (rel.nullArrayReadsAll !== true)
-          fail(where, "fallbackRange without nullArrayReadsAll");
-        const fbIndex = table.indexes.find((candidate) => candidate.id === rel.fallbackRange?.indexId);
+        if (rel.nullArrayReadsAll !== true) fail(where, "fallbackRange without nullArrayReadsAll");
+        const fbIndex = table.indexes.find(
+          (candidate) => candidate.id === rel.fallbackRange?.indexId,
+        );
         if (fbIndex === undefined) fail(where, "unknown fallbackRange index");
-        for (const tuple of [rel.fallbackRange.lower?.keys ?? [], rel.fallbackRange.upper?.keys ?? []])
+        for (const tuple of [
+          rel.fallbackRange.lower?.keys ?? [],
+          rel.fallbackRange.upper?.keys ?? [],
+        ])
           for (const [position, key] of tuple.entries()) {
-            const col = table.columns.find((candidate) => candidate.id === fbIndex.columnIds[position]);
+            const col = table.columns.find(
+              (candidate) => candidate.id === fbIndex.columnIds[position],
+            );
             if (col === undefined || !sameBase(key.type, col.type))
               fail(where, `fallbackRange key ${String(position)} of another type`);
           }

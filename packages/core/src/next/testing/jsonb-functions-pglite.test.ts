@@ -356,14 +356,12 @@ it("matches PostgreSQL on large array @> (duplicates, numeric equality, nesting,
     expect(
       await pair.compare(`SELECT id, a @> '10.000'::jsonb AS v FROM arr_j ORDER BY id`),
     ).toBeNull();
-    expect(
-      await pair.compare(`SELECT id FROM arr_j WHERE a @> b ORDER BY id`),
-    ).toBeNull();
+    expect(await pair.compare(`SELECT id FROM arr_j WHERE a @> b ORDER BY id`)).toBeNull();
     // Deeply nested self-containment past MAX_COMPARE_DEPTH still raises 54001.
     const tooDeep = `${"[".repeat(2005)}1${"]".repeat(2005)}`;
-    expect((await pair.engine(`SELECT '${tooDeep}'::jsonb @> '${tooDeep}'::jsonb AS v`)).error).toBe(
-      "54001",
-    );
+    expect(
+      (await pair.engine(`SELECT '${tooDeep}'::jsonb @> '${tooDeep}'::jsonb AS v`)).error,
+    ).toBe("54001");
   } finally {
     await pair.run("DROP TABLE IF EXISTS arr_j");
   }
@@ -375,7 +373,8 @@ it("yields cooperatively on 61 KB JSON docs and 200x1000-element array @>, and h
     await local.execute("CREATE TABLE wide_j (id INT PRIMARY KEY, raw TEXT, j JSONB, j2 JSONB)");
     const fields = Array.from(
       { length: 300 },
-      (_, i) => `"k${String(i).padStart(3, "0")}":"${"v".repeat(195)}${String(i).padStart(3, "0")}"`,
+      (_, i) =>
+        `"k${String(i).padStart(3, "0")}":"${"v".repeat(195)}${String(i).padStart(3, "0")}"`,
     ).join(",");
     const doc = `{${fields}}`;
     const doc2 = `{${fields.replace('"k299":"', '"k299":"x')}}`;

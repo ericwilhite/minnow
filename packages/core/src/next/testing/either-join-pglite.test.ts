@@ -506,9 +506,7 @@ it("preserves oldestFirst UPDATE order when an either-or arm hits its per-call s
   await core.execute("CREATE TABLE bt (id INT PRIMARY KEY, k INT, a INT, b INT, tag INT)");
   await core.execute("CREATE TABLE bs (id INT PRIMARY KEY, k INT, a INT, b INT, tag INT)");
   // 50 target rows on key k=2 matching arm 0 (a=1) at build row 66,001 and arm 1 (b=99) at 69,000.
-  await core.execute(
-    "INSERT INTO bt SELECT g, 2, 1, 99, 0 FROM generate_series(1, 50) AS x(g)",
-  );
+  await core.execute("INSERT INTO bt SELECT g, 2, 1, 99, 0 FROM generate_series(1, 50) AS x(g)");
   // 66,000 rows in arm 0's bucket for a=1 with wrong key k=1 force #offerOrdered to stop mid-bucket
   // at CSR_SCAN_BUDGET (65,536) before reaching row 66,001; arm 1's row 69,000 must not overtake it.
   await core.execute(

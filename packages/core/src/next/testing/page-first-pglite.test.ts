@@ -894,7 +894,8 @@ describe("the work of a page", () => {
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
       const planSkew = scanOps(skewRareSql);
       const lookupSkew = planSkew.find(
-        (r) => r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+        (r) =>
+          r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
       );
       expect(lookupSkew, "expected keyLookup with fallbackRange").toBeDefined();
       await same(skewRareSql);

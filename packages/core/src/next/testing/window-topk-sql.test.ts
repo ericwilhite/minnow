@@ -276,19 +276,15 @@ it("uses GroupedRows partition slicing and batched GroupTopK emission past TOP_K
       await pg.exec(sql);
       await core.execute(sql);
     };
-    await both(
-      "CREATE TABLE wlarge (id INT PRIMARY KEY, p INT, k INT, j JSONB, v INT NOT NULL)",
-    );
+    await both("CREATE TABLE wlarge (id INT PRIMARY KEY, p INT, k INT, j JSONB, v INT NOT NULL)");
     // 400 rows across 4 partitions (including NULL partition) with heavy ties on k and j.
     await both(
       "INSERT INTO wlarge SELECT id, CASE WHEN id % 4 = 0 THEN NULL ELSE id % 4 END, CASE WHEN id % 19 = 0 THEN NULL ELSE (id % 35) END, CASE WHEN id % 17 = 0 THEN NULL ELSE ('{\"n\":' || (id % 25) || '}')::jsonb END, (id * 13) % 97 FROM generate_series(1, 400) AS s(id)",
     );
-    const same = async (
-      sql: string,
-      params: readonly number[] = [],
-      governor?: Governor,
-    ) => {
-      const expected = (await pg.query(sql, [...params])).rows.map((r) => Object.values(r));
+    const same = async (sql: string, params: readonly number[] = [], governor?: Governor) => {
+      const expected = (await pg.query<Record<string, unknown>>(sql, [...params])).rows.map((r) =>
+        Object.values(r),
+      );
       const actual = await core.execute(sql, params, undefined, governor);
       if (!("batches" in actual)) throw new Error("Expected rows");
       expect(canon(oracleRows(actual).map((r) => Object.values(r))), sql).toEqual(canon(expected));

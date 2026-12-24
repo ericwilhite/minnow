@@ -1600,17 +1600,14 @@ class Evaluator implements Operator {
     this.profile.rowsIn += rows.rows;
     this.profile.groupedRows += rows.rows;
     const soleCall = this.spec.functions.length === 1 ? this.spec.functions[0] : undefined;
-    const isSoleRanking =
+    if (
       soleCall?.frame === null &&
-      (soleCall.fn === "row_number" || soleCall.fn === "rank" || soleCall.fn === "dense_rank");
-    const topK =
-      isSoleRanking &&
-      this.spec.topK !== undefined &&
-      Number.isSafeInteger(this.spec.topK) &&
-      this.spec.topK > 0
-        ? this.spec.topK
-        : null;
-    if (isSoleRanking && soleCall !== undefined) {
+      (soleCall.fn === "row_number" || soleCall.fn === "rank" || soleCall.fn === "dense_rank")
+    ) {
+      const topK =
+        this.spec.topK !== undefined && Number.isSafeInteger(this.spec.topK) && this.spec.topK > 0
+          ? this.spec.topK
+          : null;
       yield* this.#emitGroupedRanking(rows, order, soleCall, topK);
       return true;
     }

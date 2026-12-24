@@ -251,10 +251,10 @@ for (const seed of seedsFor("bounded-decimal-concat", [47075, 47076]))
       await same(
         "SELECT id, d || 'x' a FROM q1 WHERE d || 'x' LIKE '%x' ORDER BY d || 'x' DESC, id",
       );
-      await same(
-        "SELECT d || 'x' k, count(*) n FROM q1 GROUP BY d || 'x' ORDER BY k NULLS LAST",
+      await same("SELECT d || 'x' k, count(*) n FROM q1 GROUP BY d || 'x' ORDER BY k NULLS LAST");
+      await both(
+        "UPDATE q1 SET s = COALESCE(h || '!', 'none') WHERE (d || 'x') IS NOT NULL OR id = 5",
       );
-      await both("UPDATE q1 SET s = COALESCE(h || '!', 'none') WHERE (d || 'x') IS NOT NULL OR id = 5");
       await same("SELECT id, s, g FROM q1 ORDER BY id");
 
       // Generated precision/scale up to 38 around 2^53, negatives, zeros, and nulls.
@@ -307,10 +307,32 @@ for (const seed of seedsFor("bounded-decimal-concat", [47075, 47076]))
           seed,
           numRuns: 24,
           examples: [
-            [[18, 2], [[false, "150"], [false, "999999999999999999"], [true, "9007199254740993"], null]],
-            [[20, 16], [[false, "1"], [true, "99999999999999999999"]]],
-            [[38, 38], [[false, "99999999999999999999999999999999999999"], [true, "1"], [false, "0"]]],
-            [[38, 0], [[false, "99999999999999999999999999999999999999"], [true, "9007199254740992"]]],
+            [
+              [18, 2],
+              [[false, "150"], [false, "999999999999999999"], [true, "9007199254740993"], null],
+            ],
+            [
+              [20, 16],
+              [
+                [false, "1"],
+                [true, "99999999999999999999"],
+              ],
+            ],
+            [
+              [38, 38],
+              [
+                [false, "99999999999999999999999999999999999999"],
+                [true, "1"],
+                [false, "0"],
+              ],
+            ],
+            [
+              [38, 0],
+              [
+                [false, "99999999999999999999999999999999999999"],
+                [true, "9007199254740992"],
+              ],
+            ],
           ],
           endOnFailure: true,
         },

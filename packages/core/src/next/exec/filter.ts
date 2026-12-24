@@ -38,11 +38,7 @@ import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Operator, PushResult, Transfer } from "./pipeline.js";
-import {
-  isRowSuspension,
-  rowExpressionHostOf,
-  type RowExpressionHost,
-} from "./row-expr-host.js";
+import { isRowSuspension, rowExpressionHostOf, type RowExpressionHost } from "./row-expr-host.js";
 
 /** The conjuncts of `predicate` (nested ANDs flattened), in order. */
 export function conjuncts(predicate: ScalarExpr): ScalarExpr[] {
