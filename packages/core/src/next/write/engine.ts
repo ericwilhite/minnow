@@ -11829,6 +11829,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           if (!done) this.#unmergeable.add(need(job.inputs[0]));
           this.#notifyMergeStep();
         }
+      } catch (error) {
+        if (!this.closed) this.#failure ??= typedFailure(error);
       } finally {
         this.#mergeLoop = false;
         this.#notifyMergeStep();

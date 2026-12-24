@@ -390,6 +390,76 @@ describe("refusal recovery and loop wakeup", () => {
     }
   }, 30_000);
 
+  it("clears #mergeLoop and wakes begin() waiters if #reclaimable() throws at the start of #runMerges", async () => {
+    reach.beginHistory();
+    // Build 2 L0 runs below fanIn=3 (no auto merge yet), settle #reclaimWake to false, then
+    // trigger #runMerges() via runMaintenance() with queueMicrotask throwing on #reclaimable().
+    // Moving #reclaimable() outside try in #runMerges skips finally (leaving #mergeLoop === true)
+    // and skips catch (leaving failure === null), so a subsequent stalled begin() hangs in
+    // #waitMergeStep() instead of waking and rejecting immediately.
+    const harness = new Harness("relaxed", "memory", 8, undefined, {
+      merges: { mode: "auto", fanIn: 4, stallRuns: 4, sliceEntries: 1 },
+    });
+    const origQueueMicrotask = globalThis.queueMicrotask;
+    let inject = false;
+    let injected = false;
+    try {
+      const path = await harness.open();
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false)]),
+            })
+          ).id ?? 0;
+      });
+      // 17 rows -> 2 frozen 8-row memtables -> 2 L0 runs (below fanIn=3, so no auto merge yet).
+      await autocommit(path, (s) =>
+        s
+          .table(t)
+          .insert(batch(ints([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])), null),
+      );
+      await path.flush();
+      for (let k = 0; k < 30 && path.stats().levelZeroRuns < 2; k++)
+        await new Promise((r) => setTimeout(r, 10));
+      expect(path.stats().levelZeroRuns).toBeGreaterThanOrEqual(2);
+      expect(path.stats().levelZeroRuns).toBeLessThan(4);
+      // Let any pending #reclaimable microtask settle so #reclaimWake === false.
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Arm queueMicrotask to throw once on the very next call (#runMerges -> #reclaimable).
+      globalThis.queueMicrotask = (cb: VoidFunction) => {
+        if (inject && !injected) {
+          injected = true;
+          throw new Error("injected #reclaimable failure in #runMerges");
+        }
+        origQueueMicrotask(cb);
+      };
+      inject = true;
+
+      await withTimeout(path.runMaintenance(), 2_000, "runMaintenance after #reclaimable throw");
+      inject = false;
+      globalThis.queueMicrotask = origQueueMicrotask;
+      expect(injected).toBe(true);
+      expect(path.failure?.message).toMatch(/injected #reclaimable failure in #runMerges/);
+
+      // With #reclaimable() inside try/catch/finally, #mergeLoop is cleared and failure is
+      // recorded, so begin() rejects immediately rather than continuing with a stuck #mergeLoop.
+      await withTimeout(
+        expect(path.begin()).rejects.toThrow(/injected #reclaimable failure in #runMerges/),
+        2_000,
+        "begin() wakeup after #runMerges #reclaimable throw",
+      );
+      reach.reach("merge loop error in reclaimable cleared mergeLoop and woke waiter");
+    } finally {
+      inject = false;
+      globalThis.queueMicrotask = origQueueMicrotask;
+      await harness.close();
+    }
+  }, 30_000);
+
   it("freezes oversized live memtables and reclaims row credit so wide 30k inserts avoid expression fallback at 22 MiB", async () => {
     reach.beginHistory();
     const prevStall = Governor.stallAfterMs;

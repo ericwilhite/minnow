@@ -17658,6 +17658,7 @@ export const REFUSAL_RECOVERY_REACH = [
   "idle reclaim dropped empty live memtable",
   "failed commit relief released writer turn",
   "flush loop error exit woke begin waiter",
+  "merge loop error in reclaimable cleared mergeLoop and woke waiter",
   "oversized live memtable froze and avoided expression fallback",
 ] as const;
 
