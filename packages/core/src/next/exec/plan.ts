@@ -256,7 +256,13 @@ import { rowsBudget, runSharedPlan } from "./shared-rows.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
-import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
+import {
+  REQUIRED_STEP_LOAN_BYTES,
+  runInitPlan,
+  type QueryRuntime,
+  type Program,
+  type OperatorIdentity,
+} from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
@@ -326,8 +332,11 @@ function throwExpressionAdmissionError(
       ? (grant.progress?.capacity ?? 0)
       : 0;
   // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
-  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress.
-  const effectiveProgress = borrowBytes <= maxProgress ? maxProgress : 0;
+  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress, or a small loan
+  // from the reserve (`borrowForRequiredStep`).
+  const lent = allowProgress && grant instanceof ReservedGrant ? REQUIRED_STEP_LOAN_BYTES : 0;
+  const effectiveProgress =
+    borrowBytes <= maxProgress ? maxProgress : borrowBytes <= lent ? lent : 0;
   const grantCap = Math.min(
     Math.max(0, runtime.governor.capBytes - permanent),
     ordinaryUsable + effectiveProgress,
@@ -644,9 +653,9 @@ class BoundedGrant implements Grant {
     if (this.#target.makeRoom === undefined) return Promise.resolve(false);
     return this.#target.makeRoom(bytes, signal);
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
     if (this.#target.reclaimRoom === undefined) return Promise.resolve(false);
-    return this.#target.reclaimRoom(bytes, signal);
+    return this.#target.reclaimRoom(bytes, signal, required);
   }
   release(bytes: number): void {
     this.#target.release(bytes);
@@ -3170,6 +3179,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
@@ -3545,6 +3556,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
@@ -4785,6 +4798,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await active.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(active, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throw new MemoryAdmissionError(
                       "join key expression",
                       totalNeed,

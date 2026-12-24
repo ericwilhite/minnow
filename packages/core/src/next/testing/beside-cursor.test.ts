@@ -4,6 +4,7 @@
  * Law (docs/engine/memory.mdx: an open `cursor()` keeps its working memory while it waits, a
  * statement that does not fit beside it is refused at once with 53200, and the cursor keeps
  * working):
+ * - a statement that waits for memory takes none from the cursor: it still makes its next frames;
  * - every statement ends, with its rows or with 53200, and never with an internal error;
  * - the cursor then delivers its snapshot, whole;
  * - a refused statement changed nothing, and succeeds once the cursor has finished.
@@ -26,6 +27,10 @@ const SHAPES = {
   window: "SELECT id,w,row_number() OVER (ORDER BY w,id) n FROM t",
   partition: "SELECT id,count(*) OVER (PARTITION BY w) n FROM t",
   join: "SELECT a.id,b.w FROM t a JOIN t b ON a.w=b.w",
+  // Its projection needs more memory for a row while it runs.
+  expression: "SELECT id,md5(w) h FROM t WHERE w>''",
+  // The same for rows of more than the reserve lends one step.
+  wide: "SELECT id,upper(w) h FROM t WHERE w>''",
 } as const;
 const WRITES = [
   "UPDATE u SET w='b' WHERE id=7",
@@ -36,6 +41,7 @@ const READS = [
   "SELECT count(*)::int n FROM (SELECT DISTINCT w FROM u) q",
   "SELECT w FROM u GROUP BY w ORDER BY w",
 ];
+const WIDE_READ = "SELECT DISTINCT w FROM t";
 type Shape = keyof typeof SHAPES;
 const shapes = Object.keys(SHAPES) as Shape[];
 
@@ -44,6 +50,7 @@ const reach = createReach("beside a cursor", [
   "rows past half of the memory",
   "a read beside the cursor",
   "a write beside the cursor",
+  "a read of the cursor's table while its next frames are made",
   "a refused write",
 ]);
 afterAll(() => reach.assertReached());
@@ -71,7 +78,7 @@ it.each(seedsFor("next-beside-cursor", [0xbc1, 0xbc2]))(
             cap: fc.constantFrom(32, 48, 64),
             // The table's bytes against the cap: resident, near the bound, spilled.
             share: fc.integer({ min: 10, max: 60 }),
-            width: fc.constantFrom(120, 330, 1000),
+            width: fc.constantFrom(...(shape === "wide" ? [100_000, 150_000] : [120, 330, 1000])),
           }),
           async ({ cap, share, width }) => {
             reach.beginHistory();
@@ -97,6 +104,9 @@ it.each(seedsFor("next-beside-cursor", [0xbc1, 0xbc2]))(
                 seen += frame.rows().length;
                 if (paused) continue;
                 paused = true;
+                // Asked for at once, while the cursor still makes the frames it keeps ready.
+                expect(["ok", "53200"]).toContain(await outcome(db.query(WIDE_READ)));
+                reach.reach("a read of the cursor's table while its next frames are made");
                 for (const sql of WRITES) {
                   const end = await outcome(db.execute(sql));
                   expect(["ok", "53200"], sql).toContain(end);
@@ -125,7 +135,16 @@ it.each(seedsFor("next-beside-cursor", [0xbc1, 0xbc2]))(
             }
           },
         ),
-        { seed: seed * 16 + index, numRuns: 3, endOnFailure: true },
+        {
+          seed: seed * 16 + index,
+          numRuns: 3,
+          endOnFailure: true,
+          // The read waits for memory here while the cursor makes its frames, or holds all of it.
+          examples:
+            shape === "expression"
+              ? [[{ cap: 64, share: 58, width: 120 }], [{ cap: 64, share: 55, width: 330 }]]
+              : [],
+        },
       );
   },
 );

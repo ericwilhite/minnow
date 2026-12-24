@@ -1142,7 +1142,7 @@ export class BatchInputSource implements BatchSource {
     return this.#nextBatch(slice);
   }
 
-  async #tryCharge(bytes: number): Promise<boolean> {
+  async #tryCharge(bytes: number, required = false): Promise<boolean> {
     if (bytes <= 0) return true;
     this.#signal.throwIfAborted();
     const free = allocatableFree(this.#grant);
@@ -1156,7 +1156,7 @@ export class BatchInputSource implements BatchSource {
       return true;
     }
     if (this.#grant.reclaimRoom !== undefined) {
-      const ok = await this.#grant.reclaimRoom(bytes, this.#signal);
+      const ok = await this.#grant.reclaimRoom(bytes, this.#signal, required);
       this.#signal.throwIfAborted();
       if (ok && allocatableFree(this.#grant) >= bytes && this.#grant.allocate(bytes)) {
         this.#heldBytes += bytes;
@@ -1182,7 +1182,7 @@ export class BatchInputSource implements BatchSource {
   }
 
   async #requireCharge(bytes: number): Promise<void> {
-    if (await this.#tryCharge(bytes)) return;
+    if (await this.#tryCharge(bytes, true)) return;
     this.#throwAdmissionError(bytes);
   }
 
@@ -1293,7 +1293,7 @@ export class BatchInputSource implements BatchSource {
         estimated += estimateCellBytes(type, col, start, true);
         singleRowPayload += exactCellPayloadBytes(type, col, start);
       }
-      reserved = await this.#tryCharge(estimated);
+      reserved = await this.#tryCharge(estimated, true);
     } else if (count === 1) {
       for (let c = 0; c < width; c++) {
         const type = this.#types[c];
@@ -2149,7 +2149,7 @@ export class BatchInputSource implements BatchSource {
             } catch (error) {
               if (error !== RETRY_JSON_MEMORY) throw error;
               const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
+              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
               if (!ok || allocatableFree(this.#grant) < need) {
                 this.#throwAdmissionError(need);
               }
@@ -2172,7 +2172,7 @@ export class BatchInputSource implements BatchSource {
             } catch (error) {
               if (error !== RETRY_JSON_MEMORY) throw error;
               const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
+              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
               if (!ok || allocatableFree(this.#grant) < need) {
                 this.#throwAdmissionError(need);
               }
@@ -2191,7 +2191,7 @@ export class BatchInputSource implements BatchSource {
             } catch (error) {
               if (error !== RETRY_JSON_MEMORY) throw error;
               const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
+              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
               if (!ok || allocatableFree(this.#grant) < need) {
                 this.#throwAdmissionError(need);
               }

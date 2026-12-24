@@ -333,6 +333,9 @@ for the semver and stored-format compatibility policy.
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
   `SELECT 1/x FROM (SELECT *, count(*) OVER (PARTITION BY p) FROM t) q LIMIT 5` with an `x` of 0
   further on.
+- **Cursors beside other queries (`@minnowdb/core`).** A cursor or query that computes a value, such as
+  `md5(name)`, could fail with `53200` for a few bytes while another query was waiting for memory, even
+  with megabytes free, or was using all of it. It now goes on.
 - **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
   `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
   them a larger buffer, so a join or filter on the value lost rows. They now return every value.

@@ -270,8 +270,12 @@ export interface Grant {
   makeRoom?(bytes: number, signal?: AbortSignal): Promise<boolean>;
   /** Breaker growth at a boundary: await reclaimable holders only; false means spill.
    * Never waits for another execution's pinned/minimum memory, and never allocates.
+   *
+   * `required`: the statement fails without it (one row's expression, one value's bytes), so it
+   * takes room that is free although other requests are queued. Work that can spill or take fewer
+   * rows leaves it out: it stays behind them.
    */
-  reclaimRoom?(bytes: number, signal?: AbortSignal): Promise<boolean>;
+  reclaimRoom?(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean>;
   /**
    * Returns held bytes to the governor: only holdings beyond what is allocated and beyond the
    * outstanding loan. Loan-backed bytes leave only through `repay` (else `LoanBackedReleaseError`,
@@ -1446,9 +1450,9 @@ class GrantImpl implements Grant {
     this.settleGrowth();
     return grew;
   }
-  #grow(bytes: number): boolean {
+  #grow(bytes: number, required = false): boolean {
     if (this.closed || !this.spillable || this.governor.isIdleCredit(this)) return false;
-    return this.governor.grow(this, bytes);
+    return this.governor.grow(this, bytes, required);
   }
 
   makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
@@ -1456,9 +1460,19 @@ class GrantImpl implements Grant {
     return this.governor.makeRoom(this, bytes, signal);
   }
 
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required = false): Promise<boolean> {
     this.governor.assertMutable();
-    return this.governor.reclaimRoom(this, bytes, signal);
+    return this.governor.reclaimRoom(this, bytes, signal, required);
+  }
+
+  /** `reclaimRoom`'s `required` growth. */
+  growRequired(bytes: number): boolean {
+    this.governor.assertMutable();
+    const grew = this.#grow(bytes, true);
+    this.settleGrowth();
+    // A waiter that keeps this grant keeps these bytes too: its bound is judged again.
+    if (grew) this.governor.creditMoved(this);
+    return grew;
   }
 
   get loaned(): number {
@@ -3625,13 +3639,19 @@ export class Governor implements MemoryGovernor {
     return this.#loaned;
   }
 
-  grow(grant: GrantImpl, bytes: number): boolean {
+  /**
+   * Growth that waits for nothing: refused while anything is queued, so growth its owner can do
+   * without never takes the room a waiter is due. `required` growth may (`Grant.reclaimRoom`): a
+   * running statement only holds it until it ends, which is what the waiters wait for.
+   */
+  grow(grant: GrantImpl, bytes: number, required = false): boolean {
     if (
-      this.#loans.length > 0 ||
-      this.#reads.length > 0 ||
-      this.#holders.length > 0 ||
-      this.#session.length > 0 ||
-      this.#admissions.length > 0
+      !required &&
+      (this.#loans.length > 0 ||
+        this.#reads.length > 0 ||
+        this.#holders.length > 0 ||
+        this.#session.length > 0 ||
+        this.#admissions.length > 0)
     )
       return false;
     if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes)))
@@ -3675,7 +3695,12 @@ export class Governor implements MemoryGovernor {
    * reclamation returns to the breaker, which must spill before making another request.
    * Native minima/progress accounts are not spillable and are never waited upon here.
    */
-  async reclaimRoom(grant: GrantImpl, bytes: number, signal?: AbortSignal): Promise<boolean> {
+  async reclaimRoom(
+    grant: GrantImpl,
+    bytes: number,
+    signal?: AbortSignal,
+    required = false,
+  ): Promise<boolean> {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("nonnegative byte count required");
     const check = () => {
@@ -3685,7 +3710,7 @@ export class Governor implements MemoryGovernor {
     const grow = () => {
       check();
       const missing = grant.allocated + bytes - grant.held;
-      return missing <= 0 || grant.tryGrow(missing);
+      return missing <= 0 || (required ? grant.growRequired(missing) : grant.tryGrow(missing));
     };
     if (grow()) return true;
     for (const holder of [...this.#grants]) {
