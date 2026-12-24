@@ -499,6 +499,32 @@ it.each(seedsFor("producer-phase-retirement", [0xb4c7, 0xb4c8]))(
   },
 );
 
+it("reports what stopped a phase, and what its cleanup met only when nothing else did", async () => {
+  // A full disk refuses a statement's spill, and then the cleanup of the same spill: the
+  // statement's error is the refusal, as `SpillQuotaError`'s documentation promises.
+  const h = input(),
+    signal = new AbortController().signal,
+    runtime = new QueryRuntime(h.plan, h.request, h.request.snapshot, signal);
+  const phase = (body: () => Promise<void>) =>
+    runtime
+      .resource(
+        async () => {
+          runtime.dispose(() => Promise.reject(new Error("cleanup")));
+          await body();
+        },
+        () => undefined,
+        true,
+      )
+      ?.then(
+        () => null,
+        (error: unknown) => error,
+      );
+  const refused = new Error("refused");
+  expect(await phase(() => Promise.reject(refused))).toBe(refused);
+  expect(await phase(() => Promise.resolve())).toBeInstanceOf(AggregateError);
+  await runtime.close();
+});
+
 it("retires production native parts and atomically binds the remaining plan on the same pin", async () => {
   const h = input(),
     signal = new AbortController().signal,
