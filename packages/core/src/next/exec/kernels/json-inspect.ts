@@ -267,6 +267,12 @@ function compareCanonicalKey(
   return compareKeys(a, aStart, aEnd, b, bStart, bEnd);
 }
 
+let arrayHashObserver: (() => void) | null = null;
+/** Test seam: invoked once per `ScalarSpanSet` construction (linear array `@>` hash index). */
+export function observeJsonbArrayHashForTest(observer: (() => void) | null): void {
+  arrayHashObserver = observer;
+}
+
 /** Open-chained hash table of normalized JSONB scalar byte slices backed by one `Uint8Array`. */
 class ScalarSpanSet {
   readonly #buckets: Int32Array;
@@ -281,6 +287,7 @@ class ScalarSpanSet {
     readonly bytes: Uint8Array,
     capacity: number,
   ) {
+    arrayHashObserver?.();
     let buckets = 16;
     while (buckets < capacity * 2) buckets <<= 1;
     this.#buckets = new Int32Array(buckets).fill(-1);
@@ -357,15 +364,24 @@ type CompiledPattern =
       readonly bytes: Uint8Array;
       readonly start: number;
       readonly end: number;
+      readonly bytesLen: number;
+      readonly hasArray: false;
     }
-  | { readonly kind: "object"; readonly entries: readonly CompiledEntry[] }
+  | {
+      readonly kind: "object";
+      readonly entries: readonly CompiledEntry[];
+      readonly bytesLen: number;
+      readonly hasArray: boolean;
+    }
   | {
       readonly kind: "array";
       readonly items: readonly CompiledPattern[];
-      /** Deduplicated hash index of scalar elements when `items.length >= ARRAY_HASH_THRESHOLD`. */
+      /** Deduplicated hash index of scalar elements when `scalarCount >= 2`. */
       readonly scalars: CompiledScalarIndex | null;
-      /** Non-scalar items when `scalars !== null`. */
+      /** Non-scalar items when `scalars !== null`, or all items otherwise. */
       readonly containers: readonly CompiledPattern[];
+      readonly bytesLen: number;
+      readonly hasArray: true;
     };
 
 interface CompiledEntry {
@@ -392,12 +408,21 @@ function compilePattern(
     normalizedScalarRange(bytes, start, end, NORM);
     const ns = NORM[0] ?? start;
     const ne = NORM[1] ?? end;
-    return { kind: "scalar", first: bytes[ns] ?? 0, bytes, start: ns, end: ne };
+    return {
+      kind: "scalar",
+      first: bytes[ns] ?? 0,
+      bytes,
+      start: ns,
+      end: ne,
+      bytesLen: end - start,
+      hasArray: false,
+    };
   }
   if (depth >= MAX_COMPILE_DEPTH) return null;
   let at = start + 1;
   if (first === OPEN_OBJECT) {
     const entries: CompiledEntry[] = [];
+    let hasArray = false;
     while (at < end) {
       at = skipSpaceSync(bytes, at, end);
       if (at >= end || bytes[at] === CLOSE_OBJECT) break;
@@ -412,6 +437,7 @@ function compilePattern(
       if (vEnd < 0) throw new TypeError("Malformed stored JSON");
       const value = compilePattern(bytes, vStart, vEnd, depth + 1);
       if (value === null) return null;
+      if (value.hasArray) hasArray = true;
       entries.push({
         bytes,
         keyStart,
@@ -422,7 +448,7 @@ function compilePattern(
       at = skipSpaceSync(bytes, vEnd, end);
       if (bytes[at] === COMMA) at++;
     }
-    return { kind: "object", entries };
+    return { kind: "object", entries, bytesLen: end - start, hasArray };
   }
   const items: CompiledPattern[] = [];
   let scalarCount = 0;
@@ -441,7 +467,9 @@ function compilePattern(
   }
   let scalars: CompiledScalarIndex | null = null;
   let containers: CompiledPattern[] = [];
-  if (items.length >= ARRAY_HASH_THRESHOLD && scalarCount > 0) {
+  // Constant RHS patterns are compiled once per batch, so hashing >= 2 scalars turns
+  // every row into a single O(n) pass over the outer array.
+  if (scalarCount >= 2) {
     const set = new ScalarSpanSet(bytes, scalarCount);
     for (const item of items) {
       if (item.kind === "scalar") set.addUnique(item.start, item.end);
@@ -451,7 +479,7 @@ function compilePattern(
   } else {
     containers = items;
   }
-  return { kind: "array", items, scalars, containers };
+  return { kind: "array", items, scalars, containers, bytesLen: end - start, hasArray: true };
 }
 
 /** Zero-allocation containment check against a precompiled constant RHS (synchronous for small values). */
@@ -646,11 +674,12 @@ function* containsCompiledJob(
   aStart: number,
   aEnd: number,
   pattern: CompiledPattern,
+  depth: number,
   slice: Slice | null,
 ): SlicedJob<boolean> {
   if (aStart < aEnd && isSpace(a[aStart] ?? 0)) aStart = skipSpaceSync(a, aStart, aEnd);
   const aFirst = a[aStart] ?? 0;
-  if (aFirst === OPEN_ARRAY && pattern.kind === "scalar") {
+  if (depth === 0 && aFirst === OPEN_ARRAY && pattern.kind === "scalar") {
     let at = aStart + 1;
     let checked = at;
     while (at < aEnd) {
@@ -678,10 +707,117 @@ function* containsCompiledJob(
     }
     return false;
   }
-  if (slice === null || aEnd - aStart < INSPECT_CHECK_BYTES) {
-    return containsCompiledValue(a, aStart, aEnd, pattern, 0);
+  const aLen = aEnd - aStart;
+  if (
+    slice === null ||
+    (aLen < INSPECT_CHECK_BYTES &&
+      pattern.bytesLen < INSPECT_CHECK_BYTES &&
+      (!pattern.hasArray || aLen * pattern.bytesLen < 65_536))
+  ) {
+    return containsCompiledValue(a, aStart, aEnd, pattern, depth);
   }
-  if (pattern.kind === "array" && aFirst === OPEN_ARRAY && pattern.scalars !== null) {
+  if (pattern.kind === "scalar") {
+    if (isContainer(aFirst)) return false;
+    return sameScalarRange(a, aStart, aEnd, pattern.bytes, pattern.start, pattern.end, true);
+  }
+  if (pattern.kind === "object") {
+    if (aFirst !== OPEN_OBJECT) return false;
+    const entries = pattern.entries;
+    const n = entries.length;
+    if (n === 0) return true;
+    let ei = 0;
+    let entry = entries[0];
+    if (entry === undefined) return true;
+    let bBytes = entry.bytes;
+    let bkStart = entry.keyStart;
+    let bkEnd = entry.keyEnd;
+    let bkLen = bkEnd - bkStart;
+    let bHasEscape = entry.hasEscape;
+    let at = aStart + 1;
+    let checked = at;
+    while (at < aEnd) {
+      let c = a[at] ?? CLOSE_OBJECT;
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        at++;
+        continue;
+      }
+      if (c === CLOSE_OBJECT) return false;
+      if (c !== QUOTE) throw new TypeError("Malformed stored JSON");
+      const kStart = at;
+      let p = at + 1;
+      let aHasEscape = false;
+      while (p < aEnd) {
+        c = a[p++] ?? 0;
+        if (c === QUOTE) break;
+        if (c === BACKSLASH) {
+          aHasEscape = true;
+          p++;
+        }
+      }
+      const kEnd = p;
+      let cmp: number;
+      if (!aHasEscape && !bHasEscape) {
+        const diff = kEnd - kStart - bkLen;
+        if (diff !== 0) cmp = diff;
+        else {
+          cmp = 0;
+          for (let k = 1, m = bkLen - 1; k < m; k++) {
+            const d = (a[kStart + k] ?? 0) - (bBytes[bkStart + k] ?? 0);
+            if (d !== 0) {
+              cmp = d;
+              break;
+            }
+          }
+        }
+      } else {
+        cmp = compareKeys(a, kStart, kEnd, bBytes, bkStart, bkEnd);
+      }
+      if (cmp > 0) return false;
+      if (a[kEnd] === COLON && a[kEnd + 1] === 32) {
+        at = kEnd + 2;
+      } else {
+        at = kEnd;
+        while (at < aEnd && a[at] !== COLON) at++;
+        at++;
+        while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+      }
+      const vStart = at;
+      const vEnd = skipValueSync(a, at, aEnd);
+      if (vEnd < 0) throw new TypeError("Malformed stored JSON");
+      if (cmp === 0) {
+        const val = entry.value;
+        if (val.kind === "scalar") {
+          const vf = a[vStart] ?? 0;
+          if (isContainer(vf)) return false;
+          if (!sameScalarRange(a, vStart, vEnd, val.bytes, val.start, val.end, true)) return false;
+        } else if (!(yield* containsCompiledJob(a, vStart, vEnd, val, depth + 1, slice))) {
+          return false;
+        }
+        if (++ei === n) return true;
+        entry = entries[ei];
+        if (entry === undefined) return true;
+        bBytes = entry.bytes;
+        bkStart = entry.keyStart;
+        bkEnd = entry.keyEnd;
+        bkLen = bkEnd - bkStart;
+        bHasEscape = entry.hasEscape;
+      }
+      if (a[vEnd] === COMMA && a[vEnd + 1] === 32) {
+        at = vEnd + 2;
+      } else {
+        at = vEnd;
+        while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+        if (a[at] === COMMA) at++;
+      }
+      if (at - checked >= INSPECT_CHECK_BYTES) {
+        checked = at;
+        if (slice.due()) yield;
+      }
+    }
+    return false;
+  }
+  if (aFirst !== OPEN_ARRAY) return false;
+  if (pattern.scalars !== null) {
     const { set, seen } = pattern.scalars;
     let stamp = ++pattern.scalars.stamp;
     if (stamp >= 0x7fff_fff0) {
@@ -729,7 +865,16 @@ function* containsCompiledJob(
     for (const wanted of wantContainers) {
       let found = false;
       for (let i = 0; i < contStarts.length; i++) {
-        if (containsCompiledValue(a, contStarts[i] ?? 0, contEnds[i] ?? 0, wanted, 1)) {
+        if (
+          yield* containsCompiledJob(
+            a,
+            contStarts[i] ?? 0,
+            contEnds[i] ?? 0,
+            wanted,
+            depth + 1,
+            slice,
+          )
+        ) {
           found = true;
           break;
         }
@@ -740,7 +885,63 @@ function* containsCompiledJob(
     }
     return true;
   }
-  return containsCompiledValue(a, aStart, aEnd, pattern, 0);
+  // Container-only or single-scalar array: split outer array once, then match each item cooperatively.
+  const aScalarStarts: number[] = [];
+  const aScalarEnds: number[] = [];
+  const aContStarts: number[] = [];
+  const aContEnds: number[] = [];
+  yield* splitArrayElementsJob(
+    a,
+    aStart,
+    aEnd,
+    aScalarStarts,
+    aScalarEnds,
+    aContStarts,
+    aContEnds,
+    slice,
+  );
+  for (const wanted of pattern.items) {
+    let found = false;
+    if (wanted.kind === "scalar") {
+      for (let i = 0; i < aScalarStarts.length; i++) {
+        if (
+          sameScalarRange(
+            a,
+            aScalarStarts[i] ?? 0,
+            aScalarEnds[i] ?? 0,
+            wanted.bytes,
+            wanted.start,
+            wanted.end,
+            true,
+          )
+        ) {
+          found = true;
+          break;
+        }
+        if ((i & 127) === 127 && slice.due()) yield;
+      }
+    } else {
+      for (let i = 0; i < aContStarts.length; i++) {
+        if (
+          yield* containsCompiledJob(
+            a,
+            aContStarts[i] ?? 0,
+            aContEnds[i] ?? 0,
+            wanted,
+            depth + 1,
+            slice,
+          )
+        ) {
+          found = true;
+          break;
+        }
+        if ((i & 31) === 31 && slice.due()) yield;
+      }
+    }
+    if (!found) return false;
+    if (slice.due()) yield;
+  }
+  return true;
 }
 
 /** Collects an array's element spans (split into normalized scalars and containers) in one pass. */
@@ -1037,9 +1238,11 @@ function* containsValueRangeJob(
   depth: number,
   slice: Slice | null,
 ): SlicedJob<boolean> {
+  const aLen = aEnd - aStart;
+  const bLen = bEnd - bStart;
   if (
     slice === null ||
-    (aEnd - aStart < INSPECT_CHECK_BYTES && bEnd - bStart < INSPECT_CHECK_BYTES)
+    (aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536)
   ) {
     return containsValueRangeSync(a, aStart, aEnd, b, bStart, bEnd, depth);
   }
@@ -1227,6 +1430,7 @@ function* containsValueRangeJob(
         if ((i & 31) === 31 && slice.due()) yield;
       }
       if (!found) return false;
+      if (slice.due()) yield;
     }
     bi = bvEnd;
     while (bi < bEnd && isSpace(b[bi] ?? 0)) bi++;
@@ -1358,11 +1562,20 @@ class JsonInspect implements Compiled, SlicedEvalNode {
         const pattern = compilePattern(bBytes, bStart, bEnd, 0);
         if (pattern !== null) {
           const flatNonNull = first.form === "flat" && first.validity === null;
-          if (flatNonNull && pattern.kind === "object" && selection === null) {
+          if (
+            flatNonNull &&
+            pattern.kind === "object" &&
+            !pattern.hasArray &&
+            pattern.bytesLen < INSPECT_CHECK_BYTES &&
+            selection === null
+          ) {
             for (let row = 0; row < count; row++) {
               const aStart = aOffsets[row] ?? 0;
               const aEnd = aOffsets[row + 1] ?? 0;
-              values[row] = +containsCompiledValue(aBytes, aStart, aEnd, pattern, 0);
+              values[row] =
+                aEnd - aStart < INSPECT_CHECK_BYTES
+                  ? +containsCompiledValue(aBytes, aStart, aEnd, pattern, 0)
+                  : +(yield* containsCompiledJob(aBytes, aStart, aEnd, pattern, 0, slice));
               workBytes += aEnd - aStart;
               if (
                 slice !== null &&
@@ -1386,7 +1599,7 @@ class JsonInspect implements Compiled, SlicedEvalNode {
               const aSlot = flatNonNull ? row : slotIndex(first, row);
               const aStart = aOffsets[aSlot] ?? 0;
               const aEnd = aOffsets[aSlot + 1] ?? 0;
-              values[row] = +(yield* containsCompiledJob(aBytes, aStart, aEnd, pattern, slice));
+              values[row] = +(yield* containsCompiledJob(aBytes, aStart, aEnd, pattern, 0, slice));
               validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
               workBytes += aEnd - aStart;
               if (

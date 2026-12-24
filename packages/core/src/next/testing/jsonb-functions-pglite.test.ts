@@ -3,12 +3,15 @@
  * json[b]_array_length over generated documents, against PGlite: values, NULLs, types, SQLSTATEs.
  */
 import fc from "fast-check";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createReach, JSONB_FUNCTIONS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { FilterOperator, ProjectOperator } from "../exec/filter.js";
+import { observeJsonbArrayHashForTest } from "../exec/kernels/json-inspect.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { ensureRowExpressionHost } from "../exec/row-expr-host.js";
+import { Slice } from "../exec/slices.js";
+import { Governor } from "../memory/governor.js";
 import { taskClock } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
@@ -357,6 +360,15 @@ it("matches PostgreSQL on large array @> (duplicates, numeric equality, nesting,
       await pair.compare(`SELECT id, a @> '10.000'::jsonb AS v FROM arr_j ORDER BY id`),
     ).toBeNull();
     expect(await pair.compare(`SELECT id FROM arr_j WHERE a @> b ORDER BY id`)).toBeNull();
+    // Same-length 32-bit FNV-1a hash collision ("b61wn1" and "1ameb1" both hash to -1116344978):
+    // array scalar hashing must verify exact bytes, not hash+length alone (kills q6-hash-without-compare).
+    const colA = `["b61wn1",1,2,3,4,5,6,7,8,9,10]`;
+    const colB = `["1ameb1",1,2,3,4,5,6,7,8,9,10]`;
+    await pair.run(`INSERT INTO arr_j VALUES (99, '${colA}'::jsonb, '${colB}'::jsonb)`);
+    expect(await pair.compare(`SELECT id, a @> b AS v FROM arr_j WHERE id = 99`)).toBeNull();
+    expect(
+      await pair.compare(`SELECT id, a @> '${colB}'::jsonb AS v FROM arr_j WHERE id = 99`),
+    ).toBeNull();
     // Deeply nested self-containment past MAX_COMPARE_DEPTH still raises 54001.
     const tooDeep = `${"[".repeat(2005)}1${"]".repeat(2005)}`;
     expect(
@@ -367,7 +379,7 @@ it("matches PostgreSQL on large array @> (duplicates, numeric equality, nesting,
   }
 });
 
-it("yields cooperatively on 61 KB JSON docs and 200x1000-element array @>, and honors cancellation", async () => {
+it("yields cooperatively on wide JSON and array @>, hashes linear arrays, and honors mid-flight cancellation", async () => {
   const local = await new StorageCore().open();
   try {
     await local.execute("CREATE TABLE wide_j (id INT PRIMARY KEY, raw TEXT, j JSONB, j2 JSONB)");
@@ -380,61 +392,116 @@ it("yields cooperatively on 61 KB JSON docs and 200x1000-element array @>, and h
     const doc2 = `{${fields.replace('"k299":"', '"k299":"x')}}`;
     expect(doc.length).toBeGreaterThan(61_000);
     await local.execute(
-      `INSERT INTO wide_j SELECT g, '${doc}', '${doc}'::jsonb, '${doc2}'::jsonb FROM generate_series(1, 120) AS s(g)`,
+      `INSERT INTO wide_j SELECT g, '${doc}', '${doc}'::jsonb, '${doc2}'::jsonb FROM generate_series(1, 20) AS s(g)`,
     );
 
-    const runWithYieldCheck = async (sql: string, signal?: AbortSignal) => {
-      let ticks = 0;
+    // Deterministic yield counts under a mocked-due slice (no wall-clock / timer flake; S9).
+    const countYields = async (sql: string) => {
+      const spy = vi.spyOn(Slice.prototype, "due").mockReturnValue(true);
       const startEpoch = taskClock.epoch;
-      const timer = setInterval(() => {
-        ticks++;
-      }, 1);
       try {
-        const start = performance.now();
-        const res = await local.execute(sql, [], signal);
-        const total = performance.now() - start;
-        return { res, ticks, yields: taskClock.epoch - startEpoch, total };
+        const res = await local.execute(sql);
+        expect("batches" in res, sql).toBe(true);
+        return taskClock.epoch - startEpoch;
       } finally {
-        clearInterval(timer);
+        spy.mockRestore();
       }
     };
 
     for (const [sql, minYields] of [
       ["SELECT count(raw::json) FROM wide_j", 4],
       ["SELECT count(j->>'k299') FROM wide_j", 4],
-      ["SELECT count(*) FROM wide_j WHERE j @> j", 0],
+      ["SELECT count(*) FROM wide_j WHERE j @> j", 1],
       ["SELECT count(*) FROM wide_j WHERE j @> j2", 4],
     ] as const) {
-      const { res, ticks, yields, total } = await runWithYieldCheck(sql);
-      expect("batches" in res, sql).toBe(true);
-      if (minYields > 0) {
-        expect(yields, `${sql} (${total.toFixed(1)} ms)`).toBeGreaterThanOrEqual(minYields);
-        expect(ticks, `${sql} (${total.toFixed(1)} ms)`).toBeGreaterThan(0);
-      }
+      expect(await countYields(sql), sql).toBeGreaterThanOrEqual(minYields);
     }
 
-    // 200 rows x 1,000-element arrays: linear scalar hashing finishes well under 2s (was 18.7s).
-    await local.execute("CREATE TABLE big_arr (id INT PRIMARY KEY, a JSONB, b JSONB)");
-    const arrA = `[${Array.from({ length: 1000 }, (_, i) => String(i)).join(",")}]`;
-    const arrB = `[${Array.from({ length: 1000 }, (_, i) => (i === 999 ? "999.0" : String(999 - i))).join(",")}]`;
+    // Constant-object row-loop yielding on small documents (kills q6-constant-rows-no-yield).
+    await local.execute("CREATE TABLE small_j (id INT PRIMARY KEY, j JSONB NOT NULL)");
     await local.execute(
-      `INSERT INTO big_arr SELECT g, '${arrA}'::jsonb, '${arrB}'::jsonb FROM generate_series(1, 200) AS s(g)`,
+      `INSERT INTO small_j SELECT g, ('{"a":' || (g % 100) || ',"b":"x' || (g % 7) || '"}')::jsonb FROM generate_series(1, 256) AS s(g)`,
     );
-    const arrDyn = await runWithYieldCheck("SELECT count(*) FROM big_arr WHERE a @> b");
-    expect("batches" in arrDyn.res).toBe(true);
-    expect(arrDyn.total).toBeLessThan(3000);
-    const arrConst = await runWithYieldCheck(
-      `SELECT count(*) FROM big_arr WHERE a @> '${arrB}'::jsonb`,
-    );
-    expect("batches" in arrConst.res).toBe(true);
-    expect(arrConst.total).toBeLessThan(3000);
+    expect(
+      await countYields(`SELECT count(*) FROM small_j WHERE j @> '{"b":"x3"}'`),
+      "constant-object row loop must yield across rows",
+    ).toBeGreaterThanOrEqual(3);
 
-    // Mid-flight cancellation via AbortSignal interrupts @> cleanly.
-    const ac = new AbortController();
-    ac.abort(new Error("cancelled"));
-    await expect(
-      local.execute("SELECT count(*) FROM big_arr WHERE a @> b", [], ac.signal),
-    ).rejects.toThrow();
+    // Deterministic array-hash work count (catches quadratic array regression without timing; S9)
+    // and single-row constant-array yielding (kills q6-constant-array-no-yield; S4).
+    await local.execute("CREATE TABLE big_arr (id INT PRIMARY KEY, a JSONB, b JSONB)");
+    const arrA = `[${Array.from({ length: 1000 }, (_, i) => `"elem_${String(i).padStart(4, "0")}"`).join(",")}]`;
+    const arrB = `[${Array.from({ length: 1000 }, (_, i) => `"elem_${String(999 - i).padStart(4, "0")}"`).join(",")}]`;
+    await local.execute(
+      `INSERT INTO big_arr SELECT g, '${arrA}'::jsonb, '${arrB}'::jsonb FROM generate_series(1, 10) AS s(g)`,
+    );
+
+    let hashBuilds = 0;
+    observeJsonbArrayHashForTest(() => {
+      hashBuilds++;
+    });
+    try {
+      const dynRes = await local.execute("SELECT count(*) FROM big_arr WHERE a @> b");
+      expect("batches" in dynRes).toBe(true);
+      expect(hashBuilds, "dynamic array @> must build scalar hash index").toBeGreaterThanOrEqual(
+        10,
+      );
+
+      hashBuilds = 0;
+      const constRes = await local.execute(
+        `SELECT count(*) FROM big_arr WHERE a @> '${arrB}'::jsonb`,
+      );
+      expect("batches" in constRes).toBe(true);
+      expect(hashBuilds, "constant array @> must compile scalar hash index").toBeGreaterThanOrEqual(
+        1,
+      );
+    } finally {
+      observeJsonbArrayHashForTest(null);
+    }
+
+    // Single-row constant array and container-array @> must yield inside the single row (S4, S5).
+    expect(
+      await countYields(`SELECT id FROM big_arr WHERE id = 1 AND a @> '${arrB}'::jsonb`),
+      "single-row constant scalar array @> must yield mid-array",
+    ).toBeGreaterThanOrEqual(2);
+
+    await local.execute("CREATE TABLE nested_arr (id INT PRIMARY KEY, a JSONB, b JSONB)");
+    const objArr = (n: number, rev = false) =>
+      `[${Array.from({ length: n }, (_, i) => `{"a":${String(rev ? n - i : i + 1)}}`).join(",")}]`;
+    await local.execute(
+      `INSERT INTO nested_arr VALUES (1, '${objArr(400)}'::jsonb, '${objArr(400, true)}'::jsonb), (2, '{"x":${objArr(400)}}'::jsonb, '{"x":${objArr(400, true)}}'::jsonb)`,
+    );
+    const const100 = objArr(100, true);
+    for (const sql of [
+      "SELECT a @> b FROM nested_arr WHERE id = 1",
+      "SELECT a @> b FROM nested_arr WHERE id = 2",
+      "SELECT id FROM nested_arr WHERE a @> b",
+      `SELECT id FROM nested_arr WHERE id = 1 AND a @> '${const100}'::jsonb`,
+      `SELECT id FROM nested_arr WHERE id = 2 AND a @> '{"x":${const100}}'::jsonb`,
+    ]) {
+      expect(await countYields(sql), sql).toBeGreaterThanOrEqual(4);
+    }
+
+    // S8: real mid-flight cancellation while @> is running (not pre-aborted before start).
+    {
+      const governor = new Governor(64 * 1024 * 1024);
+      const ac = new AbortController();
+      let dueCalls = 0;
+      const spy = vi.spyOn(Slice.prototype, "due").mockImplementation(() => {
+        dueCalls++;
+        if (dueCalls === 3) ac.abort(new Error("mid-flight cancel"));
+        return true;
+      });
+      try {
+        await expect(
+          local.execute("SELECT count(*) FROM big_arr WHERE a @> b", [], ac.signal, governor),
+        ).rejects.toThrow();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(dueCalls, "@> must have started and yielded before mid-flight cancel").toBeGreaterThanOrEqual(3);
+      expect(governor.usedBytes, "mid-flight cancel must release all governor bytes").toBe(0);
+    }
 
     // Direct single-batch suspension check: a 64-row x 61 KB batch in ProjectOperator (text::json,
     // json ->>) and FilterOperator (j @> j2) must return "blocked" and yield cooperatively mid-batch.

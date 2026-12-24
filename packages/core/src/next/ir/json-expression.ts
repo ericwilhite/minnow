@@ -133,6 +133,25 @@ function unboundedTextOutputCast(expr: ScalarExpr): boolean {
   return from.kind === "array" || from.kind === "bytes";
 }
 
+/** Whether `expr` contains a `jsonb_contains` call that yields cooperatively via `RowExpressionHost`. */
+export function slicedJsonInspect(expr: ScalarExpr): boolean {
+  if (expr.op === "call" && expr.fn === "jsonb_contains") return true;
+  for (const value of Object.values(expr)) {
+    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
+    for (const child of Array.isArray(value) ? value : [value]) {
+      if (child === null || typeof child !== "object") continue;
+      if ("op" in child && slicedJsonInspect(child as ScalarExpr)) return true;
+      if (
+        "then" in child &&
+        (slicedJsonInspect((child as { then: ScalarExpr }).then) ||
+          slicedJsonInspect((child as { when: ScalarExpr }).when))
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
 /** Such expressions need the owner even when a CASE/COALESCE only relays a JSON column. */
 export function jsonExpression(expr: ScalarExpr): boolean {
   if (unboundedTextOutputCast(expr)) return true;

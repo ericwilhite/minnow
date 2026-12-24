@@ -150,6 +150,7 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  slicedJsonInspect,
 } from "../ir/json-expression.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
@@ -910,9 +911,10 @@ function condition(
   },
 ): VectorPredicate | null {
   if (expr === null) return null;
-  const host = jsonExpression(expr)
-    ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
-    : null;
+  const host =
+    jsonExpression(expr) || slicedJsonInspect(expr)
+      ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
+      : null;
   const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
   const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
@@ -3351,6 +3353,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const hasJsonExpr =
           rel.op !== "limit" &&
           (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
+        const hasSlicedInspect =
+          !hasJsonExpr &&
+          rel.op !== "limit" &&
+          (Array.isArray(exprs)
+            ? exprs.some(slicedJsonInspect)
+            : slicedJsonInspect(exprs as ScalarExpr));
         if (hasJsonExpr && !isDirect(rel)) {
           const paramSlots = new Set<number>();
           if (
@@ -3552,12 +3560,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           stops: readonly Stop[] = [],
         ) => {
           context = untilStopped(context, stops);
-          const rowHost = hasJsonExpr
-            ? ensureRowExpressionHost(context.arena, {
-                signal: runtime?.signal,
-                grow: grant ? grantGrow(grant) : undefined,
-              })
-            : null;
+          const rowHost =
+            hasJsonExpr || hasSlicedInspect
+              ? ensureRowExpressionHost(context.arena, {
+                  signal: runtime?.signal,
+                  grow: grant ? grantGrow(grant) : undefined,
+                })
+              : null;
           if (rowHost !== null && grant !== undefined && rel.op === "filter") {
             rowHost.useSyncProgressFallback(grant);
           }
