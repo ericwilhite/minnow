@@ -345,12 +345,132 @@ class PartitionMap {
   /** Sorts partition ids `0 .. groups - 1` into `order` in bounded slices using `temp`. */
   *sortOrderJob(order: Int32Array, temp: Int32Array, slice: Slice): SlicedJob<void> {
     const groups = this.groups;
+    const nullGroup = this.nullGroup;
+    let nonNull = 0;
     for (let g = 0; g < groups; g++) {
-      order[g] = g;
+      if (g !== nullGroup) order[nonNull++] = g;
       if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
     }
-    if (groups <= 1) return;
-    yield* mergeSortJob(order, temp, this.#groupComparator(), slice);
+    if (nullGroup >= 0) order[nonNull] = nullGroup;
+    if (nonNull <= 1) return;
+    const set = this.bytes;
+    if (set !== null) {
+      yield* this.#radixSortTextGroups(order, temp, nonNull, set, slice);
+      return;
+    }
+    const subOrder = nonNull === groups ? order : order.subarray(0, nonNull);
+    const subTemp = nonNull === groups ? temp : temp.subarray(0, nonNull);
+    yield* mergeSortJob(subOrder, subTemp, this.#groupComparator(), slice);
+  }
+
+  /**
+   * Sliced MSD byte-radix sort of `count` non-null `ByteSet` partition ids in `order[0..count]`
+   * using `temp` as scatter scratch (zero per-partition heap allocations, bounded slices).
+   */
+  *#radixSortTextGroups(
+    order: Int32Array,
+    temp: Int32Array,
+    count: number,
+    set: ByteSet,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const values = this.values;
+    const { arena, starts: bStarts, ends: bEnds } = set;
+    const counts = new Int32Array(257);
+    const offsets = new Int32Array(257);
+    const stack: number[] = [0, count, 0];
+    let leafRows = 0;
+    while (stack.length > 0) {
+      const depth = stack.pop() ?? 0;
+      const hi = stack.pop() ?? 0;
+      const lo = stack.pop() ?? 0;
+      const len = hi - lo;
+      if (len <= 1) continue;
+      if (len <= 32) {
+        for (let i = lo + 1; i < hi; i++) {
+          const gKey = order[i] ?? 0;
+          const idKey = values[gKey] as number;
+          const ks = (bStarts[idKey] ?? 0) + depth;
+          const ke = bEnds[idKey] ?? 0;
+          let j = i - 1;
+          while (j >= lo) {
+            const gCur = order[j] ?? 0;
+            const idCur = values[gCur] as number;
+            if (
+              compareRanges(
+                arena,
+                (bStarts[idCur] ?? 0) + depth,
+                bEnds[idCur] ?? 0,
+                arena,
+                ks,
+                ke,
+              ) <= 0
+            ) {
+              break;
+            }
+            order[j + 1] = gCur;
+            j--;
+          }
+          order[j + 1] = gKey;
+        }
+        leafRows += len;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
+        continue;
+      }
+      // Skip any shared prefix starting at `depth` in one pass (exits on element 1 if bytes differ).
+      const id0 = values[order[lo] ?? 0] as number;
+      const s0 = (bStarts[id0] ?? 0) + depth;
+      let common = (bEnds[id0] ?? 0) - s0;
+      for (let i = lo + 1; i < hi && common > 0; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const id = values[order[i] ?? 0] as number;
+        const si = (bStarts[id] ?? 0) + depth;
+        const avail = (bEnds[id] ?? 0) - si;
+        if (avail < common) common = avail;
+        let k = 0;
+        while (k < common && arena[s0 + k] === arena[si + k]) k++;
+        common = k;
+      }
+      const d = depth + common;
+      counts.fill(0);
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const id = values[order[i] ?? 0] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        counts[bucket] = (counts[bucket] ?? 0) + 1;
+      }
+      let sum = lo;
+      for (let b = 0; b < 257; b++) {
+        offsets[b] = sum;
+        sum += counts[b] ?? 0;
+      }
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const g = order[i] ?? 0;
+        const id = values[g] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        const dst = offsets[bucket] ?? lo;
+        temp[dst] = g;
+        offsets[bucket] = dst + 1;
+      }
+      for (let at = lo; at < hi; at += SLICE_ROWS) {
+        const end = Math.min(hi, at + SLICE_ROWS);
+        order.set(temp.subarray(at, end), at);
+        if (slice.due()) yield;
+      }
+      // Bucket 0 holds strings that ended at `d` (unique in ByteSet); push remaining buckets > 1.
+      let cursor = lo + (counts[0] ?? 0);
+      for (let b = 1; b < 257; b++) {
+        const c = counts[b] ?? 0;
+        if (c > 1) stack.push(cursor, cursor + c, d + 1);
+        cursor += c;
+      }
+    }
   }
 
   sortOrder(): number[] {

@@ -259,6 +259,12 @@ function canFastSingleRowCall(types: readonly PhysicalType[], call: WindowFuncti
       const argType = types[call.arg];
       if (argType === undefined) return false;
       if (argType.kind === "int32" && call.type.kind === "int64") return true;
+      if (
+        (argType.kind === "int32" || argType.kind === "int64") &&
+        call.type.kind === "decimal" &&
+        (call.type.scale === null || call.type.scale === 0)
+      )
+        return true;
       if (argType.kind === "float64" && call.type.kind === "float64") return true;
       if (argType.kind === "float32" && call.type.kind === "float32") return true;
       return (
@@ -1951,6 +1957,48 @@ class Evaluator implements Operator {
             validity: arg.validity,
             data: { layout: "int64", values: { repr: "safe", values: dst.subarray(0, count) } },
           };
+        }
+        if (
+          call.type.kind === "decimal" &&
+          (call.type.scale === null || call.type.scale === 0) &&
+          arg.form === "flat"
+        ) {
+          if (arg.data.layout === "i32") {
+            const src = arg.data.values;
+            const dst = output.f64;
+            for (let i = 0; i < count; i++) dst[i] = src[i] ?? 0;
+            return {
+              form: "flat",
+              type: call.type,
+              length: count,
+              validity: arg.validity,
+              data: {
+                layout: "decimal",
+                scale: 0,
+                scales: null,
+                coefficients: { repr: "safe", values: dst.subarray(0, count) },
+                specials: null,
+              },
+            };
+          }
+          if (arg.data.layout === "int64") {
+            return {
+              form: "flat",
+              type: call.type,
+              length: count,
+              validity: arg.validity,
+              data: {
+                layout: "decimal",
+                scale: 0,
+                scales: null,
+                coefficients:
+                  arg.data.values.repr === "safe"
+                    ? { repr: "safe", values: arg.data.values.values }
+                    : { repr: "int64", values: arg.data.values.values },
+                specials: null,
+              },
+            };
+          }
         }
         return arg;
       }

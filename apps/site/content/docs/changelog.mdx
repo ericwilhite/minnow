@@ -204,19 +204,19 @@ for the semver and stored-format compatibility policy.
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
-- **Steady spilling and point reads under tight memory (`@minnowdb/core`).** Spilled hash joins now
-  reuse their working pool when the governor cannot grow the grant, right-size spilled chunk rows
-  and per-row tier-upgrade reserves (including 128-bit `NUMERIC` and wide-column joins), chunk
-  single-key partitions directly, route unmatchable `NULL` build rows out of hash partitions, and
-  build on the smaller side after partitioning, avoiding multi-second stalls and retry livelocks
-  under mixed read/write load. Spilled sorts now batch rows (including unconstrained `NUMERIC`
-  columns and tight memory caps) instead of writing one run per row, omit duplicate normalized key
-  bytes on disk, keep spill pages bounded on multi-column schemas, merge smallest runs first in
-  balanced widest-fan-in passes, and yield regularly during multi-key radix sorting; `GROUP BY`
-  bounds dictionary/constant variable-width aggregates per group, bulk-copies arenas when mostly
-  live, and retries refused doubling with exact compacting growth instead of evicting; window
-  queries batch consecutive single-row partitions and slice text-partition ordering; and unique fixed-width point reads reserve only
-  what a point probe needs so they do not queue behind waiting writers.
+- **Steady joins, sorts, groups, windows, and point reads under tight memory (`@minnowdb/core`).**
+  - Spilled hash joins finish without multi-second stalls or endless retries under mixed read/write
+    load, including joins with skewed keys, `NULL` keys, wide rows, and `NUMERIC` columns.
+  - Spilled `ORDER BY` queries write batched runs and merge them in balanced passes even near the
+    memory limit or over wide `NUMERIC` columns, instead of writing thousands of tiny runs or
+    failing early.
+  - `GROUP BY` queries over repeated text, `NUMERIC`, `JSON`, or array values stay within the
+    memory limit instead of failing with an untyped error, and keep running faster when memory is
+    tight.
+  - Window queries with many small partitions run several times faster, and sorting many text
+    partitions yields between short slices so other work is not blocked.
+  - Point reads on unique fixed-width keys reserve only what one lookup needs, so they no longer
+    queue behind a waiting writer.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
