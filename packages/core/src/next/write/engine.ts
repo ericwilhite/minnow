@@ -11916,8 +11916,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (missing > this.#mergeReaderBytes) return null;
     const readers: RunReader[] = [];
     for (const ref of inputs) {
-      if (readers.length > 0 && taskClock.due()) await yieldTask();
-      this.#check();
+      if (readers.length > 0 && taskClock.due()) {
+        await yieldTask();
+        this.#check();
+      }
       readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
     }
     return readers;
@@ -14061,8 +14063,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const chunks = Math.ceil(memtable.rowCount / MEMORY_CHUNK_ROWS);
     let decodedBytes = 0;
     for (let chunk = 0; chunk < chunks; chunk++) {
-      if (chunk > 0 && taskClock.due()) await yieldTask();
-      this.#check();
+      if (chunk > 0 && taskClock.due()) {
+        await yieldTask();
+        this.#check();
+      }
       const length = Math.min(MEMORY_CHUNK_ROWS, memtable.rowCount - chunk * MEMORY_CHUNK_ROWS);
       const vectors = memtable.chunks.map((list) => {
         const stored = list[chunk];
