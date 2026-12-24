@@ -12235,6 +12235,16 @@ export const FOLLOW_NESTED_AFTER_REACH = [
   "body expression reads immediate RI",
 ] as const;
 
+/** Every charge of a publication refused once (next/testing/publication-refusal.test.ts). */
+export const PUBLICATION_REFUSAL_REACH = [
+  "flush refused and retried",
+  "merge refused and retried",
+  "recycle refused and retried",
+  "idle refused and retried",
+  "fts refused and retried",
+  "compact refused and retried",
+] as const;
+
 /** Publications under metadata pressure (next/write/publication-funding.test.ts). */
 export const PUBLICATION_PRESSURE_REACH = [
   "refused after switch",

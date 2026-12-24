@@ -10761,8 +10761,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#publicationSwitch?.("started", "idle");
     let funding: PinFunding | null = null;
     let switchedRoot = false;
-    const unlock = await this.#lock();
     let madeRoot: ManifestRoot | null = null;
+    let writer: ExtentWriter | null = null;
     const delta = new DeltaPublication(
       "idle",
       this.#extentDeltas,
@@ -10772,20 +10772,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#sinkFailed,
       this.#pinBudget,
     );
-    const writer = this.#space.beginWrite(label, {
-      ownershipBudget: this.#metadataBudget,
-    });
+    const unlock = await this.#lock();
     this.#metadataWriters++;
+    // Everything from here to the `finally` may be refused memory, the writer's own inventory
+    // included, and the caller's metadata retry comes back for the lock: a refusal that kept it
+    // made the retry, and every later publication, wait for a lock nobody would release.
     try {
-      if (!wanted()) {
-        await writer.abort();
-        return false;
-      }
+      if (!wanted()) return false;
+      writer = this.#space.beginWrite(label, { ownershipBudget: this.#metadataBudget });
+      const publicationWriter = writer;
       const released: ExtentRef[] = [];
       let root = await this.#nextRoot(writer, released, new Map(), delta);
       root = await this.#listed(
         root,
-        (sequence) => delta.prepare(sequence, writer, released),
+        (sequence) => delta.prepare(sequence, publicationWriter, released),
         delta,
       );
       const bytes = encodeManifestRoot(root);
@@ -10803,7 +10803,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#publishState(funding.budget);
       return true;
     } catch (error) {
-      if (writer.state === "open") await writer.abort().catch(() => undefined);
+      if (writer?.state === "open") await writer.abort().catch(() => undefined);
       throw error;
     } finally {
       try {
