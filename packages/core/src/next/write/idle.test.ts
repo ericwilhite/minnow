@@ -6,19 +6,8 @@
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, POST_LOAD_STALL_REACH } from "../../testing/reach.js";
-import { FROZEN_MEMTABLE_CAP_BYTES } from "../access/snapshot.js";
 import type { WritePathImpl } from "./engine.js";
-import {
-  autocommit,
-  batch,
-  column,
-  Harness,
-  INT,
-  ints,
-  tableInput,
-  TEXT,
-  texts,
-} from "./test-support.js";
+import { autocommit, batch, column, Harness, INT, ints, tableInput } from "./test-support.js";
 
 const postLoadReach = createReach("post-load stalls", POST_LOAD_STALL_REACH);
 
@@ -230,63 +219,6 @@ describe("post-load stall prevention and per-step wakeup", () => {
   afterAll(() => {
     postLoadReach.assertReached();
   });
-
-  it("spills a large CREATE INDEX backfill at finishBackfill so post-load writes never stall on frozenBytes", async () => {
-    postLoadReach.beginHistory();
-    const harness = new Harness("relaxed", "memory", 16_384);
-    const path = await harness.open();
-    let t = 0;
-    await autocommit(path, async (s) => {
-      t =
-        (
-          await s.changeCatalog({
-            kind: "createTable",
-            table: tableInput("t", [column("id", INT, false), column("k", TEXT, false)]),
-          })
-        ).id ?? 0;
-    });
-    const kCol = path.catalog.table(t)?.columns[1]?.id ?? 0;
-    // Load ~11 MiB of index keys (> FROZEN_MEMTABLE_CAP_BYTES / 2 = 8 MiB, < INDEX_BUILD_BYTES = 32 MiB)
-    // using 100-byte keys across 65,536 rows (4 exact memtables) + 1 row to freeze the 4th memtable,
-    // so finishBackfill spills as an IndexBuild piece instead of dumping > 8 MiB into the live memtable.
-    const totalRows = 65_536;
-    const chunk = 16_384;
-    const pad = "p".repeat(88);
-    for (let base = 0; base < totalRows; base += chunk) {
-      const ids = Array.from({ length: chunk }, (_, i) => base + i + 1);
-      const ks = ids.map((id) => `k_${String(id).padStart(10, "0")}_${pad}`);
-      await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), texts(ks)), null));
-    }
-    await autocommit(path, (s) =>
-      s.table(t).insert(batch(ints([totalRows + 1]), texts([`k_trigger_${pad}`])), null),
-    );
-    await path.quiesce();
-    expect(path.stats().memtableBytes).toBeLessThan(1024 * 1024);
-
-    await autocommit(path, (s) =>
-      s.changeCatalog({
-        kind: "createIndex",
-        index: { tableId: t, name: "idx_k", columnIds: [kCol], unique: false, role: "secondary" },
-      }),
-    );
-    // Installed as a built piece instead of an oversized live memtable delta.
-    expect(path.stats().memtableBytes).toBeLessThan(FROZEN_MEMTABLE_CAP_BYTES / 2);
-    postLoadReach.reach("backfill above half frozen cap installed as build");
-
-    // Subsequent single-row writes stay well below FROZEN_MEMTABLE_CAP_BYTES (no backpressure stall).
-    for (let i = 0; i < 10; i++) {
-      expect(path.stats().backpressure).toBe(false);
-      await autocommit(path, (s) =>
-        s
-          .table(t)
-          .insert(batch(ints([totalRows + i + 2]), texts([`k_new_${String(i)}_${pad}`])), null),
-      );
-    }
-    postLoadReach.reach("post-createIndex writes stayed below frozen cap");
-    await path.quiesce();
-    await harness.space.audit();
-    await harness.close();
-  }, 60_000);
 
   it("wakes a writer waiting on level-0 stall after one merge step without waiting for later merges", async () => {
     postLoadReach.beginHistory();

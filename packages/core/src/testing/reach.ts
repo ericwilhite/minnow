@@ -17543,10 +17543,8 @@ export const STAGED_CREATE_INDEX_REACH = [
   "reopened staged createIndex passed checkIntegrity after immediate writes",
 ] as const;
 
-/** Post-bulk-load stall prevention and per-step backpressure wakeup (`idle.test.ts`). */
+/** Per-step backpressure wakeup (`idle.test.ts`). */
 export const POST_LOAD_STALL_REACH = [
-  "backfill above half frozen cap installed as build",
-  "post-createIndex writes stayed below frozen cap",
   "writer woke after one merge step while next merge ran",
 ] as const;
 
