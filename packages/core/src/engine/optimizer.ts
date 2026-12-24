@@ -2316,7 +2316,7 @@ function replaceOuterReferences(
   const shadowsAlias = (nested: CompiledQuery): boolean =>
     nested.base.alias === alias || nested.joins.some((entry) => entry.alias === alias);
   const visitNestedBlock = (nested: CompiledQuery): void => {
-    if (!shadowsAlias(nested)) replaceOuterReferences(nested, alias, replacements);
+    replaceOuterReferences(nested, alias, replacements);
   };
   const visitNestedSource = (source: TableSource): void => {
     if (source.derived !== undefined) visitNestedBlock(source.derived);
@@ -2329,6 +2329,7 @@ function replaceOuterReferences(
       visitNestedBlock(source.recursive.step);
     }
   };
+  const shadowed = fromJoinIndex === undefined && shadowsAlias(block);
   const otherSources = [block.base, ...block.joins].filter((src) => src.alias !== alias);
   const otherSourceColumns = (src: TableSource): readonly string[] | undefined => {
     if (src.columnAliases !== undefined) return src.columnAliases;
@@ -2378,45 +2379,64 @@ function replaceOuterReferences(
     }
     return mapChildExpressions(expression, rewrite);
   };
-  for (const item of block.select) item.expression = rewrite(item.expression);
-  for (const predicate of [...block.predicates, ...block.having]) {
-    predicate.left = rewrite(predicate.left);
-    predicate.right = rewrite(predicate.right);
-  }
-  block.groupBy = block.groupBy.map(rewrite);
-  const outerOrderAliases = new Set<string>();
-  for (const item of block.select) {
-    if (isAnonymousExpressionItem(item)) continue;
-    const original = orderVisibleOriginalAlias(item);
-    if (original !== undefined) {
-      outerOrderAliases.add(original);
-      continue;
+  if (!shadowed) {
+    for (const item of block.select) item.expression = rewrite(item.expression);
+    for (const predicate of [...block.predicates, ...block.having]) {
+      predicate.left = rewrite(predicate.left);
+      predicate.right = rewrite(predicate.right);
     }
-    const sep = item.alias.indexOf(NUL);
-    outerOrderAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
-  }
-  for (const order of block.orderBy) {
-    if (isResolvedOrderTarget(order.expression)) continue;
-    if (order.expression.kind === "column") {
-      const idSrc = identifierSource(order.expression);
-      const isUnqualified =
-        idSrc !== undefined ? idSrc.parts.length === 1 : !order.expression.reference.includes(".");
-      if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
+    block.groupBy = block.groupBy.map(rewrite);
+    const outerOrderAliases = new Set<string>();
+    for (const item of block.select) {
+      if (isAnonymousExpressionItem(item)) continue;
+      const original = orderVisibleOriginalAlias(item);
+      if (original !== undefined) {
+        outerOrderAliases.add(original);
+        continue;
+      }
+      const sep = item.alias.indexOf(NUL);
+      outerOrderAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
     }
-    order.expression = rewrite(order.expression);
+    for (const order of block.orderBy) {
+      if (isResolvedOrderTarget(order.expression)) continue;
+      if (order.expression.kind === "column") {
+        const idSrc = identifierSource(order.expression);
+        const isUnqualified =
+          idSrc !== undefined ? idSrc.parts.length === 1 : !order.expression.reference.includes(".");
+        if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
+      }
+      order.expression = rewrite(order.expression);
+    }
   }
+  // Per SQL FROM scoping, `block.base`'s nested query never sees `block`'s own FROM aliases,
+  // so it still sees the outer `alias` even when `block.base.alias === alias`.
   if (fromJoinIndex === undefined) {
     visitNestedSource(block.base);
   }
+  let priorShadows = fromJoinIndex === undefined && block.base.alias === alias;
   for (let i = 0; i < block.joins.length; i++) {
     const join = block.joins[i];
-    if (join === undefined || join.alias === alias) continue;
-    if (fromJoinIndex === undefined || i > fromJoinIndex) {
-      visitNestedSource(join);
+    if (join === undefined) continue;
+    const joinShadows = priorShadows || (fromJoinIndex === undefined && join.alias === alias);
+    if (fromJoinIndex !== undefined) {
+      if (join.alias !== alias) {
+        if (i > fromJoinIndex) visitNestedSource(join);
+        join.left = rewrite(join.left);
+        join.right = rewrite(join.right);
+        if (join.on !== undefined) join.on = rewrite(join.on);
+      }
+    } else {
+      // A non-lateral join source never sees sibling FROM aliases; a lateral join sees prior ones.
+      if (join.lateral !== true || !priorShadows) {
+        visitNestedSource(join);
+      }
+      if (!joinShadows) {
+        join.left = rewrite(join.left);
+        join.right = rewrite(join.right);
+        if (join.on !== undefined) join.on = rewrite(join.on);
+      }
     }
-    join.left = rewrite(join.left);
-    join.right = rewrite(join.right);
-    if (join.on !== undefined) join.on = rewrite(join.on);
+    priorShadows = joinShadows;
   }
 }
 

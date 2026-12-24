@@ -1618,3 +1618,55 @@ it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN
     for (const name of ["b3_p", "b3_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
   }
 }, 60_000);
+
+it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and covers UNION, window, and recursive blocks (B4, D2, D3)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b4_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE b4_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both(
+      "INSERT INTO b4_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+    );
+    await both("INSERT INTO b4_e VALUES (1,1,5),(2,1,15),(3,2,25)");
+    resetLateralRewriteFallbackCounts();
+    // B4: non-lateral derived table aliased `l` still reads outer `l.n` (0 when empty -> y=5).
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(l.v) AS y FROM (SELECT c.v FROM b4_e c WHERE c.v > l.n) l) l2 ORDER BY 1",
+    );
+    // D3: inner FROM item shadows outer `l` in l2's SELECT (must read inner 77, not outer 0).
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(l.n) AS y FROM (SELECT 77 AS n FROM b4_e c WHERE c.v > l.n) l) l2 ORDER BY 1",
+    );
+    // D2 (UNION): outer empty-group `l.n` read inside a UNION member of l2.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(u.x) AS y FROM (SELECT l.n AS x UNION ALL SELECT 99) u) l2 ORDER BY 1",
+    );
+    // D2 (windowed): outer empty-group `l.n` read inside a windowed derived source of l2.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (SELECT min(w.val) AS y FROM " +
+        "(SELECT c.v + l.n AS val, row_number() OVER (ORDER BY c.id) AS rn FROM b4_e c) w WHERE w.rn <= 2) l2 ORDER BY 1",
+    );
+    // D2 (recursive): outer empty-group `l.n` read inside both base and step of WITH RECURSIVE.
+    await matches(
+      "SELECT p.id, l2.y FROM b4_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b4_e b WHERE b.k = p.k) l, " +
+        "LATERAL (WITH RECURSIVE r(step, val) AS (" +
+        "SELECT 1, l.n UNION ALL SELECT step + 1, val + l.n + 1 FROM r WHERE step < 2" +
+        ") SELECT max(val) AS y FROM r) l2 ORDER BY 1",
+    );
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b4_p", "b4_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);
