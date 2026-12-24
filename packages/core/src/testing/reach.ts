@@ -16005,8 +16005,17 @@ export const KNOT_REACH = [
  */
 export const RSTAR_FAIRNESS_REACH = [
   "a pin every session keeps",
+  "pins that lie in the writer",
+  "a writer with lifetime holdings",
   "the admissions head goes first",
   "a large session request goes first",
+] as const;
+
+/** The same order beside an open write transaction. */
+export const RSTAR_WRITER_FAIRNESS_REACH = [
+  "passed often while the transaction was open",
+  "a figure that names all the writer holds",
+  "a figure that names little of what the writer holds",
 ] as const;
 
 /**

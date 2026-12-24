@@ -798,8 +798,11 @@ holdings count as staying, and the request is refused at once rather than left t
 (`testing/rstar-running-work.test.ts` holds both cases).
 
 **Bounded fairness.** Two bounds, each for a request that does not need the session tier's credit
-(it fits beside everything waiting session requests keep, counted as the safety order counts it:
-each grant once, pins by identity as one union per space, each lent owner once):
+(it fits beside everything waiting session requests keep: each grant once and pins by identity as
+one union per space, as the safety order counts them, and each lent owner once by all it holds
+beyond its lifetime holdings and the pins in it). The owner's own figure (`LentHoldings.retained`)
+is not enough here. It is never more than stays, so it may be far less: with it, a query that
+waited for a transaction's end went before that transaction's next step, and both waited for good:
 
 - The admissions head goes first, alone, once the session tier has been served past it
   `SESSION_BYPASS_LIMIT` times (#77 r3 review findings 3 and 9: a pin every session waiter kept
@@ -809,7 +812,8 @@ each grant once, pins by identity as one union per space, each lent owner once):
   small steps were served). Until it is served, nothing younger of the session tier is.
 
 One drain pass serves at most one step of each session, so each is served once at most the limit
-plus one step per session was served past it (`memory/rstar-fairness-generated.test.ts`). A request
+plus one step per session was served past it. An open transaction's steps are never held back for
+a request that waits for its end (`memory/rstar-fairness-generated.test.ts`). A request
 that does need the session tier's credit waits for those sessions to end; never the reverse,
 which would be the hang again.
 

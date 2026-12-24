@@ -974,7 +974,6 @@ function guardedHoldings(
   }
   const source = holdings.lent;
   let lent: LentHoldings | undefined;
-  let lentFigure = 0;
   if (source !== undefined) {
     // Its grant list may be computed when read (the engine's writer reads its accounts live): a
     // throw is this request's typed refusal, never an escape through an unrelated release (#71
@@ -988,7 +987,8 @@ function guardedHoldings(
     }
     lent = read;
     try {
-      lentFigure = read.retained(pinned);
+      // Only whether it throws matters here: its readers ask for it at the pins they count.
+      read.retained(pinned);
     } catch (fault) {
       return { fault, callback: "lent retained" };
     }
@@ -996,8 +996,8 @@ function guardedHoldings(
   return {
     holdings:
       set === undefined
-        ? new GuardedHoldings(holdings.grants, lent, pinned, input, lentFigure)
-        : new GuardedPinHoldings(holdings.grants, lent, pinned, input, set, lentFigure),
+        ? new GuardedHoldings(holdings.grants, lent, pinned, input)
+        : new GuardedPinHoldings(holdings.grants, lent, pinned, input, set),
   };
 }
 
@@ -1012,8 +1012,6 @@ class GuardedHoldings implements WaitingHoldings {
     lent: LentHoldings | undefined,
     readonly figure: number,
     readonly input: number,
-    /** The lent owner's figure at `figure`, read once (guarded). */
-    readonly lentFigure = 0,
   ) {
     if (lent !== undefined) this.lent = lent;
   }
@@ -1033,9 +1031,8 @@ class GuardedPinHoldings extends GuardedHoldings {
     figure: number,
     input: number,
     readonly set: PinSet,
-    lentFigure = 0,
   ) {
-    super(grants, lent, figure, input, lentFigure);
+    super(grants, lent, figure, input);
   }
   pins(): PinSet {
     return this.set;
@@ -2493,6 +2490,14 @@ export class Governor implements MemoryGovernor {
     () => number,
     { readonly grants?: readonly Grant[]; readonly bytes: () => number }
   >();
+
+  /** Registered lifetime bytes that lie in `grants` (`registerPermanent`'s `grantHoldings`). */
+  #lifetimeIn(grants: readonly Grant[]): number {
+    let total = 0;
+    for (const { grants: holding, bytes } of this.#permanentGrantHoldings.values())
+      if (holding?.some((grant) => grants.includes(grant)) === true) total += Math.max(0, bytes());
+    return total;
+  }
 
   /** Work parked on an outside caller (`waitForCaller`): each registration's holdings. */
   readonly #callerWaits = new Set<() => CallerHoldings>();
@@ -4053,15 +4058,42 @@ export class Governor implements MemoryGovernor {
     const pinned = holdings.pinned?.() ?? 0;
     if ((holdings.retainedInput?.() ?? 0) > 0) return true;
     if (pinned > 0) return true;
-    // The figure read once, guarded (`guardedHoldings`): never read again here.
-    if (holdings instanceof GuardedHoldings) return holdings.lentFigure > 0;
-    return (holdings.lent?.retained(pinned) ?? 0) > 0;
+    // No pin here (`pinned` is 0): all its owner holds counts.
+    return holdings.lent !== undefined && this.#lentAtMost(holdings.lent, 0).used > 0;
+  }
+
+  /**
+   * The most `owner` may keep while its statement waits, beyond its lifetime holdings and
+   * `pinned`, what waiting statements' pins keep in it: everything it holds, less `except`, grants
+   * counted already. Its figure (`LentHoldings.retained`) is never more than stays, so it can only
+   * say what is refused. It says little while a release waits for older readers
+   * (`#unknownReleases`, write/engine.ts), and they may be waiting here too. The statement ends
+   * only once it is served, so who goes before whom is decided by this.
+   */
+  #lentAtMost(
+    owner: LentHoldings,
+    pinned: number,
+    except?: ReadonlySet<GrantImpl>,
+  ): { readonly used: number; readonly loaned: number } {
+    let held = 0,
+      loaned = 0;
+    for (const grant of new Set(owner.grants))
+      if (
+        grant instanceof GrantImpl &&
+        grant.governor === this &&
+        !grant.closed &&
+        except?.has(grant) !== true
+      ) {
+        held += grant.held;
+        loaned += grant.loan;
+      }
+    return { used: Math.max(0, held - this.#lifetimeIn(owner.grants) - pinned), loaned };
   }
 
   /**
    * Whether `request` could not fit beside what waiting session requests keep: each grant once,
-   * pins by identity as one union per space, a figure on its own, each lent owner once by its one
-   * figure at the pins that lie in it, as the safety order counts them (`#bank`). Never too
+   * pins by identity as one union per space, a figure on its own, as the safety order counts them
+   * (`#bank`), and each lent owner once by everything it holds beside the pins in it. Never too
    * little: the fairness exceptions this decides may only serve a request that needs none of the
    * session tier's credit (#77 r3 review finding 3: a pin every session waiter kept was counted
    * once per waiter, and the admissions head was passed without bound).
@@ -4117,13 +4149,9 @@ export class Governor implements MemoryGovernor {
     }
     for (const { owner, pins } of owners.values()) {
       const spaced = owner.pins === undefined ? 0 : (unionOf.get(owner.pins) ?? 0);
-      try {
-        used += Math.max(0, retainedOf(owner, pins + spaced));
-      } catch (error) {
-        if (error instanceof OwnerFigureContractError) throw error;
-        // A figure that throws: everything it holds (never too little).
-        for (const grant of owner.grants) used += grant.held;
-      }
+      const lent = this.#lentAtMost(owner, pins + spaced, grants);
+      used += lent.used;
+      loaned += lent.loaned;
     }
     for (const grant of grants) {
       used += grant.held;
