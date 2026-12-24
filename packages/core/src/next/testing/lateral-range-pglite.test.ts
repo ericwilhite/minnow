@@ -981,3 +981,30 @@ it("supports EXPLAIN, prepared statements, live queries, and cancel/close cleanu
     await live.close();
   }
 }, 60_000);
+
+it("preserves PostgreSQL results when chained LATERALs meet USING, wildcards, or outer references (S5 Q7)", async () => {
+  core = await new StorageCore().open();
+  await load(29);
+  // 1. Trailing JOIN ... USING (id) after a 2-LATERAL chain (kills q7-using-guard-dropped).
+  await matches(
+    "SELECT id, x2.at AS z FROM t " +
+      "LEFT JOIN LATERAL (SELECT q.id AS qid1, q.at FROM q WHERE q.at < t.at ORDER BY q.at DESC, q.id LIMIT 1) x1 ON true " +
+      "LEFT JOIN LATERAL (SELECT q.id AS qid2, q.at FROM q WHERE q.at < x1.at ORDER BY q.at DESC, q.id LIMIT 1) x2 ON true " +
+      "JOIN w USING (id)",
+  );
+  // 2. Wildcard SELECT covering the shared prefix (kills q7-wildcard-guard-dropped).
+  await matches(
+    "SELECT o.*, x2.id AS z FROM t o " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x1 ON true " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < x1.at ORDER BY q.at DESC, q.id LIMIT 1) x2 ON true",
+  );
+  // 3. Correlated subquery whose 2-LATERAL prefix references an outer query alias
+  //    (kills q7-outside-reference-guard-dropped).
+  await matches(
+    "SELECT outer_t.id, l.z FROM t outer_t LEFT JOIN LATERAL (" +
+      "SELECT max(x2.id) AS z FROM w " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < w.at + outer_t.k ORDER BY q.at DESC, q.id LIMIT 1) x1 ON true " +
+      "LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < x1.at ORDER BY q.at DESC, q.id LIMIT 1) x2 ON true" +
+      ") l ON true",
+  );
+}, 60_000);

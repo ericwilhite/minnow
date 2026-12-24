@@ -13,7 +13,7 @@ import type { SlicedJob } from "../slices.js";
 import { compileJson, type JsonMemory } from "./json.js";
 import type { JsonOutput } from "./json-output.js";
 import { DECLINED, IS_NULL } from "./json-parts.js";
-import { formatBoundedDecimal, strictTextWriter } from "./text-parts.js";
+import { strictTextWriter } from "./text-parts.js";
 import { writeSelectedVarlenOffsets } from "./text.js";
 import { decimalAscii, jsonAscii } from "./json-value.js";
 import { coefficientAt, scaleAt, specialAt } from "./numeric.js";
@@ -42,16 +42,11 @@ class ScalarText implements Compiled {
     this.#out = out.vector;
     this.#validity = out.validity;
   }
-  /** The kinds `text-parts.ts` has no writer for, or declines (int64/int128/high-scale decimal). */
+  /** The kinds `text-parts.ts` has no writer for (`uuid` fixed16). Bounded decimals are written by `DecimalPart` without declining. */
   #text(value: Vector, row: number): string {
     const d = flatOf(value).data,
       slot = slotIndex(value, row);
     if (d.layout === "fixed16") return sqlUuidText(d.bytes.subarray(16 * slot, 16 * (slot + 1)));
-    if (d.layout === "decimal") {
-      const special = specialAt(d, slot);
-      if (special !== 0) return special === 1 ? "NaN" : special === 2 ? "Infinity" : "-Infinity";
-      return formatBoundedDecimal(coefficientAt(d, slot), scaleAt(d, slot));
-    }
     throw new TypeError(`Unexpected ${d.layout} input to a bounded text cast`);
   }
   evaluate(batch: Batch, selection: Selection | null): Vector {

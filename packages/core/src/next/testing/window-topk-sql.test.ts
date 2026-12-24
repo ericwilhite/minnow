@@ -9,8 +9,11 @@ import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { rankingBounds } from "../exec/window-topk-plan.js";
 import { WindowOperator } from "../exec/window.js";
+import { GroupedRows } from "../exec/window-sort.js";
+import { Slice } from "../exec/slices.js";
 import { createExecutor } from "../exec/create.js";
 import { Governor } from "../memory/governor.js";
+import { taskClock } from "../task.js";
 const reach = createReach("bounded ranking SQL", WINDOW_TOPK_SQL_REACH);
 let pg: PGlite;
 beforeAll(async () => {
@@ -359,25 +362,72 @@ it("adapts bounded top-K path to groups * k, cuts dense_rank, and ramps/stops gr
       return core.lastProfile?.operators.find((o) => o.op === "window");
     };
 
-    // Few groups (4) x k=17 and k=100 stay in streaming GroupedTopK (zero spill, zero fallback, tight cap).
+    // Few groups (4) x k=17, 64, 100 stay in streaming GroupedTopK (zero spill, zero GroupedRows sort, tight cap).
     for (const k of [17, 64, 100]) {
-      const sql = `SELECT id, p4, r FROM (SELECT id, p4, v, w, row_number() OVER (PARTITION BY p4 ORDER BY v, id) AS r FROM ws1) s WHERE r <= ${String(k)} ORDER BY p4, r, id`;
-      const win = await same(sql, new Governor(16 << 20));
-      expect(win?.spilledBytes, sql).toBe(0);
-      expect(win?.rowsOut, sql).toBe(4 * k);
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob");
+      try {
+        const sql = `SELECT id, p4, r FROM (SELECT id, p4, v, w, row_number() OVER (PARTITION BY p4 ORDER BY v, id) AS r FROM ws1) s WHERE r <= ${String(k)} ORDER BY p4, r, id`;
+        const win = await same(sql, new Governor(16 << 20));
+        expect(win?.spilledBytes, sql).toBe(0);
+        expect(win?.rowsOut, sql).toBe(4 * k);
+        expect(sortSpy, `${sql} should stay in streaming GroupedTopK`).not.toHaveBeenCalled();
+      } finally {
+        sortSpy.mockRestore();
+      }
     }
 
     // Many groups (1,000) x k=64 (> TOP_K_GROUP_BUDGET) switches early to GroupedRows and still matches PGlite.
-    const manySql =
-      "SELECT count(*)::int AS c, sum(r)::bigint AS s FROM (SELECT id, p1k, v, row_number() OVER (PARTITION BY p1k ORDER BY v, id) AS r FROM ws1) s WHERE r <= 64";
-    const manyWin = await same(manySql);
-    expect(manyWin?.rowsOut, manySql).toBe(20_000);
+    {
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob");
+      try {
+        const manySql =
+          "SELECT count(*)::int AS c, sum(r)::bigint AS s FROM (SELECT id, p1k, v, row_number() OVER (PARTITION BY p1k ORDER BY v, id) AS r FROM ws1) s WHERE r <= 64";
+        const manyWin = await same(manySql);
+        expect(manyWin?.rowsOut, manySql).toBe(20_000);
+        expect(sortSpy, `${manySql} should switch early to GroupedRows`).toHaveBeenCalledTimes(1);
+      } finally {
+        sortSpy.mockRestore();
+      }
+    }
 
-    // GroupedRows dense_rank cuts past k (k=1050 > TOP_K_FAST_MAX over 1 group of 2,500 distinct values).
+    // GroupedRows dense_rank cuts past k (k=1050 > TOP_K_FAST_MAX) and yields cooperatively during emission
+    // (kills q2-dense-rank-no-cut and q2-emit-never-yields).
     const denseSql =
       "SELECT count(*)::int AS c FROM (SELECT id, dense_rank() OVER (PARTITION BY p4 ORDER BY id) AS r FROM ws1) s WHERE r <= 1050";
-    const denseWin = await same(denseSql);
-    expect(denseWin?.rowsOut, denseSql).toBe(4 * 1050);
+    {
+      let ticks = 0;
+      const tickSpy = vi.spyOn(Slice.prototype, "tick").mockImplementation(() => {
+        ticks++;
+        return true;
+      });
+      const beforeEpoch = taskClock.epoch;
+      try {
+        const denseWin = await same(denseSql);
+        expect(denseWin?.rowsOut, denseSql).toBe(4 * 1050);
+        expect(ticks, "emitGroupedRanking must tick slice").toBeGreaterThan(100);
+        expect(taskClock.epoch - beforeEpoch, "emitGroupedRanking must yield").toBeGreaterThanOrEqual(
+          10,
+        );
+      } finally {
+        tickSpy.mockRestore();
+      }
+    }
+
+    // When GroupedRows.sortJob() is refused during finish(), fallback to GroupTopKOperator must still
+    // close the evaluator and release all governor memory (kills q2-fallback-keeps-evaluator-open).
+    {
+      const gov = new Governor(64 << 20);
+      // eslint-disable-next-line require-yield -- simulates immediate memory refusal in sortJob
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* () {
+        return null;
+      });
+      try {
+        await same(denseSql, gov);
+      } finally {
+        sortSpy.mockRestore();
+      }
+      expect(gov.usedBytes, "evaluator grant must be closed after finish-time fallback").toBe(0);
+    }
 
     // GroupedRows ranking emission ramps from 1 and honors downstream LIMIT stop promptly.
     const limitSql =
