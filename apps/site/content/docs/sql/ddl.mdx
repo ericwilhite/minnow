@@ -32,6 +32,8 @@ CREATE TABLE order_items (
 )
 ```
 
+`UNIQUE` follows PostgreSQL: the column takes any number of `NULL`s unless it is also `NOT NULL`. In a table with no `PRIMARY KEY`, the first `UNIQUE` constraint on one `NOT NULL` column is the row key that batch writes such as `db.upsert()` use.
+
 ## Data types & JavaScript mapping
 
 Minnow preserves exact precision across the wire — numbers never silently lose bits and timestamps never truncate to milliseconds:

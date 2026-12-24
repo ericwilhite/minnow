@@ -51,6 +51,11 @@ for the semver and stored-format compatibility policy.
   arithmetic on the result, cast it with `AVG(quantity)::DOUBLE PRECISION`, or use
   `resultDecoding: { numeric: "number" }` in Kysely. `fn.avg()` in Kysely has the new type. `AVG` over
   `REAL` and `DOUBLE PRECISION` columns, including `column.number()`, still returns a number.
+- **`UNIQUE` columns take `NULL` in tables with no primary key (`@minnowdb/core`).** In a SQL table
+  with no `PRIMARY KEY`, a column declared only `UNIQUE` was made `NOT NULL` and became the row key.
+  It now takes any number of `NULL`s, as in PostgreSQL, and is not a key. Batch `db.upsert()`,
+  `db.update()`, and `db.delete()`, and trigger bodies that `UPDATE` or `DELETE`, need a key: declare
+  the column `PRIMARY KEY` or `UNIQUE NOT NULL`. Existing tables keep the key they have.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,

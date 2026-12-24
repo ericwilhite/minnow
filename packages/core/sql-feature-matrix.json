@@ -916,7 +916,7 @@
       "status": "supported",
       "example": "CREATE TRIGGER keyed_counts AFTER INSERT ON keyed BEGIN UPDATE stats SET total = total + NEW.score WHERE region = NEW.name; END",
       "setup": [
-        "CREATE TABLE stats (region TEXT UNIQUE, total REAL)",
+        "CREATE TABLE stats (region TEXT PRIMARY KEY, total REAL)",
         "INSERT INTO stats (region, total) VALUES ('east', 0), ('west', 0)"
       ],
       "notes": "UPDATE and DELETE trigger bodies run against keyed tables, reading current state each firing. Two triggering rows of one statement may change the same target row, one after the other."

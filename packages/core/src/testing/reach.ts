@@ -17436,3 +17436,22 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "rows staged",
   "refused beside a flush that waits for it",
 ] as const;
+
+/** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
+export const KEYLESS_UNIQUE_REACH = [
+  "nullable",
+  "NOT NULL",
+  "column constraint",
+  "table constraint",
+  "two UNIQUE columns",
+  "composite UNIQUE",
+  "several NULLs stored",
+  "NULL refused by NOT NULL",
+  "duplicate refused",
+  "conflict updated",
+  "conflict skipped",
+  "set to NULL",
+  "set from NULL",
+  "NULL rows deleted",
+  "flushed and compacted",
+] as const;
