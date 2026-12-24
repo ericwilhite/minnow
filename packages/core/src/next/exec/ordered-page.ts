@@ -64,12 +64,12 @@ const ROW_COST = 60;
  */
 const scanShare = (kept: number) => Math.min(1, 0.1 + 5 * kept);
 /** Small initial probe when a page walk has a residual filter, avoiding wasted work on zero-match filters. */
-const RESIDUAL_PROBE_ROWS = 8;
-/** Follow-up batch cap while zero rows have matched a residual filter. */
-const ZERO_MATCH_STEP_ROWS = 16;
+const RESIDUAL_PROBE_ROWS = 16;
+/** Minimum rows tested before extrapolating match share and stretch density to abort a walk. */
+const MIN_EXTRAPOLATE_ROWS = 64;
 /** Maximum wasted cost budget while zero rows have matched a residual filter (finite budgets only). */
-const ZERO_MATCH_BUDGET_SHARE = 0.04;
-const ZERO_MATCH_BUDGET_CAP = 3_000;
+const ZERO_MATCH_BUDGET_SHARE = 0.08;
+const ZERO_MATCH_BUDGET_CAP = 6_000;
 /** Tables up to this many rows are scanned: a page could not save anything. */
 const SMALL_TABLE_ROWS = 2 * BATCH_ROWS;
 /** Room for the bounds and the last row's key. */
@@ -274,10 +274,12 @@ class PageWalk {
       : Infinity;
     const probe = Math.min(
       RESIDUAL_PROBE_ROWS,
-      Math.max(wanted, Math.floor(this.budget / (2 * (STRETCH_COST + ROW_COST)))),
+      Math.max(1, Math.floor(this.budget / (2 * (STRETCH_COST + ROW_COST)))),
     );
+    const minSample = Math.max(MIN_EXTRAPOLATE_ROWS, wanted);
     this.#start(range, direction);
-    // With a residual filter, start with a small probe and only scale batch size once rows match.
+    // With a residual filter, start with a small probe and grow geometrically while still sampling;
+    // do not extrapolate match share from a tiny sample before `minSample` rows are tested.
     for (let rows = page.residual === null ? wanted : probe; ;) {
       const read = await this.#next(rows);
       const passing = page.residual === null ? null : await this.#passing(read, page.residual);
@@ -288,13 +290,21 @@ class PageWalk {
       }
       if (read.length < rows) return "empty";
       const found = kept.length - base;
+      if (found === 0 && this.#spent >= zeroBudget) return null;
+      if (this.#spent > this.budget) return null;
+      if (found === 0) {
+        rows = Math.min(BATCH_ROWS, rows * 2);
+        continue;
+      }
       // Read on for the missing rows, at the share that passed so far.
       const share = Math.max(kept.length, 0.5) / Math.max(this.tested, 1);
       const missing = (wanted - found) / share;
-      if (found === 0 && this.#spent >= zeroBudget) return null;
-      if (this.#spent + this.#expected(missing) > this.budget * scanShare(share)) return null;
-      rows =
-        found === 0 ? ZERO_MATCH_STEP_ROWS : Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
+      if (
+        this.tested >= minSample &&
+        this.#spent + this.#expected(missing) > this.budget * scanShare(share)
+      )
+        return null;
+      rows = Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
     }
   }
 
@@ -310,7 +320,14 @@ class PageWalk {
 
   /** What testing `rows` more entries costs, when they lie as those before them did. */
   #expected(rows: number): number {
-    const each = (this.#spent - this.tested * ROW_COST) / this.tested;
+    const stretchSpent = Math.max(0, this.#spent - this.tested * ROW_COST);
+    // While every tested row has lain in a single stretch, do not divide one stretch's fixed
+    // setup cost by a small sample count (which exaggerates clustered scans by 100x).
+    const denom =
+      stretchSpent <= STRETCH_COST
+        ? Math.max(this.tested, Math.min(BATCH_ROWS, this.tested + rows))
+        : this.tested;
+    const each = stretchSpent / denom;
     const all = (this.table.liveRowCount / BATCH_ROWS) * STRETCH_COST;
     return Math.min(rows * each, all) + rows * ROW_COST;
   }

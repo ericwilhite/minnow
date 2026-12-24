@@ -9,7 +9,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { createReach, ORDERED_PAGE_REACH, PAGE_INSTEAD_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  ORDERED_PAGE_REACH,
+  ORDERED_PAGE_RESIDUAL_REACH,
+  PAGE_INSTEAD_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { LOOKUP_SIZING_LABEL } from "../exec/index-access.js";
 import { observeOrderedPages } from "../exec/ordered-page.js";
@@ -607,23 +612,23 @@ it("keeps zero-match residual page walks within a small probe budget", async () 
      FROM generate_series(1, 20000) AS s(g)`,
   );
 
-  // Finite budget (20k and 200k): zero-match walks give up after a tiny probe and never ramp batch size.
+  // Finite budget (20k and 200k): zero-match walks give up after a small bounded probe.
   for (const [sql, budget, maxTested] of [
     [
       "SELECT id, j->>'k' AS k FROM zpage WHERE j->>'k' = 'missing' ORDER BY id LIMIT 100",
       20_000,
-      24,
+      32,
     ],
     [
       "SELECT id, j->>'k' AS k FROM zpage WHERE j->>'k' = 'missing' ORDER BY id LIMIT 10",
       200_000,
-      24,
+      120,
     ],
-    ["SELECT min(id)::text, max(id)::text FROM zpage WHERE j->>'k' = 'missing'", 200_000, 24],
+    ["SELECT min(id)::text, max(id)::text FROM zpage WHERE j->>'k' = 'missing'", 200_000, 120],
     [
       "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM zpage WHERE v < 0 ORDER BY id LIMIT 100",
       20_000,
-      24,
+      32,
     ],
     [
       "SELECT id, sum(v) OVER (ORDER BY k, id) AS r FROM zpage WHERE v < 0 ORDER BY k, id LIMIT 100",
@@ -636,6 +641,51 @@ it("keeps zero-match residual page walks within a small probe budget", async () 
     expect(text(page.rows), sql).toEqual(text(expected));
     expect(page.found, sql).toBeNull();
     expect(page.tested, sql).toBeLessThanOrEqual(maxTested);
+  }
+
+  // A matching query with an initial 25-row non-matching gap must still succeed on the page walk
+  // (kills ZERO_MATCH_BUDGET_CAP = 0).
+  {
+    const gapSql =
+      "SELECT id, j->>'k' AS k FROM zpage WHERE id > 25 AND j->>'k' = 'k3' ORDER BY id LIMIT 10";
+    const page = await paged(gapSql, 20_000);
+    const expected = (await pg.query<Record<string, unknown>>(gapSql)).rows;
+    expect(text(page.rows), gapSql).toEqual(text(expected));
+    expect(page.found, gapSql).not.toBeNull();
+    expect(page.found, gapSql).toBeGreaterThanOrEqual(10);
+  }
+
+  // After matching an early row, a very sparse filter (row 1 + every 500th row = 41 total) for
+  // LIMIT 50 must still give up early via the affordable-cost extrapolation check (not burn the
+  // whole budget).
+  {
+    const sparseSql =
+      "SELECT id, j->>'k' AS k FROM zpage WHERE (id = 1 OR id % 500 = 0) AND j->>'k' <> 'z' ORDER BY id LIMIT 50";
+    const page = await paged(sparseSql, 20_000);
+    const expected = (await pg.query<Record<string, unknown>>(sparseSql)).rows;
+    expect(text(page.rows), sparseSql).toEqual(text(expected));
+    expect(page.found, sparseSql).toBeNull();
+    expect(page.tested, sparseSql).toBeLessThan(300);
+  }
+
+  // Matching residual filters at 5%, 10%, and 20% match rates across shifted windows must not
+  // falsely abort from a small initial sample (S2).
+  for (const [label, width, limit] of [
+    ["20% LIMIT 50", 20, 50],
+    ["10% LIMIT 10", 10, 10],
+    ["5% LIMIT 10", 5, 10],
+  ] as const) {
+    let fallbacks = 0;
+    for (let w = 0; w < 6; w++) {
+      const lo = w * 13;
+      const hi = lo + width;
+      const sql = `SELECT id FROM zpage WHERE v >= ${String(lo)} AND v < ${String(hi)} ORDER BY id LIMIT ${String(limit)}`;
+      const page = await paged(sql, 100_000);
+      const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+      expect(text(page.rows), `${label} w=${String(w)}`).toEqual(text(expected));
+      if (page.found === null) fallbacks++;
+    }
+    expect(fallbacks, label).toBe(0);
   }
 
   // Matching residual filters still succeed and stay early under the same finite budget.
@@ -651,6 +701,107 @@ it("keeps zero-match residual page walks within a small probe budget", async () 
     expect(page.found, sql).toBeDefined();
   }
 });
+
+it("charges OrderedPage's grant for JSON residual filter buffers", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS jcharge");
+  await both("CREATE TABLE jcharge (id INT PRIMARY KEY, j JSONB NOT NULL)");
+  await both(
+    `INSERT INTO jcharge SELECT g, ('{"k":"' || repeat('a', 50000) || (g % 3) || '"}')::jsonb FROM generate_series(1, 30) AS s(g)`,
+  );
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+  const origTryAdmit = Governor.prototype.tryAdmit;
+  let maxPageGrantBytes = 0;
+  const spy = vi.spyOn(Governor.prototype, "tryAdmit").mockImplementation(function (
+    this: Governor,
+    req,
+  ) {
+    const grant = origTryAdmit.call(this, req);
+    if (grant === null || !req.label.includes("/ordered-page#")) return grant;
+    let used = 0;
+    const origAlloc = grant.allocate.bind(grant);
+    const origFree = grant.free.bind(grant);
+    vi.spyOn(grant, "allocate").mockImplementation((bytes: number) => {
+      const ok = origAlloc(bytes);
+      if (ok) {
+        used += bytes;
+        if (used > maxPageGrantBytes) maxPageGrantBytes = used;
+      }
+      return ok;
+    });
+    vi.spyOn(grant, "free").mockImplementation((bytes: number) => {
+      used = Math.max(0, used - bytes);
+      origFree(bytes);
+    });
+    return grant;
+  });
+  try {
+    const sql =
+      "SELECT id FROM jcharge WHERE length(j->>'k') > 1000 ORDER BY id LIMIT 5";
+    const page = await paged(sql, Infinity);
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    expect(text(page.rows)).toEqual(text(expected));
+    expect(page.found).not.toBeNull();
+    // 50 KB per row across 30 rows in the JSON residual buffer must be charged to the grant.
+    expect(maxPageGrantBytes).toBeGreaterThan(200_000);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each(seedsFor("next-ordered-page-residual", [0x0b21, 0x0b22]))(
+  "matches PostgreSQL across generated residual match rates, gaps, and limits (seed %i)",
+  async (seed) => {
+    const reach = createReach<string>("ordered page residuals", ORDERED_PAGE_RESIDUAL_REACH);
+    core = await new StorageCore().open();
+    await pg.exec("DROP TABLE IF EXISTS rpage");
+    await both(
+      "CREATE TABLE rpage (id INT PRIMARY KEY, bucket INT NOT NULL, j JSONB NOT NULL)",
+    );
+    await both(
+      `INSERT INTO rpage
+       SELECT g, ((g * 7919 + ${String(seed)}) % 100),
+         ('{"b":' || ((g * 7919 + ${String(seed)}) % 100) || ',"k":"k' || (g % 5) || '"}')::jsonb
+       FROM generate_series(1, 5000) AS s(g)`,
+    );
+    const residualCase = fc.record({
+      rate: fc.constantFrom(0, 1, 5, 10, 20, 50),
+      clusteredGap: fc.boolean(),
+      json: fc.boolean(),
+      limit: fc.constantFrom(1, 10, 50),
+      desc: fc.boolean(),
+    });
+    await fc.assert(
+      fc.asyncProperty(residualCase, async ({ rate, clusteredGap, json, limit, desc }) => {
+        reach.beginHistory();
+        const gapPred = clusteredGap ? (desc ? "id < 4970 AND " : "id > 30 AND ") : "";
+        const valPred =
+          rate === 0
+            ? json
+              ? "j->>'k' = 'none'"
+              : "bucket < 0"
+            : json
+              ? `(j->>'b')::int < ${String(rate)}`
+              : `bucket < ${String(rate)}`;
+        const dir = desc ? "DESC" : "ASC";
+        const sql = `SELECT id FROM rpage WHERE ${gapPred}${valPred} ORDER BY id ${dir} LIMIT ${String(limit)}`;
+        const page = await paged(sql, 5_000);
+        const scan = await paged(sql, 0);
+        const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+        expect(text(page.rows), sql).toEqual(text(scan.rows));
+        expect(text(page.rows), sql).toEqual(text(expected));
+        reach.reach(`match rate ${String(rate)}%`);
+        reach.reach(clusteredGap ? "clustered gap before match" : "scattered matches");
+        reach.reach(json ? "json residual" : "scalar residual");
+        if (page.found === null) reach.reach("gave up early");
+        else if (page.found !== undefined) reach.reach("page succeeded");
+      }),
+      { seed, numRuns: 90 },
+    );
+    reach.assertReached();
+  },
+  120_000,
+);
 
 it("keeps ties at both ends of bothEnds min/max (preserving NUMERIC display scale)", async () => {
   core = await new StorageCore().open();

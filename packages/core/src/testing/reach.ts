@@ -17535,3 +17535,35 @@ export const JSON_SUSPEND_REACH = [
   "concurrent suspending queries",
   "aborted suspending query",
 ] as const;
+
+/** next/testing/ordered-page-pglite.test.ts: residual match rates, gaps, and budget limits (S2/S10). */
+export const ORDERED_PAGE_RESIDUAL_REACH = [
+  "match rate 0%",
+  "match rate 1%",
+  "match rate 5%",
+  "match rate 10%",
+  "match rate 20%",
+  "match rate 50%",
+  "clustered gap before match",
+  "scattered matches",
+  "json residual",
+  "scalar residual",
+  "page succeeded",
+  "gave up early",
+] as const;
+
+/** next/testing/page-first-pglite.test.ts: skew, match rates, LIMIT, and fallback paths (S7/S10). */
+export const PAGE_FIRST_SKEW_REACH = [
+  "even keys",
+  "skewed keys",
+  "rate 0.3%",
+  "rate 2%",
+  "rate 10%",
+  "rate 50%",
+  "small limit",
+  "large limit",
+  "with stats",
+  "without stats",
+  "fallback range used",
+  "fell through to scan",
+] as const;
