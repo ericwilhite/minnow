@@ -261,29 +261,78 @@ function identity(from: number, count: number): { rows: Uint16Array; count: numb
 
 const MERGE_SLICE_CMPS = 32;
 
-/** Synchronous insertion sort of one small run (avoids generator overhead on inner comparisons). */
-function insertionRunSync(
-  ids: Int32Array,
-  lo: number,
-  hi: number,
-  compare: (a: number, b: number) => number,
-): void {
-  for (let i = lo + 1; i < hi; i++) {
-    const value = ids[i] ?? 0;
-    let j = i - 1;
-    for (; j >= lo; j--) {
-      if (compare(ids[j] ?? 0, value) <= 0) break;
-      ids[j + 1] = ids[j] ?? 0;
-    }
-    ids[j + 1] = value;
+/** Classic TimSort minimum natural-run length in [16..32] for balanced run merges. */
+function minRunLength(n: number): number {
+  let r = 0;
+  while (n >= 32) {
+    r |= n & 1;
+    n >>>= 1;
   }
+  return n + r;
+}
+
+/** First index in `ids[base..base+len)` strictly greater than `key` (left-stable trim). */
+function gallopRight(
+  key: number,
+  ids: Int32Array,
+  base: number,
+  len: number,
+  compare: (a: number, b: number) => number,
+): number {
+  if (len === 0 || compare(ids[base] ?? 0, key) > 0) return 0;
+  let lastOfs = 0;
+  let ofs = 1;
+  while (ofs < len && compare(ids[base + ofs] ?? 0, key) <= 0) {
+    lastOfs = ofs;
+    ofs = (ofs << 1) + 1;
+    if (ofs <= 0) ofs = len;
+  }
+  if (ofs > len) ofs = len;
+  let lo = lastOfs + 1;
+  let hi = ofs;
+  while (lo < hi) {
+    const mid = lo + ((hi - lo) >>> 1);
+    if (compare(ids[base + mid] ?? 0, key) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Count of leading elements in `ids[base..base+len)` strictly less than `key` (right-stable trim). */
+function gallopLeft(
+  key: number,
+  ids: Int32Array,
+  base: number,
+  len: number,
+  compare: (a: number, b: number) => number,
+): number {
+  if (len === 0 || compare(ids[base + len - 1] ?? 0, key) < 0) return len;
+  let lastOfs = 0;
+  let ofs = 1;
+  while (ofs < len && compare(ids[base + len - 1 - ofs] ?? 0, key) >= 0) {
+    lastOfs = ofs;
+    ofs = (ofs << 1) + 1;
+    if (ofs <= 0) ofs = len;
+  }
+  if (ofs > len) ofs = len;
+  let lo = len - ofs;
+  let hi = len - lastOfs - 1;
+  while (lo < hi) {
+    const mid = lo + ((hi - lo) >>> 1);
+    if (compare(ids[base + mid] ?? 0, key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /**
- * Sorts `ids` by `compare` (stably) in slices: insertion sort of runs of 8, then bottom-up
- * merges through `temp` (at least `ids.length`, the caller's charged scratch). Comparisons are
- * checked in batches of `MERGE_SLICE_CMPS`, since a comparison's cost is unbounded (wide keys,
- * decoded values); copies are checked every `SLICE_ROWS` elements.
+ * Sorts `ids` by `compare` (stably) in slices using a TimSort-style natural-run merge sort:
+ * detects ascending (`<=`) and descending (`>=`, reversing in place and restoring equal-key
+ * sub-runs for stability) natural runs, extends short runs via binary insertion sort, and merges
+ * balanced runs on a stack through `temp` (at least `ids.length`, the caller's charged scratch)
+ * with O(log N) boundary trimming. Comparisons are checked in batches of `MERGE_SLICE_CMPS`,
+ * since a comparison's cost is unbounded (wide keys, decoded values); copies and reversals are
+ * checked every `SLICE_ROWS` elements.
  */
 export function* mergeSortJob(
   ids: Int32Array,
@@ -292,52 +341,238 @@ export function* mergeSortJob(
   slice: Slice,
 ): Generator<void, void, void> {
   const n = ids.length;
-  const run = 8;
-  for (let lo = 0; lo < n; lo += run) {
-    insertionRunSync(ids, lo, Math.min(n, lo + run), compare);
-    if (slice.due()) yield;
-  }
-  if (n <= run) return;
-  let from: Int32Array = ids;
-  let to: Int32Array = temp.subarray(0, n);
-  for (let width = run; width < n; width *= 2) {
-    for (let lo = 0; lo < n; lo += 2 * width) {
-      const mid = Math.min(n, lo + width);
-      const hi = Math.min(n, lo + 2 * width);
-      let i = lo;
-      let j = mid;
-      let k = lo;
-      while (i < mid && j < hi) {
-        let cmps = MERGE_SLICE_CMPS;
-        while (cmps-- > 0 && i < mid && j < hi) {
-          to[k++] = compare(from[i] ?? 0, from[j] ?? 0) <= 0 ? (from[i++] ?? 0) : (from[j++] ?? 0);
+  if (n <= 1) return;
+
+  const minRun = minRunLength(n);
+  // Maximum pending runs for 2^31 elements under TimSort's Fibonacci stack invariant is < 64.
+  const runBase = new Int32Array(64);
+  const runLen = new Int32Array(64);
+  let top = 0;
+
+  let lo = 0;
+  while (lo < n) {
+    // 1. Scan next natural run: skip leading equal elements, then follow ascending (<=) or
+    //    descending (>=, reversing in place and restoring equal-key sub-runs for stability).
+    let runHi = lo + 1;
+    let cmps = MERGE_SLICE_CMPS;
+    if (runHi < n) {
+      let sawEq = false;
+      let firstCmp = compare(ids[lo] ?? 0, ids[runHi] ?? 0);
+      while (firstCmp === 0 && ++runHi < n) {
+        sawEq = true;
+        firstCmp = compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0);
+        if (--cmps === 0) {
+          cmps = MERGE_SLICE_CMPS;
+          if (slice.due()) yield;
         }
+      }
+      if (runHi < n) {
+        runHi++;
+        if (firstCmp > 0) {
+          while (runHi < n) {
+            const c = compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0);
+            if (c < 0) break;
+            if (c === 0) sawEq = true;
+            runHi++;
+            if (--cmps === 0) {
+              cmps = MERGE_SLICE_CMPS;
+              if (slice.due()) yield;
+            }
+          }
+          for (let l = lo, r = runHi - 1; l < r;) {
+            const steps = Math.min(SLICE_ROWS >>> 1, (r - l + 1) >>> 1);
+            for (let s = 0; s < steps; s++, l++, r--) {
+              const t = ids[l] ?? 0;
+              ids[l] = ids[r] ?? 0;
+              ids[r] = t;
+            }
+            if (l < r && slice.due()) yield;
+          }
+          if (sawEq) {
+            let eqStart = lo;
+            cmps = MERGE_SLICE_CMPS;
+            for (let i = lo + 1; i <= runHi; i++) {
+              let same = false;
+              if (i < runHi) {
+                same = compare(ids[eqStart] ?? 0, ids[i] ?? 0) === 0;
+                if (--cmps === 0) {
+                  cmps = MERGE_SLICE_CMPS;
+                  if (slice.due()) yield;
+                }
+              }
+              if (!same) {
+                for (let l = eqStart, r = i - 1; l < r;) {
+                  const steps = Math.min(SLICE_ROWS >>> 1, (r - l + 1) >>> 1);
+                  for (let s = 0; s < steps; s++, l++, r--) {
+                    const t = ids[l] ?? 0;
+                    ids[l] = ids[r] ?? 0;
+                    ids[r] = t;
+                  }
+                  if (l < r && slice.due()) yield;
+                }
+                eqStart = i;
+              }
+            }
+          }
+        } else {
+          while (runHi < n) {
+            if (compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0) > 0) break;
+            runHi++;
+            if (--cmps === 0) {
+              cmps = MERGE_SLICE_CMPS;
+              if (slice.due()) yield;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Extend short runs to `minRun` with stable binary insertion sort.
+    const force = Math.min(n - lo, minRun);
+    if (runHi - lo < force) {
+      const targetEnd = lo + force;
+      for (let i = runHi; i < targetEnd; i++) {
+        const pivot = ids[i] ?? 0;
+        let left = lo;
+        let right = i;
+        while (left < right) {
+          const mid = left + ((right - left) >>> 1);
+          if (compare(pivot, ids[mid] ?? 0) < 0) right = mid;
+          else left = mid + 1;
+          if (--cmps === 0) {
+            cmps = MERGE_SLICE_CMPS;
+            if (slice.due()) yield;
+          }
+        }
+        for (let k = i; k > left; k--) ids[k] = ids[k - 1] ?? 0;
+        ids[left] = pivot;
+      }
+      runHi = targetEnd;
+    }
+
+    // 3. Push run, maintain the 4-run TimSort balance invariant, and force-drain at `lo === n`.
+    runBase[top] = lo;
+    runLen[top] = runHi - lo;
+    top++;
+    lo = runHi;
+    while (top > 1) {
+      let m = top - 2;
+      if (lo < n) {
+        const lm = runLen[m] ?? 0;
+        const lm1 = runLen[m + 1] ?? 0;
+        const lmPrev = m > 0 ? (runLen[m - 1] ?? 0) : 0;
+        const lmPrev2 = m > 1 ? (runLen[m - 2] ?? 0) : 0;
+        if ((m > 0 && lmPrev <= lm + lm1) || (m > 1 && lmPrev2 <= lmPrev + lm)) {
+          if (lmPrev < lm1) m--;
+        } else if (lm > lm1) {
+          break;
+        }
+      } else if (m > 0 && (runLen[m - 1] ?? 0) < (runLen[m + 1] ?? 0)) {
+        m--;
+      }
+
+      let base1 = runBase[m] ?? 0;
+      let len1 = runLen[m] ?? 0;
+      const base2 = runBase[m + 1] ?? 0;
+      let len2 = runLen[m + 1] ?? 0;
+      runLen[m] = len1 + len2;
+      if (m === top - 3) {
+        runBase[m + 1] = runBase[m + 2] ?? 0;
+        runLen[m + 1] = runLen[m + 2] ?? 0;
+      }
+      top--;
+
+      // Already ordered across the boundary: zero copies.
+      if (compare(ids[base1 + len1 - 1] ?? 0, ids[base2] ?? 0) <= 0) {
         if (slice.due()) yield;
+        continue;
       }
-      while (i < mid) {
-        const end = Math.min(mid, i + SLICE_ROWS);
-        to.set(from.subarray(i, end), k);
-        k += end - i;
-        i = end;
-        if (i < mid && slice.due()) yield;
-      }
-      while (j < hi) {
-        const end = Math.min(hi, j + SLICE_ROWS);
-        to.set(from.subarray(j, end), k);
-        k += end - j;
-        j = end;
-        if (j < hi && slice.due()) yield;
-      }
-    }
-    const swap = from;
-    from = to;
-    to = swap;
-  }
-  if (from !== ids)
-    for (let at = 0; at < n; at += SLICE_ROWS) {
-      ids.set(from.subarray(at, Math.min(n, at + SLICE_ROWS)), at);
+
+      // O(log N) boundary trim: skip elements already in final sorted position.
+      const k = gallopRight(ids[base2] ?? 0, ids, base1, len1, compare);
+      base1 += k;
+      len1 -= k;
       if (slice.due()) yield;
+      if (len1 === 0) continue;
+
+      len2 = gallopLeft(ids[base1 + len1 - 1] ?? 0, ids, base2, len2, compare);
+      if (slice.due()) yield;
+      if (len2 === 0) continue;
+
+      if (len1 <= len2) {
+        if (len1 <= SLICE_ROWS) {
+          temp.set(ids.subarray(base1, base1 + len1), 0);
+        } else {
+          for (let off = 0; off < len1; off += SLICE_ROWS) {
+            const chunk = Math.min(SLICE_ROWS, len1 - off);
+            temp.set(ids.subarray(base1 + off, base1 + off + chunk), off);
+            if (off + chunk < len1 && slice.due()) yield;
+          }
+        }
+        let i = 0;
+        let j = base2;
+        const end2 = base2 + len2;
+        let dest = base1;
+        // After boundary trim, `ids[j] < temp[0]` is guaranteed.
+        ids[dest++] = ids[j++] ?? 0;
+        while (i < len1 && j < end2) {
+          let mCmps = MERGE_SLICE_CMPS;
+          while (mCmps-- > 0 && i < len1 && j < end2) {
+            ids[dest++] =
+              compare(temp[i] ?? 0, ids[j] ?? 0) <= 0 ? (temp[i++] ?? 0) : (ids[j++] ?? 0);
+          }
+          if (slice.due()) yield;
+        }
+        const rem = len1 - i;
+        if (rem > 0) {
+          if (rem <= SLICE_ROWS) {
+            ids.set(temp.subarray(i, i + rem), dest);
+          } else {
+            for (let off = 0; off < rem; off += SLICE_ROWS) {
+              const chunk = Math.min(SLICE_ROWS, rem - off);
+              ids.set(temp.subarray(i + off, i + off + chunk), dest + off);
+              if (off + chunk < rem && slice.due()) yield;
+            }
+          }
+        }
+      } else {
+        if (len2 <= SLICE_ROWS) {
+          temp.set(ids.subarray(base2, base2 + len2), 0);
+        } else {
+          for (let off = 0; off < len2; off += SLICE_ROWS) {
+            const chunk = Math.min(SLICE_ROWS, len2 - off);
+            temp.set(ids.subarray(base2 + off, base2 + off + chunk), off);
+            if (off + chunk < len2 && slice.due()) yield;
+          }
+        }
+        let i = base1 + len1 - 1;
+        let j = len2 - 1;
+        let dest = base2 + len2 - 1;
+        // After boundary trim, `ids[i] > temp[j]` is guaranteed.
+        ids[dest--] = ids[i--] ?? 0;
+        while (i >= base1 && j >= 0) {
+          let mCmps = MERGE_SLICE_CMPS;
+          while (mCmps-- > 0 && i >= base1 && j >= 0) {
+            ids[dest--] =
+              compare(ids[i] ?? 0, temp[j] ?? 0) <= 0 ? (temp[j--] ?? 0) : (ids[i--] ?? 0);
+          }
+          if (slice.due()) yield;
+        }
+        const rem = j + 1;
+        if (rem > 0) {
+          if (rem <= SLICE_ROWS) {
+            ids.set(temp.subarray(0, rem), base1);
+          } else {
+            for (let off = 0; off < rem; off += SLICE_ROWS) {
+              const chunk = Math.min(SLICE_ROWS, rem - off);
+              ids.set(temp.subarray(off, off + chunk), base1 + off);
+              if (off + chunk < rem && slice.due()) yield;
+            }
+          }
+        }
+      }
     }
+  }
 }
 
 /**

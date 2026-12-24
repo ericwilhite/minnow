@@ -438,8 +438,11 @@ class PartitionMap {
   }
 
   /**
-   * Sliced MSD byte-radix sort of `count` non-null `ByteSet` partition ids in `order[0..count]`
-   * using `temp` as scatter scratch (zero per-partition heap allocations, bounded slices).
+   * Sliced introspective MSD byte-radix sort of `count` non-null `ByteSet` partition ids in
+   * `order[0..count]` using `temp` as scatter scratch (zero per-partition heap allocations,
+   * byte-counted slice yields, shared-prefix skipping before leaf insertion sort, and fallback to
+   * `mergeSortJob` whenever a level hardly splits so every bucket shrinks by at least 25% every
+   * two levels and adversarial prefix chains stay O(N log N)).
    */
   *#radixSortTextGroups(
     order: Int32Array,
@@ -448,67 +451,120 @@ class PartitionMap {
     set: ByteSet,
     slice: Slice,
   ): SlicedJob<void> {
+    const SLICE_BYTES = 256 * 1024;
     const values = this.values;
     const { arena, starts: bStarts, ends: bEnds } = set;
+    const compareFromDepth =
+      (startDepth: number) =>
+      (a: number, b: number): number => {
+        const idA = values[a] as number;
+        const idB = values[b] as number;
+        const endA = bEnds[idA] ?? 0;
+        const endB = bEnds[idB] ?? 0;
+        const startA = Math.min((bStarts[idA] ?? 0) + startDepth, endA);
+        const startB = Math.min((bStarts[idB] ?? 0) + startDepth, endB);
+        return compareRanges(arena, startA, endA, arena, startB, endB);
+      };
     const counts = new Int32Array(257);
     const offsets = new Int32Array(257);
     const stack: number[] = [0, count, 0];
-    let leafRows = 0;
+    let workBytes = 0;
     while (stack.length > 0) {
-      const depth = stack.pop() ?? 0;
+      const rawDepth = stack.pop() ?? 0;
       const hi = stack.pop() ?? 0;
       const lo = stack.pop() ?? 0;
+      const stalled = rawDepth < 0;
+      const depth = stalled ? ~rawDepth : rawDepth;
       const len = hi - lo;
       if (len <= 1) continue;
-      if (len <= 32) {
-        for (let i = lo + 1; i < hi; i++) {
-          const gKey = order[i] ?? 0;
-          const idKey = values[gKey] as number;
-          const ks = (bStarts[idKey] ?? 0) + depth;
-          const ke = bEnds[idKey] ?? 0;
-          let j = i - 1;
-          while (j >= lo) {
-            const gCur = order[j] ?? 0;
-            const idCur = values[gCur] as number;
-            if (
-              compareRanges(
-                arena,
-                (bStarts[idCur] ?? 0) + depth,
-                bEnds[idCur] ?? 0,
-                arena,
-                ks,
-                ke,
-              ) <= 0
-            ) {
-              break;
-            }
-            order[j + 1] = gCur;
-            j--;
+      if (len === 2) {
+        const g0 = order[lo] ?? 0;
+        const g1 = order[lo + 1] ?? 0;
+        const id0 = values[g0] as number;
+        const id1 = values[g1] as number;
+        const s0 = (bStarts[id0] ?? 0) + depth;
+        const e0 = bEnds[id0] ?? 0;
+        const s1 = (bStarts[id1] ?? 0) + depth;
+        const e1 = bEnds[id1] ?? 0;
+        const l0 = e0 - s0;
+        const l1 = e1 - s1;
+        const common = l0 < l1 ? l0 : l1;
+        let k = 0;
+        while (k < common) {
+          const chunkEnd = Math.min(common, k + SLICE_BYTES);
+          while (k < chunkEnd && arena[s0 + k] === arena[s1 + k]) k++;
+          if (k < chunkEnd) break;
+          if (k < common) {
+            workBytes = 0;
+            if (slice.due()) yield;
           }
-          order[j + 1] = gKey;
         }
-        leafRows += len;
-        if (leafRows >= SLICE_ROWS) {
-          leafRows = 0;
+        workBytes += k + 32;
+        if (workBytes >= SLICE_BYTES) {
+          workBytes = 0;
           if (slice.due()) yield;
+        }
+        if (k < common ? (arena[s0 + k] ?? 0) > (arena[s1 + k] ?? 0) : l0 > l1) {
+          order[lo] = g1;
+          order[lo + 1] = g0;
         }
         continue;
       }
-      // Skip any shared prefix starting at `depth` in one pass (exits on element 1 if bytes differ).
+      // Skip any shared prefix starting at `depth` in one pass (counting compared bytes so long
+      // shared prefixes yield within the 8 ms slice budget) before small-group insertion sort so
+      // groups of <= 32 sharing a long prefix never re-scan it O(len^2) times.
       const id0 = values[order[lo] ?? 0] as number;
       const s0 = (bStarts[id0] ?? 0) + depth;
       let common = (bEnds[id0] ?? 0) - s0;
       for (let i = lo + 1; i < hi && common > 0; i++) {
-        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
         const id = values[order[i] ?? 0] as number;
         const si = (bStarts[id] ?? 0) + depth;
         const avail = (bEnds[id] ?? 0) - si;
         if (avail < common) common = avail;
         let k = 0;
-        while (k < common && arena[s0 + k] === arena[si + k]) k++;
+        while (k < common) {
+          const chunkEnd = Math.min(common, k + SLICE_BYTES);
+          while (k < chunkEnd && arena[s0 + k] === arena[si + k]) k++;
+          if (k < chunkEnd) break;
+          if (k < common) {
+            workBytes = 0;
+            if (slice.due()) yield;
+          }
+        }
         common = k;
+        workBytes += k + 32;
+        if (workBytes >= SLICE_BYTES) {
+          workBytes = 0;
+          if (slice.due()) yield;
+        }
       }
       const d = depth + common;
+      if (len <= 32) {
+        for (let i = lo + 1; i < hi; i++) {
+          const gKey = order[i] ?? 0;
+          const idKey = values[gKey] as number;
+          const ks = (bStarts[idKey] ?? 0) + d;
+          const ke = bEnds[idKey] ?? 0;
+          let j = i - 1;
+          while (j >= lo) {
+            const gCur = order[j] ?? 0;
+            const idCur = values[gCur] as number;
+            const cs = (bStarts[idCur] ?? 0) + d;
+            const ce = bEnds[idCur] ?? 0;
+            const cmp = compareRanges(arena, cs, ce, arena, ks, ke);
+            workBytes += Math.min(ce - cs, ke - ks) + 32;
+            if (workBytes >= SLICE_BYTES) {
+              workBytes = 0;
+              if (slice.due()) yield;
+            }
+            if (cmp <= 0) break;
+            order[j + 1] = gCur;
+            j--;
+          }
+          order[j + 1] = gKey;
+        }
+        continue;
+      }
       counts.fill(0);
       for (let i = lo; i < hi; i++) {
         if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
@@ -516,6 +572,27 @@ class PartitionMap {
         const pos = (bStarts[id] ?? 0) + d;
         const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
         counts[bucket] = (counts[bucket] ?? 0) + 1;
+      }
+      let maxBucket = 0;
+      for (let b = 1; b < 257; b++) {
+        const c = counts[b] ?? 0;
+        if (c > maxBucket) maxBucket = c;
+      }
+      // Fall back to O(N log N) merge sort before scattering when one non-ending bucket holds
+      // >= 75% of the range and either some strings ended here (extending chain `repeat('a', g)`)
+      // or the previous level already stalled (leading spaces / `repeat('a', g % 1500) || 'b'` /
+      // `node/node/...`). Allowing a single unbalanced split when `counts[0] === 0` lets radix
+      // peel off 1% outliers before skipping long shared prefixes (e.g. 99% URLs) in one pass,
+      // while keeping depth strictly bounded by 2 log_{4/3}(N).
+      const poorSplit = maxBucket * 4 >= len * 3;
+      if (poorSplit && (stalled || (counts[0] ?? 0) > 0)) {
+        yield* mergeSortJob(
+          order.subarray(lo, hi),
+          temp.subarray(lo, hi),
+          compareFromDepth(d),
+          slice,
+        );
+        continue;
       }
       let sum = lo;
       for (let b = 0; b < 257; b++) {
@@ -538,10 +615,14 @@ class PartitionMap {
         if (slice.due()) yield;
       }
       // Bucket 0 holds strings that ended at `d` (unique in ByteSet); push remaining buckets > 1.
+      const nextDepth = d + 1;
       let cursor = lo + (counts[0] ?? 0);
       for (let b = 1; b < 257; b++) {
         const c = counts[b] ?? 0;
-        if (c > 1) stack.push(cursor, cursor + c, d + 1);
+        if (c > 1) {
+          const childDepth = poorSplit && c === maxBucket ? ~nextDepth : nextDepth;
+          stack.push(cursor, cursor + c, childDepth);
+        }
         cursor += c;
       }
     }

@@ -1354,6 +1354,16 @@ export const REFUSED_BATCH_REACH = [
  * balanced merges, 1-row window partition batching, and ValueStore bulk growth
  * (next/testing/sort-runs-pglite.test.ts).
  */
+export const DECIMAL_COMPARE_SCALE_REACH = [
+  "equal scale",
+  "near scale boundary (diff 64)",
+  "far scale exponent bound",
+  "far scale negative sign",
+  "far scale prefix digits",
+  "far scale trailing zeros equal",
+  "huge scale zero",
+] as const;
+
 export const SORT_RUNS_SWEEP_REACH = [
   "unconstrained numeric batched under tight grant",
   "window fallback batched across cap sweep",
@@ -1365,6 +1375,14 @@ export const SORT_RUNS_SWEEP_REACH = [
   "wide numeric multi-column merge without second loan",
   "wide numeric with nulls across 0..100%",
   "narrow 32-column post-reclaim step shrink",
+  "unified page budget across types, column counts, and value sizes",
+  "spilled output batches stay full-sized across types and widths",
+  "multi-column text sort finishes under tight memory",
+  "HeldRow.hold pins its step across multi-column varlen growth",
+  "compare-mode operand loan repays before spill-page staging",
+  "mergeNarrowBatch recounts pageHeld after mid-stage flush",
+  "with-ties wide text sort omits spill key and finishes",
+  "one-row wide decimal page observed and merged",
   "final merge output reserve prevents second loan",
   "intermediate stage reserve prevents merge loans",
   "two-way merge pin handles oversized wide-decimal runs",
@@ -1374,6 +1392,12 @@ export const SORT_RUNS_SWEEP_REACH = [
   "single-row window null text partition reconstructed",
   "window fallback releases grouped metadata early",
   "window text partition order sliced",
+  "text partition radix fallback on extending prefix chains",
+  "text partition long shared prefix yields by bytes",
+  "text partition small group skips shared prefix before insertion sort",
+  "text partition radix peels outliers before skipping long shared prefix",
+  "mergeSortJob fast paths preserve stability and slice yields",
+  "mergeSortJob detects natural descending and ascending runs stably",
   "value store bulk growth under minor dead bytes",
   "group values arena compacts when over half dead",
   "slice yield bound on multi-key and equal-prefix sort",
