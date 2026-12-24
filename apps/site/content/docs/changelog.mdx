@@ -282,8 +282,9 @@ for the semver and stored-format compatibility policy.
     and again, and no longer read one side of the join once for every row of the other.
   - Joins of tables with many `NUMERIC` columns complete under the same conditions.
   - `UPDATE ... FROM` with several matches takes the first source row in that case too.
-  - `ORDER BY` queries over large `NUMERIC` columns, wide tables, or tight memory limits finish
-    without stalling or failing early, and rewrite less temporary data when many runs are merged.
+  - Spilled `ORDER BY` and `FETCH FIRST ... WITH TIES` queries use fewer runs and merge passes
+    under tight memory limits, avoid premature out-of-memory failures on wide `NUMERIC` and
+    multi-column text inputs, and rewrite less temporary data when many runs are merged.
   - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, stay within the memory limit over
     repeated text, `NUMERIC`, `JSON`, or array values, and run faster when memory is tight.
   - Window queries where most partitions have a single row run several times faster, and sorting
