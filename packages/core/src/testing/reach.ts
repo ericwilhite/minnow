@@ -139,6 +139,25 @@ export const ADMINISTRATION_WINDOW_REACH = [
   "a change not run again",
 ] as const;
 
+/** next/testing/transaction-window.test.ts: a transaction among other requests of its client. */
+export const TRANSACTION_WINDOW_REACH = [
+  "a callback transaction",
+  "a transaction on the default session",
+  "more statements than the window",
+  "statements awaited one by one",
+  "statements sent in groups",
+  "more waiting requests than the window",
+  "other transactions wait",
+  "beside an open cursor",
+  "groups of statements beside a cursor that holds the window",
+  "groups of statements beside a cursor that only reads",
+  "a lost connection among more than a window",
+  "nothing but waiting requests",
+  "closed among more than a window",
+  "closed while the default session holds the turn",
+  "closed among a few",
+] as const;
+
 /** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
 export const OLDER_READER_REACH = [
   "a reader older than a memtable that was flushed",

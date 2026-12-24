@@ -1099,6 +1099,7 @@ class Connection {
         sequence: request.seq,
         sentAtMs: request.sentAtMs,
         resolvedThrough: request.resolvedThrough,
+        ...(request.unresolved === undefined ? {} : { unresolved: request.unresolved }),
       },
       this.#server.now(),
     );

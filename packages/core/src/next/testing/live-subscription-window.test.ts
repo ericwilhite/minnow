@@ -189,7 +189,8 @@ it("a live query closed while it waits never reaches the owner, and the others r
   const { client, posted } = await tab(await start());
   const seen = subscribe(client, 1_000);
   const closed = seen.filter((_, i) => i % 2 === 1);
-  for (const one of closed) one.handle.close();
+  // The waiting ones first: closing one that was sent makes room for the next that waits.
+  for (const one of closed.reverse()) one.handle.close();
   await all(
     seen.filter((_, i) => i % 2 === 0),
     0,
@@ -278,16 +279,8 @@ it.each([true, false])(
     );
     await client.reconnect(open(owner).port);
     await owner.client.query("UPDATE t SET v = 1");
-    if (!queryOnly) {
-      // A cursor that may write holds the window until it is closed (owner/sequence.ts "Rules"):
-      // the live queries past it wait, and keep waiting without an error.
-      await vi.waitFor(() => {
-        expect(seen.filter((one) => one.values.at(-1) === 1)).toHaveLength(255);
-      });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(outcome(seen).refused).toBe(0);
-      cursor.close();
-    }
+    // An open cursor takes one place of the window (owner/sequence.ts "Rules"), whether it may
+    // write or not: the live queries get past it while it is open.
     await all(seen, 1);
     cursor.close();
     await cursor.done.catch(() => undefined);

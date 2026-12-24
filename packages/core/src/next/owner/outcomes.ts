@@ -53,7 +53,10 @@ export interface OwnerLedger {
    * `none` (a request refused during a replacement or cancelled before it ran is answered so).
    */
   peek(
-    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    request: Pick<
+      RequestIdentity,
+      "clientId" | "sequence" | "sentAtMs" | "resolvedThrough" | "unresolved"
+    >,
     nowMs: number,
   ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" };
   /** The outcome it holds for a request, read without admitting anything. */
@@ -165,6 +168,7 @@ export function ledgerIdentity(
     readonly seq: number;
     readonly sentAtMs: number;
     readonly resolvedThrough: number;
+    readonly unresolved?: readonly number[];
     readonly generation: number;
   },
   session: number,
@@ -178,5 +182,6 @@ export function ledgerIdentity(
     sequence: header.seq,
     sentAtMs: header.sentAtMs,
     resolvedThrough: header.resolvedThrough,
+    ...(header.unresolved === undefined ? {} : { unresolved: header.unresolved }),
   };
 }

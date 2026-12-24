@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CLIENT_RETRY_WINDOW_MS,
   MAX_OUTSTANDING_REQUESTS,
+  MAX_UNRESOLVED,
   RequestLedger,
   type RequestIdentity,
 } from "./ledger.js";
@@ -72,6 +73,44 @@ describe("exactly-once request ledger", () => {
     expect(ledger.size).toBe(0);
     expect(ledger.admit(request(1, { resolvedThrough: 1 }), T0).kind).toBe("stale");
     expect(ledger.admit(request(300, { resolvedThrough: 1 }), T0).kind).toBe("window");
+  });
+
+  it("takes a request past the window with the list of unresolved ones, and drops the rest", () => {
+    const ledger = new RequestLedger();
+    ledger.admit(request(1), T0);
+    ledger.admit(request(2), T0);
+    ledger.record("c1", 1, committed(10, 1));
+    ledger.record("c1", 2, committed(11, 1));
+    const far = request(400, { unresolved: [1, 400] });
+    // Asked without admitting: nothing is acknowledged by it.
+    expect(ledger.peek(far, T0)).toEqual({ kind: "none" });
+    expect(ledger.size).toBe(2);
+    expect(ledger.admit(far, T0).kind).toBe("execute");
+    expect(ledger.size).toBe(1);
+    // Resolved ones are stale, whichever way it was said; the first one is still answered.
+    for (const sequence of [2, 3, 399])
+      expect(ledger.admit(request(sequence), T0).kind, String(sequence)).toBe("stale");
+    expect(ledger.admit(request(1), T0).kind).toBe("duplicate");
+    // A list sent earlier that arrives later takes nothing back.
+    expect(ledger.admit(request(300, { unresolved: [1, 2, 300] }), T0).kind).toBe("stale");
+    expect(ledger.admit(request(401, { unresolved: [400, 401] }), T0).kind).toBe("execute");
+    expect(ledger.size).toBe(0);
+    // A checkpoint holds no list: the next request that needs one brings it.
+    ledger.record("c1", 400, committed(12, 1));
+    const restored = RequestLedger.restore(ledger.checkpoint(), T0);
+    expect(restored.admit(request(400, { unresolved: [400, 401] }), T0).kind).toBe("duplicate");
+    expect(restored.admit(request(402, { unresolved: [402] }), T0).kind).toBe("execute");
+    expect(restored.size).toBe(0);
+  });
+
+  it("refuses a request past the window that no list names, and a list past its bound", () => {
+    const ledger = new RequestLedger();
+    ledger.admit(request(1), T0);
+    ledger.record("c1", 1, committed(10, 1));
+    expect(ledger.admit(request(400, { unresolved: [1, 399] }), T0).kind).toBe("window");
+    const list = Array.from({ length: MAX_UNRESOLVED + 1 }, (_, i) => i + 1_000);
+    expect(ledger.admit(request(1_000, { unresolved: list }), T0).kind).toBe("window");
+    expect(ledger.admit(request(1_001, { unresolved: list.slice(1) }), T0).kind).toBe("execute");
   });
 
   it("enforces expiry at the receiver and keeps every outcome an accepted retry needs", () => {

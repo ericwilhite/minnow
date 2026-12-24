@@ -462,11 +462,11 @@ function makeResult(
 
 const WINDOW_PRIORITY_HEADROOM = 64;
 /**
- * Maximum total in-flight + locally queued non-cursor requests allowed while an earlier request
- * pins `resolvedThrough`. Open cursors keep the 256-request protocol window bound (`maxOutstanding`)
- * because a cursor waits for its own caller to pull frames, so queueing further requests behind a
- * full cursor-pinned window would deadlock rather than drain. A live query the client itself
- * subscribes again (`ClientLiveState.restarting`) is under neither limit.
+ * Maximum total in-flight + locally queued non-cursor requests. Open cursors keep the 256-request
+ * protocol window bound (`maxOutstanding`) because a cursor waits for its own caller to pull
+ * frames, so queueing further requests behind a window full of cursors would deadlock rather than
+ * drain. Three are under neither limit: the next request of an open transaction (`#ownPlace`), a
+ * ROLLBACK, and a live query the client itself subscribes again (`ClientLiveState.restarting`).
  */
 const MAX_NON_CURSOR_WINDOW_WAITERS = 4_096;
 
@@ -476,6 +476,10 @@ const MAX_NON_CURSOR_WINDOW_WAITERS = 4_096;
  * requests and these.
  */
 const MAX_RELEASED_ADMINISTRATION = 64;
+
+/** The session a queued request belongs to, if any. */
+const sessionOf = ({ body }: WindowWaiter): number | null =>
+  (body as { readonly session?: number } | null)?.session ?? null;
 
 /** A session-free administration command, other than the steps of a snapshot transfer. */
 const isAdministration = (body: Body): boolean =>
@@ -2016,9 +2020,18 @@ export class ProtocolClient {
     const cursorBlocked = blocking !== undefined && blocking.cursor !== null;
     const restarting = options.live?.restarting === true;
     const totalInFlight = this.pendingCount;
-    if (totalInFlight >= maxOutstanding && !restarting && !dequeued) {
+    const passesCursors = this.#passesCursors(session, body);
+    // Looked up only where it can matter: a transaction's every statement comes through here.
+    const ownPlace =
+      passesCursors &&
+      (totalInFlight >= maxOutstanding ||
+        this.#sequencer.remainingWindow <= WINDOW_PRIORITY_HEADROOM) &&
+      this.#ownPlace(session);
+    const limited = !restarting && !dequeued && !ownPlace && body.t !== "rollback";
+    if (totalInFlight >= maxOutstanding && limited) {
       const hasCursor =
-        cursor !== null || [...this.#pending.values()].some((pending) => pending.cursor !== null);
+        cursor !== null ||
+        (!passesCursors && [...this.#pending.values()].some((pending) => pending.cursor !== null));
       const maxQueued = hasCursor
         ? maxOutstanding
         : Math.max(maxOutstanding, MAX_NON_CURSOR_WINDOW_WAITERS);
@@ -2039,11 +2052,17 @@ export class ProtocolClient {
       this.#prioritizeDefaultSessionWaiters();
     const needsWindowWait =
       behindWaiters ||
-      !this.#sequencer.canIssue ||
-      (!priority && !cursorBlocked && this.#sequencer.remainingWindow <= WINDOW_PRIORITY_HEADROOM);
+      (!ownPlace &&
+        (!this.#sequencer.canIssue ||
+          (!priority &&
+            !cursorBlocked &&
+            this.#sequencer.remainingWindow <= WINDOW_PRIORITY_HEADROOM)));
     // A dequeued request has waited its turn, and the drain found room for it.
     if (needsWindowWait && !dequeued) {
-      if (!this.#sequencer.canIssue && ((cursorBlocked && !restarting) || cursor !== null))
+      if (
+        !this.#sequencer.canIssue &&
+        ((cursorBlocked && !restarting && !passesCursors) || cursor !== null)
+      )
         return this.#refuse(windowFull(), cursor);
       if (cursor === null) {
         const task = this.#enqueueWindowWaiter(body, options, signal, transfer, priority);
@@ -2052,7 +2071,7 @@ export class ProtocolClient {
         return task;
       }
     }
-    const seq = this.#sequencer.issue();
+    const seq = this.#sequencer.issue(ownPlace);
     if (seq === null) return this.#refuse(windowFull(), cursor);
     // A request that may open, end or change a transaction never means the same on a fresh
     // connection: it is never resendable, so a new owner refuses it rather than running it.
@@ -2130,6 +2149,49 @@ export class ProtocolClient {
       retired,
       sent: () => pending.sent,
     };
+  }
+
+  /**
+   * Whether a request of `session` may go past a full window: the session has a transaction open
+   * and nothing of it waits for a reply. What fills the window may be waiting for that very
+   * transaction to end (one write transaction runs at a time), so it must always get on, or none
+   * of them does (sequence.ts "Rules"). One place each is enough: a session's requests run one
+   * after another. With requests of the session queued here, the first of them takes the place
+   * (#drainWindowWaiters).
+   */
+  #ownPlace(session: number | null): boolean {
+    if (!this.#hasTransaction(session)) return false;
+    for (const pending of this.#pending.values()) if (pending.session === session) return false;
+    return true;
+  }
+
+  /** Whether the owner's last reply left a transaction open in `session`, failed or not. */
+  #hasTransaction(session: number | null): boolean {
+    return session !== null && (this.#sessions.get(session) ?? "idle") !== "idle";
+  }
+
+  /**
+   * Whether a request waits its turn behind an open cursor rather than being refused: one of an
+   * open transaction, or a ROLLBACK. The transaction a ROLLBACK ends may still be about to begin
+   * (`close()`), and then nobody else would end it.
+   */
+  #passesCursors(session: number | null, body: Body | null): boolean {
+    return body?.t === "rollback" || this.#hasTransaction(session);
+  }
+
+  /** The first queued request of a session that has its own place (#ownPlace), if any. */
+  #waiterWithOwnPlace(): WindowWaiter | undefined {
+    const open = new Set<number>();
+    for (const session of this.#sessions.keys()) if (this.#ownPlace(session)) open.add(session);
+    if (open.size === 0) return undefined;
+    // A session's requests are all in the first queue, or the ones there are the older ones
+    // (#prioritizeDefaultSessionWaiters).
+    for (const queue of [this.#priorityWaiters, this.#normalWaiters])
+      for (const waiter of queue) {
+        const session = sessionOf(waiter);
+        if (session !== null && open.has(session)) return waiter;
+      }
+    return undefined;
   }
 
   /**
@@ -2299,6 +2361,7 @@ export class ProtocolClient {
       }
     }
     const cancelled = retry && (pending.cancelRequested || pending.signal?.aborted === true);
+    const { unresolved } = this.#sequencer;
     const message = {
       ...body,
       ...(releases === null ? {} : { releases }),
@@ -2306,6 +2369,7 @@ export class ProtocolClient {
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,
       resolvedThrough: this.#sequencer.resolvedThrough,
+      ...(unresolved === null ? {} : { unresolved }),
       live: this.#livenessHeld,
       resendable,
       retry,
@@ -2412,11 +2476,10 @@ export class ProtocolClient {
   }
 
   /**
-   * Queues a non-cursor request locally while an earlier server-bound request pins
-   * `resolvedThrough` near `MAX_OUTSTANDING_REQUESTS` (sequence.ts "Rules": beyond the window, the
-   * client queues locally). Reserving `WINDOW_PRIORITY_HEADROOM` slots prevents fast standalone
-   * reads and live subscriptions from starving an open transaction's statements, COMMIT, or
-   * ROLLBACK.
+   * Queues a non-cursor request locally while the window is full (sequence.ts "Rules": beyond the
+   * window, the client queues locally). Reserving `WINDOW_PRIORITY_HEADROOM` places keeps
+   * standalone requests from starving an open transaction's statements, COMMIT, or ROLLBACK, and
+   * each open transaction has a place of its own besides (#ownPlace).
    */
   #enqueueWindowWaiter(
     body: Body,
@@ -2463,6 +2526,26 @@ export class ProtocolClient {
     };
   }
 
+  /**
+   * Gives up the BEGIN of `session` if no owner has seen it: it opens nothing, and there is nothing
+   * to roll back. False once it was sent. A ROLLBACK sent instead would pass a BEGIN that waits
+   * here, end nothing, and leave the transaction that BEGIN then opens to nobody.
+   */
+  withdrawBegin(session: number): boolean {
+    const mine = (body: Body | null) => body?.t === "begin" && body.session === session;
+    for (const waiter of this.#normalWaiters)
+      if (mine(waiter.body)) {
+        this.#withdrawWaiter(waiter, formatted(new ClientClosedError()));
+        return true;
+      }
+    for (const pending of this.#pending.values())
+      if (!pending.sent && mine(pending.body)) {
+        this.#fail(pending, formatted(new ClientClosedError()));
+        return true;
+      }
+    return false;
+  }
+
   /** Whether `waiter` still waited: it is about to be sent, or never will be. */
   #leaveQueue(waiter: WindowWaiter): boolean {
     if (!waiter.queue.delete(waiter)) return false;
@@ -2498,8 +2581,7 @@ export class ProtocolClient {
    */
   #prioritizeDefaultSessionWaiters(): boolean {
     const priority = this.#priorityWaiters;
-    const mine = ({ body }: WindowWaiter) =>
-      (body as { readonly session?: number } | null)?.session === 0;
+    const mine = (waiter: WindowWaiter) => sessionOf(waiter) === 0;
     for (const waiter of [...this.#normalWaiters].filter(mine)) {
       this.#normalWaiters.delete(waiter);
       waiter.queue = priority;
@@ -2508,11 +2590,18 @@ export class ProtocolClient {
     return [...priority].some(mine);
   }
 
-  /** `keepRestarts`: a live query's restart waits on (`ClientLiveState.restarting`). */
-  #rejectWindowWaiters(error: Error, keepRestarts = false): void {
+  /**
+   * `blocked`: only those that wait for a cursor's caller. A live query's restart
+   * (`ClientLiveState.restarting`) waits on, and so does a request of an open transaction, which
+   * goes once the one before it is answered (#passesCursors).
+   */
+  #rejectWindowWaiters(error: Error, blocked = false): void {
     // All leave their queues before any is told.
     const waiters = [...this.#priorityWaiters, ...this.#normalWaiters].filter(
-      ({ options }) => !(keepRestarts && options.live?.restarting),
+      (waiter) =>
+        !blocked ||
+        (waiter.options.live?.restarting !== true &&
+          !this.#passesCursors(sessionOf(waiter), waiter.body)),
     );
     for (const waiter of waiters) this.#leaveQueue(waiter);
     for (const waiter of waiters) this.#dismissWaiter(waiter, error);
@@ -2529,6 +2618,7 @@ export class ProtocolClient {
         if (cursorBlocked || this.#sequencer.remainingWindow > WINDOW_PRIORITY_HEADROOM)
           waiter ??= this.#normalWaiters.values().next().value;
       }
+      waiter ??= this.#waiterWithOwnPlace();
       if (waiter === undefined) {
         // If an open user cursor now sits at the head of a completely full window, waiting would
         // deadlock the caller: reject queued waiters with the same full-window RangeError. A live
