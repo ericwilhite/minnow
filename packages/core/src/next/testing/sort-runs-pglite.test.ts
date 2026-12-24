@@ -21,7 +21,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, SORT_RUNS_SWEEP_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { Governor, MemoryAdmissionError } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError, bigintBytes } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemorySpillFile, MemorySpillService } from "../spill/memory-spill.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -40,6 +40,7 @@ import {
 import { GroupValues } from "../exec/agg/values.js";
 import { drive, TaskClock } from "../exec/pipeline.js";
 import { SortOperator, sortMinimumBytes } from "../exec/sort.js";
+import { PageWriter, decodePage, wideDecimalSlotBytes } from "../exec/spill-pages.js";
 import { Pool } from "../exec/spill-pool.js";
 import { WindowOperator, windowMinimumBytes, type WindowSpec } from "../exec/window.js";
 import { GroupedRows } from "../exec/window-sort.js";
@@ -1265,6 +1266,421 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
       // (c) Fails with 53200 second loan when `pinTwoWayStep` is removed.
       await runPinnedWide("pin-2way", 1_000, 8, 2_000, 1, false);
       reach.reach("two-way merge pin handles oversized wide-decimal runs");
+
+      // 7. Item 5 (`S3-slot-round-down`): `wideDecimalSlotBytes` must round up 64-bit limbs and
+      //    never undercharge `decodePage` relative to `bigintBytes`.
+      expect(wideDecimalSlotBytes(1)).toBe(24);
+      expect(wideDecimalSlotBytes(8)).toBe(24);
+      expect(wideDecimalSlotBytes(9)).toBe(32);
+      expect(wideDecimalSlotBytes(17)).toBe(40);
+      {
+        const sampleVals = Array.from(
+          { length: 24 },
+          (_, k) => (1n << BigInt((k + 1) * 8 - 2)) + 3n,
+        );
+        const vec: Vector = {
+          form: "flat",
+          type: ANYNUM,
+          length: sampleVals.length,
+          validity: null,
+          data: {
+            layout: "decimal",
+            scale: null,
+            scales: new Uint16Array(sampleVals.length),
+            coefficients: { repr: "wide", values: sampleVals },
+            specials: null,
+          },
+        };
+        const unlimited = { allocate: () => true, free: () => undefined };
+        const writer = new PageWriter(unlimited, 16 * 1024);
+        const encoded = writer.encode(
+          { queryId: 1, run: 0, partition: 0, sequence: 0 },
+          [vec],
+          sampleVals.length,
+        );
+        expect(encoded).not.toBeNull();
+        if (encoded !== null) {
+          const decoded = decodePage(encoded, [ANYNUM], unlimited);
+          expect("needed" in decoded).toBe(false);
+          if (!("needed" in decoded)) {
+            expect(decoded.charged).toBe(writer.lastWideBytes);
+            let sum = 0;
+            for (const v of sampleVals) sum += bigintBytes(v);
+            expect(decoded.charged).toBeGreaterThanOrEqual(sum);
+          }
+        }
+      }
+
+      // 8. Item 5 (`S1-row-wide-unobserved`): 1-row wide-decimal pages written via `#writeRow`
+      //    (8 cols x 260,000 bits => ~260 KiB encoded + ~260 KiB decoded = ~520 KiB held/row)
+      //    must observe `lastWideBytes` so Phase 2 reserves the full workspace in one loan.
+      {
+        const types: PhysicalType[] = [
+          INT,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+          ANYNUM,
+        ];
+        const min = sortMinimumBytes(types);
+        const cap = Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536;
+        const governor = new Governor(cap);
+        const spill = new MemorySpillService();
+        const grant = await governor.admit({
+          label: "one-row-wide-dec",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const baseBig = 1n << 260_000n;
+        let rowsOut = 0;
+        let prevKey: number | null = null;
+        const op = new SortOperator(
+          { types, keys: [asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 551 },
+          {
+            push(b) {
+              const col = b.columns[0];
+              if (col?.form === "flat" && col.data.layout === "i32") {
+                for (let i = 0; i < b.length; i++) {
+                  const cur = col.data.values[i] ?? 0;
+                  if (prevKey !== null && cur < prevKey) throw new Error("out of order");
+                  prevKey = cur;
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        let pin = 0;
+        try {
+          const rowsN = 10;
+          for (let at = 0; at < rowsN; at += 2) {
+            const len = Math.min(2, rowsN - at);
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: types.map((t, c): Vector =>
+                c === 0
+                  ? vectorOf(
+                      INT,
+                      Array.from({ length: len }, (_, i) => ((at + i) * 7919) % 1000),
+                    )
+                  : {
+                      form: "flat",
+                      type: t,
+                      length: len,
+                      validity: null,
+                      data: {
+                        layout: "decimal",
+                        scale: null,
+                        scales: new Uint16Array(len),
+                        coefficients: {
+                          repr: "wide",
+                          values: Array.from(
+                            { length: len },
+                            (_, i) => baseBig + BigInt(at + i) + BigInt(c),
+                          ),
+                        },
+                        specials: null,
+                      },
+                    },
+              ),
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            await op.reclaim();
+            grab();
+          }
+          pin = Math.max(0, grant.held - grant.allocated);
+          if (pin > 0) expect(grant.allocate(pin)).toBe(true);
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(rowsN);
+        } finally {
+          if (pin > 0) grant.free(pin);
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("one-row wide decimal page observed and merged");
+    },
+    180_000,
+  );
+
+  it.each(seedsFor("sort-runs-page-budget", [9101, 9203]))(
+    "enforces unified spill-page budget across all types, column counts 1-64, value sizes, NULL rates, and SQL wide NUMERIC (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const rng = mulberry32(seed);
+      const int = (bound: number) => Math.floor(rng() * bound);
+      const bigDigits = (digits: number): bigint => {
+        let x = BigInt(1 + int(9));
+        for (let d = 1; d < digits; d += 9) x = x * 1_000_000_000n + BigInt(int(1_000_000_000));
+        return int(2) === 0 ? x : -x;
+      };
+
+      const BYTES_TYPE: PhysicalType = { kind: "bytes" };
+      const JSONB_TYPE: PhysicalType = { kind: "json", binary: true };
+      const ARR_TYPE: PhysicalType = { kind: "array", element: INT };
+
+      interface Shape {
+        readonly label: string;
+        readonly types: readonly PhysicalType[];
+        readonly rowsN: number;
+        readonly batchSize: number;
+        readonly nullRate: number;
+        readonly digits?: number;
+        readonly textLen?: number;
+        readonly keyCol: number;
+      }
+      const shapes: readonly Shape[] = [
+        // Long NUMERIC shapes that previously failed with second progress loan / VALUE_TOO_LARGE:
+        {
+          label: "num-2x3000d",
+          types: [INT, ANYNUM, ANYNUM],
+          rowsN: 400,
+          batchSize: 64,
+          nullRate: 0,
+          digits: 3_000,
+          keyCol: 1,
+        },
+        {
+          label: "num-4x3500d",
+          types: [INT, ANYNUM, ANYNUM, ANYNUM, ANYNUM],
+          rowsN: 240,
+          batchSize: 64,
+          nullRate: 0.25,
+          digits: 3_500,
+          keyCol: 1,
+        },
+        {
+          label: "num-40x300d",
+          types: [INT, ...Array.from({ length: 40 }, () => ANYNUM)],
+          rowsN: 240,
+          batchSize: 64,
+          nullRate: 0.1,
+          digits: 300,
+          keyCol: 1,
+        },
+        {
+          label: "num-64-mixed",
+          types: [INT, ...Array.from({ length: 64 }, () => ANYNUM)],
+          rowsN: 320,
+          batchSize: 64,
+          nullRate: 0.5,
+          digits: 180,
+          keyCol: 1,
+        },
+        // TEXT, BYTEA, JSONB, ARRAY, and mixed multi-column schemas from 1 B to ~90 KiB:
+        {
+          label: "text-wide-90k",
+          types: [INT, TEXT, TEXT],
+          rowsN: 48,
+          batchSize: 16,
+          nullRate: 0.2,
+          textLen: 45_000,
+          keyCol: 1,
+        },
+        {
+          label: "bytea-16cols",
+          types: [INT, ...Array.from({ length: 16 }, () => BYTES_TYPE)],
+          rowsN: 256,
+          batchSize: 64,
+          nullRate: 0.3,
+          textLen: 400,
+          keyCol: 0,
+        },
+        {
+          label: "json-arr-mixed",
+          types: [INT, JSONB_TYPE, ARR_TYPE, ANYNUM, TEXT, BYTES_TYPE],
+          rowsN: 300,
+          batchSize: 64,
+          nullRate: 0.2,
+          digits: 600,
+          textLen: 1_200,
+          keyCol: 1,
+        },
+      ];
+
+      for (const shape of shapes) {
+        const min = sortMinimumBytes(shape.types);
+        const cap = Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536;
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: shape.label,
+          minimumBytes: min,
+          spillable: true,
+        });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const spill = new MemorySpillService();
+        let rowsOut = 0;
+        const seen = new Uint8Array(shape.rowsN);
+        const op = new SortOperator(
+          {
+            types: shape.types,
+            keys: [asc(shape.keyCol), asc(0)],
+            limit: null,
+            offset: 0,
+            withTies: false,
+          },
+          { grant, spill, queryId: 560 },
+          {
+            push(b) {
+              const idCol = b.columns[0];
+              if (idCol?.form === "flat" && idCol.data.layout === "i32") {
+                for (let i = 0; i < b.length; i++) {
+                  const id = idCol.data.values[i] ?? -1;
+                  if (id < 0 || id >= shape.rowsN || seen[id] === 1)
+                    throw new Error(`bad id ${String(id)}`);
+                  seen[id] = 1;
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        const enc = new TextEncoder();
+        const makeCol = (t: PhysicalType, at: number, len: number, colIdx: number): Vector => {
+          if (colIdx === 0) {
+            return vectorOf(
+              INT,
+              Array.from({ length: len }, (_, i) => at + i),
+            );
+          }
+          if (t.kind === "decimal") {
+            const validity = new Uint32Array((len + 31) >>> 5).fill(0xffff_ffff);
+            let anyNull = false;
+            const values = new Array<bigint>(len);
+            const digits = shape.digits ?? 200;
+            for (let i = 0; i < len; i++) {
+              if (rng() < shape.nullRate) {
+                anyNull = true;
+                validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+                values[i] = 0n;
+              } else {
+                values[i] = bigDigits(digits);
+              }
+            }
+            return {
+              form: "flat",
+              type: t,
+              length: len,
+              validity: anyNull ? validity : null,
+              data: {
+                layout: "decimal",
+                scale: null,
+                scales: new Uint16Array(len),
+                coefficients: { repr: "wide", values },
+                specials: null,
+              },
+            };
+          }
+          if (t.kind === "bytes") {
+            const width = shape.textLen ?? 128;
+            const vals = Array.from({ length: len }, () =>
+              rng() < shape.nullRate
+                ? null
+                : enc.encode(`b${String(int(1000))}${"z".repeat(width)}`),
+            );
+            return vectorOf(BYTES_TYPE, vals);
+          }
+          if (t.kind === "json") {
+            const vals = Array.from({ length: len }, () =>
+              rng() < shape.nullRate ? null : `{"k":${String(int(500))},"p":"${"j".repeat(64)}"}`,
+            );
+            return vectorOf(JSONB_TYPE, vals);
+          }
+          if (t.kind === "array") {
+            const vals = Array.from({ length: len }, () =>
+              rng() < shape.nullRate ? null : `[${String(int(500))},${String(int(50))}]`,
+            );
+            return vectorOf(ARR_TYPE, vals);
+          }
+          const width = shape.textLen ?? 128;
+          const vals = Array.from({ length: len }, () =>
+            rng() < shape.nullRate
+              ? null
+              : `k${String(int(500)).padStart(4, "0")}${"x".repeat(width)}`,
+          );
+          return vectorOf(TEXT, vals);
+        };
+        try {
+          for (let at = 0; at < shape.rowsN; at += shape.batchSize) {
+            const len = Math.min(shape.batchSize, shape.rowsN - at);
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: shape.types.map((t, c) => makeCol(t, at, len, c)),
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            await op.reclaim();
+            grab();
+          }
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(shape.rowsN);
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+
+      // End-to-end SQL check: 1,500 rows of two 3,000-digit NUMERIC columns at 29 MB cap.
+      if (seed === 9101) {
+        const db = await MinnowDatabase.open({
+          backend: new MemoryBackend(),
+          memoryLimitBytes: 29 << 20,
+        });
+        try {
+          const expr = (p: string) =>
+            `(repeat('${p}', 2992) || lpad(((g::bigint * 7919) % 1000003)::text, 8, '0'))::numeric`;
+          const res = (
+            await db.query(
+              `SELECT count(*)::int c FROM (SELECT g, ${expr("7")} a, ${expr("8")} b FROM generate_series(1, 1500) t(g) ORDER BY a, g LIMIT 1000000) q WHERE length(a::text) + length(b::text) > 0`,
+            )
+          ).rows();
+          expect(Number(res[0]?.c)).toBe(1500);
+        } finally {
+          await db.close();
+        }
+      }
+      reach.reach("unified page budget across types, column counts, and value sizes");
     },
     180_000,
   );
@@ -1871,6 +2287,116 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       grouped.close();
       expect(allocated).toBe(0);
       reach.reach("window text partition order sliced");
+    }
+
+    // 6. Items 2, 3, and 5 (`R2-no-avail-clamp`):
+    //    (a) Strict-prefix keys where shorter keys follow longer ones inside a radix-splitting
+    //        group (kills omitting `if (avail < common) common = avail;`).
+    //    (b) Extending prefix chains (`repeat('a', g)`, leading spaces, `node/node/...`) fall
+    //        back to O(N log N) merge sort and match exact UTF-8 byte order.
+    //    (c) Long shared prefixes (1,000 keys < 2,048 rows, each 20 KB prefix) yield by bytes
+    //        scanned on `Slice(0)` rather than only every 2,048 rows.
+    {
+      const verifyTextOrder = (
+        keys: ReadonlyArray<string | null>,
+        minYields: number,
+        maxYields = Infinity,
+      ) => {
+        let allocated = 0;
+        const charge = {
+          allocate(bytes: number) {
+            allocated += bytes;
+            return true;
+          },
+          free(bytes: number) {
+            allocated -= bytes;
+          },
+        };
+        const types: readonly PhysicalType[] = [TEXT, INT];
+        const grouped = new GroupedRows(types, [0], [asc(1)], charge, false);
+        const rows: Row[] = keys.map((k, i) => [k, i]);
+        for (const batch of batchesOf(types, rows, { batchRows: 512 })) {
+          expect(grouped.add(batch)).toBe(true);
+        }
+        let yields = 0;
+        const job = grouped.sortJob(new Slice(0));
+        let step = job.next();
+        while (!step.done) {
+          yields++;
+          step = job.next();
+        }
+        const order = step.value;
+        expect(order).not.toBeNull();
+        if (order !== null) {
+          const enc = new TextEncoder();
+          const cmpBytes = (a: Uint8Array, b: Uint8Array): number => {
+            const m = Math.min(a.length, b.length);
+            for (let i = 0; i < m; i++) {
+              const d = (a[i] ?? 0) - (b[i] ?? 0);
+              if (d !== 0) return d;
+            }
+            return a.length - b.length;
+          };
+          const partCount = order.starts.length - 1;
+          expect(partCount).toBe(new Set(keys).size);
+          let prev: Uint8Array | null = null;
+          for (let p = 0; p < partCount; p++) {
+            const rowId = order.ids[order.starts[p] ?? 0] ?? 0;
+            const val = keys[rowId] ?? null;
+            if (val === null) {
+              expect(p).toBe(partCount - 1);
+            } else {
+              const cur = enc.encode(val);
+              if (prev !== null) expect(cmpBytes(prev, cur)).toBeLessThan(0);
+              prev = cur;
+            }
+          }
+        }
+        expect(yields).toBeGreaterThanOrEqual(minYields);
+        expect(yields).toBeLessThanOrEqual(maxYields);
+        grouped.close();
+        expect(allocated).toBe(0);
+      };
+
+      // (a) Radix-splitting group with strict prefixes inserted AFTER longer keys (`avail < common`):
+      //     In `ByteSet.arena`, `"_A_"` sits immediately after `"shared_prefix"`, and `"A_"` sits
+      //     immediately after `"shared_prefix_"`. Without `if (avail < common) common = avail;`,
+      //     the prefix scan reads past `"shared_prefix"` into `"_A_"` (keeping `common = 15 > 12`),
+      //     collapsing `"shared_prefix_"` and `"shared_prefix"` into unsorted bucket 0 out of order!
+      const prefixClampKeys: string[] = [];
+      for (let i = 0; i < 40; i++) {
+        prefixClampKeys.push(`shared_prefix_A_${String(i).padStart(2, "0")}`);
+      }
+      prefixClampKeys.push("shared_prefix_", "A_", "shared_prefix", "_A_");
+      verifyTextOrder(prefixClampKeys, 1);
+
+      // (b) Extending prefix chains (`repeat('a', g)`, leading spaces, nested `node/node/...`):
+      //     With immediate merge-sort fallback, `repeat('a', g)` yields ~600 times on `Slice(0)`;
+      //     without `poorSplit` fallback, radix scatters ~1,468 levels (>1,500 yields).
+      const chainKeys = Array.from({ length: 1_500 }, (_, i) => "a".repeat((i * 7919) % 1_500));
+      verifyTextOrder(chainKeys, 10, 900);
+      const spaceKeys = Array.from(
+        { length: 2_000 },
+        (_, i) => `${" ".repeat((i * 131) % 300)}${String(i)}`,
+      );
+      verifyTextOrder(spaceKeys, 10, 1_200);
+      const pathKeys = Array.from(
+        { length: 1_200 },
+        (_, i) => `${"node/".repeat((i * 37) % 80)}leaf_${String(i)}`,
+      );
+      verifyTextOrder(pathKeys, 10);
+      reach.reach("text partition radix fallback on extending prefix chains");
+
+      // (c) 40 keys (> 32 so radix enters the prefix scan, < 2,048 rows) sharing a 100 KB prefix
+      //     and differing at the first byte after it (1 scatter level, 0 recursion): byte-counted
+      //     yielding yields ~15 times during the prefix scan on `Slice(0)` vs 1 without it.
+      const longPrefix = "p".repeat(102_400);
+      const longPrefixKeys = Array.from(
+        { length: 40 },
+        (_, i) => `${longPrefix}${String.fromCharCode(48 + ((i * 7) % 40))}`,
+      );
+      verifyTextOrder(longPrefixKeys, 12);
+      reach.reach("text partition long shared prefix yields by bytes");
     }
   }, 60_000);
 
