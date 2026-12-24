@@ -348,13 +348,14 @@ export function* mergeSortJob(
   const runBase = new Int32Array(64);
   const runLen = new Int32Array(64);
   let top = 0;
+  // One count across runs: short runs must not each start a fresh one.
+  let cmps = MERGE_SLICE_CMPS;
 
   let lo = 0;
   while (lo < n) {
     // 1. Scan next natural run: skip leading equal elements, then follow ascending (<=) or
     //    descending (>=, reversing in place and restoring equal-key sub-runs for stability).
     let runHi = lo + 1;
-    let cmps = MERGE_SLICE_CMPS;
     if (runHi < n) {
       let sawEq = false;
       let firstCmp = compare(ids[lo] ?? 0, ids[runHi] ?? 0);
@@ -390,7 +391,6 @@ export function* mergeSortJob(
           }
           if (sawEq) {
             let eqStart = lo;
-            cmps = MERGE_SLICE_CMPS;
             for (let i = lo + 1; i <= runHi; i++) {
               let same = false;
               if (i < runHi) {

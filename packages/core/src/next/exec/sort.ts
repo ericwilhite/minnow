@@ -4031,7 +4031,9 @@ export class HeldRow {
     // Pin the prepaid step across all columns so freeing column 0's old buffer when growing
     // cannot settle the step before later columns allocate.
     const held = sorter.pool.withStep(() => {
-      this.#drop(shrink);
+      // A big buffer left by an earlier value goes now when the pool owes: kept, it would fill
+      // the step this row needs.
+      this.#drop(shrink || sorter.pool.owes);
       const stored = this.store.append(columns, null, row, 1) === 1;
       return (
         stored &&
@@ -4039,7 +4041,8 @@ export class HeldRow {
           decodeOperands(types, keys, columns, row, row + 1, sorter.pool, this.operands) === 0)
       );
     });
-    if (!held) this.#drop(true);
+    // Room given up here would go to another query before `need` asks for it.
+    if (!held) this.#drop();
     return held;
   }
 
