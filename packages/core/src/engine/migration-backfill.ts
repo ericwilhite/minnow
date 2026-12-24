@@ -11,6 +11,8 @@ export type ExtendedCatalogColumn = CatalogColumn & {
   readonly declaredTypeName?: string;
   readonly nativeDefault?: bigint | Uint8Array;
   readonly nativeBackfill?: bigint | Uint8Array;
+  /** SQL's ADD COLUMN gave existing rows this value: no schema declared it as a backfill. */
+  readonly backfillFromSql?: true;
 };
 
 export interface NativeMigrationHooks {

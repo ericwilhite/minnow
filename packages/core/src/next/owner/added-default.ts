@@ -6,6 +6,7 @@
  * the statement runs, by the kernels that compute the same default for an INSERT: lowering may not
  * import them, and it has no statement time for `now()`.
  */
+import { sqlAddedValue } from "../access/added-value.js";
 import type { CatalogChange } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
 import type { HolderChain, MemoryGovernor } from "../memory/governor.js";
@@ -105,7 +106,9 @@ export async function withAddedDefault(
         table: {
           ...change.table,
           columns: change.table.columns.map((column, at) =>
-            at === added.column ? { ...column, missing } : column,
+            at === added.column
+              ? { ...column, missing: missing === null ? null : sqlAddedValue(missing) }
+              : column,
           ),
         },
       };

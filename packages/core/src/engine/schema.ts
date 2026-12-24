@@ -1965,7 +1965,10 @@ export function planMigration(
       const definedBackfill =
         columnDefinition.nativeBackfillValue ??
         columnDefinition.backfillValue ??
-        (existing.nullable && columnDefinition.isNullable && existingBackfill !== undefined
+        (!existing.backfillFromSql &&
+        existing.nullable &&
+        columnDefinition.isNullable &&
+        existingBackfill !== undefined
           ? (columnDefinition.nativeDefaultValue ??
             (columnDefinition.defaultSpec?.kind === "literal"
               ? columnDefinition.defaultSpec.value
@@ -1976,21 +1979,18 @@ export function planMigration(
           `Backfills cannot be added after a column exists: ${tableDefinition.name}.${columnName}`,
         );
       }
-      // SQL's ADD COLUMN ... DEFAULT gives existing rows the default's value. A schema can name that
-      // value where the default is a literal, but not where it is computed (`now()`): there is
-      // nothing to compare then, and no stored value changes.
-      const givenByDefault =
-        nativeHooks !== undefined &&
-        columnDefinition.nativeBackfillValue === undefined &&
-        columnDefinition.backfillValue === undefined &&
-        existing.defaultValue?.kind === "expression";
-      if (existingBackfill !== undefined && definedBackfill === undefined && !givenByDefault) {
+      // A value that SQL's ADD COLUMN gave existing rows is not a backfill that a schema declared:
+      // a schema that names none removes nothing, whatever the column's default is by now.
+      if (
+        existingBackfill !== undefined &&
+        definedBackfill === undefined &&
+        !existing.backfillFromSql
+      ) {
         throw new TypeError(`Backfills cannot be removed: ${tableDefinition.name}.${columnName}`);
       }
       if (
         existingBackfill !== undefined &&
         definedBackfill !== undefined &&
-        !givenByDefault &&
         typeof definedBackfill !== "function"
       ) {
         const nativeMatch = nativeHooks?.backfillsEqual(existingBackfill, definedBackfill);

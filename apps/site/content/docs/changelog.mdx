@@ -346,6 +346,13 @@ for the semver and stored-format compatibility policy.
   PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`, `nextval()`) is
   now refused with `0A000` when the table has rows. Rows that an earlier version left `NULL` stay
   `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+- **`migrate()` after `ADD COLUMN ... DEFAULT` (`@minnowdb/core`).** When SQL's `ADD COLUMN` gave the
+  existing rows a value, `migrate()` could take that value for a backfill of the schema and fail with
+  "Backfills cannot be removed" or "Backfills cannot change". A plain default such as `DEFAULT 5` did
+  this when the schema had another default or none. The error could also come only on the app's next
+  start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
+  whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
+  removed or changed.
 - **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
   defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and

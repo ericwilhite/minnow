@@ -153,6 +153,22 @@ export const ADDED_DEFAULT_REACH = [
   "the default of CREATE TABLE",
 ] as const;
 
+/** next/testing/added-column-migrate.test.ts: what happened to a column SQL added, then migrate(). */
+export const ADDED_MIGRATE_REACH = [
+  "a table of a schema",
+  "literal default",
+  "computed default",
+  "SET DEFAULT",
+  "DROP DEFAULT",
+  "RENAME",
+  "renamed by the schema",
+  "reopened",
+  "exported and imported",
+  "a migration that changed a default",
+  "a schema that names SQL's value",
+  "a declared backfill stays",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",

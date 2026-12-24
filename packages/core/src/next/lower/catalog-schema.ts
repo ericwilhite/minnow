@@ -3,6 +3,7 @@ import type { Catalog as SchemaCatalog, CatalogColumn } from "../../engine/catal
 import type { ColumnDefault } from "../../storage/types.js";
 import { compileNativeDefaultExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import type { CatalogView, ColumnDef } from "../access/catalog.js";
+import { isSqlAddedValue } from "../access/added-value.js";
 import { readDefaultLiteral } from "../access/catalog-default-source.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { int64At } from "../vector/int64.js";
@@ -156,6 +157,7 @@ export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
       isAutoIncrementing: def.identitySequence !== null,
       ...defaults,
       ...missing,
+      ...(isSqlAddedValue(def) ? { backfillFromSql: true as const } : {}),
       ...(def.allowedValues === undefined ? {} : { enumValues: def.allowedValues }),
       ...(def.generatedSql === null
         ? {}

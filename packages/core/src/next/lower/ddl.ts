@@ -64,6 +64,7 @@ import {
   ruleDependencies,
   tableRowScope,
 } from "./rules.js";
+import { sqlAddedValue } from "../access/added-value.js";
 import { tableUsesObject } from "../access/catalog-dependencies.js";
 
 type CreateTable = Extract<CompiledStatement, { kind: "create-table" }>;
@@ -897,7 +898,9 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       // statement runs. A serial or identity column has no default here (a NULL literal), and
       // write/alter-validation.ts refuses it on a table with rows.
       const missing =
-        expr.op === "literal" && !isNullLiteral(expr) ? storableMissingValue(expr.value) : null;
+        expr.op === "literal" && !isNullLiteral(expr)
+          ? sqlAddedValue(storableMissingValue(expr.value))
+          : null;
       const next: TableInput = { ...input, columns: [...columns, { ...added, missing }] };
       return {
         change: { kind: "alterTable", tableId: table.id, table: validateRules(next, catalog) },
