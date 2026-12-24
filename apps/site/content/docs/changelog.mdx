@@ -342,6 +342,9 @@ for the semver and stored-format compatibility policy.
   write that ran out of memory kept a lock, and rows could no longer be written to storage after an
   index of their table was replaced while they were being written, alone or together with other
   tables' indexes.
+- **The reason for a failed write (`@minnowdb/core`).** When storage failed while rows were written to
+  pages, the error could say `The builder is sealed`. It now gives the storage's own error, such as a
+  full disk.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
