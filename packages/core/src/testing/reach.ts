@@ -4148,6 +4148,17 @@ export const EXCEPT_SQL_REACH = [
 ] as const;
 
 /** Grant-or-spill may change grouping layout, never SQL equality-class multiplicity. */
+export const FAST_SIM_DISK_REACH = [
+  "seeded file",
+  "append",
+  "overwrite",
+  "write past the end",
+  "cut",
+  "grown",
+  "flush",
+  "power loss",
+] as const;
+
 export const EXCEPT_SPILL_REACH = [
   "oversized page",
   "scratch backend",

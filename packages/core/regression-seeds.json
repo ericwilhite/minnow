@@ -103,6 +103,8 @@
     "next-aggregate-order": [770101],
     "next-collation": [770110],
     "next-escape-strings": [770102],
+    "next-except-spill": [770102, 770107],
+    "next-index-build": [],
     "next-operator-sqlstate": [770107, 770108],
     "next-referential-batches": [770109],
     "next-shared-rows": [770109, 770110],

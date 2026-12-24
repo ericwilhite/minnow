@@ -36,6 +36,8 @@ const SUITES: Suite[] = [
     name: "next-escape-strings",
     file: "packages/core/src/next/testing/escape-strings-pglite.test.ts",
   },
+  { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
+  { name: "next-index-build", file: "packages/core/src/next/testing/index-build-pglite.test.ts" },
   {
     name: "next-operator-sqlstate",
     file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
