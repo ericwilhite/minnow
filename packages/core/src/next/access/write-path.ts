@@ -459,9 +459,9 @@ export interface InvalidIndexReport {
 }
 
 export interface CorruptIndexReport extends InvalidIndexReport {
-  /** Missing live entries, or `null` when verification aborted on an error before completing the scan. */
+  /** Missing live entries, or `null` when damaged pages ended verification before it was complete. */
   readonly missingEntries: number | null;
-  /** Orphan/mismatched entries, or `null` when verification aborted on an error before completing the scan. */
+  /** Orphan/mismatched entries, or `null` when damaged pages ended verification before it was complete. */
   readonly orphanEntries: number | null;
 }
 
@@ -474,7 +474,7 @@ export interface IntegrityReport {
   readonly storageError: string | null;
   /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */
   readonly invalidIndexes: readonly InvalidIndexReport[];
-  /** Valid indexes whose entries disagree with live table rows or failed verification. */
+  /** Valid indexes whose entries disagree with live table rows, or whose pages are damaged. */
   readonly corruptIndexes: readonly CorruptIndexReport[];
   /** Human-readable summary of every detected issue (empty when `ok` is true). */
   readonly issues: readonly string[];

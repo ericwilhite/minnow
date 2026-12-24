@@ -361,7 +361,8 @@ export interface StoreSession {
   dataLength(): Promise<number>;
   /**
    * About how many more bytes the platform would store, or null when it does not say. An estimate:
-   * a write within it may still be refused. Absent for a store without a limit it knows of.
+   * a write within it may still be refused. Absent for a store without a limit it knows of. One
+   * that throws, rejects, gives NaN, or does not answer within a second counts as null too.
    */
   estimateRoom?(): Promise<number | null>;
   /** Optional backend-wide physical integrity check; called by audit and test-build open. */

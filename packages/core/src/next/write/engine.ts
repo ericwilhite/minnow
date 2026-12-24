@@ -63,6 +63,7 @@ import { encodeDelta } from "./delta-run.js";
 import {
   checkIndex,
   IndexSortError,
+  roomOf,
   SORT_FAN_IN,
   withRoom,
   type IndexCheckHost,
@@ -247,16 +248,11 @@ import {
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
-import {
-  OwnershipLostError,
-  StoreClosedError,
-  StoreCorruptionError,
-  type StoreSession,
-} from "../storage/contract.js";
-import { SpillQuotaError, StoreQuotaError } from "../storage-errors.js";
+import { StoreCorruptionError, type StoreSession } from "../storage/contract.js";
 import { checkLogHeaderSlots } from "../storage/durable-header.js";
 import { ExtentListKeeper, type ExtentList } from "../storage/extent-list.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
+import { PageCorruptionError } from "../page/format.js";
 import { PageBudgetError } from "../page/reader.js";
 import { layoutOf } from "../types.js";
 import type { Vector } from "../vector/vector.js";
@@ -275,7 +271,7 @@ import {
 import { ByteWindow } from "./window.js";
 import { orderFits, prepareStreamPlan, sortDeleteOrder, streamBody } from "./stream-body.js";
 import { MemtableMemoryError } from "./bytes.js";
-import type { MaybePromise } from "../access/key-index.js";
+import { IndexCorruptionError, type MaybePromise } from "../access/key-index.js";
 import { ByteWriter } from "./bytes.js";
 import { Catalog, decodeLogged, type LoggedChange } from "./catalog.js";
 import {
@@ -858,7 +854,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     reserve: (bytes: number) => this.#commitBuffers.reserve(bytes),
   };
   readonly #commitAbort = ownedController();
-  readonly #abortCommit = () => this.#commitAbort.abort(this.#signal?.reason);
+  /** Ends every integrity check, running or queued: `close()` was asked for, or the lifetime ended. */
+  readonly #checkAbort = ownedController();
+  readonly #abortCommit = () => {
+    this.#commitAbort.abort(this.#signal?.reason);
+    this.#checkAbort.abort(this.#signal?.reason);
+  };
   readonly #session: StoreSession;
   readonly #space: Space;
   readonly #credits: WriteCredits;
@@ -7780,9 +7781,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * could hold memory the other waits for, or that the other's storage audit is then refused.
    */
   async checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport> {
-    if (this.#closed) throw new WritePathClosedError();
-    const signal = options?.signal;
-    signal?.throwIfAborted();
+    const closing = this.#checkAbort.signal;
+    closing.throwIfAborted();
+    const caller = options?.signal;
+    caller?.throwIfAborted();
+    const signal = caller === undefined ? closing : sharedSignal([closing, caller]);
     const before = this.#checking;
     let done!: () => void;
     const ended = new Promise<void>((resolve) => {
@@ -7792,17 +7795,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#checking = before.then(() => ended);
     try {
       await abortable(before, signal);
-      return await this.#checkIntegrity(options);
+      return await this.#checkIntegrity(options?.verifyIndexes ?? true, signal);
     } finally {
       done();
     }
   }
 
-  async #checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport> {
-    if (this.#closed) throw new WritePathClosedError();
-    const signal = options?.signal;
-    const verifyIndexes = options?.verifyIndexes ?? true;
-    signal?.throwIfAborted();
+  async #checkIntegrity(verifyIndexes: boolean, signal: AbortSignal): Promise<IntegrityReport> {
+    signal.throwIfAborted();
     const issues: string[] = [];
     let storageOk = true;
     let storageError: string | null = null;
@@ -7818,14 +7818,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         await this.#space.audit(signal);
       } catch (error) {
-        signal?.throwIfAborted();
-        if (isIntegrityResourceError(error)) throw error;
+        signal.throwIfAborted();
+        if (!isDamage(error)) throw error;
         storageOk = false;
         storageError = error instanceof Error ? error.message : String(error);
         issues.push(storageError);
       }
     }
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const invalidIndexes: InvalidIndexReport[] = [];
     const corruptIndexes: CorruptIndexReport[] = [];
     let checkedTables = 0;
@@ -7863,20 +7863,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
       };
     }
 
-    // Waits here while it holds nothing. From then on the grant always has some allocated, so no
-    // request of it waits for memory another holder pins (index-check.ts `checkRoom`).
-    const checkGrant = await this.#governor.admit({
+    // Waits here while it holds nothing, and again as each index's comparison begins (`openScan`),
+    // while it holds `kept` and its snapshot alone.
+    const grants = await this.#governor.admitGroup({
       label: "checkIntegrity",
-      minimumBytes: CHECK_REPORT_BYTES,
-      spillable: true,
-      ...(signal === undefined ? {} : { signal }),
+      grants: [
+        { label: "checkIntegrity", minimumBytes: CHECK_REPORT_BYTES, spillable: false },
+        { label: "checkIntegrity data", minimumBytes: CHECK_DATA_BYTES, spillable: true },
+      ],
+      signal,
     });
-    const sorts: SortState = { refused: false };
+    const [kept, dataGrant] = grants.map(need) as [Grant, Grant];
+    const sorts: SortState = { refused: false, asksRoom: true };
     let snapshot: SnapshotImpl | null = null;
     try {
-      if (!checkGrant.allocate(CHECK_REPORT_BYTES)) throw new ReadDeniedError(CHECK_REPORT_BYTES);
+      if (!kept.allocate(CHECK_REPORT_BYTES)) throw new ReadDeniedError(CHECK_REPORT_BYTES);
       snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
-      const dataError = await this.#verifyTableDataIntegrity(snapshot, checkGrant, issues, signal);
+      const dataError = await this.#verifyTableDataIntegrity(snapshot, dataGrant, issues, signal);
+      dataGrant.close();
       if (dataError !== null) {
         storageOk = false;
         storageError = dataError;
@@ -7917,7 +7921,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         };
       }
       for (const def of snapshot.catalog.tables) {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         checkedTables++;
         if (!this.#tables.has(def.id)) {
           issues.push(`Missing table state for catalog table "${def.name}" (id ${String(def.id)})`);
@@ -7937,7 +7941,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         const table = snapshot.internalTable(def.id);
         for (const index of def.indexes) {
-          signal?.throwIfAborted();
+          signal.throwIfAborted();
           checkedIndexes++;
           if (index.invalid === true) {
             invalidIndexes.push({
@@ -7950,7 +7954,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             continue;
           }
           await this.#verifyIndexIntegrity(
-            { snapshot, table, def, index, grant: checkGrant, signal, sorts },
+            { snapshot, table, def, index, kept, signal, sorts },
             corruptIndexes,
             issues,
           );
@@ -7958,7 +7962,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     } finally {
       snapshot?.release();
-      checkGrant.close();
+      for (const grant of grants) grant.close();
     }
 
     return {
@@ -7983,10 +7987,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     snapshot: SnapshotImpl,
     checkGrant: Grant,
     issues: string[],
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<string | null> {
-    let buffer = new Uint8Array(0);
-    let bufferCharged = 0;
+    // Some of the grant is allocated from the start: no request of it then waits for memory another
+    // holder pins (index-check.ts `checkRoom`).
+    if (!checkGrant.allocate(CHECK_DATA_BYTES)) throw new ReadDeniedError(CHECK_DATA_BYTES);
+    let buffer = new Uint8Array(CHECK_DATA_BYTES);
+    let bufferCharged = CHECK_DATA_BYTES;
     let firstError: string | null = null;
     const allocCheck = (bytes: number): Promise<void> =>
       withRoom(
@@ -8009,7 +8016,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       checksum: number,
       label: string,
     ): Promise<Uint8Array> => {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       if (length === 0) {
         if (xxHash32(NO_BYTES) !== checksum)
           throw new StoreCorruptionError(
@@ -8031,15 +8038,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
     try {
       for (const def of snapshot.catalog.tables) {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         if (!this.#tables.has(def.id)) continue;
         const table = snapshot.internalTable(def.id);
         const groups = table.tableView.groups;
         for (let g = 0; g < groups.count; g++) {
-          signal?.throwIfAborted();
+          signal.throwIfAborted();
           if (taskClock.due()) {
             await yieldTask();
-            signal?.throwIfAborted();
+            signal.throwIfAborted();
           }
           const group = groups.get(g);
           const groupLabel = `table "${def.name}" group ${String(group.groupId)}`;
@@ -8058,10 +8065,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
             if (groupRoot.rowIds.kind === "column")
               await verifyBlobRef(groupRoot.rowIds.ref, `${groupLabel} rowIds`);
             for (const column of groupRoot.columns) {
-              signal?.throwIfAborted();
+              signal.throwIfAborted();
               if (taskClock.due()) {
                 await yieldTask();
-                signal?.throwIfAborted();
+                signal.throwIfAborted();
               }
               const colLabel = `${groupLabel} column ${String(column.columnId)}`;
               const dirBytes = await verifyBlobRef(column.directory, `${colLabel} directory`);
@@ -8080,10 +8087,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
                 );
               }
               for (let p = 0; p < directory.pages.length; p++) {
-                signal?.throwIfAborted();
+                signal.throwIfAborted();
                 if (taskClock.due()) {
                   await yieldTask();
-                  signal?.throwIfAborted();
+                  signal.throwIfAborted();
                 }
                 const page = need(directory.pages[p]);
                 const pageBytes = await verifyRawBlob(
@@ -8138,8 +8145,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
               }
             }
           } catch (error) {
-            signal?.throwIfAborted();
-            if (isIntegrityResourceError(error)) throw error;
+            signal.throwIfAborted();
+            if (!isDamage(error)) throw error;
             const message = error instanceof Error ? error.message : String(error);
             firstError ??= message;
             issues.push(message);
@@ -8149,8 +8156,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       }
     } finally {
-      if (bufferCharged > 0) checkGrant.free(bufferCharged);
-      checkGrant.release(checkGrant.held - checkGrant.allocated - checkGrant.loaned);
+      checkGrant.free(bufferCharged);
     }
     return firstError;
   }
@@ -8169,7 +8175,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       },
       startSort: (grant) => this.#checkSort(input, grant),
       endSort: (sort) => this.#discardBuild(sort),
-      hasDiskRoom: (bytes) => this.#hasTemporaryRoom(bytes),
+      hasDiskRoom: (bytes) => this.#hasTemporaryRoom(bytes, input),
     };
     const corrupt = (missing: number | null, orphans: number | null, issue: string) => {
       corruptIndexes.push({
@@ -8191,9 +8197,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
           `disagrees with table rows (${String(missing)} missing, ${String(orphans)} orphan)`,
         );
     } catch (error) {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       if (error instanceof IndexSortError) throw error.cause;
-      if (isIntegrityResourceError(error)) throw error;
+      if (!isDamage(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       corrupt(null, null, `failed verification before completion: ${message}`);
     }
@@ -8203,9 +8209,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * Whether `bytes` of temporary data leave `DISK_HEADROOM_BYTES` for other writes, as far as the
    * platform says: a write of the database itself that finds the store full fails for good.
    */
-  async #hasTemporaryRoom(bytes: number): Promise<boolean> {
-    const room = (await this.#session.estimateRoom?.()) ?? null;
-    if (room === null) return true;
+  async #hasTemporaryRoom(
+    bytes: number,
+    { sorts, signal }: Pick<IndexCheckInput, "sorts" | "signal">,
+  ): Promise<boolean> {
+    if (!sorts.asksRoom) return true;
+    const room = await roomOf(this.#session, signal);
+    // One that did not answer in time may never do: a check waits for it once, not for each piece.
+    if (room === "late") sorts.asksRoom = false;
+    if (typeof room !== "number") return true;
     // A file keeps the length it has: what is free inside it is stored already.
     const inside = this.#session.reclaimsInterior === true ? 0 : this.#space.stats.freeBytes;
     return room + inside >= bytes + DISK_HEADROOM_BYTES;
@@ -8213,13 +8225,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** The sorted runs of a check's expected entries: an index build of the check's own memory. */
   #checkSort({ def, index, signal }: IndexCheckInput, grant: Grant): IndexBuild {
-    const closing = this.#commitAbort.signal;
     // No commit's sequence: nothing publishes these runs.
     const sort = new IndexBuild(def.id, index.id, -1, {
       space: this.#space,
       budget: grant,
       policy: { ...this.#mergePolicy, fanIn: SORT_FAN_IN },
-      signal: signal === undefined ? closing : sharedSignal([closing, signal]),
+      signal,
       check: () => {
         this.#check();
       },
@@ -8375,6 +8386,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   close(): Promise<void> {
+    this.#checkAbort.abort(new WritePathClosedError());
     // A closed engine never waits for growth: even a failed close frees the governor for
     // recovery's new engine (owner/native.ts reopens after an indeterminate import).
     return (this.#closing ??= this.#closeNow().finally(() => this.#ownerClaim?.release()));
@@ -8432,6 +8444,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Staging owns memtables until its writer has settled. Rollback may release them.
     await Promise.allSettled(this.#stagingRuns);
     await Promise.allSettled(this.#commitRuns);
+    // Stopped above: once the last has ended, no check reads the store or holds its memory.
+    await this.#checking;
     await this.sequences.settled();
     this.#holder?.rollback();
     for (const waiter of this.#queue.splice(0)) waiter.reject(new WritePathClosedError());
@@ -15026,21 +15040,22 @@ function decodeCatalogEffect(effect: BodyEffect): LoggedChange | null {
 
 /** What `checkIntegrity` keeps for its report and its own bookkeeping. */
 const CHECK_REPORT_BYTES = 16 * 1024;
+/** The first buffer for the tables' stored bytes: enough for most roots and directories. */
+const CHECK_DATA_BYTES = 4 * 1024;
 /** What temporary data leaves free in the store: a flush, a merge or two, and their metadata. */
 const DISK_HEADROOM_BYTES = 64 * 1024 * 1024;
 
-function isIntegrityResourceError(error: unknown): boolean {
+/**
+ * Whether `error` proves that stored bytes are not what was written, so that a check reports it.
+ * Any other says that the check could not go on (memory, a failed read, a lost owner, a defect):
+ * it fails with that error, and says nothing of what it read.
+ */
+function isDamage(error: unknown): boolean {
   return (
-    error instanceof OwnershipLostError ||
-    error instanceof StoreClosedError ||
-    error instanceof WritePathClosedError ||
-    error instanceof MemoryAdmissionError ||
-    error instanceof ReadDeniedError ||
-    error instanceof ParseBudgetError ||
-    error instanceof MemtableMemoryError ||
-    error instanceof PageBudgetError ||
-    error instanceof StoreQuotaError ||
-    error instanceof SpillQuotaError
+    error instanceof StoreCorruptionError ||
+    error instanceof PageCorruptionError ||
+    error instanceof ManifestCorruptionError ||
+    error instanceof IndexCorruptionError
   );
 }
 

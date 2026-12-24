@@ -86,7 +86,8 @@ if (!report.ok) {
 - The check leaves about 64 MB of storage free for your own writes. When less would be left, by the browser's own estimate of free storage, it writes no temporary data. It does the same when other queries hold the memory for the sort. The check then takes longer but finds the same problems.
 - Checks asked for at the same time run one after another.
 - If other queries hold the memory the check needs, it waits. If it cannot get the memory, it fails with `53200`; run it again later. That error does not mean the data is damaged.
-- Pass a `signal` to stop the check early: `db.checkIntegrity({ signal })`.
+- The report names only damage the check has found in stored data. If the check cannot go on, for example because the browser fails to read a file, it fails with that error.
+- Pass a `signal` to stop the check early: `db.checkIntegrity({ signal })`. `db.close()` also stops running and queued checks. They fail with `ClientClosedError`.
 
 ## Rebuilding secondary indexes online (`reindex()`)
 

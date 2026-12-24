@@ -32,13 +32,15 @@ import type { IndexDef, TableDef } from "../access/catalog.js";
 import type { IndexRangePlan, MaybePromise } from "../access/key-index.js";
 import { MEMORY_CHUNK_ROWS, type DeletionVector, type Segment } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
+import { abortable } from "../exec/pipeline.js";
 import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import { ReadStepBoundaryError, type Grant, type MemoryGovernor } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { ownedController } from "../signals.js";
 import { StoreQuotaError } from "../storage-errors.js";
+import type { StoreSession } from "../storage/contract.js";
 import { ReadDeniedError } from "../storage/extents.js";
+import { withDeadline } from "../storage/fence.js";
 import { taskClock, yieldTask } from "../task.js";
 import type { Vector } from "../vector/vector.js";
 import { compareBytes } from "../vector/varlen.js";
@@ -78,6 +80,8 @@ export const ROOM_RETRY_MS = 20;
 const ROOM_TRIES = 50;
 /** The same for a sort: the check can go on without it, sooner than after a long wait. */
 export const SORT_ROOM_TRIES = 5;
+/** How long a store may take to say what room it has. A browser's estimate may never come. */
+export const ROOM_ANSWER_MS = 1_000;
 /** What writing a piece needs beside it: an encoder's block index, fences and buffers. */
 const WRITE_BYTES = 2 * 1024 * 1024;
 
@@ -101,23 +105,49 @@ export interface IndexCheckInput {
   readonly def: TableDef;
   readonly index: IndexDef;
   /**
-   * The check's own working memory. It always has some allocated, so that the governor never lets
-   * a request of it wait for memory another holder pins (`checkRoom`).
+   * All the memory the check holds while a comparison waits to begin. Not spillable: the governor
+   * counts on a spillable grant to give its memory back, and would let others wait for it.
    */
-  readonly grant: Grant;
-  readonly signal: AbortSignal | undefined;
+  readonly kept: Grant;
+  readonly signal: AbortSignal;
   /** What the sorts of one check share. */
   readonly sorts: SortState;
+}
+
+/** A comparison under way (`openScan`). */
+interface Comparison extends IndexCheckInput {
+  /**
+   * Its working memory. It always has some allocated, so that the governor never lets a request of
+   * it wait for memory another holder pins (`checkRoom`).
+   */
+  readonly grant: Grant;
   /** Makes room in `grant`: `checkRoom`, unless the check holds a sort meanwhile (`sortRoom`). */
-  readonly room?: Room;
+  readonly room: Room;
 }
 
-/** Whether a sort of this check was refused under way: no other is begun, or waited for. */
 export interface SortState {
+  /** Whether a sort of this check was refused under way: no other is begun, or waited for. */
   refused: boolean;
+  /** Whether the store is still asked for its room: not once it left the check waiting. */
+  asksRoom: boolean;
 }
 
-type Room = (bytes: number, signal?: AbortSignal) => Promise<boolean>;
+/**
+ * What the store says it can still hold: null when that is unknown (`StoreSession.estimateRoom`),
+ * "late" when it has not said within `ROOM_ANSWER_MS`. Rejects once `signal` aborts.
+ */
+export async function roomOf(
+  session: Pick<StoreSession, "estimateRoom">,
+  signal: AbortSignal,
+): Promise<number | null | "late"> {
+  const asked = (async () => await session.estimateRoom?.())();
+  const answer = await abortable(withDeadline(asked, ROOM_ANSWER_MS), signal);
+  if (answer.kind === "deadline") return "late";
+  const room = answer.kind === "opened" ? answer.fence : null;
+  return typeof room === "number" && !Number.isNaN(room) ? room : null;
+}
+
+type Room = (bytes: number, signal: AbortSignal) => Promise<boolean>;
 
 export interface IndexCheckResult {
   /** Entries the rows call for that the index does not hold. */
@@ -156,13 +186,13 @@ function sortError(error: unknown): Error {
 async function tryRoom(
   grant: Grant,
   bytes: number,
-  signal: AbortSignal | undefined,
+  signal: AbortSignal,
   most = ROOM_TRIES,
 ): Promise<boolean> {
   if ((await grant.reclaimRoom?.(bytes, signal)) === true) return true;
   for (let tries = 0; tries < most; tries++) {
     await new Promise((resolve) => setTimeout(resolve, ROOM_RETRY_MS));
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (grant.tryGrow(Math.max(0, grant.allocated + bytes - grant.held))) return true;
   }
   return false;
@@ -207,8 +237,7 @@ function roomAfter(grant: Grant, bytes: number): number {
   return bytes > free ? bytes : free + bytes;
 }
 
-async function makeRoom(input: IndexCheckInput, bytes: number): Promise<void> {
-  const { grant, signal, room = checkRoom(grant) } = input;
+async function makeRoom({ grant, signal, room }: Comparison, bytes: number): Promise<void> {
   if (!(await room(roomAfter(grant, bytes), signal))) throw new ReadDeniedError(bytes);
 }
 
@@ -216,12 +245,12 @@ async function makeRoom(input: IndexCheckInput, bytes: number): Promise<void> {
 export async function withRoom<T>(
   grant: Grant,
   work: (budget: ByteBudget) => MaybePromise<T>,
-  signal?: AbortSignal,
+  signal: AbortSignal,
   room: Room = checkRoom(grant),
 ): Promise<T> {
   const guard = retryGuard("checkIntegrity room");
   for (;;) {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     try {
       const result = work(grant);
       return result instanceof Promise ? await result : result;
@@ -245,7 +274,7 @@ export async function checkIndex(
     } catch (error) {
       if (!(error instanceof SortRefusedError)) throw error;
       // What ended the sort may have ended the check, or the write path, with it.
-      input.signal?.throwIfAborted();
+      input.signal.throwIfAborted();
       host.check();
       input.sorts.refused = true;
     }
@@ -257,11 +286,11 @@ const result = (expected: number, valid: number, orphans: number): IndexCheckRes
   orphans: orphans + Math.max(0, valid - expected),
 });
 
-async function breathe(signal: AbortSignal | undefined): Promise<void> {
-  signal?.throwIfAborted();
+async function breathe(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
   if (!taskClock.due()) return;
   await yieldTask();
-  signal?.throwIfAborted();
+  signal.throwIfAborted();
 }
 
 /** Returns what `grant` holds and does not use. */
@@ -295,12 +324,11 @@ class IndexScan {
     this.#previous = new Uint8Array(keyBytes);
   }
 
-  /** Opens `plan` with `cursorGrant`, and what the scan captures with `grant`'s memory. */
+  /** Opens `plan` with `cursorGrant`, and what the scan captures with the comparison's memory. */
   static async open(
-    { table, signal, room }: IndexCheckInput,
+    { table, grant, signal, room }: Comparison,
     plan: IndexRangePlan,
     cursorGrant: Grant,
-    grant: Grant,
   ): Promise<IndexScan> {
     let cursor: StreamingRangeCursor | null = null,
       charged = 0;
@@ -314,7 +342,7 @@ class IndexScan {
       charged = SCAN_BYTES;
       const opened = plan.open({
         budget: cursorGrant,
-        signal: signal ?? ownedController().signal,
+        signal,
       });
       if (!(opened instanceof StreamingRangeCursor)) {
         opened.close();
@@ -394,7 +422,7 @@ class EntryMerge {
 
   constructor(
     readonly scan: IndexScan,
-    readonly signal: AbortSignal | undefined,
+    readonly signal: AbortSignal,
   ) {}
 
   /** Moves to the index's next entry that names a row, in order. */
@@ -489,7 +517,7 @@ type KeyRows = Awaited<ReturnType<typeof readIndexedRows>>;
 
 /** The key columns of `ids`, charged until the caller frees `charged`. */
 async function readKeys(
-  input: IndexCheckInput,
+  input: Comparison,
   columns: KeyColumns,
   ids: readonly number[],
 ): Promise<KeyRows> {
@@ -505,14 +533,14 @@ async function readKeys(
 
 /** Every live row's key columns in storage order: a chunk never crosses a segment. */
 async function eachLiveChunk(
-  input: IndexCheckInput,
+  input: Comparison,
   columns: KeyColumns,
   visit: (vectors: readonly Vector[], ids: readonly number[]) => Promise<void>,
 ): Promise<void> {
   const { table, grant, signal, room } = input;
   let rows = SCAN_ENTRIES;
   for (const segment of table.segments) {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     try {
       const deletions = await withRoom(grant, (budget) => segment.deletions(budget), signal, room);
       for (let position = 0; position < segment.rowCount;) {
@@ -547,7 +575,7 @@ async function eachLiveChunk(
  * Returns the rows with a null key.
  */
 async function eachKeyBatch(
-  input: IndexCheckInput,
+  input: Comparison,
   columns: KeyColumns,
   keys: KeyBatch,
   vectors: readonly Vector[],
@@ -588,7 +616,7 @@ async function eachKeyBatch(
 }
 
 /** A key batch of the check's own memory, once its first buffers are granted. */
-async function openKeys({ grant, signal, room }: IndexCheckInput): Promise<KeyBatch> {
+async function openKeys({ grant, signal, room }: Comparison): Promise<KeyBatch> {
   return await withRoom(
     grant,
     (budget) => {
@@ -642,12 +670,11 @@ function sortBytes(host: IndexCheckHost, { table, index }: IndexCheckInput) {
   };
 }
 
-/** What a comparison holds beside `IndexCheckInput.grant`, all granted at once. */
+/** What a comparison holds beside `IndexCheckInput.kept`, all granted at once. */
 interface Opened {
   readonly scan: IndexScan;
   readonly keys: KeyBatch;
-  /** The comparison's input, with the memory its reads go on with. */
-  readonly input: IndexCheckInput;
+  readonly input: Comparison;
   /** Nothing yet: what a sort may grow. */
   readonly sortGrant: Grant;
   close(): void;
@@ -658,13 +685,12 @@ interface Opened {
  * it asks for all of it at once, holding no more than it says (`holdings`).
  */
 async function openScan(host: IndexCheckHost, input: IndexCheckInput): Promise<Opened> {
-  const { snapshot, table, index, grant, signal, room } = input;
+  const { snapshot, table, index, kept, signal } = input;
   const reader = snapshot.index(table.tableId, index.id);
   const plan =
     index.kind === "ordered"
       ? reader.planRange({ lower: null, upper: null }, "asc")
       : reader.planProbe(new Uint8Array(0));
-  releaseUnused(grant);
   const grants = await host.governor.admitGroup({
     label: "checkIntegrity index scan",
     grants: [
@@ -680,8 +706,8 @@ async function openScan(host: IndexCheckHost, input: IndexCheckInput): Promise<O
       },
       { label: "checkIntegrity sort", minimumBytes: 0, spillable: true },
     ],
-    holdings: () => ({ grants: [grant], pins: () => snapshot.pinSet() }),
-    ...(signal === undefined ? {} : { signal }),
+    holdings: () => ({ grants: [kept], pins: () => snapshot.pinSet() }),
+    signal,
   });
   const [cursorGrant, rows, sortGrant] = grants.map(need) as [Grant, Grant, Grant];
   // A check ends by itself: no caller can keep it waiting, and a sort refused memory gives up.
@@ -694,10 +720,10 @@ async function openScan(host: IndexCheckHost, input: IndexCheckInput): Promise<O
     for (const each of grants) each.close();
   };
   try {
-    scan = await IndexScan.open(input, plan, cursorGrant, rows);
-    const held = { ...input, grant: rows, ...(room === undefined ? {} : { room }) };
-    keys = await openKeys(held);
-    return { scan, keys, input: held, sortGrant, close };
+    const opened: Comparison = { ...input, grant: rows, room: checkRoom(rows) };
+    scan = await IndexScan.open(opened, plan, cursorGrant);
+    keys = await openKeys(opened);
+    return { scan, keys, input: opened, sortGrant, close };
   } catch (error) {
     close();
     throw error;
@@ -728,7 +754,7 @@ async function compareSorted(
 
 async function mergeSorted(
   host: IndexCheckHost,
-  input: IndexCheckInput,
+  input: Comparison,
   held: {
     readonly scan: IndexScan;
     readonly keys: KeyBatch;
@@ -758,7 +784,7 @@ async function mergeSorted(
   try {
     const merge = new EntryMerge(scan, signal);
     const stopped = () => {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       host.check();
     };
     /** The piece in memory is full, or the last one: compares it, or keeps it for later. */
@@ -806,7 +832,7 @@ async function mergeSorted(
         space: build.host.space,
         budget: sortGrant,
         runs: build.lists,
-        signal: signal ?? ownedController().signal,
+        signal,
       });
       try {
         await merge.compare(
@@ -853,19 +879,20 @@ async function compareByRow(
   let expected = 0,
     valid = 0,
     orphans = 0;
-  if (columns.required) for (const segment of table.segments) expected += segment.liveRowCount;
-  else
-    await eachLiveChunk(input, columns, (vectors, ids) => {
-      for (let row = 0; row < ids.length; row++) if (!columns.hasNull(vectors, row)) expected++;
-      return Promise.resolve();
-    });
+  // First: a wait for memory begins here, with none of the rows' held yet.
   const opened = await openScan(host, input);
   const { scan, keys: batch } = opened;
   const { grant } = opened.input;
   try {
+    if (columns.required) for (const segment of table.segments) expected += segment.liveRowCount;
+    else
+      await eachLiveChunk(opened.input, columns, (vectors, ids) => {
+        for (let row = 0; row < ids.length; row++) if (!columns.hasNull(vectors, row)) expected++;
+        return Promise.resolve();
+      });
     const { bytes, offsets } = scan.capture;
     for (;;) {
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       const next = scan.next();
       const count = next instanceof Promise ? await next : next;
       if (count === 0) break;

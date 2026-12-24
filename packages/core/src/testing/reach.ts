@@ -46,6 +46,7 @@ export const INDEX_CHECK_REACH = [
   "entries of deleted rows",
   "over 1,000 rows in flushed groups",
   "rows in memtables",
+  "a null in a later key column",
   "in order, nothing written",
   "sorted in pieces",
   "pieces merged",
