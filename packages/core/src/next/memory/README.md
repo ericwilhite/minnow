@@ -881,6 +881,12 @@ at once (`overCap: false`, retryable: "open cursors keep until they are read") i
 of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
 cursor itself is untouched. `callerHeldBytes` reports the parked total.
 
+So a cursor is sized to hold little (`exec/plan.ts`, `endsByItself` false). It keeps the recent rows
+of its snapshot (`retryResidentSources`; cursors over one table share them) instead of room to read
+their pages should they be flushed: about 25 MB for each cursor. Its read-ahead window is 1/128 of
+the cap, and none below 1 MiB. It needs nothing back later: it goes on with what it holds
+(`testing/parked-cursor-memory.test.ts`).
+
 A read whose `nextval` waits for the writing transaction to end (it restarted the sequence:
 `SequenceAccess.waitsForTransaction`) reports itself the same way for that wait
 (`Execution.callerHoldings`): the transaction may not wait for memory that comes back only after it.

@@ -268,6 +268,9 @@ for the semver and stored-format compatibility policy.
 - **Long transactions beside other requests (`@minnowdb/core`).** A transaction can now run any number
   of statements while other requests of the same client wait for it. Before, one write that waited for
   the transaction could stop it at its 256th statement, until the idle timeout rolled it back.
+- **Open cursors hold less memory (`@minnowdb/core`).** A cursor that reads a whole table and waits
+  for your code now holds a few megabytes. Before, it could hold about 35 MB, and writes beside a few
+  open cursors failed with `MemoryAdmissionError`.
 - **`close()` among many requests (`@minnowdb/core`).** `db.close()` no longer hangs when more
   than 256 requests are unfinished and some of them are transactions. A transaction that had not
   started yet is dropped, and its promise rejects.

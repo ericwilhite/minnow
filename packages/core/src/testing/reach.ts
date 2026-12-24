@@ -12840,6 +12840,15 @@ export const WAIT_CYCLES_REACH = [
   "refused with 53200",
 ] as const;
 
+/** Writes beside cursors nobody reads on (next/testing/parked-cursor-memory.test.ts). */
+export const PARKED_CURSOR_MEMORY_REACH = [
+  "recent rows",
+  "stored rows",
+  "compacted beside a cursor",
+  "read to its end after the writes",
+  "closed before its end",
+] as const;
+
 /** A new index, then writes that visit it, in one transaction (next/testing/index-then-write.test.ts). */
 export const INDEX_THEN_WRITE_REACH = [
   "a statement that matches no row",

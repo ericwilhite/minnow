@@ -6816,6 +6816,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     }
     const sizeSources = function* (): SlicedJob<void> {
       const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
+      // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
+      // part of the cap, and none where that part is too small to save reads.
+      const share = Math.floor(runtime.sizingBytes / 128);
+      const mostWindow =
+        runtime.request.endsByItself === true ? Infinity : share < 1024 * 1024 ? 0 : share;
       let windows = true,
         singleRows = false,
         // The last recipe before refusing: two copies of each out-of-line value, not the
@@ -6906,7 +6911,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 {
                   ...source,
                   ...(selectedRows ? { batchRows: 1 as const, selectedRow: true as const } : {}),
-                  windowBytes: windows ? source.windowBytes : 0,
+                  windowBytes: windows ? Math.min(source.windowBytes, mostWindow) : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
                     ? { retain: false }
@@ -7393,19 +7398,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only).
+        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor would hold the envelope
+        // for as long as its caller leaves it open, although it never used it.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
-          entries.some(
-            (entry) =>
-              entry.rel.op === "aggregate" ||
-              entry.rel.op === "sort" ||
-              entry.rel.op === "window" ||
-              (entry.rel.op === "join" &&
-                "algorithm" in entry.rel &&
-                entry.rel.algorithm === "hash"),
-          )
+          (runtime.request.endsByItself !== true ||
+            entries.some(
+              (entry) =>
+                entry.rel.op === "aggregate" ||
+                entry.rel.op === "sort" ||
+                entry.rel.op === "window" ||
+                (entry.rel.op === "join" &&
+                  "algorithm" in entry.rel &&
+                  entry.rel.algorithm === "hash"),
+            ))
         ) {
           const unretained = sources.filter(
             (source) => bounds.get(source.id)?.unretainedMemory === true,
