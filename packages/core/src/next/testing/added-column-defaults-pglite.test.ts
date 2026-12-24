@@ -7,13 +7,15 @@
  * stored in the table's metadata, where it will be returned when any existing rows are accessed."
  * So a row that was there before reads exactly what an INSERT of the default gives, or the
  * statement fails with PostgreSQL's SQLSTATE and changes nothing. A volatile default (`random()`,
- * `gen_random_uuid()`, `nextval()`) needs a value for each row: refused with 0A000 where there are
- * rows (docs, SQL, "Altering and dropping objects").
+ * `gen_random_uuid()`, `clock_timestamp()`, `nextval()`) needs a value for each row: refused with
+ * 0A000 where there are rows (docs, SQL, "Altering and dropping objects"). PostgreSQL's catalog
+ * says which functions are volatile (`pg_proc.provolatile`).
  *
  * Generated: for every SQL column type, constants PostgreSQL takes and refuses, as literals and
  * inside casts, CASE, COALESCE and functions; NOT NULL; a table without rows, with rows in memory,
  * stored, or written by the same transaction, which commits or rolls back; then later writes, a
- * reopen and a compaction. Some defaults also in CREATE TABLE.
+ * reopen and a compaction. Some defaults also in CREATE TABLE. And, one by one, every function of
+ * PostgreSQL's catalog that can be called without arguments, and the volatile ones that need some.
  *
  * Limits: one owner over an in-memory store. CHAR(n) and BYTEA columns, which SQL cannot write
  * here, and inline constraints on ADD COLUMN, which are syntax errors here, are left out.
@@ -129,18 +131,22 @@ const DEFAULTS: Readonly<Record<string, readonly string[]>> = {
   "TIMESTAMPTZ[]": ["ARRAY[TIMESTAMPTZ '2020-01-01 00:00:00+00', NULL]"],
 };
 /** Each is one instant for all rows, which PostgreSQL's clock gives another value. */
-const CLOCK: Readonly<Record<string, string>> = {
-  TIMESTAMPTZ: "now()",
-  TIMESTAMP: "LOCALTIMESTAMP",
-  TIME: "LOCALTIME",
-  TEXT: "CURRENT_TIMESTAMP::text",
-};
-const VOLATILE: Readonly<Record<string, string>> = {
-  UUID: "gen_random_uuid()",
-  "DOUBLE PRECISION": "random()",
-  INTEGER: "nextval('numbers')",
-  TEXT: "'id-' || gen_random_uuid()::text",
-};
+const CLOCK: ReadonlyArray<readonly [string, string]> = [
+  ["TIMESTAMPTZ", "now()"],
+  ["TIMESTAMPTZ", "statement_timestamp()"],
+  ["TIMESTAMPTZ", "transaction_timestamp()"],
+  ["TIMESTAMP", "LOCALTIMESTAMP"],
+  ["TIME", "LOCALTIME"],
+  ["TEXT", "CURRENT_TIMESTAMP::text"],
+];
+const VOLATILE: ReadonlyArray<readonly [string, string]> = [
+  ["UUID", "gen_random_uuid()"],
+  ["DOUBLE PRECISION", "random()"],
+  ["INTEGER", "nextval('numbers')"],
+  ["TEXT", "'id-' || gen_random_uuid()::text"],
+  ["TIMESTAMPTZ", "clock_timestamp()"],
+  ["DATE", "COALESCE(NULL, clock_timestamp() + INTERVAL '1 day')::date"],
+];
 
 const STATES = [
   "no rows",
@@ -217,8 +223,8 @@ for (const seed of seedsFor("next-added-defaults", [1, 2, 3]))
         add(type, sql, "constant");
         if (chance(0.3)) add(type, inside(sql, type), "constant");
       }
-    for (const [type, sql] of Object.entries(CLOCK)) add(type, sql, "clock");
-    for (const [type, sql] of Object.entries(VOLATILE)) {
+    for (const [type, sql] of CLOCK) add(type, sql, "clock");
+    for (const [type, sql] of VOLATILE) {
       add(type, sql, "volatile", "no rows");
       add(type, sql, "volatile");
     }
@@ -369,6 +375,41 @@ for (const seed of seedsFor("next-added-defaults", [1, 2, 3]))
     expect((await db.checkIntegrity()).issues).toEqual([]);
     await db.close();
   });
+
+it("takes no default on a table with rows that PostgreSQL calls volatile", async () => {
+  await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+  await db.execute("INSERT INTO t VALUES (1), (2)");
+  await db.execute("CREATE SEQUENCE numbers");
+  const { rows } = await pg.query<{ name: string; volatile: boolean; bare: boolean }>(
+    "SELECT proname AS name, bool_or(provolatile = 'v') AS volatile, bool_or(pronargs = pronargdefaults) AS bare FROM pg_proc WHERE prokind = 'f' AND proname ~ '^[a-z][a-z0-9_]*$' GROUP BY proname ORDER BY proname",
+  );
+  const calls = [
+    ...rows.filter(({ bare }) => bare).map(({ name }) => `${name}()`),
+    "random(1, 10)",
+    "random_normal(0, 1)",
+    "setval('numbers', 3)",
+    "currval('numbers')",
+  ];
+  const volatileOf = new Map(rows.map(({ name, volatile }) => [name, volatile]));
+  const taken: string[] = [];
+  for (const call of calls) {
+    const code = await errorCode(() =>
+      db.execute(`ALTER TABLE t ADD COLUMN c TEXT DEFAULT (${call})::text`),
+    );
+    if (code !== null) continue;
+    taken.push(call);
+    expect(volatileOf.get(call.slice(0, call.indexOf("("))), call).toBe(false);
+    await db.execute("ALTER TABLE t DROP COLUMN c");
+  }
+  // The clocks that stand still in a statement are among those it takes.
+  expect(taken).toEqual(
+    expect.arrayContaining(["now()", "statement_timestamp()", "transaction_timestamp()"]),
+  );
+  expect(calls).toEqual(expect.arrayContaining(["clock_timestamp()", "timeofday()", "random()"]));
+  await db.close();
+});
 
 class Undone extends Error {
   constructor(readonly code: string | null) {

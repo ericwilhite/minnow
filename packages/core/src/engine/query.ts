@@ -16296,6 +16296,7 @@ class Parser {
         kind: "call",
         name: statementDatetimeAliases.get(upper) as ScalarFunctionName,
         arguments: [],
+        ...(upper === "CLOCK_TIMESTAMP" ? { advancingClock: true as const } : {}),
       };
       // LOCALTIMESTAMP is the same instant typed as a timestamp without time zone, which only
       // its text shows: the cast carries that type, as a written TIMESTAMP cast does.

@@ -912,7 +912,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
                 column: columns.length,
                 name: front.name,
                 expr,
-                volatile: state.volatile || state.sequences,
+                volatile: state.volatile || state.sequences || state.advancingClock === true,
               },
             }),
       };

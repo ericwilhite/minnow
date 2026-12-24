@@ -343,9 +343,9 @@ for the semver and stored-format compatibility policy.
   rows already in the table `NULL`, without an error, when the default was more than a plain value:
   `INTEGER[] DEFAULT ARRAY[1, 2]`, `TEXT DEFAULT upper('x')`, `INTEGER DEFAULT 1 + 2`, or
   `TIMESTAMPTZ DEFAULT now()`. With `NOT NULL` it failed. Existing rows now read the default, as in
-  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`, `nextval()`) is
-  now refused with `0A000` when the table has rows. Rows that an earlier version left `NULL` stay
-  `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`,
+  `clock_timestamp()`, `nextval()`) is now refused with `0A000` when the table has rows. Rows that an
+  earlier version left `NULL` stay `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
 - **`migrate()` after `ADD COLUMN ... DEFAULT` (`@minnowdb/core`).** When SQL's `ADD COLUMN` gave the
   existing rows a value, `migrate()` could take that value for a backfill of the schema and fail with
   "Backfills cannot be removed" or "Backfills cannot change". A plain default such as `DEFAULT 5` did

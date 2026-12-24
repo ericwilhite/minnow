@@ -81,7 +81,7 @@ export async function withAddedDefault(
         const table = await statement.view.table(change.tableId, { budget: grant });
         if (table.liveRowCount > 0)
           throw new PlanningError(
-            `ALTER TABLE cannot add column "${added.name}" with a volatile default (random(), gen_random_uuid(), nextval()) to a table that has rows, because each row needs a value of its own; add the column without the default, fill it with UPDATE, then use ALTER COLUMN SET DEFAULT`,
+            `ALTER TABLE cannot add column "${added.name}" with a volatile default (random(), gen_random_uuid(), nextval(), clock_timestamp()) to a table that has rows, because each row needs a value of its own; add the column without the default, fill it with UPDATE, then use ALTER COLUMN SET DEFAULT`,
             "0A000",
           );
         return change;
