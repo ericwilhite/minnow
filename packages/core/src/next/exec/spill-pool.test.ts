@@ -219,6 +219,32 @@ it("refuses to take back more than it lent", async () => {
   expect(governor.usedBytes).toBe(0);
 });
 
+// A user may see this refusal, so it has an SQLSTATE like every other (errors.ts `noRoom`).
+it.each([true, false])(
+  "refuses with 53200 when another step used the loan first (given back again: %s)",
+  async (freed) => {
+    const governor = new Governor(8 * KB * KB);
+    const grant = await governor.admit({ label: "shared", minimumBytes: 64 * KB, spillable: true });
+    const others = await governor.admit({ label: "others", minimumBytes: 0, spillable: true });
+    others.allocate(governor.capBytes - governor.reserveBytes - governor.usedBytes);
+    const pool = new Pool(new Charge(grant), 64 * KB);
+    const refused = pool.need(164 * KB, grant).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    // The loan is there, and the step that waits for it has not run again yet.
+    while (grant.loaned === 0) await Promise.resolve();
+    expect(grant.allocate(100 * KB)).toBe(true);
+    expect(await refused).toMatchObject({ sqlState: "53200", name: "MemoryAdmissionError" });
+    expect(pool.loaned).toBe(false);
+    if (freed) grant.free(100 * KB);
+    pool.close();
+    grant.close();
+    others.close();
+    expect(governor.usedBytes).toBe(0);
+  },
+);
+
 // The rows of a spilled partition stay while the other side goes by in steps.
 it.each(seedsFor("next-spill-pool-partition", [0x5b1, 0x5b2, 0x5b3, 0x5b4]))(
   "a partition's rows leave the steps beside them their room (seed %i)",

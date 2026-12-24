@@ -19,7 +19,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import type { Batch } from "../vector/vector.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
-import { UnsupportedPlanError } from "./errors.js";
+import { noRoom, UnsupportedPlanError } from "./errors.js";
 import { isPromise } from "./pipeline.js";
 import { RecursiveTape, type TapeReader } from "./recursive-tape.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
@@ -283,7 +283,7 @@ export class WorkQueue {
             const missing = bytes - pool.room;
             if (missing <= 0 || pool.grow(missing)) return;
             await grow(missing);
-            if (!pool.grow(missing)) throw new RangeError("A page of rows found no room");
+            if (!pool.grow(missing)) throw noRoom(context.grant.label, missing, "a page of rows");
           },
         },
         context.check,
