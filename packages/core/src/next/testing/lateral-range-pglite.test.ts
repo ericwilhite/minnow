@@ -83,11 +83,7 @@ const inMinnow = (sql: string, params: readonly number[] = []) =>
   outcome(async () => {
     const result = await core.execute(sql, params);
     const rows =
-      "batches" in result
-        ? result
-        : "returning" in result && result.returning !== undefined
-          ? result.returning
-          : undefined;
+      "batches" in result ? result : "returning" in result ? result.returning : undefined;
     if (rows === undefined) throw new Error("Expected rows");
     return texts(oracleRows(rows));
   });

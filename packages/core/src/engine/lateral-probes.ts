@@ -693,7 +693,7 @@ function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): 
 function sourceHasWorkTable(source: TableSource): boolean {
   if (source.workTable === true) return true;
   if (source.derived !== undefined && blockHasWorkTable(source.derived)) return true;
-  if (source.union !== undefined && source.union.blocks.some(blockHasWorkTable)) return true;
+  if (source.union?.blocks.some(blockHasWorkTable) === true) return true;
   if (source.windowed !== undefined && blockHasWorkTable(source.windowed.block)) return true;
   if (
     source.recursive !== undefined &&
