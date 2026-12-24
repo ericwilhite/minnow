@@ -2256,7 +2256,8 @@ class Evaluator implements Operator {
     try {
       while (p < pTo && !this.context.stopped?.()) {
         const batchStart = starts[p] ?? 0;
-        const want = Math.min(BATCH_ROWS, pTo - p);
+        const limitTarget = this.context.stopped !== undefined ? this.#packTarget : BATCH_ROWS;
+        const want = Math.min(limitTarget, BATCH_ROWS, pTo - p);
         gatherStore.reset(true);
         const step = new RowStep(this.io, "window", "a single-row partition batch");
         let added = gatherStore.appendFrom(rows.store, gatherCols, ids, batchStart, want);
@@ -2293,6 +2294,8 @@ class Evaluator implements Operator {
         } else {
           yield* this.#pushPacked();
           yield* this.#deliver(columns, added);
+          if (this.#packTarget < BATCH_ROWS)
+            this.#packTarget = Math.min(BATCH_ROWS, this.#packTarget * 4);
         }
         p += added;
         if (this.slice.due()) yield;
