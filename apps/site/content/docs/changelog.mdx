@@ -181,7 +181,9 @@ for the semver and stored-format compatibility policy.
 - **Switch inner index scans to page-key lookups under `ORDER BY ... LIMIT` (`@minnowdb/core`).**
   `pageFirst` now re-evaluates `accessPath` when pushing a page's distinct keys into an inner
   `indexRange` or non-unique `keyLookup`, replacing low-cardinality index scans (such as
-  `status = 'paid'`) with bounded `keyLookup` probes on the correlation key or a composite index.
+  `status = 'paid'`) with bounded `keyLookup` probes on the correlation key or a composite index,
+  and retains a bounded `fallbackRange` probe of the original index when skewed page keys exceed
+  the adaptive row cap.
 - **Share repeated subplans with three or more uses even on small tables (`@minnowdb/core`).**
   Repeated aggregates, `DISTINCT`s, and windows referenced three or more times now share one
   `SharedRows` subplan regardless of estimated row count, avoiding redundant evaluations in

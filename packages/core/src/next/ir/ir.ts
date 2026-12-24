@@ -375,6 +375,18 @@ export type Rel =
        * known", never for a written `= ANY(...)`.
        */
       readonly nullArrayReadsAll?: true;
+      /**
+       * Original `indexRange` replaced by `pageFirst` when switching to page-key lookup: if
+       * `arrayKeys` exceeds the adaptive row budget (skewed page keys), execution probes this
+       * range within the same budget before falling back to a full table scan. Valid only when
+       * `nullArrayReadsAll` is true.
+       */
+      readonly fallbackRange?: {
+        readonly indexId: number;
+        readonly lower: IndexBound | null;
+        readonly upper: IndexBound | null;
+        readonly equal?: number;
+      };
       readonly columns: readonly number[];
       /**
        * Key columns that are not output, but that the scan reads which execution may run instead

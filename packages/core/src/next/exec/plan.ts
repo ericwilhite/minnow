@@ -7680,6 +7680,8 @@ function visitRel(
       return (
         node.keys.some((t) => checkAll(t)) ||
         check(node.arrayKeys) ||
+        checkAll(node.fallbackRange?.lower?.keys) ||
+        checkAll(node.fallbackRange?.upper?.keys) ||
         visitPage(node.page, onExpr, onSlot)
       );
     case "indexRange":
@@ -7875,6 +7877,27 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         ...node,
         keys: node.keys.map((tuple) => tuple.map(mapE)),
         ...(node.arrayKeys === undefined ? {} : { arrayKeys: mapE(node.arrayKeys) }),
+        ...(node.fallbackRange === undefined
+          ? {}
+          : {
+              fallbackRange: {
+                ...node.fallbackRange,
+                lower:
+                  node.fallbackRange.lower === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.lower,
+                        keys: node.fallbackRange.lower.keys.map(mapE),
+                      },
+                upper:
+                  node.fallbackRange.upper === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.upper,
+                        keys: node.fallbackRange.upper.keys.map(mapE),
+                      },
+              },
+            }),
         ...mapPage(node),
       };
     case "indexRange":
@@ -8274,6 +8297,10 @@ function runPureConstantValidation(
           for (const k of tuple) foldExpr(k, owner);
         }
         if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys, owner);
+        if (node.fallbackRange !== undefined) {
+          for (const k of node.fallbackRange.lower?.keys ?? []) foldExpr(k, owner);
+          for (const k of node.fallbackRange.upper?.keys ?? []) foldExpr(k, owner);
+        }
         return;
       case "indexRange":
         if (node.lower !== null) {

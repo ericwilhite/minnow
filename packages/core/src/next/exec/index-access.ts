@@ -1990,6 +1990,59 @@ export async function runIndexAccess(
       liveRows,
       scan,
     );
+  /**
+   * Probes the original `indexRange` replaced by `pageFirst` within a bounded entry cap
+   * (`<= locators.length`) when `arrayKeys` hit skewed page keys or overflowed its key slot.
+   * Returns true if the fallback range satisfied the read (including empty/NULL bounds).
+   */
+  const tryFallbackRange = async (limitRows: number): Promise<boolean> => {
+    if (rel.op !== "keyLookup" || rel.fallbackRange === undefined || pushed || stopped())
+      return false;
+    const fb = rel.fallbackRange;
+    const fbIndex = runtime.view.index(rel.tableId, fb.indexId);
+    const lower = fb.lower === null ? null : await encode(fb.lower.keys, firstKey);
+    const upper = fb.upper === null ? null : await encode(fb.upper.keys, secondKey);
+    if ((fb.lower !== null && lower === null) || (fb.upper !== null && upper === null))
+      return true;
+    const range: KeyRange = {
+      lower: lower === null ? null : { kind: fb.lower?.inclusive ? "atLeast" : "after", key: lower },
+      upper: upper === null ? null : { kind: fb.upper?.inclusive ? "through" : "before", key: upper },
+    };
+    const fbPlan = fbIndex.planRange?.(range, "asc");
+    if (fbPlan === undefined) return false;
+    const cap = Math.min(locators.length, Math.max(1, limitRows));
+    let cursor: IndexCursor | null = null;
+    try {
+      cursor = fbPlan.open({ budget: keyGrant, signal: runtime.signal });
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return false;
+      throw error;
+    }
+    activeCursor = cursor;
+    let count = 0;
+    try {
+      while (count < cap) {
+        runtime.signal.throwIfAborted();
+        if (stopped()) return true;
+        const n = await cursor.next(locators.subarray(count, cap));
+        if (n === 0) break;
+        count += n;
+      }
+      if (count === cap) {
+        // One more entry proves the fallback range also exceeds the bounded cap: fall through to scan.
+        const more = await cursor.skip(1);
+        if (more > 0) return false;
+      }
+    } finally {
+      cursor.close();
+      activeCursor = null;
+    }
+    if (count === 0) return true;
+    gathered = count;
+    fetch.seen = null;
+    await pushGathered(true);
+    return true;
+  };
   const readPlans = async (
     plans: () => AsyncIterable<IndexRangePlan>,
     count: number,
@@ -2004,7 +2057,7 @@ export async function runIndexAccess(
         (many
           ? !(few && streamsKeys(count, liveRows))
           : count > 1 && preprobedOverflow !== undefined && wantedRows() > limits.rows) &&
-        (await scan())
+        ((await tryFallbackRange(limits.rows)) || (await scan()))
       )
         return;
       // For up to a batch of rows of one key or range, memory was reserved for their segments only
@@ -2019,9 +2072,9 @@ export async function runIndexAccess(
         if (entries > scanRows) break;
       }
       if (entries < 0) return;
-      if (entries > scanRows && (await scan?.()) === true) {
+      if (entries > scanRows) {
         gathered = 0;
-        return;
+        if ((await tryFallbackRange(scanRows)) || (await scan?.()) === true) return;
       }
       // Not that many, or no room for a scan: from the first key again. None of the rows went on.
       gathered = 0;
@@ -2088,6 +2141,7 @@ export async function runIndexAccess(
           prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null;
         if (prefixMatches && evaluated.bytes === null && rel.nullArrayReadsAll === true) {
           const table = await runtime.table(rel.tableId, grant);
+          if (await tryFallbackRange(lookupLimits(table.liveRowCount).rows)) return;
           const conjuncts = prefixConjuncts(rel, rel.keys[0] ?? [], index.def.columnIds);
           const scanned =
             conjuncts !== null &&

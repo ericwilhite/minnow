@@ -874,6 +874,34 @@ describe("the work of a page", () => {
       ).toBe(false);
       await same(pointSql);
 
+      // Skewed distribution: user 1 owns most rows (exceeding lookupLimits.rows) while
+      // status = 'rare' is selective. Bounded fallbackRange reads only the ~30 rare rows
+      // instead of falling back to a full scan of all 10,000 rows.
+      await execBoth("DELETE FROM pf_o");
+      await execBoth(
+        "INSERT INTO pf_o SELECT g, CASE WHEN g <= 8000 THEN 1 ELSE (g % 2500) + 1 END, CASE WHEN g % 333 = 0 THEN 'rare' ELSE 'common' END, g, g % 100 FROM generate_series(1, 10000) AS s(g)",
+      );
+      const skewRareSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const planSkew = scanOps(skewRareSql);
+      const lookupSkew = planSkew.find(
+        (r) => r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+      );
+      expect(lookupSkew, "expected keyLookup with fallbackRange").toBeDefined();
+      await same(skewRareSql);
+      const skewRowsRead =
+        local.lastProfile?.operators.find((op) => op.relId === lookupSkew?.id)?.rowsOut ?? Infinity;
+      expect(skewRowsRead).toBeLessThanOrEqual(40);
+      // Both skewed user_id AND broad status='common' (> cap) falls through to table scan cleanly.
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'common' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
+      );
+      // Skewed user_id with NULL status parameter returns 0 rows via fallbackRange.
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = $1 AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
+        [null],
+      );
+
       await execBoth("DELETE FROM pf_o");
       await same(filteredSql);
     } finally {

@@ -911,7 +911,20 @@ class PageFirst {
               output: keySource.output,
             };
     }
-    const open: Rel = { ...source, nullArrayReadsAll: true };
+    const fallbackRange =
+      rel.op === "indexRange" && rel.indexId !== source.indexId
+        ? {
+            indexId: rel.indexId,
+            lower: rel.lower,
+            upper: rel.upper,
+            ...(rel.equal === undefined ? {} : { equal: rel.equal }),
+          }
+        : undefined;
+    const open: Rel = {
+      ...source,
+      nullArrayReadsAll: true,
+      ...(fallbackRange === undefined ? {} : { fallbackRange }),
+    };
     const rewritten: Rel = candidate.op === "filter" ? { ...candidate, input: open } : open;
     if (read.columns.length === rel.columns.length) {
       const alignedOpen: Rel = { ...open, output: rel.output };
