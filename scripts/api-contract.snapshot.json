@@ -446,7 +446,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -1719,7 +1719,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -3836,7 +3836,7 @@
               "name": "DevtoolsIntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface DevtoolsIntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];\n    readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface DevtoolsIntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked?: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];\n    readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {

@@ -548,7 +548,11 @@ for (const seed of SEEDS) {
       disk.free();
       await expect.poll(write, { timeout: 30_000, interval: 20 }).toBe(true);
       await check();
-      expect(await db.checkIntegrity()).toMatchObject({ ok: true, issues: [] });
+      expect(await db.checkIntegrity()).toMatchObject({
+        ok: true,
+        storageChecked: true,
+        issues: [],
+      });
       await db.close();
       await open(false);
       await db.close();

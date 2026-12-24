@@ -513,12 +513,14 @@ export function createStorageView(
     const summaryRows: HTMLElement[] = [
       plateRow(
         "storage audit",
-        report.storageOk
-          ? el("span", { class: "diag-pill ok", text: "ok" })
-          : el("span", {
+        !report.storageOk
+          ? el("span", {
               class: "diag-pill danger",
               text: report.storageError ?? "failed",
-            }),
+            })
+          : report.storageChecked === false
+            ? el("span", { class: "diag-pill warn", text: "not run: storage is full" })
+            : el("span", { class: "diag-pill ok", text: "ok" }),
       ),
       plateRow("checked tables", formatCount(report.checkedTables)),
       plateRow("checked indexes", formatCount(report.checkedIndexes)),
@@ -545,10 +547,11 @@ export function createStorageView(
     const children: HTMLElement[] = [
       el("div", { class: "diag-card-head" }, [
         el("span", { class: "diag-card-title", text: "Integrity report" }),
-        el("span", {
-          class: `diag-pill ${report.ok ? "ok" : "danger"}`,
-          text: report.ok ? "PASS · Healthy" : "FAIL · Issues found",
-        }),
+        !report.ok
+          ? el("span", { class: "diag-pill danger", text: "FAIL · Issues found" })
+          : report.storageChecked === false
+            ? el("span", { class: "diag-pill warn", text: "PASS · Storage not audited" })
+            : el("span", { class: "diag-pill ok", text: "PASS · Healthy" }),
       ]),
       el("div", { class: "plate" }, summaryRows),
     ];

@@ -331,7 +331,9 @@ for the semver and stored-format compatibility policy.
 
 - **Full browser storage (`@minnowdb/core`).** When the browser refuses more space, reads now keep
   working: queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, and
-  `checkIntegrity()`. Before, most of them failed until space was freed. Writes fail with
+  `checkIntegrity()`. Before, most of them failed until space was freed. The storage audit of
+  `checkIntegrity()` needs temporary space, so on a full disk it does not run, and the report has the
+  new field `storageChecked: false`. Writes fail with
   `StoreQuotaError`, which now always means that nothing was stored. After space is freed, writes work
   again on their own, also for a database opened with `MinnowDatabase.open()`, which stayed broken
   until it was reopened. An existing OPFS database opens on a full disk, and after an open that failed,

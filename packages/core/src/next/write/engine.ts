@@ -8018,6 +8018,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal.throwIfAborted();
     const issues: string[] = [];
     let storageOk = true;
+    const storageChecked = this.#full === null;
     let storageError: string | null = null;
     if (this.#failure !== null) {
       storageOk = false;
@@ -8074,6 +8075,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return {
         ok: false,
         storageOk,
+        storageChecked,
         storageError,
         invalidIndexes,
         corruptIndexes,
@@ -8132,6 +8134,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             corruptIndexes.length === 0 &&
             issues.length === 0,
           storageOk,
+          storageChecked,
           storageError,
           invalidIndexes,
           corruptIndexes,
@@ -8188,6 +8191,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return {
       ok: invalidIndexes.length === 0 && corruptIndexes.length === 0 && issues.length === 0,
       storageOk,
+      storageChecked,
       storageError,
       invalidIndexes,
       corruptIndexes,

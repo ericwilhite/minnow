@@ -11,7 +11,7 @@ import { expect, it, vi } from "vitest";
 import { StoreQuotaError, type StoreSession } from "../storage/contract.js";
 import { QuotaDisk } from "../storage/quota-disk.test-support.js";
 import { WritePathClosedError, WritePathFailedError } from "../access/write-path.js";
-import type { WritePathImpl } from "./engine.js";
+import { WritePathImpl } from "./engine.js";
 import { LogAppender } from "./log.js";
 import {
   autocommit,
@@ -305,13 +305,83 @@ for (const durability of ["strict", "relaxed"] as const)
       await harness.close();
     });
 
-it("does not call refused room for an audit damage", async () => {
+it("says that the storage audit did not run, not that it found damage, when it was refused room", async () => {
   const { harness, table } = await opened();
   const { path } = harness;
   await insert(path, table, 1, 1, 10);
-  harness.space.audit = () => Promise.reject(refusal());
-  expect(await path.checkIntegrity()).toMatchObject({ ok: true, storageOk: true, issues: [] });
+  expect(await path.checkIntegrity()).toMatchObject({ ok: true, storageChecked: true });
+  const audit = vi.fn(() => Promise.reject(refusal()));
+  harness.space.audit = audit;
+  const unchecked = { ok: true, storageOk: true, storageChecked: false, issues: [] };
+  // Checks run one after another: one that asked for a second would wait for itself.
+  const late = new Promise((resolve) => setTimeout(resolve, 10_000, "the check never ended"));
+  expect(await Promise.race([path.checkIntegrity(), late])).toMatchObject(unchecked);
+  // The next one does not ask: storage is known to be full.
+  expect(await path.checkIntegrity({ verifyIndexes: false })).toMatchObject(unchecked);
+  expect(audit).toHaveBeenCalledTimes(1);
   expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
   expect(await ids(path, table)).toEqual([1]);
   await harness.close();
 });
+
+it.each(["before the check", "for the first piece of its sort", "once its sort is written"])(
+  "checks an index larger than its memory when space is refused %s",
+  async (when) => {
+    const small = vi
+      .spyOn(WritePathImpl.prototype, "indexBuildBytes", "get")
+      .mockReturnValue(4_096);
+    const world = await opened();
+    const { harness, table } = world;
+    const { path, space } = harness;
+    // Keys in no order, so the check has to sort them.
+    const rows = Array.from({ length: 2_000 }, (_, k) => k);
+    const keys = rows.map((k) => `k${String((k * 7_919) % 2_000).padStart(6, "0")}`);
+    await autocommit(path, async (s) => {
+      const columnIds = [path.catalog.table(table)?.columns[1]?.id ?? 0];
+      const index = { tableId: table, name: "t_b", columnIds, unique: false };
+      await s.changeCatalog({ kind: "createIndex", index: { ...index, role: "secondary" } });
+    });
+    await autocommit(path, (s) => s.table(table).insert(batch(ints(rows), texts(keys)), null));
+    await path.quiesce();
+
+    // The audit writes temporary data too; only the sort is meant here.
+    space.audit = () => Promise.resolve();
+    let pieces = 0;
+    const beginWrite = space.beginWrite.bind(space);
+    space.beginWrite = (label, options) => {
+      if (label.startsWith("index build piece")) pieces += 1;
+      return beginWrite(label, options);
+    };
+    const { session } = world;
+    let writes = 0,
+      refused = false,
+      refuseAfter = Infinity;
+    const writeData = session.writeData.bind(session);
+    session.writeData = async (...write) => {
+      if (refused) throw refusal();
+      await writeData(...write);
+      if (++writes === refuseAfter) space.refuse?.(refusal());
+    };
+    const check = async () => {
+      pieces = writes = 0;
+      const { storageChecked, ...report } = await path.checkIntegrity();
+      expect(report).toMatchObject({ ok: true, storageOk: true, issues: [], checkedIndexes: 2 });
+      return { storageChecked, pieces };
+    };
+    const roomy = await check();
+    expect(roomy.storageChecked).toBe(true);
+    expect(roomy.pieces).toBeGreaterThan(1);
+
+    if (when === "once its sort is written") refuseAfter = writes;
+    else refused = true;
+    if (when === "before the check") space.refuse?.(refusal());
+    const full = await check();
+    expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
+    // Known to be full: no sort is even begun. Otherwise the check meets the refusal, and goes on.
+    if (when === "before the check") expect(full).toEqual({ storageChecked: false, pieces: 0 });
+    else expect(full.pieces).toBeGreaterThan(0);
+    expect(await ids(path, table)).toEqual(rows);
+    small.mockRestore();
+    await harness.close();
+  },
+);

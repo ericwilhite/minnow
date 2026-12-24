@@ -494,10 +494,18 @@ export interface CorruptIndexReport extends InvalidIndexReport {
 }
 
 export interface IntegrityReport {
-  /** True when physical/storage audit succeeded and no catalog/index defects were found. */
+  /**
+   * True when no defect was found: in the storage audit, if it ran (`storageChecked`), the catalog
+   * or the indexes.
+   */
   readonly ok: boolean;
   /** Physical and extent-space audit result (`space.audit()`). */
   readonly storageOk: boolean;
+  /**
+   * False when the storage audit did not run, because storage is full: it sorts in temporary space.
+   * `storageOk` then speaks only for the pages of rows, whose checksums are verified without it.
+   */
+  readonly storageChecked: boolean;
   /** Error message when `storageOk` is false, else null. */
   readonly storageError: string | null;
   /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */
