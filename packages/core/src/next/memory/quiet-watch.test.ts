@@ -248,6 +248,25 @@ it("refuses the statement with the writer's turn beside a parked cursor, to be t
   unpark();
 });
 
+it("goes on waiting while a query it asked for memory still spills", async () => {
+  const { governor, ask, statement } = await setup();
+  const own = await governor.admit({ label: "query", minimumBytes: MiB, spillable: true });
+  opened.push(own);
+  let spilled: () => void = () => undefined;
+  own.onReclaimRequest(
+    () =>
+      new Promise<void>((resolve) => {
+        spilled = () => {
+          resolve();
+        };
+      }),
+  );
+  const wait = ask("query#1/buffers", SHORT - MiB, statement([own]));
+  expect(await after(wait)).toBe(PENDING);
+  spilled();
+  expect(await after(wait)).toMatchObject(refused);
+});
+
 it("refuses the read of an open transaction, and leaves the others to its caller", async () => {
   const { state, ask, statement } = await setup();
   const own = statement([]);
@@ -256,6 +275,29 @@ it("refuses the read of an open transaction, and leaves the others to its caller
     reader = ask("reader", SHORT);
   expect(await after(read, 2 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
   expect(await after(reader)).toBe(PENDING);
+});
+
+it("tells a reader that keeps rows of its own that only the writer's memory was in its way", async () => {
+  const { ask, hold } = await setup();
+  const own = await hold("reader's rows", MiB);
+  const wait = ask("query#2/buffers", SHORT - MiB, { holdings: () => ({ grants: [own] }) });
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: true });
+});
+
+it("leaves a reader waiting for a live query's rows: closing it frees them", async () => {
+  const { governor, ask } = await setup();
+  const cache = governor.registerCache({
+    label: "live queries",
+    evictableBytes: 0,
+    pinnedBytes: 1,
+    evict: () => 0,
+  });
+  expect(cache.charge(1)).toBe(true);
+  const reader = ask("reader", SHORT);
+  expect(await after(reader)).toBe(PENDING);
+  cache.release(1);
+  cache.unregister();
+  expect(await after(reader)).toMatchObject(refused);
 });
 
 it("leaves a reader waiting while an open transaction's own rows go to its caller", async () => {

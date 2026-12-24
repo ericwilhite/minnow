@@ -16225,6 +16225,8 @@ export const RSTAR_FAIRNESS_REACH = [
   "a pin every session keeps",
   "pins that lie in the writer",
   "a writer with lifetime holdings",
+  "a writer with a progress loan",
+  "a grant both the writer and its session name",
   "the admissions head goes first",
   "a large session request goes first",
 ] as const;

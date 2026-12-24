@@ -32,6 +32,7 @@ import {
 import { seedsFor } from "../../testing/seeds.js";
 import {
   Governor,
+  type Grant,
   SESSION_BYPASS_LIMIT,
   type PinSet,
   type PinSpace,
@@ -49,8 +50,13 @@ interface History {
   /** A region's size, in half MiB. */
   readonly region: number;
   /** The first session writes: the writer holds what it keeps, every region and its own lifetime
-   * holdings (half MiB). Null: no writer. */
-  readonly writer: { readonly lifetime: number } | null;
+   * holdings (half MiB), and a progress loan, which takes no ordinary room. `both`: a grant of the
+   * writer that the session names among its own too. Null: no writer. */
+  readonly writer: {
+    readonly lifetime: number;
+    readonly loan: number;
+    readonly both: number;
+  } | null;
   /** The new admission's ask, the large session request's ask and keep (half MiB), or none. */
   readonly head: number | null;
   readonly large: { readonly ask: number; readonly keep: number } | null;
@@ -64,7 +70,14 @@ const history: fc.Arbitrary<History> = fc
     ),
     shared: fc.boolean(),
     region: fc.integer({ min: 2, max: 8 }),
-    writer: fc.option(fc.record({ lifetime: fc.integer({ min: 0, max: 6 }) }), { nil: null }),
+    writer: fc.option(
+      fc.record({
+        lifetime: fc.integer({ min: 0, max: 6 }),
+        loan: fc.integer({ min: 0, max: 5 }),
+        both: fc.integer({ min: 0, max: 6 }),
+      }),
+      { nil: null },
+    ),
     head: fc.option(fc.integer({ min: 4, max: 16 }), { nil: null }),
     large: fc.option(
       fc.record({ ask: fc.integer({ min: 6, max: 16 }), keep: fc.integer({ min: 1, max: 2 }) }),
@@ -80,6 +93,7 @@ const history: fc.Arbitrary<History> = fc
       h.sessions.reduce((sum, s) => sum + s.keep, 0) +
       regions * h.region +
       (h.writer?.lifetime ?? 0) +
+      (h.writer?.both ?? 0) +
       (h.large?.keep ?? 0);
     const steps = h.sessions.reduce((sum, s) => sum + s.step, 0);
     return (
@@ -124,10 +138,26 @@ async function run(h: History) {
       grants: [writer],
       bytes: () => lifetime,
     });
+  const both =
+    h.writer === null || h.writer.both === 0
+      ? null
+      : await g.admit({
+          label: "the writer's and the session's",
+          minimumBytes: h.writer.both * HALF,
+          spillable: false,
+        });
+  // Its figure, placed by account: all of the shared grant stays.
+  const inWriter = (pinned: number) => Math.max(0, writer.held - lifetime - pinned);
   const lent = {
     pins: space,
-    grants: [writer],
-    retained: (pinned: number) => Math.max(0, writer.held - lifetime - pinned),
+    grants: both === null ? [writer] : [writer, both],
+    retained: (pinned: number) => inWriter(pinned) + (both?.held ?? 0),
+    ...(both === null
+      ? {}
+      : {
+          retainedIn: (grant: Grant, pinned: number) =>
+            grant === writer ? inWriter(pinned) : both.held,
+        }),
   };
   const pins: RegionPin[] = h.sessions.map((_, i) => ({ space, regions: [h.shared ? 0 : i] }));
   const largeKeep =
@@ -144,6 +174,9 @@ async function run(h: History) {
     minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes,
     spillable: false,
   });
+  // It uses the reserve, which the finite holder leaves.
+  const loan =
+    h.writer === null || h.writer.loan === 0 ? null : await writer.borrow(h.writer.loan * HALF);
   let stop = false;
   let served = 0;
   /** Of those, the steps asked for after the large request: only these pass it. */
@@ -165,7 +198,7 @@ async function run(h: History) {
         grants: [{ label: "step", minimumBytes: s.step * HALF, spillable: false }],
         holdings: () =>
           h.writer !== null && i === 0
-            ? { grants: [], pins: () => pin, lent }
+            ? { grants: both === null ? [] : [both], pins: () => pin, lent }
             : { grants: [keep], pins: () => pin },
       });
       served += 1;
@@ -207,6 +240,8 @@ async function run(h: History) {
   await Promise.all([head, large]);
   stop = true;
   await Promise.all(streams);
+  loan?.repay();
+  both?.close();
   for (const grant of [...keeps, ...(largeKeep === null ? [] : [largeKeep])]) grant.close();
   return {
     outcomes,
@@ -241,6 +276,8 @@ for (const seed of seedsFor("next-rstar-fairness", [0x77f1, 0x77f2]))
         if (h.shared) reach.reach("a pin every session keeps");
         if (h.writer !== null) reach.reach("pins that lie in the writer");
         if ((h.writer?.lifetime ?? 0) > 0) reach.reach("a writer with lifetime holdings");
+        if ((h.writer?.loan ?? 0) > 0) reach.reach("a writer with a progress loan");
+        if ((h.writer?.both ?? 0) > 0) reach.reach("a grant both the writer and its session name");
       }),
       { seed, numRuns: 120 },
     );
