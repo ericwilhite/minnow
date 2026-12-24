@@ -9,7 +9,7 @@ import { ColumnStore } from "./column-store.js";
 import { sortRowView } from "./sort-row.js";
 import { Charge, Pool } from "./spill-pool.js";
 import { deterministicAdmissionError, MemoryAdmissionError } from "../memory-values.js";
-import { ensurePoolRoom } from "./row-expr-host.js";
+import { allocatableFree, ensurePoolRoom } from "./row-expr-host.js";
 import { isValidSlot } from "./kernels/vectors.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
 /** One query's admissions, resources and the executed/delivered lifecycle. */
@@ -72,6 +72,7 @@ import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
+import { refusedReadBytes } from "../page/read-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
   aggregateLaneBytes,
@@ -90,6 +91,12 @@ function progressCopies(rel: OperatorIdentity): number {
   return rel.op === "join" ? 5 : rel.op === "setOp" || rel.op === "jsonRows" ? 4 : 1;
 }
 
+/**
+ * The most a required single-row step borrows from the governor's reserve: an ordinary row's
+ * values. A cursor may stop with it, so it stays a small part of the reserve; a step over larger
+ * values has its room admitted before the statement starts, or is refused.
+ */
+export const REQUIRED_STEP_LOAN_BYTES = 64 * 1024;
 /** Operators that borrow the memory of one row that does not fit their buffers. */
 const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
 
@@ -585,7 +592,7 @@ export class QueryRuntime {
     if (grant.reclaimRoom === undefined) return false;
     this.#requiredStepDepth += 1;
     try {
-      return await grant.reclaimRoom(bytes, signal);
+      return await grant.reclaimRoom(bytes, signal, true);
     } finally {
       this.#requiredStepDepth -= 1;
     }
@@ -603,6 +610,26 @@ export class QueryRuntime {
     } finally {
       this.#requiredStepDepth -= 1;
     }
+  }
+  /**
+   * The last resort of a required single-row step: a loan from the governor's reserve for what
+   * `grant` lacks of `bytes`, if it is small and can be lent at once. Null otherwise: the step is
+   * refused.
+   */
+  async borrowForRequiredStep(
+    grant: Grant,
+    bytes: number,
+    signal?: AbortSignal,
+  ): Promise<Loan | null> {
+    const missing = bytes - allocatableFree(grant);
+    if (
+      !(grant instanceof ReservedGrant) ||
+      missing <= 0 ||
+      missing > Math.min(REQUIRED_STEP_LOAN_BYTES, this.governor.reserveBytes) ||
+      this.governor.usedBytes + missing > this.governor.capBytes
+    )
+      return null;
+    return await grant.borrowRequired(missing, signal);
   }
   /**
    * The capacity this query sizes its working set for: batch targets, operator minima and the
@@ -2604,6 +2631,7 @@ export class QueryRuntime {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.
     if (account) this.#grants.push(grant);
+    if (this.request.endsByItself === true) grant.takesIdle = true;
     const profile = rel === undefined ? undefined : this.profile(rel);
     let operatorGrants: Grant[] | undefined;
     if (profile !== undefined) {
@@ -2652,19 +2680,24 @@ export class QueryRuntime {
       if (grant.held !== before) observe();
       return ok;
     };
-    if (optionalGrowth && grant.reclaimRoom !== undefined) {
+    if (grant.reclaimRoom !== undefined) {
       // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with original receiver via .call().
       const reclaim = grant.reclaimRoom;
-      grant.reclaimRoom = (bytes, signal) => {
+      grant.reclaimRoom = (bytes, signal, required) => {
         const free = Math.max(0, grant.held - grant.allocated - grant.loaned);
         const needed = Math.max(0, bytes - free);
         if (
+          optionalGrowth &&
           this.#growthSlack > 0 &&
           needed > this.#growthRoom() &&
           needed <= this.governor.capBytes - this.governor.reserveBytes - this.governor.usedBytes
         )
           return Promise.resolve(false);
-        return reclaim.call(grant, bytes, signal);
+        const before = grant.held;
+        return reclaim.call(grant, bytes, signal, required).then((ok) => {
+          if (grant.held !== before) observe();
+          return ok;
+        });
       };
     }
     grant.borrow = (bytes, signal) => {
@@ -3310,10 +3343,13 @@ export class QueryExecution implements Execution {
     if (this.#settling) return;
     this.#settling = true;
     const raw: unknown = this.#aborted ? this.#abortReason : reason;
+    const refused = refusedReadBytes(raw);
     const error =
       raw instanceof WindowError
         ? new ExecutionError(raw.message, "MINNOW_WINDOW_ERROR", raw.code, { cause: raw })
-        : raw;
+        : refused === null
+          ? raw
+          : new MemoryAdmissionError("table read", refused, 0, "found no room for one step");
     if (!this.#aborted) this.#abortSignal(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();

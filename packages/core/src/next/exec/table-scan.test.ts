@@ -1131,7 +1131,10 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     // The loan adds no room: the row is refused even after it.
     const { state, budget, loans } = cappedGrant({ headroom: false });
     const scan = scanOf(table, space, null, { budget, loans, targetBytes: 64 * 1024 });
-    await expect(collect(scan)).rejects.toThrow(/refused even after a loan/);
+    await expect(collect(scan)).rejects.toMatchObject({
+      sqlState: "53200",
+      message: expect.stringMatching(/refused even after a loan/) as string,
+    });
     expect(state.repaid).toBe(0);
     // The driver aborts its source on failure.
     scan.abort();
@@ -1429,7 +1432,14 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     }
     // A refused charge throws and holds nothing.
     const refusing: ByteBudget = { allocate: () => false, free: () => undefined };
-    expect(() => scanOf(empty, space, null, { budget: refusing })).toThrow(/refused/);
+    let refusal: unknown = null;
+    try {
+      scanOf(empty, space, null, { budget: refusing });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toMatchObject({ sqlState: "53200" });
+    expect(String(refusal)).toMatch(/refused/);
     // A memory segment's staging (re-point outputs and selection) is charged when first met.
     const rows = rowsOf(mulberry32(3), 10, false);
     const table: TableSnapshot = {
@@ -1554,9 +1564,12 @@ describe("review B4-p2c-3: loans under the real governor", () => {
               ...(outputBuffers ? { outputBuffers } : {}),
               transferOutputs: true,
             });
-            await expect(Promise.resolve().then(() => refused.next())).rejects.toThrow(
-              "result grant refused a one-row dedicated output",
-            );
+            await expect(Promise.resolve().then(() => refused.next())).rejects.toMatchObject({
+              sqlState: "53200",
+              message: expect.stringContaining(
+                "result grant refused a one-row dedicated output",
+              ) as string,
+            });
             refused.close();
             expect(budget.held).toBe(0);
             reach.reach("one-row result refusal");

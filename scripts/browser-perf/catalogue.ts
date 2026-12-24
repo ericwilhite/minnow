@@ -501,9 +501,12 @@ export const SPILL_BUDGETS: ReadonlyArray<{ readonly label: string; readonly byt
 ];
 /** The spill shapes measure 1M-row work; on the smaller tables they would not spill. */
 export const SPILL_DATASETS: readonly string[] = ["W1M", "W5M", "W50K"];
-/** 5 MB of texts spill under the smallest round cap a 1.0 database can write with. */
+/**
+ * 5 MB of texts fit from about 28 MiB up, and 20 MiB is the least a database can write with: under
+ * this cap each of the three writes them to disk.
+ */
 export const TEXT_SPILL_BUDGETS: typeof SPILL_BUDGETS = [
-  { label: "32MiB", bytes: 32 * 1024 * 1024 },
+  { label: "22MiB", bytes: 22 * 1024 * 1024 },
 ];
 
 export function sqlFor(query: AnalyticsQuery, engine: EngineId, rows: number): string {

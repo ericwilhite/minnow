@@ -113,6 +113,9 @@ export interface CompileContext {
   readonly recordSequenceLsn?: (lsn: number) => void;
   /** Monotonic per-batch/per-row attempt id so async retries never double-advance completed sequence calls. */
   readonly sequenceAttempt?: { value: number };
+  /** True once the consumer takes no more rows (a met LIMIT): no expression runs for a later row,
+   * so none of its errors or sequence steps happen. Only for a stage whose output streams there. */
+  readonly stopped?: () => boolean;
   /** True only during `measureCompilerBuffers()` sizing probes. */
   readonly measuring?: boolean;
 }

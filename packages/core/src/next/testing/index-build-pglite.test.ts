@@ -11,13 +11,14 @@
  * or not, narrow and wide keys, the bound of a piece (the cap's own, or a few kilobytes so small
  * tables make many pieces), and the statements around the build.
  *
- * Limits: wide keys run at 64 MB or more, and a range of them is read only through an index: a
- * scan of wide text can be refused its memory there (ReadStepBoundaryError), index or not. A crash
- * at every step is write/crash-sweep-index-build.test.ts's; memory left behind, cancellation and
- * storage failures are write/index-build.test.ts's.
+ * Limits: wide keys run at 64 MB or more, and a range of them is read only through an index;
+ * scans of wide text under small caps are wide-text-scan-pglite.test.ts's. A crash at every step
+ * is write/crash-sweep-index-build.test.ts's; memory left behind, cancellation and storage
+ * failures are write/index-build.test.ts's.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { createReach, INDEX_BUILD_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -26,7 +27,9 @@ import { WritePathImpl } from "../write/engine.js";
 import { IndexBuild } from "../write/index-build.js";
 import { powerLossImage } from "../write/test-support.js";
 
-vi.setConfig({ testTimeout: 180_000 });
+// Builds are cut into some 900 pieces on a simulated disk, whose work is much of the time: a seed
+// takes 40 to 130 s on a loaded machine.
+vi.setConfig({ testTimeout: heavyTestTimeout(420_000) });
 
 const MB = 1024 * 1024;
 const reach = createReach("index builds", INDEX_BUILD_REACH);

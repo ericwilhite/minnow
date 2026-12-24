@@ -680,6 +680,19 @@ function minSeq(memtable: Memtable): number {
   return min;
 }
 
+/**
+ * The seq the entries after `memtables[from - 1]` start at, or Infinity when there are none. A
+ * memtable with none of its own says nothing about the next: the one an index build replayed
+ * into is empty once its entries went to sorted runs, and stands between that commit's builds.
+ */
+function nextSeq(memtables: readonly Memtable[], from: number): number {
+  for (let k = from; k < memtables.length; k++) {
+    const seq = minSeq(need(memtables[k]));
+    if (seq !== Infinity) return seq;
+  }
+  return Infinity;
+}
+
 /** The commit credit recovery keeps: the log appender's header buffer, built when it ends. */
 const RECOVERY_COMMIT_BYTES = LOG_HEADER_BYTES + COMMIT_BUFFER_OVERHEAD;
 /** The objects one sequence reservation makes while it is encoded, and the longest body it has. */
@@ -7541,18 +7554,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         if (change.op === "truncateTable") this.#commitTruncate(change.tableId, lsn);
         if (change.op === "dropTable") {
-          // Strict readers pin the durable LSN: keep the state until the drop is durable.
-          const tableId = change.tableId;
-          const wait = this.durability === "strict" ? this.#appender.durable(lsn) : null;
-          if (wait === null) this.#dropTableStateLater(tableId, null);
-          else this.#dropTableStateLater(tableId, wait);
+          // Until the drop is durable a strict reader may pin below it, and under either
+          // durability a root may claim an LSN below it and a power loss then lose the drop: the
+          // root must have the table as its state is (its rows' checkpoint, its index builds).
+          this.#dropTableStateLater(change.tableId, this.#appender.durable(lsn));
         }
         {
           if (change.op === "dropSequence") {
-            // A strict pin can still contain the old definition until this DROP is durable.
-            // Its nontransactional capture must retain the already-emitted horizon meanwhile.
+            // A strict pin, or a root a power loss leaves, can still contain the old definition
+            // until this DROP is durable. Its nontransactional capture must retain the
+            // already-emitted horizon meanwhile.
             const sequenceId = change.sequenceId;
-            const wait = this.durability === "strict" ? this.#appender.durable(lsn) : null;
+            const wait = this.#appender.durable(lsn);
             if (wait === null) this.sequences.drop(sequenceId);
             else
               void wait.then(
@@ -8818,9 +8831,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // tombstone. Its marker is not an LSN; wait for commit/rollback, not log durability.
       if (through > MAX_LSN) break;
       set.push(memtable);
-      const next = memtables[k + 1];
-      if (next === undefined || minSeq(next) > through) {
-        longest = { set: set.slice(), through, complete: next === undefined };
+      if (nextSeq(memtables, k + 1) > through) {
+        longest = { set: set.slice(), through, complete: k + 1 === memtables.length };
         if (through >= from) return longest;
       }
     }
@@ -8938,8 +8950,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // tombstone. Its marker is not an LSN; wait for commit/rollback, not log durability.
         if (through > MAX_LSN) break;
         set.push(memtable);
-        const next = memtables[k + 1];
-        if (next === undefined || minSeq(next) > through) {
+        if (nextSeq(memtables, k + 1) > through) {
           if (through > this.durableLsn) {
             const wait = this.#appender.durable(through);
             if (wait === null) continue;
@@ -10064,6 +10075,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
+   * The committed root of `state` a stage's rows are added to. One with no rows may lack an index
+   * its checkpoint covers: a TRUNCATE after the index covers it, and another table's index build
+   * held the last root below both. Each index is empty there, so the root gets an empty one for
+   * every index of every catalog its cut may select, a dropped one's too while the cut can be
+   * below the DROP (assembly leaves out what the cut and the current catalog both lack).
+   */
+  #stagingBase(state: TableState, def: TableDef): TableRoot {
+    let root =
+      state.root ??
+      emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn, state.truncatedLsn ?? 0);
+    if (!hasNoRows(root)) return root;
+    root = withEmptyIndexes(root, def);
+    for (const catalog of [this.#baseCatalog, ...this.#catalogHistory.map((at) => at.catalog)]) {
+      const then = catalog.table(state.tableId);
+      if (then !== undefined) root = withEmptyIndexes(root, then);
+    }
+    return root;
+  }
+
+  /**
    * One root with `tx`'s staging brought up to date in each table it touches: `adds` written as
    * staged groups and runs; memtables a rollback emptied or removed dropped (their extents
    * retired); with `final`, truncated memtables' tails marked deleted. The caller holds the lock.
@@ -10175,20 +10206,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
           this.#check();
           directory = directoryExtents(written.ref, written.pages);
+          // Also an index the transaction dropped since its rows took entries: the root names every
+          // run staged, so what it lists is what it reaches, and the fold retires them.
+          const indexIds = new Set(def.indexes.map((index) => index.id));
+          for (const memtable of memtables)
+            for (const indexId of partOf(memtable).runs.keys()) indexIds.add(indexId);
           entry = {
             transaction: id,
             firstRowId: need(refs[0]).firstRowId,
             rowCount: refs.reduce((sum, ref) => sum + ref.rowCount, 0),
             groups: written.ref,
-            indexRuns: def.indexes.map((index) => ({
-              indexId: index.id,
-              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(index.id) ?? []),
+            indexRuns: [...indexIds].map((indexId) => ({
+              indexId,
+              runs: memtables.flatMap((memtable) => partOf(memtable).runs.get(indexId) ?? []),
             })),
           };
         }
-        const base =
-          state.root ??
-          emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn, state.truncatedLsn ?? 0);
+        const base = this.#stagingBase(state, def);
         let end = 0;
         for (const memtable of memtables) end = Math.max(end, memtable.rowIdEnd);
         const others = base.staged.filter((staged) => staged.transaction !== id);
@@ -13266,10 +13300,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
             return { metadata: false, tables: new Set() };
           }
           // Enforce strict lower landing across every extent written by this metadata relocation.
+          // Many tables write more extents than the writer keeps resident: read its inventory.
           let newMetaMaxEnd = 0;
-          for (const ext of writer.extents) {
-            const end = ext.offset + ext.length;
-            if (end > newMetaMaxEnd) newMetaMaxEnd = end;
+          const written = await captureWriterExtents(writer, this.#metadataBudget);
+          try {
+            for await (const ext of capturedWriterReferences(written, this.#metadataBudget))
+              newMetaMaxEnd = Math.max(newMetaMaxEnd, ext.offset + ext.length);
+          } finally {
+            await written.release();
           }
           if (newMetaMaxEnd >= oldMetaMaxEnd) {
             await writer.abort();
@@ -13979,7 +14017,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // Reconciled with this root's catalog (review B3-p2b-3 C3): an index the catalog dropped
         // leaves the table root in this publication even when the table itself did not change;
         // the index-drop pass below retires its runs.
-        const root = withCatalogIndexes(state.root, def, settles !== undefined);
+        const root = withCatalogIndexes(
+          state.root,
+          def,
+          settles !== undefined || hasNoRows(state.root),
+        );
         tables.push(
           settles === undefined
             ? root
@@ -13990,11 +14032,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (state === undefined) {
         // Dropped after this root's LSN (an index build holds it back): replay starts before the
         // drop and its frames name the table, so the root keeps the table as the previous root
-        // had it, and its extents stay reachable until a root covers the drop.
+        // had it, and its extents stay reachable until a root covers the drop. One no root has had
+        // was made after the previous root, so all its rows are: its checkpoint is that root's
+        // LSN, and replay gives it every row the frames before the drop delete.
         const kept = this.#root.tables.find((previous) => previous.tableId === def.id);
         entryGenerations.set(def.id, this.#rootGenerations.get(def.id) ?? 0);
         if (kept !== undefined) tables.push(withCatalogIndexes(kept, def, true));
-        else tables.push(emptyTableRoot(def, 1, globalLsn, 0));
+        else tables.push(emptyTableRoot(def, 1, this.#root.globalLsn, 0));
         continue;
       }
       // First root to include the table: an empty group directory (nothing written).
@@ -14202,7 +14246,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 }
 
-/** `root` without the indexes `def` (the publication's catalog) no longer has. */
+/**
+ * Whether `root` stores no committed rows as of its checkpoint, so every index is empty there: one
+ * the root lacks can be added with no runs, and replay gives later rows their entries. No pending
+ * record need settle it: a TRUNCATE's empty storage is in a root held below the truncate, by
+ * another table's index build, before the indexes logged with it are, and its checkpoint, just
+ * below the truncate, covers those logged earlier.
+ */
+function hasNoRows(root: TableRoot): boolean {
+  return root.groupCount === 0;
+}
+
+/** `root` and an index root with no runs for each index of `def` it lacks. */
+function withEmptyIndexes(root: TableRoot, def: TableDef): TableRoot {
+  const keyIndex = root.keyIndex ?? indexRoot(def, def.primaryKey, new Map());
+  const has = new Set([keyIndex, ...root.secondaryIndexes].map((index) => index?.indexId));
+  const missing = def.indexes.filter(({ id }) => id !== def.primaryKey && !has.has(id));
+  if (keyIndex === root.keyIndex && missing.length === 0) return root;
+  const added = missing.map((index) => need(indexRoot(def, index.id, new Map())));
+  return { ...root, keyIndex, secondaryIndexes: [...root.secondaryIndexes, ...added] };
+}
+
 /**
  * `root` with exactly the index roots `def` (the publishing root's catalog) has: dropped ones
  * leave. With `addBuilt`, an index the root lacks is added with no runs; only for a table quiet
@@ -14210,17 +14274,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
  */
 function withCatalogIndexes(root: TableRoot, def: TableDef, addBuilt = false): TableRoot {
   const ids = new Set(def.indexes.map((index) => index.id));
-  let keyIndex = root.keyIndex !== null && !ids.has(root.keyIndex.indexId) ? null : root.keyIndex;
-  const secondaryIndexes = root.secondaryIndexes.filter((index) => ids.has(index.indexId));
-  if (addBuilt) {
-    keyIndex ??= indexRoot(def, def.primaryKey, new Map());
-    for (const index of def.indexes)
-      if (
-        index.id !== def.primaryKey &&
-        !secondaryIndexes.some((candidate) => candidate.indexId === index.id)
-      )
-        secondaryIndexes.push(need(indexRoot(def, index.id, new Map())));
-  }
+  const kept = {
+    ...root,
+    keyIndex: root.keyIndex !== null && !ids.has(root.keyIndex.indexId) ? null : root.keyIndex,
+    secondaryIndexes: root.secondaryIndexes.filter((index) => ids.has(index.indexId)),
+  };
+  const { keyIndex, secondaryIndexes } = addBuilt ? withEmptyIndexes(kept, def) : kept;
   // Unchanged only if every index root is the same one (review B3-p2b-4 D2: a drop and a create
   // of the same count is a change).
   if (

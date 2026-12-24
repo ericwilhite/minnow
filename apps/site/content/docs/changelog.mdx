@@ -51,6 +51,11 @@ for the semver and stored-format compatibility policy.
   arithmetic on the result, cast it with `AVG(quantity)::DOUBLE PRECISION`, or use
   `resultDecoding: { numeric: "number" }` in Kysely. `fn.avg()` in Kysely has the new type. `AVG` over
   `REAL` and `DOUBLE PRECISION` columns, including `column.number()`, still returns a number.
+- **`UNIQUE` columns take `NULL` in tables with no primary key (`@minnowdb/core`).** In a SQL table
+  with no `PRIMARY KEY`, a column declared only `UNIQUE` was made `NOT NULL` and became the row key.
+  It now takes any number of `NULL`s, as in PostgreSQL, and is not a key. Batch `db.upsert()`,
+  `db.update()`, and `db.delete()`, and trigger bodies that `UPDATE` or `DELETE`, need a key: declare
+  the column `PRIMARY KEY` or `UNIQUE NOT NULL`. Existing tables keep the key they have.
 - **`typedTable()` reads (`@minnowdb/core`).** `rows()` is replaced by `get(key)` and
   `all({ where, orderBy, limit })`.
 - **Core is a peer dependency (`@minnowdb/kysely`, `@minnowdb/react`, `@minnowdb/export`,
@@ -199,8 +204,11 @@ for the semver and stored-format compatibility policy.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
   tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
   under smaller memory limits than before. A query that does fit stays in memory: memory that Minnow
-  sets aside for writes now goes to a query that needs it. Before, a sort of 8 MB under a 64 MiB
-  limit could write to storage each time it ran.
+  sets aside for writes now goes to a query that needs it, unless the query is an open cursor or uses a
+  sequence. Before, a sort of 8 MB under a 64 MiB
+  limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
+  cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
+  a few thousand rows.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
@@ -226,6 +234,10 @@ for the semver and stored-format compatibility policy.
   selects a few rows by key.
 - **Building JSON (`@minnowdb/core`).** `json_build_object`, `to_jsonb`, `row_to_json`, `json_agg`,
   `jsonb_object_agg`, and casts between text and JSON are several times to tens of times faster.
+- **Reading JSON (`@minnowdb/core`).** Filters, groups, and sums over a field, such as
+  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to three times faster
+  for documents up to 4 KB. Text such as `12` or `-3.50` cast to `INTEGER`, `BIGINT`, `NUMERIC`, or
+  `DOUBLE PRECISION` is two to six times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
@@ -292,7 +304,8 @@ for the semver and stored-format compatibility policy.
   a whole table, and twenty times or more over many small groups, such as a median per customer.
 - **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
   column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times
-  faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Window
+  faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Many
+  small partitions, such as a total per customer, are about twice as fast. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
   PostgreSQL does.
 - **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
@@ -328,9 +341,45 @@ for the semver and stored-format compatibility policy.
   statement until the database was opened again. There were two causes, both fixed: a background
   write that ran out of memory kept a lock, and a table whose index was replaced while its rows were
   being written to storage could not write them any more.
+- **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
+  for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
+  return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
+  `SELECT 1/x FROM (SELECT *, count(*) OVER (PARTITION BY p) FROM t) q LIMIT 5` with an `x` of 0
+  further on.
+- **Cursors beside other queries (`@minnowdb/core`).** A cursor or query that computes a value, such as
+  `md5(name)`, could fail with `53200` for a few bytes while another query was waiting for memory, even
+  with megabytes free, or was using all of it. It now goes on.
+- **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
+  `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
+  them a larger buffer, so a join or filter on the value lost rows. They now return every value.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
-  has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
-  to `db.reindex()`, migrations, and opening a database whose last change was a new index.
+  has rows can now build an index whose keys do not fit in memory. This also applies to
+  `db.reindex()`, migrations, and opening a database whose last change was a new index. It can still
+  fail with `53200` when earlier changes in the same transaction fill the memory, for example an
+  `UPDATE` of 10,000 rows of 1 KB in a column that already has an index, under a 32 MB cap. Commit
+  those changes first, then create the index.
+- **Indexes created next to `TRUNCATE` (`@minnowdb/core`).** A database could stop working when it was
+  opened again after one transaction emptied a table with `TRUNCATE`, indexed it, and indexed another
+  table. It reported "A root's table must carry every index its catalog has". It now opens and keeps
+  working, also when `TRUNCATE` ran after the index was created.
+- **Large transactions after `TRUNCATE` (`@minnowdb/core`).** A transaction larger than the memory cap
+  could fail with `53200`, on every try, when it wrote to a table that was emptied with `TRUNCATE`
+  after an index was created on it, while the last changes to another table's new index were not
+  saved yet. It now commits.
+- **Several large indexes on one table (`@minnowdb/core`).** When one transaction created two or more
+  indexes too large for memory and the app stopped twice before they were saved, one of them could
+  come back empty, so queries that used it missed rows. All of them now come back complete.
+- **`DROP` undone by a power loss (`@minnowdb/core`).** With relaxed durability, a power loss just after
+  `DROP TABLE` or `DROP SEQUENCE` can undo the `DROP`. The table could then come back without its rows
+  or with empty indexes, and the sequence could repeat values. Both now come back as they were.
+- **New table dropped during an index build (`@minnowdb/core`).** If a new table had rows added, deleted,
+  and was then dropped while a new index on another table was not saved yet, and the app then
+  stopped, the database could refuse to open with "A logged delete names unknown row". It now opens.
+- **Unused storage after a stopped transaction (`@minnowdb/core`).** A large transaction that dropped an
+  index it had created or changed, and stopped before its rows were saved, could leave storage marked
+  as used that nothing used. That storage is now freed.
+- **`db.compact()` with many tables (`@minnowdb/core`).** It no longer fails with
+  `WriterInventoryRequiredError` in a database with about a hundred or more tables.
 - **Triggers and generated values (`@minnowdb/core`).** A write to a table with a trigger no longer
   fails with `0A000` when a value comes from an identity column, `nextval()`, `random()`, or
   `gen_random_uuid()`, also as a column default. `RETURNING`, `ON CONFLICT`, and `db.upsert()` now
@@ -472,6 +521,10 @@ for the semver and stored-format compatibility policy.
   row, Minnow uses the first one it reads. If the statement did not fit in memory, it could use
   another one. It now always uses the same row. PostgreSQL does not say which row it uses, so make the
   match unique if the value matters.
+- **Queries over long text with little memory (`@minnowdb/core`).** With values of about 1 KB and a
+  small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
+  `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
+  read or write less at a time and finish.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

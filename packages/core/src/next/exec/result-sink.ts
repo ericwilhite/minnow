@@ -659,7 +659,7 @@ export class ResultSink implements Operator {
           return this.grant.borrow(needed, signal).catch(async (error: unknown) => {
             if (error instanceof MemoryAdmissionError || error instanceof ValueTooLargeError) {
               if (!this.#aborted && this.grant.reclaimRoom !== undefined) {
-                await this.grant.reclaimRoom(needed, signal);
+                await this.grant.reclaimRoom(needed, signal, true);
                 signal.throwIfAborted();
                 const afterReclaim = allocatableFree(this.grant);
                 if (afterReclaim >= needed || this.grant.tryGrow(needed - afterReclaim)) {

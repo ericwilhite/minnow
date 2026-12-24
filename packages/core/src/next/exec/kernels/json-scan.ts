@@ -840,19 +840,19 @@ export function extractJsonFieldSync(
 }
 
 /**
- * Decodes a JSON string literal `bytes[start..end)` (including quotes) into `out` in a single pass.
- * Returns written byte length `>= 0` inside `out`, or `-1` if decoded output would exceed `out.length`.
+ * Decodes a JSON string literal `bytes[start..end)` (including quotes) into `out`, from `pos`, in a
+ * single pass. Returns the position after it, or `-1` if it would end past `out.length`.
  */
 export function decodeJsonStringSync(
   bytes: Uint8Array,
   start: number,
   end: number,
   out: Uint8Array,
+  pos = 0,
 ): number {
   const innerStart = start + 1;
   const innerEnd = end - 1;
   const limit = out.length;
-  let pos = 0;
   for (let p = innerStart; p < innerEnd;) {
     let c = bytes[p++] ?? 0;
     if (c !== 92) {

@@ -149,6 +149,44 @@ it("reserves a waiting read before another breaker can retake the released bytes
   }
 });
 
+/**
+ * A queued request keeps free room from growth its owner can do without (it spills), never from
+ * growth a running statement fails without. The queued one is still served when that one ends.
+ */
+it("gives required growth the free room beside a queued request, and optional growth none", async () => {
+  const gov = new Governor(16 * MiB),
+    room = gov.capBytes - gov.reserveBytes,
+    running = await gov.admit({ label: "running", minimumBytes: 0, spillable: true }),
+    other = await gov.admit({ label: "other", minimumBytes: 0, spillable: true });
+  expect(running.allocate(4 * MiB)).toBe(true);
+  let served = false;
+  const waiting = gov
+    .admit({ label: "waiting", minimumBytes: room - MiB, spillable: true })
+    .then((grant) => {
+      served = true;
+      return grant;
+    });
+  await Promise.resolve();
+  expect(gov.queueLengths.admissions).toBe(1);
+  // 8 MiB are free, and the queued request does not fit in them.
+  expect(await running.reclaimRoom?.(32)).toBe(false);
+  expect(running.tryGrow(32)).toBe(false);
+  expect(await running.reclaimRoom?.(32, undefined, true)).toBe(true);
+  expect(running.allocate(32)).toBe(true);
+  // Never more than is free: the reserve stays, and nobody else's memory is taken.
+  const free = room - gov.usedBytes;
+  expect(await other.reclaimRoom?.(free + 1, undefined, true)).toBe(false);
+  expect(await other.reclaimRoom?.(free, undefined, true)).toBe(true);
+  expect(gov.usedBytes).toBe(room);
+  other.close();
+  expect(served).toBe(false);
+  running.close();
+  const grant = await waiting;
+  expect(gov.usedBytes).toBe(room - MiB);
+  grant.close();
+  expect(gov.usedBytes).toBe(0);
+});
+
 it("re-evaluates free room when parallel column reads share a grant", async () => {
   const gov = new Governor(8 * MiB),
     holder = await gov.admit({ label: "holder", minimumBytes: 7 * MiB, spillable: true }),
@@ -250,7 +288,8 @@ it.each(seedsFor("next-fresh-read-admission", [0xc41b, 0xc41c]))(
 /**
  * Law (governor.ts, `Grant.onIdleRequest`): a growth that would be refused first takes back, at
  * once, what another holder keeps while it does nothing, after the caches and before any breaker
- * has to spill; the holder's own growth never asks it, and a closed holder is not asked.
+ * has to spill. Only a grant that `takesIdle` gets it; the holder's own growth never asks it, and a
+ * closed holder is not asked.
  */
 it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
   "takes idle memory back before it refuses a growth (seed %i)",
@@ -312,6 +351,11 @@ it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
           const reader = await gov.admit({ label: "sort", minimumBytes: 0, spillable: true });
           const held = holders.reduce((sum, { idle, busy }) => sum + idle + busy, 0);
           const busy = holders.reduce((sum, holder) => sum + holder.busy, 0);
+          if (wanted + held > usable) {
+            expect(reader.tryGrow(wanted), "a grant that may not take it").toBe(false);
+            expect(asked).toEqual([]);
+          }
+          reader.takesIdle = true;
           const grown = reader.tryGrow(wanted);
           expect(grown).toBe(wanted + busy <= usable);
           if (wanted + held + charged <= usable) {
@@ -328,6 +372,7 @@ it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
           // Its own growth does not take back what it holds.
           const [first] = grants;
           asked.length = 0;
+          if (first) first.takesIdle = true;
           first?.tryGrow(16 * MiB);
           expect(asked).not.toContain(0);
           reach.reach("own growth");

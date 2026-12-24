@@ -84,7 +84,7 @@ export class CteRows {
   read(sink: Operator, stopped: () => boolean, signal: AbortSignal): MaybePromise<void> {
     const reader = this.#queue.reader(async (bytes) => {
       if (this.grant.tryGrow(bytes)) return;
-      if ((await this.grant.reclaimRoom?.(bytes, signal)) !== true)
+      if ((await this.grant.reclaimRoom?.(bytes, signal, true)) !== true)
         throw memoryExceeded("The rows of a CTE could not be read");
     });
     let reading: MaybePromise<Batch | null> = null,

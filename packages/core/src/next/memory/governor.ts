@@ -270,8 +270,12 @@ export interface Grant {
   makeRoom?(bytes: number, signal?: AbortSignal): Promise<boolean>;
   /** Breaker growth at a boundary: await reclaimable holders only; false means spill.
    * Never waits for another execution's pinned/minimum memory, and never allocates.
+   *
+   * `required`: the statement fails without it (one row's expression, one value's bytes), so it
+   * takes room that is free although other requests are queued. Work that can spill or take fewer
+   * rows leaves it out: it stays behind them.
    */
-  reclaimRoom?(bytes: number, signal?: AbortSignal): Promise<boolean>;
+  reclaimRoom?(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean>;
   /**
    * Returns held bytes to the governor: only holdings beyond what is allocated and beyond the
    * outstanding loan. Loan-backed bytes leave only through `repay` (else `LoanBackedReleaseError`,
@@ -284,11 +288,16 @@ export interface Grant {
   onReclaimRequest(callback: (bytes: number) => unknown): void;
   /**
    * Memory the holder keeps while it does nothing (the write path between statements): asked for
-   * whenever another grant's growth (`tryGrow`) is refused, as the caches are, so no sort, join or
-   * group goes to disk beside it. Synchronous: it returns what it can at once, never waits, and
-   * never touches memory a running statement needs.
+   * whenever the growth (`tryGrow`) of a grant that `takesIdle` is refused, as the caches are, so
+   * no sort, join or group goes to disk beside it. Synchronous: it returns what it can at once,
+   * never waits, and never touches memory a running statement needs.
    */
   onIdleRequest?(callback: (bytes: number) => void): void;
+  /**
+   * Its growth may take other holders' idle memory. Only for work that ends by itself: a cursor
+   * keeps what it holds until its caller reads on, and a write beside it would then be refused.
+   */
+  takesIdle?: boolean;
   /** Rule 8. Idempotent. */
   close(): void;
 }
@@ -1402,6 +1411,7 @@ class GrantImpl implements Grant {
   reclaim: ((bytes: number) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
   idleRequest: ((bytes: number) => void) | null = null;
+  takesIdle = false;
   constructor(
     readonly governor: Governor,
     readonly label: string,
@@ -1446,9 +1456,9 @@ class GrantImpl implements Grant {
     this.settleGrowth();
     return grew;
   }
-  #grow(bytes: number): boolean {
+  #grow(bytes: number, required = false): boolean {
     if (this.closed || !this.spillable || this.governor.isIdleCredit(this)) return false;
-    return this.governor.grow(this, bytes);
+    return this.governor.grow(this, bytes, required);
   }
 
   makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
@@ -1456,9 +1466,19 @@ class GrantImpl implements Grant {
     return this.governor.makeRoom(this, bytes, signal);
   }
 
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required = false): Promise<boolean> {
     this.governor.assertMutable();
-    return this.governor.reclaimRoom(this, bytes, signal);
+    return this.governor.reclaimRoom(this, bytes, signal, required);
+  }
+
+  /** `reclaimRoom`'s `required` growth. */
+  growRequired(bytes: number): boolean {
+    this.governor.assertMutable();
+    const grew = this.#grow(bytes, true);
+    this.settleGrowth();
+    // A waiter that keeps this grant keeps these bytes too: its bound is judged again.
+    if (grew) this.governor.creditMoved(this);
+    return grew;
   }
 
   get loaned(): number {
@@ -3625,16 +3645,23 @@ export class Governor implements MemoryGovernor {
     return this.#loaned;
   }
 
-  grow(grant: GrantImpl, bytes: number): boolean {
+  /**
+   * Growth that waits for nothing: refused while anything is queued, so growth its owner can do
+   * without never takes the room a waiter is due. `required` growth may (`Grant.reclaimRoom`): a
+   * running statement only holds it until it ends, which is what the waiters wait for.
+   */
+  grow(grant: GrantImpl, bytes: number, required = false): boolean {
     if (
-      this.#loans.length > 0 ||
-      this.#reads.length > 0 ||
-      this.#holders.length > 0 ||
-      this.#session.length > 0 ||
-      this.#admissions.length > 0
+      !required &&
+      (this.#loans.length > 0 ||
+        this.#reads.length > 0 ||
+        this.#holders.length > 0 ||
+        this.#session.length > 0 ||
+        this.#admissions.length > 0)
     )
       return false;
-    if (!this.#room(bytes, false) && !this.#idleRoom(grant, bytes)) return false;
+    if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes)))
+      return false;
     this.#take(bytes);
     grant.held += bytes;
     this.#observeGrant(grant.label, "grow", bytes);
@@ -3674,7 +3701,12 @@ export class Governor implements MemoryGovernor {
    * reclamation returns to the breaker, which must spill before making another request.
    * Native minima/progress accounts are not spillable and are never waited upon here.
    */
-  async reclaimRoom(grant: GrantImpl, bytes: number, signal?: AbortSignal): Promise<boolean> {
+  async reclaimRoom(
+    grant: GrantImpl,
+    bytes: number,
+    signal?: AbortSignal,
+    required = false,
+  ): Promise<boolean> {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("nonnegative byte count required");
     const check = () => {
@@ -3684,7 +3716,7 @@ export class Governor implements MemoryGovernor {
     const grow = () => {
       check();
       const missing = grant.allocated + bytes - grant.held;
-      return missing <= 0 || grant.tryGrow(missing);
+      return missing <= 0 || (required ? grant.growRequired(missing) : grant.tryGrow(missing));
     };
     if (grow()) return true;
     for (const holder of [...this.#grants]) {
@@ -4919,11 +4951,20 @@ export class Governor implements MemoryGovernor {
   }
 }
 
-/** Internal protocol violation: progress-backed input crossed a downstream memory request. */
+/**
+ * Progress-backed input crossed a downstream memory request: an internal protocol violation. With
+ * `bytes`, ordinary pressure instead: a finished read's lease of that size did not fit the account
+ * it moves to (exec/read-step.ts). A reader with a smaller step takes it (`readRefused`,
+ * page/read-ahead.ts); a statement without one ends with SQLSTATE 53200 (`exec/run.ts`).
+ */
 export class ReadStepBoundaryError extends Error {
   readonly code = "MINNOW_READ_STEP_BOUNDARY";
-  constructor() {
-    super("A read-step lease crossed a downstream memory request");
+  constructor(readonly bytes: number | null = null) {
+    super(
+      bytes === null
+        ? "A read-step lease crossed a downstream memory request"
+        : `A finished read of ${String(bytes)} bytes does not fit its reader's memory`,
+    );
     this.name = "ReadStepBoundaryError";
   }
 }
