@@ -7,7 +7,7 @@
  * As for `json-parts.ts`, a writer declines what it does not write itself (coefficients past
  * 2^53, a scale past 15, values of a megabyte), and the caller runs the general kernel for it.
  */
-import { BOUNDED_TEXT_WIDTH, isBoundedDecimalText } from "../../ir/json-expression.js";
+import { isBoundedDecimalText } from "../../ir/json-expression.js";
 import { formatDate } from "../../temporal.js";
 import { formatSqlTimestamp } from "../../temporal-text.js";
 import { int64At } from "../../vector/int64.js";
@@ -213,12 +213,10 @@ export function textPart(
     case "decimal": {
       if (data.layout !== "decimal") return null;
       const bounded = isBoundedDecimalText(type);
-      return new DecimalPart(
-        vector,
-        data,
-        count * (bounded ? BOUNDED_TEXT_WIDTH : FLOAT_TEXT),
-        bounded,
-      );
+      // Bounded NUMERIC(p, s) (0 <= s <= p <= 38) prints at most p + 3 bytes (`-0.` + p digits),
+      // and writeDecimalSlot requires at least FLOAT_TEXT bytes of trailing room.
+      const width = bounded ? Math.max(FLOAT_TEXT, (type.precision ?? 38) + 3) : FLOAT_TEXT;
+      return new DecimalPart(vector, data, count * width, bounded);
     }
     case "bool":
       return data.layout === "bool"

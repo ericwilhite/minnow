@@ -89,7 +89,8 @@ const EMPTY_BYTES = new Uint8Array(0);
 const EVERY_WORD = -2;
 /** Rows, and output/input bytes, a batch writer runs between deadline checks. */
 const CHECK_ROWS = 64;
-const CHECK_BYTES = 16384;
+const CHECK_BYTES = 32768;
+const WIDE_READ_CHECK_BYTES = 16384;
 /** Offsets are int32. */
 const MAX_OUTPUT = 0x7fff_ffff;
 /** A kept constant beside its bytes: two objects and its offsets. */
@@ -682,9 +683,21 @@ export class JsonNode implements Compiled {
       return false;
     };
     const { offsets } = this.#data;
-    const varlenInputs: Vector[] = [];
+    // Small documents (<= 256 B average) read <= 16 KiB per CHECK_ROWS (64-row) check, so skip
+    // per-row input-byte accounting unless an input carries wide values.
+    let wideInputs: Array<{
+      readonly vec: Vector;
+      readonly offsets: Int32Array;
+      readonly isFlat: boolean;
+    }> | null = null;
     for (const vec of vectors) {
-      if (flatOf(vec).data.layout === "varlen") varlenInputs.push(vec);
+      const flat = flatOf(vec);
+      if (flat.data.layout !== "varlen") continue;
+      const total = flat.data.offsets[flat.length] ?? 0;
+      if (vec.form === "flat" ? total > count * 256 : total > WIDE_READ_CHECK_BYTES) {
+        if (wideInputs === null) wideInputs = [];
+        wideInputs.push({ vec, offsets: flat.data.offsets, isFlat: vec.form === "flat" });
+      }
     }
     let at = 0,
       filled = 0,
@@ -695,18 +708,20 @@ export class JsonNode implements Compiled {
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
-      for (const vec of varlenInputs) {
-        if (isValidSlot(vec, row)) {
-          const flat = flatOf(vec);
-          if (flat.data.layout === "varlen") {
-            const slot = slotIndex(vec, row);
-            readBytes += (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
+      if (wideInputs !== null) {
+        for (let i = 0; i < wideInputs.length; i++) {
+          const entry = wideInputs[i]!;
+          if (entry.isFlat) {
+            readBytes += (entry.offsets[row + 1] ?? 0) - (entry.offsets[row] ?? 0);
+          } else if (isValidSlot(entry.vec, row)) {
+            const slot = slotIndex(entry.vec, row);
+            readBytes += (entry.offsets[slot + 1] ?? 0) - (entry.offsets[slot] ?? 0);
           }
         }
-      }
-      if (readBytes - checkedRead >= CHECK_BYTES && this.host.slice.due()) {
-        checkedRead = readBytes;
-        yield;
+        if (readBytes - checkedRead >= WIDE_READ_CHECK_BYTES && this.host.slice.due()) {
+          checkedRead = readBytes;
+          yield;
+        }
       }
       let next = writer.write(row, bytes, at);
       while (next === NO_ROOM) {
@@ -735,7 +750,7 @@ export class JsonNode implements Compiled {
       if (
         (k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 ||
         next - checked > CHECK_BYTES ||
-        readBytes - checkedRead >= CHECK_BYTES
+        (wideInputs !== null && readBytes - checkedRead >= WIDE_READ_CHECK_BYTES)
       ) {
         checked = next;
         checkedRead = readBytes;
