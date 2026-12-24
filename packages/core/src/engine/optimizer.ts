@@ -303,13 +303,15 @@ export function rewriteBoundCalendarEqualities(plan: CompiledQuery): void {
  * Resolves an unqualified column in a nested block against the nearest enclosing query scope
  * when that name does not exist in the nested block itself. Compilation has no catalog, so this
  * SQL name-resolution step runs later for database-backed plans and returns the original plan
- * unchanged when it finds nothing to qualify.
+ * unchanged when it finds nothing to qualify. `named` tells which names a query around `plan`
+ * has: they are left as they are.
  */
 export function qualifyCorrelatedReferences(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
+  named?: (reference: string) => boolean,
 ): CompiledQuery {
-  return runJoinScopeAndCorrelation(plan, tableColumns, false);
+  return runJoinScopeAndCorrelation(plan, tableColumns, false, false, named);
 }
 
 /**
@@ -330,6 +332,7 @@ function runJoinScopeAndCorrelation(
   tableColumns: ReadonlyMap<string, readonly string[]>,
   scopesOnly: boolean,
   qualifyHoisted = false,
+  named: (reference: string) => boolean = () => false,
 ): CompiledQuery {
   if (!scopesOnly && !blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) {
     return plan;
@@ -1015,7 +1018,7 @@ function runJoinScopeAndCorrelation(
         if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
-            if (forbiddenAliases.has(qualifier) || allKnown) {
+            if ((forbiddenAliases.has(qualifier) || allKnown) && !named(node.reference)) {
               throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
             }
             return;
@@ -1069,7 +1072,7 @@ function runJoinScopeAndCorrelation(
             return;
           }
           // The alias of a source in scope is its whole row (`expandRowReferences`).
-          if (allKnown && findScopeByAlias(chain, col) === undefined) {
+          if (allKnown && findScopeByAlias(chain, col) === undefined && !named(col)) {
             throw new TypeError(`column "${col}" does not exist`);
           }
         }

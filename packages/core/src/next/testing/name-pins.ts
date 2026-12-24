@@ -21,6 +21,21 @@ export const PIN_ROWS: readonly string[] = [
 ];
 
 export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
+  "LATERAL inside a subquery": [
+    "DELETE FROM q WHERE EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.k = q.k) RETURNING id",
+    "INSERT INTO q VALUES (50, (SELECT count(*) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x)) RETURNING id, k",
+    "SELECT (SELECT 1 FROM p, LATERAL (SELECT zz) x WHERE p.k = q.k) FROM q",
+    "SELECT (SELECT count(*) FROM q, LATERAL (SELECT v AS a FROM e WHERE v < a) x) FROM p",
+    "SELECT id FROM q WHERE EXISTS (SELECT x.k FROM q r, LATERAL (SELECT e.k FROM e WHERE e.k = r.k) x WHERE x.k = q.id)",
+    "SELECT id FROM q WHERE NOT EXISTS (SELECT 1 FROM q r, LATERAL (SELECT 1 AS k FROM e WHERE e.k = r.id) x WHERE q.id = 1)",
+    "SELECT n.id FROM e n WHERE EXISTS (SELECT 1 FROM q JOIN LATERAL (SELECT 1 AS o) z ON n.id = 2)",
+    "SELECT n.id FROM e n WHERE EXISTS (SELECT 1 FROM q JOIN LATERAL (SELECT q.k AS o) z ON n.id = z.o)",
+    "SELECT q.id FROM q WHERE EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.k = q.k AND x.v > 10)",
+    "SELECT q.id FROM q WHERE NOT EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.k = q.k AND x.v > 10)",
+    "SELECT q.id, (SELECT count(*) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.id = q.id) FROM q ORDER BY (SELECT count(*) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.id = q.id), 1",
+    "SELECT q.id, (SELECT max(y.c) FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x, LATERAL (SELECT x.v + p.id AS c) y WHERE p.id > q.id) FROM q",
+    "SELECT q.id, EXISTS (SELECT 1 FROM p, LATERAL (SELECT v FROM e WHERE e.k = p.k) x WHERE p.id = q.id) FROM q",
+  ],
   "LATERAL sees what is to its left": [
     "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
     "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",

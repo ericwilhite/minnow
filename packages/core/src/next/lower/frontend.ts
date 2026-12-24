@@ -789,6 +789,41 @@ function blockHasWildcard(root: CompiledQuery): boolean {
   return found;
 }
 
+/** Whether a source of `block`, or of a query inside its FROM, reads the sources to its left. */
+function blockHasLateral(block: CompiledQuery): boolean {
+  if (block.joins.some((join) => join.lateral === true)) return true;
+  let found = false;
+  forEachNestedBlock(block, (nested) => {
+    found ||= blockHasLateral(nested);
+  });
+  return found;
+}
+
+/**
+ * `block` with its LATERAL sources rewritten as joins, or as it is where the rewrite refuses it:
+ * it may be the origin of a subquery that is rewritten already and never lowered.
+ */
+function withoutLateral(
+  block: CompiledQuery,
+  front: FrontEndCatalog,
+  columnsOf: (name: string) => readonly string[] | undefined,
+  typeOf: (table: string, column: string) => MergedJoinType | undefined,
+  named: Named,
+): CompiledQuery {
+  try {
+    const separate = separateAliases(block, columnsOf);
+    return optimizeNativePlan(qualifyCorrelatedReferences(separate, front.columns, named), {
+      resolvedNames: true,
+      tableColumns: front.columns,
+      spelling: columnSpellings(front.physicalTypes, typeOf),
+      nested: true,
+    });
+  } catch (error) {
+    if (error instanceof TypeError) return block;
+    throw error;
+  }
+}
+
 function prepareNestedBlock(
   origBlock: CompiledQuery,
   front: FrontEndCatalog,
@@ -847,9 +882,11 @@ function prepareNestedBlock(
   b = mergeJoinColumns(b, columnsOf, typeOf);
   b = expandSourceColumnAliases(b, columnsOf);
   b = expandNaturalJoins(b, columnsOf);
-  // Do NOT re-run optimizeNativePlan here: `b` may contain inner subqueries correlated to a
-  // grandparent scope that is not visible in `b`'s FROM list; `from.ts:applySubquery` already
-  // lowers any remaining correlated subqueries with the full outer scope chain.
+  // `b` may contain inner subqueries correlated to a grandparent scope that is not visible in
+  // `b`'s FROM list, so optimizeNativePlan does not run on it: `from.ts:applySubquery` lowers any
+  // remaining correlated subqueries with the full outer scope chain. A LATERAL source has no
+  // lowering of its own, so a query with one is rewritten here.
+  if (blockHasLateral(b)) b = withoutLateral(b, front, columnsOf, typeOf, named);
   // Wrap `b` as a derived source of a trivial shell so `prepareColumnarShape` runs every
   // shape pass on `b` while skipping `assertTopLevelNamesResolve` on outer correlated columns.
   const shell = parseQuery("SELECT 1");
