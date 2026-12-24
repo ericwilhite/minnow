@@ -44,6 +44,7 @@ import {
   BATCH_ROWS as IMPORTED_BATCH_ROWS,
   type FlatVector,
   type Int64Values,
+  type Selection,
   type Validity,
   type Vector,
 } from "../../vector/vector.js";
@@ -76,7 +77,7 @@ import { float8Variance } from "../window-float.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
-import { arrayGrowth, payloadBytes } from "./growth.js";
+import { arrayGrowth, copiedPayloadBytes } from "./growth.js";
 import type { StateRow, StateReader } from "./state-row.js";
 import type { RankColumn } from "./group-top-n.js";
 
@@ -139,7 +140,13 @@ export interface Accumulator {
   addGroupSummary?(record: GroupAggregateRecord): void;
   grow(groups: number): void;
   /** New buffer/variable-state allocation peak before the next batch. */
-  growthBytes?(groups: number, vector: Vector | null, rows: number): number;
+  growthBytes?(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight?: boolean,
+  ): number;
   update(
     vector: Vector | null,
     gids: Int32Array,
@@ -3413,8 +3420,15 @@ class MinMaxAccumulator implements Accumulator {
     this.#decimalScaleState = 2;
   }
 
-  growthBytes(groups: number, vector: Vector | null): number {
-    const payload = vector === null ? 0 : payloadBytes(vector);
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
+    const payload =
+      vector === null ? 0 : copiedPayloadBytes(vector, rows, groups, selection, false);
     const dictionary = vector?.form === "dictionary" ? vector.dictionary.length : 0;
     return (
       arrayGrowth(this.#has.length, groups, this.#bytes ? 13 : 9) +
@@ -3423,7 +3437,7 @@ class MinMaxAccumulator implements Accumulator {
       groups > this.#has.length
         ? arrayGrowth(this.#winners.length, groups, 4)
         : 0) +
-      this.#values.growthBytes(groups, payload) +
+      this.#values.growthBytes(groups, payload, tight) +
       32 * dictionary +
       8 * BATCH_ROWS
     );
@@ -4207,10 +4221,16 @@ class SingleValueAccumulator implements Accumulator {
     this.#values.set(group, row.value(), row.row);
   }
 
-  growthBytes(groups: number, vector: Vector | null): number {
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
+    const payload = vector === null ? 0 : copiedPayloadBytes(vector, rows, groups, selection, true);
     return (
-      arrayGrowth(this.#seen.length, groups, 1) +
-      this.#values.growthBytes(groups, vector === null ? 0 : payloadBytes(vector))
+      arrayGrowth(this.#seen.length, groups, 1) + this.#values.growthBytes(groups, payload, tight)
     );
   }
 

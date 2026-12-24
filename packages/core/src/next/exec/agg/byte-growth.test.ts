@@ -2,7 +2,11 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";
-import { createReach, BYTE_GROWTH_REACH } from "../../../testing/reach.js";
+import {
+  AGG_DICTIONARY_CONST_REACH,
+  BYTE_GROWTH_REACH,
+  createReach,
+} from "../../../testing/reach.js";
 import { Governor } from "../../memory/governor.js";
 import { MemorySpillService } from "../../spill/memory-spill.js";
 import { ArraySource, CollectSink } from "../join-fixtures.js";
@@ -11,7 +15,16 @@ import { drive } from "../pipeline.js";
 import { HybridAggregateOperator } from "./hybrid.js";
 import { HashWorkspace, HashHeadroomError } from "./hash-workspace.js";
 import { GroupValues } from "./values.js";
-import { TEXT, I64, texts, dictionary } from "../kernels/test-support.js";
+import {
+  TEXT,
+  I64,
+  I32,
+  col,
+  texts,
+  dictionary,
+  constant,
+  numbers,
+} from "../kernels/test-support.js";
 import type { Batch } from "../../vector/vector.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- captured once; wrapper preserves receiver
 const allocate = HashWorkspace.prototype.allocate;
@@ -203,4 +216,230 @@ it("bounds GroupValues varlen growthBytes tightly across overwrites and compacti
     values.close();
     expect(held).toBe(0);
   }
+});
+
+it.each(seedsFor("agg-dict-const-growth", [0xd1c7]))(
+  "bounds dictionary and constant varlen aggregates and compacts tightly (seed %i)",
+  async (seed) => {
+    const reach = createReach("agg dict/const growth", AGG_DICTIONARY_CONST_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("min", "max", "single_value"),
+        fc.constantFrom("dictionary", "constant"),
+        fc.integer({ min: 4, max: 12 }),
+        fc.integer({ min: 180, max: 320 }),
+        fc.boolean(),
+        async (fn, encoding, dictEntries, width, tight) => {
+          reach.beginHistory();
+          const groups = fn === "single_value" ? 1200 : tight ? 2400 : 1200;
+          const rows = fn === "single_value" ? groups : groups * 2;
+          const hashMinimum = tight ? 768 << 10 : 1 << 20;
+          const ioMinimum = 2 << 20;
+          const cap = tight ? 16 << 20 : 64 << 20;
+          const governor = new Governor(cap);
+          const grant = await governor.admit({
+            label: "hybrid-dict-const",
+            minimumBytes: hashMinimum + ioMinimum,
+            spillable: true,
+          });
+          const extras = await governor.admitGroup({
+            label: "extras",
+            grants: [0, 1].map((i) => ({ label: String(i), minimumBytes: 0, spillable: true })),
+          });
+          const filler = tight
+            ? await governor.admit({
+                label: "filler",
+                minimumBytes: Math.max(
+                  0,
+                  governor.capBytes - governor.reserveBytes - governor.usedBytes - (128 << 10),
+                ),
+                spillable: false,
+              })
+            : null;
+          const spill = new MemorySpillService();
+          const arena = new OutputArena(grant, 2048);
+          const sink = new CollectSink();
+          const dictValues = Array.from(
+            { length: dictEntries },
+            (_, d) => `v${String(d).padStart(2, "0")}-${"z".repeat(width)}`,
+          );
+          const constVal = `c-${"u".repeat(width)}`;
+          const expected = new Map<number, string>();
+          const batches: Batch[] = [];
+          const dictFlat = texts(dictValues);
+          for (let start = 0; start < rows; start += 512) {
+            const len = Math.min(512, rows - start);
+            const gArr: number[] = [];
+            const codes: number[] = [];
+            for (let i = 0; i < len; i++) {
+              const r = start + i;
+              const g = (r * 7919) % groups;
+              gArr.push(g);
+              const d = (r * 13 + g) % dictEntries;
+              codes.push(d);
+              const val = encoding === "constant" ? constVal : (dictValues[d] ?? constVal);
+              const prev = expected.get(g);
+              if (prev === undefined) expected.set(g, val);
+              else if (fn === "max" && val > prev) expected.set(g, val);
+              else if (fn === "min" && val < prev) expected.set(g, val);
+            }
+            const valVec =
+              encoding === "constant"
+                ? constant(texts([constVal]), len)
+                : dictionary(dictFlat, codes);
+            batches.push({
+              columns: [numbers(I32, gArr), valVec],
+              length: len,
+              selection: null,
+            });
+          }
+          const operator = new HybridAggregateOperator(
+            {
+              op: "aggregate",
+              id: 10,
+              input: { op: "values", id: 9, output: [], rows: [] },
+              output: [],
+              groupBy: [0],
+              groupingSets: null,
+              aggregates: [
+                {
+                  fn,
+                  args: [col(1, TEXT)],
+                  type: TEXT,
+                  filter: null,
+                  distinct: false,
+                  orderBy: [],
+                },
+              ],
+            },
+            { arena, input: [I32, TEXT], params: { slots: [] } },
+            { grant, extras, hashMinimum, ioMinimum, spill, queryId: 50 },
+            sink,
+          );
+          try {
+            await drive(new ArraySource(batches), operator);
+            expect(sink.rows).toHaveLength(expected.size);
+            for (const row of sink.rows) {
+              expect(row[1]).toBe(expected.get(Number(row[0])));
+            }
+            if (fn === "single_value") {
+              reach.reach(
+                encoding === "dictionary" ? "dictionary single_value" : "constant single_value",
+              );
+            } else {
+              reach.reach(encoding === "dictionary" ? "dictionary min/max" : "constant min/max");
+            }
+            if (tight && operator.profile.spilledRows > 0) reach.reach("spilled dictionary groups");
+            if (tight) reach.reach("batch split on tight state");
+          } finally {
+            operator.abort(new Error("cleanup"));
+            await operator.closed;
+            arena.close();
+            for (const g of extras) g.close();
+            grant.close();
+            filler?.close();
+          }
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+          reach.reach("zero balances");
+        },
+      ),
+      {
+        seed,
+        numRuns: 10,
+        endOnFailure: true,
+        examples: [
+          ["max", "dictionary", 6, 300, true],
+          ["min", "constant", 6, 300, true],
+          ["single_value", "dictionary", 8, 260, false],
+          ["single_value", "constant", 4, 260, false],
+          ["max", "dictionary", 10, 300, false],
+        ],
+      },
+    );
+
+    reach.reach("tight compacting growth");
+    reach.assertReached();
+  },
+  120_000,
+);
+
+it("compacts GroupValues tightly when geometric doubling is refused instead of evicting (F4)", async () => {
+  // 4,000 groups updated 3 times with strictly larger 320-byte text values: live state stays
+  // ~1.3 MiB, while uncompacted geometric growth asks for > 3 MiB and would evict the whole
+  // table under a 2.5 MiB hash budget. Tight compacting growth fits in place with 0 evictions.
+  const groups = 4000;
+  const hashMinimum = 3200 << 10;
+  const ioMinimum = 2 << 20;
+  const governor = new Governor(16 << 20);
+  const grant = await governor.admit({
+    label: "hybrid-f4-compact",
+    minimumBytes: hashMinimum + ioMinimum,
+    spillable: true,
+  });
+  const extras = await governor.admitGroup({
+    label: "extras",
+    grants: [0, 1].map((i) => ({ label: String(i), minimumBytes: 0, spillable: true })),
+  });
+  const filler = await governor.admit({
+    label: "filler",
+    minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+    spillable: false,
+  });
+  const spill = new MemorySpillService();
+  const arena = new OutputArena(grant, 2048);
+  const sink = new CollectSink();
+  const batches: Batch[] = [];
+  for (let round = 0; round < 3; round++) {
+    const prefix = `r${String(round)}-`;
+    const pad = "x".repeat(310);
+    for (let start = 0; start < groups; start += 512) {
+      const len = Math.min(512, groups - start);
+      const gArr = Array.from({ length: len }, (_, i) => start + i);
+      const vArr = gArr.map((g) => `${prefix}${String(g).padStart(5, "0")}-${pad}`);
+      batches.push({
+        columns: [numbers(I32, gArr), texts(vArr)],
+        length: len,
+        selection: null,
+      });
+    }
+  }
+  const operator = new HybridAggregateOperator(
+    {
+      op: "aggregate",
+      id: 11,
+      input: { op: "values", id: 10, output: [], rows: [] },
+      output: [],
+      groupBy: [0],
+      groupingSets: null,
+      aggregates: [
+        {
+          fn: "max",
+          args: [col(1, TEXT)],
+          type: TEXT,
+          filter: null,
+          distinct: false,
+          orderBy: [],
+        },
+      ],
+    },
+    { arena, input: [I32, TEXT], params: { slots: [] } },
+    { grant, extras, hashMinimum, ioMinimum, spill, queryId: 51 },
+    sink,
+  );
+  try {
+    await drive(new ArraySource(batches), operator);
+    expect(sink.rows).toHaveLength(groups);
+    expect(operator.profile.evictions).toBe(0);
+    expect(operator.profile.spilledRows).toBe(0);
+  } finally {
+    operator.abort(new Error("cleanup"));
+    await operator.closed;
+    arena.close();
+    for (const g of extras) g.close();
+    grant.close();
+    filler.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+  expect(spill.bytesInUse).toBe(0);
 });

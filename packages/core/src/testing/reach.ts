@@ -17414,4 +17414,33 @@ export const JOIN_SPILL_PRESSURE_REACH = [
   "build side swapped",
   "zero-growth spill",
   "cancelled spill",
+  "wide right unmatched blocked growth",
+  "wide full output blocked growth",
+  "wide left output blocked growth",
+  "pool empty before close",
+] as const;
+
+/** next/exec/agg/byte-growth.test.ts: dictionary and constant values in variable-width aggregates. */
+export const AGG_DICTIONARY_CONST_REACH = [
+  "dictionary min/max",
+  "constant min/max",
+  "dictionary single_value",
+  "constant single_value",
+  "tight compacting growth",
+  "batch split on tight state",
+  "spilled dictionary groups",
+  "zero balances",
+] as const;
+
+/** next/exec/join.test.ts: wide 1-32 column joins (with 128-bit NUMERIC) under refused growth. */
+export const JOIN_WIDE_PRESSURE_REACH = [
+  "swapped partition",
+  "chunked fallback",
+  "pair-batch path",
+  "decimal 128-bit upgraded",
+  "16+ columns spilled",
+  "INNER JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "FULL JOIN",
 ] as const;

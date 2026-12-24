@@ -552,18 +552,18 @@ export class AggregateOperator implements Operator {
       tight,
     );
   }
-  stateGrowthBytes(batch: Batch, groups: number, scratch = 4096): number {
+  stateGrowthBytes(batch: Batch, groups: number, scratch = 4096, tight = false): number {
     let bytes = scratch;
+    const batchRows = countIn(batch.selection, batch.length);
     for (const a of this.#aggregates) {
       if (!a.updates) continue;
       const value = a.sourceColumn === null ? null : (batch.columns[a.sourceColumn] ?? null);
       if (a.accumulator.growthBytes === undefined)
         throw new Error("Hybrid state needs ordinary accumulators");
-      bytes += a.accumulator.growthBytes(groups, value, countIn(batch.selection, batch.length));
+      bytes += a.accumulator.growthBytes(groups, value, batchRows, batch.selection, tight);
       if (a.distinct !== null) {
         if (value === null)
           throw new Error("Hybrid DISTINCT argument must be materialized before routing");
-        const batchRows = countIn(batch.selection, batch.length);
         bytes +=
           a.distinct instanceof DistinctSet
             ? a.distinct.growthBytes(value, batchRows, groups, this.#groups === null)

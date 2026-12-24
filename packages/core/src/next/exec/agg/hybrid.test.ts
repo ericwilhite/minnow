@@ -342,3 +342,155 @@ for (const spend of ["push", "decode"] as const)
     }
     expect(governor.usedBytes).toBe(0);
   }, 120000);
+
+it("coalesces small sibling partitions without overflowing into an extra spill level", async () => {
+  const governor = new Governor(32 << 20),
+    hashMinimum = 4 << 20,
+    ioMinimum = 2 << 20;
+  const grant = await governor.admit({
+    label: "hybrid-coalesce-limit",
+    minimumBytes: hashMinimum + ioMinimum,
+    spillable: true,
+  });
+  const extras = await governor.admitGroup({
+    label: "extras",
+    grants: [0, 1].map((i) => ({ label: String(i), minimumBytes: 0, spillable: true })),
+  });
+  const filler = await governor.admit({
+    label: "pinned-competitor",
+    minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+    spillable: false,
+  });
+  const spill = new MemorySpillService(),
+    arena = new OutputArena(grant, 2048),
+    sink = new CollectSink();
+  const operator = new HybridAggregateOperator(
+    rel,
+    { arena, input, params: { slots: [] } },
+    { grant, extras, hashMinimum, ioMinimum, spill, queryId: 102, pendingPasses: 64 },
+    sink,
+  );
+  // 80,000 groups with 56-byte keys spread evenly across 16 partitions: pass 0 keeps ~25,000
+  // groups resident and spills ~55,000 (~250 KiB per partition, ~4.5 MiB total > 4 MiB). Siblings
+  // coalesce per pass (<16 passes) and stopping at 75% capacity keeps every sibling at level 1
+  // (unbounded coalescing pulls >4 MiB into one pass and overflows into level 2).
+  const groups = 80_000;
+  const pad = "x".repeat(48);
+  const rows: Row[] = Array.from({ length: groups }, (_, i) => [`k${String(i)}-${pad}`, i]);
+  try {
+    await drive(new ArraySource(batchesOf(input, rows, { batchRows: 512 })), operator);
+    expect(sink.rows).toHaveLength(groups);
+    expect(operator.profile.spilledRows).toBeGreaterThan(0);
+    expect(operator.profile.maxLevel).toBe(1);
+    expect(operator.profile.passes).toBeLessThan(16);
+  } finally {
+    operator.abort(new Error("cleanup"));
+    await operator.closed;
+    arena.close();
+    for (const g of extras) g.close();
+    grant.close();
+    filler.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+  expect(spill.bytesInUse).toBe(0);
+}, 60000);
+
+it("does not coalesce a level-1 partition into a level-2 pass", async () => {
+  const governor = new Governor(32 << 20),
+    hashMinimum = 2 << 20,
+    ioMinimum = 2 << 20;
+  const grant = await governor.admit({
+    label: "hybrid-coalesce-level",
+    minimumBytes: hashMinimum + ioMinimum,
+    spillable: true,
+  });
+  const extras = await governor.admitGroup({
+    label: "extras",
+    grants: [0, 1].map((i) => ({ label: String(i), minimumBytes: 0, spillable: true })),
+  });
+  const filler = await governor.admit({
+    label: "pinned-competitor",
+    minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+    spillable: false,
+  });
+  const spill = new MemorySpillService(),
+    arena = new OutputArena(grant, 2048),
+    sink = new CollectSink();
+  const operator = new HybridAggregateOperator(
+    rel,
+    { arena, input, params: { slots: [] } },
+    { grant, extras, hashMinimum, ioMinimum, spill, queryId: 103, pendingPasses: 64 },
+    sink,
+  );
+  // Build keys in level-0 partition 15 (popped first -> overflows to level 2) plus a small
+  // sibling in partition 0 (stays on stack at level 1). A level-2 pass must not pull the level-1
+  // sibling across levels.
+  const p15: string[] = [];
+  const p0: string[] = [];
+  const p1: string[] = [];
+  const encoder = new KeyBatch(UNCHARGED, Infinity);
+  try {
+    for (let from = 0; p15.length < 14_000 || p0.length < 40 || p1.length < 10_000; from += 2048) {
+      const candidates = Array.from(
+        { length: 2048 },
+        (_, i) => `k${String(from + i)}-${"z".repeat(120)}`,
+      );
+      const vector = texts(candidates);
+      const encoded = encodeKeyBatch(
+        "equality",
+        [{ vector, direction: "asc", nulls: "last" }],
+        { length: 2048, selection: null },
+        encoder,
+      );
+      if (!encoded.done) throw new Error("Fixture key encoding failed");
+      for (let i = 0; i < 2048; i++) {
+        const part = xxHash32(encoder.key(i)) >>> 28;
+        if (part === 15 && p15.length < 14_000) p15.push(candidates[i] ?? "");
+        else if (part === 0 && p0.length < 40) p0.push(candidates[i] ?? "");
+        else if (part === 1 && p1.length < 10_000) p1.push(candidates[i] ?? "");
+      }
+    }
+  } finally {
+    encoder.close();
+  }
+  // Fill pass 0 first with p1 so pass 0 freezes, then feed p0 (level 1, bottom of stack) and p15
+  // (level 1, top of stack -> popped first -> overflows to level 2). When level 2 finishes, p0
+  // must stay a separate level-1 pass rather than coalescing into the last level-2 pass.
+  const rows: Row[] = [
+    ...p1.map((k, i): Row => [k, i]),
+    ...p0.map((k, i): Row => [k, i]),
+    ...p15.map((k, i): Row => [k, i]),
+  ];
+  const levelReads: number[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+  const origRead = HashTape.prototype.read;
+  let lastPassCount = 0;
+  HashTape.prototype.read = async function* (this: HashTape, types) {
+    if (types.length === 2) {
+      if (operator.profile.passes !== lastPassCount) {
+        lastPassCount = operator.profile.passes;
+        levelReads.push(1);
+      } else if (levelReads.length > 0) {
+        levelReads[levelReads.length - 1] = (levelReads[levelReads.length - 1] ?? 0) + 1;
+      }
+    }
+    yield* origRead.call(this, types);
+  };
+  try {
+    await drive(new ArraySource(batchesOf(input, rows, { batchRows: 512 })), operator);
+    expect(sink.rows).toHaveLength(rows.length);
+    expect(operator.profile.maxLevel).toBe(2);
+    // The final pass must read ONLY the level-1 p0 run (1 tape), never merged into the prior level-2 pass.
+    expect(levelReads[levelReads.length - 1]).toBe(1);
+  } finally {
+    HashTape.prototype.read = origRead;
+    operator.abort(new Error("cleanup"));
+    await operator.closed;
+    arena.close();
+    for (const g of extras) g.close();
+    grant.close();
+    filler.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+  expect(spill.bytesInUse).toBe(0);
+}, 60000);
