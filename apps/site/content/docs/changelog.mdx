@@ -354,10 +354,27 @@ for the semver and stored-format compatibility policy.
 - **Query after a failed import (`@minnowdb/core`).** In a worker client without a broker, a failed
   `importSnapshot()` left the next query without an answer for about 17 seconds, and then it failed
   with `OwnerUnreachableError`. The client now connects to its database again at once.
+- **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
+  `UNION`, `INTERSECT`, or `EXCEPT` over a `BIGINT`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` column did
+  not fit in memory, one group could come back as two or more, each with a part of its rows. Values
+  below zero and values past 2,147,483,647 were affected, so times in milliseconds were too. Each
+  value now has one group.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **A column selected twice (`@minnowdb/core`).** A query that sorts by the primary key with a `LIMIT`
+  and names a number, date, or other fixed-size column twice, such as
+  `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
+  the table's newest rows were still in memory. It now returns the rows.
+- **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
+  same pages again and again when an index does not fit in memory. It finds the same problems as before.
+  To check a large index it may write temporary data, but not when the store is nearly full. When other
+  queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
+  slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
+  now fails with that error instead of reporting damage. `db.close()` now ends running and queued
+  checks at once, where it used to wait for all of them.
+  A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
@@ -369,6 +386,18 @@ for the semver and stored-format compatibility policy.
 - **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
   `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
   them a larger buffer, so a join or filter on the value lost rows. They now return every value.
+- **Long read transactions (`@minnowdb/core`).** A read transaction could count the `NULL`s of newer
+  rows as its own when both were stored together, by automatic maintenance or `db.compact()`.
+  `GROUP BY`, `DISTINCT`, and `PERCENTILE_CONT` in it could then fail with an internal error, and
+  `AVG` of a `DOUBLE PRECISION` column whose sum is out of range could give a wrong result instead of
+  SQLSTATE `22003`. Both now match PostgreSQL.
+- **Large `NUMERIC` defaults (`@minnowdb/core`).** After `ALTER TABLE ... ADD COLUMN` with a `NUMERIC`
+  default of more than about 18 digits, `db.compact()` and automatic maintenance failed on that table
+  every time. They now work. No stored value was wrong.
+- **Idle databases with an open reader (`@minnowdb/core`).** After a large delete or a compaction, an
+  idle database with an open read transaction or cursor kept writing to storage about 10 times a
+  second until the reader closed, and `db.checkIntegrity()` could run without end. It now goes quiet,
+  and the space is free again when the reader closes.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows can now build an index whose keys do not fit in memory. This also applies to
   `db.reindex()`, migrations, and opening a database whose last change was a new index. It can still
@@ -383,6 +412,14 @@ for the semver and stored-format compatibility policy.
   could fail with `53200`, on every try, when it wrote to a table that was emptied with `TRUNCATE`
   after an index was created on it, while the last changes to another table's new index were not
   saved yet. It now commits.
+- **Rows changed before an index in one transaction (`@minnowdb/core`).** When one transaction
+  created a table (or emptied it with `TRUNCATE`), added rows, deleted or updated some of them, and
+  then created an index, opening the database again could bring the old rows back into that index. A
+  query that used the index returned a deleted row, an `UPDATE` that used it could restore the row,
+  and a unique index could refuse a value that was free. If a deleted value was too long to index,
+  the database did not open at all. The app only had to close or stop before the new table was
+  saved. The index is now built correctly on open. An index that an earlier development build already
+  saved this way fails `checkIntegrity()`; `db.reindex()` repairs it.
 - **Several large indexes on one table (`@minnowdb/core`).** When one transaction created two or more
   indexes too large for memory and the app stopped twice before they were saved, one of them could
   come back empty, so queries that used it missed rows. All of them now come back complete.

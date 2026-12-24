@@ -600,6 +600,9 @@ export interface SpaceStats {
   readonly writerBytes: number;
   /** Retired, waiting for the next publish or an older pin (garbage debt). */
   readonly waitingBytes: number;
+  /** The part of `waitingBytes` the next publish makes reusable (once no older pin holds it). The
+   * rest has had its publish and waits only for an older pin: another publish frees none of it. */
+  readonly awaitingPublishBytes: number;
   readonly pinCount: number;
   /** The longest-held pin, for backpressure diagnostics. */
   readonly oldestPin: { readonly label: string; readonly ageMs: number } | null;

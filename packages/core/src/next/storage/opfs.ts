@@ -98,6 +98,7 @@ import {
 } from "./owner-identity.js";
 import { LegacyDataError, scanOpfsEntries } from "./legacy-data.js";
 import { FileScratch, FileStoreSession, type FileSet } from "./file-store.js";
+import { estimatedRoom } from "./persistence.js";
 
 /** `FileSystemFileHandle`, as far as the backend uses it. */
 export interface OpfsFileHandleLike {
@@ -1147,7 +1148,13 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
     const guard = () => {
       owned.guard();
     };
-    const session = new FileStoreSession(owned.files, owned.epoch, guard, owned.publication);
+    const session = new FileStoreSession(
+      owned.files,
+      owned.epoch,
+      guard,
+      owned.publication,
+      estimatedRoom,
+    );
     // Every ordinary open runs the automatic upgrade (a no-op without I/O on a current store).
     await upgradeNativeStoreOnOpen({
       state: owned.formatState,

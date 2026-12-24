@@ -37,6 +37,29 @@ function defaultStorageManager(): PersistenceStorageManager | undefined {
   return navigator.storage;
 }
 
+/** Minimal `navigator.storage` surface used to learn how much the origin may still store. */
+export interface EstimateStorageManager {
+  estimate?: () => Promise<{ readonly quota?: number; readonly usage?: number }>;
+}
+
+/** The bytes the browser says this origin may still store, or null when it does not say. */
+export async function estimatedRoom(
+  storageManager: EstimateStorageManager | undefined = defaultEstimates(),
+): Promise<number | null> {
+  try {
+    const { quota, usage } = (await storageManager?.estimate?.()) ?? {};
+    return quota === undefined || usage === undefined ? null : Math.max(0, quota - usage);
+  } catch {
+    return null; // An estimate only: what depends on it goes on without.
+  }
+}
+
+function defaultEstimates(): EstimateStorageManager | undefined {
+  return typeof navigator === "undefined"
+    ? undefined
+    : (navigator as { readonly storage?: EstimateStorageManager }).storage;
+}
+
 /**
  * Checks or requests browser-managed protection from whole-origin eviction.
  *

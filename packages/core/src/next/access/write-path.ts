@@ -150,10 +150,11 @@ import type { ChangeFeed } from "./changes.js";
  * ## Idle maintenance (ruling R10)
  * B1 reuses retired space only after the *next* publish, so a quiet database could strand garbage.
  * When the database is idle (no transaction, no commit for the idle-flush interval, no maintenance
- * due) and `Space.stats.waitingBytes > max(16 MiB, 5% of stats.dataBytes)`, the write path
- * publishes one no-change root (same content, next sequence, nothing retired) so the waiting space
- * becomes reusable. The space never publishes on its own. Then it is quiet again: no timers until
- * the next commit (zero wakeups when idle).
+ * due) and `Space.stats.awaitingPublishBytes > max(16 MiB, 5% of stats.dataBytes)`, the write
+ * path publishes one no-change root (same content, next sequence, nothing retired) so the waiting
+ * space becomes reusable. The space never publishes on its own. Then it is quiet again: no timers
+ * until the next commit (zero wakeups when idle). Space an older pin still holds is not counted:
+ * no publish frees it, and it is reclaimed when the pin goes.
  *
  * ## Memory (rulings R5, R16.3)
  * Copied input is borrowed only for the synchronous column append. Source scratch must release
@@ -486,9 +487,9 @@ export interface InvalidIndexReport {
 }
 
 export interface CorruptIndexReport extends InvalidIndexReport {
-  /** Missing live entries, or `null` when verification aborted on an error before completing the scan. */
+  /** Missing live entries, or `null` when damaged pages ended verification before it was complete. */
   readonly missingEntries: number | null;
-  /** Orphan/mismatched entries, or `null` when verification aborted on an error before completing the scan. */
+  /** Orphan/mismatched entries, or `null` when damaged pages ended verification before it was complete. */
   readonly orphanEntries: number | null;
 }
 
@@ -501,7 +502,7 @@ export interface IntegrityReport {
   readonly storageError: string | null;
   /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */
   readonly invalidIndexes: readonly InvalidIndexReport[];
-  /** Valid indexes whose entries disagree with live table rows or failed verification. */
+  /** Valid indexes whose entries disagree with live table rows, or whose pages are damaged. */
   readonly corruptIndexes: readonly CorruptIndexReport[];
   /** Human-readable summary of every detected issue (empty when `ok` is true). */
   readonly issues: readonly string[];
