@@ -1610,6 +1610,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     };
   });
   const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
+  const ctePlanMap = new Map((plan.ctePlans ?? []).map((entry) => [entry.slot, entry.plan]));
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -3315,9 +3316,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (
             rel.op === "project"
               ? (exprs as readonly ScalarExpr[]).some(
-                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots),
+                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots, ctePlanMap),
                 )
-              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots)
+              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots, ctePlanMap)
           )
             throw new UnsupportedPlanError("JSON document without a bounded source envelope", {
               construct: "function",

@@ -12,6 +12,8 @@ export interface InputSizes {
   parameter(slot: number): number;
   source(id: number, column: number, coefficient: number): number | null;
   saved?(id: number, column: number): number | undefined;
+  /** Value width of a column produced by a shared CTE (`cteScan`). */
+  cte?(slot: number, column: number, coefficient: number): number | null;
   /** The widest value of a client batch's column (an `input` relation). */
   input?(column: number): number;
   /** Bounds a call, cast or literal no rule here covers (exec/expansion.ts). */
@@ -166,6 +168,8 @@ export function columnInputBytes(
           : 16 * coefficient;
     case "input":
       return sizes.input === undefined ? null : coefficient * sizes.input(column);
+    case "cteScan":
+      return sizes.cte === undefined ? null : sizes.cte(rel.slot, column, coefficient);
     case "series":
       return 16 * coefficient;
     case "recursive":
