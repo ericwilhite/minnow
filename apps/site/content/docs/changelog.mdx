@@ -339,6 +339,10 @@ for the semver and stored-format compatibility policy.
   fails with `OwnerUnreachableError`, with the `StoreQuotaError` as its `cause`. `DELETE` still cannot free space
   on a full disk. The stored format does not change. See
   [When storage is full](/docs/storage#when-storage-is-full).
+- **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
+  live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
+  failed until the next commit to its tables. It now keeps its last result and runs again within about
+  a second. It reports the error only if this goes on for five seconds, and still recovers by itself.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with

@@ -23,7 +23,11 @@ import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
 import { prepareLiveError } from "./errors.js";
-import { LIVE_UNACKED_DROP_MS, LIVE_ERROR_SCRATCH_BYTES } from "./constants.js";
+import {
+  LIVE_ERROR_SCRATCH_BYTES,
+  LIVE_REFUSAL_GRACE_MS,
+  LIVE_UNACKED_DROP_MS,
+} from "./constants.js";
 
 export interface LiveDelivery {
   readonly version: number;
@@ -76,6 +80,12 @@ class Entry {
   running = false;
   errored = false;
   planError = false;
+  /** Its last run was refused memory that other work held: the poll runs it again. */
+  retry = false;
+  /** When such refusals began (`Date.now()`), until a run succeeds. */
+  refusedSince: number | null = null;
+  /** The subscriber was told about them: once is enough. */
+  refusalReported = false;
   sentAt = 0;
   acknowledgedLsn: number | null = null;
   retained: LiveDelivery | null = null;
@@ -127,6 +137,12 @@ class Entry {
     apply();
     totals.evictable += this.#evictable();
     totals.pinned += this.#pinned();
+  }
+
+  /** A run had the memory it needed: refusals count from anew. */
+  admitted(): void {
+    this.refusedSince = null;
+    this.refusalReported = false;
   }
 
   /** Counts this entry in the totals: it joined the runtime's set. */
@@ -541,6 +557,7 @@ export class LiveRuntime {
       }
       const now = Date.now();
       for (const entry of this.#entries) {
+        if (entry.retry) entry.dirty = true;
         if (entry.waiting !== null && now - entry.sentAt >= LIVE_UNACKED_DROP_MS) {
           this.#closeEntry(entry);
           try {
@@ -825,6 +842,15 @@ export class LiveRuntime {
       entry.dirty = true;
       return;
     }
+    // Memory that other work holds comes back: the last result stays, a poll later the query runs
+    // again, and the subscriber hears of it only if that goes on (`LIVE_REFUSAL_GRACE_MS`).
+    if (error instanceof MemoryAdmissionError && !error.overCap) {
+      entry.retry = true;
+      const now = Date.now();
+      entry.refusedSince ??= now;
+      if (entry.refusalReported || now - entry.refusedSince < LIVE_REFUSAL_GRACE_MS) return;
+      entry.refusalReported = true;
+    }
     // Admission can reenter close(). Keep the prepaid scratch alive until preparation returns.
     const running = entry.running;
     entry.running = true;
@@ -893,6 +919,7 @@ export class LiveRuntime {
     const lsn = this.feed.probe();
     for (const entry of cohort) {
       entry.dirty = false;
+      entry.retry = false;
       entry.running = true;
     }
     try {
@@ -1027,7 +1054,7 @@ export class LiveRuntime {
         for (;;) {
           const entry = cohort[next++];
           if (entry === undefined) return;
-          if (!entry.closed && !entry.failed) await this.#execute(entry, lsn, gate);
+          if (!entry.closed && !entry.failed && !entry.retry) await this.#execute(entry, lsn, gate);
         }
       };
       await Promise.all(Array.from({ length: Math.min(8, cohort.length) }, worker));
@@ -1054,6 +1081,7 @@ export class LiveRuntime {
                 fingerprintDelivery(result.columns, result.frames),
               ));
         if (unchanged) {
+          entry.admitted();
           entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, result.lsn);
           this.#free(entry.stageBytes);
           entry.stageBytes = 0;
@@ -1085,6 +1113,7 @@ export class LiveRuntime {
         entry.bytes = entry.stageBytes;
         entry.stage = null;
         entry.stageBytes = 0;
+        entry.admitted();
         entry.waiting = result.version;
         entry.waitingResult = true;
         entry.sentAt = Date.now();

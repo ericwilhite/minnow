@@ -12673,6 +12673,8 @@ export const LIVE_LIFECYCLE_REACH = [
   "new dependency invalidation",
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
+  "refusal passed unheard",
+  "refusal told once",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
