@@ -574,12 +574,13 @@ class PartitionMap {
         if (c > maxBucket) maxBucket = c;
       }
       // Fall back to O(N log N) merge sort before scattering when one non-ending bucket holds
-      // >= 75% of the range and either >= 93.75% land in one bucket (leading spaces /
-      // `repeat('a', g % 1500) || 'b'` / `node/node/...`), some strings ended here (extending
-      // chain `repeat('a', g)`), or the previous level already stalled. Because every bucket
-      // shrinks by >= 25% every at most two levels, radix depth is bounded by 2 log_{4/3}(N).
+      // >= 75% of the range and either some strings ended here (extending chain `repeat('a', g)`)
+      // or the previous level already stalled (leading spaces / `repeat('a', g % 1500) || 'b'` /
+      // `node/node/...`). Allowing a single unbalanced split when `counts[0] === 0` lets radix
+      // peel off 1% outliers before skipping long shared prefixes (e.g. 99% URLs) in one pass,
+      // while keeping depth strictly bounded by 2 log_{4/3}(N).
       const poorSplit = maxBucket * 4 >= len * 3;
-      if (poorSplit && (stalled || (counts[0] ?? 0) > 0 || maxBucket * 16 >= len * 15)) {
+      if (poorSplit && (stalled || (counts[0] ?? 0) > 0)) {
         yield* mergeSortJob(
           order.subarray(lo, hi),
           temp.subarray(lo, hi),
