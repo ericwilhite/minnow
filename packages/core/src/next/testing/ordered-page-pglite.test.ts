@@ -13,6 +13,7 @@ import { createReach, ORDERED_PAGE_REACH, PAGE_INSTEAD_REACH } from "../../testi
 import { seedsFor } from "../../testing/seeds.js";
 import { LOOKUP_SIZING_LABEL } from "../exec/index-access.js";
 import { observeOrderedPages } from "../exec/ordered-page.js";
+import { Governor } from "../memory/governor.js";
 import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -547,6 +548,11 @@ it("reads only the page of a window's input when order matches and functions do 
       "SELECT id, k, sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) AS r FROM wt ORDER BY k, id LIMIT 10",
       16,
     ],
+    [
+      // Partitioned with reversed window ORDER BY (matching NULLS LAST): must cut only whole partition g (20 rows).
+      "SELECT id, g, sum(v) OVER (PARTITION BY g ORDER BY id DESC NULLS LAST) AS r FROM wt ORDER BY g, id ASC NULLS LAST LIMIT 10",
+      20,
+    ],
   ] as const) {
     const page = await paged(sql, Infinity);
     const scan = await paged(sql, 0);
@@ -567,6 +573,7 @@ it("reads only the page of a window's input when order matches and functions do 
     "SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS r FROM wt ORDER BY id LIMIT 10",
     "SELECT id, sum(v) OVER () AS r FROM wt ORDER BY id LIMIT 10",
     "SELECT id, sum(v) OVER (ORDER BY id DESC) AS r FROM wt ORDER BY id ASC LIMIT 10",
+    "SELECT id, sum(v) OVER (ORDER BY id DESC NULLS LAST) AS r FROM wt ORDER BY id ASC NULLS LAST LIMIT 10",
     "SELECT id, sum(v) OVER (ORDER BY id) AS r FROM wt ORDER BY r, id LIMIT 10",
     "SELECT id, k, sum(v) OVER (ORDER BY k NULLS FIRST) AS r FROM wt ORDER BY k NULLS FIRST, id LIMIT 10",
   ]) {
@@ -643,4 +650,48 @@ it("keeps zero-match residual page walks within a small probe budget", async () 
     expect(page.found, sql).not.toBeNull();
     expect(page.found, sql).toBeDefined();
   }
+});
+
+it("keeps ties at both ends of bothEnds min/max (preserving NUMERIC display scale)", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS nm");
+  await both("CREATE TABLE nm (id INT PRIMARY KEY, d NUMERIC NOT NULL, tag INT NOT NULL)");
+  await both("CREATE INDEX nm_d_tag ON nm (d, tag)");
+  // OrderedPage must match the scan it replaces, including which tied NUMERIC display scale survives.
+  // Index order visits (1, 1.00, 10) first for min and (4, 9.00, 20) first for max, whereas the
+  // scan ends on (2, 1.000, 20) and (5, 9.000, 10), so both ends must append their ties.
+  await both(
+    "INSERT INTO nm VALUES (1, 1.00, 10), (2, 1.000, 20), (3, 5.00, 15), (4, 9.00, 20), (5, 9.000, 10)",
+  );
+  const sql = "SELECT min(d)::text AS lo, max(d)::text AS hi FROM nm";
+  const page = await paged(sql, Infinity);
+  const scan = await paged(sql, 0);
+  const pgRow = (await pg.query<{ lo: string; hi: string }>(sql)).rows[0];
+  expect(page.found).not.toBeUndefined();
+  expect(page.found).not.toBeNull();
+  expect(text(page.rows)).toEqual(text(scan.rows));
+  expect(text(page.rows)).toEqual([["1.000", "9.000"]]);
+  expect(Number(pgRow?.lo)).toBe(1);
+  expect(Number(pgRow?.hi)).toBe(9);
+});
+
+it("retries index-range sizing under a tight cap when skipped for OrderedPage", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS tight_p");
+  await both(
+    "CREATE TABLE tight_p (id INT PRIMARY KEY, k INT NOT NULL, i INT NOT NULL, body TEXT NOT NULL)",
+  );
+  await both("CREATE INDEX tight_p_k_i ON tight_p (k, i)");
+  // Segment 0 holds a 10 MiB row for k=1; Segment 1 holds tiny rows for k=2.
+  // Under an 8 MiB cap, whole-table sizing exceeds budgetRoom so probePagedLookups must retry
+  // and narrow sizing to Segment 1.
+  await both("INSERT INTO tight_p VALUES (1, 1, 1, repeat('x', 10000000))");
+  await core.harness.path.recycleLog();
+  await both("INSERT INTO tight_p SELECT g + 10, 2, g, 'tiny' FROM generate_series(1, 40) AS s(g)");
+  await core.harness.path.recycleLog();
+  const sql = "SELECT id, body FROM tight_p WHERE k = 2 AND body <> 'z' ORDER BY i, id LIMIT 5";
+  const res = await core.execute(sql, [], undefined, new Governor(8 * 1024 * 1024));
+  if (!("batches" in res)) throw new Error("Expected rows");
+  const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+  expect(text(oracleRows(res))).toEqual(text(expected));
 });

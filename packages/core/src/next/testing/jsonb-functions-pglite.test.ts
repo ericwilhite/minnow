@@ -228,8 +228,31 @@ it.each([
   [`SELECT ('{"a":1,"b":2}'::jsonb || '{"a":3}') - 'b' AS v, 1 + 1 || '{}'::text AS w`, null],
   [`SELECT '{"a":1}'::jsonb || '{"a":3}' - 'b' AS v`, "42725"],
   [`SELECT NOT '{"a":1}'::jsonb ? 'b' AS v, '{"a":1}'::jsonb ->> 'a' = '1' AS w`, null],
+  // Escaped JSONB keys sort by decoded UTF-8 length and bytes, not raw escaped byte length.
+  [`SELECT '{"\\u0001": 1, "ab": 2}'::jsonb @> '{"ab": 2}'::jsonb AS v`, null],
+  [`SELECT '{"z\\"": 1, "aaa": 2}'::jsonb @> '{"aaa": 2}'::jsonb AS v`, null],
+  [`SELECT '{"\\u0001": 1, "ab": 2}'::jsonb @> '{"\\u0001": 1}'::jsonb AS v`, null],
+  [`SELECT '{"ab": 2}'::jsonb @> '{"\\u0001": 1}'::jsonb AS v`, null],
 ])("%s", async (sql, code) => {
   expect(await pair.compare(sql)).toBe(code);
+});
+
+it("compares escaped JSONB keys by decoded order in both constant and dynamic @>", async () => {
+  await pair.run("DROP TABLE IF EXISTS esc_j");
+  await pair.run("CREATE TABLE esc_j (id INT PRIMARY KEY, a JSONB, b JSONB)");
+  await pair.run(`INSERT INTO esc_j VALUES
+    (1, '{"\\u0001": 1, "ab": 2}', '{"ab": 2}'),
+    (2, '{"z\\"": 1, "aaa": 2}', '{"aaa": 2}'),
+    (3, '{"\\u0001": 1, "ab": 2}', '{"\\u0001": 1}'),
+    (4, '{"ab": 2}', '{"\\u0001": 1}'),
+    (5, '{"a\\nb": 1, "aaaa": 2}', '{"aaaa": 2}')`);
+  try {
+    await pair.compare(
+      `SELECT id, a @> '{"ab": 2}'::jsonb AS c1, a @> '{"aaa": 2}'::jsonb AS c2, a @> '{"\\u0001": 1}'::jsonb AS c3, a @> b AS dyn FROM esc_j ORDER BY id`,
+    );
+  } finally {
+    await pair.run("DROP TABLE IF EXISTS esc_j");
+  }
 });
 
 it("tells the key operator from a placeholder", async () => {

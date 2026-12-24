@@ -837,6 +837,15 @@ describe("the work of a page", () => {
       await same(
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'paid' AND o.created_at >= 10) AS n FROM pf_u u ORDER BY u.id LIMIT 25",
       );
+      // Multi-value IN keyLookup rewritten by #restrictIndex must keep every IN value, not only the first.
+      const inSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status IN ('never_matches', 'paid') AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const planIn = scanOps(inSql);
+      expect(
+        planIn.some((r) => r.op === "keyLookup" && r.nullArrayReadsAll === true),
+        "expected IN keyLookup rewritten to page-first array lookup",
+      ).toBe(true);
+      await same(inSql);
       // Composite index (status, user_id): combines prefix 'paid' with page's user_id key slot.
       const compSql =
         "SELECT u.id, (SELECT count(*) FROM pf_comp o WHERE o.user_id = u.id AND o.status = 'paid') AS n FROM pf_u u ORDER BY u.id LIMIT 20";
