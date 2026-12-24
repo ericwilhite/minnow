@@ -56,12 +56,12 @@ export const MONTHS =
 export const DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
 const ROMAN_MONTHS = "I II III IV V VI VII VIII IX X XI XII".split(" ");
 const DATE_TOKENS =
-  "MONTH Y,YYY SSSSS HH24 HH12 YYYY IYYY IDDD SSSS A.M. P.M. B.C. A.D. DDD DAY MON YYY IYY TZH TZM FF1 FF2 FF3 FF4 FF5 FF6 DY IW ID IY WW CC RM OF MS US TZ HH MI SS YY MM DD AM PM BC AD TH Q W D I Y J".split(
+  "MONTH Y,YYY SSSSS HH24 HH12 YYYY IYYY IDDD SSSS A.M. P.M. B.C. A.D. DDD DAY MON YYY IYY TZH TZM FF1 FF2 FF3 FF4 FF5 FF6 DY IW ID IY WW CC RM OF MS US TZ HH MI SS YY MM DD AM PM BC AD Q W D I Y J".split(
     " ",
   );
 /**
- * PostgreSQL's keywords are spelled in one case, or as a calendar word: `MonTH` is `Mon`, then
- * `TH`. Longest first.
+ * PostgreSQL's keywords are spelled in one case, or as a calendar word: `MonTH` is `Mon` with the
+ * suffix `TH`. Longest first.
  */
 const SPELLINGS: ReadonlyArray<readonly [spelling: string, token: string]> = DATE_TOKENS.flatMap(
   (token) =>
@@ -73,48 +73,70 @@ const SPELLINGS: ReadonlyArray<readonly [spelling: string, token: string]> = DAT
         : []),
     ].map((spelling) => [spelling, token] as const),
 );
-const UNSUPPORTED_SPELLINGS = ["TZD", "TM", "SP"].flatMap((x) => [x, x.toLowerCase()]);
+/** What may follow a field, right after it: an ordinal's ending, or `SP`, which changes nothing. */
+const FIELD_SUFFIXES = ["TH", "th", "SP"] as const;
 
 export interface TemplateItem {
   readonly token?: string;
   readonly rawToken?: string;
+  readonly suffix?: (typeof FIELD_SUFFIXES)[number];
   readonly literal?: string;
   readonly fill: boolean;
 }
 
+/**
+ * The template's fields and text, as PostgreSQL's `parse_format` reads it: at each place one prefix
+ * (`FM`), then a field with at most one suffix; what is no field is text, a suffix after a prefix
+ * too (`YYYYFMth` is the year and "th").
+ */
 function parseDateTemplate(template: string): TemplateItem[] {
   const items: TemplateItem[] = [];
-  const next = (spellings: readonly string[]): string | undefined =>
+  const next = <T extends string>(spellings: readonly T[]): T | undefined =>
     spellings.find((spelling) => template.startsWith(spelling, index));
+  const suffixOf = (): (typeof FIELD_SUFFIXES)[number] | undefined => {
+    const suffix = next(FIELD_SUFFIXES);
+    index += suffix?.length ?? 0;
+    return suffix;
+  };
   let index = 0;
   while (index < template.length) {
-    // One FM, for the field right after it.
     const fill = next(["FM", "fm"]) !== undefined;
     if (fill) index += 2;
-    if (index >= template.length) break;
-    if (template[index] === '"') {
-      const close = template.indexOf('"', index + 1);
-      const end = close === -1 ? template.length : close;
-      items.push({ literal: template.slice(index + 1, end), fill: false });
-      index = end + 1;
-      continue;
-    }
-    if (next(["FX", "fx"]) !== undefined) {
-      index += 2;
-      continue;
-    }
-    const unsupported = next(UNSUPPORTED_SPELLINGS);
-    if (unsupported !== undefined)
-      throw new UnsupportedPlanError(
-        `TO_CHAR/TO_DATE does not support datetime template token "${unsupported}"`,
-      );
-    const known = SPELLINGS.find(([spelling]) => template.startsWith(spelling, index));
-    if (known === undefined) items.push({ literal: template[index++] ?? "", fill: false });
     else {
-      const [rawToken, token] = known;
-      items.push({ token, rawToken, fill });
-      index += rawToken.length;
+      const localized = next(["TM", "tm"]);
+      if (localized !== undefined)
+        throw new UnsupportedPlanError(
+          `TO_CHAR/TO_DATE does not support datetime template token "${localized}"`,
+        );
     }
+    if (index >= template.length) break;
+    if (next(["FX", "fx"]) !== undefined) {
+      // A field that writes nothing.
+      index += 2;
+      suffixOf();
+      continue;
+    }
+    const known = SPELLINGS.find(([spelling]) => template.startsWith(spelling, index));
+    if (known !== undefined) {
+      const [rawToken, token] = known;
+      index += rawToken.length;
+      const suffix = suffixOf();
+      items.push({ token, rawToken, fill, ...(suffix === undefined ? {} : { suffix }) });
+      continue;
+    }
+    if (template[index] !== '"') {
+      // Outside quotes a backslash only keeps a quote from opening a text.
+      if (template.startsWith('\\"', index)) index++;
+      items.push({ literal: template[index++] ?? "", fill: false });
+      continue;
+    }
+    let text = "";
+    for (index++; index < template.length && template[index] !== '"'; index++) {
+      if (template[index] === "\\" && index + 1 < template.length) index++;
+      text += template[index] ?? "";
+    }
+    index++;
+    items.push({ literal: text, fill: false });
   }
   return items;
 }
@@ -401,21 +423,20 @@ export class DatetimeTemplate {
       this.#steps.push((_, out, at) => put(bytes, out, at));
       literal = "";
     };
-    const items = templateItems(template);
-    for (let k = 0; k < items.length; k++) {
-      const { token, rawToken = token, literal: text, fill = false } = items[k] ?? {};
-      if (token === undefined || rawToken === undefined || token === "TH") {
-        // A `TH` that follows no field is text.
-        literal += text ?? rawToken ?? "";
+    for (const { token, rawToken = token, suffix, literal: text, fill } of templateItems(
+      template,
+    )) {
+      if (token === undefined || rawToken === undefined) {
+        literal += text ?? "";
         continue;
       }
       flush();
-      const step = stepOf(token, rawToken, fill, zoned),
-        suffix = items[k + 1]?.token === "TH" ? items[k + 1]?.rawToken : undefined;
-      if (suffix === "TH" || suffix === "th") {
-        k++;
-        this.#steps.push(WORDS.has(token) ? step : ordinal(step, suffix === "TH"));
-      } else this.#steps.push(step);
+      const step = stepOf(token, rawToken, fill, zoned);
+      this.#steps.push(
+        suffix === undefined || suffix === "SP" || WORDS.has(token)
+          ? step
+          : ordinal(step, suffix === "TH"),
+      );
       bound += NUMBER_BYTES;
     }
     flush();

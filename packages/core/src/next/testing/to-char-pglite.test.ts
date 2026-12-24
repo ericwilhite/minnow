@@ -29,12 +29,17 @@ const piece = fc.oneof(
       .tuple(
         fc.constantFrom("", "", "", "FM"),
         fc.constantFrom(...FIELDS),
-        fc.constantFrom("", "", "", "th", "TH"),
+        fc.constantFrom("", "", "", "th", "TH", "SP"),
       )
       .map((parts) => parts.join("")),
   },
   { weight: 4, arbitrary: fc.constantFrom("-", "/", " ", ":", ", ", ".", "FM", "th") },
-  { weight: 1, arbitrary: fc.constantFrom('"at "', '"é 汉"', '"th"', '"MM"') },
+  // A suffix after a prefix, or after what writes nothing, belongs to no field: it is text.
+  { weight: 1, arbitrary: fc.constantFrom("FMth", "FMTH", "FX", "FXth", "FXSP", "SP", "sp") },
+  {
+    weight: 1,
+    arbitrary: fc.constantFrom('"at "', '"é 汉"', '"th"', '"MM"', '"a\\"b"', '\\"', "\\"),
+  },
 );
 const datetimes = fc.array(piece, { minLength: 1, maxLength: 7 }).map((parts) => parts.join(""));
 /** Digits with commas and spaces around one point, a sign in any place `S` or `MI` may take. */
@@ -59,13 +64,22 @@ const numbers = fc
   );
 
 const VALUES = ["i", "b", "n", "m", "f", "r"];
+/** An instant as both engines read it: ISO 8601 writes 1 BC as year 0000, and 2 BC as -000001. */
+function instantText(milliseconds: number): string {
+  const date = new Date(milliseconds),
+    year = date.getUTCFullYear(),
+    text = date.toISOString();
+  return year > 0
+    ? text.slice(0, 23)
+    : `${String(1 - year).padStart(4, "0")}${text.slice(text.indexOf("-", 1), -1)} BC`;
+}
 function row(id: number, random: () => number): string {
   const integer =
     Math.floor(random() * 10 ** Math.floor(1 + random() * 7)) * (random() < 0.4 ? -1 : 1);
   const or = (items: readonly string[]): string => (random() < 0.12 ? "NULL" : pick(random, items));
   const instant = [
-    `'${new Date((integer % 700_000) * 86_400_003).toISOString().slice(0, 23)}'`,
-    `'${new Date((integer % 9_000_000) * 7_919_017).toISOString().slice(0, 23)}'`,
+    `'${instantText((integer % 700_000) * 86_400_003)}'`,
+    `'${instantText((integer % 9_000_000) * 7_919_017)}'`,
     "'2024-12-30 00:00:00'",
     "'1999-12-31 23:59:59.999999'",
     "'2021-01-03 12:00:00.000001'",
@@ -124,6 +138,9 @@ const datetime: fc.Arbitrary<Built> = fc
     states: [
       ...(template.includes("FM") ? ["field without padding"] : []),
       ...(/th/iu.test(template.replace(/month|"[^"]*"/giu, "")) ? ["ordinal suffix"] : []),
+      ...(/F[MX]th/iu.test(template) ? ["suffix after a prefix"] : []),
+      ...(template.includes("SP") ? ["SP"] : []),
+      ...(template.includes('\\"') ? ["quote after a backslash"] : []),
       ...(template.includes('"') ? ["quoted text"] : []),
       ...(/I[YWD]|WW|DDD/u.test(template) ? ["week or day of the year"] : []),
     ],

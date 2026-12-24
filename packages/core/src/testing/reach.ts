@@ -6566,6 +6566,9 @@ export const JOINED_TEXT_REACH = [
 export const TO_CHAR_REACH = [
   "field without padding",
   "ordinal suffix",
+  "suffix after a prefix",
+  "SP",
+  "quote after a backslash",
   "quoted text",
   "week or day of the year",
   "number",

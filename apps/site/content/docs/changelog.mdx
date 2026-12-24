@@ -537,6 +537,8 @@ for the semver and stored-format compatibility policy.
   ` 0,005.00`, not ` 0005.00`. In datetime templates, `TH` now applies only to the number right
   before it, `FM` only to the field right after it, and a field must be spelled in one case (or as
   `Month`, `Mon`, `Day`, `Dy`).
+  A `TH` after an `FM` is text, so `'YYYYFMth'` gives `2021th`. `SP` after a field is accepted and
+  changes nothing, as in PostgreSQL, and `\"` in a template is a quote.
 - **Bad literals fail without rows (`@minnowdb/core`).** A quoted literal that its type cannot read,
   such as `WHERE created_at = 'bad'`, now fails with PostgreSQL's error (`22007`, `22P02`, `22003`)
   even when no row reaches it. Before, a query that found no rows accepted it, and the same query
