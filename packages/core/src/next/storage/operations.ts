@@ -42,6 +42,9 @@ export interface StorageOperations {
   readonly inFlight: number;
   /** Changes whenever an operation starts or settles. */
   readonly moved: number;
+  /** Counts `work` as one operation until it settles, and returns it: a test's pause of the write
+   * path stands for a slow step of its store. */
+  during<T>(work: Promise<T>): Promise<T>;
 }
 
 const counts = new WeakMap<StoreSession, StorageOperations>();
@@ -53,7 +56,6 @@ export function countOperations(session: StoreSession): StoreSession {
   if (counts.has(session)) return session;
   const known = counted.get(session);
   if (known !== undefined) return known;
-  const count = { inFlight: 0, moved: 0 };
   const settle = () => {
     count.inFlight--;
     count.moved++;
@@ -64,6 +66,7 @@ export function countOperations(session: StoreSession): StoreSession {
     void result.then(settle, settle);
     return result;
   };
+  const count = { inFlight: 0, moved: 0, during: counting };
   const stores = new WeakMap<MetadataStore, MetadataStore>();
   const countedStore = (store: MetadataStore | null): MetadataStore | null => {
     if (store === null) return null;

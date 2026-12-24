@@ -9581,7 +9581,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // From here to the install, the root is built from the current state: a merge that
       // published while this flush wrote its groups has replaced runs (`state.view.runs`, not the
       // view this flush started from).
-      if (this.#beforeFlushPublish !== null) await this.#beforeFlushPublish();
+      if (this.#beforeFlushPublish !== null)
+        await operationsOf(this.#session).during(this.#beforeFlushPublish());
       unlock = await this.#lock();
       this.#flushesWriting -= 1;
       writing = false;
@@ -13983,7 +13984,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): Promise<ManifestRoot | "cut" | "dropped"> {
     await this.#stagePendingRetirements(publication);
     if (this.#rootSelectionBoundary !== null)
-      await this.#rootSelectionBoundary("before", publication.kind);
+      await operationsOf(this.#session).during(
+        this.#rootSelectionBoundary("before", publication.kind),
+      );
     // A TRUNCATE the cut's durable LSN covers is the table's committed state at this cut, though
     // its durability waiter may not have run yet (the appender publishes the LSN, then settles
     // waiters): else a root claiming its LSN carries the storage it replaced, and a power loss
@@ -14019,7 +14022,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
         settled.set(pending.tableId, Math.max(settled.get(pending.tableId) ?? 0, pending.lsn));
     }
     if (this.#rootSelectionBoundary !== null)
-      await this.#rootSelectionBoundary("after", publication.kind);
+      await operationsOf(this.#session).during(
+        this.#rootSelectionBoundary("after", publication.kind),
+      );
     let fts =
       relocatedFtsCheckpoint !== null
         ? { ...this.#root.fts, checkpoint: relocatedFtsCheckpoint }

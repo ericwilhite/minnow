@@ -93,3 +93,15 @@ it("passes everything on: values as they are now, arguments, results and errors"
   await counted.close();
   await expect(counted.readData(range)).rejects.toThrow();
 });
+
+it("counts a pause of the write path as an operation", async () => {
+  const count = operationsOf(countOperations(await open()));
+  let end: () => void = () => undefined;
+  const pause = new Promise<void>((resolve) => (end = resolve));
+  expect(count.during(pause)).toBe(pause);
+  expect(count).toMatchObject({ inFlight: 1, moved: 1 });
+  end();
+  await pause;
+  await Promise.resolve();
+  expect(count).toMatchObject({ inFlight: 0, moved: 2 });
+});
