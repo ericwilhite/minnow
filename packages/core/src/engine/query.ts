@@ -3760,18 +3760,42 @@ function bindBlock(block: CompiledQuery, values: readonly QueryParameter[]): voi
  */
 /** Hard AST node ceiling for `clonePlanTree` so nested CTE self-joins cannot blow up O(2^k). */
 const MAX_CLONED_AST_NODES = 1_000_000;
+/** Hard recursion depth ceiling for `cloneTreeValue` so deeply nested trees never overflow V8 stack. */
+const MAX_CLONE_DEPTH = 256;
 
 interface CloneBudget {
   remaining: number;
+  readonly limit?: number;
   position?: number;
   length?: number;
 }
 
+let activeCloneBudget: CloneBudget | null = null;
+
+/** Runs `fn` under a cumulative AST-node clone budget across every `clonePlanTree` call. */
+export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = activeCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  activeCloneBudget = { remaining, limit: maxNodes };
+  try {
+    return fn();
+  } finally {
+    if (previous !== null && activeCloneBudget !== null) {
+      const spent = remaining - activeCloneBudget.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    activeCloneBudget = previous;
+  }
+}
+
 export function clonePlanTree<T>(value: T): T {
   planCloneStats.clones += 1;
-  return cloneTreeValue(value, new Map<object, unknown>(), {
-    remaining: MAX_CLONED_AST_NODES,
-  }) as T;
+  return cloneTreeValue(
+    value,
+    new Map<object, unknown>(),
+    activeCloneBudget ?? { remaining: MAX_CLONED_AST_NODES, limit: MAX_CLONED_AST_NODES },
+    0,
+  ) as T;
 }
 
 function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
@@ -4138,13 +4162,21 @@ function cloneTreeValue(
   value: unknown,
   memo = new Map<object, unknown>(),
   budget?: CloneBudget,
+  depth = 0,
 ): unknown {
   if (typeof value !== "object" || value === null) return value;
   const existing = memo.get(value);
   if (existing !== undefined) return existing;
+  if (depth > MAX_CLONE_DEPTH) {
+    throw new SqlCompileError(
+      `SQL nesting cannot exceed ${String(MAX_CLONE_DEPTH)} levels`,
+      budget?.position ?? 0,
+      budget?.length ?? 0,
+    );
+  }
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
-      `SQL plan exceeds maximum AST size (${String(MAX_CLONED_AST_NODES)} nodes)`,
+      `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
       budget.position ?? 0,
       budget.length ?? 0,
     );
@@ -4164,7 +4196,7 @@ function cloneTreeValue(
     const copy = new Array<unknown>(value.length);
     memo.set(value, copy);
     for (let index = 0; index < value.length; index += 1)
-      copy[index] = cloneTreeValue(value[index], memo, budget);
+      copy[index] = cloneTreeValue(value[index], memo, budget, depth + 1);
     return copy;
   }
   const prototype = Object.getPrototypeOf(value) as unknown;
@@ -4180,7 +4212,7 @@ function cloneTreeValue(
   for (const key of Object.keys(value)) {
     const child = (value as Record<string, unknown>)[key];
     // Every copy of a reference to a shared CTE is a reference to that CTE.
-    copy[key] = key === "cte" ? child : cloneTreeValue(child, memo, budget);
+    copy[key] = key === "cte" ? child : cloneTreeValue(child, memo, budget, depth + 1);
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);

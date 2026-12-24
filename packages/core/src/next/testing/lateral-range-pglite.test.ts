@@ -2226,3 +2226,90 @@ it("keeps shared or compact plans with zero fallbacks across common LATERAL shap
     for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
   }
 }, 90_000);
+
+it("fails fast without retrying on statement-intrinsic typos and bounds unshared exponential or UNION chains with SQLSTATE 54001 (S-3, Minor)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE s3_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE s3_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO s3_p VALUES (1,10,1),(2,20,2),(3,30,3)");
+    await both("INSERT INTO s3_e VALUES (1,1,5),(2,1,15),(3,2,25)");
+
+    const rangeChain = (len: number, tail: string): string => {
+      const parts = ["FROM s3_p p"];
+      let prev = "p.a";
+      for (let i = 1; i <= len; i++) {
+        parts.push(`LATERAL (SELECT max(e.v) AS x FROM s3_e e WHERE e.v < ${prev}) l${String(i)}`);
+        prev = `l${String(i)}.x`;
+      }
+      return `SELECT p.id, l${String(len)}.x ${parts.join(", ")} ${tail}`;
+    };
+
+    // S-3a: 10-step chain with user column typo fails fast (< 1000 ms) with 42703 and 0 fallbacks.
+    resetLateralRewriteFallbackCounts();
+    const t0 = performance.now();
+    let typoErr: unknown;
+    try {
+      core.lowerer.lower(rangeChain(10, "WHERE l10.zz = 1"), core.context());
+    } catch (e) {
+      typoErr = e;
+    }
+    const typoMs = performance.now() - t0;
+    expect((typoErr as { sqlState?: string } | undefined)?.sqlState).toBe("42703");
+    expect(typoMs, `10-step typo must fail fast (took ${typoMs.toFixed(1)} ms)`).toBeLessThan(1_000);
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // S-3b: unshared 10-step exponential plan hits the bounded clone cap cleanly (< 1000 ms) with SQLSTATE 54001.
+    const t1 = performance.now();
+    let capErr: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
+        core.lowerer.lower(rangeChain(10, ""), core.context()),
+      );
+    } catch (e) {
+      capErr = e;
+    }
+    const capMs = performance.now() - t1;
+    expect((capErr as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
+    expect(capMs, `unshared 10-step must hit 54001 fast (took ${capMs.toFixed(1)} ms)`).toBeLessThan(
+      1_000,
+    );
+
+    // Minor: 6-step UNION chain runs cleanly with prefix sharing (matches PGlite) and never throws
+    // an untyped RangeError / Maximum call stack size exceeded even when unshared at length 8.
+    const unionChain = (len: number): string => {
+      const parts = ["FROM s3_p p"];
+      let prev = "p.a";
+      for (let i = 1; i <= len; i++) {
+        parts.push(
+          `LATERAL (SELECT e.v AS x FROM s3_e e WHERE e.v < ${prev} UNION SELECT e.v AS x FROM s3_e e WHERE e.v = ${prev}) l${String(i)}`,
+        );
+        prev = `l${String(i)}.x`;
+      }
+      return `SELECT count(*) AS c ${parts.join(", ")}`;
+    };
+    const u6Sql = unionChain(6);
+    const pgU6 = (await pg.query<{ c: unknown }>(u6Sql)).rows.map((r) => Number(r.c));
+    const mU6 = await core.execute(u6Sql);
+    if (!("batches" in mU6)) throw new Error("expected rows");
+    expect(oracleRows(mU6).map((r) => Number(r.c))).toEqual(pgU6);
+
+    const t2 = performance.now();
+    let u8Err: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
+        core.lowerer.lower(unionChain(8), core.context()),
+      );
+    } catch (e) {
+      u8Err = e;
+    }
+    const u8Ms = performance.now() - t2;
+    expect((u8Err as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
+    expect(u8Ms).toBeLessThan(1_000);
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS s3_p, s3_e");
+  }
+}, 60_000);

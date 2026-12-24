@@ -1082,6 +1082,15 @@ function resolveBlockRefsForSharing(
           if (!allAliases.has(qualifier)) return false;
           const cols = colsListByAlias.get(qualifier);
           const ordinals = findColumnOrdinals(cols, colName);
+          if (!prefixAliases.has(qualifier)) {
+            // Non-prefix qualified references stay on `block` untouched; leave any typo or
+            // ambiguity for normal lowering instead of declining sharing into an exponential plan.
+            onNonPrefix?.();
+            return true;
+          }
+          if (cols !== undefined && ordinals.length === 0) {
+            throw new TypeError(`column ${expr.reference} does not exist`);
+          }
           if (ordinals.length !== 1) return false;
           const ordinal = ordinals[0];
           const resolvedName = ordinal === undefined ? undefined : cols?.[ordinal];

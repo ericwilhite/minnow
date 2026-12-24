@@ -14,6 +14,7 @@ import {
   compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
+  withPlanCloneBudget,
   type CompiledStatement,
   type TransactionMode,
 } from "../../engine/query.js";
@@ -922,28 +923,52 @@ export function resetLateralRewriteFallbackCounts(): void {
   lateralRewriteFallbacks.equalityDecorrelation = 0;
 }
 
-function isRewriteFallbackError(error: unknown): boolean {
+const MAX_STATEMENT_CLONE_NODES = 300_000;
+const MAX_FALLBACK_CLONE_NODES = 60_000;
+
+function mentionsRewriteArtifact(message: string): boolean {
   return (
-    error instanceof PlanningError ||
-    error instanceof UnsupportedPlanError ||
-    error instanceof TypeError
+    message.includes("\0") ||
+    message.includes("(correlation alias ") ||
+    message.includes("__lp_")
   );
 }
 
 /**
+ * Whether `error` can plausibly be caused by an optional LATERAL rewrite rather than an intrinsic
+ * defect of the SQL statement itself (syntax, unknown/ambiguous user identifier, type/function
+ * mismatch, complexity cap, or data error). Statement-intrinsic errors must fail fast without
+ * re-running an exponential unshared plan.
+ */
+function isRewriteFallbackError(error: unknown): boolean {
+  if (error instanceof UnsupportedPlanError) return true;
+  const translated = frontEndError(error);
+  if (translated instanceof UnsupportedPlanError) return true;
+  if (!(translated instanceof PlanningError)) return false;
+  const state = translated.sqlState;
+  if (state === "0A000") return true;
+  if (state === "42703" || state === "42P01" || state === "42702") {
+    return mentionsRewriteArtifact(translated.message);
+  }
+  return false;
+}
+
+/**
  * Lowers `text` once with optional LATERAL prefix-sharing and equality-decorrelation rewrites
- * enabled. If a rewrite fired and planning/typing/lowering raises a planning or type error,
- * retries without that rewrite so an optimization can never break a query the ordinary plan
- * accepts. When both forms fail, throws the plain form's error.
+ * enabled. If a rewrite fired and raises a rewrite-attributable `0A000` or internal-alias error,
+ * retries without that rewrite under a tight clone-node budget so an optimization never breaks a
+ * valid query and never blocks on an exponential retry.
  */
 function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
   if (isLateralRewriteModeForced()) {
-    return lowerStatement(text, context);
+    return withPlanCloneBudget(MAX_STATEMENT_CLONE_NODES, () => lowerStatement(text, context));
   }
   const trace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
   try {
-    return withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
-      lowerStatement(text, context),
+    return withPlanCloneBudget(MAX_STATEMENT_CLONE_NODES, () =>
+      withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
+        lowerStatement(text, context),
+      ),
     );
   } catch (error) {
     if (!isRewriteFallbackError(error) || (!trace.sharedPrefix && !trace.equalityDecorrelated)) {
@@ -954,10 +979,12 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
     if (trace.sharedPrefix) {
       const retryTrace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
       try {
-        const result = withLateralRewriteContext(
-          { sharePrefix: false, forceLateralProbes: false },
-          retryTrace,
-          () => lowerStatement(text, context),
+        const result = withPlanCloneBudget(MAX_FALLBACK_CLONE_NODES, () =>
+          withLateralRewriteContext(
+            { sharePrefix: false, forceLateralProbes: false },
+            retryTrace,
+            () => lowerStatement(text, context),
+          ),
         );
         lateralRewriteFallbacks.prefixSharing += 1;
         return result;
@@ -970,10 +997,12 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
       }
     }
     if (tryProbeFallback) {
-      const result = withLateralRewriteContext(
-        { sharePrefix: false, forceLateralProbes: true },
-        null,
-        () => lowerStatement(text, context),
+      const result = withPlanCloneBudget(MAX_FALLBACK_CLONE_NODES, () =>
+        withLateralRewriteContext(
+          { sharePrefix: false, forceLateralProbes: true },
+          null,
+          () => lowerStatement(text, context),
+        ),
       );
       lateralRewriteFallbacks.equalityDecorrelation += 1;
       return result;
