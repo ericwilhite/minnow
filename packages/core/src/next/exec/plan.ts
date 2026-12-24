@@ -2544,7 +2544,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         const input = types(rel).slice(0, rel.columns.length);
         let compiler = 0;
-        for (const tuple of indexTuples(rel))
+        const measuredTuples =
+          rel.op === "keyLookup" && rel.fallbackRange !== undefined
+            ? [
+                ...indexTuples(rel),
+                ...(rel.fallbackRange.lower?.keys ? [rel.fallbackRange.lower.keys] : []),
+                ...(rel.fallbackRange.upper?.keys ? [rel.fallbackRange.upper.keys] : []),
+              ]
+            : indexTuples(rel);
+        for (const tuple of measuredTuples)
           compiler = Math.max(
             compiler,
             measureCompilerBuffers(

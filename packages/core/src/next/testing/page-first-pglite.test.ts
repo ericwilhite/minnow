@@ -16,7 +16,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createReach, PAGE_FIRST_REACH, PAGE_FIRST_SKEW_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  PAGE_FIRST_REACH,
+  PAGE_FIRST_REFUSAL_REACH,
+  PAGE_FIRST_SKEW_REACH,
+} from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ParameterValue } from "../exec/executor.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
@@ -1338,9 +1343,222 @@ describe("the work of a page", () => {
           spy.mockRestore();
         }
       }
+
+      // 4. Exact BATCH_ROWS + 1 (2,049) matching rows in fallbackRange: after reading the first
+      // 2,048 rows, `cursor.skip` skips exactly 1 remaining row (kills hasMore-off-by-one mutant
+      // `hasMore = skipped > 1` which drops the 2,049th row and produces 2,048 instead of 2,049).
+      await execBoth("UPDATE pfb_o SET st = 'e2049', at = id WHERE id <= 2049");
+      const exact2049Sql =
+        "SELECT u.id, (SELECT count(*) FROM pfb_o o WHERE o.uk = u.id AND o.st = 'e2049' AND o.at IS NOT NULL) AS n FROM pfb_u u ORDER BY u.id LIMIT 20";
+      const expected2049 = cells((await pg.query<Record<string, unknown>>(exact2049Sql)).rows);
+      {
+        const gov = new Governor(256 << 20);
+        const res = await local.execute(exact2049Sql, [], undefined, gov);
+        if (!("batches" in res)) throw new Error("Expected rows");
+        expect(cells(oracleRows(res))).toEqual(expected2049);
+        expect(gov.usedBytes).toBe(0);
+        const plan2049 = local.lowerer.lower(exact2049Sql, local.context());
+        if (plan2049.kind !== "query") throw new Error("Expected query");
+        const lk2049 = rels(plan2049.plan.root).find(
+          (r) =>
+            r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+        );
+        expect(lk2049, "expected fallbackRange on exact 2,049-row query").toBeDefined();
+        const out2049 =
+          local.lastProfile?.operators.find((op) => op.relId === lk2049?.id)?.rowsOut ?? 0;
+        expect(out2049).toBe(2049);
+      }
     } finally {
       await local.close();
       for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
     }
   }, 60_000);
+
+  it.each(seedsFor("next-page-first-refusal", [0x9ac1, 0x9ac2]))(
+    "preserves prefixed keys and avoids skewed full-key re-reads under grant refusals (P1-1, P1-3, seed %i)",
+    { timeout: 120_000 },
+    async (seed) => {
+      const reach = createReach<string>("page first refusal", PAGE_FIRST_REFUSAL_REACH);
+      const local = await new StorageCore().open();
+      const tables = ["pfr_u", "pfr_o", "pfr_s"];
+      try {
+        for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+        const execBoth = async (sql: string) => {
+          await pg.exec(sql);
+          await local.execute(sql);
+        };
+        await execBoth("CREATE TABLE pfr_u (id INT PRIMARY KEY, k INT NOT NULL)");
+        await execBoth(
+          "CREATE TABLE pfr_o (id INT PRIMARY KEY, uk INT NOT NULL, st TEXT NOT NULL, at INT, num INT NOT NULL)",
+        );
+        await execBoth("CREATE INDEX pfr_o1 ON pfr_o (st, at, uk)");
+        await execBoth("CREATE INDEX pfr_o2 ON pfr_o (at, st, num)");
+        await execBoth("CREATE INDEX pfr_o3 ON pfr_o (st, at, id)");
+        await execBoth(
+          "CREATE TABLE pfr_s (id INT PRIMARY KEY, uk INT NOT NULL, st TEXT NOT NULL, at INT)",
+        );
+        await execBoth("CREATE INDEX pfr_s_uk ON pfr_s (uk)");
+        await execBoth("CREATE INDEX pfr_s_st ON pfr_s (st, at)");
+        await execBoth("INSERT INTO pfr_u SELECT g, g % 500 FROM generate_series(1, 200) AS s(g)");
+        // Multi-batch inserts build multi-run indexes matching the real bulk-load layout.
+        // pfr_o exercises prefixed arrayKeys (st='m', at=77) + fallbackRange (at=77, st='m', num>1).
+        for (let b = 0; b < 3; b++) {
+          const lo = b * 4_000 + 1;
+          const hi = (b + 1) * 4_000;
+          await execBoth(
+            `INSERT INTO pfr_o SELECT g,
+               1 + (g % 20),
+               CASE WHEN g % 3 = 0 THEN 'm' ELSE 'c' END,
+               CASE WHEN g % 6 = 0 THEN 77 ELSE g % 5000 END,
+               g % 7
+             FROM generate_series(${String(lo)}, ${String(hi)}) AS s(g)`,
+          );
+          // pfr_s exercises single-column skewed uk=1 (75% of rows) with st='m' at 10% (> 1/16
+          // bounded fallbackRangeLimit so scan() is tried, and when scan() is refused, unbounded
+          // fallbackRange reads only the 10% st='m' rows instead of 75% uk=1 rows).
+          await execBoth(
+            `INSERT INTO pfr_s SELECT g,
+               CASE WHEN g <= 9000 THEN 1 ELSE 1 + (g % 200) END,
+               CASE WHEN g % 10 = 0 THEN 'm' ELSE 'c' END,
+               CASE WHEN g % 29 = 0 THEN NULL ELSE (g * 7919) % 12000 END
+             FROM generate_series(${String(lo)}, ${String(hi)}) AS s(g)`,
+          );
+        }
+
+        const expectedCache = new Map<string, string[]>();
+        const expectedFor = async (sql: string): Promise<string[]> => {
+          const hit = expectedCache.get(sql);
+          if (hit !== undefined) return hit;
+          const rows = cells((await pg.query<Record<string, unknown>>(sql)).rows);
+          expectedCache.set(sql, rows);
+          return rows;
+        };
+
+        const refusalCase = fc.record({
+          shape: fc.constantFrom("prefixed", "skewed"),
+          refusal: fc.constantFrom(
+            "none",
+            "fallback-range",
+            "keyLookup-filter",
+            "both",
+            "tight-hold",
+          ),
+          limit: fc.constantFrom(5, 20, 60),
+        });
+
+        await fc.assert(
+          fc.asyncProperty(refusalCase, async ({ shape, refusal, limit }) => {
+            reach.beginHistory();
+            const sql =
+              shape === "prefixed"
+                ? `SELECT u.id, (SELECT count(*) FROM pfr_o o WHERE o.uk = u.id AND o.at = 77 AND o.st = 'm' AND o.num > 1) AS n FROM pfr_u u ORDER BY u.id LIMIT ${String(limit)}`
+                : `SELECT u.id, (SELECT count(*) FROM pfr_s o WHERE o.uk = u.id AND o.st = 'm' AND o.at IS NOT NULL) AS n FROM pfr_u u ORDER BY u.id LIMIT ${String(limit)}`;
+            const expected = await expectedFor(sql);
+            const gov = new Governor(256 << 20);
+            const origTryAdmit = gov.tryAdmit.bind(gov);
+            const seen = { fallback: false, scan: false };
+            let held: ReturnType<Governor["tryAdmit"]> = null;
+            let planSpy: { mockRestore(): void } | null = null;
+            if (refusal === "tight-hold") {
+              held = gov.tryAdmit({
+                label: "test-hold",
+                minimumBytes: 216 << 20,
+                spillable: false,
+              });
+            } else if (refusal !== "none") {
+              if (refusal === "fallback-range" || refusal === "both") {
+                const fbIdxId = local.harness.path.catalog
+                  .tableByName(shape === "prefixed" ? "pfr_o" : "pfr_s")
+                  ?.indexes.find(
+                    (ix) => ix.name === (shape === "prefixed" ? "pfr_o2" : "pfr_s_st"),
+                  )?.id;
+                // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+                const origPlanRange = ViewIndex.prototype.planRange;
+                planSpy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+                  this: ViewIndex,
+                  range,
+                  direction,
+                ) {
+                  const p = origPlanRange.call(this, range, direction);
+                  // Force the extra `fallback-range` admit path when range has a bound (i.e. inside
+                  // `tryFallbackRange`, not `cursorMinimum` which passes null bounds).
+                  if (this.def.id !== fbIdxId || (range.lower === null && range.upper === null))
+                    return p;
+                  return {
+                    minimumBytes: p.minimumBytes + 2 * 1024 * 1024,
+                    open: (options) => p.open(options),
+                  };
+                });
+              }
+              gov.tryAdmit = (request) => {
+                if (
+                  (refusal === "fallback-range" || refusal === "both") &&
+                  request.label.includes("fallback-range")
+                ) {
+                  seen.fallback = true;
+                  return null;
+                }
+                if (
+                  (refusal === "keyLookup-filter" || refusal === "both") &&
+                  request.label.includes("keyLookup-filter")
+                ) {
+                  seen.scan = true;
+                  return null;
+                }
+                return origTryAdmit(request);
+              };
+            }
+            try {
+              const res = await local.execute(sql, [], undefined, gov);
+              if (!("batches" in res)) throw new Error("Expected rows");
+              expect(cells(oracleRows(res)), `${shape}/${refusal}/limit=${String(limit)}`).toEqual(
+                expected,
+              );
+            } finally {
+              planSpy?.mockRestore();
+              held?.close();
+            }
+            expect(gov.usedBytes).toBe(0);
+
+            const plan = local.lowerer.lower(sql, local.context());
+            if (plan.kind === "query") {
+              const lk = rels(plan.plan.root).find(
+                (r) =>
+                  r.op === "keyLookup" &&
+                  r.nullArrayReadsAll === true &&
+                  r.fallbackRange !== undefined,
+              );
+              if (lk !== undefined) {
+                reach.reach(
+                  shape === "prefixed"
+                    ? "prefixed array keyLookup"
+                    : "single-column array keyLookup",
+                );
+                const rowsOut =
+                  local.lastProfile?.operators.find((op) => op.relId === lk.id)?.rowsOut ?? 0;
+                // P1-3: when skewed st='m' (10% = 1,200 rows) exceeds bounded fallbackRangeLimit
+                // (12,000/16 = 750) AND scan() is refused, unbounded fallbackRange must stream the
+                // 1,200 st='m' rows instead of re-reading all 9,000 skewed uk=1 rows.
+                if (shape === "skewed" && refusal === "keyLookup-filter" && seen.scan) {
+                  expect(rowsOut).toBeLessThanOrEqual(1_500);
+                  reach.reach("unbounded fallback after scan refusal");
+                }
+              }
+            }
+            if (refusal === "fallback-range" && seen.fallback)
+              reach.reach("fallback-range grant refused");
+            if (refusal === "keyLookup-filter" && seen.scan)
+              reach.reach("scan filter grant refused");
+            if (refusal === "both" && seen.scan) reach.reach("both fallback and scan refused");
+            if (refusal === "tight-hold") reach.reach("tight memory hold");
+          }),
+          { seed, numRuns: 36 },
+        );
+        reach.assertReached();
+      } finally {
+        await local.close();
+        for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
+    },
+  );
 });

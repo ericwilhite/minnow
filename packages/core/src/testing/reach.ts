@@ -17583,3 +17583,14 @@ export const PAGE_FIRST_SKEW_REACH = [
   "fallback range used",
   "fell through to scan",
 ] as const;
+
+/** next/testing/page-first-pglite.test.ts: grant refusals on prefixed & skewed fallbackRange (P1-1/P1-3). */
+export const PAGE_FIRST_REFUSAL_REACH = [
+  "prefixed array keyLookup",
+  "single-column array keyLookup",
+  "fallback-range grant refused",
+  "scan filter grant refused",
+  "both fallback and scan refused",
+  "tight memory hold",
+  "unbounded fallback after scan refusal",
+] as const;

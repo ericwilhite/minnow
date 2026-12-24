@@ -265,7 +265,13 @@ export function cursorMinimum(runtime: QueryRuntime, rel: IndexRel): number {
       ? index.planRange?.({ lower: null, upper: null }, "asc")
       : index.planProbe?.(EMPTY);
   if (!plan) throw new TypeError("Native index has no bounded cursor plan");
-  return plan.minimumBytes;
+  let min = plan.minimumBytes;
+  if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) {
+    const fbIndex = runtime.view.index(rel.tableId, rel.fallbackRange.indexId);
+    const fbPlan = fbIndex.planRange?.({ lower: null, upper: null }, "asc");
+    if (fbPlan !== undefined && fbPlan.minimumBytes > min) min = fbPlan.minimumBytes;
+  }
+  return min;
 }
 /** The ends of its keys that `rel` reads, or undefined for all their rows. */
 const endsOf = ({ ends }: IndexRel): KeyEnds | undefined =>
@@ -297,6 +303,13 @@ export function indexTuples(rel: IndexRel): ReadonlyArray<readonly ScalarExpr[]>
 export function indexMetadata(rel: IndexRel): number {
   let arity = 0;
   for (const tuple of indexTuples(rel)) arity = Math.max(arity, tuple.length);
+  if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) {
+    arity = Math.max(
+      arity,
+      rel.fallbackRange.lower?.keys.length ?? 0,
+      rel.fallbackRange.upper?.keys.length ?? 0,
+    );
+  }
   return 32768 + 128 * arity;
 }
 
@@ -2008,9 +2021,13 @@ export async function runIndexAccess(
       return false;
     const fb = rel.fallbackRange;
     const fbIndex = runtime.view.index(rel.tableId, fb.indexId);
-    const lower = fb.lower === null ? null : await encode(fb.lower.keys, firstKey);
-    const upper = fb.upper === null ? null : await encode(fb.upper.keys, secondKey);
-    if ((fb.lower !== null && lower === null) || (fb.upper !== null && upper === null)) return true;
+    const lowerRaw = fb.lower === null ? null : await encode(fb.lower.keys, firstKey);
+    const upperRaw = fb.upper === null ? null : await encode(fb.upper.keys, secondKey);
+    if ((fb.lower !== null && lowerRaw === null) || (fb.upper !== null && upperRaw === null))
+      return true;
+    // Copy encoded bounds out of `firstKey`/`secondKey` so `range` cannot alias reused key buffers.
+    const lower = lowerRaw === null ? null : Uint8Array.from(lowerRaw);
+    const upper = upperRaw === null ? null : Uint8Array.from(upperRaw);
     const range: KeyRange = {
       lower:
         lower === null ? null : { kind: fb.lower?.inclusive ? "atLeast" : "after", key: lower },
@@ -2031,6 +2048,37 @@ export async function runIndexAccess(
       fbBudget = fbExtraGrant;
     }
     try {
+      if (!Number.isFinite(limitRows)) {
+        // Unbounded fallback (used when a table scan was refused): stream the original index range
+        // directly on the already-admitted budget without a second open or skip pass.
+        let cursor: IndexCursor;
+        try {
+          cursor = fbPlan.open({ budget: fbBudget, signal: runtime.signal });
+        } catch (error) {
+          if (error instanceof MemoryAdmissionError) return false;
+          throw error;
+        }
+        activeCursor = cursor;
+        try {
+          while (!stopped()) {
+            runtime.signal.throwIfAborted();
+            let batch = 0;
+            while (batch < locators.length) {
+              const n = await cursor.next(locators.subarray(batch));
+              if (n === 0) break;
+              batch += n;
+            }
+            if (batch === 0) break;
+            gathered = batch;
+            fetch.seen = null;
+            await pushGathered(true);
+          }
+          return true;
+        } finally {
+          cursor.close();
+          activeCursor = null;
+        }
+      }
       const maxRows = Math.max(1, limitRows);
       const firstCap = Math.min(locators.length, maxRows);
       let cursor: IndexCursor;
@@ -2134,7 +2182,9 @@ export async function runIndexAccess(
         (many
           ? !(few && streamsKeys(count, liveRows))
           : count > 1 && preprobedOverflow !== undefined && wantedRows() > limits.rows) &&
-        ((await tryFallbackRange(fallbackRangeLimit(liveRows, limits.rows))) || (await scan()))
+        ((await tryFallbackRange(fallbackRangeLimit(liveRows, limits.rows))) ||
+          (await scan()) ||
+          (await tryFallbackRange(Infinity)))
       )
         return;
       // For up to a batch of rows of one key or range, memory was reserved for their segments only
@@ -2153,7 +2203,8 @@ export async function runIndexAccess(
         gathered = 0;
         if (
           (await tryFallbackRange(fallbackRangeLimit(liveRows, scanRows))) ||
-          (await scan?.()) === true
+          (await scan?.()) === true ||
+          (await tryFallbackRange(Infinity))
         )
           return;
       }
@@ -2193,10 +2244,13 @@ export async function runIndexAccess(
         throw new TypeError("keyLookup arrayKeys must be an array");
       const elemType = arrayExpr.type.element;
       const prefixTuple = rel.keys[0];
-      const prefix =
+      // Copy out of `secondKey`'s shared buffer so a refused `tryFallbackRange` or `scan`
+      // cannot overwrite `prefix` before `elementKeys` restarts from the first key.
+      const prefixRaw =
         prefixTuple !== undefined && prefixTuple.length > 0
           ? await encode(prefixTuple, secondKey)
           : null;
+      const prefix = prefixRaw === null ? null : Uint8Array.from(prefixRaw);
       let evaluated: { readonly bytes: Uint8Array | null; readonly arena: OutputArena | null };
       for (;;) {
         try {
@@ -2235,7 +2289,7 @@ export async function runIndexAccess(
                 BATCH_ROWS * 32 + 65_536,
                 false,
               ));
-            if (!scanned) {
+            if (!scanned && !(await tryFallbackRange(Infinity))) {
               // No memory for a scan's filter workspace: the whole index range, through the fetch.
               const range: KeyRange =
                 prefix === null
