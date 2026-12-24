@@ -853,8 +853,420 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
           await db22.close();
         }
       }
+
+      // 4. Item 1: wide 200-digit NUMERIC with NULL fractions 0%..100% under reclaim + pinning
+      //    (shared `wideDecimalSlotBytes` keeps encode reserves and decode charges exact for NULLs).
+      for (const nullRate of [0, 0.25, 0.5, 0.95, 1.0]) {
+        const types: PhysicalType[] = [INT, ANYNUM];
+        const min = sortMinimumBytes(types);
+        const rowsN = nullRate === 0.95 ? 16_000 : 4_000;
+        const governor = new Governor(Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536);
+        const grant = await governor.admit({
+          label: "wide-null-num",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const spill = new MemorySpillService();
+        const sink = new CollectSink();
+        const op = new SortOperator(
+          { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 540 },
+          sink,
+        );
+        try {
+          for (let at = 0; at < rowsN; at += 512) {
+            const len = Math.min(512, rowsN - at);
+            const validity = new Uint32Array((len + 31) >>> 5).fill(0xffff_ffff);
+            let anyNull = false;
+            const values: bigint[] = new Array<bigint>(len);
+            for (let i = 0; i < len; i++) {
+              if (rng() < nullRate) {
+                anyNull = true;
+                validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+                values[i] = 0n;
+              } else {
+                values[i] = 10n ** 199n + BigInt(int(1_000_000_000));
+              }
+            }
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: [
+                vectorOf(
+                  INT,
+                  Array.from({ length: len }, (_, i) => at + i),
+                ),
+                {
+                  form: "flat",
+                  type: ANYNUM,
+                  length: len,
+                  validity: anyNull ? validity : null,
+                  data: {
+                    layout: "decimal",
+                    scale: null,
+                    scales: new Uint16Array(len),
+                    coefficients: { repr: "wide", values },
+                    specials: null,
+                  },
+                },
+              ],
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            await op.reclaim();
+            grab();
+          }
+          await op.finish();
+          await op.closed;
+          expect(sink.rows).toHaveLength(rowsN);
+          // Verify non-null values ascending and all NULLs last.
+          let seenNull = false;
+          let prevVal: bigint | null = null;
+          for (const row of sink.rows) {
+            const v = row[1];
+            if (v === null) {
+              seenNull = true;
+            } else {
+              expect(seenNull).toBe(false);
+              const cur = BigInt(String(v));
+              if (prevVal !== null) expect(cur >= prevVal).toBe(true);
+              prevVal = cur;
+            }
+          }
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+      reach.reach("wide numeric with nulls across 0..100%");
+
+      // 5. Item 2: 32 and 64 narrow unbounded NUMERIC and 32 TEXT columns at <= 8 MiB cap after
+      //    reclaim keep staging bounded (batching runs instead of 1 run/row) and shrink their step
+      //    chunk instead of throwing MINNOW_VALUE_TOO_LARGE.
+      for (const cfg of [
+        { kind: "any" as const, cols: 32, rowsN: 1_500 },
+        { kind: "any" as const, cols: 64, rowsN: 600 },
+        { kind: "text" as const, cols: 32, rowsN: 1_500 },
+      ]) {
+        const { kind, cols, rowsN } = cfg;
+        const colType: PhysicalType = kind === "any" ? ANYNUM : TEXT;
+        const types: PhysicalType[] = [INT, ...Array.from({ length: cols }, () => colType)];
+        const min = sortMinimumBytes(types);
+        const cap = Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536;
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: `narrow${String(cols)}-${kind}`,
+          minimumBytes: min,
+          spillable: true,
+        });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const spill = new MemorySpillService();
+        const sink = new CollectSink();
+        const op = new SortOperator(
+          { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 545 },
+          sink,
+        );
+        const batches: Batch[] = [];
+        for (let at = 0; at < rowsN; at += 256) {
+          const len = Math.min(256, rowsN - at);
+          if (kind === "any") {
+            batches.push({
+              length: len,
+              selection: null,
+              columns: types.map((t, c): Vector =>
+                c === 0
+                  ? vectorOf(
+                      INT,
+                      Array.from({ length: len }, (_, i) => at + i),
+                    )
+                  : {
+                      form: "flat",
+                      type: t,
+                      length: len,
+                      validity: null,
+                      data: {
+                        layout: "decimal",
+                        scale: null,
+                        scales: new Uint16Array(len),
+                        coefficients: {
+                          repr: "safe",
+                          values: Float64Array.from({ length: len }, () => int(50)),
+                        },
+                        specials: null,
+                      },
+                    },
+              ),
+            });
+          } else {
+            const sub: Row[] = Array.from({ length: len }, (_, i) => [
+              at + i,
+              ...Array.from({ length: cols }, () => `k${String(int(50)).padStart(3, "0")}`),
+            ]);
+            batches.push(...batchesOf(types, sub, { batchRows: len }));
+          }
+        }
+        try {
+          for (const b of batches) {
+            if (op.push(b) === "blocked") await op.ready();
+            await op.reclaim();
+            grab();
+          }
+          await op.finish();
+          await op.closed;
+          expect(op.profile.runs).toBeLessThanOrEqual(64);
+          if (kind === "any") expectExactSortedOrder(sink.rows, rowsN, (r) => BigInt(String(r[1])));
+          else expectExactSortedOrder(sink.rows, rowsN, (r) => String(r[1]));
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+      // Step-shrink when `this.store.appendNeed + ioBytes` exceeds the 1 MiB governor reserve:
+      // 32 narrow ANYNUM columns + 1 TEXT column carrying 58 KiB rows (<= 64 KiB threshold) with
+      // `chunkRows = 2048` shrinks `this.store.chunkRows` in `#makeRoom` instead of throwing
+      // `ValueTooLargeError`.
+      {
+        const types: PhysicalType[] = [INT, ...Array.from({ length: 32 }, () => ANYNUM), TEXT];
+        const min = sortMinimumBytes(types);
+        const cap = Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536;
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: "step-shrink-reserve",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const spill = new MemorySpillService();
+        const sink = new CollectSink();
+        const op = new SortOperator(
+          { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 546, chunkRows: 2048 },
+          sink,
+        );
+        const bigStr = "x".repeat(58 * 1024);
+        const makeBatch = (offset: number, len: number): Batch => ({
+          length: len,
+          selection: null,
+          columns: types.map((t, c): Vector =>
+            c === 0
+              ? vectorOf(
+                  INT,
+                  Array.from({ length: len }, (_, i) => offset + i),
+                )
+              : c === types.length - 1
+                ? vectorOf(
+                    TEXT,
+                    Array.from({ length: len }, () => bigStr),
+                  )
+                : {
+                    form: "flat",
+                    type: t,
+                    length: len,
+                    validity: null,
+                    data: {
+                      layout: "decimal",
+                      scale: null,
+                      scales: new Uint16Array(len),
+                      coefficients: {
+                        repr: "safe",
+                        values: Float64Array.from({ length: len }, () => int(50)),
+                      },
+                      specials: null,
+                    },
+                  },
+          ),
+        });
+        try {
+          if (op.push(makeBatch(0, 32)) === "blocked") await op.ready();
+          await op.reclaim();
+          grab();
+          if (op.push(makeBatch(32, 32)) === "blocked") await op.ready();
+          await op.finish();
+          await op.closed;
+          expectExactSortedOrder(sink.rows, 64, (r) => BigInt(String(r[1])));
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+      reach.reach("narrow 32-column post-reclaim step shrink");
+
+      // 6. Item 3: deterministic proofs for `finalOutputReserve`, `stageReserve`, and `pinTwoWayStep`.
+      const runPinnedWide = async (
+        label: string,
+        digits: number,
+        cols: number,
+        rowsN: number,
+        reclaimEvery: number,
+        misalignReads: boolean,
+      ) => {
+        const types: PhysicalType[] = [INT, ...Array.from({ length: cols }, () => ANYNUM)];
+        const min = sortMinimumBytes(types);
+        const cap = Math.ceil(((min + (1 << 20)) * 8) / 7) + 65_536;
+        const governor = new Governor(cap);
+        const spill = new MemorySpillService();
+        if (misalignReads) {
+          const origCreate = spill.create.bind(spill);
+          spill.create = async (id) => {
+            const file = await origCreate(id);
+            const origRead = file.read.bind(file);
+            file.read = async (ref) => {
+              const b = await origRead(ref);
+              const shifted = new Uint8Array(b.length + 1);
+              shifted.set(b, 1);
+              return shifted.subarray(1);
+            };
+            return file;
+          };
+        }
+        const grant = await governor.admit({ label, minimumBytes: min, spillable: true });
+        const others: Array<{ close(): void }> = [];
+        const grab = () => {
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (free > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: free, spillable: false });
+            if (g !== null) others.push(g);
+          }
+        };
+        grab();
+        const big = (): bigint => {
+          let x = BigInt(1 + int(9));
+          for (let d = 1; d < digits; d += 9) x = x * 1_000_000_000n + BigInt(int(1e9));
+          return x;
+        };
+        let rowsOut = 0;
+        let prevKey: bigint | null = null;
+        const op = new SortOperator(
+          { types, keys: [asc(1)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 550 },
+          {
+            push(b) {
+              const col = b.columns[1];
+              if (col?.form === "flat" && col.data.layout === "decimal") {
+                const cf = col.data.coefficients;
+                if (cf.repr === "wide") {
+                  for (let i = 0; i < b.length; i++) {
+                    const cur = cf.values[i] ?? 0n;
+                    if (prevKey !== null && cur < prevKey) throw new Error("out of order");
+                    prevKey = cur;
+                  }
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        let pin = 0;
+        try {
+          let bi = 0;
+          for (let at = 0; at < rowsN; at += 512) {
+            const len = Math.min(512, rowsN - at);
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: types.map((t, c): Vector =>
+                c === 0
+                  ? vectorOf(
+                      INT,
+                      Array.from({ length: len }, (_, i) => at + i),
+                    )
+                  : {
+                      form: "flat",
+                      type: t,
+                      length: len,
+                      validity: null,
+                      data: {
+                        layout: "decimal",
+                        scale: null,
+                        scales: new Uint16Array(len),
+                        coefficients: { repr: "wide", values: Array.from({ length: len }, big) },
+                        specials: null,
+                      },
+                    },
+              ),
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            if (reclaimEvery > 0 && ++bi % reclaimEvery === 0) {
+              await op.reclaim();
+              grab();
+            }
+          }
+          await op.reclaim();
+          grab();
+          pin = Math.max(0, grant.held - grant.allocated);
+          if (pin > 0) expect(grant.allocate(pin)).toBe(true);
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(rowsN);
+          return {
+            runs: op.profile.runs,
+            passes: op.profile.mergePasses,
+            loans: op.profile.loans,
+          };
+        } finally {
+          if (pin > 0) grant.free(pin);
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const o of others) o.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      };
+
+      // (a) Fails with 53200 second loan when `finalOutputReserve` is removed.
+      await runPinnedWide("final-out-res", 60, 8, 9_000, 1, false);
+      reach.reach("final merge output reserve prevents second loan");
+      // (b) Takes 50 merge loans when `stageReserve` is removed (0 with exact stage reserve).
+      const stageProfile = await runPinnedWide("stage-res", 200, 8, 8_000, 0, true);
+      expect(stageProfile.loans).toBe(0);
+      reach.reach("intermediate stage reserve prevents merge loans");
+      // (c) Fails with 53200 second loan when `pinTwoWayStep` is removed.
+      await runPinnedWide("pin-2way", 1_000, 8, 2_000, 1, false);
+      reach.reach("two-way merge pin handles oversized wide-decimal runs");
     },
-    120_000,
+    180_000,
   );
 });
 
@@ -888,7 +1300,8 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
             ]);
           }
         }
-        // 2,600 unique text-partitioned 1-row partitions (> BATCH_ROWS = 2,048).
+        // 2,600 unique text-partitioned 1-row partitions (> BATCH_ROWS = 2,048) plus 1 NULL
+        // text-partitioned 1-row partition (catches NULL partition rebuilt as dictionary code 0).
         for (let i = 0; i < 2_600; i++) {
           const bigVal =
             i % 3 === 0
@@ -904,6 +1317,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
             i % 11 === 0 ? null : bigVal,
           ]);
         }
+        rows.push([id, null, 42, 77, 9_007_199_254_740_999n]);
         const runPair = async (
           functions: WindowSpec["functions"],
           expectSingleRow: boolean,
@@ -949,23 +1363,31 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
           };
         };
 
-        // Case A: fast path active — text partition key past 2,048 rows, lag(0), lead(0), BIGINT avg.
+        // Case A: fast path active — text partition key past 2,048 rows, NULL text partition,
+        // lag(0), lead(0), BIGINT avg, and int32/int64 SUM -> NUMERIC.
         const resFast = await runPair(
           [
             { fn: "row_number", arg: null, frame: null, type: BIG },
             { fn: "lag", arg: 3, amount: 0, frame: null, type: INT },
             { fn: "lead", arg: 3, amount: 0, frame: null, type: INT },
             { fn: "avg", arg: 4, frame: null, type: ANYNUM },
+            { fn: "sum", arg: 3, frame: null, type: ANYNUM },
+            { fn: "sum", arg: 4, frame: null, type: ANYNUM },
           ],
           true,
         );
-        // Verify row past 2,048 has the exact right reconstructed text partition key AND lag(0)/lead(0).
+        // Verify row past 2,048 has the exact right reconstructed text partition key AND lag(0)/lead(0),
+        // and the final row is the NULL text partition (not dictionary entry 0).
         const lateRow = resFast.groupedRows[15 + 2_300];
         expect(lateRow?.[1]).toBe(`z_one_${String(2_300).padStart(5, "0")}`);
         expect(lateRow?.[6]).toBe(lateRow?.[3]);
         expect(lateRow?.[7]).toBe(lateRow?.[3]);
+        const lastRow = resFast.groupedRows[resFast.groupedRows.length - 1];
+        expect(lastRow?.[1]).toBeNull();
+        expect(lastRow?.[3]).toBe(77);
         reach.reach("single-row window partition batch");
         reach.reach("single-row window text run past batch boundary");
+        reach.reach("single-row window null text partition reconstructed");
 
         // Case B: following-only frame MUST NOT take the fast path (`singleRowPartitions === 0`).
         const resFollow = await runPair(
@@ -1043,6 +1465,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
           const t = i % 9 === 0 ? "NULL" : `'s${String(i)}'`;
           tuples.push(`(${String(id++)},${p},${String(o)},${v},${b},${f},${t})`);
         }
+        tuples.push(`(${String(id++)},NULL,5,77,9007199254740999,1.25,'nullpart')`);
         const ins = `INSERT INTO wmix VALUES ${tuples.join(",")}`;
         await pg.exec(ins);
         await db.execute(ins);
@@ -1062,6 +1485,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
             count(*) OVER (PARTITION BY p) AS cstar,
             count(v) OVER (PARTITION BY p) AS cv,
             sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS sv,
+            sum(b) OVER (PARTITION BY p)::text AS sb,
             sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS sfol,
             avg(v) OVER (PARTITION BY p)::text AS av,
             avg(b) OVER (PARTITION BY p)::text AS ab,
@@ -1085,8 +1509,8 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
           expect(Number(a.rn)).toBe(Number(b.rn));
           expect(Number(a.rk)).toBe(Number(b.rk));
           expect(Number(a.drk)).toBe(Number(b.drk));
-          expect(Number(a.prk)).toBeCloseTo(Number(b.prk), 12);
-          expect(Number(a.cd)).toBeCloseTo(Number(b.cd), 12);
+          expect(Number(a.prk)).toBe(Number(b.prk));
+          expect(Number(a.cd)).toBe(Number(b.cd));
           expect(Number(a.nt)).toBe(Number(b.nt));
           expect(a.lg === null ? null : Number(a.lg)).toBe(b.lg === null ? null : Number(b.lg));
           expect(a.lg0 === null ? null : Number(a.lg0)).toBe(b.lg0 === null ? null : Number(b.lg0));
@@ -1095,6 +1519,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
           expect(Number(a.cstar)).toBe(Number(b.cstar));
           expect(Number(a.cv)).toBe(Number(b.cv));
           expect(a.sv === null ? null : Number(a.sv)).toBe(b.sv === null ? null : Number(b.sv));
+          expect(a.sb).toBe(b.sb);
           expect(a.sfol === null ? null : Number(a.sfol)).toBe(
             b.sfol === null ? null : Number(b.sfol),
           );
@@ -1375,7 +1800,9 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
     }
     reach.reach("slice yield bound on multi-key and equal-prefix sort");
 
-    // 5. T8: GroupedRows.sortJob slices text-partition ordering (`sortOrderJob`) deterministically.
+    // 5. T8 + Item 3: GroupedRows.sortJob slices text-partition ordering (`sortOrderJob`)
+    //    deterministically AND orders all >2,048 partitions (including shared prefixes, UTF-8,
+    //    empty string, embedded NUL, and NULL partition strictly last).
     {
       let allocated = 0;
       const charge = {
@@ -1389,10 +1816,17 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       };
       const types: readonly PhysicalType[] = [TEXT, INT];
       const grouped = new GroupedRows(types, [0], [asc(1)], charge, false);
-      const rows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
-        `p_${String((i * 7919) % 12_000).padStart(5, "0")}`,
-        i,
-      ]);
+      const count = 12_000;
+      const keys: Array<string | null> = Array.from({ length: count }, (_, i) => {
+        if (i === 5) return null;
+        if (i === 17) return "";
+        if (i === 19) return "a\0b";
+        const k = (i * 7919) % count;
+        const prefix = k % 3 === 0 ? "same-long-prefix-over-twenty-bytes-" : "p_";
+        const suffix = k % 11 === 0 ? "\u{1F600}" : k % 13 === 0 ? "\uFFFD" : "";
+        return `${prefix}${String(k).padStart(5, "0")}${suffix}`;
+      });
+      const rows: Row[] = keys.map((k, i) => [k, i]);
       for (const batch of batchesOf(types, rows, { batchRows: 512 })) {
         expect(grouped.add(batch)).toBe(true);
       }
@@ -1403,9 +1837,37 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
         yields++;
         step = job.next();
       }
-      expect(step.value).not.toBeNull();
-      // 12,000 text partitions sorted via sliced `mergeSortJob` yields hundreds of times on Slice(0).
-      expect(yields).toBeGreaterThan(100);
+      const order = step.value;
+      expect(order).not.toBeNull();
+      // Verify exact ascending UTF-8 byte order across ALL partitions and NULL partition LAST.
+      if (order !== null) {
+        const partCount = order.starts.length - 1;
+        expect(partCount).toBe(count);
+        const enc = new TextEncoder();
+        const cmpBytes = (a: Uint8Array, b: Uint8Array): number => {
+          const m = Math.min(a.length, b.length);
+          for (let i = 0; i < m; i++) {
+            const d = (a[i] ?? 0) - (b[i] ?? 0);
+            if (d !== 0) return d;
+          }
+          return a.length - b.length;
+        };
+        let prevBytes: Uint8Array | null = null;
+        for (let p = 0; p < partCount; p++) {
+          const rowId = order.ids[order.starts[p] ?? 0] ?? 0;
+          const val = keys[rowId] ?? null;
+          if (p === partCount - 1) {
+            expect(val).toBeNull();
+          } else {
+            expect(val).not.toBeNull();
+            const curBytes = enc.encode(val ?? "");
+            if (prevBytes !== null) expect(cmpBytes(prevBytes, curBytes)).toBeLessThan(0);
+            prevBytes = curBytes;
+          }
+        }
+      }
+      // 12,000 text partitions sorted via sliced MSD radix yields many times on Slice(0).
+      expect(yields).toBeGreaterThan(50);
       grouped.close();
       expect(allocated).toBe(0);
       reach.reach("window text partition order sliced");
