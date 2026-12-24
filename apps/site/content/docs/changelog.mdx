@@ -329,6 +329,13 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **`ADD COLUMN` with a computed default (`@minnowdb/core`).** `ALTER TABLE ... ADD COLUMN` left the
+  rows already in the table `NULL`, without an error, when the default was more than a plain value:
+  `INTEGER[] DEFAULT ARRAY[1, 2]`, `TEXT DEFAULT upper('x')`, `INTEGER DEFAULT 1 + 2`, or
+  `TIMESTAMPTZ DEFAULT now()`. With `NOT NULL` it failed. Existing rows now read the default, as in
+  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`, `nextval()`) is
+  now refused with `0A000` when the table has rows. Rows that an earlier version left `NULL` stay
+  `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with

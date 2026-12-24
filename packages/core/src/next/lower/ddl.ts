@@ -42,6 +42,7 @@ import {
 } from "../types.js";
 import { alwaysIdentity, foreignKeyActions } from "../../engine/catalog-ddl-sources.js";
 import type { ScalarExpr } from "../ir/ir.js";
+import type { AddedDefault } from "./lowerer.js";
 import type { NativeStatement } from "./statements.js";
 import { builtInCatalogType } from "./catalog-type-names.js";
 import { utf8Length } from "../vector/varlen.js";
@@ -759,7 +760,7 @@ function foldNumericBackfill(expr: ScalarExpr): ScalarExpr {
   );
 }
 
-function storableMissingValue(missing: FlatVector): FlatVector {
+export function storableMissingValue(missing: FlatVector): FlatVector {
   // A NUMERIC past 128 bits (only a wide coefficient can be) has no stored form yet
   // (write/columns.ts): refused here, as the memtable refuses it, before any row reads it.
   const data = missing.data;
@@ -777,6 +778,7 @@ function storableMissingValue(missing: FlatVector): FlatVector {
 export interface DdlResult {
   readonly change: CatalogChange | null;
   readonly followUp: string | null;
+  readonly added?: AddedDefault;
 }
 
 const NO_OP: DdlResult = { change: null, followUp: null };
@@ -889,16 +891,27 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         ...backfillMetadata(front.backfill, type),
         ...(namedType === undefined ? {} : { typeId: namedType.id }),
       };
-      let missing: FlatVector | null;
-      if (type.kind === "decimal" && added.defaultSql !== null) {
-        const expr = foldNumericBackfill(defaultValue(added, rulesState(catalog)).expr);
-        missing =
-          expr.op === "literal" && !isNullLiteral(expr) ? storableMissingValue(expr.value) : null;
-      } else missing = missingValue(front, type, catalog);
+      const state = rulesState(catalog);
+      const { expr } = defaultValue(added, state);
+      // A literal is already the value existing rows read; anything else is computed once, when the
+      // statement runs. A serial or identity column has no default here (a NULL literal), and
+      // write/alter-validation.ts refuses it on a table with rows.
+      const missing =
+        expr.op === "literal" && !isNullLiteral(expr) ? storableMissingValue(expr.value) : null;
       const next: TableInput = { ...input, columns: [...columns, { ...added, missing }] };
       return {
         change: { kind: "alterTable", tableId: table.id, table: validateRules(next, catalog) },
         followUp: null,
+        ...(expr.op === "literal"
+          ? {}
+          : {
+              added: {
+                column: columns.length,
+                name: front.name,
+                expr,
+                volatile: state.volatile || state.sequences,
+              },
+            }),
       };
     }
     case "rename-column": {

@@ -54,7 +54,7 @@
 import type { CatalogChange, CatalogView, TableDef } from "../access/catalog.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { ExecutorCosts } from "../ir/costs.js";
-import type { PhysicalPlan } from "../ir/ir.js";
+import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import type { PhysicalType } from "../types.js";
 import type { NotParameterizable, ParameterizedPlan, ParameterizedText } from "./parameterize.js";
@@ -143,6 +143,22 @@ export interface LoweredDdl extends LoweredBase {
    * for every other DDL.
    */
   readonly followUp: string | null;
+  /**
+   * The default of the column `change` adds, still to be computed when it is not a literal: the
+   * owner stores its value as the column's `missing` before it applies `change`
+   * (owner/added-default.ts). Whoever applies `change` without it leaves existing rows NULL.
+   */
+  readonly added?: AddedDefault;
+}
+
+export interface AddedDefault {
+  /** The added column: its position in `change.table.columns`, and its name. */
+  readonly column: number;
+  readonly name: string;
+  /** Its default, assignment-cast to the column's type. Parameter slot 0 is the clock. */
+  readonly expr: ScalarExpr;
+  /** Each row needs a value of its own: only a table without rows can take it. */
+  readonly volatile: boolean;
 }
 
 export interface LoweredTransactionControl extends LoweredBase {

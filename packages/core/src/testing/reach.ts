@@ -88,6 +88,26 @@ export const MAINTENANCE_GENERATED_REACH = [
   "filter on an indexed column",
 ] as const;
 
+/** next/testing/added-column-defaults-pglite.test.ts: the defaults, and the rows they met. */
+export const ADDED_DEFAULT_REACH = [
+  "literal default",
+  "computed default",
+  "default of the statement's time",
+  "volatile default on rows",
+  "volatile default without rows",
+  "NULL default refused by NOT NULL",
+  "refused as PostgreSQL refuses it",
+  "NOT NULL filled",
+  "an array with NULL",
+  "no rows",
+  "rows in memory",
+  "rows stored",
+  "rows of the same transaction",
+  "ADD COLUMN undone",
+  "reopened",
+  "compacted",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",

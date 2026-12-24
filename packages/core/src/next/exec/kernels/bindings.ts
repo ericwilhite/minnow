@@ -84,7 +84,7 @@ const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
 const TIME: Binding = { kernel: "timeArith" };
 const INTERVAL: Binding = { kernel: "intervalArith" };
 
-/** Kinds `compare`, `distinctFrom`, `inList` and `nullif` take. */
+/** Kinds `compare`, `distinctFrom` and `inList` take. */
 export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   "bool",
   "int32",
@@ -109,7 +109,7 @@ export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind
   "interval",
 ]);
 
-/** Kinds GREATEST and LEAST can order. */
+/** Kinds GREATEST and LEAST can order, and NULLIF can compare. */
 export const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
   "interval",
@@ -215,7 +215,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   ...bindAll("regex_match regexp_substr regexp_replace", { kernel: "regex" }),
   ...bindAll("json_value json_query json_exists is_json", { kernel: "sqlJson" }),
   coalesce: { kernel: "coalesce", kinds: CASE_RESULT_KINDS },
-  nullif: { kernel: "nullif", kinds: COMPARABLE_KINDS },
+  nullif: { kernel: "nullif", kinds: EXTREMUM_KINDS },
   ...bindAll("greatest least", { kernel: "extremum", kinds: EXTREMUM_KINDS }),
   date_trunc: per({
     "text,timestamp": { kernel: "dateTrunc" },

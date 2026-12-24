@@ -1976,12 +1976,21 @@ export function planMigration(
           `Backfills cannot be added after a column exists: ${tableDefinition.name}.${columnName}`,
         );
       }
-      if (existingBackfill !== undefined && definedBackfill === undefined) {
+      // SQL's ADD COLUMN ... DEFAULT gives existing rows the default's value. A schema can name that
+      // value where the default is a literal, but not where it is computed (`now()`): there is
+      // nothing to compare then, and no stored value changes.
+      const givenByDefault =
+        nativeHooks !== undefined &&
+        columnDefinition.nativeBackfillValue === undefined &&
+        columnDefinition.backfillValue === undefined &&
+        existing.defaultValue?.kind === "expression";
+      if (existingBackfill !== undefined && definedBackfill === undefined && !givenByDefault) {
         throw new TypeError(`Backfills cannot be removed: ${tableDefinition.name}.${columnName}`);
       }
       if (
         existingBackfill !== undefined &&
         definedBackfill !== undefined &&
+        !givenByDefault &&
         typeof definedBackfill !== "function"
       ) {
         const nativeMatch = nativeHooks?.backfillsEqual(existingBackfill, definedBackfill);

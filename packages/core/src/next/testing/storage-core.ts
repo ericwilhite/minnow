@@ -3,6 +3,8 @@ import type { CreateTableInput, DatabaseRow } from "../../engine/database.js";
 import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
+import type { WriteTransaction } from "../access/write-path.js";
+import { withAddedDefault } from "../owner/added-default.js";
 import { createExecutor } from "../exec/create.js";
 import type { CompileOptions } from "../exec/plan.js";
 import {
@@ -69,7 +71,7 @@ export class StorageCore implements NextCore {
   async change(change: CatalogChange): Promise<void> {
     await this.write((statement) => statement.changeCatalog(change));
   }
-  async write<T>(work: (statement: Statement) => T | Promise<T>): Promise<T> {
+  async write<T>(work: (statement: Statement, tx: WriteTransaction) => T | Promise<T>): Promise<T> {
     const tx = await this.harness.path.begin();
     const statement = tx.statement({
       rules: (id) => {
@@ -83,7 +85,7 @@ export class StorageCore implements NextCore {
       },
     });
     try {
-      const result = await work(statement);
+      const result = await work(statement, tx);
       await statement.end();
       const receipt = await tx.commit(null);
       await receipt.durable;
@@ -147,7 +149,21 @@ export class StorageCore implements NextCore {
     if (lowered.kind === "ddl") {
       if (lowered.followUp !== null)
         throw new UnsupportedPlanError("CREATE TABLE AS in the test adapter", { construct: "ddl" });
-      if (lowered.change !== null) await this.change(lowered.change);
+      const { change, added } = lowered;
+      if (change !== null)
+        await this.write(async (statement, tx) =>
+          statement.changeCatalog(
+            added === undefined
+              ? change
+              : await withAddedDefault(change, added, {
+                  statement,
+                  holderChain: tx.holderChain,
+                  governor: this.harness.governor,
+                  statementTime: 0n,
+                  signal: signal ?? new AbortController().signal,
+                }),
+          ),
+        );
       return { kind: "ddl" };
     }
     if (lowered.kind === "modify") {
