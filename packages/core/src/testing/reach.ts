@@ -12387,6 +12387,31 @@ export const MIXED_LOAD_PRESSURE_REACH = [
   "cursor finished beside the load",
 ] as const;
 
+/** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.ts). */
+export const WRITE_FORM_PRESSURE_REACH = [
+  "finished: update",
+  "finished: update from group by",
+  "finished: update from join",
+  "finished: update returning",
+  "finished: insert select",
+  "finished: upsert of every row",
+  "finished: upsert of half",
+  "finished: delete",
+  "finished: delete using",
+  "finished: delete cascade",
+  "finished: key update cascade",
+  "finished: update trigger",
+  "finished: insert trigger",
+  "finished: delete trigger",
+  "finished: after changes in its transaction",
+  "finished: twice in a transaction",
+  "finished: create table as",
+  "finished on a table larger than the cap",
+  "finished beside a parked cursor",
+  "finished below 32 MB",
+  "refused with 53200",
+] as const;
+
 /** Probes for faster plans under memory pressure (next/testing/optional-probe.test.ts). */
 export const OPTIONAL_PROBE_REACH = [
   "aggregate probe made",
@@ -17483,6 +17508,14 @@ export const SEQUENCE_MEMORY_REACH = [
   "the writer's idle memory was given away",
   "no room for a statement",
   "completes",
+] as const;
+
+/** `write/parked-cursor-turn.test.ts`. */
+export const PARKED_CURSOR_TURN_REACH = [
+  "a writer's turn went on",
+  "a writer's turn refused",
+  "a statement's retry went on",
+  "a statement's retry refused",
 ] as const;
 
 /** What the writer does for a statement that keeps nearly all memory (`statement-own-memory`). */

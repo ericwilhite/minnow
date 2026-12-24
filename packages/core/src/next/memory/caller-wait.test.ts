@@ -16,6 +16,8 @@
 import { afterEach, expect, it } from "vitest";
 import {
   Governor,
+  type Grant,
+  holderChain,
   reserveFor,
   type LentHoldings,
   type PinSet,
@@ -138,6 +140,45 @@ it("does not count a parked work's grants as running work (`quiescentBeside`)", 
   unpark();
   cursor.close();
   own.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("tells queued growth that nothing can serve from growth that runs (`quiescentBeside`)", async () => {
+  const governor = new Governor(CAP);
+  const writer = await governor.admit({ label: "writer", minimumBytes: 4 * MiB, spillable: false });
+  const query = await governor.admit({ label: "query", minimumBytes: 8 * MiB, spillable: false });
+  const stop = new AbortController();
+  const owner = { grants: [writer], retained: () => writer.held };
+  // The writer's growth names no holdings, so the wait is found by its `onLeave`.
+  const leave = () => undefined;
+  const growth = governor
+    .admitGroup({
+      label: "growth",
+      holdsCredit: holderChain(governor, "writer"),
+      grants: [{ label: "part", minimumBytes: USABLE - 8 * MiB, spillable: false }],
+      signal: stop.signal,
+      owner,
+      returns: () => [],
+      onLeave: leave,
+    })
+    .then(
+      () => "served" as const,
+      (error: unknown) => error,
+    );
+  expect(await within(growth)).toBe(PENDING);
+  const statement = (grants: readonly Grant[]) => () => ({ grants, lent: owner });
+  // The query may end: running work, unless the waiting statement keeps it.
+  expect(governor.quiescentBeside(statement([]), leave)).toBe(false);
+  expect(governor.quiescentBeside(statement([query]), leave)).toBe(true);
+  expect(
+    governor.quiescentBeside(statement([query]), () => undefined),
+    "another request",
+  ).toBe(false);
+  stop.abort(new Error("stopped"));
+  await growth;
+  expect(governor.quiescentBeside(statement([query]), leave), "it left the queue").toBe(false);
+  query.close();
+  writer.close();
   expect(governor.usedBytes).toBe(0);
 });
 

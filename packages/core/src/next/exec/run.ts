@@ -2627,6 +2627,14 @@ export class QueryRuntime {
     return grant;
   }
 
+  /**
+   * Counts `grant`, admitted beside the runtime's own, among what this execution holds while it
+   * waits. Left out, it looks like another statement's, which would give it back.
+   */
+  keep(grant: Grant): void {
+    this.#grants.push(grant);
+  }
+
   #meter(grant: Grant, rel?: OperatorIdentity, account = true): void {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.

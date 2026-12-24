@@ -343,6 +343,11 @@ for the semver and stored-format compatibility policy.
   transaction to end could hold back that transaction's own next statement; and rows could no longer
   be written to storage after an index of their table was replaced while they were being written,
   alone or together with other tables' indexes.
+- **Large `UPDATE` and `DELETE` statements under a small memory cap (`@minnowdb/core`).** At 32 MB, one
+  statement that changed most rows of a large table could wait forever, even with nothing else
+  running, and one that fired a row trigger could first run for a minute. Such statements now need
+  less memory and finish: at 32 MB, up to about 50,000 rows of a table with three indexes. A larger
+  one is refused with `53200` within seconds, and the database stays usable.
 - **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
   could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
   It now returns its rows.

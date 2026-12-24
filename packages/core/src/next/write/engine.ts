@@ -243,6 +243,7 @@ import {
   MetadataPressure,
   releaseIdle,
 } from "./budget.js";
+import { QUIET_TICK_MS, QUIET_TICKS, watchQuietWait } from "./quiet-wait.js";
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
@@ -743,11 +744,6 @@ export const REPLAY_ACTIVITY = {
   decoded: null as (() => void) | null,
 };
 
-/** The write path wait backstop's tick (`WritePathImpl.#admitBeside`). */
-const QUIET_TICK_MS = 100;
-/** Ticks in a row a write path wait must find nothing that could free memory before it is refused. */
-const QUIET_TICKS = 3;
-
 export class ReplayMemoryError extends MemoryAdmissionError {
   /**
    * Opens refused by the fallback (`fromEscaped`), counted for tests: replay admits every
@@ -1127,6 +1123,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
     );
+    credits.bindStatementWait({
+      holdings: () => this.#keptWhileWaiting(),
+      still: () => !this.#closed && this.#nothingRunning(),
+    });
     this.#commitBuffers = commitBuffers;
     this.#columns = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);
     this.#body = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);
@@ -4752,7 +4752,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#flushing.size > 0 ||
         this.#stagingRuns.size > 0
       ) {
-        await this.#nativeSteps.wait(version, signal);
+        // Any of these may be a merge's or a flush's, which may wait for what this root holds.
+        await this.#besideOwnWork((ends) => this.#nativeSteps.wait(version, ends), signal);
         continue;
       }
       throw new MemoryAdmissionError("native root and writer", nextBytes + rootBytes, capacity);
@@ -5799,53 +5800,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       stop.abort(signal?.reason);
     };
     signal?.addEventListener("abort", forward, { once: true });
-    let stamp = governor.progressStamp,
-      quiet = 0;
-    const timer = setInterval(() => {
-      const now = governor.progressStamp ?? 0;
-      if (
-        this.#closed ||
-        now !== stamp ||
-        !this.#ownWorkIdle() ||
-        !(governor.quiescentBeside?.(holdings) ?? false)
-      ) {
-        stamp = now;
-        quiet = 0;
-        return;
-      }
-      if (++quiet < QUIET_TICKS) return;
-      clearInterval(timer);
-      const free = this.governorFree();
-      const otherWork = governor.otherWorkHeldBytes?.(holdings()) ?? 0;
-      if (otherWork > 0 && free + otherWork >= bytes) {
-        // Parked cursors or open live queries hold enough non-permanent memory to satisfy this
-        // wait once they finish or close: transient (`overCap: false`), matching agents.mdx.
-        stop.abort(
-          new MemoryAdmissionError(
-            label,
-            bytes,
-            free,
-            "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
-          ),
-        );
-        return;
-      }
-      // Deterministic: nothing running or parked beside this statement can free enough memory to
-      // cover this ask (`otherWork === 0` or `free + otherWork < bytes`).
-      stop.abort(
-        deterministicAdmissionError(
-          label,
-          bytes,
-          free,
-          "needs memory that nothing running beside it will free: plan smaller batches",
-        ),
-      );
-    }, QUIET_TICK_MS);
-    (timer as { unref?: () => void }).unref?.();
+    const admitted = governor.admitGroup({ ...options, signal: stop.signal });
+    const unwatch = watchQuietWait({
+      governor,
+      label,
+      bytes,
+      holdings,
+      still: () => !this.#closed && this.#nothingRunning(),
+      refuse: (error) => {
+        stop.abort(error);
+      },
+    });
     try {
-      return (await governor.admitGroup({ ...options, signal: stop.signal }))[0];
+      return (await admitted)[0];
     } finally {
-      clearInterval(timer);
+      unwatch();
       signal?.removeEventListener("abort", forward);
     }
   }
@@ -6093,7 +6062,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // write path when this command cancels; no command buffer/undo is abandoned.
           await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
         } else await this.#appender.flush();
-        await this.#awaitFlushes(signal);
+        await this.#awaitOwnWork(this.#flushes, signal);
       } finally {
         observe?.(need(step), null);
       }
@@ -6111,23 +6080,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
   }
 
+  /** What stays held while a statement waits: all the open one keeps, or the writer's alone. */
+  #keptWhileWaiting(): WaitingHoldings {
+    return this.#holder?.keptWhileWaiting() ?? { grants: [], lent: this.writerHoldings() };
+  }
+
+  /** `#besideOwnWork` for `work` of the writer's own: its flushes, its merges, a spill. */
+  async #awaitOwnWork(work: Promise<unknown>, signal: AbortSignal | undefined): Promise<void> {
+    const settled = work.then(() => undefined);
+    await this.#besideOwnWork((ends) => waitCommandMaintenance(settled, ends), signal);
+  }
+
   /**
-   * Waits for the running flushes on behalf of the statement holding the writer turn. A flush may
-   * have to grow its metadata, and the statement keeps its query's memory through this wait: when
-   * the governor says that growth can never be served beside it (`ownerWorkBlocked`), for
-   * `QUIET_TICKS` ticks without progress, the statement is refused (53200) rather than left
-   * waiting for a flush that waits for it. The flush stays queued and runs once the statement
-   * unwinds. The ticks let a flush that is only writing end first: another growth of the owner's
-   * (a merge's) may be the one that is blocked.
+   * A statement's `wait` for the writer's own work. That work may have to grow its memory: when
+   * the governor says the growth can never be served beside what the statement keeps, or beside a
+   * parked cursor (`ownerWorkBlocked`), for `QUIET_TICKS` ticks without progress, the statement is
+   * refused (53200) rather than left waiting for work that waits for it. The work stays queued and
+   * runs once the statement unwinds or the cursor ends. The ticks let work that is only writing
+   * end first: another growth of the owner's may be the one that is blocked. `applies`: whether
+   * the wait is for the writer's own work now.
    */
-  async #awaitFlushes(signal: AbortSignal | undefined): Promise<void> {
-    const holdings = this.#holder?.memoryWait()?.holdings;
+  async #besideOwnWork(
+    wait: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal | undefined,
+    applies: () => boolean = () => true,
+  ): Promise<void> {
     const governor = this.#credits.governor;
-    if (holdings === undefined || governor.ownerWorkBlocked === undefined) {
-      if (signal === undefined) await this.#flushes;
-      else await waitCommandMaintenance(this.#flushes, signal);
-      return;
-    }
     const refused = ownedController();
     const linked = linkSignals(signal === undefined ? [refused.signal] : [signal, refused.signal]);
     let stamp = governor.progressStamp,
@@ -6137,8 +6115,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       stamp = governor.progressStamp;
       try {
         const error =
-          stamp === last
-            ? governor.ownerWorkBlocked?.(this.#credits.holderChain, holdings())
+          stamp === last && applies()
+            ? governor.ownerWorkBlocked?.(this.#credits.holderChain, this.#keptWhileWaiting())
             : null;
         if (error == null) quiet = 0;
         else if (++quiet >= QUIET_TICKS) refused.abort(error);
@@ -6148,7 +6126,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }, QUIET_TICK_MS);
     (timer as { unref?: () => void }).unref?.();
     try {
-      await waitCommandMaintenance(this.#flushes, linked.signal);
+      await wait(linked.signal);
     } finally {
       clearInterval(timer);
       linked.release();
@@ -6296,7 +6274,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const gate =
       options.holdsCredit === true ? null : this.shared.governor.turnstile?.(options.signal);
     if (gate !== null && gate !== undefined) await gate;
-    await this.#takeSlot("writer", options.signal);
+    // Beside a recycle or a compaction that holds the slot: that is the writer's own work too.
+    if (this.#slotBusy || this.#queue.length > 0)
+      await this.#besideOwnWork(
+        (ends) => this.#takeSlot("writer", ends),
+        options.signal,
+        () => this.#maintenanceHolds,
+      );
+    else await this.#takeSlot("writer", options.signal);
     try {
       this.#checkNotClosing();
       this.#check();
@@ -6321,13 +6306,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         const before = this.#flushProgress();
         this.#scheduleFlush();
-        await this.#flushes;
+        await this.#awaitOwnWork(this.#flushes, options.signal);
         await yieldTask();
         this.#checkNotClosing();
         this.#check();
         if (this.#flushProgress() === before) break;
       }
-      if (this.#memtableBytes() > this.#memtableCap) await this.#relieve(0);
+      if (this.#memtableBytes() > this.#memtableCap)
+        await this.#relieve(0, undefined, options.signal);
       // Level-0 runs past their stall bound make writers wait for merges (merges never wait on
       // writers, so this cannot deadlock).
       // The wait is on a real signal (the merge chain) with a task yield per round, and ends
@@ -6335,7 +6321,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       while (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns) {
         if (this.#nextMerge() === null) break;
         this.#scheduleMerge();
-        await this.#merges;
+        await this.#awaitOwnWork(this.#merges, options.signal);
         await yieldTask();
         this.#checkNotClosing();
         this.#check();
@@ -6588,6 +6574,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (this.#writerHoldings ??= this.#makeWriterHoldings());
   }
 
+  maintenanceRunning(): boolean {
+    return (
+      this.#flushing.size > 0 ||
+      this.#flushScheduled ||
+      this.#merging ||
+      this.#mergeScheduled ||
+      this.#spilling
+    );
+  }
+
   hasReclaimableIdleState(): boolean {
     if (this.#closed || this.failure !== null) return false;
     if (
@@ -6626,32 +6622,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (this.#holder === null ||
         (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean));
     if (!canReclaim()) return false;
-    const awaitWork = async (work: Promise<unknown>): Promise<void> => {
-      if (signal === undefined) {
-        await work;
-        return;
-      }
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => {
-          reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)));
-        };
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-        void work.then(
-          () => {
-            signal.removeEventListener("abort", onAbort);
-            resolve();
-          },
-          (err: unknown) => {
-            signal.removeEventListener("abort", onAbort);
-            reject(err instanceof Error ? err : new Error(String(err)));
-          },
-        );
-      });
-    };
+    const awaitWork = (work: Promise<unknown>) => this.#awaitOwnWork(work, signal);
     let reclaimed = false;
     if (this.#arenaPool.bytes > 0) {
       this.#arenaPool.clear();
@@ -6923,6 +6894,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#spilling &&
       this.#idleRun === null &&
       this.#runReadersPending === 0
+    );
+  }
+
+  /**
+   * `#ownWorkIdle`, or all of its own work that has begun waits in the governor for growth: such
+   * work frees nothing until it is served, and may wait for what the statement holds.
+   */
+  #nothingRunning(): boolean {
+    return (
+      this.#ownWorkIdle() ||
+      (!this.#recovering &&
+        !this.#appender.hasPendingWork &&
+        !this.#spilling &&
+        this.#idleRun === null &&
+        this.#runReadersPending === 0 &&
+        this.#flushesWriting + (this.#merging ? 1 : 0) <= this.#credits.queuedBackground)
     );
   }
 
@@ -10488,13 +10475,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#check();
         runs.set(indexId, run);
       }
-      const next = memtable.newDelta();
-      owned.deltas.push(next);
       const entries = new Int32Array(old.entryCount).fill(-1);
       const arena = old.keyArena();
+      const taken = (at: number) =>
+        !old.isTombstone(at) && old.rowId(at) >= first && old.rowId(at) < end;
+      // Each entry left is counted a key of its own: almost every one is an old row's tombstone.
+      let left = 0;
+      let keyBytes = 0;
       for (let at = 0; at < old.entryCount; at++) {
+        if (taken(at)) continue;
+        left++;
+        keyBytes += old.keyEnd(old.keyOf(at)) - old.keyStart(old.keyOf(at));
+      }
+      const next = memtable.newDelta({ keys: left, keyBytes, entries: left });
+      owned.deltas.push(next);
+      for (let at = 0; at < old.entryCount; at++) {
+        if (taken(at)) continue;
         const rowId = old.rowId(at);
-        if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
         const slot = old.keyOf(at);
         entries[at] = next.add(
           arena,

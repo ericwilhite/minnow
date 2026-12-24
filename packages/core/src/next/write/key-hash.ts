@@ -113,7 +113,17 @@ export const KEY_DELTA_OBJECT_BYTES = 12 * ARRAY_HEADER_BYTES + 4 * OBJECT_OVERH
 const INITIAL_BYTES = 64 * 4 + 5 * 16 * 4 + 256 + 16 * 25;
 /** What a new key delta charges before its first key (`KeyDelta` constructor). */
 export const KEY_DELTA_INITIAL_BYTES = INITIAL_BYTES;
+/** The keys, their bytes and the entries a delta will hold, when they are known before it is made. */
+export interface KeyDeltaSize {
+  readonly keys: number;
+  readonly keyBytes: number;
+  readonly entries: number;
+}
+/** A fresh delta's, when nothing says what it will hold. */
+const INITIAL_SIZE: KeyDeltaSize = { keys: 16, keyBytes: 256, entries: 16 };
 const ENTRY_BYTES = 25;
+/** A key slot's bytes: its two hashes, its bounds and its head. */
+const KEY_BYTES = 5 * 4;
 const NO_ENTRIES = new Int32Array(0);
 /** The entries `KeyDelta.addBatch` places in order at once: a power of two. */
 const BATCH_ENTRIES = 2048;
@@ -215,22 +225,32 @@ export class KeyDelta implements OrderHost {
     charge: Charge = UNCHARGED,
     /** Its objects' bytes charged beside its arrays (`KEY_DELTA_OBJECT_BYTES`, or 0). */
     objects = 0,
+    /** Its arrays hold exactly this without growing: growth doubles, so a delta that is only kept
+     * (staging's residual) would hold up to twice its entries. */
+    size: KeyDeltaSize = INITIAL_SIZE,
   ) {
     this._charge = charge;
-    this.#reserve(INITIAL_BYTES + objects);
+    const keys = Math.max(1, size.keys);
+    const entries = Math.max(1, size.entries);
+    const arena = Math.max(1, size.keyBytes);
+    // A slot per key at most half used (`#insertKey`), and a power of two (`_mask`).
+    let slots = 64;
+    while (slots < 2 * keys) slots *= 2;
+    this.#reserve(slots * 4 + keys * KEY_BYTES + arena + entries * ENTRY_BYTES + objects);
     try {
-      this._slots = new Int32Array(64);
-      this._hashes = new Int32Array(16);
-      this._bloomHashes = new Int32Array(16);
-      this._keyStart = new Int32Array(16);
-      this._keyEnd = new Int32Array(16);
-      this._head = new Int32Array(16);
-      this._arena = new Uint8Array(256);
-      this._rowIds = new Float64Array(16);
-      this._seqs = new Float64Array(16);
-      this._tombstones = new Uint8Array(16);
-      this._next = new Int32Array(16);
-      this._keyOf = new Int32Array(16);
+      this._mask = slots - 1;
+      this._slots = new Int32Array(slots);
+      this._hashes = new Int32Array(keys);
+      this._bloomHashes = new Int32Array(keys);
+      this._keyStart = new Int32Array(keys);
+      this._keyEnd = new Int32Array(keys);
+      this._head = new Int32Array(keys);
+      this._arena = new Uint8Array(arena);
+      this._rowIds = new Float64Array(entries);
+      this._seqs = new Float64Array(entries);
+      this._tombstones = new Uint8Array(entries);
+      this._next = new Int32Array(entries);
+      this._keyOf = new Int32Array(entries);
     } catch (error) {
       this.#releaseRetained();
       throw error;
@@ -261,7 +281,7 @@ export class KeyDelta implements OrderHost {
   }
 
   private _slots: Int32Array;
-  private _mask = 63;
+  private _mask: number;
   private _hashes: Int32Array;
   private _bloomHashes: Int32Array;
   private readonly _computed = { first: 0, second: 0 };

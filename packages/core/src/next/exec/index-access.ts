@@ -1841,7 +1841,7 @@ export async function runIndexAccess(
         runtime.request.spill,
         runtime.request.queryId,
         runtime.signal,
-        targetSetRoom(runtime.governor, runtime.request.queryId),
+        targetSetRoom(runtime),
       )
     : null;
   if (seen) runtime.dispose(() => seen.close());

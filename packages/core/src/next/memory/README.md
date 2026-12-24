@@ -900,6 +900,17 @@ job the safety order never serves when it would fit without the outside bytes (p
 pinned cache bytes): transient, like a member. Only the owner's background work (a flush, a merge,
 recovery) leaves `statementWaits` unset, and waits for those events.
 
+**The backstop.** The safety order is only as exact as every holder's figure: a byte kept for good
+that a figure leaves out counts as finite, and the statement waits for it while it holds the writer
+turn. So every wait of a statement on the write path is also watched (`write/quiet-wait.ts`): its row
+reads (`#admitBeside`) and all growth it awaits (`WriteCredits.#growTo`). It is refused (53200) after
+three quiet 100 ms ticks: the governor made no progress, `quiescentBeside` finds no other holder
+that runs, and the writer runs nothing (`#nothingRunning`: idle, or all it has begun waits in the
+governor too). `quiescentBeside` leaves out what the statement keeps, so all of it must be named
+(`StatementImpl.keptWhileWaiting`): its query's grants (`QueryRuntime.keep` for one made beside the
+plan) and its native root's (`rootGrants`). One left out looks like running work, and the wait is
+never refused.
+
 Three waits of a statement never ask the governor themselves, and could still end up waiting for
 the statement's own memory:
 
@@ -913,7 +924,7 @@ the statement's own memory:
 - **A flush.** A write step under backpressure waits for the running flushes, whose growth is the
   owner's and is never refused. The step asks `ownerWorkBlocked(chain, holdings)`: when the safety
   order can never serve that growth beside what the statement keeps, the statement is refused
-  (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#awaitFlushes`).
+  (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#besideOwnWork`).
 
 `write/statement-own-memory.test.ts` holds these for each step beside each state of the writer;
 `testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.

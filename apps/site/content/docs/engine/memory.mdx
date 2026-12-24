@@ -57,6 +57,8 @@ Some statements need more room than that:
 - An `UPDATE` that changes one value near the 64 MiB limit (`SET body = upper(body)` on a 64 MiB value): it needs the old and the new value at once.
 - An `UPDATE` that changes a small column of many rows that hold large values, more than about 105 MiB of rows in one statement. At the default cap, `UPDATE t SET n = n + 1` over 21 rows that each hold a 5 MiB value fits and over 22 such rows is refused, while `UPDATE t SET body = upper(body)` over 60 such rows fits.
 
+An `INSERT` can be larger than the cap: Minnow writes the new rows to storage while the statement runs. An `UPDATE` or `DELETE` keeps a small entry for each changed row and each index until its transaction ends, about 75 to 100 bytes, and so do the rows a cascade changes. On a table with three indexes, one statement can change about 50,000 rows at a 32 MiB cap, and a second change of the same rows in one transaction counts again. A row trigger's own inserts do not count.
+
 When a statement cannot fit, Minnow refuses it with `MemoryAdmissionError` (SQLSTATE `53200`) before it changes anything, and the database stays usable. When it cannot fit even on an otherwise idle database, `err.overCap` is `true` and retrying the same statement fails the same way. Write in smaller batches (for example, `UPDATE` a range of keys at a time) or raise `memoryLimitBytes`.
 
 Open live queries keep memory too: each one's SQL, parameters and bookkeeping stay until it is closed. When a statement fails only because of that memory, `err.overCap` is `false` and `classifyError()` reports it as `retryable`: close the live queries you no longer use, and the same statement can run.

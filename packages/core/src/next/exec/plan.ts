@@ -2298,7 +2298,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     runtime.request.spill,
                     runtime.request.queryId,
                     { pool, grant },
-                    targetSetRoom(runtime.governor, runtime.request.queryId),
+                    targetSetRoom(runtime),
                   );
                   writer =
                     rel.kind === "upsert"

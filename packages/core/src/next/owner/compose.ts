@@ -13,7 +13,12 @@ import {
   rowHooksRefusal,
 } from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
-import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "./trigger-batches.js";
+import {
+  TriggerBatches,
+  type TriggerBatchOptions,
+  triggerBatchTuning,
+  triggerBatchWork,
+} from "./trigger-batches.js";
 import { StatementImpl } from "../write/transaction.js";
 import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
@@ -2222,7 +2227,8 @@ class ComposedSession implements EngineSession {
    * The statement on the ordinary write path, with its row triggers run for many rows at a time
    * (trigger-batches.ts). Null where that is not proven the same, or where anything went wrong: it
    * left nothing behind, and `#executeNativeOnTx` runs the statement row by row, which is what
-   * decides its result, its error or its refusal.
+   * decides its result, its error or its refusal. Only a large statement the memory cap refused is
+   * refused at once (`TriggerBatches.refusalStands`).
    */
   async #executeTriggerBatches(
     lowered: LoweredModify,
@@ -2235,7 +2241,7 @@ class ComposedSession implements EngineSession {
   ) {
     const { root } = lowered.plan;
     if (root.op !== "modify") return null;
-    const triggers = TriggerBatches.start({
+    const options: TriggerBatchOptions = {
       plan,
       governor: this.#engine.options.governor,
       label: `triggers#${String(this.#engine.nextQueryId())}`,
@@ -2243,7 +2249,18 @@ class ComposedSession implements EngineSession {
       sequences: guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
       sequenceSession: this.sequences,
       signal: context.signal,
-    });
+      memoryComing: () => {
+        const { writePath, options } = this.#engine;
+        return (
+          writePath.maintenanceRunning?.() === true ||
+          options.governor.otherWorkHeldBytes?.({
+            grants: [],
+            lent: writePath.writerHoldings(),
+          }) === 0
+        );
+      },
+    };
+    const triggers = TriggerBatches.start(options);
     if (triggers === null) return null;
     const rowRules = new StatementRules(
       tx.catalog,
@@ -2284,6 +2301,7 @@ class ComposedSession implements EngineSession {
       statement.rollback();
       await execution?.settled?.().catch(() => undefined);
       context.signal.throwIfAborted();
+      if (error instanceof MemoryAdmissionError && triggers.refusalStands) throw error;
       triggerBatchWork.fallbacks++;
       return null;
     } finally {

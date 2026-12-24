@@ -13,6 +13,7 @@ import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
 import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
+import { watchQuietWait } from "./quiet-wait.js";
 import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
@@ -367,6 +368,20 @@ export class WriteCredits {
     this.#runningWork = running;
   }
   #runningWork: () => number = () => 0;
+  /**
+   * What a statement's wait for growth keeps, and whether the owner runs no work of its own that
+   * could free or move credit beside it (quiet-wait.ts): the engine reports both.
+   */
+  bindStatementWait(wait: { holdings(): WaitingHoldings; still(): boolean }): void {
+    this.#statementWait = wait;
+  }
+  #statementWait: { holdings(): WaitingHoldings; still(): boolean } | null = null;
+  /** The background work (no statement awaits it) whose growth waits in the governor now. */
+  get queuedBackground(): number {
+    let waiting = 0;
+    for (const item of this.#queuedWork) if (!item.statement) waiting += 1;
+    return waiting;
+  }
   /** The owner's work whose growth waits in the governor now (one record each). */
   get queuedOwnWork(): number {
     return this.#queuedWork.size;
@@ -402,7 +417,11 @@ export class WriteCredits {
   /** The owner's work queued as holder growth (`queuedGrowth`): ordinary growth may not use the
    * progress reserve (`includesProgress`); progress growth may. Each item leaves in the drain
    * step in which its request leaves the governor's queue (`onLeave`), never a microtask later. */
-  readonly #queuedWork = new Set<{ readonly ask: number; readonly progress: boolean }>();
+  readonly #queuedWork = new Set<{
+    readonly ask: number;
+    readonly progress: boolean;
+    readonly statement: boolean;
+  }>();
 
   get hasMergeStep(): boolean {
     return this.#mergeFloor !== 0 || this.#mergeActive !== null;
@@ -1005,13 +1024,17 @@ export class WriteCredits {
       // deficit: retained inputs, protected floors and the active merge are not free for
       // this step. Above capacity the wait could never be served; refuse it (53200).
       // Loan-backed bytes come from the shared reserve, as in the governor's own room check.
+      // A merge a statement's growth waits beside is another matter: it runs without the statement
+      // and returns its window, and one that cannot run is told by the wait's watch.
+      const awaited = statementWaits || funding === "commit" || holdings !== undefined;
+      const beside = awaited && this.#statementWait !== null && this.workRunning;
       const complete =
         desired.reduce((sum, bytes) => sum + bytes, 0) +
-        (this.#mergeActive?.held ?? 0) +
+        (beside ? 0 : (this.#mergeActive?.held ?? 0)) +
         this.#ownerHoldings();
       const loaned =
         accounts.reduce((sum, account) => sum + account.loaned, 0) +
-        (this.#mergeActive?.loaned ?? 0);
+        (beside ? 0 : (this.#mergeActive?.loaned ?? 0));
       const ordinary = this.governor.capBytes - this.governor.reserveBytes;
       WriteCredits.observeComplete?.(
         includesProgress
@@ -1048,7 +1071,7 @@ export class WriteCredits {
       // instead: the governor bounds it by them, and it is not growth queued ahead of it.
       const queued =
         holdings === undefined ? parts.reduce((sum, part) => sum + part.minimumBytes, 0) : 0;
-      const item = { ask: queued, progress: includesProgress };
+      const item = { ask: queued, progress: includesProgress, statement: awaited };
       // Withdrawn once the owner's own idle credit funds it (`#ownCreditFreed`): credit freed on
       // its commit or merge account while it waits stayed idle there, and it waited beside it
       // for memory only another holder's release gave (OWN_CREDIT_HOLD_AND_WAIT). It leaves the
@@ -1071,8 +1094,12 @@ export class WriteCredits {
         own.left = true;
         if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
       };
+      // Never left waiting for memory only this statement could free (quiet-wait.ts).
+      const watched = awaited ? this.#statementWait : null;
+      const refused = watched === null ? null : ownedController();
       let credits: readonly Grant[];
       let linked: ReturnType<typeof linkSignals> | null = null;
+      let unwatch: (() => void) | null = null;
       // Listed inside the `try` whose `finally` unlists it: a throw before the wait (a listener,
       // the signals' join) leaves nothing listed and the grants' own `free` installed (#131 gate
       // P3-3).
@@ -1087,8 +1114,9 @@ export class WriteCredits {
         linked = linkSignals([
           signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
           own.withdraw.signal,
+          ...(refused === null ? [] : [refused.signal]),
         ]);
-        credits = await this.governor.admitGroup({
+        const admitted = this.governor.admitGroup({
           label: `complete grow ${grant.label}`,
           ...(includesProgress ? { includesProgress: true } : {}),
           // The writer holds its floors (and, inside a native step, the root its retained base)
@@ -1129,12 +1157,26 @@ export class WriteCredits {
             : {}),
           onLeave: leave,
         });
+        if (refused !== null && watched !== null && !own.left)
+          unwatch = watchQuietWait({
+            governor: this.governor,
+            label: `complete grow ${grant.label}`,
+            bytes: own.ask,
+            holdings: () => watched.holdings(),
+            request: leave,
+            still: () => watched.still(),
+            refuse: (error) => {
+              refused.abort(error);
+            },
+          });
+        credits = await admitted;
       } catch (error) {
         // Withdrawn for its own idle credit: the passes above now move it.
         if (own.withdraw.signal.aborted && error === own.withdraw.signal.reason) continue;
         throw error;
       } finally {
         leave();
+        unwatch?.();
         linked?.release();
       }
       try {

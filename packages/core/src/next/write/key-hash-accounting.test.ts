@@ -123,6 +123,47 @@ it("charges a delta's objects beside its arrays when asked (replay's staged memt
   other.releaseCharge();
   expect(paid.bytes).toBe(0);
 });
+it.each([0, 1, 5, 16, 17, 1_000])("holds the %i entries it was sized for exactly", (entries) => {
+  // Two entries a key: what staging leaves is mostly tombstones, a key each, but not always.
+  const keys = Math.ceil(entries / 2);
+  const bytes = Uint8Array.from({ length: 8 * keys }, (_, k) => (k * 7) & 255);
+  for (let k = 0; k < keys; k++) new DataView(bytes.buffer).setUint32(8 * k, k);
+  const paid = ledger();
+  const plain = new KeyDelta();
+  const sized = new KeyDelta(paid.charge, 0, { keys, keyBytes: bytes.length, entries });
+  const held = paid.bytes;
+  // Its order grows with its keys however it was sized: one with room to spare shows how much.
+  const ordered = ledger();
+  const roomy = new KeyDelta(ordered.charge, 0, {
+    keys: 4 * keys + 4,
+    keyBytes: 4 * bytes.length + 8,
+    entries: 4 * entries + 4,
+  });
+  const start = ordered.bytes;
+  const add = (delta: KeyDelta, entry: number, key: number) =>
+    delta.add(bytes, 8 * key, 8 * key + 8, entry, entry + 1, entry % 3 === 0);
+  for (let entry = 0; entry < entries; entry++) {
+    add(sized, entry, entry % keys);
+    add(plain, entry, entry % keys);
+    add(roomy, entry, entry % keys);
+  }
+  expect([paid.bytes - held, paid.peak - held], "no array grew").toEqual([
+    ordered.bytes - start,
+    ordered.peak - start,
+  ]);
+  const list = (delta: KeyDelta) =>
+    Array.from({ length: delta.entryCount }, (_, at) => [
+      delta.rowId(at),
+      delta.isTombstone(at),
+      delta.keyOf(at),
+    ]);
+  expect(list(sized)).toEqual(list(plain));
+  // Full, it grows like any other.
+  sized.add(bytes, 0, 0, entries, entries + 1, false);
+  expect(sized.entryCount).toBe(entries + 1);
+  sized.releaseCharge();
+  expect(paid.bytes).toBe(0);
+});
 it.each([1, 6, 11, 12])("refunds a constructor failure at initial array %i", async (at) => {
   reach.beginHistory();
   const paid = ledger(),

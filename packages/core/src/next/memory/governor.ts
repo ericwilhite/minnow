@@ -370,9 +370,10 @@ export interface MemoryGovernor {
   ): () => void;
   /**
    * Whether nothing this governor knows of could still free memory for the request queued with
-   * `holdings` (that very callback) beside what it keeps: no queued maintenance or loan, no
-   * reclaim of its own still pending, no open grant outside what it keeps (its own and its lent
-   * owner's) and the registered lifetime grants holds credit, and no cache has evictable bytes.
+   * `holdings` (that very callback), or with `request` as its `onLeave`, beside what it keeps: no
+   * queued loan, no reclaim of its own or of the growth ahead of it still pending, no open grant
+   * outside what it keeps (its own and its lent owner's), what other waiting requests keep and
+   * the registered lifetime grants holds credit, and no cache has evictable bytes.
    * Other waiting requests (read steps, admissions, other statements) do not count: they free
    * nothing while they wait, and what they hold is a grant. Read only. What stays outside then is
    * held by nothing running here (a cache an external client keeps, a snapshot an idle
@@ -380,7 +381,7 @@ export interface MemoryGovernor {
    * to do about it (a statement holding the writer turn: `WritePathImpl`'s no-progress backstop).
    * Optional for wrapping governors.
    */
-  quiescentBeside?(holdings: () => WaitingHoldings): boolean;
+  quiescentBeside?(holdings: () => WaitingHoldings, request?: () => void): boolean;
   /**
    * Registers work parked on an outside caller: a streaming result whose window of frames is full
    * (or whose last frames are posted) waits for its client to take them, and nothing running here
@@ -2598,9 +2599,10 @@ export class Governor implements MemoryGovernor {
   /**
    * `MemoryGovernor.quiescentBeside`. Structural only: it never says how long things stay so.
    * Running work (another statement, a flush, a merge, an export) holds a grant while it runs: that
-   * makes this false, as does queued maintenance (holder growth, which runs and returns credit once
-   * served) and a queued loan. A grant of another owner that keeps only idle credit counts as
-   * running too (a query between batches keeps its minimum): never refused beside it.
+   * makes this false, as does a queued loan. A grant of another owner that keeps only idle credit
+   * counts as running too (a query between batches keeps its minimum): never refused beside it.
+   * Queued maintenance (holder growth) is not running once its reclaim was asked: it is served
+   * before the statements, and waits because nothing it can take is left.
    *
    * Another waiting request does not: a queued read step, a sizing admission or another
    * statement's wait frees nothing while it waits, and what it holds already is a grant this
@@ -2608,12 +2610,16 @@ export class Governor implements MemoryGovernor {
    * beside a live query, turned this false, and both waited forever). Refusing the wait is what
    * lets such a request be served.
    */
-  quiescentBeside(holdings: () => WaitingHoldings): boolean {
-    if (this.#loans.length > 0 || this.#holders.length > 0) return false;
+  quiescentBeside(holdings: () => WaitingHoldings, named?: () => void): boolean {
+    if (this.#loans.length > 0) return false;
+    // Growth is served in order: the head's reclaim was asked, and none is pending.
+    const ahead = this.#holders[0];
+    if (ahead !== undefined && (ahead.pending.size > 0 || !ahead.reclaimTried)) return false;
     let own: Request | null = null;
-    for (const queue of [this.#session, this.#admissions])
+    for (const queue of [this.#holders, this.#session, this.#admissions])
       for (const request of queue) {
-        if (request.holdings !== holdings) continue;
+        if (named === undefined ? request.holdings !== holdings : request.onLeave !== named)
+          continue;
         if (own !== null) return false;
         own = request;
       }
@@ -2621,7 +2627,11 @@ export class Governor implements MemoryGovernor {
     // tier, which it never does while a read step waits ahead of it (`#drain` serves the reads
     // first). Such a read waits for memory nothing here frees (the grants below), and the wait
     // behind it for the read: only refusing the wait unties them.
-    if (own === null || own.pending.size > 0 || (!own.reclaimTried && this.#reads.length === 0))
+    if (
+      own === null ||
+      own.pending.size > 0 ||
+      (!own.reclaimTried && this.#reads.length === 0 && ahead === undefined)
+    )
       return false;
     let kept: WaitingHoldings;
     let lent: readonly Grant[];
@@ -2632,6 +2642,13 @@ export class Governor implements MemoryGovernor {
       return false;
     }
     const keeps = new Set<Grant>([...kept.grants, ...lent]);
+    // Another statement waiting too gives nothing back while it waits.
+    for (const queue of [this.#holders, this.#session, this.#admissions])
+      for (const request of queue) {
+        if (request === own || request.holdings === null || request.pending.size > 0) continue;
+        const theirs = this.#holdingsOf(request, false);
+        for (const grant of theirs?.grants ?? []) keeps.add(grant);
+      }
     // Work parked on an outside caller (a cursor whose client has not taken its frames) is not
     // running: nothing here makes it go on (Astra High P1: an UPDATE inside a same-client cursor
     // loop waited beside the cursor's grants until the abandoned-stream sweep, 45 s).

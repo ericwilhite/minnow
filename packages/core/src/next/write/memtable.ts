@@ -43,7 +43,7 @@ import type { GroupRef, GroupRoot, RunRef } from "../format/manifest.js";
 import type { Vector } from "../vector/vector.js";
 import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
 import { layoutOf } from "../types.js";
-import { KeyDelta } from "./key-hash.js";
+import { KeyDelta, type KeyDeltaSize } from "./key-hash.js";
 import { charged, UNCHARGED, type Charge } from "./bytes.js";
 import { MarkTable } from "./mark-table.js";
 import { need } from "./bytes.js";
@@ -539,8 +539,8 @@ export class Memtable {
   }
 
   /** A key delta charged to this memtable (staging's residual deltas). */
-  newDelta(): KeyDelta {
-    return new KeyDelta(this.#counter, this.deltaObjects);
+  newDelta(size?: KeyDeltaSize): KeyDelta {
+    return new KeyDelta(this.#counter, this.deltaObjects, size);
   }
 
   get capacity(): number {

@@ -131,6 +131,10 @@ export class NativeRootCredits {
       }
     }
   }
+  /** Every account of the root. */
+  get grants(): readonly Grant[] {
+    return ROLES.map((role) => this.#grants[role]);
+  }
   get metadata(): Grant {
     return this.#grants.metadata;
   }

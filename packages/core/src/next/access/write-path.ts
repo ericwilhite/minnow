@@ -246,6 +246,8 @@ export interface WritePath {
   /** True when the write path holds idle forecasts or committed unflushed memtables that can be
    * reclaimed once the writer slot is free. */
   hasReclaimableIdleState?(): boolean;
+  /** True while a flush or a merge runs: it returns the memory it holds without anyone's help. */
+  maintenanceRunning?(): boolean;
   /** Retires idle forecasts and flushes committed memtables while the writer slot is free (or held
    * by a clean transaction with zero uncommitted writes) so a rolled-back statement can retry once
    * on a clean cap. */

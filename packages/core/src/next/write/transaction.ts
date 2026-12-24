@@ -471,6 +471,11 @@ export class TransactionImpl implements WriteTransaction {
     if (this.state !== "open") throw new TransactionStateError(`The transaction is ${this.state}`);
   }
 
+  /** What the open statement keeps (`StatementImpl.keptWhileWaiting`); undefined with none. */
+  keptWhileWaiting(): StatementHoldings | undefined {
+    return this.#open?.keptWhileWaiting();
+  }
+
   /** How a wait of the open statement goes (`StatementImpl.memoryWait`); undefined with none. */
   memoryWait(): RowsWait | undefined {
     return this.#open?.memoryWait();
@@ -1042,6 +1047,10 @@ export class StatementImpl implements Statement {
   #signal: AbortSignal | undefined;
   waitHoldings: (() => StatementHoldings) | null = null;
   waitSignal: AbortSignal | null = null;
+  /** Rows it inserted and deleted (an update does both), its triggers' and actions' too. */
+  changedRows = 0;
+  /** The accounts of the native root that runs this statement (owner/native-command.ts). */
+  rootGrants: (() => ReadonlyArray<import("../memory/governor.js").Grant>) | null = null;
   readonly #start: number;
   #state: "open" | "failed" | "ended" = "open";
   #writers: Map<string, TableWriterImpl> | null = null;
@@ -1144,6 +1153,15 @@ export class StatementImpl implements Statement {
     // pair (next/signals.ts `sharedSignal`; it cached only the last pair, so alternating
     // executors composed again on every switch).
     return only !== undefined && second !== undefined ? sharedSignal([only, second]) : only;
+  }
+
+  /** Everything it keeps while the writer waits for growth on its behalf (`waitingHoldings`), its
+   * native root's accounts included: none of it is running work (write/quiet-wait.ts). */
+  keptWhileWaiting(): StatementHoldings {
+    const holdings = this.waitingHoldings();
+    return this.rootGrants === null
+      ? holdings
+      : { ...holdings, grants: [...holdings.grants, ...this.rootGrants()] };
   }
 
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
@@ -2522,9 +2540,12 @@ export class TableWriterImpl implements TableWriter {
           const delta = live.deltas.get(index.id);
           // At most an old tombstone plus a new put; cover every delta backing-array resize
           // and ordered-node split, including the old/new overlap, before the primary call.
-          growth +=
-            2 * (delta?.bytes ?? 0) +
-            (delta?.appendKeyBytes(2 * indexMaximumKeyBytes(index, this.def)) ?? 0);
+          if (delta !== undefined)
+            growth += stepCharges.tombstoneBytes(
+              delta,
+              2,
+              2 * indexMaximumKeyBytes(index, this.def),
+            );
         }
         return growth;
       },
@@ -3088,6 +3109,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
+    this.statement.changedRows += plan.count;
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
     const next = (): MaybePromise<void> => {
@@ -4435,6 +4457,7 @@ export class TableWriterImpl implements TableWriter {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
     const ids = from === 0 && count === rowIds.length ? rowIds : rowIds.slice(from, from + count);
+    this.statement.changedRows += count;
     // A version deleted later in the statement (an update's old row) needs no foreign-key check.
     if (this.statement.childChecks.length > 0) {
       let deleted = this.statement.deleted.get(this.tableId);
