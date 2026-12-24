@@ -15,6 +15,7 @@ import {
   LATERAL_RANGE_REACH,
   LATERAL_REWRITE_FALLBACK_REACH,
   LATERAL_UNQUALIFIED_REACH,
+  LATERAL_VOLATILE_WHERE_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { withLateralRewriteMode } from "../../engine/optimizer.js";
@@ -1868,3 +1869,90 @@ it("resolves correlated column spellings through VALUES, UNION, and wildcard wra
     await pg.exec("DROP TABLE IF EXISTS s1_t");
   }
 }, 60_000);
+
+it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
+  "evaluates volatile WHERE once per FROM row across equality and range LATERAL chains and INSERT SELECT (B-2, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral volatile where", LATERAL_VOLATILE_WHERE_REACH);
+    core = await new StorageCore().open();
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const setupSql = [
+      "CREATE TABLE b2_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO b2_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      "CREATE TABLE b2_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO b2_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      "CREATE TABLE b2_dst(n BIGINT)",
+      "CREATE SEQUENCE b2_s1",
+    ];
+    try {
+      await pg.exec("DROP TABLE IF EXISTS b2_dst, b2_e, b2_p; DROP SEQUENCE IF EXISTS b2_s1;");
+      for (const stmt of setupSql) {
+        await pg.exec(stmt);
+        await db.execute(stmt);
+      }
+
+      const shapeArb = fc.record({
+        chain: fc.constantFrom<"eq" | "range">("eq", "range"),
+        secondAgg: fc.constantFrom<"max" | "count">("max", "count"),
+        pred: fc.constantFrom<"gt0" | "mod4">("gt0", "mod4"),
+        insertSelect: fc.boolean(),
+      });
+
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ chain, secondAgg, pred, insertSelect }) => {
+          reach.beginHistory();
+          const fromClause =
+            chain === "eq"
+              ? secondAgg === "max"
+                ? "FROM b2_p p, LATERAL (SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k) l, LATERAL (SELECT max(e.v) AS m FROM b2_e e WHERE e.k = l.n) l2"
+                : "FROM b2_p p, LATERAL (SELECT count(*) AS n FROM b2_e e WHERE e.k = p.k) l, LATERAL (SELECT count(*) AS m FROM b2_e e WHERE e.k = l.n) l2"
+              : secondAgg === "max"
+                ? "FROM b2_p p, LATERAL (SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a) l, LATERAL (SELECT max(e.v) AS m FROM b2_e e WHERE e.v < l.n) l2"
+                : "FROM b2_p p, LATERAL (SELECT max(e.v) AS n FROM b2_e e WHERE e.v < p.a) l, LATERAL (SELECT count(*) AS m FROM b2_e e WHERE e.v < l.n) l2";
+          const whereClause =
+            pred === "gt0" ? "WHERE nextval('b2_s1') > 0" : "WHERE nextval('b2_s1') % 4 = 0";
+          const selectSql = `SELECT count(*) AS n ${fromClause} ${whereClause}`;
+
+          reach.reach(chain === "eq" ? "equality chain" : "range chain");
+          reach.reach(secondAgg === "count" ? "count second lateral" : "max second lateral");
+          reach.reach(pred === "gt0" ? "always-true nextval predicate" : "selective nextval predicate");
+          if (insertSelect) reach.reach("insert select");
+
+          await pg.exec("DELETE FROM b2_dst; DROP SEQUENCE b2_s1; CREATE SEQUENCE b2_s1;");
+          await db.execute("DELETE FROM b2_dst");
+          await db.execute("DROP SEQUENCE b2_s1");
+          await db.execute("CREATE SEQUENCE b2_s1");
+
+          if (insertSelect) {
+            const insSql = `INSERT INTO b2_dst ${selectSql}`;
+            await pg.exec(insSql);
+            await db.execute(insSql);
+            const pgRows = (await pg.query<{ n: unknown }>("SELECT n FROM b2_dst")).rows.map((r) =>
+              Number(r.n),
+            );
+            const mRes = await db.execute("SELECT n FROM b2_dst");
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) => Number(resultCell(mRes, i, 0)));
+            expect(mRows, insSql).toEqual(pgRows);
+          } else {
+            const pgRows = (await pg.query<{ n: unknown }>(selectSql)).rows.map((r) => Number(r.n));
+            const mRes = await db.execute(selectSql);
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) => Number(resultCell(mRes, i, 0)));
+            expect(mRows, selectSql).toEqual(pgRows);
+          }
+
+          const pgCalls =
+            Number((await pg.query<{ c: unknown }>("SELECT nextval('b2_s1') AS c")).rows[0]?.c) - 1;
+          const mCallRes = await db.execute("SELECT nextval('b2_s1') AS c");
+          const mCalls = Number(resultCell(mCallRes, 0, 0)) - 1;
+          expect(mCalls, `nextval calls for ${selectSql}`).toBe(pgCalls);
+        }),
+        { seed, numRuns: 24 },
+      );
+      reach.assertReached();
+    } finally {
+      await db.close();
+      await pg.exec("DROP TABLE IF EXISTS b2_dst, b2_e, b2_p; DROP SEQUENCE IF EXISTS b2_s1;");
+    }
+  },
+  120_000,
+);

@@ -17915,3 +17915,14 @@ export const LATERAL_PAGE_FIRST_REACH = [
   "limit with offset",
   "extra where filter",
 ] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: volatile WHERE call counts on chained LATERALs (B-2). */
+export const LATERAL_VOLATILE_WHERE_REACH = [
+  "equality chain",
+  "range chain",
+  "count second lateral",
+  "max second lateral",
+  "always-true nextval predicate",
+  "selective nextval predicate",
+  "insert select",
+] as const;

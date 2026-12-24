@@ -192,6 +192,7 @@ interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
   readonly order: number;
+  readonly fromJoinOn: boolean;
   used: boolean;
 }
 
@@ -1519,12 +1520,13 @@ export function lowerFrom(
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
       let nextOrder = 0;
-      const add = (typed: Typed) => {
+      const add = (typed: Typed, fromJoinOn = false) => {
         for (const part of conjunctsOf(typed))
           pool.push({
             typed: part,
             sources: sourcesOf(part.expr),
             order: nextOrder++,
+            fromJoinOn,
             used: false,
           });
       };
@@ -1776,7 +1778,7 @@ export function lowerFrom(
         if (entry.rows !== undefined && document !== undefined) {
           const conditions = joinConditions.get(entry.source) ?? [];
           const keepEmpty = entry.kind === "left";
-          if (!keepEmpty) for (const typed of conditions) add(typed);
+          if (!keepEmpty) for (const typed of conditions) add(typed, true);
           else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
             throw unsupported(
               "lateral",
@@ -1816,7 +1818,7 @@ export function lowerFrom(
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
-          for (const typed of joinConditions.get(entry.source) ?? []) add(typed);
+          for (const typed of joinConditions.get(entry.source) ?? []) add(typed, true);
           group.push(unitOf(entry, []));
           continue;
         }
@@ -3968,12 +3970,16 @@ function orderInner(
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
   let priorZeroBarrierOpen = false;
+  let priorZeroNonVolatileError = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       if (analysis.mayError || analysis.value !== true) {
         priorZeroBarrierOpen = true;
+        if (analysis.mayError && analysis.hasVolatile !== true) {
+          priorZeroNonVolatileError = true;
+        }
       }
       continue;
     }
@@ -3983,12 +3989,16 @@ function orderInner(
     }
     if (priorZeroBarrierOpen) {
       const expr = conjunct.typed.expr;
-      const isSimpleColEq =
-        expr.op === "compare" &&
-        expr.cmp === "=" &&
-        expr.left.op === "column" &&
-        expr.right.op === "column";
-      if (!isSimpleColEq) continue;
+      const analysis = analyzeZeroSourceBool(expr);
+      // Correlation and JOIN ON predicates belong to FROM and must join before a volatile WHERE
+      // filter runs; non-fallible, non-volatile join predicates also never change error semantics.
+      const safeToJoin =
+        (!analysis.mayError && !exprMayBeVolatile(expr)) ||
+        (conjunct.fromJoinOn &&
+          !exprMayBeVolatile(expr) &&
+          !hasProvenFalse &&
+          !priorZeroNonVolatileError);
+      if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;
