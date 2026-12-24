@@ -6,6 +6,8 @@
  * changes no rows and works within the memory limit; background maintenance has no error of its
  * own to report. How many extents one publication writes is not a limit: past the writer's
  * resident window its inventory is read from the journal (storage/extents.ts `ExtentWriter`).
+ * Metadata moves toward the front of the file or not at all (write/engine.ts
+ * `#relocateTailMetadata`), wherever the writer keeps the extent that ends last.
  *
  * Generated: the number of tables and of indexes on each, the batches (one transaction or many),
  * what each does (rows, deletes, TRUNCATE, DROP, ADD COLUMN, CREATE INDEX) and what follows.
@@ -21,7 +23,11 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { column, schema, table } from "../../engine/schema.js";
 import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
+import { UNLIMITED } from "../page/memory-extents.js";
+import type { ExtentList } from "../storage/extent-list.js";
+import type { ExtentRef } from "../storage/extents.js";
 import { SimBackend } from "../storage/sim-disk.js";
+import { captureWriterExtents, capturedWriterReferences } from "../storage/writer-extents.js";
 import { WRITER_INVENTORY_WINDOW } from "../storage/writer-inventory.js";
 import { need } from "../write/bytes.js";
 import { WritePathImpl } from "../write/engine.js";
@@ -36,17 +42,41 @@ afterAll(() => {
 
 /** Publications by what they were, and the most extents one writer of each sealed. */
 const sealed = new Map<string, number>();
+/**
+ * Each published move of tables' metadata: where what it wrote ends, and what that replaced. The
+ * pages of the root's extent list are left out: every publication writes those wherever they fit.
+ */
+const moves: Array<{ readonly to: number; readonly from: number }> = [];
+const end = (extents: Iterable<ExtentRef>, list: ExtentList) => {
+  const pages = new Set(list.map((page) => page.blob.extent.offset));
+  let last = 0;
+  for (const { offset, length } of extents)
+    if (!pages.has(offset)) last = Math.max(last, offset + length);
+  return last;
+};
 beforeEach(() => {
   sealed.clear();
+  moves.length = 0;
   const open = WritePathImpl.open.bind(WritePathImpl);
   vi.spyOn(WritePathImpl, "open").mockImplementation((input) => {
     const { space } = input;
     const publish = space.publish.bind(space);
+    let list: ExtentList = [];
     space.publish = async (root, change) => {
       const sizes = change.writers.map(
         (writer) => [writer.label.replace(/ [ti]\d.*/, ""), writer.extentOrdinal ?? 0] as const,
       );
+      for (const writer of change.writers) {
+        if (writer.label !== "compact tail relocate") continue;
+        const written = await captureWriterExtents(writer, UNLIMITED);
+        const extents: ExtentRef[] = [];
+        for await (const extent of capturedWriterReferences(written, UNLIMITED))
+          extents.push(extent);
+        await written.release();
+        moves.push({ to: end(extents, change.list ?? []), from: end(change.retired, list) });
+      }
       const generation = await publish(root, change);
+      list = change.list ?? [];
       for (const [label, count] of sizes)
         sealed.set(label, Math.max(sealed.get(label) ?? 0, count));
       return generation;
@@ -57,6 +87,14 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
 });
+
+/** Every move published so far put its tables' metadata lower. */
+const movedLower = (label: string) => {
+  expect(
+    moves.filter(({ to, from }) => to >= from),
+    `${label}: metadata moved up`,
+  ).toEqual([]);
+};
 
 const open = (disk: FastSimDisk, mb: number) =>
   MinnowDatabase.open({ backend: new SimBackend(disk), memoryLimitBytes: mb * MB });
@@ -194,6 +232,7 @@ for (const seed of seedsFor("next-many-tables", [0x3a01, 0x3a02, 0x3a03, 0x3a04]
           await run("compact", () => db.compact());
         }
       }
+      movedLower(`${label}, after ${ran.join("; ")}`);
       await verify();
       expect(await db.checkIntegrity(), label).toMatchObject({ ok: true, issues: [] });
       await run("export and import", async () => {
@@ -254,6 +293,7 @@ it("migrates 200 tables together, then compacts and opens again", async () => {
       db = await open(disk, 32);
     }
     expect(await db.checkIntegrity()).toMatchObject({ ok: true, issues: [] });
+    movedLower("migrated");
     expect(sealed.get("compact tail relocate")).toBeGreaterThan(WRITER_INVENTORY_WINDOW);
   } finally {
     await db.close().catch(() => undefined);
