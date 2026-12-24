@@ -2048,17 +2048,25 @@ export async function runIndexAccess(
   /**
    * Probes the original `indexRange` replaced by `pageFirst` within a bounded entry cap
    * (`<= limitRows`) when `arrayKeys` hit skewed page keys or overflowed its key slot.
-   * Returns true if the fallback range satisfied the read (including empty/NULL bounds).
+   * Returns true if the fallback range (or `tryScan` when the range exceeds `limitRows`)
+   * satisfied the read, including empty/NULL bounds.
    *
    * Safety invariants:
    * - Never calls `plan.open(...)` unless the grant has at least `plan.minimumBytes` free
    *   (admitting a short-lived grant for the fallback index when `keyGrant` was sized for a
    *   smaller lookup index, or returning `false` cleanly before any row is emitted).
-   * - Opens and positions any multi-batch continuation cursor BEFORE the first `pushGathered(true)`.
-   *   Once the first row is emitted downstream, this function may only finish (`true`) or throw,
-   *   never return `false` for a fallback scan that would duplicate rows.
+   * - Buffers up to `limitRows` locators (when `<= 65,536` extra rows and buffer credit is
+   *   admitted) so a single index pass handles both `count <= limitRows` and (when `tryScan` is
+   *   refused) `count > limitRows` without re-opening or re-scanning the fallback index.
+   * - Otherwise opens and positions any multi-batch continuation cursor BEFORE the first
+   *   `pushGathered(true)`. Once the first row is emitted downstream, this function may only
+   *   finish (`true`) or throw, never return `false` for a fallback scan that would duplicate rows.
    */
-  const tryFallbackRange = async (limitRows: number): Promise<boolean> => {
+  const FALLBACK_BUFFER_MAX_ROWS = 65_536;
+  const tryFallbackRange = async (
+    limitRows: number,
+    tryScan: (() => Promise<boolean>) | null,
+  ): Promise<boolean> => {
     if (rel.op !== "keyLookup" || rel.fallbackRange === undefined || pushed || stopped())
       return false;
     const fb = rel.fallbackRange;
@@ -2089,10 +2097,53 @@ export async function runIndexAccess(
       if (fbExtraGrant === null) return false;
       fbBudget = fbExtraGrant;
     }
+    const streamCursor = async (
+      cursor: IndexCursor,
+      initialBatch = 0,
+      sortBuf: Float64Array | null = null,
+    ): Promise<void> => {
+      if (sortBuf !== null) {
+        let filled = initialBatch;
+        while (!stopped()) {
+          runtime.signal.throwIfAborted();
+          while (filled < sortBuf.length) {
+            const n = await cursor.next(sortBuf.subarray(filled));
+            if (n === 0) break;
+            filled += n;
+          }
+          if (filled === 0) break;
+          sortBuf.subarray(0, filled).sort();
+          for (let off = 0; off < filled && !stopped(); off += locators.length) {
+            const len = Math.min(locators.length, filled - off);
+            locators.set(sortBuf.subarray(off, off + len));
+            gathered = len;
+            fetch.seen = null;
+            await pushGathered(true);
+          }
+          filled = 0;
+        }
+        return;
+      }
+      let batch = initialBatch;
+      while (!stopped()) {
+        runtime.signal.throwIfAborted();
+        while (batch < locators.length) {
+          const n = await cursor.next(locators.subarray(batch));
+          if (n === 0) break;
+          batch += n;
+        }
+        if (batch === 0) break;
+        locators.subarray(0, batch).sort();
+        gathered = batch;
+        fetch.seen = null;
+        await pushGathered(true);
+        batch = 0;
+      }
+    };
     try {
-      if (!Number.isFinite(limitRows)) {
-        // Unbounded fallback (used when a table scan was refused): stream the original index range
-        // directly on the already-admitted budget without a second open or skip pass.
+      if (!Number.isFinite(limitRows) || tryScan === null) {
+        // Unbounded fallback (used when a table scan is absent or refused): stream the original
+        // index range directly on the already-admitted budget in one pass.
         let cursor: IndexCursor;
         try {
           cursor = fbPlan.open({ budget: fbBudget, signal: runtime.signal });
@@ -2102,19 +2153,7 @@ export async function runIndexAccess(
         }
         activeCursor = cursor;
         try {
-          while (!stopped()) {
-            runtime.signal.throwIfAborted();
-            let batch = 0;
-            while (batch < locators.length) {
-              const n = await cursor.next(locators.subarray(batch));
-              if (n === 0) break;
-              batch += n;
-            }
-            if (batch === 0) break;
-            gathered = batch;
-            fetch.seen = null;
-            await pushGathered(true);
-          }
+          await streamCursor(cursor);
           return true;
         } finally {
           cursor.close();
@@ -2133,6 +2172,8 @@ export async function runIndexAccess(
       activeCursor = cursor;
       let count = 0;
       let hasMore = false;
+      const remaining = maxRows - firstCap;
+      let bufGrant: Grant | null = null;
       try {
         while (count < firstCap) {
           runtime.signal.throwIfAborted();
@@ -2141,13 +2182,75 @@ export async function runIndexAccess(
           if (n === 0) break;
           count += n;
         }
+        if (count === firstCap && remaining > 0 && remaining <= FALLBACK_BUFFER_MAX_ROWS) {
+          bufGrant = runtime.governor.tryAdmit({
+            label: `query#${String(runtime.request.queryId)}/fallback-buffer`,
+            minimumBytes: (firstCap + remaining) * Float64Array.BYTES_PER_ELEMENT,
+            spillable: false,
+          });
+        }
+        if (count === firstCap && (remaining === 0 || bufGrant !== null)) {
+          // Single-pass buffered path: read up to `maxRows` locators into one flat buffer without
+          // closing `cursor`, sort them into table-locator order for sequential `IndexFetch`, and
+          // if the range exceeds `maxRows` and `tryScan()` is refused, reuse the same buffer to
+          // read-and-sort the remainder from the already-open `cursor` in one pass.
+          const peek = new Float64Array(1);
+          let exceeded = false;
+          if (remaining === 0) {
+            runtime.signal.throwIfAborted();
+            if (stopped()) return true;
+            exceeded = (await cursor.next(peek)) > 0;
+            if (exceeded && (await tryScan())) return true;
+            locators.subarray(0, count).sort();
+            gathered = count;
+            fetch.seen = null;
+            await pushGathered(true);
+            if (exceeded && !stopped()) {
+              locators[0] = peek[0] ?? 0;
+              await streamCursor(cursor, 1);
+            }
+            return true;
+          }
+          const buf = new Float64Array(firstCap + remaining);
+          buf.set(locators.subarray(0, count), 0);
+          let total = count;
+          while (total < buf.length) {
+            runtime.signal.throwIfAborted();
+            if (stopped()) return true;
+            const n = await cursor.next(buf.subarray(total));
+            if (n === 0) break;
+            total += n;
+          }
+          if (total === buf.length) {
+            runtime.signal.throwIfAborted();
+            if (stopped()) return true;
+            exceeded = (await cursor.next(peek)) > 0;
+          }
+          if (exceeded && (await tryScan())) {
+            return true;
+          }
+          // Point of no return: rows are emitted downstream below; only finish or throw from here.
+          buf.subarray(0, total).sort();
+          for (let off = 0; off < total && !stopped(); off += locators.length) {
+            const len = Math.min(locators.length, total - off);
+            locators.set(buf.subarray(off, off + len));
+            gathered = len;
+            fetch.seen = null;
+            await pushGathered(true);
+          }
+          if (exceeded && !stopped()) {
+            buf[0] = peek[0] ?? 0;
+            await streamCursor(cursor, 1, buf);
+          }
+          return true;
+        }
         if (count === firstCap) {
-          const remaining = maxRows - count;
           const skipped = await cursor.skip(remaining + 1);
           if (skipped > remaining) return false;
           hasMore = skipped > 0;
         }
       } finally {
+        bufGrant?.close();
         cursor.close();
         activeCursor = null;
       }
@@ -2179,23 +2282,12 @@ export async function runIndexAccess(
       }
       try {
         // Point of no return: rows are emitted downstream below; only finish or throw from here.
+        locators.subarray(0, count).sort();
         gathered = count;
         fetch.seen = null;
         await pushGathered(true);
         if (stream === null || stopped()) return true;
-        while (!stopped()) {
-          runtime.signal.throwIfAborted();
-          let batch = 0;
-          while (batch < locators.length) {
-            const n = await stream.next(locators.subarray(batch));
-            if (n === 0) break;
-            batch += n;
-          }
-          if (batch === 0) break;
-          gathered = batch;
-          fetch.seen = null;
-          await pushGathered(true);
-        }
+        await streamCursor(stream);
         return true;
       } finally {
         if (stream !== null) {
@@ -2224,9 +2316,9 @@ export async function runIndexAccess(
         (many
           ? !(few && streamsKeys(count, liveRows))
           : count > 1 && preprobedOverflow !== undefined && wantedRows() > limits.rows) &&
-        ((await tryFallbackRange(fallbackRangeLimit(liveRows, limits.rows))) ||
+        ((await tryFallbackRange(fallbackRangeLimit(liveRows, limits.rows), scan)) ||
           (await scan()) ||
-          (await tryFallbackRange(Infinity)))
+          (await tryFallbackRange(Infinity, null)))
       )
         return;
       // For up to a batch of rows of one key or range, memory was reserved for their segments only
@@ -2244,9 +2336,9 @@ export async function runIndexAccess(
       if (entries > scanRows) {
         gathered = 0;
         if (
-          (await tryFallbackRange(fallbackRangeLimit(liveRows, scanRows))) ||
+          (await tryFallbackRange(fallbackRangeLimit(liveRows, scanRows), scan)) ||
           (await scan?.()) === true ||
-          (await tryFallbackRange(Infinity))
+          (await tryFallbackRange(Infinity, null))
         )
           return;
       }
@@ -2318,20 +2410,24 @@ export async function runIndexAccess(
           prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null;
         if (prefixMatches && evaluated.bytes === null && rel.nullArrayReadsAll === true) {
           const table = await runtime.table(rel.tableId, grant);
+          const conjuncts = prefixConjuncts(rel, rel.keys[0] ?? [], index.def.columnIds);
+          const overflowScan =
+            conjuncts === null
+              ? null
+              : () =>
+                  runArrayFallbackScan(
+                    table,
+                    conjunction(conjuncts),
+                    BATCH_ROWS * 32 + 65_536,
+                    false,
+                  );
           const fellBack = await tryFallbackRange(
             fallbackRangeLimit(table.liveRowCount, lookupLimits(table.liveRowCount).rows),
+            overflowScan,
           );
           if (!fellBack) {
-            const conjuncts = prefixConjuncts(rel, rel.keys[0] ?? [], index.def.columnIds);
-            const scanned =
-              conjuncts !== null &&
-              (await runArrayFallbackScan(
-                table,
-                conjunction(conjuncts),
-                BATCH_ROWS * 32 + 65_536,
-                false,
-              ));
-            if (!scanned && !(await tryFallbackRange(Infinity))) {
+            const scanned = overflowScan !== null && (await overflowScan());
+            if (!scanned && !(await tryFallbackRange(Infinity, null))) {
               // No memory for a scan's filter workspace: the whole index range, through the fetch.
               const range: KeyRange =
                 prefix === null
