@@ -13,6 +13,9 @@
  *   streams (client.ts `#releaseWatermark`): it is never resent from then on, and a read records
  *   no outcome, so the owner keeps nothing for it. One open cursor therefore never pins the
  *   watermark, and a loop that runs a statement per frame is not capped at the window.
+ *   A session-free administration command (`checkIntegrity()`, `compact()`, …) is resolved while
+ *   it still runs once other requests would wait for it (client.ts `#releaseAdministration`): the
+ *   owner keeps nothing for it either, and its sequence is never sent again (below).
  * - `resolvedThrough` is the highest S with every seq ≤ S resolved. The owner uses it to drop
  *   outcomes the client holds (ledger `#acknowledge`).
  * - Window: a new seq is issued only while `seq ≤ resolvedThrough + maxOutstanding`, the bound the
@@ -28,7 +31,9 @@
  *   earlier session-0 request unresolved that may change that (its kind is not `other`: see
  *   `classifyStatementText`), since it could have been `BEGIN`. Concurrent autocommit statements stay resendable;
  * - session-free `prepare`, `subscribe` and `admin`; session-bound inspection follows
- *   the same known-idle rule as statements.
+ *   the same known-idle rule as statements. A session-free administration command goes under a
+ *   new sequence instead of its old one (client.ts `#reissue`); one that changes the store
+ *   (`compact`, `reindex`, `migrate`) is not resendable, and the client fails it itself.
  * Everything that depends on session state is not: statements and writes in sessions ≥ 1, or in
  * session 0 inside (or possibly inside) a transaction; `begin`, `commit`, `rollback`. On a new
  * connection, a non-resendable request is answered from the ledger if it committed, and is

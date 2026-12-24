@@ -100,6 +100,21 @@ export const RETYPED_REACH = [
   "the same dictionary again",
 ] as const;
 
+/** next/testing/administration-window.test.ts: what happened beside a command that still ran. */
+export const ADMINISTRATION_WINDOW_REACH = [
+  "one after another",
+  "many at once",
+  "a command among many at once",
+  "a transaction beside a command",
+  "more requests than the window",
+  "cancelled behind the window",
+  "cancelled after a reconnect",
+  "writes in flight at a reconnect",
+  "a read asked for again",
+  "a read asked for again, few requests",
+  "a change not run again",
+] as const;
+
 /** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
 export const CATALOG_SIZE_REACH = [
   "large default accepted",

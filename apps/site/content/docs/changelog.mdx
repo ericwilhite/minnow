@@ -396,6 +396,10 @@ for the semver and stored-format compatibility policy.
   end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
   A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
   a long check in it.
+- **Writes beside a long `checkIntegrity()` (`@minnowdb/core`).** After about 190 more requests from the
+  same tab, every write and query waited until the check had ended, which on a large database can take
+  half a minute. The same happened beside `compact()`, `reindex()`, and `migrate()`. They no longer
+  wait.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other
