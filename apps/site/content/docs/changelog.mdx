@@ -329,20 +329,19 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
-- **Faster IndexedDB spills, multi-table opens, and cold run lookups (`@minnowdb/core`).** IndexedDB
-  scratch writes now batch dirty blocks and use governed adaptive read-ahead; multi-table opens batch
-  group directory and statistics reads instead of issuing one storage read per table; and sorted
-  index runs load Bloom filter partitions lazily per probed block instead of reading every partition
-  at open.
+- **Faster multi-table opens (`@minnowdb/core`).** Opening a database with many tables now reads
+  table group directories and statistics in batches instead of issuing one storage read per table.
 - **Large updates and post-`CREATE INDEX` writes under tight memory caps (`@minnowdb/core`).** Bulk
-  `UPDATE`s over 200,000 rows now fit within a 32 MiB cap (and reopen under the same cap) by storing
-  uniform delete marks in compact bitmaps and exact-sizing staged residuals. Writes inserted after
+  `UPDATE`s over 200,000 rows now fit within a 32 MiB memory limit (and reopen under the same limit)
+  by storing uniform delete marks in compact bitmaps, exact-sizing staged residuals, and staging
+  oversized live memtables before they starve metadata admission. Writes inserted after
   `CREATE INDEX` on an existing table in the same transaction now stage to disk instead of staying in
   memory until commit.
-- **Post-`CREATE INDEX` write stalls (`@minnowdb/core`).** Large `CREATE INDEX` backfills above half
-  the frozen memtable cap now spill directly as built index runs instead of leaving an oversized live
-  memtable delta that stalled subsequent single-row writes, and backpressure waiters wake after a
-  single flush or merge step rather than draining the whole background queue.
+- **Smoother background backpressure and IndexedDB scratch batching (`@minnowdb/core`).** Writers
+  waiting on flush or merge backpressure now wake after a single flush or merge step instead of
+  draining the whole background queue, background flushes and merges yield on the 8 ms task clock,
+  and the IndexedDB scratch cache batches dirty writes and uses governed read-ahead without reserving
+  permanent memory below a 64 MiB limit.
 - **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
   `UNION`, `INTERSECT`, or `EXCEPT` over a `BIGINT`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` column did
   not fit in memory, one group could come back as two or more, each with a part of its rows. Values
