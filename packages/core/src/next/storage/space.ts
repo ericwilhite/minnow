@@ -741,6 +741,8 @@ class Space implements ExtentSpace {
       untrackedFreeBytes: this.#map.untrackedFreeBytes,
       writerBytes,
       waitingBytes: retired,
+      awaitingPublishBytes:
+        this.#tickets.awaitingPublish(this.generation) + this.#initialRetiredBytes,
       releasingBytes: this.#releasingBytes,
       relocations: this.#relocations,
       retainedBytes: this.workspace.bytes + this.#map.bytes + this.roots.bytes + this.#ledger.bytes,

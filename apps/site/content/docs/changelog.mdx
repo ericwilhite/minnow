@@ -339,6 +339,10 @@ for the semver and stored-format compatibility policy.
 - **Large `NUMERIC` defaults (`@minnowdb/core`).** After `ALTER TABLE ... ADD COLUMN` with a `NUMERIC`
   default of more than about 18 digits, `db.compact()` and automatic maintenance failed on that table
   every time. They now work. No stored value was wrong.
+- **Idle databases with an open reader (`@minnowdb/core`).** After a large delete or a compaction, an
+  idle database with an open read transaction or cursor kept writing to storage about 10 times a
+  second until the reader closed, and `db.checkIntegrity()` could run without end. It now goes quiet,
+  and the space is free again when the reader closes.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
   to `db.reindex()`, migrations, and opening a database whose last change was a new index.
