@@ -746,6 +746,8 @@ export class JsonNode implements Compiled {
     this.#dirtyWord = EVERY_WORD;
     if (yield* this.#writeRows(vectors, batch, indexes, count)) return this.#output;
     this.#validity.fill(0);
+    // A row the writers declined leaves this set; measuring must validate and capture again.
+    this.#writing = false;
     const counter = new JsonOutput(null, this.host.slice);
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;

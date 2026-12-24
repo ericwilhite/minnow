@@ -252,7 +252,14 @@ sum)`, so each counts once. An owner's figure is never more than its grants hold
   idle credit drains as before. While an owner's own work waits as holder growth, its accounts
   gain no ordinary memory (growth is refused while anything is queued, new admissions queue
   behind it, a loan comes from the reserve), so a queued job never comes to need more than it
-  could get (the #77 r3 review's question; `memory/job-owner-growth.test.ts`). One owner is one set of grants,
+  could get (the #77 r3 review's question; `memory/job-owner-growth.test.ts`). One kind of growth
+  does not wait: what a running statement fails without (`Grant.reclaimRoom` with `required`: one
+  row's expression, one value's bytes) takes room that is free although others are queued. It only
+  grows the statement's own grants, never an owner's accounts, and ends with the statement, which
+  is what the waiters wait for; a waiter that keeps the grant is judged again at once. With no
+  ordinary room left, that one row's step is lent from the reserve, only if it can be at once
+  (`QueryRuntime.borrowForRequiredStep`)
+  (`memory/reclaim.test.ts`, `testing/beside-cursor.test.ts`). One owner is one set of grants,
   whatever object reports it (`ownerKey`): two owners that share a grant stay two (keyed by the
   first grant, two owners sharing a bookkeeping grant counted as one figure). An owner figure that throws at the pins in it keeps everything the
   owner holds there (never a larger bound), and the drain refuses the owner's queued jobs, typed

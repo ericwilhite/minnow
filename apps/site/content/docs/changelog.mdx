@@ -241,7 +241,8 @@ for the semver and stored-format compatibility policy.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
   tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
   under smaller memory limits than before. A query that does fit stays in memory: memory that Minnow
-  sets aside for writes now goes to a query that needs it. Before, a sort of 8 MB under a 64 MiB
+  sets aside for writes now goes to a query that needs it, unless the query is an open cursor or uses a
+  sequence. Before, a sort of 8 MB under a 64 MiB
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
@@ -271,8 +272,9 @@ for the semver and stored-format compatibility policy.
 - **Building JSON (`@minnowdb/core`).** `json_build_object`, `to_jsonb`, `row_to_json`, `json_agg`,
   `jsonb_object_agg`, and casts between text and JSON are several times to tens of times faster.
 - **Reading JSON (`@minnowdb/core`).** Filters, groups, and sums over a field, such as
-  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to four times faster.
-  Text cast to a number type is about three times faster.
+  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to three times faster
+  for documents up to 4 KB. Text such as `12` or `-3.50` cast to `INTEGER`, `BIGINT`, `NUMERIC`, or
+  `DOUBLE PRECISION` is two to six times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
@@ -371,6 +373,17 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
+  for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
+  return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
+  `SELECT 1/x FROM (SELECT *, count(*) OVER (PARTITION BY p) FROM t) q LIMIT 5` with an `x` of 0
+  further on.
+- **Cursors beside other queries (`@minnowdb/core`).** A cursor or query that computes a value, such as
+  `md5(name)`, could fail with `53200` for a few bytes while another query was waiting for memory, even
+  with megabytes free, or was using all of it. It now goes on.
+- **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
+  `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
+  them a larger buffer, so a join or filter on the value lost rows. They now return every value.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
   to `db.reindex()`, migrations, and opening a database whose last change was a new index.

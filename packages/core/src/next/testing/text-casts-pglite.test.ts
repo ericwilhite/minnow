@@ -309,6 +309,11 @@ describe("1.0 text input casts & timestamp->time vs PGlite", () => {
             ["BIGINT", ["-0", "3"], undefined],
             ["NUMERIC", ["-0", "-0.00"], undefined],
             ["INTEGER", ["1", "2"], "7."],
+            ["BIGINT", ["1", "2"], "1.5"],
+            ["NUMERIC(5)", ["99999", "-99999"], undefined],
+            ["NUMERIC(5)", ["99999", "100000"], undefined],
+            // Rounded to a double first, each of these lands on a REAL's midpoint.
+            ["REAL", ["2.28268563747406", "3.12205708026886", "2.5"], undefined],
             ["BIGINT", ["1", "9007199254740993", "-2", null], undefined],
             ["NUMERIC", ["1", "-2.5", null, "9007199254740993", "3", "4"], undefined],
             ["NUMERIC(9,2)", ["1", "9999999.99", "0.005", "-0.0"], undefined],

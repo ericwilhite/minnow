@@ -38,6 +38,16 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
+export const COMPACTION_TYPES_REACH = [
+  "rows rewritten",
+  "a row group moved to a lower place",
+  "a column added after its rows",
+  "a dropped column",
+  "every type indexed",
+  "reopened after the rewrite",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",
@@ -5802,6 +5812,22 @@ export const WINDOW_PARTITION_DEMAND_REACH = [
   "a later partition overflows",
 ] as const;
 
+/** next/testing/window-partition-demand.test.ts: where an error or a sequence step waits past a LIMIT. */
+export const LIMIT_DEMAND_REACH = [
+  "an error in a filter",
+  "an error in a projection",
+  "a sequence step in a filter",
+  "a sequence step in a projection",
+  "the limit met before the error",
+  "the error met before the limit",
+  "rows of small partitions",
+  "rows of a sort",
+  "rows of a join",
+  "rows of UNION ALL",
+  "an error in a join key before the limit",
+  "an error in a join key after the limit",
+] as const;
+
 /** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */
 export const WINDOW_PACKING_REACH = [
   "a streamed partition",
@@ -6281,6 +6307,7 @@ export const JSON_BATCH_REACH = [
   "row error",
   "spooled plan",
   "every slice due",
+  "a refused growth",
 ] as const;
 
 /** Columns of number text cast to each number type (next/testing/text-casts-pglite.test.ts). */

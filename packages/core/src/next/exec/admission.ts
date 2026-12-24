@@ -134,10 +134,10 @@ export class ReservedGrant implements Grant {
     // fixed credit while this waits; extra room remains owned by this reader either way.
     return (await this.extra.makeRoom?.(bytes, signal)) ?? false;
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
     if (this.#closed || this.#closing || this.bounded) return Promise.resolve(false);
     const needed = Math.max(0, bytes - (this.#credit - this.#used));
-    return this.extra.reclaimRoom?.(needed, signal) ?? Promise.resolve(false);
+    return this.extra.reclaimRoom?.(needed, signal, required) ?? Promise.resolve(false);
   }
   #isInactive(): boolean {
     return this.#closed || this.#closing;
@@ -154,7 +154,7 @@ export class ReservedGrant implements Grant {
     if (needed === 0) {
       return { bytes: 0, repay: () => undefined };
     }
-    const ok = (await this.extra.reclaimRoom?.(needed, signal)) ?? false;
+    const ok = (await this.extra.reclaimRoom?.(needed, signal, true)) ?? false;
     if (!ok || this.#isInactive() || this.extra.held - this.extra.allocated < needed) {
       const idle = this.extra.held - this.extra.allocated - this.extra.loaned;
       if (idle > 0) this.extra.release(idle);
@@ -170,6 +170,30 @@ export class ReservedGrant implements Grant {
         this.#extraAllowedBytes -= needed;
         const idle = this.extra.held - this.extra.allocated - this.extra.loaned;
         if (idle > 0) this.extra.release(idle);
+      },
+    };
+  }
+  /**
+   * Lends `bytes` for one required single-row step from the governor's reserve, when neither its
+   * growth nor its own progress lane covers them. The caller asks only for what can be lent at
+   * once: a statement never waits here while it holds its buffers.
+   */
+  async borrowRequired(bytes: number, signal?: AbortSignal): Promise<Loan | null> {
+    if (this.#isInactive() || this.extra.loaned > 0) return null;
+    const loan = await this.extra.borrow(bytes, signal);
+    if (this.#isInactive()) {
+      loan.repay();
+      return null;
+    }
+    this.#extraAllowedBytes += bytes;
+    let repaid = false;
+    return {
+      bytes,
+      repay: () => {
+        if (repaid) return;
+        repaid = true;
+        this.#extraAllowedBytes -= bytes;
+        loan.repay();
       },
     };
   }
