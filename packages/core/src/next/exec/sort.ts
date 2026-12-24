@@ -359,14 +359,73 @@ export class ByteSet {
   }
 }
 
-/** Worst-case fixed chunk bytes (including decimal 128-bit tier upgrade) for sizing sort chunks. */
+/**
+ * Exact decoded BigInt memory of a wide-tier decimal coefficient (matches `spill-pages.ts`
+ * `bigintToBytes` + `wideBytes`: two's-complement byte length rounded to 8-byte digits + 16 B).
+ */
+function wideDecimalDecodedBytes(value: bigint): number {
+  const mag = value < 0n ? ~value : value;
+  if (mag <= 0x7fff_ffff_ffff_ffffn) return 24;
+  const hexLen = mag.toString(16).length;
+  const top = mag >> BigInt((hexLen - 1) * 4);
+  const bits = (hexLen - 1) * 4 + (top >= 8n ? 4 : top >= 4n ? 3 : top >= 2n ? 2 : 1) + 1;
+  return 16 + 8 * Math.max(1, Math.ceil(bits / 64));
+}
+
+/** Total decoded wide-decimal bytes and widest single-row payload across a spill page. */
+function measureSpilledPage(
+  columns: readonly FlatVector[],
+  rows: number,
+): { wideBytes: number; maxRowPayload: number; hasWide: boolean; hasInt128: boolean } {
+  let wideBytes = 0;
+  let hasWide = false;
+  let hasInt128 = false;
+  const wideCols: Array<{ validity: Uint32Array | null; values: readonly bigint[] }> = [];
+  const varlenCols: Array<{ validity: Uint32Array | null; offsets: Int32Array }> = [];
+  for (const col of columns) {
+    if (col.data.layout === "decimal") {
+      if (col.data.coefficients.repr === "wide") {
+        hasWide = true;
+        wideCols.push({ validity: col.validity, values: col.data.coefficients.values });
+      } else if (col.data.coefficients.repr === "int128") {
+        hasInt128 = true;
+      }
+    } else if (col.data.layout === "varlen") {
+      varlenCols.push({ validity: col.validity, offsets: col.data.offsets });
+    }
+  }
+  let maxRowPayload = 0;
+  if (wideCols.length === 0 && varlenCols.length === 0) {
+    return { wideBytes: 0, maxRowPayload: 0, hasWide, hasInt128 };
+  }
+  for (let r = 0; r < rows; r++) {
+    let rowBytes = 0;
+    for (const wc of wideCols) {
+      if (!validAt(wc.validity, r)) continue;
+      const b = wideDecimalDecodedBytes(wc.values[r] ?? 0n);
+      wideBytes += b;
+      rowBytes += b;
+    }
+    for (const vc of varlenCols) {
+      if (!validAt(vc.validity, r)) continue;
+      rowBytes += (vc.offsets[r + 1] ?? 0) - (vc.offsets[r] ?? 0);
+    }
+    if (rowBytes > maxRowPayload) maxRowPayload = rowBytes;
+  }
+  return { wideBytes, maxRowPayload, hasWide, hasInt128 };
+}
+
+/** Worst-case fixed chunk bytes (including decimal 128-bit/wide tier upgrade) for sizing sort chunks. */
 function worstStoreChunkBytes(
   types: readonly PhysicalType[],
   chunkRows: number,
   varlenBytes = Math.min(16 * 1024, chunkRows * 32),
+  upgradeDecimals = true,
 ): number {
   let bytes = columnStoreFixedBytes(types, chunkRows, varlenBytes);
-  for (const type of types) if (type.kind === "decimal") bytes += chunkRows * 8;
+  if (upgradeDecimals) {
+    for (const type of types) if (type.kind === "decimal") bytes += chunkRows * 8;
+  }
   return bytes;
 }
 
@@ -542,11 +601,18 @@ class Sorter {
   #wideOutputBytes = 0;
   #pageKeyBytes = 0;
   #mergeStep: (() => void) | null = null;
-  /** One complete small-row ingestion/spill step, repaid before returning to the source. */
   /** Runs containing at least one wide (>64 KiB) row that require the 2-way wide merge workspace. */
   readonly #wideRuns = new WeakSet<SpilledRun>();
+  /** Exact per-run maximum encoded page bytes, decoded wide-decimal bytes, and total held bytes. */
+  readonly #runMaxEncoded = new WeakMap<SpilledRun, number>();
+  readonly #runMaxWide = new WeakMap<SpilledRun, number>();
+  readonly #runMaxHeld = new WeakMap<SpilledRun, number>();
+  #seenWideDecimal = false;
+  #seenDecimal128 = false;
+  #maxSpilledRowPayload = 0;
   #shrunkChunk = false;
   #defaultChunkRows = BATCH_ROWS;
+  /** One complete small-row ingestion/spill step, repaid before returning to the source. */
   #rowStep: { loan: { repay(): void }; release: () => void } | null = null;
   readonly spec: SorterSpec;
   readonly width: number;
@@ -687,6 +753,9 @@ class Sorter {
       }
       if (staging.rows === 1 && PageWriter.encodedBytes(columns, 1) > 64 * 1024)
         this.#observeWide(columns, 0);
+    };
+    this.io.onPage = (run, columns, rows) => {
+      this.#observeSpilledPage(run, columns, rows);
     };
     this.direct =
       this.mode === "keys" && spec.partition === 0 && directWidth(spec.types, spec.keys) !== null;
@@ -1914,7 +1983,6 @@ class Sorter {
     const run = new SpilledRun();
     if (payload > 64 * 1024) {
       this.#observeWide(columns, row);
-      this.#wideRuns.add(run);
       if (!this.#shrunkChunk && this.store.chunkRows < this.#defaultChunkRows) {
         this.store.close();
         this.store = this.#newStore();
@@ -1994,10 +2062,9 @@ class Sorter {
         partition: 0,
         sequence: run.pages.length,
       };
-      if (PageWriter.encodedBytes(views, 1) > 64 * 1024) {
-        this.#observeWide(columns, row);
-        this.#wideRuns.add(run);
-      }
+      const encoded = PageWriter.encodedBytes(views, 1);
+      if (encoded > 64 * 1024) this.#observeWide(columns, row);
+      this.#observeSpilledPage(run, views, 1, encoded);
       let page = this.pages.encode(header, views, 1);
       if (page === null) {
         await this.io.need(this.pages.growthFor(views, 1));
@@ -2294,6 +2361,7 @@ class Sorter {
       ids = await this.sliced(this.sortJob());
     }
     if (ids === null) throw noRoom("sort", store.rows * SCRATCH_PER_ROW, "the order of a run");
+    this.#scanStoreDecimalTiers(store);
     const run = new SpilledRun();
     const spillTypes = this.spillTypes;
     const charge = new StagingCharge(this.pool, this.pages, spillTypes.length);
@@ -2328,7 +2396,6 @@ class Sorter {
               })
             : source;
           this.#observeWide(spillSource, row & store.chunkMask);
-          this.#wideRuns.add(run);
           await this.#writeRow(run, spillSource, row & store.chunkMask);
           at++;
           continue;
@@ -2392,75 +2459,178 @@ class Sorter {
     }
   }
 
+  get seenWideDecimal(): boolean {
+    return this.#seenWideDecimal;
+  }
+
+  get seenDecimal128(): boolean {
+    return this.#seenDecimal128;
+  }
+
+  get maxSpilledRowPayload(): number {
+    return this.#maxSpilledRowPayload;
+  }
+
+  get pageOperands(): number {
+    return this.#pageOperands;
+  }
+
+  #scanStoreDecimalTiers(store: ColumnStore): void {
+    if (store.chunkCount === 0) return;
+    for (let c = 0; c < this.spec.types.length; c++) {
+      if (this.spec.types[c]?.kind !== "decimal") continue;
+      const data = store.chunk(c, 0).data;
+      if (data.layout !== "decimal") continue;
+      if (data.coefficients.repr === "wide") this.#seenWideDecimal = true;
+      else if (data.coefficients.repr === "int128") this.#seenDecimal128 = true;
+    }
+  }
+
+  #observeSpilledPage(
+    run: SpilledRun,
+    columns: readonly FlatVector[],
+    rows: number,
+    precomputedEncoded?: number,
+  ): void {
+    const encoded = precomputedEncoded ?? PageWriter.encodedBytes(columns, rows);
+    const { wideBytes, maxRowPayload, hasWide, hasInt128 } = measureSpilledPage(columns, rows);
+    if (hasWide) this.#seenWideDecimal = true;
+    if (hasInt128) this.#seenDecimal128 = true;
+    const prevEnc = this.#runMaxEncoded.get(run) ?? 0;
+    if (encoded > prevEnc) this.#runMaxEncoded.set(run, encoded);
+    const prevWide = this.#runMaxWide.get(run) ?? 0;
+    if (wideBytes > prevWide) this.#runMaxWide.set(run, wideBytes);
+    const held = encoded + wideBytes;
+    const prevHeld = this.#runMaxHeld.get(run) ?? 0;
+    if (held > prevHeld) this.#runMaxHeld.set(run, held);
+    if (maxRowPayload > this.#maxSpilledRowPayload) this.#maxSpilledRowPayload = maxRowPayload;
+    if (rows === 1 && encoded > 64 * 1024) this.#wideRuns.add(run);
+  }
+
   /**
    * Spill page staging: 64 KiB pages for each column, or 8 KiB (128 rows) when a key is a
-   * document, an array or collated text. Such keys are wide: a grouping by a dozen of them must
-   * stage a page beside its caller's own state, and a merge input may hold operands too.
+   * document, an array or collated text. Multi-column varlen schemas divide the 64 KiB target
+   * across varlen columns, and multi-column wide-decimal schemas cap `chunkRows` so each page's
+   * encoded + decoded BigInt footprint stays bounded for wide merge fan-in.
    */
   #stagingOptions(): { chunkRows: number; targetBytes: number; varlenBytes: number } {
     if (this.#widePageKeys) return { chunkRows: 128, targetBytes: 8 * 1024, varlenBytes: 4096 };
     let varlenCols = 0;
-    for (const type of this.spillTypes) if (layoutOf(type) === "varlen") varlenCols++;
-    // Keep total encoded page size bounded (~64 KiB) across multi-column varlen schemas so merge
-    // fan-in stays wide inside the 1 MiB spill pool instead of dropping to 2-way merges.
+    let decimalCols = 0;
+    for (const type of this.spillTypes) {
+      if (layoutOf(type) === "varlen") varlenCols++;
+      else if (type.kind === "decimal") decimalCols++;
+    }
     const targetBytes =
       varlenCols <= 2 ? 64 * 1024 : Math.max(4096, Math.floor((64 * 1024) / varlenCols));
-    return { chunkRows: 512, targetBytes, varlenBytes: Math.min(4096, targetBytes) };
+    let chunkRows = 512;
+    if (this.#seenWideDecimal && decimalCols >= 2) {
+      chunkRows = Math.max(64, 512 >>> Math.ceil(Math.log2(decimalCols)));
+    }
+    return { chunkRows, targetBytes, varlenBytes: Math.min(4096, targetBytes) };
   }
 
   /** Writes what is in memory as a run, then merges smallest runs first in balanced passes. */
-  async prepareMerge(): Promise<void> {
+  async prepareMerge(prepareOutput?: () => number): Promise<void> {
     if (this.store.rows > 0) await this.#spillRun();
     this.encoder?.reset();
     this.partEncoder?.reset();
     this.pool.settle();
+    const finalOutputReserve = prepareOutput?.() ?? 0;
     const stageOpts = this.#stagingOptions();
-    const stageHeadroom =
-      worstStoreChunkBytes(this.spillTypes, stageOpts.chunkRows, stageOpts.varlenBytes) +
-      2 * stageOpts.targetBytes +
-      64 * 1024;
+    const upgradeDecimals = this.#seenDecimal128 || this.#seenWideDecimal;
+    const stageFixed = worstStoreChunkBytes(
+      this.spillTypes,
+      stageOpts.chunkRows,
+      stageOpts.varlenBytes,
+      upgradeDecimals,
+    );
+    const runEncoded = (run: SpilledRun): number => this.#runMaxEncoded.get(run) ?? runMaxPage(run);
+    const runHeld = (run: SpilledRun): number =>
+      (this.#runMaxHeld.get(run) ?? runMaxPage(run)) + this.#pageOperands;
+
+    let maxEncoded = 0;
+    let maxNarrowHeld = 0;
+    let maxNarrowEncoded = 0;
+    for (const run of this.runs) {
+      const enc = runEncoded(run);
+      if (enc > maxEncoded) maxEncoded = enc;
+      if (!this.#wideRuns.has(run)) {
+        if (enc > maxNarrowEncoded) maxNarrowEncoded = enc;
+        const h = runHeld(run);
+        if (h > maxNarrowHeld) maxNarrowHeld = h;
+      }
+    }
+    // Exact headroom an intermediate merge pass needs beside open cursors: one staging chunk,
+    // one row's payload, and any additional PageWriter buffer growth past what it already holds.
+    const oneRowPageBound = Math.max(this.#maxSpilledRowPayload + 4096, maxNarrowEncoded);
+    const pageGrowth = Math.max(0, oneRowPageBound - this.pages.retainedBytes);
+    const stageReserve = stageFixed + this.#maxSpilledRowPayload + pageGrowth + 4096;
+
     // Grow the pool from free grant room now that resident rows are on disk so the merge uses
     // the widest fan-in memory allows (avoiding unnecessary passes).
-    // Without decimal columns, `decodePage` holds zero-copy views (`1 * page` per open cursor,
-    // plus one transient `maxPage` alignment copy during `decode`); with decimals, wide BigInts
-    // may add up to another `page` per open cursor.
-    const pageFactor = this.spillTypes.some((type) => type.kind === "decimal") ? 2 : 1;
-    let maxPage = 0;
-    for (const run of this.runs) maxPage = Math.max(maxPage, runMaxPage(run));
-    const narrowMax = Math.min(maxPage, 64 * 1024 + stageOpts.targetBytes);
     const growInput = Math.max(
       1,
-      pageFactor * (this.#wideOutputBytes > 0 ? narrowMax : maxPage) + this.#pageOperands,
+      this.#wideOutputBytes > 0 ? maxNarrowHeld : maxNarrowHeld || maxEncoded + this.#pageOperands,
     );
-    const alignReserve = pageFactor === 1 ? narrowMax : 0;
-    const wantPool =
-      Math.min(MAX_FAN_IN, this.runs.length) * growInput + alignReserve + stageHeadroom;
-    const missing = wantPool - this.pool.room;
+    const wantFinal =
+      Math.min(MAX_FAN_IN, this.runs.length) * growInput +
+      (maxNarrowEncoded || maxEncoded) +
+      Math.max(finalOutputReserve, this.runs.length > MAX_FAN_IN ? stageReserve : 0);
+    const missing = wantFinal - this.pool.room;
     for (let more = missing; more > 0 && !this.pool.grow(more);) more >>>= 1;
 
-    // Count how many leading (smallest) runs fit in `budget` bytes of pool room.
-    const fitCount = (runs: readonly SpilledRun[], budget: number): number => {
+    // Count how many leading (smallest) runs fit in `budget` bytes of pool room (including one
+    // transient alignment copy of the largest open page). Returns 0 when not even `minRuns` fit.
+    const fitCount = (runs: readonly SpilledRun[], budget: number, minRuns = 2): number => {
+      if (runs.length === 0) return 0;
+      const neededMin = Math.min(minRuns, runs.length);
       let used = 0;
-      let peakPage = 0;
+      let peakEnc = 0;
       let count = 0;
       const limit = Math.min(MAX_FAN_IN, runs.length);
       for (let i = 0; i < limit; i++) {
         const run = runs[i];
         if (run === undefined) break;
-        const rp = runMaxPage(run);
-        const need = Math.max(1, pageFactor * rp + this.#pageOperands);
-        const nextPeak = pageFactor === 1 ? Math.max(peakPage, rp) : 0;
-        if (count >= 2 && used + need + nextPeak > budget) break;
+        const need = runHeld(run);
+        const nextPeak = Math.max(peakEnc, runEncoded(run));
+        if (used + need + nextPeak > budget) break;
         used += need;
-        peakPage = nextPeak;
+        peakEnc = nextPeak;
         count++;
       }
-      return Math.max(2, count);
+      return count >= neededMin ? count : 0;
+    };
+
+    const pinTwoWayStep = async (
+      runs: readonly SpilledRun[],
+      extraReserve: number,
+    ): Promise<void> => {
+      if (this.#mergeStep !== null) return;
+      let top1 = 0;
+      let top2 = 0;
+      let maxEnc = 0;
+      for (const run of runs) {
+        const h = runHeld(run);
+        const e = runEncoded(run);
+        if (e > maxEnc) maxEnc = e;
+        if (h >= top1) {
+          top2 = top1;
+          top1 = h;
+        } else if (h > top2) {
+          top2 = h;
+        }
+      }
+      const workspace = top1 + top2 + maxEnc + extraReserve + 16 * 1024;
+      this.#mergeStep = this.pool.pinStep();
+      await this.io.need(workspace);
+      this.checkAborted();
     };
 
     const mergeNarrowBatch = async (inputs: readonly SpilledRun[]): Promise<SpilledRun> => {
       const run = new SpilledRun();
-      const staging = new ColumnStore(this.spillTypes, this.pool, stageOpts);
+      const charge = new StagingCharge(this.pool, this.pages, this.spillTypes.length);
+      const staging = new ColumnStore(this.spillTypes, charge, stageOpts);
       const header = { run: this.runs.length + inputs.length, partition: 0 };
       try {
         for await (const part of this.merge(inputs)) {
@@ -2481,11 +2651,31 @@ class Sorter {
     if (this.#wideOutputBytes === 0) {
       for (;;) {
         sortRunsSmallestFirst(this.runs);
-        const finalFanIn = fitCount(this.runs, this.pool.room);
+        const finalBudget = Math.max(0, this.pool.room - finalOutputReserve);
+        const finalFanIn = fitCount(this.runs, finalBudget, 1);
         if (this.runs.length <= finalFanIn) break;
-        const passFanIn = fitCount(this.runs, Math.max(1, this.pool.room - stageHeadroom));
-        // Knuth balanced first-pass size so the final merge is a full `finalFanIn`-way pass.
-        const excess = this.runs.length - finalFanIn;
+        const passBudget = Math.max(0, this.pool.room - stageReserve);
+        const passFanIn = fitCount(this.runs, passBudget, 2);
+        if (passFanIn < 2) {
+          // Even two inputs do not fit beside staging/output reserves: pin one complete 2-way
+          // workspace step (as the wide merge does) so no second progress loan is ever needed.
+          await pinTwoWayStep(this.runs, Math.max(stageReserve, finalOutputReserve));
+          while (this.runs.length > 2) {
+            sortRunsSmallestFirst(this.runs);
+            const inputs = this.runs.splice(0, 2);
+            this.runs.push(await mergeNarrowBatch(inputs));
+          }
+          break;
+        }
+        const targetFinal = Math.max(2, finalFanIn);
+        if (this.runs.length <= targetFinal) {
+          // Intermediate passes fit, but the final merge + output reserve does not: pin one
+          // workspace step for the remaining <= 2 runs before exiting to the final merge.
+          await pinTwoWayStep(this.runs, finalOutputReserve);
+          break;
+        }
+        // Knuth balanced first-pass size so the final merge is a full `targetFinal`-way pass.
+        const excess = this.runs.length - targetFinal;
         const rem = passFanIn > 2 ? excess % (passFanIn - 1) : 0;
         const take =
           rem > 0 ? Math.min(this.runs.length, rem + 1) : Math.min(this.runs.length, passFanIn);
@@ -2511,7 +2701,8 @@ class Sorter {
       try {
         while (narrow.length > 1) {
           sortRunsSmallestFirst(narrow);
-          const passFanIn = fitCount(narrow, Math.max(1, this.pool.room - stageHeadroom));
+          const passFanIn = fitCount(narrow, Math.max(0, this.pool.room - stageReserve), 2);
+          if (passFanIn < 2) break;
           const excess = narrow.length - 1;
           const rem = passFanIn > 2 ? excess % (passFanIn - 1) : 0;
           const take =
@@ -2526,7 +2717,7 @@ class Sorter {
 
     // Phase 2: pin the 2-way wide merge workspace and merge smallest pairs first.
     let page = 0;
-    for (const run of this.runs) page = Math.max(page, runMaxPage(run));
+    for (const run of this.runs) page = Math.max(page, runHeld(run) - this.#pageOperands);
     if (this.#mergeStep === null) {
       this.#mergeStep = this.pool.pinStep();
       // Two input pages plus the larger of a spill page or one output row. No later buffer
@@ -2672,7 +2863,9 @@ class Sorter {
       this.#releaseCursor(cursor);
       cursor.page++;
       if (cursor.page >= cursor.run.pages.length) return false;
-      const held = await this.io.readPage(cursor.run, cursor.page);
+      const wide = this.#runMaxWide.get(cursor.run) ?? 0;
+      const decodeRoom = wide > 0 ? wide + (this.#runMaxEncoded.get(cursor.run) ?? 0) : 0;
+      const held = await this.io.readPage(cursor.run, cursor.page, decodeRoom);
       cursor.held = held;
       const decoded = await this.io.decode(held, types);
       cursor.columns = decoded.columns;
@@ -3003,9 +3196,10 @@ function textAt(
  * payload columns, plus a row-number column for group top-k) and pushed when it fills.
  */
 class Emitter {
-  readonly out: ColumnStore;
+  out: ColumnStore;
   readonly rowNumbers: Float64Array | null;
   #rowNumber: FlatVector | null;
+  #outputFixed = 0;
   rowsOut = 0;
   constructor(
     readonly sorter: Sorter,
@@ -3047,6 +3241,60 @@ class Emitter {
           };
   }
 
+  /**
+   * Sizes the output chunk for an external merge (keeping wide-decimal output chunks bounded so
+   * they leave room for open merge cursors) and returns the exact headroom `prepareMerge` must
+   * preserve for output rows and any held boundary row.
+   */
+  prepareMergedOutput(): number {
+    const sorter = this.sorter;
+    const upgradeDecimals = sorter.seenDecimal128 || sorter.seenWideDecimal;
+    let varlenCols = 0;
+    for (const type of sorter.spec.types) if (layoutOf(type) === "varlen") varlenCols++;
+    const defaultVarlen = Math.min(16 * 1024, this.out.chunkRows * 32);
+    let outVarlen =
+      varlenCols <= 2
+        ? defaultVarlen
+        : Math.min(defaultVarlen, Math.max(4096, Math.floor((64 * 1024) / varlenCols)));
+    if (
+      this.out.rows === 0 &&
+      sorter.context.chunkRows === undefined &&
+      this.out.chunkRows === BATCH_ROWS
+    ) {
+      let chunkRows = BATCH_ROWS;
+      while (
+        chunkRows > 256 &&
+        worstStoreChunkBytes(sorter.spec.types, chunkRows, outVarlen, upgradeDecimals) > 96 * 1024
+      ) {
+        chunkRows >>>= 1;
+        outVarlen = Math.min(outVarlen, chunkRows * 32);
+      }
+      if (chunkRows < BATCH_ROWS || outVarlen < defaultVarlen) {
+        this.out.close();
+        this.out = new ColumnStore(sorter.spec.types, sorter.pool, {
+          targetBytes: BATCH_TARGET_BYTES,
+          chunkRows,
+          varlenBytes: outVarlen,
+        });
+      }
+    }
+    this.#outputFixed = worstStoreChunkBytes(
+      sorter.spec.types,
+      this.out.chunkRows,
+      outVarlen,
+      upgradeDecimals,
+    );
+    const payload = sorter.seenWideDecimal
+      ? Math.max(64 * 1024, sorter.maxSpilledRowPayload)
+      : sorter.maxSpilledRowPayload;
+    const held = sorter.spec.heldRow
+      ? worstStoreChunkBytes(sorter.storeTypes, 1, 64, upgradeDecimals) +
+        sorter.maxSpilledRowPayload +
+        sorter.pageOperands
+      : 0;
+    return this.#outputFixed + payload + held;
+  }
+
   get payload(): readonly number[] {
     return this.sorter.spec.types.map((_, c) => c);
   }
@@ -3054,7 +3302,7 @@ class Emitter {
   /** Copies rows in; returns how many it took (fewer when the chunk is full: flush first). */
   take(range: Range, from: number, count: number, rowNumber: number): number {
     const before = this.out.rows;
-    const room = BATCH_ROWS - before;
+    const room = this.out.chunkRows - before;
     const n = Math.min(room, count);
     if (n <= 0) return 0;
     const taken =
@@ -3067,7 +3315,12 @@ class Emitter {
   }
 
   get full(): boolean {
-    return this.out.rows >= BATCH_ROWS;
+    return (
+      this.out.rows >= this.out.chunkRows ||
+      (this.sorter.seenWideDecimal &&
+        this.out.rows > 0 &&
+        this.out.retainedBytes >= this.#outputFixed + 64 * 1024)
+    );
   }
 
   /** Pushes the chunk; a Promise when the downstream blocks. */
@@ -3414,7 +3667,7 @@ class GeneralSortOperator implements Operator {
   async #emitMerged(): Promise<void> {
     const sorter = this.#sorter;
     const spec = this.spec;
-    await sorter.prepareMerge();
+    await sorter.prepareMerge(() => this.#emitter.prepareMergedOutput());
     let skip = spec.offset;
     let left = spec.limit ?? Infinity;
     const last = new HeldRow(sorter);
@@ -3727,7 +3980,7 @@ export class GroupTopKOperator implements Operator {
   async #emitMerged(): Promise<void> {
     const sorter = this.#sorter;
     const k = this.spec.k;
-    await sorter.prepareMerge();
+    await sorter.prepareMerge(() => this.#emitter.prepareMergedOutput());
     // The partition's first row: rows of one partition have equal partition keys.
     const first = new HeldRow(sorter);
     let rowNumber = 0,

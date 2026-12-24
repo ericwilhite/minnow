@@ -516,24 +516,30 @@ export class SpillIo {
   }
 
   /** Reads a verified, borrowed page, charged to the pool while held. Never mutate or detach it. */
-  async readPage(run: SpilledRun, index: number): Promise<{ bytes: Uint8Array; charged: number }> {
+  async readPage(
+    run: SpilledRun,
+    index: number,
+    decodeRoom = 0,
+  ): Promise<{ bytes: Uint8Array; charged: number }> {
     this.#checkOpen();
     const ref = run.pages[index];
     if (ref === undefined) throw new RangeError("No such spill page");
-    return this.readRef(run, ref);
+    return this.readRef(run, ref, decodeRoom);
   }
   /** Read a borrowed page referenced by an on-disk tape directory, with the same charge/drain. */
   async readRef(
     run: SpilledRun,
     ref: SpillPageRef,
+    decodeRoom = 0,
   ): Promise<{ bytes: Uint8Array; charged: number }> {
     this.#checkOpen();
     const file = run.file;
     if (file === null) throw new RangeError("No such spill page");
     if (!this.pool.allocate(ref.length)) {
-      // One loan covers the page and what decoding it adds (an aligned copy of a short buffer, a
-      // few BigInts); a second could not be had while the page holds the first.
-      await this.needUpTo(ref.length, ref.length + DECODE_ROOM);
+      // One loan covers the page and what decoding it adds (an aligned copy plus wide BigInts);
+      // a second could not be had while the page holds the first.
+      const extra = Math.max(DECODE_ROOM, decodeRoom);
+      await this.needUpTo(ref.length + decodeRoom, ref.length + extra);
       this.#checkOpen();
       if (!this.pool.allocate(ref.length)) throw new RangeError("A spill page could not be read");
     }

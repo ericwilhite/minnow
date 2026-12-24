@@ -259,12 +259,6 @@ function identity(from: number, count: number): { rows: Uint16Array; count: numb
   return { rows: identityRows.subarray(from, from + count), count };
 }
 
-/**
- * Sorts `ids` by `compare` (stably) in slices: insertion sort of runs of 8, then bottom-up
- * merges through `temp` (at least `ids.length`, the caller's charged scratch). Every comparison
- * counts toward the slice (`Slice.tick`), since a comparison's cost is unbounded (wide keys,
- * decoded values); copies are checked every `SLICE_ROWS` elements.
- */
 const MERGE_SLICE_CMPS = 32;
 
 /** Synchronous insertion sort of one small run (avoids generator overhead on inner comparisons). */
@@ -285,6 +279,12 @@ function insertionRunSync(
   }
 }
 
+/**
+ * Sorts `ids` by `compare` (stably) in slices: insertion sort of runs of 8, then bottom-up
+ * merges through `temp` (at least `ids.length`, the caller's charged scratch). Comparisons are
+ * checked in batches of `MERGE_SLICE_CMPS`, since a comparison's cost is unbounded (wide keys,
+ * decoded values); copies are checked every `SLICE_ROWS` elements.
+ */
 export function* mergeSortJob(
   ids: Int32Array,
   temp: Int32Array,
