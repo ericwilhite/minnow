@@ -102,6 +102,27 @@ export const CAST_ORDER_REACH = [
   "stored",
 ] as const;
 
+/** `next-enum-comparison`: enum comparisons against PostgreSQL. */
+export const ENUM_COMPARISON_REACH = [
+  "parameter",
+  "two columns",
+  "equality",
+  "order",
+  "BETWEEN",
+  "IN",
+  "IS DISTINCT FROM",
+  "CASE and NULLIF",
+  "join",
+  "aggregates",
+  "subquery",
+  "rows found",
+  "no such label",
+  "another type",
+  "indexed",
+  "UPDATE and DELETE",
+  "compacted and reopened",
+] as const;
+
 /** next/testing/added-column-defaults-pglite.test.ts: the defaults, and the rows they met. */
 export const ADDED_DEFAULT_REACH = [
   "literal default",

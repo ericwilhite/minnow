@@ -354,6 +354,11 @@ for the semver and stored-format compatibility policy.
   enum's own order, not by the text, and could return the wrong rows. `ORDER BY data::text` on a
   `JSON` column failed, and `name::status` could report a value as invalid that was in a row the query
   does not read.
+- **Comparing enum values (`@minnowdb/core`).** `WHERE status = 'shipped'` on a column of a
+  `CREATE TYPE ... AS ENUM` type failed with `0A000`, and so did `<>`, `<`, `>`, `BETWEEN`,
+  `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
+  order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
+  type too.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other

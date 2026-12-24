@@ -70,6 +70,8 @@ Define custom ordered enums and standalone sequences:
 CREATE TYPE order_status AS ENUM ('pending', 'completed', 'returned', 'cancelled')
 ```
 
+`=`, `<`, `>`, `BETWEEN`, `MIN`, `MAX`, and `ORDER BY` follow the order in which the type lists its values. So with the type above, `status < 'returned'` finds pending and completed orders. A constant that is not one of the values fails with `22P02`. To compare with `TEXT`, or to sort by the text, cast the column: `status::text`.
+
 ```sql
 CREATE SEQUENCE invoice_seq
 ```

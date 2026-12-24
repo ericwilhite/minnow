@@ -98,6 +98,7 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
   "text",
   "bytes",
   "uuid",
+  "enum",
   "json",
   "array",
 ]);
@@ -105,7 +106,6 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
 /** Kinds CASE and COALESCE can produce. */
 export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
-  "enum",
   "interval",
 ]);
 
@@ -113,7 +113,6 @@ export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind
 export const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
   "interval",
-  "enum",
 ]);
 
 const bindAll = (names: string, binding: Binding): Record<string, Binding> =>

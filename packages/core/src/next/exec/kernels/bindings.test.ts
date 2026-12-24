@@ -453,7 +453,7 @@ describe("kernel bindings onto ir/functions.ts (R19)", () => {
   });
 
   it.each([...COMPARABLE_KINDS])("compare over %s", (kind) => {
-    const type = [JSONB, INT_ARRAY, ...SQL_TYPES.map(physicalTypeOfSql)].find(
+    const type = [JSONB, INT_ARRAY, ENUM, ...SQL_TYPES.map(physicalTypeOfSql)].find(
       (candidate) => candidate.kind === kind,
     );
     if (type === undefined) throw new Error(`No type of kind ${kind}`);
