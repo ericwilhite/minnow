@@ -1645,7 +1645,12 @@ function decorrelateLateralSources(
       for (let pos = 0; pos < derived.select.length; pos++) {
         const item = derived.select[pos];
         if (item === undefined) continue;
-        const innerRef = item.expression.kind === "column" ? item.expression.reference : item.alias;
+        // Only a wrapper's items name the inner outputs: an inner item may read a table column
+        // that has the name of an output (`SELECT count(*) AS id … WHERE id = o.k`).
+        const innerRef =
+          wrapper !== undefined && item.expression.kind === "column"
+            ? item.expression.reference
+            : item.alias;
         visibleOuter.set(innerRef, join.columnAliases?.[pos] ?? item.alias);
       }
       for (const item of inner.select) {

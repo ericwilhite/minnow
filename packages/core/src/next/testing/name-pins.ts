@@ -21,6 +21,15 @@ export const PIN_ROWS: readonly string[] = [
 ];
 
 export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
+  "a LATERAL output named as a column it reads": [
+    "SELECT w.id, e.id FROM q w, LATERAL (SELECT count(*) AS id FROM q e WHERE id = w.k) e",
+    "SELECT w.id, l.id FROM q w, LATERAL (SELECT count(*) AS id FROM q x WHERE id = w.k) l",
+    "SELECT w.id, l.id FROM q w, LATERAL (SELECT count(*) AS k FROM q x WHERE id = w.k) l(id)",
+    "SELECT w.id, l.id FROM q w LEFT JOIN LATERAL (SELECT count(*) AS id FROM q x WHERE id = w.k) l ON true",
+    "SELECT w.id, l.id FROM q w, LATERAL (SELECT count(*) AS id FROM (SELECT id FROM q) x WHERE id = w.k) l",
+    "SELECT w.id, l.id, l.n FROM q w, LATERAL (SELECT count(*) AS id, sum(k) AS n FROM q x WHERE id = w.k) l",
+    "SELECT w.id, l.id, l.n FROM q w, LATERAL (SELECT count(*) AS id, count(k) + 1 AS k FROM q x WHERE id = w.k AND k = w.id) l(id, n)",
+  ],
   "a bound of VALUES and of a constant row": [
     ["VALUES (1),(2) LIMIT $1", [1]],
     ["VALUES (1),(2) OFFSET $1", [1]],
