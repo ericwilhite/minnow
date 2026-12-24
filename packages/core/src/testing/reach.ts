@@ -124,6 +124,37 @@ export const INDEX_BUILD_REACH = [
   "reopened under a smaller cap",
 ] as const;
 
+/** next/testing/index-root-generated.test.ts: what an index was logged on, and what roots it met. */
+export const INDEX_ROOT_REACH = [
+  "index logged",
+  "indexed after its TRUNCATE in one transaction",
+  "truncated after its index in one transaction",
+  "indexed after all its rows were deleted",
+  "indexed in the transaction that made it",
+  "indexed under a dropped table's name",
+  "several indexes in one transaction",
+  "index dropped in the transaction that made it",
+  "support index rebuilt by ALTER TABLE",
+  "truncated while a build is pending",
+  "index dropped while a build is pending",
+  "root published below a pending build",
+  "root published below the DROP of a table no root had",
+  "builds in sorted pieces",
+  "index builds replayed",
+  "several builds in sorted pieces replayed",
+  "several tables' builds in sorted pieces replayed",
+  "rows staged for an empty table whose root lacks its index",
+  "power lost after the commit",
+  "power lost at a storage step",
+] as const;
+
+/** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
+export const MANY_TABLES_REACH = [
+  "tables' metadata moved together",
+  "tables flushed together",
+  "tables imported together",
+] as const;
+
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
 export const TRIGGER_DEFAULT_REACH = [
   "INSERT VALUES",
@@ -17451,4 +17482,23 @@ export const LATERAL_CHAIN_REACH = [
   "outer filter",
   "rows",
   "empty chain result",
+] as const;
+
+/** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
+export const KEYLESS_UNIQUE_REACH = [
+  "nullable",
+  "NOT NULL",
+  "column constraint",
+  "table constraint",
+  "two UNIQUE columns",
+  "composite UNIQUE",
+  "several NULLs stored",
+  "NULL refused by NOT NULL",
+  "duplicate refused",
+  "conflict updated",
+  "conflict skipped",
+  "set to NULL",
+  "set from NULL",
+  "NULL rows deleted",
+  "flushed and compacted",
 ] as const;

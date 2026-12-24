@@ -12064,12 +12064,23 @@ class Parser {
         }
       }
     }
-    // Preserve the released single-UNIQUE row-addressing behavior when no PRIMARY KEY was
-    // declared. Additional UNIQUE constraints remain independently enforced secondary keys.
-    const promotedUnique =
-      primaryKey === undefined && uniqueConstraints[0]?.columns.length === 1
-        ? uniqueConstraints.shift()
-        : undefined;
+    // With no PRIMARY KEY, the first UNIQUE constraint on one NOT NULL column is the row key; the
+    // others remain independently enforced secondary keys. A key takes no NULL, and PostgreSQL's
+    // UNIQUE takes any number, so a nullable column is no key. The 0.x engine keeps its released
+    // behavior: its first UNIQUE constraint, if it has one column, is the key and refuses NULL.
+    const promoted =
+      primaryKey !== undefined
+        ? -1
+        : recordDeclaredTypes
+          ? uniqueConstraints.findIndex(
+              (constraint) =>
+                constraint.columns.length === 1 &&
+                columns.find(({ name }) => name === constraint.columns[0])?.nullable !== true,
+            )
+          : uniqueConstraints[0]?.columns.length === 1
+            ? 0
+            : -1;
+    const promotedUnique = promoted < 0 ? undefined : uniqueConstraints.splice(promoted, 1)[0];
     const uniqueKey = primaryKey?.length === 1 ? primaryKey[0] : promotedUnique?.columns[0];
     const primaryNames = new Set(primaryKey ?? []);
     const created: CompiledStatement = {
