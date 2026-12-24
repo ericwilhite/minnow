@@ -105,6 +105,7 @@ import {
   fromWireError,
   ownerErrorRegistry,
 } from "./errors.js";
+import { fullStorageTiming } from "./full-storage-timing.js";
 import type { OwnerHostCommand, OwnerHostInit, OwnerHostStatus } from "./host.js";
 import {
   ALIVE_INTERVAL_MS,
@@ -126,7 +127,8 @@ import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
  * store name; a memory minimum above the cap (`overCap`; plain memory pressure is transient and
  * retried); or required origin persistence declined inside a worker backend opener. Automatic
  * retries stop; an explicit `start()` after the condition changed (space freed, a larger cap,
- * persistence granted) tries again.
+ * persistence granted) tries again. After a full origin so does a new request, but never sooner
+ * than `fullStorageTiming.restartMs` after the last refusal.
  */
 function isTerminalStartupError(error: unknown): error is Error {
   return (
@@ -318,6 +320,8 @@ export class OwnerConnector {
   #attachOwnerGone = false;
   /** Non-retryable startup refusal hit on the latest attempt: suppress automatic retries. */
   #terminalStartup = false;
+  /** When full storage last refused the owner's start (`Date.now()`), until one starts. */
+  #storageFullAt: number | null = null;
   /** Page is frozen or hiding (`freeze` / `pagehide`): suppress auto-restart until resumed or new activity. */
   #suspended = false;
   /** Page is hidden (`visibilityState === "hidden"`): suppress auto-restart on idle `hidden` step-down. */
@@ -433,6 +437,7 @@ export class OwnerConnector {
           this.#hostingBrokerInstance = null;
         }
         if (this.#status === "connecting") {
+          this.#storageFullAt = error instanceof StoreQuotaError ? Date.now() : null;
           if (isTerminalStartupError(error)) {
             const detail = new OwnerUnreachableError(error.message);
             this.#status = "unreachable";
@@ -1428,7 +1433,14 @@ export class OwnerConnector {
     }
     // A new request while connecting had given up: try again (bounded, as always), except after a
     // non-retryable terminal startup refusal where respawning on every request would thrash.
-    if (!this.#terminalStartup) this.#retryIfUnreachable();
+    // Full storage is the refusal that ends without the user doing anything here: new activity
+    // tries again, at most once per `fullStorageTiming.restartMs`.
+    if (
+      !this.#terminalStartup ||
+      (this.#storageFullAt !== null &&
+        Date.now() - this.#storageFullAt >= fullStorageTiming.restartMs)
+    )
+      this.#retryIfUnreachable();
     this.#updateWatch();
     this.#updateLiveness();
     this.#updateSilence();

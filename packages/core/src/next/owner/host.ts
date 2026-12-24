@@ -1,5 +1,6 @@
 import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
+import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
@@ -58,6 +59,7 @@ import {
 } from "./election.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
+import { fullStorageTiming } from "./full-storage-timing.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, type StepDown } from "./protocol.js";
 import { OwnerServer } from "./server.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
@@ -82,18 +84,19 @@ export interface OwnerHostInit {
  * Meanwhile this owner answers each request with the failure, typed. Storage freed later is found
  * by the successor, at most this long after.
  */
-export const QUOTA_RESTART_MS = 5_000;
+export const QUOTA_RESTART_MS = fullStorageTiming.restartMs;
 
-/** Whether `error`, or a cause of it, is the origin's refusal of space. */
-function causedByQuota(error: unknown): boolean {
-  let current: unknown = error;
-  for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth++) {
-    const record = current as { readonly code?: unknown; readonly cause?: unknown };
-    if (record.code === "MINNOW_STORE_QUOTA") return true;
-    current = record.cause;
-  }
-  return false;
+/** What an owner tells its host while the origin's storage is full. */
+export interface StorageFullWatch {
+  /** Storage became full: writes are refused from now on, reads go on. */
+  full(refusal: StoreQuotaError): void;
+  /** There is room again: an owner started now can write. */
+  room(): void;
 }
+
+/** The context of the diagnostic an owner sends its clients when storage becomes full. */
+export const STORAGE_FULL_CONTEXT =
+  "storage: the browser refused space; writes are refused until space is freed";
 
 /** Messages the host posts to its page. */
 export type OwnerHostStatus =
@@ -155,6 +158,8 @@ export interface OwnerEngineFactory<F> {
    * this opened fence while no request is reporting it directly. Returns an unsubscribe callback.
    */
   onFatalFailure?(fence: F, listener: (error: Error) => void): () => void;
+  /** Optional reports about full storage (one watch per opened fence). Returns its end. */
+  watchFullStorage?(fence: F, watch: StorageFullWatch): () => void;
 }
 
 export interface OwnerHost {
@@ -343,9 +348,10 @@ async function startHost<F>(
         console.error("Owner fatal storage/write-path failure; stepping down", error);
         void stop("closing", true, true);
       };
-      const wait = causedByQuota(error)
-        ? readyAt + (deps.quotaRestartMs ?? QUOTA_RESTART_MS) - performance.now()
-        : 0;
+      const wait =
+        quotaRefusal(error) !== null
+          ? readyAt + (deps.quotaRestartMs ?? QUOTA_RESTART_MS) - performance.now()
+          : 0;
       if (wait <= 0) stepDown();
       else if (stopped === null) quotaStepDown = setTimeout(stepDown, wait);
     },
@@ -684,6 +690,12 @@ async function startHost<F>(
     server.reportFatal(error, "write-path: background storage failure; stepping down");
   });
   if (unwatchHealth !== undefined) lossWatches.push(unwatchHealth);
+  const unwatchFull = factory.watchFullStorage?.(fence, {
+    full: (refusal) => server.broadcastDiagnostic("maintenance", STORAGE_FULL_CONTEXT, refusal),
+    // Its successor replays the log and writes again; this owner's memory holds refused rows.
+    room: () => void stop("closing", true, true),
+  });
+  if (unwatchFull !== undefined) lossWatches.push(unwatchFull);
 
   // Announce this owner, now registered: a client connected to a previous owner (idle, its port
   // dead without a word) learns of the change at once and reconnects (connector.ts "Losing the
@@ -713,7 +725,7 @@ async function startHost<F>(
     lifecycle(event, platform) {
       if (stopped !== null) return;
       const action = lifecycleAction(event, platform);
-      if (action === "flush") void engine.flushPending();
+      if (action === "flush") void engine.flushPending().catch(() => undefined);
       else if (action === "stepDown") void stop("hidden", true);
       else if (action === "terminate") void stop(event === "freeze" ? "freeze" : "pagehide", true);
     },

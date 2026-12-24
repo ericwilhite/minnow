@@ -379,7 +379,18 @@ export interface StoreSession {
   writeLogHeader(slot: 0 | 1, bytes: Uint8Array): Promise<void>;
   /** Guarantee 3. */
   flushLog(): Promise<void>;
-  /** Cuts the body to `length` bytes, durably. Recovery uses it to drop an invalid tail. */
+  /**
+   * Cuts the body to `length` bytes, durably. Recovery uses it to drop an invalid tail, and the
+   * log appender to settle a refused append.
+   *
+   * **Refused space.** Any call may reject with `StoreQuotaError`. It then stored nothing that
+   * counts: `publish` did not publish (the previous root stays the durable one), a data write may
+   * have left bytes no root reaches, and log bytes appended since the last `flushLog` may or may
+   * not be there. A session may refuse every later mutation with the same error, except that
+   * `truncateLog(length)`, for a `length` no later than the last flushed end, still runs. It needs
+   * no space. Once it resolves nothing past `length` will ever be replayed, and the log and fresh
+   * data may be written again. No root may be published through that session afterwards.
+   */
   truncateLog(length: number): Promise<void>;
   /** Empties the body and both header slots, durably. */
   resetLog(): Promise<void>;

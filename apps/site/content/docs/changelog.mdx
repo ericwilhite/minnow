@@ -329,6 +329,16 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Full browser storage (`@minnowdb/core`).** When the browser refuses more space, reads now keep
+  working: queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, and
+  `checkIntegrity()`. Before, most of them failed until space was freed. Writes fail with
+  `StoreQuotaError`, which now always means that nothing was stored. After space is freed, writes work
+  again on their own, also for a database opened with `MinnowDatabase.open()`, which stayed broken
+  until it was reopened. An existing OPFS database opens on a full disk, and after an open that failed,
+  statements report `StoreQuotaError`, not `OwnerUnreachableError`. A request already sent then still
+  fails with `OwnerUnreachableError`, with the `StoreQuotaError` as its `cause`. `DELETE` still cannot free space
+  on a full disk. The stored format does not change. See
+  [When storage is full](/docs/storage#when-storage-is-full).
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
@@ -493,8 +503,6 @@ for the semver and stored-format compatibility policy.
   Temporary OPFS failures in Safari and Chrome are retried. `listDatabases()` and `deleteDatabase()`
   check that an IndexedDB database belongs to Minnow 1.0 before they list or delete it. An OPFS
   database whose log file is missing or cut short is refused, not opened as if it were complete.
-  When browser storage is full, the database no longer restarts over and over without answering:
-  requests get an answer or an error between restarts.
 - **Live queries and migrations (`@minnowdb/core`).** Live queries no longer miss some updates to
   columns outside the primary key. `db.migrate()` accepts a nullable column that was added with
   `ALTER TABLE ... ADD COLUMN ... DEFAULT`. Refusing to rename or drop a column that a view uses now

@@ -642,7 +642,7 @@
               "name": "Owner",
               "kind": "type",
               "declarations": [
-                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    close(): Promise<void>;\n}"
+                "export interface Owner {\n    readonly server: OwnerServer;\n    readonly engine: OwnerEngine;\n    readonly governor: Governor;\n    readonly spill: SpillService;\n    accept(port: ServerPort): void;\n    onReopenDue(listener: () => void): void;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -656,7 +656,7 @@
               "name": "OwnerUnreachableError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n    });\n}"
+                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n        readonly cause?: unknown;\n    });\n}"
               ]
             },
             {
@@ -1894,7 +1894,7 @@
               "name": "OwnerUnreachableError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n    });\n}"
+                "export declare class OwnerUnreachableError extends MinnowError {\n    readonly code = \"MINNOW_OWNER_UNREACHABLE\";\n    readonly name = \"OwnerUnreachableError\";\n    readonly sequence: number | null;\n    readonly effect: \"none\" | \"unknown\";\n    readonly detail: string;\n    constructor(detail: string, options?: {\n        readonly sequence?: number;\n        readonly effect?: \"none\" | \"unknown\";\n        readonly read?: boolean;\n        readonly cause?: unknown;\n    });\n}"
               ]
             },
             {

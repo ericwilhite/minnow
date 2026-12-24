@@ -1,14 +1,24 @@
-/** Local, no-broker facade over the real native owner. Published default switch is held. */
+/**
+ * Local, no-broker facade over the real native owner. Published default switch is held.
+ *
+ * ## Full storage
+ * An owner that storage refused space answers reads and refuses writes until it is closed and
+ * opened again (`Owner.onReopenDue`). This facade does that itself, on the same client: requests
+ * made meanwhile wait and go to the new owner. If the disk is too full even to open, requests fail
+ * with `StoreQuotaError` and the open is tried again every `fullStorageTiming.restartMs`.
+ */
+import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
 import { createLocalChannel } from "./local-port.js";
+import { fullStorageTiming } from "./full-storage-timing.js";
 import { openOwner, type OwnerBootOptions } from "./native-boot.js";
 export class MinnowDatabase extends MinnowDatabaseClient {
   static async open(input: OwnerBootOptions): Promise<MinnowDatabase> {
     const options = { ...input };
-    const owner = await openOwner(options);
+    let owner = await openOwner(options);
     let activeChannel = createLocalChannel();
     const client = new ProtocolClient();
     const statusListeners = new Set<(status: ClientStatus) => void>();
@@ -17,6 +27,14 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     let replaced: DatabaseReplacedError | null = null;
     let reconnecting: Promise<void> | null = null;
     let stopMessage = "The local native owner stopped";
+    /** The refusal that keeps the store from opening again, while it does. */
+    let storageFull: StoreQuotaError | null = null;
+    let reopening: Promise<void> | null = null;
+    let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopped = () =>
+      storageFull === null
+        ? new OwnerUnreachableError(stopMessage)
+        : new StoreQuotaError(storageFull.message);
     const setStatus = (next: ClientStatus) => {
       if (currentStatus === next) return;
       currentStatus = next;
@@ -59,12 +77,53 @@ export class MinnowDatabase extends MinnowDatabaseClient {
           });
         reconnecting = attempt;
       };
+      const serve = async (next: ReturnType<typeof createLocalChannel>) => {
+        const previous = activeChannel;
+        activeChannel = next;
+        previous.port1.close();
+        previous.port2.close();
+        owner.accept(next.port2);
+        await client.reconnect(next.port1);
+      };
+      const isClosed = () => closed; // Read again after each await.
+      const reopen = () => {
+        if (closed || replaced !== null || reopening !== null) return;
+        setStatus("reconnecting");
+        const attempt = (async () => {
+          await owner.close().catch((error: unknown) => {
+            console.error("Native owner close before reopening failed", error);
+          });
+          if (isClosed()) return;
+          // The caller's signal bounded the first open only.
+          const again = { ...options };
+          delete again.signal;
+          owner = await openOwner(again);
+          if (isClosed()) return;
+          owner.onReopenDue(reopen);
+          await serve(createLocalChannel());
+          storageFull = null;
+          if (!isClosed() && !client.gaveUp) setStatus("ready");
+        })()
+          .catch((error: unknown) => {
+            if (closed || replaced !== null) return;
+            storageFull = quotaRefusal(error);
+            stopMessage = `The local native owner could not open again (${error instanceof Error ? error.message : String(error)})`;
+            client.giveUp(stopMessage, error instanceof Error ? error : undefined);
+            setStatus("unresponsive");
+            if (storageFull !== null) reopenTimer = setTimeout(reopen, fullStorageTiming.restartMs);
+          })
+          .finally(() => {
+            if (reopening === attempt) reopening = null;
+          });
+        reopening = attempt;
+      };
+      owner.onReopenDue(reopen);
       client.onDatabaseReplaced = (error) => {
         replaced = error;
         setStatus("closed");
       };
       client.onStepDown = (reason) => {
-        if (closed || replaced !== null) return;
+        if (closed || replaced !== null || reopening !== null) return;
         stopMessage = `The local native owner stopped (${reason})`;
         client.giveUp(stopMessage);
         setStatus("unresponsive");
@@ -73,25 +132,24 @@ export class MinnowDatabase extends MinnowDatabaseClient {
         get ready() {
           if (closed) return Promise.reject(new ClientClosedError());
           if (replaced !== null) return Promise.reject(replaced);
-          if (reconnecting !== null) {
-            return reconnecting.then(() => {
+          const settling = reopening ?? reconnecting;
+          if (settling !== null) {
+            return settling.then(() => {
               if (closed) throw new ClientClosedError();
               if (replaced !== null) throw replaced;
-              if (client.gaveUp) throw new OwnerUnreachableError(stopMessage);
+              if (client.gaveUp) throw stopped();
             });
           }
-          return client.gaveUp
-            ? Promise.reject(new OwnerUnreachableError(stopMessage))
-            : Promise.resolve();
+          return client.gaveUp ? Promise.reject(stopped()) : Promise.resolve();
         },
         status: () =>
           closed || replaced !== null || currentStatus === "closed"
             ? "closed"
-            : client.gaveUp
+            : client.gaveUp && reopening === null
               ? "unresponsive"
-              : client.connected
+              : client.connected && reopening === null
                 ? "ready"
-                : reconnecting !== null
+                : reconnecting !== null || reopening !== null
                   ? "reconnecting"
                   : "connecting",
         subscribeStatus: (listener) => {
@@ -103,9 +161,11 @@ export class MinnowDatabase extends MinnowDatabaseClient {
         },
         close: async () => {
           closed = true;
+          clearTimeout(reopenTimer);
           setStatus("closed");
           statusListeners.clear();
           try {
+            await reopening;
             await owner.close();
           } finally {
             activeChannel.port1.close();

@@ -942,10 +942,19 @@ async function openFiles(
     }
     // The durable identity is recorded before any other file is created or changed.
     // Pre-allocate both 512-byte epoch slots at initial creation so reopens near quota never fail
-    // trying to grow `epoch` from 40 B to 552 B.
+    // trying to grow `epoch` from 40 B to 552 B. Written as zeros, not only sized: a browser may
+    // charge a sparse file for its bytes when they are first written, and a full disk would then
+    // refuse the next owner its identity.
     beforeMutation();
     const mappedEpoch = new QuotaMappedFile(epochFile, () => false);
-    if (epochFile.getSize() === 0) mappedEpoch.truncate(2 * EPOCH_SLOT_BYTES);
+    if (epochFile.getSize() === 0) {
+      try {
+        mappedEpoch.write(new Uint8Array(2 * EPOCH_SLOT_BYTES), { at: 0 });
+      } catch (error) {
+        epochFile.truncate(0); // Unsized again, so the next open reserves both slots.
+        throw error;
+      }
+    }
     writeIdentity(mappedEpoch, expected, next, unused);
     const missing = OPFS_FILE_NAMES.filter((name) => !existing.has(name));
     const created = await openHandles(directory, missing, true, handles);

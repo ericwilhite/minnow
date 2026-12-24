@@ -17,6 +17,7 @@ import {
   isSharedMemory,
   viewedBuffer,
 } from "../buffer-brand.js";
+import { StoreQuotaError } from "../storage-errors.js";
 import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
@@ -896,7 +897,12 @@ export class LiveRuntime {
     }
     try {
       const durable = this.engine.durable(lsn);
-      if (durable !== null) await durable;
+      if (durable !== null)
+        await durable.catch((error: unknown) => {
+          // Full storage refused that commit: it does not exist, and what does stays readable
+          // (access/write-path.ts "Full storage"). The pins below take the committed state.
+          if (!(error instanceof StoreQuotaError)) throw error;
+        });
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- close can run during durability/admission.
       if (this.#closed) return;
       // No await between these pins: every session captures the same committed state.

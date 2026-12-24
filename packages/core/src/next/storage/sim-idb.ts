@@ -18,7 +18,10 @@
  * - **Processes.** Every backend over one disk shares one database, as tabs share an origin's
  *   IndexedDB. After `disk.powerLoss()` the next user reloads it from the log (a new process).
  *
- * Not modelled: parallel readonly transactions, quota, version changes, blocked opens.
+ * - **Refused commits.** A write the disk refuses (quota-disk.test-support.ts) aborts the whole
+ *   transaction: nothing of it stays, in memory or in the log.
+ *
+ * Not modelled: parallel readonly transactions, version changes, blocked opens.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
 import type { SyncFile } from "./contract.js";
@@ -396,7 +399,12 @@ class SimDatabase {
     }
     // A crash while committing (SimulatedCrash from the disk) rejects the transaction. A
     // transaction that changed nothing writes and flushes nothing.
-    this.#commit(ops, mode === "readwrite" && durability === "strict");
+    try {
+      this.#commit(ops, mode === "readwrite" && durability === "strict");
+    } catch (error) {
+      for (const restore of undo.reverse()) restore();
+      throw error;
+    }
   }
 }
 
