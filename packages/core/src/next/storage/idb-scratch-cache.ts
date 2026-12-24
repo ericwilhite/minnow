@@ -21,8 +21,11 @@ export const IDB_SCRATCH_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const IDB_SCRATCH_CACHE_ENTRIES = 256;
 export const IDB_SCRATCH_ENTRY_BYTES = 256;
 export const IDB_SCRATCH_CONTROL_BYTES = 2048;
-/** Minimum governor cap at which IndexedDB scratch reserves a dedicated 1 MiB I/O batching floor. */
-export const IDB_SCRATCH_IO_FLOOR_MIN_CAP = 20 * 1024 * 1024;
+/** Minimum governor cap at which IndexedDB scratch reserves a dedicated 1 MiB I/O batching floor.
+ * Below 64 MiB, every MiB of ordinary memory stays available to tight-cap queries and writes
+ * (e.g. 22 MiB DELETE ... RETURNING and 24 MiB sort/group), while the cache still batches via
+ * evictable `CacheMemory` whenever headroom exists. */
+export const IDB_SCRATCH_IO_FLOOR_MIN_CAP = 64 * 1024 * 1024;
 /** Dedicated write/read batching floor for IndexedDB scratch when `capBytes >= IDB_SCRATCH_IO_FLOOR_MIN_CAP`. */
 export const IDB_SCRATCH_IO_FLOOR_BYTES = 1024 * 1024;
 /** Maximum dirty bytes flushed together in one write-eviction batch (keeps IDB tx duration bounded). */

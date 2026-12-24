@@ -520,8 +520,10 @@ describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", (
     reach.assertReached();
   });
 
-  it("scales ioBuffer floor cleanly at the 20 MiB threshold", () => {
+  it("scales ioBuffer floor cleanly at the 64 MiB threshold without taking tight-cap memory", () => {
     expect(idbScratchIoFloorBytesFor(undefined)).toBe(0);
+    expect(idbScratchIoFloorBytesFor(22 * 1024 * 1024)).toBe(0);
+    expect(idbScratchIoFloorBytesFor(32 * 1024 * 1024)).toBe(0);
     expect(idbScratchIoFloorBytesFor(IDB_SCRATCH_IO_FLOOR_MIN_CAP - 1)).toBe(0);
     expect(idbScratchIoFloorBytesFor(IDB_SCRATCH_IO_FLOOR_MIN_CAP)).toBe(
       IDB_SCRATCH_IO_FLOOR_BYTES,
