@@ -265,6 +265,26 @@ function identity(from: number, count: number): { rows: Uint16Array; count: numb
  * counts toward the slice (`Slice.tick`), since a comparison's cost is unbounded (wide keys,
  * decoded values); copies are checked every `SLICE_ROWS` elements.
  */
+const MERGE_SLICE_CMPS = 32;
+
+/** Synchronous insertion sort of one small run (avoids generator overhead on inner comparisons). */
+function insertionRunSync(
+  ids: Int32Array,
+  lo: number,
+  hi: number,
+  compare: (a: number, b: number) => number,
+): void {
+  for (let i = lo + 1; i < hi; i++) {
+    const value = ids[i] ?? 0;
+    let j = i - 1;
+    for (; j >= lo; j--) {
+      if (compare(ids[j] ?? 0, value) <= 0) break;
+      ids[j + 1] = ids[j] ?? 0;
+    }
+    ids[j + 1] = value;
+  }
+}
+
 export function* mergeSortJob(
   ids: Int32Array,
   temp: Int32Array,
@@ -274,18 +294,8 @@ export function* mergeSortJob(
   const n = ids.length;
   const run = 8;
   for (let lo = 0; lo < n; lo += run) {
-    const hi = Math.min(n, lo + run);
-    for (let i = lo + 1; i < hi; i++) {
-      const value = ids[i] ?? 0;
-      let j = i - 1;
-      for (; j >= lo; j--) {
-        const order = compare(ids[j] ?? 0, value);
-        if (slice.tick()) yield;
-        if (order <= 0) break;
-        ids[j + 1] = ids[j] ?? 0;
-      }
-      ids[j + 1] = value;
-    }
+    insertionRunSync(ids, lo, Math.min(n, lo + run), compare);
+    if (slice.due()) yield;
   }
   if (n <= run) return;
   let from: Int32Array = ids;
@@ -298,16 +308,25 @@ export function* mergeSortJob(
       let j = mid;
       let k = lo;
       while (i < mid && j < hi) {
-        to[k++] = compare(from[i] ?? 0, from[j] ?? 0) <= 0 ? (from[i++] ?? 0) : (from[j++] ?? 0);
-        if (slice.tick()) yield;
+        let cmps = MERGE_SLICE_CMPS;
+        while (cmps-- > 0 && i < mid && j < hi) {
+          to[k++] = compare(from[i] ?? 0, from[j] ?? 0) <= 0 ? (from[i++] ?? 0) : (from[j++] ?? 0);
+        }
+        if (slice.due()) yield;
       }
       while (i < mid) {
-        to[k++] = from[i++] ?? 0;
-        if ((k & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+        const end = Math.min(mid, i + SLICE_ROWS);
+        to.set(from.subarray(i, end), k);
+        k += end - i;
+        i = end;
+        if (i < mid && slice.due()) yield;
       }
       while (j < hi) {
-        to[k++] = from[j++] ?? 0;
-        if ((k & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+        const end = Math.min(hi, j + SLICE_ROWS);
+        to.set(from.subarray(j, end), k);
+        k += end - j;
+        j = end;
+        if (j < hi && slice.due()) yield;
       }
     }
     const swap = from;
@@ -1678,13 +1697,12 @@ export function* msdSort(
     if (hi <= wantLo || lo >= wantHi) return;
     if (hi - lo <= LEAF_ROWS) {
       msdLeaf6(tuples, lo, hi);
-    } else {
+    } else if (refine !== null) {
       // Every prefix byte was already consumed (all prefixes in [lo, hi) are equal).
-      if (refine !== null) {
-        yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
-        return;
-      }
-      msdLeaf6(tuples, lo, hi);
+      yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
+      return;
+    } else {
+      return;
     }
     if (refine !== null)
       yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
@@ -1736,6 +1754,7 @@ export function* msdSort(
       if (slice.due()) yield;
     }
     tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
+    let leafRows = 0;
     for (let d = 0; d < buckets; d++) {
       const start = lo + (starts[d] ?? 0);
       const end = lo + (starts[d + 1] ?? 0);
@@ -1756,7 +1775,11 @@ export function* msdSort(
             wantLo,
             wantHi,
           );
-        if ((d & 63) === 63 && slice.due()) yield;
+        leafRows += end - start;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
       }
     }
     if (slice.due()) yield;
@@ -1847,6 +1870,7 @@ export function* msdSort4(
       if (slice.due()) yield;
     }
     tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
+    let leafRows = 0;
     for (let d = 0; d < buckets; d++) {
       const start = lo + (starts[d] ?? 0);
       const end = lo + (starts[d + 1] ?? 0);
@@ -1867,7 +1891,11 @@ export function* msdSort4(
             wantLo,
             wantHi,
           );
-        if ((d & 63) === 63 && slice.due()) yield;
+        leafRows += end - start;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
       }
     }
     if (slice.due()) yield;
@@ -1940,7 +1968,10 @@ function* refineRuns(
           eq = false;
           break;
         }
-      if (eq) continue;
+      if (eq) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+        continue;
+      }
     }
     const length = i - start;
     if (length > 1 && i > wantLo && start < wantHi) {
@@ -1961,9 +1992,15 @@ function* refineRuns(
         const base = scratch.byteOffset + start * stride * 4;
         const ids = new Int32Array(scratch.buffer, base, length);
         const temp = new Int32Array(scratch.buffer, base + length * 4, length);
-        for (let k = 0; k < length; k++) ids[k] = tuples[(start + k) * stride + prefixWords] ?? 0;
+        for (let k = 0; k < length; k++) {
+          ids[k] = tuples[(start + k) * stride + prefixWords] ?? 0;
+          if ((k & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
         yield* mergeSortJob(ids, temp, refine, slice);
-        for (let k = 0; k < length; k++) tuples[(start + k) * stride + prefixWords] = ids[k] ?? 0;
+        for (let k = 0; k < length; k++) {
+          tuples[(start + k) * stride + prefixWords] = ids[k] ?? 0;
+          if ((k & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
       }
     }
     start = i;
