@@ -46,6 +46,61 @@ export class RowRequest extends Error {
   }
 }
 
+interface SelectionSnapshot {
+  readonly rows: Uint16Array | null;
+  readonly count: number;
+}
+
+const ALL_ROWS_SNAPSHOT: SelectionSnapshot = { rows: null, count: -1 };
+
+function snapshotSelection(rows: Selection | null): SelectionSnapshot {
+  if (rows === null) return ALL_ROWS_SNAPSHOT;
+  const copy = new Uint16Array(rows.count);
+  copy.set(rows.rows.subarray(0, rows.count));
+  return { rows: copy, count: rows.count };
+}
+
+function cloneSelection(rows: Selection | null): Selection | null {
+  if (rows === null) return null;
+  const copy = new Uint16Array(rows.count);
+  copy.set(rows.rows.subarray(0, rows.count));
+  return { rows: copy, count: rows.count };
+}
+
+function sameSelection(cached: SelectionSnapshot | undefined, rows: Selection | null): boolean {
+  if (cached === undefined) return false;
+  if (rows === null) return cached.rows === null;
+  if (cached.rows === null || cached.count !== rows.count) return false;
+  const a = cached.rows;
+  const b = rows.rows;
+  for (let i = 0; i < cached.count; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+let forcedRowYieldEvery = 0;
+let forcedRowYieldTick = 0;
+
+/**
+ * Test-only seam: forces `RowExpressionHost` to suspend deterministically every `every`
+ * slice/node checkpoints (`0` disables).
+ */
+export function setForcedRowYieldForTest(every: number): void {
+  forcedRowYieldEvery = every > 0 ? Math.floor(every) : 0;
+  forcedRowYieldTick = 0;
+}
+
+function shouldForceRowYield(): boolean {
+  return forcedRowYieldEvery > 0 && ++forcedRowYieldTick % forcedRowYieldEvery === 0;
+}
+
+class ForcedYieldSlice extends Slice {
+  override due(): boolean {
+    return shouldForceRowYield() || super.due();
+  }
+}
+
 export function isRowSuspension(error: unknown): error is RowRequest {
   return error instanceof RowRequest;
 }
@@ -166,7 +221,7 @@ export function ensureRowExpressionHost(
 }
 
 export class RowExpressionHost implements JsonHost {
-  readonly slice = new Slice(YIELD_INTERVAL_MS);
+  readonly slice: Slice;
   readonly #arena: OutputArena;
   readonly #options: RowExpressionHostOptions;
   readonly #nodes: SlicedEvalNode[] = [];
@@ -175,6 +230,7 @@ export class RowExpressionHost implements JsonHost {
   readonly #requests = new Map<SlicedEvalNode, RowRequest>();
   readonly #completed = new Map<SlicedEvalNode, number>();
   readonly #values = new Map<SlicedEvalNode, Vector>();
+  readonly #valueRows = new Map<SlicedEvalNode, SelectionSnapshot>();
   readonly #stack: SlicedEvalNode[] = [];
   #epoch = 0;
   #asyncMode = false;
@@ -187,6 +243,10 @@ export class RowExpressionHost implements JsonHost {
   #progressBudget: ByteCharge | null = null;
 
   constructor(arena: OutputArena, options: RowExpressionHostOptions = {}) {
+    this.slice =
+      forcedRowYieldEvery > 0
+        ? new ForcedYieldSlice(YIELD_INTERVAL_MS)
+        : new Slice(YIELD_INTERVAL_MS);
     this.#arena = arena;
     this.#options = options;
     this.#variableCharge = arena.charge;
@@ -195,6 +255,10 @@ export class RowExpressionHost implements JsonHost {
     installJsonHost(arena, this);
     rowHosts.set(arena, this);
     arena.onVarlenRetire(() => this.retire());
+  }
+
+  get volatileEpoch(): number {
+    return this.#suspendable || this.#asyncMode ? this.#epoch : 0;
   }
 
   /** Redirects variable-expression buffer charges to a dedicated grant (must be called while `#rowBytes === 0`). */
@@ -295,6 +359,7 @@ export class RowExpressionHost implements JsonHost {
         child.reset();
         this.#completed.delete(child);
         this.#values.delete(child);
+        this.#valueRows.delete(child);
       }
     }
     dependencies.clear();
@@ -302,15 +367,22 @@ export class RowExpressionHost implements JsonHost {
 
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
     if (this.#completed.get(node) === this.#epoch) {
-      const value = this.#values.get(node);
-      if (value === undefined) throw new Error("Missing row expression value");
-      return value;
+      if (sameSelection(this.#valueRows.get(node), rows)) {
+        const value = this.#values.get(node);
+        if (value === undefined) throw new Error("Missing row expression value");
+        return value;
+      }
+      // Same node re-entered in this epoch with a different selection: discard stale rows.
+      node.reset();
+      this.#completed.delete(node);
+      this.#values.delete(node);
+      this.#valueRows.delete(node);
     }
-    if (this.#asyncMode) {
+    if (this.#asyncMode || (this.#suspendable && shouldForceRowYield())) {
       const request = this.#requests.get(node);
       if (request === undefined) throw new Error("Unregistered row expression kernel");
       request.batch = batch;
-      request.rows = rows;
+      request.rows = cloneSelection(rows);
       request.job = null;
       throw request;
     }
@@ -324,7 +396,8 @@ export class RowExpressionHost implements JsonHost {
       }
     }
     this.#stack.push(node);
-    const job = node.run(batch, rows);
+    const evalRows = this.#suspendable ? cloneSelection(rows) : rows;
+    const job = node.run(batch, evalRows);
     let suspended = false;
     try {
       let step: IteratorResult<void | Promise<void>, Vector> = job.next();
@@ -332,7 +405,7 @@ export class RowExpressionHost implements JsonHost {
         const request = this.#requests.get(node);
         if (request === undefined) throw new Error("Unregistered row expression kernel");
         request.batch = batch;
-        request.rows = rows;
+        request.rows = evalRows;
         request.job = job;
         suspended = true;
         throw request;
@@ -344,6 +417,7 @@ export class RowExpressionHost implements JsonHost {
       if (this.#suspendable) {
         this.#completed.set(node, this.#epoch);
         this.#values.set(node, step.value);
+        this.#valueRows.set(node, snapshotSelection(evalRows));
       }
       return step.value;
     } catch (error) {
@@ -397,6 +471,7 @@ export class RowExpressionHost implements JsonHost {
           const value = await runSliced(job, this.slice, () => this.check());
           this.#completed.set(suspended.node, this.#epoch);
           this.#values.set(suspended.node, value);
+          this.#valueRows.set(suspended.node, snapshotSelection(suspended.rows));
         } catch (error) {
           suspended.node.discard(job);
           suspended.node.reset();
@@ -407,12 +482,16 @@ export class RowExpressionHost implements JsonHost {
       } else {
         await this.#computeAsync(suspended);
       }
-      for (;;) {
+      const maxReplays = Math.max(16, this.#nodes.length * 4);
+      for (let replays = 0; ; replays++) {
         this.check();
         try {
           return fn();
         } catch (error) {
           if (!(error instanceof RowRequest)) throw error;
+          if (replays >= maxReplays) {
+            throw new Error("Row expression replay did not converge (non-deterministic selection)");
+          }
           await this.#computeAsync(error);
         }
       }
@@ -442,6 +521,7 @@ export class RowExpressionHost implements JsonHost {
           }
           this.#completed.set(request.node, this.#epoch);
           this.#values.set(request.node, value);
+          this.#valueRows.set(request.node, snapshotSelection(request.rows));
           return;
         } catch (error) {
           if (!(error instanceof RowRequest)) throw error;
@@ -465,15 +545,30 @@ export class RowExpressionHost implements JsonHost {
     this.check();
     if (this.#nodes.length === 0) return fn();
     this.#epoch++;
+    return this.continueAsync(fn);
+  }
+
+  /**
+   * Continues evaluating `fn` in async mode within the current epoch (for init-plan or sequence
+   * retries on the same batch after `evalOrSuspend` already started the epoch, so volatile
+   * scalar kernels memoized in that epoch are not re-invoked).
+   */
+  async continueAsync<T>(fn: () => T): Promise<T> {
+    this.check();
+    if (this.#nodes.length === 0) return fn();
     const previous = this.#asyncMode;
     this.#asyncMode = true;
+    const maxReplays = Math.max(16, this.#nodes.length * 4);
     try {
-      for (;;) {
+      for (let replays = 0; ; replays++) {
         this.check();
         try {
           return fn();
         } catch (error) {
           if (!(error instanceof RowRequest)) throw error;
+          if (replays >= maxReplays) {
+            throw new Error("Row expression replay did not converge (non-deterministic selection)");
+          }
           await this.#computeAsync(error);
         }
       }
@@ -486,13 +581,17 @@ export class RowExpressionHost implements JsonHost {
   retire(): void {
     this.#completed.clear();
     this.#values.clear();
+    this.#valueRows.clear();
     for (const dependencies of this.#dependencies.values()) dependencies.clear();
     for (const node of this.#nodes) {
       const request = this.#requests.get(node);
-      if (request?.job !== null && request?.job !== undefined) {
-        const job = request.job;
-        request.job = null;
-        node.discard(job);
+      if (request !== undefined) {
+        request.rows = null;
+        if (request.job !== null) {
+          const job = request.job;
+          request.job = null;
+          node.discard(job);
+        }
       }
       this.#users.set(node, 0);
       node.reset();

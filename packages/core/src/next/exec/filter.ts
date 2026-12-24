@@ -207,7 +207,7 @@ export class FilterOperator implements Operator {
                   }
                   if (this.#aborted) throw this.#reason;
                   try {
-                    sel = await host.evalAsync(() => this.#predicate.select(batch));
+                    sel = await host.continueAsync(() => this.#predicate.select(batch));
                     break;
                   } catch (retryError) {
                     if (
@@ -283,7 +283,7 @@ export class FilterOperator implements Operator {
               if (this.#aborted) throw this.#reason;
               sel =
                 host && host.nodeCount > 0
-                  ? await host.evalAsync(() => this.#predicate.select(batch))
+                  ? await host.continueAsync(() => this.#predicate.select(batch))
                   : this.#predicate.select(batch);
               if (this.#aborted) throw this.#reason;
               break;
@@ -589,7 +589,7 @@ export class ProjectOperator implements Operator {
                   }
                   this.#check();
                   try {
-                    await host.evalAsync(() => this.#evaluate(batch, 0));
+                    await host.continueAsync(() => this.#evaluate(batch, 0));
                     break;
                   } catch (retryError) {
                     if (
@@ -670,7 +670,7 @@ export class ProjectOperator implements Operator {
               }
               this.#check();
               if (host && host.nodeCount > 0)
-                await host.evalAsync(() => this.#evaluate(batch, evalStart));
+                await host.continueAsync(() => this.#evaluate(batch, evalStart));
               else this.#evaluate(batch, evalStart);
               this.#check();
               break;

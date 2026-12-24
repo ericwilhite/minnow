@@ -17502,3 +17502,24 @@ export const KEYLESS_UNIQUE_REACH = [
   "NULL rows deleted",
   "flushed and compacted",
 ] as const;
+
+/** next/testing/json-suspend-pglite.test.ts: forced-yield row-expression suspension parity. */
+export const JSON_SUSPEND_REACH = [
+  "forced yield every 1",
+  "forced yield every 2",
+  "forced yield every 3",
+  "filter suspension with downstream data error",
+  "project suspension with downstream data error",
+  "INSERT SELECT aborted by downstream error under LIMIT",
+  "init-plan retry with downstream error",
+  "sequence retry with downstream error",
+  "LIMIT before error row succeeds",
+  "LIMIT past error row fails",
+  "volatile random in WHERE before JSON",
+  "volatile random in WHERE between JSONs",
+  "volatile random in CASE with two JSON branches",
+  "volatile gen_random_uuid with JSON",
+  "volatile nextval with JSON",
+  "concurrent suspending queries",
+  "aborted suspending query",
+] as const;

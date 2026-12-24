@@ -66,6 +66,12 @@ export interface SlicedEvalNode {
 }
 export interface JsonHost {
   readonly slice: Slice;
+  /**
+   * Non-zero evaluation epoch while an expression may suspend and replay on the same batch.
+   * Volatile scalar kernels (`random`, `gen_random_uuid`) memoize per `(epoch, selection)` so
+   * replaying after a suspension never re-invokes them for the same rows.
+   */
+  readonly volatileEpoch?: number;
   memory(node: SlicedEvalNode): JsonMemory;
   inputsConsumed?(node: SlicedEvalNode): void;
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
