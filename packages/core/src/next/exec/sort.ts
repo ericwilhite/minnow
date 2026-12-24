@@ -2557,7 +2557,12 @@ class Sorter {
     this.#scanStoreDecimalTiers(store);
     const run = new SpilledRun();
     const spillTypes = this.spillTypes;
-    const charge = new StagingCharge(this.pool, this.pages, spillTypes.length, true);
+    const charge = new StagingCharge(
+      this.pool,
+      this.pages,
+      spillTypes.length,
+      this.#operandLoan !== null,
+    );
     const staging = new ColumnStore(spillTypes, charge, this.#stagingOptions());
     const columns = this.#spillColumns;
     const header = { run: this.runs.length, partition: 0 };
