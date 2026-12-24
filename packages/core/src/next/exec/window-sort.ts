@@ -164,8 +164,8 @@ class PartitionMap {
   nullGroup = -1;
   #dictionaryId = -1;
   #translated: WindowOwner<Int32Array> | null = null;
-  #fallbackOffsets: Int32Array | null = null;
-  #fallbackSetOf = new Int32Array(0);
+  #fallbackOffsets: WindowOwner<Int32Array> | null = null;
+  #fallbackCodes: WindowOwner<Int32Array> | null = null;
 
   constructor(
     readonly types: readonly PhysicalType[],
@@ -314,16 +314,13 @@ class PartitionMap {
     return id;
   }
 
-  sortOrder(): number[] {
-    const groups = this.groups;
-    const order = Array.from({ length: groups }, (_, g) => g);
-    if (groups <= 1) return order;
+  #groupComparator(): (a: number, b: number) => number {
     const values = this.values;
     const set = this.bytes;
     const nullGroup = this.nullGroup;
     if (set !== null) {
       const { arena, starts: bStarts, ends: bEnds } = set;
-      order.sort((a, b) => {
+      return (a, b) => {
         if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
         const ia = values[a] as number;
         const ib = values[b] as number;
@@ -335,15 +332,152 @@ class PartitionMap {
           bStarts[ib] ?? 0,
           bEnds[ib] ?? 0,
         );
-      });
-    } else {
-      order.sort((a, b) => {
-        if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
-        const x = values[a] ?? 0;
-        const y = values[b] ?? 0;
-        return x < y ? -1 : x > y ? 1 : 0;
-      });
+      };
     }
+    return (a, b) => {
+      if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+      const x = values[a] ?? 0;
+      const y = values[b] ?? 0;
+      return x < y ? -1 : x > y ? 1 : 0;
+    };
+  }
+
+  /** Sorts partition ids `0 .. groups - 1` into `order` in bounded slices using `temp`. */
+  *sortOrderJob(order: Int32Array, temp: Int32Array, slice: Slice): SlicedJob<void> {
+    const groups = this.groups;
+    const nullGroup = this.nullGroup;
+    let nonNull = 0;
+    for (let g = 0; g < groups; g++) {
+      if (g !== nullGroup) order[nonNull++] = g;
+      if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    }
+    if (nullGroup >= 0) order[nonNull] = nullGroup;
+    if (nonNull <= 1) return;
+    const set = this.bytes;
+    if (set !== null) {
+      yield* this.#radixSortTextGroups(order, temp, nonNull, set, slice);
+      return;
+    }
+    const subOrder = nonNull === groups ? order : order.subarray(0, nonNull);
+    const subTemp = nonNull === groups ? temp : temp.subarray(0, nonNull);
+    yield* mergeSortJob(subOrder, subTemp, this.#groupComparator(), slice);
+  }
+
+  /**
+   * Sliced MSD byte-radix sort of `count` non-null `ByteSet` partition ids in `order[0..count]`
+   * using `temp` as scatter scratch (zero per-partition heap allocations, bounded slices).
+   */
+  *#radixSortTextGroups(
+    order: Int32Array,
+    temp: Int32Array,
+    count: number,
+    set: ByteSet,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const values = this.values;
+    const { arena, starts: bStarts, ends: bEnds } = set;
+    const counts = new Int32Array(257);
+    const offsets = new Int32Array(257);
+    const stack: number[] = [0, count, 0];
+    let leafRows = 0;
+    while (stack.length > 0) {
+      const depth = stack.pop() ?? 0;
+      const hi = stack.pop() ?? 0;
+      const lo = stack.pop() ?? 0;
+      const len = hi - lo;
+      if (len <= 1) continue;
+      if (len <= 32) {
+        for (let i = lo + 1; i < hi; i++) {
+          const gKey = order[i] ?? 0;
+          const idKey = values[gKey] as number;
+          const ks = (bStarts[idKey] ?? 0) + depth;
+          const ke = bEnds[idKey] ?? 0;
+          let j = i - 1;
+          while (j >= lo) {
+            const gCur = order[j] ?? 0;
+            const idCur = values[gCur] as number;
+            if (
+              compareRanges(
+                arena,
+                (bStarts[idCur] ?? 0) + depth,
+                bEnds[idCur] ?? 0,
+                arena,
+                ks,
+                ke,
+              ) <= 0
+            ) {
+              break;
+            }
+            order[j + 1] = gCur;
+            j--;
+          }
+          order[j + 1] = gKey;
+        }
+        leafRows += len;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
+        continue;
+      }
+      // Skip any shared prefix starting at `depth` in one pass (exits on element 1 if bytes differ).
+      const id0 = values[order[lo] ?? 0] as number;
+      const s0 = (bStarts[id0] ?? 0) + depth;
+      let common = (bEnds[id0] ?? 0) - s0;
+      for (let i = lo + 1; i < hi && common > 0; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const id = values[order[i] ?? 0] as number;
+        const si = (bStarts[id] ?? 0) + depth;
+        const avail = (bEnds[id] ?? 0) - si;
+        if (avail < common) common = avail;
+        let k = 0;
+        while (k < common && arena[s0 + k] === arena[si + k]) k++;
+        common = k;
+      }
+      const d = depth + common;
+      counts.fill(0);
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const id = values[order[i] ?? 0] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        counts[bucket] = (counts[bucket] ?? 0) + 1;
+      }
+      let sum = lo;
+      for (let b = 0; b < 257; b++) {
+        offsets[b] = sum;
+        sum += counts[b] ?? 0;
+      }
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const g = order[i] ?? 0;
+        const id = values[g] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        const dst = offsets[bucket] ?? lo;
+        temp[dst] = g;
+        offsets[bucket] = dst + 1;
+      }
+      for (let at = lo; at < hi; at += SLICE_ROWS) {
+        const end = Math.min(hi, at + SLICE_ROWS);
+        order.set(temp.subarray(at, end), at);
+        if (slice.due()) yield;
+      }
+      // Bucket 0 holds strings that ended at `d` (unique in ByteSet); push remaining buckets > 1.
+      let cursor = lo + (counts[0] ?? 0);
+      for (let b = 1; b < 257; b++) {
+        const c = counts[b] ?? 0;
+        if (c > 1) stack.push(cursor, cursor + c, d + 1);
+        cursor += c;
+      }
+    }
+  }
+
+  sortOrder(): number[] {
+    const groups = this.groups;
+    const order = Array.from({ length: groups }, (_, g) => g);
+    if (groups <= 1) return order;
+    order.sort(this.#groupComparator());
     return order;
   }
 
@@ -381,29 +515,43 @@ class PartitionMap {
     return { form: "flat", type, length: 1, validity, data };
   }
 
-  reconstructColumn(gids: Int32Array, from: number, count: number): Vector | null {
+  reconstructColumn(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge: ByteCharge = this.charge,
+  ): Vector | { readonly needed: number } | null {
     const part = this.part;
     const set = this.bytes;
     if (!this.skipped || part === null || set === null) return null;
     if (this.#fallbackOffsets === null) {
+      const bytes = (set.size + 1) * 4;
+      if (!charge.allocate(bytes)) return { needed: bytes };
       const offsets = new Int32Array(set.size + 1);
       for (let id = 0; id < set.size; id++) offsets[id + 1] = set.ends[id] ?? 0;
-      const setOf = new Int32Array(this.groups).fill(-1);
-      this.byteGroup.forEach((gid, id) => {
-        setOf[gid] = id;
-      });
-      this.#fallbackOffsets = offsets;
-      this.#fallbackSetOf = setOf;
+      this.#fallbackOffsets = new WindowOwner(offsets, charge, bytes);
     }
-    const offsets = this.#fallbackOffsets;
-    const setOf = this.#fallbackSetOf;
-    const codes = new Int32Array(count);
+    if (this.#fallbackCodes === null || (this.#fallbackCodes.value?.length ?? 0) < count) {
+      const codeBytes = Math.max(count, 64) * 4;
+      if (!charge.allocate(codeBytes)) return { needed: codeBytes };
+      this.#fallbackCodes?.release();
+      const buf = new Int32Array(codeBytes / 4);
+      this.#fallbackCodes = new WindowOwner(buf, charge, codeBytes);
+    }
+    const offsets = this.#fallbackOffsets.value;
+    const codesBuf = this.#fallbackCodes.value;
+    if (offsets === null || codesBuf === null) return null;
+    const codes = codesBuf.subarray(0, count);
+    const values = this.values;
+    const nullGroup = this.nullGroup;
     let validity: Uint32Array | null = null;
     for (let i = 0; i < count; i++) {
-      const id = setOf[gids[from + i] ?? 0] ?? -1;
+      const gid = gids[from + i] ?? 0;
+      const id = gid === nullGroup ? -1 : ((values[gid] as number | undefined) ?? -1);
       if (id < 0) {
         validity ??= new Uint32Array(Math.ceil(count / 32)).fill(0xffff_ffff);
         validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        codes[i] = 0;
       } else codes[i] = id;
     }
     const type = this.types[part] ?? { kind: "text" };
@@ -424,7 +572,15 @@ class PartitionMap {
     };
   }
 
+  releaseReconstruct(): void {
+    this.#fallbackOffsets?.release();
+    this.#fallbackOffsets = null;
+    this.#fallbackCodes?.release();
+    this.#fallbackCodes = null;
+  }
+
   close(): void {
+    this.releaseReconstruct();
     this.bytes?.close();
     this.#translated?.release();
     this.#translated = null;
@@ -479,6 +635,23 @@ export class GroupedRows {
 
   get groups(): number {
     return this.#parts.groups;
+  }
+
+  get skippedPartition(): boolean {
+    return this.#parts.skipped;
+  }
+
+  partitionColumnFor(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge?: ByteCharge,
+  ): Vector | { readonly needed: number } | null {
+    return this.#parts.reconstructColumn(gids, from, count, charge);
+  }
+
+  releaseReconstruct(): void {
+    this.#parts.releaseReconstruct();
   }
 
   /** Bytes per row of the per-row arrays. */
@@ -773,43 +946,46 @@ export class GroupedRows {
     return this.#parts.partitionValue(gid);
   }
 
-  get skippedPartition(): boolean {
-    return this.#parts.skipped;
-  }
-
-  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
-    return this.#parts.reconstructColumn(gids, from, count);
-  }
-
   /**
    * Chunk k's rows as a batch of the input's columns (the fallback to the sort operator): a
    * skipped partition column comes back as a dictionary vector over the byte set.
    */
-  batchColumns(k: number): Vector[] {
+  batchColumns(k: number, charge?: ByteCharge): Vector[] | { readonly needed: number } {
     const store = this.store;
     const columns: Vector[] = this.types.map((_, c) => store.chunk(c, k));
     if (!this.#parts.skipped) return columns;
     const part = this.#parts.part;
-    const reconstructed = this.#parts.reconstructColumn(
-      this.#heldArrays.gids,
-      k * store.chunkRows,
-      columns[0]?.length ?? 0,
-    );
-    if (reconstructed !== null && part !== null) columns[part] = reconstructed;
+    if (part !== null) {
+      const reconstructed = this.#parts.reconstructColumn(
+        this.#heldArrays.gids,
+        k * store.chunkRows,
+        columns[0]?.length ?? 0,
+        charge,
+      );
+      if (reconstructed !== null) {
+        if ("needed" in reconstructed) return reconstructed;
+        columns[part] = reconstructed;
+      }
+    }
     return columns;
   }
 
   /**
-   * Frees partition map and key arrays while keeping `store` (when the partition column is stored
-   * inline), so fallback drains `store` with free grant room and keeps `SortOperator` in `"keys"`
-   * radix-sort mode rather than starving it into `"compare"` mode.
+   * Releases sort/grouping metadata that fallback/handover does not read before chunks move out,
+   * returning their bytes to the shared grant immediately (keeping `SortOperator` in `"keys"`
+   * radix-sort mode rather than starving it into `"compare"` mode).
    */
   releaseTracking(): void {
     if (this.#closed) return;
+    this.releaseSort();
     if (!this.#parts.skipped) {
       this.#parts.close();
       this.#arrays.release();
     }
+  }
+
+  prepareFallback(): void {
+    this.releaseTracking();
   }
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */
@@ -865,12 +1041,16 @@ export class GroupedRows {
     if (!this.charge.allocate(bytes)) return null;
     const allocations: object[] = [];
     const work = (this.#sortWork = new WindowOwner(allocations, this.charge, bytes));
-    // Partition ranks: ascending values, NULL last.
-    const order = this.#parts.sortOrder();
+    // Partition ranks: ascending values, NULL last (sliced so 100k text partitions stay <= 8 ms).
+    const groupOf = new Int32Array(groups);
     const rankOf = new Int32Array(groups);
-    allocations.push(order, rankOf);
-    work.own(rankOf);
-    for (let rank = 0; rank < groups; rank++) rankOf[order[rank] ?? 0] = rank;
+    allocations.push(groupOf, rankOf);
+    work.own(groupOf, rankOf);
+    yield* this.#parts.sortOrderJob(groupOf, rankOf, slice);
+    for (let rank = 0; rank < groups; rank++) {
+      rankOf[groupOf[rank] ?? 0] = rank;
+      if ((rank & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    }
     // Partition sizes, so partition r is ids[starts[r] … starts[r + 1]).
     const starts = new Int32Array(groups + 1);
     allocations.push(starts);
@@ -882,7 +1062,10 @@ export class GroupedRows {
         countPartitionsChunk(gids, rankOf, starts, at, Math.min(at + SORT_CHUNK_ROWS, n));
         if (slice.due()) yield;
       }
-      for (let r = 0; r < groups; r++) starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
+      for (let r = 0; r < groups; r++) {
+        starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
+        if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+      }
     }
     const ids = new Int32Array(n);
     const breaks = new Uint8Array(n);
@@ -922,6 +1105,7 @@ export class GroupedRows {
           const s = starts[r] ?? 0;
           const e = starts[r + 1] ?? 0;
           if (e > s) breaks[s] = 1;
+          if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
         }
       } else if (this.#firstStrict) {
         breaks.fill(1);
@@ -937,9 +1121,6 @@ export class GroupedRows {
           }
         }
       }
-      const groupOf = Int32Array.from(order);
-      allocations.push(groupOf);
-      work.own(groupOf);
       return { ids, starts, breaks, groupOf, allUniquePeers };
     }
 
@@ -963,9 +1144,6 @@ export class GroupedRows {
       yield* this.#sortRange(ids, breaks, starts[r] ?? 0, starts[r + 1] ?? 0, radix, slice);
       if ((r & 63) === 63 && slice.due()) yield;
     }
-    const groupOf = Int32Array.from(order);
-    allocations.push(groupOf);
-    work.own(groupOf);
     return { ids, starts, breaks, groupOf };
   }
 
@@ -2985,8 +3163,17 @@ export class GroupedTopK {
   }
 
   /** Reconstruct a skipped partition column for `gids[from .. from + count)` as a dictionary vector. */
-  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
-    return this.#parts.reconstructColumn(gids, from, count);
+  partitionColumnFor(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge?: ByteCharge,
+  ): Vector | { readonly needed: number } | null {
+    return this.#parts.reconstructColumn(gids, from, count, charge);
+  }
+
+  releaseReconstruct(): void {
+    this.#parts.releaseReconstruct();
   }
 
   close(): void {

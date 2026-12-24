@@ -1349,6 +1349,38 @@ export const REFUSED_BATCH_REACH = [
   "reopened without a flush",
 ] as const;
 
+/**
+ * Deterministic work-count bounds and PostgreSQL parity across sort cap sweeps, multi-pass
+ * balanced merges, 1-row window partition batching, and ValueStore bulk growth
+ * (next/testing/sort-runs-pglite.test.ts).
+ */
+export const SORT_RUNS_SWEEP_REACH = [
+  "unconstrained numeric batched under tight grant",
+  "window fallback batched across cap sweep",
+  "multi-pass smallest-first balanced merge",
+  "narrow runs collapsed before wide merge",
+  "shrunk store chunk batches under partial grant",
+  "chunk size restored after grant recovers",
+  "pool grow recovers partial grant room",
+  "wide numeric multi-column merge without second loan",
+  "wide numeric with nulls across 0..100%",
+  "narrow 32-column post-reclaim step shrink",
+  "final merge output reserve prevents second loan",
+  "intermediate stage reserve prevents merge loans",
+  "two-way merge pin handles oversized wide-decimal runs",
+  "single-row window partition batch",
+  "single-row window text run past batch boundary",
+  "single-row window following-only frame and zero offset",
+  "single-row window null text partition reconstructed",
+  "window fallback releases grouped metadata early",
+  "window text partition order sliced",
+  "value store bulk growth under minor dead bytes",
+  "group values arena compacts when over half dead",
+  "slice yield bound on multi-key and equal-prefix sort",
+  "53200 refusal and cancellation with zero balances",
+  "pglite exact order and window results",
+] as const;
+
 export function createReach<State extends string>(
   campaign: string,
   states: readonly State[],
