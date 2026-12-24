@@ -33,13 +33,6 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /** Thrown inside a transaction to roll it back. */
 class RolledBack extends Error {}
 
-/** Refusals for memory without SQLSTATE 53200 yet, as in testing/mixed-load-pressure.test.ts. */
-const UNTYPED_REFUSALS: Readonly<Record<string, string>> = {
-  "group by key": "HashHeadroomError",
-  "group by two": "HashHeadroomError",
-  check: "ParseBudgetError",
-};
-
 const WIDE =
   "SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE md5(g::text) || repeat('y', g % 700) END, g % 100";
 
@@ -268,8 +261,7 @@ it.each([22, 32].flatMap((cap) => seeds.map((seed) => [cap, seed] as const)))(
         try {
           await steps[name]();
         } catch (error) {
-          const { name: kind, sqlState } = error as Error & { sqlState?: string };
-          if (sqlState !== "53200" && kind !== UNTYPED_REFUSALS[name])
+          if ((error as { sqlState?: string }).sqlState !== "53200")
             throw new Error(`${name} failed`, { cause: error });
           reach.reach("a statement refused for memory");
         } finally {

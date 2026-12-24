@@ -40,19 +40,6 @@ afterEach(() => {
   Governor.stallAfterMs = stall;
 });
 
-/**
- * Refusals for memory that do not yet carry SQLSTATE 53200, found with this load and reported with
- * it: a spilling GROUP BY's output (`HashHeadroomError`), and `checkIntegrity()`'s own metadata reads
- * (`ParseBudgetError`). They end the statement and change nothing, so they are not this suite's
- * law; remove each here when it is typed. Any other error fails the case, and so does one of these
- * from any other statement.
- */
-const UNTYPED_REFUSALS: Readonly<Record<string, string>> = {
-  "GROUP BY k": "HashHeadroomError",
-  "GROUP BY n, k": "HashHeadroomError",
-  "checkIntegrity()": "ParseBudgetError",
-};
-
 const MIXES = ["check", "reindex", "compact", "group", "cursor"] as const;
 type Mix = (typeof MIXES)[number];
 
@@ -96,8 +83,7 @@ it.each(MIXES.flatMap((mix) => seeds.map((seed) => [mix, seed] as const)))(
         await work();
         return true;
       } catch (error) {
-        const { name: kind, sqlState } = error as Error & { sqlState?: string };
-        if (sqlState !== "53200" && kind !== UNTYPED_REFUSALS[name]) throw error;
+        if ((error as { sqlState?: string }).sqlState !== "53200") throw error;
         return false;
       } finally {
         running.delete(session);
