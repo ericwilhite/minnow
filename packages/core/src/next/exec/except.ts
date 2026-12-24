@@ -17,7 +17,7 @@ import {
 } from "../vector/vector.js";
 import { int64At } from "../vector/int64.js";
 import { ColumnStore } from "./column-store.js";
-import { ExecutionError, UnsupportedPlanError } from "./errors.js";
+import { ExecutionError, UnsupportedPlanError, noRoom } from "./errors.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import { ExceptTape } from "./except-tape.js";
 import { KeyLayout, KeyScratch, KeyWork, equalJob, extractKeysJob } from "./join-keys.js";
@@ -632,7 +632,7 @@ export class ExceptOperator {
         await this.#io.need(
           Math.max(2 * this.#scratch.requiredBytes + rowNeed(), 3 * pageBytes) + this.#keep,
         );
-        if ((await extract()) !== 1) throw new RangeError("EXCEPT key could not be encoded");
+        if ((await extract()) !== 1) throw noRoom("except", this.#scratch.rowBytes, "a row's key");
       }
     }
     if (this.#scratch.layout.family === "words")
@@ -694,8 +694,7 @@ export class ExceptOperator {
           // Dropping the encoder funds its replacement page payload, but not
           // that page's headers/views, directory nodes and allocation rounding.
           await this.#io.need(need + Math.max(this.#headroom(), 128 * 1024));
-          if (!this.#pool.allocate(need, this.#headroom()))
-            throw new RangeError("EXCEPT row could not be held");
+          if (!this.#pool.allocate(need, this.#headroom())) throw noRoom("except", need, "a row");
         }
       }
       this.#rowCredit = need - bytes;
@@ -706,8 +705,7 @@ export class ExceptOperator {
       ) {
         this.#pool.free(bytes + this.#rowCredit);
         this.#rowCredit = 0;
-        if (this.#table.size === 0)
-          throw new RangeError("EXCEPT representative could not be copied");
+        if (this.#table.size === 0) throw noRoom("except", rowNeed, "a row");
         await this.#flush(level);
         return this.#add(columns, row, left, right, level, ordinal, peel, location);
       }

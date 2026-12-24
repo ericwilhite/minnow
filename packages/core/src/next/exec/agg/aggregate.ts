@@ -36,7 +36,7 @@ import {
   type Selection,
   type Vector,
 } from "../../vector/vector.js";
-import { UnsupportedPlanError } from "../errors.js";
+import { UnsupportedPlanError, noRoom } from "../errors.js";
 import { Predicate } from "../filter.js";
 import { compileExpr, type CompileContext, type ParameterSlots } from "../kernels/compile.js";
 import { countIn, rowsIn, IDENTITY, type Compiled } from "../kernels/vectors.js";
@@ -552,18 +552,18 @@ export class AggregateOperator implements Operator {
       tight,
     );
   }
-  stateGrowthBytes(batch: Batch, groups: number, scratch = 4096): number {
+  stateGrowthBytes(batch: Batch, groups: number, scratch = 4096, tight = false): number {
     let bytes = scratch;
+    const batchRows = countIn(batch.selection, batch.length);
     for (const a of this.#aggregates) {
       if (!a.updates) continue;
       const value = a.sourceColumn === null ? null : (batch.columns[a.sourceColumn] ?? null);
       if (a.accumulator.growthBytes === undefined)
         throw new Error("Hybrid state needs ordinary accumulators");
-      bytes += a.accumulator.growthBytes(groups, value, countIn(batch.selection, batch.length));
+      bytes += a.accumulator.growthBytes(groups, value, batchRows, batch.selection, tight);
       if (a.distinct !== null) {
         if (value === null)
           throw new Error("Hybrid DISTINCT argument must be materialized before routing");
-        const batchRows = countIn(batch.selection, batch.length);
         bytes +=
           a.distinct instanceof DistinctSet
             ? a.distinct.growthBytes(value, batchRows, groups, this.#groups === null)
@@ -1226,7 +1226,7 @@ export class AggregateOperator implements Operator {
             );
           let bytes = needed();
           while (!this.#outputCharge.allocate(bytes)) {
-            if (n === 1) throw new RangeError("Aggregate rank output exceeded its grant");
+            if (n === 1) throw noRoom("aggregate", bytes, "a group's sort keys");
             n = Math.max(1, n >>> 1);
             bytes = needed();
           }
@@ -1280,10 +1280,7 @@ export class AggregateOperator implements Operator {
           bytes = this.#outputBytesIds(slice);
         }
         while (!this.#outputCharge.allocate(bytes)) {
-          if (count === 1)
-            throw new RangeError(
-              `A ${String(bytes)}-byte aggregate output batch was refused by its grant`,
-            );
+          if (count === 1) throw noRoom("aggregate", bytes, "a group's results");
           count = Math.max(1, Math.floor(count / 2));
           slice = winners.subarray(this.#emitted, this.#emitted + count);
           bytes = this.#outputBytesIds(slice);
@@ -1326,10 +1323,7 @@ export class AggregateOperator implements Operator {
       }
       // Charge before building; a refusal halves the batch, down to one group.
       while (!this.#outputCharge.allocate(bytes)) {
-        if (count === 1)
-          throw new RangeError(
-            `A ${String(bytes)}-byte aggregate output batch was refused by its grant`,
-          );
+        if (count === 1) throw noRoom("aggregate", bytes, "a group's results");
         count = Math.max(1, Math.floor(count / 2));
         bytes = this.#outputBytes(from, count);
       }

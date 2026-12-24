@@ -13,6 +13,7 @@ import type { Int64Values, Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { bigintBytes } from "../memory/governor.js";
 import { ExecutionError } from "./errors.js";
+import { ExpressionMemoryError } from "./kernels/vectors.js";
 import { int64At } from "../vector/int64.js";
 import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
 import { DECLINED, NO_ROOM } from "./kernels/jsonb-canonical-sync.js";
@@ -213,8 +214,7 @@ export class ArrayElementBytes {
     const [flat, slot] = slotOf(value, row),
       d = flat.data;
     this.#charged = arrayElementScratch(value, row);
-    if (!prepaid && !charge.allocate(this.#charged))
-      throw new RangeError("Array element scratch was not admitted");
+    if (!prepaid && !charge.allocate(this.#charged)) throw new ExpressionMemoryError(this.#charged);
     try {
       if (!isValidSlot(value, row)) {
         this.parts = [];

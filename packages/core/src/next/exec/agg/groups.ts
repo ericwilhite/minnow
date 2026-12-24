@@ -61,6 +61,7 @@ const BATCH_ROWS = IMPORTED_BATCH_ROWS;
 const IDENTITY = IMPORTED_IDENTITY;
 import { GroupValues } from "./values.js";
 import { arrayGrowth, payloadBytes } from "./growth.js";
+import { noRoom } from "../errors.js";
 
 type Typed = Uint8Array | Uint16Array | Uint32Array | Int32Array | Float64Array;
 interface TypedConstructor<T extends Typed> {
@@ -85,8 +86,7 @@ export class Charged {
   #bytes = 0;
   constructor(readonly charge: ByteCharge) {}
   take(bytes: number): void {
-    if (!this.charge.allocate(bytes))
-      throw new RangeError(`A ${String(bytes)}-byte aggregation growth was refused by its grant`);
+    if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "more groups");
     this.#bytes += bytes;
   }
   give(bytes: number): void {
@@ -3433,7 +3433,7 @@ class EncodedKeys implements KeyColumn {
     while (from < count) {
       const result = encodeKeyBatch("equality", columns, { length, selection }, this.#batch, from);
       if (!result.done && result.encoded === 0)
-        throw new RangeError("A group key's encoding was refused by its grant");
+        throw noRoom("aggregate", result.requiredBytes, "a group's key");
       const writerBytes = this.#batch.writer.bytes;
       const writerOffsets = this.#batch.offsets;
       const view = new DataView(writerBytes.buffer, writerBytes.byteOffset, writerBytes.byteLength);

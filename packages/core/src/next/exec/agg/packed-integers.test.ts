@@ -269,7 +269,7 @@ it.each(seedsFor("packed-integer-admission", [0xb474]))(
             reach.reach("complete");
           } catch (error) {
             expect(error).toBeInstanceOf(RangeError);
-            expect(String(error)).toContain("aggregation growth was refused");
+            expect(error).toMatchObject({ sqlState: "53200" });
             reach.reach("refusal");
           } finally {
             close(bank);
