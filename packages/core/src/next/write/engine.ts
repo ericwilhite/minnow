@@ -7956,6 +7956,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       if (!kept.allocate(CHECK_REPORT_BYTES)) throw new ReadDeniedError(CHECK_REPORT_BYTES);
       snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
+      // Only the snapshot is read from here on: a table dropped since is still whole in it.
       const dataError = await this.#verifyTableDataIntegrity(snapshot, dataGrant, issues, signal);
       dataGrant.close();
       if (dataError !== null) {
@@ -7965,7 +7966,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (!verifyIndexes || !storageOk) {
         for (const table of snapshot.catalog.tables) {
           checkedTables++;
-          if (!this.#tables.has(table.id))
+          if (!snapshot.state.tables.has(table.id))
             issues.push(
               `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
             );
@@ -8000,7 +8001,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const def of snapshot.catalog.tables) {
         signal.throwIfAborted();
         checkedTables++;
-        if (!this.#tables.has(def.id)) {
+        if (!snapshot.state.tables.has(def.id)) {
           issues.push(`Missing table state for catalog table "${def.name}" (id ${String(def.id)})`);
           for (const index of def.indexes) {
             checkedIndexes++;
@@ -8116,7 +8117,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       for (const def of snapshot.catalog.tables) {
         signal.throwIfAborted();
-        if (!this.#tables.has(def.id)) continue;
+        if (!snapshot.state.tables.has(def.id)) continue;
         const table = snapshot.internalTable(def.id);
         const groups = table.tableView.groups;
         for (let g = 0; g < groups.count; g++) {
@@ -8352,12 +8353,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (options.tableName !== undefined) {
         const table = catalog.tableByName(options.tableName);
         if (table === undefined)
-          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`, "42P01");
         if (options.indexName !== undefined) {
           const index = table.indexes.find((candidate) => candidate.name === options.indexName);
           if (index === undefined)
             throw new CatalogChangeError(
               `Index "${options.indexName}" does not exist on table "${table.name}"`,
+              "42P01",
             );
           if (!isRebuildable(table, index))
             throw new CatalogChangeError(
@@ -11748,7 +11750,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (options.tableName !== undefined) {
         const def = this.#catalog.tableByName(options.tableName);
         if (def === undefined)
-          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`, "42P01");
         targets.push(def.id);
       } else {
         for (const def of this.#catalog.tables) targets.push(def.id);

@@ -115,6 +115,15 @@ export const ADMINISTRATION_WINDOW_REACH = [
   "a change not run again",
 ] as const;
 
+/** next/testing/administration-window.test.ts: what was on its way at a reconnect. */
+export const RECONNECT_ORDER_REACH = [
+  "an inspection behind a change",
+  "a change behind an inspection",
+  "nothing reached the old owner",
+  "an export begun again",
+  "an export lost with its connection",
+] as const;
+
 /** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
 export const OLDER_READER_REACH = [
   "a reader older than a memtable that was flushed",
@@ -126,6 +135,8 @@ export const OLDER_READER_REACH = [
   "TRUNCATE behind a reader",
   "a rolled back write behind a reader",
   "indexes merged behind a reader",
+  "a crash after a large commit",
+  "a reader of a replayed memtable that was flushed",
 ] as const;
 
 /** next/testing/integrity-memory-refusal.test.ts: how a check refused memory ended, and on what. */
@@ -18061,4 +18072,57 @@ export const ICU_TIES_REACH = [
   "ICU-equal texts of different bytes",
   "in memory",
   "spilled",
+] as const;
+
+/** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
+export const INTEGRITY_BESIDE_DDL_REACH = [
+  "DROP TABLE during the check",
+  "with the indexes",
+  "without the indexes",
+] as const;
+
+/** Statements of other tabs that wait for a transaction (`ddl-turns-pglite`). */
+export const DDL_TURNS_REACH = [
+  "DDL after another tab's DDL",
+  "an ALTER after another ALTER of its table",
+  "a write after another tab's DDL",
+  "refused by what it waited for",
+  "allowed by what it waited for",
+  "refused before its turn",
+  "DROP INDEX after reindex()",
+  "reindex() after DROP INDEX",
+  "DROP after compact()",
+  "compact() after DROP",
+  "checkIntegrity() beside DDL",
+  "after a rolled back transaction",
+] as const;
+
+/** DDL with texts and names that hold SQL's own marks (`ddl-text-pglite`). */
+export const DDL_TEXT_REACH = [
+  "a text of double quotes alone",
+  "a semicolon in a text",
+  "a comment mark in a text",
+  "dollar-quoted",
+  "a comment with marks between words",
+  "a semicolon and a comment at the end",
+  "CHECK",
+  "generated column",
+  "view",
+  "CREATE TABLE AS",
+  "enum labels",
+  "trigger body",
+] as const;
+
+/** Cursors sent again after a reconnect (`cursor-reconnect`). */
+export const CURSOR_RECONNECT_REACH = [
+  "a cursor sent again",
+  "several cursors sent again at once",
+  "a statement beside a cursor sent again",
+  "a transaction beside a cursor sent again",
+  "a cursor lost with frames handed out",
+  "a write sent again",
+  "a query sent again",
+  "a cursor behind a write sent again",
+  "closed before its end",
+  "reconnected twice",
 ] as const;

@@ -1327,7 +1327,8 @@ class Connection {
    * What a request is for the read bypass, decided from its type/plan (never its text):
    * "dml" for an autocommit modification (including non-retry batch `write` requests outside an
    * active transaction), "read" for a read-only query (`query()`, no row locks, no volatile
-   * function: no sequence, lock or session effect), "other" for everything else, including a
+   * function: no sequence, lock or session effect; one sent again too, when it depended on no
+   * transaction), "other" for everything else, including a
    * statement that does not plan yet (it may depend on DDL queued ahead of it).
    */
   #classify(
@@ -1339,7 +1340,13 @@ class Connection {
     /** Transaction control's action (`PlannedStatement.control`), when it plans as one. */
     readonly control?: PlannedStatement["control"];
   } {
-    if (request.retry) return { kind: "other", planned: null };
+    // A read sent again after a reconnect is still a read. As anything else, a cursor would hold
+    // its session, and refuse every statement on it until its caller has read to the end.
+    if (
+      request.retry &&
+      !(request.t === "statement" && request.queryOnly === true && request.resendable)
+    )
+      return { kind: "other", planned: null };
     if (request.t === "write")
       return {
         kind: (slot.engine?.transaction ?? "idle") === "idle" ? "dml" : "other",
@@ -2506,7 +2513,17 @@ class Connection {
       // An error inside a transaction aborts it, also when its run had finished before its
       // result failed (its `done` resolved, so `#abortOnFailure` never saw an error).
       if (before !== "idle") session?.fail();
-      this.#finishLedger(request, planned, before, session, null, true, failure, run);
+      this.#finishLedger(
+        request,
+        planned,
+        before,
+        session,
+        null,
+        true,
+        failure,
+        run,
+        this.#state === "closed" && running.lost !== null,
+      );
       this.post({
         t: "error",
         seq: request.seq,
@@ -2596,6 +2613,7 @@ class Connection {
     failed: boolean,
     error: unknown,
     run?: Run,
+    lost = false,
   ): void {
     const ledger = this.#server.engine.ledger;
     const after = session?.transaction ?? "idle";
@@ -2615,6 +2633,7 @@ class Connection {
       reachedCommit: run?.reachedCommit ?? false,
       commits: run?.commits ?? false,
       failed,
+      lost,
     });
     const now = this.#server.now();
     switch (action) {

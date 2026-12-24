@@ -618,6 +618,59 @@ describe("1.0 Schema DSL full parity", () => {
     });
   });
 
+  describe("array columns", () => {
+    // PostgreSQL "Data Types": names in any case, and each type's other names. TEXT, VARCHAR and
+    // CHAR are apart there; a schema's `column.text()` takes each of them, so an array's does too.
+    const FAMILIES = [
+      ["boolean", "bool"],
+      ["smallint", "int2"],
+      ["integer", "int", "int4"],
+      ["bigint", "int8"],
+      ["real", "float4"],
+      ["double precision", "float8"],
+      ["numeric", "decimal"],
+      ["text", "varchar", "char"],
+      ["date"],
+      ["time"],
+      ["timestamp"],
+      ["timestamptz"],
+      ["interval"],
+      ["uuid"],
+      ["json"],
+      ["jsonb"],
+    ];
+    it("adopts an array that SQL made under any name of its element type, and no other type", async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const declared = (name: string, element: string) =>
+          schema([
+            table(name, { id: column.integer().unique(), v: column.array(element).nullable() }),
+          ]);
+        for (const [at, family] of FAMILIES.entries()) {
+          for (const [nth, sql] of family.flatMap((name) => [name, name.toUpperCase()]).entries()) {
+            const name = `t${String(at)}_${String(nth)}`;
+            await db.execute(`CREATE TABLE ${name}(id INTEGER PRIMARY KEY, v ${sql}[])`);
+            for (const element of family.flatMap((other) => [other, other.toUpperCase()]))
+              expect(
+                (await db.migrate(declared(name, element))).steps,
+                `${sql}, ${element}`,
+              ).toEqual([]);
+            const others = FAMILIES.filter((_, other) => other !== at).map(
+              ([first]) => first ?? "",
+            );
+            for (const element of [...others, "integer[]"])
+              await expect(
+                db.migrate(declared(name, element)),
+                `${sql}, ${element}`,
+              ).rejects.toThrow(/Column domains cannot change/u);
+          }
+        }
+      } finally {
+        await db.close();
+      }
+    });
+  });
+
   describe("declarative secondary indexes lifecycle", () => {
     it("creates, enforces uniqueness, preserves descending/nulls ordering, stays idempotent, and gates drops behind allowDestructive", async () => {
       const disk = new SimDisk();
