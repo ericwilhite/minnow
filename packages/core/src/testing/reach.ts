@@ -12597,6 +12597,7 @@ export const PUBLICATION_REFUSAL_REACH = [
   "idle refused and retried",
   "fts refused and retried",
   "compact refused and retried",
+  "stage refused and retried",
 ] as const;
 
 /** Publications under metadata pressure (next/write/publication-funding.test.ts). */

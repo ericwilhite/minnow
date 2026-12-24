@@ -10216,6 +10216,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const state of this.#tables.values()) if (state.stagings.has(id)) tables.add(state);
     if (tables.size === 0) return;
     id ??= this.#nextStagingId++;
+    this.#publicationSwitch?.("started", "stage");
     const writer = this.#space.beginWrite("stage", { ownershipBudget: this.#metadataBudget });
     this.#metadataWriters++;
     const write = writer.write.bind(writer);
@@ -10237,11 +10238,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const retired: ExtentRef[] = [];
     const changed = new Map<number, TableRoot>();
     const installs: Array<() => void> = [];
+    const releases: Array<() => void> = [];
     const remaps = new Map<KeyDelta, { delta: KeyDelta; entries: Int32Array }>();
     // What the new parts hold before they are installed (review B3-p2c-1 #1): a failure at any
     // step, writing any part, gives every pin and residual delta back.
     const owned: Provisional = { pins: [], deltas: [] };
     const outputs: RunSummary[] = [];
+    let switchedRoot = false;
     let installed = false;
     let madeRoot: ManifestRoot | null = null;
     let funding: PinFunding | null = null;
@@ -10377,7 +10380,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
               directory,
               rootSequence: 0, // set below
             });
-          this.#discardStagedRows(state, dropped);
+          // The root is durable, so nothing here may be refused: the funded publication below
+          // shows the new view.
+          releases.push(this.#discardStagedRows(state, dropped));
         });
       }
       if (changed.size === 0) {
@@ -10411,12 +10416,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       madeRoot = root;
       funding = this.#fundPins("stage", [STATE_PIN]);
       await delta.publish(this.#space, bytes, writer, retired);
+      switchedRoot = true;
+      this.#publicationSwitch?.("switched", "stage");
       this.#root = root;
       this.#pruneCatalogs(root.globalLsn);
       this.#adoptTableRoots(root);
       for (const install of installs) install();
       installed = true; // the memtables own the pins and residual deltas now
       this.#publishState(funding.budget);
+      for (const release of releases) release();
       for (const state of tables) {
         const staging = state.stagings.get(id);
         if (staging !== undefined) staging.rootSequence = root.sequence;
@@ -10450,6 +10458,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#metadataWriters--;
         this.#reclaimable();
         this.#credits.retireMetadataHeadroom(0);
+        if (switchedRoot) this.#publicationSwitch?.("settled", "stage");
       }
     }
   }
@@ -10741,7 +10750,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       state.stagings.delete(id);
       drops.push({ state, staging });
       this.#withRollbackReserve(() => {
-        this.#discardStagedRows(state, staging.memtables);
+        const release = this.#discardStagedRows(state, staging.memtables);
+        this.#publishState();
+        release();
       });
     }
     if (drops.length === 0) return;
@@ -10790,8 +10801,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * have held committed tombstones or earlier statements' entries before these rows arrived.
    * Keep such a residual frozen until the ordinary rowless flush publishes it. Its staged puts
    * remain hidden by the empty visible prefix, and its pin stays held until older readers close.
+   * The caller publishes the changed view, then runs what this returns, which gives the rows back.
    */
-  #discardStagedRows(state: TableState, memtables: readonly Memtable[]): void {
+  #discardStagedRows(state: TableState, memtables: readonly Memtable[]): () => void {
     const gone = new Set(memtables);
     for (const memtable of memtables)
       if (
@@ -10802,18 +10814,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
         gone.delete(memtable);
         memtable.state = "frozen";
       }
-    this.#setView(state, {
+    this.#putView(state, {
       ...state.view,
       memtables: state.view.memtables.filter((memtable) => !gone.has(memtable)),
     });
-    const held = this.#claimRelease(gone);
-    this.#holdRelease(
-      () => {
-        for (const memtable of held) memtable.releaseAll();
-      },
-      () => this.#memtableReleaseBytes(held),
-      "resident",
-    );
+    return () => {
+      const held = this.#claimRelease(gone);
+      this.#holdRelease(
+        () => {
+          for (const memtable of held) memtable.releaseAll();
+        },
+        () => this.#memtableReleaseBytes(held),
+        "resident",
+      );
+    };
   }
 
   // ── Idle maintenance (ruling R10) ───────────────────────────────────────────────────────

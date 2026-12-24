@@ -32,7 +32,7 @@ const reach = createReach("publication refusal", PUBLICATION_REFUSAL_REACH);
 const MiB = 1024 * 1024;
 /** One case's whole workload takes well under a second; a publication that waits forever fails here. */
 const STUCK_MS = 20_000;
-const KINDS = ["flush", "merge", "recycle", "idle", "fts", "compact"] as const;
+const KINDS = ["flush", "merge", "recycle", "idle", "fts", "compact", "stage"] as const;
 type Kind = (typeof KINDS)[number];
 
 const METHODS = ["allocate", "preflightAllocation"] as const;
@@ -181,6 +181,22 @@ async function publishAll(k: number): Promise<ReadonlyMap<PublicationKind, numbe
       await sql(`DELETE FROM t WHERE id = ${String(next - 5)}`);
       await spill();
     }
+    // Three memtables of rows in one transaction, each staged as it fills, then changed.
+    await run("a transaction that stages", () =>
+      db.transaction(async (tx) => {
+        const first = next;
+        for (let part = 0; part < 3; part++) {
+          await tx.execute(
+            `INSERT INTO t SELECT g, g % 5, 'word' || g % 7 || ' other' FROM generate_series(${String(next)}, ${String(next + 9)}) s(g)`,
+          );
+          for (let id = next; id < next + 10; id++)
+            rows.set(id, { n: id % 5, body: `word${String(id % 7)} other` });
+          next += 10;
+        }
+        await tx.execute(`DELETE FROM t WHERE id = ${String(first)}`);
+        rows.delete(first);
+      }),
+    );
     await run("merges", () => path.runMaintenance());
     await insert(3);
     await run("log recycle", () => path.recycleLog());

@@ -589,6 +589,9 @@ for the semver and stored-format compatibility policy.
   small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
   `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
   read or write less at a time and finish.
+- **Large statements when memory is tight (`@minnowdb/core`).** A statement or transaction that saves
+  part of its rows before it commits could, in rare cases, fail with `RangeError`, such as "A memtable
+  chunk is missing", when memory ran out at that moment. It now finishes.
 - **Untyped errors when memory is tight (`@minnowdb/core`).** Joins, `GROUP BY`, `ORDER BY`, set
   operations, and window functions over very wide values, or beside statements that held most of the
   memory, could fail with a plain `RangeError` such as "Join keys could not be encoded". Most of these
