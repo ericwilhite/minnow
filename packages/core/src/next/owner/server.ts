@@ -2506,7 +2506,17 @@ class Connection {
       // An error inside a transaction aborts it, also when its run had finished before its
       // result failed (its `done` resolved, so `#abortOnFailure` never saw an error).
       if (before !== "idle") session?.fail();
-      this.#finishLedger(request, planned, before, session, null, true, failure, run);
+      this.#finishLedger(
+        request,
+        planned,
+        before,
+        session,
+        null,
+        true,
+        failure,
+        run,
+        this.#state === "closed" && running.lost !== null,
+      );
       this.post({
         t: "error",
         seq: request.seq,
@@ -2596,6 +2606,7 @@ class Connection {
     failed: boolean,
     error: unknown,
     run?: Run,
+    lost = false,
   ): void {
     const ledger = this.#server.engine.ledger;
     const after = session?.transaction ?? "idle";
@@ -2615,6 +2626,7 @@ class Connection {
       reachedCommit: run?.reachedCommit ?? false,
       commits: run?.commits ?? false,
       failed,
+      lost,
     });
     const now = this.#server.now();
     switch (action) {

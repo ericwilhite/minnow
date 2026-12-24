@@ -4,10 +4,10 @@
  * Law: docs, Storage, "Checking integrity": `checkIntegrity()` is "non-blocking" and runs "even while
  * other tabs are reading and writing"; `compact()` and `reindex()` likewise. So no number of requests
  * after such a command waits for it to end. protocol.ts "Exactly-once" holds as before: across a
- * reconnect each write takes effect once, or is reported cancelled and never does; a command that
- * only reads is answered from the new connection; one that changes the store is not run again and
- * fails with an unknown outcome (`SessionLostError`). And one client never has more at its owner
- * than a window of requests (`MAX_OUTSTANDING_REQUESTS`) and 64 such commands.
+ * reconnect each write takes effect once; a command that only reads is answered from the new
+ * connection; one that changes the store is not run again and fails with an unknown outcome
+ * (`SessionLostError`). And one client never has more at its owner than a window of requests
+ * (`MAX_OUTSTANDING_REQUESTS`) and 64 such commands.
  *
  * Generated: up to five commands of every kind, started among writes, reads and transactions, held
  * at the owner while the client makes up to 700 requests, one after another or many at once; then
@@ -231,11 +231,9 @@ for (const seed of seedsFor(
         const before = entered.filter((op) => isRead(op)).length;
         const flight = Array.from({ length: chance(0.4) ? 0 : 1 + int(100) }, async () => {
           const id = ++next;
-          const { error } = await outcomeOf(client.execute("INSERT INTO t VALUES ($1, 3)", [id]));
+          await client.execute("INSERT INTO t VALUES ($1, 3)", [id]);
           done++;
-          if (error === undefined) written.add(id);
-          // The old connection's end cancelled it before it committed: recorded, and never written.
-          else expect(error).toMatchObject({ code: "MINNOW_QUERY_CANCELLED" });
+          written.add(id);
         });
         const cancelled = chance(0.3) ? commands.find((entry) => !entry.cancelled) : undefined;
         await db.reconnect();
