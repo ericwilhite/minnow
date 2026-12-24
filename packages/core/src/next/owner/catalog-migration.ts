@@ -126,7 +126,8 @@ export async function migrateCatalog(
     options.signal?.throwIfAborted();
     for (const table of transaction.catalog.tables) changedTables.add(table.id);
     const receipt = await transaction.commit(null);
-    await receipt.durable;
+    // Relaxed: acknowledged now, and stored later, as every other commit.
+    if (path.durability === "strict") await receipt.durable;
     return { ...plan, changedTables: [...changedTables] };
   } catch (error) {
     transaction.rollback();

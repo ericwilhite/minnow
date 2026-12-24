@@ -580,7 +580,12 @@ export interface PublishChange extends TaskWork {
    * metadata work on both sides is outside: a fault there before `attempting` leaves the old root,
    * and one after `durable` leaves the new one. Neither may throw.
    */
-  readonly durableWrite?: { readonly attempting: () => void; readonly durable: () => void };
+  readonly durableWrite?: {
+    readonly attempting: () => void;
+    /** Storage refused it space: the root is surely not written. */
+    readonly refused?: () => void;
+    readonly durable: () => void;
+  };
 }
 
 export interface SpaceStats {

@@ -10,6 +10,7 @@ import { expect, it } from "vitest";
 import { WritePathFailedError } from "../access/write-path.js";
 import { StoreQuotaError, type StoreSession } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import { decodeLogHeader, MAX_FRAME_BODY_BYTES } from "../format/log-frame.js";
 import { LogAppender } from "./log.js";
 
 async function open(strict: boolean) {
@@ -23,6 +24,10 @@ async function open(strict: boolean) {
     full: false,
     cutFails: null as Error | null,
     cuts: [] as number[],
+    /** Holds a cut back until it settles. */
+    cutting: null as Promise<void> | null,
+    /** The LSN each header written so far acknowledges. */
+    acked: [] as number[],
   };
   const append = session.appendLog.bind(session);
   session.appendLog = async (bytes) => {
@@ -32,9 +37,15 @@ async function open(strict: boolean) {
   };
   const truncate = session.truncateLog.bind(session);
   session.truncateLog = async (length) => {
+    if (store.cutting !== null) await store.cutting;
     if (store.cutFails !== null) throw store.cutFails;
     store.cuts.push(length);
     await truncate(length);
+  };
+  const header = session.writeLogHeader.bind(session);
+  session.writeLogHeader = async (slot, bytes) => {
+    store.acked.push(decodeLogHeader(bytes)?.ackLsn ?? -1);
+    await header(slot, bytes);
   };
   const stopped: Error[] = [];
   const log = new LogAppender(
@@ -53,7 +64,7 @@ async function open(strict: boolean) {
     (error) => stopped.push(error),
   );
   const length = () => session.logLength();
-  return { log, store, stopped, length };
+  return { log, store, stopped, length, session };
 }
 
 const outcome = (work: Promise<unknown> | null) =>
@@ -123,4 +134,99 @@ it("says at close that relaxed commits were not stored", async () => {
   await log.append(new Uint8Array(100));
   await expect.poll(() => log.refused).not.toBeNull();
   expect(await outcome(log.close())).toBeInstanceOf(StoreQuotaError);
+});
+
+it("does not count a cut that was itself refused space as one that removed the bytes", async () => {
+  const { log, store } = await open(true);
+  store.full = true;
+  store.lands = 60;
+  store.cutFails = new StoreQuotaError("no room to cut either");
+  const error = await outcome(log.durable(await log.append(new Uint8Array(100))));
+  expect(error).toBeInstanceOf(WritePathFailedError);
+  expect(log.failure).toBe(error);
+});
+
+it("tells nobody that a commit was not stored before the cut is done", async () => {
+  const { log, store } = await open(true);
+  let cut!: () => void;
+  store.cutting = new Promise((resolve) => (cut = resolve));
+  store.full = true;
+  store.lands = 60;
+  const lsn = await log.append(new Uint8Array(100));
+  await expect.poll(() => log.refused).not.toBeNull();
+  let told = 0;
+  // One asked before the refusal would do the same; this one asks while the cut still runs.
+  const late = outcome(log.durable(lsn)).finally(() => told++);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(told).toBe(0);
+  store.cutFails = new Error("the disk is gone");
+  cut();
+  expect(await late, "the cut failed: unknown").toBeInstanceOf(WritePathFailedError);
+});
+
+it("keeps a relaxed commit of many frames whole, though memory holds only the last", async () => {
+  const parts = 3;
+  const run = async (refuse: boolean) => {
+    const { log, store, session } = await open(false);
+    await log.append(new Uint8Array(50).fill(9));
+    await log.flush();
+    await log.appendStream((parts - 1) * MAX_FRAME_BODY_BYTES + 100, (body, offset) => {
+      body.fill(1 + offset / MAX_FRAME_BODY_BYTES);
+    });
+    store.full = refuse; // Acknowledged now; only its last frame is still to be written.
+    if (refuse) {
+      await expect.poll(() => log.refused).not.toBeNull();
+      store.full = false;
+      await log.recover();
+    } else await log.flush();
+    const bytes = await session.readLog(0, session.logLength());
+    await log.close();
+    return bytes;
+  };
+  const [whole, recovered] = [await run(false), await run(true)];
+  expect(recovered.length).toBe(whole.length);
+  expect(Buffer.compare(recovered, whole)).toBe(0);
+});
+
+it("acknowledges recovered commits in a header only after their own flush", async () => {
+  const { log, store } = await open(false);
+  const first = await log.append(new Uint8Array(100));
+  await log.flush();
+  store.full = true;
+  const last = await log.append(new Uint8Array(100));
+  await expect.poll(() => log.refused).not.toBeNull();
+  store.full = false;
+  store.acked.length = 0;
+  await log.recover();
+  // Were the power lost between them, a header ahead of the frames would call their loss damage.
+  expect(store.acked).toEqual([first]);
+  expect(log.durableLsn).toBe(last);
+  await log.close();
+});
+
+it("lets the receipt of a relaxed commit wait for room, and reject only once it is lost", async () => {
+  for (const lost of [false, true]) {
+    const { log, store } = await open(false);
+    store.full = true;
+    const lsn = await log.append(new Uint8Array(100));
+    let result: unknown = "waiting";
+    const receipt = outcome(log.stored(lsn)).then((error) => (result = error));
+    await expect.poll(() => log.refused).not.toBeNull();
+    await outcome(log.recover());
+    const second = outcome(log.stored(lsn)); // Asked for after the refusal: the same.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(result, "a refusal says nothing about it yet").toBe("waiting");
+    if (!lost) {
+      store.full = false;
+      await log.recover();
+      await receipt;
+      expect([result, await second]).toEqual([null, null]);
+      await log.close();
+      continue;
+    }
+    expect(await outcome(log.close())).toBeInstanceOf(StoreQuotaError);
+    await receipt;
+    expect(result).toBeInstanceOf(StoreQuotaError);
+    expect(await second).toBeInstanceOf(StoreQuotaError);
+  }
 });

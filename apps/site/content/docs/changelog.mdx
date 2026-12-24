@@ -340,9 +340,13 @@ for the semver and stored-format compatibility policy.
   transaction with `OwnerUnreachableError`; the last two have the `StoreQuotaError` as their `cause`.
   A page with live queries connects again by itself once there is room. `migrate()` with an unchanged
   schema works on a full disk. A hidden mobile tab keeps relaxed commits that are not stored yet, and
-  `close()` rejects with `StoreQuotaError` if it loses some. `DELETE` still cannot free space
+  `close()` rejects with `StoreQuotaError` if it loses some. With relaxed durability, `migrate()` now
+  resolves as other commits do, without waiting until it is stored. `DELETE` still cannot free space
   on a full disk. The stored format does not change. See
   [When storage is full](/docs/storage#when-storage-is-full).
+- **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow
+  replaced its log, could make `nextval` and generated keys give out the same values again after the
+  database was reopened. A value that was given out is now never given out again.
 - **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
   live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
   failed until the next commit to its tables. It now keeps its last result and runs again within about

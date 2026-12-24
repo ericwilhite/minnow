@@ -17458,6 +17458,22 @@ export const KEYLESS_UNIQUE_REACH = [
   "flushed and compacted",
 ] as const;
 
+/** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
+export const FULL_STORAGE_RACE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "a flush refused between a commit's log parts",
+  "a flush refused between a commit's last log part and its answer",
+  "a flush refused after a commit's answer",
+  "large commit refused",
+  "large commit stored",
+  "closed before a commit's answer",
+  "power loss",
+  "room again without reopen",
+] as const;
+
 /** A full disk under random writes, reads, maintenance and reopens (`full-storage-generated`). */
 export const FULL_STORAGE_REACH = [
   "OPFS",

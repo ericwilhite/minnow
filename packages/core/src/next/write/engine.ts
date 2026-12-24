@@ -310,7 +310,7 @@ import {
   type RowPlan,
   type StepTable,
 } from "./step-charge.js";
-import { IDLE_FLUSH_MS, LogAppender, type LogPosition } from "./log.js";
+import { IDLE_FLUSH_MS, LogAppender, type LogIncarnation, type LogPosition } from "./log.js";
 import { BlobCache, fullBlobKey } from "../format/blob-cache.js";
 import {
   decodeGroupRoot,
@@ -636,7 +636,7 @@ class Receipt implements CommitReceipt {
   ) {}
 
   get durable(): Promise<void> {
-    return (this.#durable ??= this.appender.durable(this.lsn) ?? RESOLVED);
+    return (this.#durable ??= this.appender.stored(this.lsn) ?? RESOLVED);
   }
 }
 
@@ -6218,6 +6218,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (failure !== null) throw failure;
   }
 
+  /**
+   * After a commit's frames are in the log. Storage that is full by now, or a close, stops what
+   * comes after them, not them: the log may still store them, so the commit takes effect in memory
+   * like any other and only its receipt says whether it is stored. "Nothing was stored" here could
+   * be untrue at the next open. A failed path's own error already says that nobody knows.
+   */
+  #checkAppended(): void {
+    const failure = this.failure;
+    if (failure !== null) throw failure;
+  }
+
   /** Recovery, before the appender exists. */
   #checkOpening(): void {
     const failure = this.#failure ?? this.#full;
@@ -7450,7 +7461,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (lsn instanceof Promise)
         return this.#trackCommit(
           lsn.then((value) => {
-            this.#check();
+            this.#checkAppended();
             return this.#finishCommit(tx, request, value);
           }),
           tx,
@@ -7627,7 +7638,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         },
         tx.ftsEffect === null ? undefined : (last) => this.#sealFtsClaim(tx, last),
       );
-      this.#check();
+      this.#checkAppended();
       return this.#finishCommit(tx, request, lsn);
     } finally {
       if (orderBytes !== null) this.#commitBuffers.release(orderBytes);
@@ -11424,7 +11435,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#endTurn();
       return;
     }
-    let switched = false;
+    let failure: unknown = null;
+    let incarnation: LogIncarnation | null = null;
     let unlock: (() => void) | null = null;
     let madeRoot: ManifestRoot | null = null;
     const delta = new DeltaPublication(
@@ -11606,7 +11618,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#metadataWriters++;
       const salt = (crypto.getRandomValues(new Uint32Array(1))[0] ?? 1) >>> 0 || 1;
       const sequence = this.#root.sequence + 1;
-      const incarnation = { salt, firstLsn: cut + 1, rootSequence: sequence };
+      incarnation = { salt, firstLsn: cut + 1, rootSequence: sequence };
       const retired: ExtentRef[] = [];
       const selected = await this.#nextRootIf(writer, retired, quiet, delta, incarnation, null);
       if (typeof selected === "string") {
@@ -11636,7 +11648,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       madeRoot = root;
       funding = this.#fundPins("recycle", [STATE_PIN]);
       await delta.publish(this.#space, rootBytes, writer, retired);
-      switched = true;
       this.#publicationSwitch?.("switched", "recycle");
       this.#root = root;
       this.#pruneCatalogs(root.globalLsn);
@@ -11649,17 +11660,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.recycles += 1;
       this.maintenance.recycledBytes += bytes;
     } catch (error) {
+      failure = error;
       if (writer?.state === "open") await writer.abort().catch(() => undefined);
       throw error;
     } finally {
       try {
-        // Before the switch the deferred frames go to the old log; a failure after it (the reset,
-        // the new incarnation) fails the appender, so nothing waits on the deferred frames forever.
         unsubscribe();
         this.#recycleSwitching = false;
-        if (!switched) this.#appender.abandonRecycle();
-        else if (this.#appender.recycling)
-          this.#appender.failRecycle(new Error("The log reset after a recycle's publish failed"));
+        // Which log a reopen reads is the root's to say (log.ts "Recycling"), not this work's: its
+        // publish can fail after the root was written, and the deferred frames, sequence values
+        // already handed out among them, must never go to a log no reopen reads.
+        const refusal = quotaRefusal(failure);
+        if (delta.rootWritten === "no") this.#appender.abandonRecycle();
+        else if (delta.rootWritten === "yes" && incarnation !== null && refusal !== null)
+          this.#appender.refuseRecycle(incarnation, refusal);
+        else this.#appender.failRecycle(failure);
         funding?.release();
         await delta.settle();
         if (madeRoot !== null) this.#releaseRoot(madeRoot);
@@ -11674,7 +11689,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#credits.retireMetadataHeadroom(0);
         }
         // The post-switch section ends with the whole cleanup (tests: nothing in it is refused).
-        if (switched) this.#publicationSwitch?.("settled", "recycle");
+        if (delta.rootWritten === "yes") this.#publicationSwitch?.("settled", "recycle");
       }
     }
   }
@@ -15097,6 +15112,8 @@ interface PinFunding {
 }
 
 class DeltaPublication {
+  /** Whether a reopen would find this publication's root, however `publish` ended. */
+  rootWritten: "no" | "yes" | "unknown" = "no";
   #stagedSources: StagedExtents[] = [];
   #stagedCommitted: (() => void) | undefined;
   #retirementSpace: Space | undefined;
@@ -15370,6 +15387,17 @@ class DeltaPublication {
   ): Promise<void> {
     if (this.#preparedList === null) throw new TypeError("Publish has no prepared extent list");
     await space.publish(root, {
+      durableWrite: {
+        attempting: () => {
+          this.rootWritten = "unknown";
+        },
+        refused: () => {
+          this.rootWritten = "no";
+        },
+        durable: () => {
+          this.rootWritten = "yes";
+        },
+      },
       writers: [writer, ...this.#adopted],
       retired,
       ...(this.#retirementInventory === undefined

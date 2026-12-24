@@ -16,7 +16,12 @@ import { WritePathFailedError } from "../access/write-path.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
 import * as localPort from "../owner/local-port.js";
 import type { ServerPort } from "../owner/server.js";
-import { StoreQuotaError, type StorageBackend, type StoreSession } from "../storage/contract.js";
+import {
+  SpillQuotaError,
+  StoreQuotaError,
+  type StorageBackend,
+  type StoreSession,
+} from "../storage/contract.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import {
   FullStorageWorld,
@@ -488,3 +493,78 @@ it("migrates to the schema it already has while storage is full, in a second tab
   }
   expect(await count(b.db)).toBe(0);
 });
+
+it.each(["OPFS", "IndexedDB"] as const)(
+  "resolves a relaxed migration that a full disk will store later, like any relaxed commit (%s)",
+  async (store) => {
+    const table = schema.table("t", { id: schema.column.integer() }, { primaryKey: ["id"] });
+    const other = schema.table("u", { id: schema.column.integer() }, { primaryKey: ["id"] });
+    const world = new FullStorageWorld({ store, durability: "relaxed" });
+    const db = keep(await world.page());
+    await db.migrate(schema.schema([table]));
+    await pause(30); // The first one is stored.
+    world.disk.fill();
+    const migrated = await db.migrate(schema.schema([table, other])).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    world.disk.free();
+    await expect
+      .poll(
+        () =>
+          db.execute("INSERT INTO t VALUES (1)").then(
+            () => true,
+            () => false,
+          ),
+        {
+          timeout: 10_000,
+        },
+      )
+      .toBe(true);
+    await db.close();
+    const again = keep(await world.page());
+    const tables = (await again.catalog()).tables.map(({ name }) => name).sort();
+    // An error that says "nothing was stored" stays true; so does the table's use after success.
+    expect([migrated, tables]).toEqual([null, ["t", "u"]]);
+  },
+);
+
+it.each(["OPFS", "IndexedDB"] as const)(
+  "names a refused spill, and finishes a cursor that was open before (%s)",
+  async (store) => {
+    const world = new FullStorageWorld({ store, durability: "strict" });
+    const db = keep(await world.page({ memoryLimitBytes: 40 * 1024 * 1024 }));
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)");
+    const rows = 60_000;
+    for (let from = 0; from < rows; from += 10_000)
+      await db.execute(
+        `INSERT INTO t SELECT g, (g * 7919) % 100003, repeat(md5(g::text), 8) FROM generate_series(${String(from)}, ${String(from + 9_999)}) s(g)`,
+      );
+    await db.compact();
+    const cursor = db.cursor("SELECT id, pad FROM t ORDER BY id")[Symbol.asyncIterator]();
+    const first = await cursor.next();
+    let read = first.done === true ? 0 : first.value.rows().length;
+    world.disk.fill();
+    let refused = 0;
+    for (const sql of [
+      "SELECT pad, count(*)::int AS n FROM t GROUP BY pad ORDER BY n, pad LIMIT 5",
+      "SELECT id, pad FROM t ORDER BY pad, v",
+    ]) {
+      const error = await db.query(sql).then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+      if (error === null) continue; // It fitted in memory.
+      expect(error, sql).toBeInstanceOf(SpillQuotaError);
+      refused++;
+    }
+    expect(refused).toBeGreaterThan(0);
+    for (;;) {
+      const next = await cursor.next();
+      if (next.done === true) break;
+      read += next.value.rows().length;
+    }
+    expect(read).toBe(rows);
+    expect(await count(db)).toBe(rows);
+  },
+);

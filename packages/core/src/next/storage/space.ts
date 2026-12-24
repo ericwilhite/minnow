@@ -54,7 +54,7 @@ import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { RootMemory, type RootFrame } from "./root-memory.js";
 import { decodeRootSlot } from "./root-slot.js";
-import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { logHeaderRootSequence } from "./durable-header.js";
 import { MetadataMutex } from "./metadata-mutex.js";
 import {
@@ -1721,7 +1721,12 @@ class Space implements ExtentSpace {
       attempted = true;
       root.prepare(this.#session, this.nextSlot, this.nextSequence);
       change.durableWrite?.attempting();
-      await this.#session.publish(root.bytes);
+      try {
+        await this.#session.publish(root.bytes);
+      } catch (error) {
+        if (error instanceof StoreQuotaError) change.durableWrite?.refused?.();
+        throw error;
+      }
       change.durableWrite?.durable();
       this.#tickets.commit();
       const oldPrevious = this.#previousSnapshot;

@@ -36,7 +36,12 @@
  *   it with the new incarnation, resets the log, and calls `finishRecycle`, which starts the new
  *   incarnation empty at the cut and writes the deferred bodies as its first frames. A crash
  *   before then loses only deferred frames, which no caller waited for durably.
- *   `abandonRecycle` writes them into the old log instead.
+ *   `abandonRecycle` writes them into the old log instead: only while the root that names the new
+ *   incarnation is surely not published, for a reopen under that root reads nothing of the old
+ *   log. Once it may be, `failRecycle` ends the appender. If it is, and only the reset was refused
+ *   space, `refuseRecycle` settles that refusal like any other: the deferred bodies are stored
+ *   nowhere, so strict mode refuses them, and relaxed mode keeps them for `recover`, which then
+ *   finishes the switch first.
  */
 import { MinnowError } from "../../minnow-error.js";
 import { MAX_LSN } from "../access/snapshot.js";
@@ -84,6 +89,13 @@ export interface LogPosition {
   readonly nextSlot: 0 | 1;
   /** The newest boundary a header already acknowledges. */
   readonly acked: { readonly end: number; readonly chain: number; readonly lsn: number };
+  readonly rootSequence: number;
+}
+
+/** What a recycle switches the log to. */
+export interface LogIncarnation {
+  readonly salt: number;
+  readonly firstLsn: number;
   readonly rootSequence: number;
 }
 
@@ -154,8 +166,15 @@ export class LogAppender {
   #unflushed: Uint8Array[] = [];
   /** Body length that is known flushed: `#unflushed`, then `#queued`, start there. */
   #flushedEnd: number;
-  readonly #waiters: Array<{ lsn: number; resolve: () => void; reject: (error: Error) => void }> =
-    [];
+  readonly #waiters: Array<{
+    readonly lsn: number;
+    /** `stored`: it waits on through a refusal that leaves its frames to `recover`. */
+    readonly kept: boolean;
+    readonly resolve: () => void;
+    readonly reject: (error: Error) => void;
+  }> = [];
+  /** A refused reset (`refuseRecycle`, relaxed mode): the incarnation `recover` switches to. */
+  #switch: LogIncarnation | null = null;
   readonly #onFailure: (error: Error) => void;
   /** Frames flushed (diagnostics) and bytes appended. */
   flushes = 0;
@@ -221,12 +240,12 @@ export class LogAppender {
 
   /** Relaxed commits acknowledged and not stored: frames a refused flush left in memory. */
   get unsaved(): boolean {
-    return !this.#strict && this.#refused !== null && this.#durable.lsn < this.#encodedLsn;
+    return !this.#strict && this.#refused !== null && this.#durable.lsn < this.#lastLsn;
   }
 
   /** What `recover` has to write for them, at most. */
   get unsavedBytes(): number {
-    return this.unsaved ? this.#inFlightBytes + this.#queuedCost : 0;
+    return this.unsaved ? this.#inFlightBytes + this.#queuedCost + this.#deferredBytes : 0;
   }
 
   #check(): void {
@@ -478,14 +497,15 @@ export class LogAppender {
    * Starts `incarnation` (the log was reset after the root naming it was published): empty at the
    * cut, with fresh header slots; then writes the deferred bodies as its first frames.
    */
-  async finishRecycle(incarnation: {
-    readonly salt: number;
-    readonly firstLsn: number;
-    readonly rootSequence: number;
-  }): Promise<void> {
+  async finishRecycle(incarnation: LogIncarnation): Promise<void> {
+    if (this.#deferred === null) throw new RangeError("No log recycle is running");
+    if (this.#flushing !== null) await this.#flushing;
+    this.#switchTo(incarnation);
+  }
+
+  #switchTo(incarnation: LogIncarnation): void {
     const deferred = this.#deferred;
     if (deferred === null) throw new RangeError("No log recycle is running");
-    if (this.#flushing !== null) await this.#flushing;
     if (this.#idle !== null) {
       clearTimeout(this.#idle);
       this.#idle = null;
@@ -516,13 +536,41 @@ export class LogAppender {
     this.#release(deferred);
   }
 
-  /** A recycle failed after its switch: the appender fails, and waiters on the deferred reject. */
+  /**
+   * A recycle failed after its root was, or may have been, published: which log a reopen reads is
+   * unknown, so the appender fails, and waiters on the deferred reject.
+   */
   failRecycle(cause: unknown): void {
     if (this.#deferred === null) return;
-    for (const item of this.#deferred) this.buffers?.release(item.body);
+    this.#dropDeferred();
+    this.#fail(cause);
+    this.#endRecycle();
+  }
+
+  /**
+   * The root that names `incarnation` is published, and storage refused what was left of the
+   * switch. The outcome is known: that root covers the log through the cut, a reopen reads nothing
+   * more of it, and the deferred bodies are in memory only. See "Recycling".
+   */
+  refuseRecycle(incarnation: LogIncarnation, refusal: StoreQuotaError): void {
+    if (this.#deferred === null) return;
+    if (this.#strict) this.#dropDeferred();
+    else this.#switch = incarnation;
+    const refused = (this.#refused ??= writesRefused(refusal));
+    if (this.#idle !== null) clearTimeout(this.#idle);
+    this.#idle = null;
+    this.#onFailure(refused);
+    this.#endRecycle();
+    this.#refuseWaiters(refused);
+  }
+
+  #dropDeferred(): void {
+    for (const item of this.#deferred ?? []) this.buffers?.release(item.body);
     this.#deferred = null;
     this.#deferredBytes = 0;
-    this.#fail(cause);
+  }
+
+  #endRecycle(): void {
     this.#recycledResolve?.();
     this.#recycled = null;
     this.#recycledResolve = null;
@@ -550,9 +598,7 @@ export class LogAppender {
     }
     this.#deferredBytes = 0;
     this.#lastLsn = last;
-    this.#recycledResolve?.();
-    this.#recycled = null;
-    this.#recycledResolve = null;
+    this.#endRecycle();
     if (this.#lastLsn > this.#durable.lsn) this.#schedule();
   }
 
@@ -584,10 +630,32 @@ export class LogAppender {
         throw this.#failure ?? refused;
       });
     }
+    return this.#wait(lsn, false);
+  }
+
+  /**
+   * `durable`, for the receipt of a commit. A refusal leaves a relaxed commit acknowledged and in
+   * memory, so "nothing was stored" would not stay true: this waits until `recover` has stored it,
+   * and rejects only when that can no longer happen (the appender fails, or `close` loses it).
+   */
+  stored(lsn: number): Promise<void> | null {
+    if (this.#strict || this.#failure !== null || lsn <= this.#durable.lsn)
+      return this.durable(lsn);
+    return this.#wait(lsn, true);
+  }
+
+  #wait(lsn: number, kept: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.#waiters.push({ lsn, resolve, reject });
+      this.#waiters.push({ lsn, kept, resolve, reject });
       if (!this.#scheduled && this.#flushing === null) this.#schedule();
     });
+  }
+
+  /** A refusal is settled: every waiter hears it, except those whose frames `recover` may store. */
+  #refuseWaiters(refused: Error): void {
+    for (const waiter of this.#waiters.splice(0))
+      if (waiter.kept && this.unsaved && this.#failure === null) this.#waiters.push(waiter);
+      else waiter.reject(this.#failure ?? refused);
   }
 
   /** Flushes everything queued now; resolves when it is durable (after a running recycle). */
@@ -701,6 +769,11 @@ export class LogAppender {
     const run = (async () => {
       try {
         await this.#session.truncateLog(this.#flushedEnd);
+        if (this.#switch !== null) {
+          await this.#session.resetLog();
+          this.#switchTo(this.#switch);
+          this.#switch = null;
+        }
         if (!this.unsaved) return;
         const group: Boundary = { end: this.#end, chain: this.#chain, lsn: this.#encodedLsn };
         for (const frame of this.#queued.splice(0)) this.#unflushed.push(frame);
@@ -713,6 +786,7 @@ export class LogAppender {
         this.#durable = group;
         this.#flushedEnd = group.end;
         this.#dropUnflushed();
+        this.#settle();
       } catch (error) {
         if (!(error instanceof StoreQuotaError)) this.#fail(error);
         throw error;
@@ -759,7 +833,7 @@ export class LogAppender {
     this.#settling = settling;
     await settling;
     this.#settling = null;
-    for (const waiter of this.#waiters.splice(0)) waiter.reject(this.failure ?? refused);
+    this.#refuseWaiters(refused);
   }
 
   async #writeHeader(ack: Boundary): Promise<void> {
@@ -879,10 +953,11 @@ export class LogAppender {
       for (const frame of this.#queued.splice(0)) this.buffers?.release(frame);
       this.#queuedBytes = 0;
       this.#queuedCost = 0;
-      for (const item of this.#deferred ?? []) this.buffers?.release(item.body);
-      this.#deferred = null;
-      this.#deferredBytes = 0;
-      if (unsaved !== null) throw unsaved;
+      this.#dropDeferred();
+      if (unsaved !== null) {
+        for (const waiter of this.#waiters.splice(0)) waiter.reject(unsaved);
+        throw unsaved;
+      }
     } finally {
       if (this.#header !== null) this.buffers?.release(this.#header);
       this.#header = null;
