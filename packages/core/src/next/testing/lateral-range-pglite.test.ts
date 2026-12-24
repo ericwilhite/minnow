@@ -6,7 +6,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { createReach, LATERAL_CHAIN_REACH, LATERAL_RANGE_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  LATERAL_CHAIN_REACH,
+  LATERAL_PREFIX_GUARD_REACH,
+  LATERAL_RANGE_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CteRows } from "../exec/cte-rows.js";
 import { observeRangeJoins } from "../exec/join-range.js";
@@ -77,8 +82,14 @@ async function outcome(query: () => Promise<string[]>): Promise<string[] | strin
 const inMinnow = (sql: string, params: readonly number[] = []) =>
   outcome(async () => {
     const result = await core.execute(sql, params);
-    if (!("batches" in result)) throw new Error("Expected rows");
-    return texts(oracleRows(result));
+    const rows =
+      "batches" in result
+        ? result
+        : "returning" in result && result.returning !== undefined
+          ? result.returning
+          : undefined;
+    if (rows === undefined) throw new Error("Expected rows");
+    return texts(oracleRows(rows));
   });
 const inPostgres = (sql: string, params: readonly number[] = []) =>
   outcome(async () => texts((await pg.query<Record<string, unknown>>(sql, [...params])).rows));
@@ -642,15 +653,21 @@ it("evaluates volatile outer expressions and WHERE predicates once per outer row
       await pg.exec(`DROP SEQUENCE IF EXISTS ${seq}`);
       await bothDb(`CREATE SEQUENCE ${seq}`);
     }
-    // Volatile outer subquery read by a LATERAL probe must run once, not once per copy.
+    // Inline volatile outer FROM source reports a clear 0A000 (not an internal alias), matching base.
+    await expect(
+      db.execute(
+        "SELECT o.id, o.seq, x.v FROM (SELECT id, at, nextval('lat_seq_1') AS seq FROM t ORDER BY id) o LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true",
+      ),
+    ).rejects.toMatchObject({ sqlState: "0A000" });
+
+    // Materialized CTE with volatile/sequence calls runs once per outer row across 1 or 2 LATERALs.
     await matchDb(
-      "SELECT o.id, o.seq, x.v FROM (SELECT id, at, nextval('lat_seq_1') AS seq FROM t ORDER BY id) o LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true",
+      "WITH v AS (SELECT id, at, nextval('lat_seq_1') AS seq FROM t ORDER BY id) SELECT o.id, o.seq, x.v FROM v o LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true",
     );
     await matchDb("SELECT currval('lat_seq_1') AS c");
 
-    // Volatile outer subquery followed by a chain of 2 LATERALs must still run once.
     await matchDb(
-      "SELECT o.id, o.seq, y.v FROM (SELECT id, at, nextval('lat_seq_2') AS seq FROM t ORDER BY id) o LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < x.at ORDER BY q.at DESC, q.id LIMIT 1) y ON true",
+      "WITH v AS (SELECT id, at, nextval('lat_seq_2') AS seq FROM t ORDER BY id) SELECT o.id, o.seq, y.v FROM v o LEFT JOIN LATERAL (SELECT q.id, q.at FROM q WHERE q.at < o.at ORDER BY q.at DESC, q.id LIMIT 1) x ON true LEFT JOIN LATERAL (SELECT q.id AS v FROM q WHERE q.at < x.at ORDER BY q.at DESC, q.id LIMIT 1) y ON true",
     );
     await matchDb("SELECT currval('lat_seq_2') AS c");
 
@@ -663,6 +680,191 @@ it("evaluates volatile outer expressions and WHERE predicates once per outer row
     await db.close();
   }
 }, 60_000);
+
+it.each(seedsFor("next-lateral-chain", [0x7d01, 0x7d02]))(
+  "matches PostgreSQL for DML, guarded errors, unused derived columns, recursion, and JSONB through LATERAL prefixes (seed %i)",
+  async (seed) => {
+    const reach = createReach<string>("lateral prefix guards", LATERAL_PREFIX_GUARD_REACH);
+    core = await new StorageCore().open();
+    for (const tbl of ["d", "tj", "q", "t"]) await both(`DROP TABLE IF EXISTS ${tbl}`);
+    await both("CREATE TABLE t (id INT PRIMARY KEY, at INT)");
+    await both("CREATE TABLE q (id INT PRIMARY KEY, at INT)");
+    await both("CREATE TABLE d (id INT PRIMARY KEY, z INT)");
+    await both("CREATE TABLE tj (id INT PRIMARY KEY, at INT, v JSONB)");
+    await both("INSERT INTO t VALUES (1, 10), (2, 0), (3, 20)");
+    await both("INSERT INTO q VALUES (1, 8), (2, 5), (3, 15), (4, 0)");
+    await both("INSERT INTO d VALUES (1, 0), (2, 0), (3, 0)");
+    await both(
+      `INSERT INTO tj VALUES (1, 10, '{"a":1,"pad":"${"x".repeat(64)}"}'), (2, 0, NULL), (3, 20, '{"a":1.0,"pad":"${"y".repeat(64)}"}')`,
+    );
+
+    const stepSql = (kind: "limit" | "agg", i: number, prev: string) =>
+      kind === "limit"
+        ? `LATERAL (SELECT q.id, q.at FROM q WHERE q.at < ${prev}.at ORDER BY q.at DESC, q.id LIMIT 1) x${String(i)}`
+        : `LATERAL (SELECT max(q.id) AS id, max(q.at) AS at FROM q WHERE q.at < ${prev}.at) x${String(i)}`;
+
+    const resetD = async () => {
+      await both("DELETE FROM d");
+      await both("INSERT INTO d VALUES (1, 0), (2, 0), (3, 0)");
+    };
+
+    const scenario = fc.record({
+      kind: fc.constantFrom<"limit" | "agg">("limit", "agg"),
+      chainLen: fc.constantFrom(1, 2),
+      area: fc.constantFrom(
+        "update_from",
+        "delete_using",
+        "insert_select",
+        "where_guards_on",
+        "unused_derived",
+        "recursive",
+        "jsonb_prefix",
+        "single_unshared",
+      ),
+    });
+
+    await fc.assert(
+      fc.asyncProperty(scenario, async ({ kind, chainLen, area }) => {
+        reach.beginHistory();
+        const k1 = stepSql(kind, 1, "o");
+        const k2 = stepSql(kind, 2, "x1");
+        if (area === "update_from") {
+          reach.reach("UPDATE FROM with LATERAL");
+          await resetD();
+          const sql =
+            chainLen === 1
+              ? `UPDATE d SET z = x1.id FROM t o LEFT JOIN ${k1} ON true WHERE o.id = d.id RETURNING d.id, d.z`
+              : `UPDATE d SET z = x2.id FROM t o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true WHERE o.id = d.id RETURNING d.id, d.z`;
+          await matches(sql);
+          await matches("SELECT id, z FROM d ORDER BY id");
+        } else if (area === "delete_using") {
+          reach.reach("DELETE USING with LATERAL");
+          await resetD();
+          const sql =
+            chainLen === 1
+              ? `DELETE FROM d USING t o LEFT JOIN ${k1} ON true WHERE o.id = d.id AND x1.id IS NOT NULL RETURNING d.id`
+              : `DELETE FROM d USING t o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true WHERE o.id = d.id AND x2.id = 4 RETURNING d.id`;
+          await matches(sql);
+          await matches("SELECT id, z FROM d ORDER BY id");
+        } else if (area === "insert_select") {
+          reach.reach("INSERT SELECT with LATERAL");
+          await resetD();
+          const sql =
+            chainLen === 1
+              ? `INSERT INTO d SELECT o.id, x1.id FROM t o LEFT JOIN ${k1} ON true ON CONFLICT (id) DO UPDATE SET z = excluded.z + 10 RETURNING d.id, d.z`
+              : `INSERT INTO d SELECT o.id, x2.id FROM t o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true ON CONFLICT (id) DO UPDATE SET z = excluded.z + 10 RETURNING d.id, d.z`;
+          await matches(sql);
+          await matches("SELECT id, z FROM d ORDER BY id");
+        } else if (area === "where_guards_on") {
+          reach.reach("WHERE guards failing join ON");
+          await matches(
+            `SELECT o.id AS oid, x1.id AS xid FROM t o JOIN q u ON 100 / u.at > 1 LEFT JOIN ${k1} ON true WHERE u.at <> 0`,
+          );
+          // Chain of 2 with base-table JOIN ON guarded by WHERE (must move WHERE u.at <> 0 into cteBody).
+          await matches(
+            `SELECT o.id AS oid, x2.id AS xid FROM t o JOIN q u ON 100 / u.at > 1 LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true WHERE u.at <> 0`,
+          );
+          await matches(
+            `SELECT o.id AS oid, x2.id AS xid FROM t o LEFT JOIN ${k1} ON 100 / o.at > 0 LEFT JOIN ${k2} ON true WHERE o.at <> 0`,
+          );
+          await matches(
+            `SELECT o.id AS oid, x2.id AS xid FROM t o JOIN ${k1} ON 100 / x1.at > 0 LEFT JOIN ${k2} ON true WHERE x1.at <> 0`,
+          );
+          // Parameterized guard in WHERE protecting ON division by zero.
+          const paramGuard = `SELECT o.id AS oid, x1.id AS x1id, x2.id AS x2id FROM t o LEFT JOIN ${k1} ON 1 / (o.id - $1::int) >= 0 LEFT JOIN ${k2} ON x2.id > $2::int WHERE o.id <> $1::int`;
+          const p1 = await inPostgres(paramGuard, [2, null as unknown as number]);
+          const m1 = await outcome(async () => {
+            const res = await core.execute(paramGuard, [2, null]);
+            if (!("batches" in res)) throw new Error("Expected rows");
+            return texts(oracleRows(res));
+          });
+          expect(m1, paramGuard).toEqual(p1);
+          const p2 = await inPostgres(paramGuard, [
+            null as unknown as number,
+            null as unknown as number,
+          ]);
+          const m2 = await outcome(async () => {
+            const res = await core.execute(paramGuard, [null, null]);
+            if (!("batches" in res)) throw new Error("Expected rows");
+            return texts(oracleRows(res));
+          });
+          expect(m2, paramGuard).toEqual(p2);
+        } else if (area === "unused_derived") {
+          reach.reach("unused failing derived column");
+          await matches(
+            `SELECT o.id AS oid, x1.id AS xid FROM (SELECT id, at, 100 / at AS r FROM t) o JOIN t j ON j.id = o.id LEFT JOIN ${k1} ON true`,
+          );
+          await matches(
+            `SELECT o.id AS oid, x2.id AS xid FROM (SELECT id, at, 100 / at AS r FROM t) o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true`,
+          );
+          await matches(
+            `SELECT o.id AS oid, o.r, x2.id AS xid FROM (SELECT id, at, 100 / at AS r FROM t) o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true WHERE o.id = 1`,
+          );
+        } else if (area === "recursive") {
+          reach.reach("WITH RECURSIVE with chained LATERAL");
+          const r1 = stepSql(kind, 1, "r");
+          const r2 = stepSql(kind, 2, "x1");
+          const recSql =
+            chainLen === 1
+              ? `WITH RECURSIVE r AS (SELECT id, at, 0 AS d FROM t UNION ALL SELECT x1.id, x1.at, r.d + 1 FROM r CROSS JOIN ${r1} WHERE r.d < 3) SELECT * FROM r`
+              : `WITH RECURSIVE r AS (SELECT id, at, 0 AS d FROM t UNION ALL SELECT x2.id, x2.at, r.d + 1 FROM r CROSS JOIN ${r1} CROSS JOIN ${r2} WHERE r.d < 3) SELECT * FROM r`;
+          await matches(recSql);
+          // Recursive arm joining a non-recursive chained LATERAL subquery.
+          await matches(
+            `WITH RECURSIVE r AS (SELECT id, at, 0 AS d FROM t UNION ALL SELECT s.id, s.at, r.d + 1 FROM r JOIN (SELECT o.id, x2.at FROM t o CROSS JOIN ${k1} CROSS JOIN ${k2}) s ON s.id = r.id WHERE r.d < 3) SELECT * FROM r`,
+          );
+        } else if (area === "jsonb_prefix") {
+          reach.reach("JSONB column through shared prefix");
+          const jsonSql =
+            "SELECT o.id, m.w::text AS w FROM tj o " +
+            "LEFT JOIN LATERAL (SELECT z.v, z.at FROM tj z WHERE z.at < o.at ORDER BY z.at DESC LIMIT 1) x1 ON true " +
+            "LEFT JOIN LATERAL (SELECT x1.v AS w FROM tj z WHERE z.at < o.at ORDER BY z.at LIMIT 1) m ON true";
+          const expected = await inPostgres(jsonSql);
+          // Must fit comfortably inside a 64 MiB cap (previously exploded past 256 MiB with 53200).
+          const governor = new Governor(64 * 1024 * 1024);
+          const result = await core.execute(jsonSql, [], undefined, governor);
+          if (!("batches" in result)) throw new Error("Expected rows");
+          expect(texts(oracleRows(result)), jsonSql).toEqual(expected);
+          expect(governor.usedBytes).toBe(0);
+        } else {
+          reach.reach("single LATERAL keeps unshared plan");
+          const singleSql = `SELECT o.id AS oid, x1.id AS xid FROM t o JOIN q u ON u.id = o.id LEFT JOIN ${k1} ON true`;
+          const singleLowered = core.lowerer.lower(singleSql, core.context());
+          expect(
+            singleLowered.kind === "query" ? (singleLowered.plan.ctePlans?.length ?? 0) : -1,
+            singleSql,
+          ).toBe(0);
+          const chainSql = `SELECT o.id AS oid, x2.id AS xid FROM t o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true`;
+          const chainLowered = core.lowerer.lower(chainSql, core.context());
+          expect(
+            chainLowered.kind === "query" ? (chainLowered.plan.ctePlans?.length ?? 0) : 0,
+            chainSql,
+          ).toBeGreaterThan(0);
+        }
+      }),
+      { seed, numRuns: 32 },
+    );
+
+    // Volatile outer source in UPDATE ... FROM must report clean 0A000, never 42P01 internal alias.
+    const vdb = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await vdb.execute("CREATE TABLE t (id INT PRIMARY KEY, at INT)");
+      await vdb.execute("CREATE TABLE q (id INT PRIMARY KEY, at INT)");
+      await vdb.execute("CREATE TABLE d (id INT PRIMARY KEY, z INT)");
+      await vdb.execute("CREATE SEQUENCE s_upd");
+      await expect(
+        vdb.execute(
+          "UPDATE d SET z = x1.id + (o.s - o.s) FROM (SELECT id, at, nextval('s_upd') AS s FROM t) o LEFT JOIN LATERAL (SELECT max(q.id) AS id FROM q WHERE q.at < o.at) x1 ON true WHERE o.id = d.id",
+        ),
+      ).rejects.toMatchObject({ sqlState: "0A000" });
+    } finally {
+      await vdb.close();
+    }
+
+    reach.assertReached();
+  },
+  120_000,
+);
 
 it("supports EXPLAIN, prepared statements, live queries, and cancel/close cleanup on LATERAL chains", async () => {
   core = await new StorageCore().open();

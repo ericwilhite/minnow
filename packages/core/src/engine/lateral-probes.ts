@@ -41,7 +41,9 @@ import {
   columnSpelling,
   correlationKeyAlias,
   correlationProbeAlias,
+  expressionHasVolatileOrSequenceCall,
   isFallibleFreeExpression,
+  optimizeDerivedAfterBinding,
   outerProbeBlockWithMeta,
   outsideReferenceKeys,
   rankLateralRows,
@@ -63,6 +65,7 @@ import {
   mapChildExpressions,
   markScopedAliases,
   markSyntheticProbeBlock,
+  mutationBaseExcludedJoinCount,
   registerSharedCte,
   scopedAliasesOf,
 } from "./query.js";
@@ -678,11 +681,6 @@ export function outerColumns(
   });
 }
 
-/** Whether `block` is an ungrouped aggregate whose probe rewrite reads its outer source twice. */
-const isUngroupedAggregate = (block: CompiledQuery): boolean =>
-  block.groupBy.length === 0 &&
-  (block.having.length > 0 || block.select.some(({ expression }) => hasAggregate(expression)));
-
 /** Whether `block.select` has a wildcard covering any alias in `aliases`. */
 function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): boolean {
   return block.select.some(
@@ -692,10 +690,88 @@ function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): 
   );
 }
 
+function sourceHasWorkTable(source: TableSource): boolean {
+  if (source.workTable === true) return true;
+  if (source.derived !== undefined && blockHasWorkTable(source.derived)) return true;
+  if (source.union !== undefined && source.union.blocks.some(blockHasWorkTable)) return true;
+  if (source.windowed !== undefined && blockHasWorkTable(source.windowed.block)) return true;
+  if (
+    source.recursive !== undefined &&
+    (blockHasWorkTable(source.recursive.base) || blockHasWorkTable(source.recursive.step))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function blockHasWorkTable(block: CompiledQuery): boolean {
+  if (sourceHasWorkTable(block.base)) return true;
+  for (const join of block.joins) {
+    if (sourceHasWorkTable(join)) return true;
+  }
+  let found = false;
+  const visitExpr = (expression: Expression): void => {
+    if (found) return;
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      if (blockHasWorkTable(expression.block)) found = true;
+      return;
+    }
+    for (const child of childExpressions(expression)) visitExpr(child);
+  };
+  forEachBlockExpression(block, visitExpr);
+  return found;
+}
+
+function expressionHasSubquery(expression: Expression): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") return true;
+  for (const child of childExpressions(expression)) {
+    if (expressionHasSubquery(child)) return true;
+  }
+  return false;
+}
+
+function expressionOnlyReadsAliases(expression: Expression, aliases: ReadonlySet<string>): boolean {
+  if (expression.kind === "column") {
+    const dot = expression.reference.indexOf(".");
+    if (dot <= 0) return false;
+    return aliases.has(expression.reference.slice(0, dot));
+  }
+  for (const child of childExpressions(expression)) {
+    if (!expressionOnlyReadsAliases(child, aliases)) return false;
+  }
+  return true;
+}
+
+function predicateCanMoveToPrefix(
+  predicate: Predicate,
+  prefixAliases: ReadonlySet<string>,
+  allowFallible: boolean,
+): boolean {
+  if (
+    expressionHasSubquery(predicate.left) ||
+    expressionHasSubquery(predicate.right) ||
+    expressionHasVolatileOrSequenceCall(predicate.left) ||
+    expressionHasVolatileOrSequenceCall(predicate.right)
+  ) {
+    return false;
+  }
+  if (
+    !expressionOnlyReadsAliases(predicate.left, prefixAliases) ||
+    !expressionOnlyReadsAliases(predicate.right, prefixAliases)
+  ) {
+    return false;
+  }
+  if (allowFallible) return true;
+  return isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right);
+}
+
 /**
  * Materializes `block`'s FROM prefix (`base` and `joins[0 .. index - 1]`) into a `SharedCte`
- * when the upcoming LATERAL rewrite at `index` would otherwise duplicate an earlier LATERAL
- * source, a volatile/sequence outer side, or a joined prefix under an ungrouped aggregate.
+ * ONLY when the upcoming LATERAL rewrite at `index` would repeat an earlier rewritten LATERAL
+ * (chain of two or more probes), in a plain SELECT block without volatile parts or recursive
+ * work tables. Moves safe prefix-only WHERE conjuncts into the CTE and optimizes derived sources
+ * inside it so predicate pushdown and unused-column pruning preserve PostgreSQL's error semantics
+ * and selectivity.
  *
  * Returns the updated index of the LATERAL join (`0` when materialized, `index` unchanged otherwise).
  */
@@ -708,24 +784,19 @@ export function shareLateralPrefix(
   nextAlias: () => string,
 ): number {
   if (!declaredTypesActive()) return index;
+  // Never rewrite synthetic UPDATE ... FROM / DELETE ... USING blocks, whose `block.base` is
+  // the mutation target and whose lowering keeps only `prepared.joins`.
+  if (mutationBaseExcludedJoinCount(block) > 0) return index;
+
   const found: StructuredOuterRef[] = [];
   collectOutsideReferences(derived, new Set(), [], found);
   const refs = [...new Map(found.map((ref) => [ref.key, ref])).values()];
-  const { prefix, repeats } = probePrefix(block, index, refs, rewritten);
-  const prefixJoins = block.joins.slice(0, index);
-  const volatilePrefix = blockHasVolatileOrSequenceCall({
-    ...block,
-    joins: prefixJoins,
-    predicates: [],
-    select: [],
-    groupBy: [],
-    having: [],
-    orderBy: [],
-  });
-  const shouldShare =
-    repeats || volatilePrefix || (prefix.joins.length > 0 && isUngroupedAggregate(derived));
-  if (!shouldShare) return index;
+  const { repeats } = probePrefix(block, index, refs, rewritten);
+  // Share ONLY where the old plan would grow (a chain repeating an earlier LATERAL). Single
+  // LATERALs keep the old plan and fixed memory unchanged.
+  if (!repeats) return index;
 
+  const prefixJoins = block.joins.slice(0, index);
   const prefixBase = block.base;
   const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
   if (hasPrefixWildcard(block, prefixAliases)) return index;
@@ -742,11 +813,44 @@ export function shareLateralPrefix(
     having: [],
     orderBy: [],
   };
+  if (blockHasVolatileOrSequenceCall(shell)) return index;
+  // `lower/shared-ctes.ts` clears `workTables` when lowering a SharedCte, so never share a
+  // prefix that reads a recursive CTE's work table.
+  if (blockHasWorkTable(shell)) return index;
   if (blockReferencesOutside(shell)) return index;
 
   const cteAlias = nextAlias();
   const remainingJoins = block.joins.slice(index);
-  const scopedTargets: object[] = [...block.predicates, ...remainingJoins];
+
+  // Move prefix-only WHERE conjuncts into the CTE in PostgreSQL's order so selective filters
+  // limit the prefix and WHERE guards prevent errors in join ON clauses and derived columns.
+  const hasOuterPaddingRemainingJoin = remainingJoins.some((join) => join.full === true);
+  const hasFilteringRemainingJoin = remainingJoins.some(
+    (join) => join.kind !== "left" || join.full === true,
+  );
+  const movedPredicates: Predicate[] = [];
+  const keptPredicates: Predicate[] = [];
+  let skippedEarlierPredicate = false;
+  if (!hasOuterPaddingRemainingJoin && block.predicates.length > 0) {
+    for (const predicate of block.predicates) {
+      if (
+        predicateCanMoveToPrefix(
+          predicate,
+          prefixAliases,
+          !hasFilteringRemainingJoin && !skippedEarlierPredicate,
+        )
+      ) {
+        movedPredicates.push(predicate);
+      } else {
+        keptPredicates.push(predicate);
+        skippedEarlierPredicate = true;
+      }
+    }
+  } else {
+    keptPredicates.push(...block.predicates);
+  }
+
+  const scopedTargets: object[] = [...keptPredicates, ...remainingJoins];
   for (const join of remainingJoins) if (join.on !== undefined) scopedTargets.push(join.on);
   for (const target of scopedTargets) {
     const visible = scopedAliasesOf(target);
@@ -761,6 +865,7 @@ export function shareLateralPrefix(
   // every reference to `prefixAliases` in the rest of `block` while honoring nested shadowing.
   block.base = { table: cteAlias, alias: cteAlias };
   block.joins.splice(0, index);
+  block.predicates = keptPredicates;
   const remainingRefs: StructuredOuterRef[] = [];
   collectOutsideReferences(block, new Set(), [], remainingRefs);
   const prefixRefs = [
@@ -784,13 +889,16 @@ export function shareLateralPrefix(
       base: prefixBase,
       joins: prefixJoins,
       select,
-      predicates: [],
+      predicates: movedPredicates,
       groupBy: [],
       having: [],
       orderBy: [],
     },
     "lateral-prefix",
   );
+  // Push moved WHERE predicates into derived sources and prune unused derived expressions
+  // (including fallible ones such as `100/at AS r` that the outer query never reads).
+  optimizeDerivedAfterBinding(cteBody, false);
   const cte = registerSharedCte("lateral", cteBody);
   block.base = { table: cte.name, alias: cteAlias, cte };
   if (prefixRefs.length > 0) {

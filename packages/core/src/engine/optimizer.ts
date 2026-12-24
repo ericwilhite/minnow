@@ -3103,7 +3103,7 @@ const EXTRA_VOLATILE_OR_SEQUENCE_NAMES: ReadonlySet<string> = new Set([
   "CLOCK_TIMESTAMP",
 ]);
 
-function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
+export function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
   if (
     expression.kind === "call" &&
     (volatileScalarFunctionNames.has(expression.name) ||
@@ -11347,15 +11347,15 @@ function combineDerivedLimit(block: CompiledQuery): void {
  * sources and explicit select lists. Walks top-down so outer predicates, pruned projections,
  * and limits cascade through nested views and subqueries.
  */
-export function optimizeDerivedAfterBinding(block: CompiledQuery): void {
+export function optimizeDerivedAfterBinding(block: CompiledQuery, columnRefsOnly = true): void {
   propagateJoinKeyConstants(block);
   pushPredicatesIntoDerived(block);
-  pruneDerivedProjections(block, true);
+  pruneDerivedProjections(block, columnRefsOnly);
   combineDerivedLimit(block);
-  forEachNestedBlock(block, optimizeDerivedAfterBinding);
+  forEachNestedBlock(block, (nested) => optimizeDerivedAfterBinding(nested, columnRefsOnly));
   const visit = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      optimizeDerivedAfterBinding(expression.block);
+      optimizeDerivedAfterBinding(expression.block, columnRefsOnly);
       return;
     }
     forEachChildExpression(expression, visit);

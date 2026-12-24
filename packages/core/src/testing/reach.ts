@@ -17484,6 +17484,18 @@ export const LATERAL_CHAIN_REACH = [
   "empty chain result",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: DML, error-guarding WHERE, unused derived columns, recursion, and JSONB through shared LATERAL prefixes. */
+export const LATERAL_PREFIX_GUARD_REACH = [
+  "UPDATE FROM with LATERAL",
+  "DELETE USING with LATERAL",
+  "INSERT SELECT with LATERAL",
+  "WHERE guards failing join ON",
+  "unused failing derived column",
+  "WITH RECURSIVE with chained LATERAL",
+  "JSONB column through shared prefix",
+  "single LATERAL keeps unshared plan",
+] as const;
+
 /** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
 export const KEYLESS_UNIQUE_REACH = [
   "nullable",

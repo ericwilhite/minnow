@@ -171,12 +171,15 @@ for the semver and stored-format compatibility policy.
 ### Changed
 
 - **Linear-growth shared prefixes for chained `LATERAL` queries (`@minnowdb/core`).**
-  `LATERAL` subqueries that read an earlier `LATERAL` source, a volatile/sequence outer prefix, or
-  a joined prefix under an ungrouped aggregate now materialize that prefix once into a shared CTE
-  (spilling when large). Plan size and concurrent fixed memory stay linear instead of doubling or
-  tripling per step: chains of 10 (`range limit`, `eq limit`, `eq agg`, `range agg`) now execute
-  within a 64 MiB memory cap where chains of 4–5 previously hit `53200`. Exhaustive join ordering
-  also handles `Infinity` cardinality estimates without looping.
+  Chained `LATERAL` subqueries in plain `SELECT` blocks that read an earlier `LATERAL` source now
+  materialize their non-volatile, non-recursive prefix once into a shared CTE (spilling when large)
+  with safe prefix-only `WHERE` predicates pushed inside and unused derived columns pruned, while
+  single `LATERAL` queries keep their direct unshared plan. Shared CTE scans also propagate JSON
+  document provenance and column-width bounds for admission sizing. Plan size and concurrent fixed
+  memory stay linear instead of doubling or tripling per step: chains of 10 (`range limit`,
+  `eq limit`, `eq agg`, `range agg`) now execute within a 64 MiB memory cap where chains of 4–5
+  previously hit `53200`. Exhaustive join ordering also handles `Infinity` cardinality estimates
+  without looping.
 - **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
   `RowExpressionHost` now suspends and yields cooperatively on slice expiry inside `FilterOperator`
   and `ProjectOperator` (fixing long synchronous stretches on 61 KB `text::json`, `json ->>`, and
