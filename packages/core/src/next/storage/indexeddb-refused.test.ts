@@ -90,3 +90,36 @@ it("publishes no root once space was refused, also after the cut and with room a
   expect((await session.readRoot())?.[0]).toBe(7);
   await session.close();
 });
+
+// Law (contract.ts "Refused space"): a refused call stored nothing, so what the session says of the
+// log is still what is stored, and `truncateLog` at the last flushed end still runs.
+it("keeps the stored log's end when its reset is refused", async () => {
+  const { disk, session, flushed } = await open();
+  disk.fill();
+  // A page queued before the reset goes into its transaction, and needs room.
+  const page = outcome(session.writeData(BLOCK, filled(16 * BLOCK, 3)));
+  expect(await outcome(session.resetLog())).toBe("StoreQuotaError");
+  expect(await page).toBe("ok");
+  expect(session.logLength()).toBe(flushed);
+  expect([...(await session.readLog(0, flushed))]).toEqual([...filled(flushed, 1)]);
+  expect(await outcome(session.truncateLog(flushed))).toBe("ok");
+  expect(await outcome(session.resetLog())).toBe("ok");
+  expect(session.logLength()).toBe(0);
+  await session.close();
+});
+
+it("keeps the stored log's end when a cut is refused", async () => {
+  const { disk, session, flushed } = await open();
+  await session.appendLog(filled(100, 2));
+  await session.flushLog();
+  const end = session.logLength();
+  // The cut writes the last record again, shorter: a browser may refuse that too.
+  disk.fill(-BLOCK);
+  expect(await outcome(session.truncateLog(flushed))).toBe("StoreQuotaError");
+  expect(session.logLength()).toBe(end);
+  expect([...(await session.readLog(flushed, 100))]).toEqual([...filled(100, 2)]);
+  disk.free();
+  expect(await outcome(session.truncateLog(flushed))).toBe("ok");
+  expect(session.logLength()).toBe(flushed);
+  await session.close();
+});

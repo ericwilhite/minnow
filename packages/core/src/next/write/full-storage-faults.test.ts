@@ -8,8 +8,16 @@
  * - A sequence never gives a value twice (PostgreSQL `nextval`; docs, SQL, "Sequences").
  */
 import { expect, it, vi } from "vitest";
-import { StoreCorruptionError, StoreQuotaError, type StoreSession } from "../storage/contract.js";
+import {
+  DATA_ALIGN,
+  StoreCorruptionError,
+  StoreQuotaError,
+  type StoreSession,
+} from "../storage/contract.js";
+import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { QuotaDisk } from "../storage/quota-disk.test-support.js";
+import { SimLocks } from "../storage/sim-disk.js";
+import { simIndexedDb } from "../storage/sim-idb.js";
 import { WritePathClosedError, WritePathFailedError } from "../access/write-path.js";
 import { WritePathImpl } from "./engine.js";
 import { LogAppender } from "./log.js";
@@ -39,9 +47,20 @@ const settled = (work: Promise<unknown>): Promise<Error | null> =>
   );
 
 /** A harness over a table `t` and a sequence `s`, whose store session tests may wrap. */
-async function opened(durability: "strict" | "relaxed" = "strict") {
+async function opened(
+  durability: "strict" | "relaxed" = "strict",
+  store: "OPFS" | "IndexedDB" = "OPFS",
+) {
   const disk = new QuotaDisk({ refusal });
   const harness = new Harness(durability, "sim", undefined, disk, { merges: { mode: "off" } });
+  if (store === "IndexedDB") {
+    const backend = createIndexedDbBackend({
+      name: "db",
+      locks: new SimLocks(),
+      database: () => simIndexedDb(disk),
+    });
+    Object.assign(harness, { backend });
+  }
   const world = { harness, disk, session: null as unknown as StoreSession, table: 0 };
   const open = harness.backend.open.bind(harness.backend);
   harness.backend.open = async (lease) => (world.session = await open(lease));
@@ -244,10 +263,15 @@ const recycleFaults = {
   "the log's reset was refused space": "reset refused",
 } as const;
 
-for (const durability of ["strict", "relaxed"] as const)
+for (const [store, durability] of [
+  ["OPFS", "strict"],
+  ["OPFS", "relaxed"],
+  ["IndexedDB", "strict"],
+  ["IndexedDB", "relaxed"],
+] as const)
   for (const [name, fault] of Object.entries(recycleFaults))
-    it(`never repeats a sequence value (${durability}, ${name})`, async () => {
-      const { harness, session, disk, table } = await opened(durability);
+    it(`never repeats a sequence value (${store}, ${durability}, ${name})`, async () => {
+      const { harness, session, disk, table } = await opened(durability, store);
       const { path } = harness;
       for (const id of [1, 2]) await insert(path, table, id, 1, 10);
       // Every row is flushed by this one, so the next recycle publishes one root: its own.
@@ -281,7 +305,13 @@ for (const durability of ["strict", "relaxed"] as const)
       session.resetLog = async () => {
         if (fault === "reset" || fault === "reset refused") met++;
         if (fault === "reset") throw new Error("I/O error");
-        if (fault === "reset refused") throw refusal();
+        if (fault === "reset refused" && store === "OPFS") throw refusal();
+        if (fault === "reset refused") {
+          // The transaction of the reset itself: a merge's write queued before it needs room.
+          disk.fill();
+          const end = Math.ceil((await session.dataLength()) / DATA_ALIGN) * DATA_ALIGN;
+          void session.writeData(end, new Uint8Array(64 * 1024)).catch(() => undefined);
+        }
         await reset();
       };
       await settled(path.recycleLog());
@@ -294,7 +324,12 @@ for (const durability of ["strict", "relaxed"] as const)
         expect(await ids(path, table)).toEqual([1, 2]);
         session.resetLog = reset;
         session.publish = publish;
+        disk.free();
         await path.probeStorage();
+        // An owner probes again until its reopen, and what it stored is still there to read.
+        await path.probeStorage();
+        expect(path.unsavedCommits).toBeNull();
+        expect(await ids(path, table)).toEqual([1, 2]);
       }
       await harness.close().catch(() => undefined);
       disk.powerLoss();

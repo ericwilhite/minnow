@@ -43,10 +43,10 @@
  * tail and queued log copies are charged before allocation, until their last session/transaction
  * reference settles. A replaced tail stays charged while a transaction retains it.
  * `truncateLog` and `resetLog` move the logical end when called, in call order with appends, and
- * forget the tail; if their transaction then fails, the session fails (later appends were placed
- * after the new end). The platforms keep one write-ahead log per database and commit in order, so a strict
- * commit makes every earlier commit durable too (idb-like.ts). Read-write transactions all
- * include `meta`, so they run in call order.
+ * forget the tail; if their transaction then fails, the end goes back and the session fails (later
+ * appends were placed after the new end). The platforms keep one write-ahead log per database and
+ * commit in order, so a strict commit makes every earlier commit durable too (idb-like.ts).
+ * Read-write transactions all include `meta`, so they run in call order.
  *
  * ## Epoch record
  * The tight40-byte MNE2 ArrayBuffer at meta["epoch"] contains epoch, monotonic generation
@@ -1301,10 +1301,7 @@ class IdbSession implements StoreSession {
     if (this.#failure !== this.#refused) this.#mutable();
     if (length < 0 || length > this.#logLength) throw new RangeError("Truncate outside the log");
     this.#lease.guard();
-    // The logical end moves now, in call order with appends; a failure below fails the session.
-    this.#logLength = length;
-    this.#setTail(null);
-    await this.#commit({
+    await this.#moveLogEnd(length, {
       durability: this.#durability,
       spaces: [this.#log],
       extra: [],
@@ -1315,12 +1312,27 @@ class IdbSession implements StoreSession {
     });
   }
 
+  /**
+   * Commits a barrier that ends the log at `length`. The logical end moves now, in call order with
+   * appends. If the barrier fails, nothing of it applied, so the end goes back to where it was: the
+   * session has failed, and after refused space `truncateLog` must still accept the stored end.
+   */
+  async #moveLogEnd(length: number, barrier: Barrier): Promise<void> {
+    const before = this.#logLength;
+    this.#logLength = length;
+    this.#setTail(null);
+    try {
+      await this.#commit(barrier);
+    } catch (error) {
+      this.#logLength = before;
+      throw error;
+    }
+  }
+
   async resetLog(): Promise<void> {
     this.#mutable();
     this.#lease.guard();
-    this.#logLength = 0;
-    this.#setTail(null);
-    await this.#commit({
+    await this.#moveLogEnd(0, {
       durability: this.#durability,
       spaces: [this.#log],
       extra: [],

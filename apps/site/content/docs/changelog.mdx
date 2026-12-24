@@ -359,7 +359,8 @@ for the semver and stored-format compatibility policy.
   [When storage is full](/docs/storage#when-storage-is-full).
 - **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow
   replaced its log, could make `nextval` and generated keys give out the same values again after the
-  database was reopened. A value that was given out is now never given out again.
+  database was reopened. A value that was given out is now never given out again, on OPFS and on
+  IndexedDB.
 - **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
   live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
   failed until the next commit to its tables. It now keeps its last result and runs again within about
