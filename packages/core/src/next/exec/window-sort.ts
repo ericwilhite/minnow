@@ -94,7 +94,12 @@ function isGroupedSortable(
     const type = types[key.column];
     return (
       type !== undefined &&
-      (orderable(type) || (allowDecimal && type.kind === "decimal")) &&
+      (orderable(type) ||
+        (allowDecimal &&
+          type.kind === "decimal" &&
+          type.scale !== null &&
+          type.precision !== null &&
+          type.precision <= 15)) &&
       isByteCollation(key.collation)
     );
   });

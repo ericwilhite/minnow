@@ -42,7 +42,7 @@ import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
 import { KeptCharge } from "./spill-pool.js";
 import { WindowOwner } from "./window-owner.js";
-import { GroupedRows, GroupedTopK } from "./window-sort.js";
+import { GroupedRows, GroupedTopK, groupedTopKSortable } from "./window-sort.js";
 import { SortOperator } from "./sort.js";
 import { streamable } from "./window-stream.js";
 import {
@@ -3176,6 +3176,24 @@ describe("window: a streamed partition across ring slides", () => {
       expect(topK.chargedBytes).toBe(0);
       grant.close();
     }
+  });
+
+  it("excludes undeclared and wide NUMERIC sort keys from GroupedTopK while keeping fixed-scale safe NUMERIC (E-3)", async () => {
+    const order = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+    ];
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: 12, scale: 2 }], [0], order),
+    ).toBe(true);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: null }], [0], order),
+    ).toBe(false);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: 2 }], [0], order),
+    ).toBe(false);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: 18, scale: 2 }], [0], order),
+    ).toBe(false);
   });
 
   it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {
