@@ -1018,6 +1018,8 @@ function runJoinScopeAndCorrelation(
         if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
+            // The source of a subquery that a rewrite took out of this condition: it joins later.
+            if (isMinted(qualifier)) return;
             if ((forbiddenAliases.has(qualifier) || allKnown) && !named(node.reference)) {
               throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
             }
