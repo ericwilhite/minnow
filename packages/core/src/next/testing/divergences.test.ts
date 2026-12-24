@@ -131,6 +131,57 @@ describe("key-forwarding matcher", () => {
     ).toBeNull();
   });
 
+  it("explains a key that an earlier statement of the step moved, and only from there on", () => {
+    const move = statement({ kind: "rekey", table: "t", newKeys: [70], matchedKeys: [16] });
+    const insert = statement({
+      kind: "insert",
+      table: "c",
+      newKeys: [42],
+      references: [{ table: "t", value: 16 }],
+    });
+    const step = (
+      statements: StatementFacts[],
+      part: Partial<DivergenceObservation>,
+      moved: ReadonlyArray<readonly [number, number]> = [[16, 70]],
+    ) =>
+      id(
+        observation({
+          statements,
+          facts: { ...facts(), movedInStep: new Map([["t", new Map(moved)]]) },
+          ...part,
+        }),
+      );
+    const missing = (at: number): Partial<DivergenceObservation> => ({
+      authority: {
+        outcome: "foreignKey",
+        message: 'violates "c_pid_fkey": Key (pid)=(16) is not present in table "t".',
+        statement: at,
+      },
+    });
+    expect(step([move, insert], missing(1))).toBe("key-forwarding");
+    // The reference comes first; another key; a rekey that found no row.
+    expect(step([insert, move], missing(0))).toBeNull();
+    expect(step([{ ...move, matchedKeys: [17] }, insert], missing(1), [[17, 70]])).toBeNull();
+    expect(step([move, insert], missing(1), [])).toBeNull();
+
+    const taken = { outcome: "unique" as const, message: "Duplicate value for t.id: 16" };
+    const back = statement({ kind: "insert", table: "t", newKeys: [16] });
+    expect(step([move, back], { oracle: taken })).toBe("key-forwarding");
+    expect(step([back, move], { oracle: taken })).toBeNull();
+
+    // DELETE of the old key took the moved row; a row it does not reach stays unexplained.
+    const gone = statement({ kind: "delete", table: "t", matchedKeys: [16] });
+    const lost = (key: number): Partial<DivergenceObservation> => ({
+      rowsDiffer: true,
+      differingRows: [
+        { table: "t", key, oracle: null, authority: { values: [key, 1], references: [] } },
+      ],
+    });
+    expect(step([move, gone], lost(70))).toBe("key-forwarding");
+    expect(step([gone, move], lost(70))).toBeNull();
+    expect(step([move, gone], lost(71))).toBeNull();
+  });
+
   it("explains a child write the oracle stored through a forward that PostgreSQL refused", () => {
     const child = (value: number, key = 1) =>
       statement({

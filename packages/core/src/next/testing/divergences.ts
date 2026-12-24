@@ -97,6 +97,8 @@ export interface DivergenceFacts {
   readonly rekeyedAway: ReadonlyMap<string, ReadonlyMap<number, number>>;
   /** Where each of those keys moved, per table: old key → new key (a later rekey may move it on). */
   readonly movedTo?: ReadonlyMap<string, ReadonlyMap<number, number>>;
+  /** The same for the keys this step's own rekeys moved a row away from; they forward at once. */
+  readonly movedInStep?: ReadonlyMap<string, ReadonlyMap<number, number>>;
   /** The current engine's `keyForwardRetentionMs` (default 10 days). */
   readonly keyForwardRetentionMs?: number;
 }
@@ -109,11 +111,42 @@ export interface Divergence {
   matches(observation: DivergenceObservation): boolean;
 }
 
-/** Whether `key` of `table` still forwards in the current engine (rekeyed away in the window). */
-function forwarding(observation: DivergenceObservation, table: string, key: number): boolean {
+/** Whether a statement of the step before the one at `before` moved a row away from `key`. */
+function movedEarlier(
+  { statements, facts }: DivergenceObservation,
+  table: string,
+  key: number,
+  before: number,
+): boolean {
+  return (
+    facts.movedInStep?.get(table)?.has(key) === true &&
+    statements
+      .slice(0, before)
+      .some(
+        (statement) =>
+          statement.kind === "rekey" &&
+          statement.table === table &&
+          statement.matchedKeys.includes(key),
+      )
+  );
+}
+
+/**
+ * Whether `key` of `table` forwards in the current engine for the step's statement at `before`: a
+ * commit moved its row away in the window, or an earlier statement of the step did.
+ */
+function forwarding(
+  observation: DivergenceObservation,
+  table: string,
+  key: number,
+  before: number,
+): boolean {
   const window = observation.facts.keyForwardRetentionMs ?? DEFAULT_KEY_FORWARD_RETENTION_MS;
   const at = observation.facts.rekeyedAway.get(table)?.get(key);
-  return at !== undefined && observation.facts.nowMs - at < window;
+  return (
+    (at !== undefined && observation.facts.nowMs - at < window) ||
+    movedEarlier(observation, table, key, before)
+  );
 }
 
 const DUPLICATE = /^Duplicate value for (\w+)\.(\w+): (-?\d+)$/u;
@@ -122,20 +155,26 @@ const MISSING_PARENT = /Key \((\w+)\)=\((-?\d+)\) is not present in table "(\w+)
 
 /**
  * The key a forwarding key of `table` reaches in the current engine: its row's key now, following
- * later rekeys of that row; null when the move is unknown.
+ * later rekeys of that row, as the step's statement at `before` finds it; null when the move is
+ * unknown.
  */
 function forwardTarget(
   observation: DivergenceObservation,
   table: string,
   key: number,
+  before: number,
 ): number | null {
-  const moves = observation.facts.movedTo?.get(table);
-  const first = moves?.get(key);
-  if (moves === undefined || first === undefined) return null;
+  const { movedTo, movedInStep } = observation.facts;
+  const move = (from: number): number | undefined =>
+    movedEarlier(observation, table, from, before)
+      ? movedInStep?.get(table)?.get(from)
+      : movedTo?.get(table)?.get(from);
+  const first = move(key);
+  if (first === undefined) return null;
   let at: number = first;
   for (let hop = 0; hop < 64; hop++) {
-    const next: number | undefined = moves.get(at);
-    if (next === undefined || !forwarding(observation, table, at)) return at;
+    const next = move(at);
+    if (next === undefined || !forwarding(observation, table, at, before)) return at;
     at = next;
   }
   return at;
@@ -164,9 +203,9 @@ function explainedByForwarding(observation: DivergenceObservation): boolean {
     const key = Number(text);
     return (
       observation.facts.primaryKeys.get(table) === column &&
-      forwarding(observation, table, key) &&
       statements.some(
-        (statement) =>
+        (statement, at) =>
+          forwarding(observation, table, key, at) &&
           statement.table === table &&
           (statement.kind === "insert" || statement.kind === "rekey") &&
           statement.newKeys.includes(key),
@@ -181,7 +220,7 @@ function explainedByForwarding(observation: DivergenceObservation): boolean {
     const [, , text = "", table = ""] = missing;
     const key = Number(text);
     const at = authority.statement;
-    if (at === undefined || at === null || !forwarding(observation, table, key)) return false;
+    if (at === undefined || at === null || !forwarding(observation, table, key, at)) return false;
     return (
       statements[at]?.references.some(
         (reference) => reference.table === table && reference.value === key,
@@ -192,11 +231,12 @@ function explainedByForwarding(observation: DivergenceObservation): boolean {
     // The statement the current engine refused must itself be the DELETE or rekey that reached a
     // forwarding key (review B3-p2a-4 #1): the engine followed it to the moved row's children.
     const at = oracle.statement;
-    const refused = at === undefined || at === null ? undefined : statements[at];
+    if (at === undefined || at === null) return false;
+    const refused = statements[at];
     return (
       refused !== undefined &&
       (refused.kind === "delete" || refused.kind === "rekey") &&
-      refused.matchedKeys.some((key) => forwarding(observation, refused.table, key))
+      refused.matchedKeys.some((key) => forwarding(observation, refused.table, key, at))
     );
   }
   if (oracle.outcome === "ok" && authority.outcome === "ok" && observation.rowsDiffer) {
@@ -215,11 +255,11 @@ function explainedByForwarding(observation: DivergenceObservation): boolean {
       readonly assigned: readonly number[];
     }
     const reaches: Reach[] = [];
-    for (const statement of statements) {
+    for (const [at, statement] of statements.entries()) {
       if (statement.kind === "insert") continue;
       for (const key of statement.matchedKeys) {
-        if (!forwarding(observation, statement.table, key)) continue;
-        const target = forwardTarget(observation, statement.table, key);
+        if (!forwarding(observation, statement.table, key, at)) continue;
+        const target = forwardTarget(observation, statement.table, key, at);
         if (target !== null)
           reaches.push({
             table: statement.table,
@@ -317,7 +357,8 @@ export const DIVERGENCES: readonly Divergence[] = [
     summary:
       "A primary key rekeyed away keeps forwarding in the current engine for keyForwardRetentionMs " +
       "(docs: engine/rekeying): an INSERT of it, or a rekey onto it, is refused as a duplicate, and " +
-      "an UPDATE, DELETE or foreign-key write naming it reaches the row it moved to. The new core " +
+      "an UPDATE, DELETE or foreign-key write naming it reaches the row it moved to, also in the " +
+      "transaction that moved it. The new core " +
       "has no key forwarding: the old key is free at once.",
     authority:
       "Decision D14 removes key forwarding; PostgreSQL frees a key the moment its row moves " +

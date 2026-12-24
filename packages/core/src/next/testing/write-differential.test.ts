@@ -267,9 +267,12 @@ const byId = (rows: Value[][]) => [...rows].sort((a, b) => Number(a[0]) - Number
 
 class Workload {
   readonly #random: () => number;
+  /** A stream of its own, so the other choices of a seed stay as they were. */
+  readonly #again: () => number;
   /** The oracle's committed state, mirrored for generation only (the oracle itself decides). */
   constructor(seed: number) {
     this.#random = mulberry32(seed);
+    this.#again = mulberry32(seed ^ 0x5ca1ab1e);
   }
 
   int(below: number): number {
@@ -290,12 +293,28 @@ class Workload {
     return Array.from({ length }, () => "abcxyz"[this.int(6)]).join("");
   }
 
-  /** One operation over the current parent ids and their child counts. */
-  op(parents: readonly number[]): Op {
-    const pick = () =>
-      parents.length > 0 && this.chance(0.8)
-        ? (parents[this.int(parents.length)] ?? 0)
-        : this.int(80);
+  /** The operations of one step. */
+  ops(count: number, parents: readonly number[]): Op[] {
+    const ops: Op[] = [];
+    for (let k = 0; k < count; k++) {
+      const moved = [...ops].reverse().find((op) => op.facts.kind === "rekey")?.removes;
+      ops.push(this.op(parents, moved));
+    }
+    return ops;
+  }
+
+  /**
+   * One operation over the current parent ids and their child counts. `moved` is a key that the
+   * same step moved a row away from: often the operation names it again.
+   */
+  op(parents: readonly number[], moved?: number): Op {
+    const pick = () => {
+      const id =
+        parents.length > 0 && this.chance(0.8)
+          ? (parents[this.int(parents.length)] ?? 0)
+          : this.int(80);
+      return moved !== undefined && this.#again() < 0.4 ? moved : id;
+    };
     const kind = this.int(100);
     if (kind < 30) {
       const count = 1 + this.int(5);
@@ -713,7 +732,7 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
             continue;
           }
           const count = roll < 20 ? 2 + workload.int(2) : 1;
-          const ops = Array.from({ length: count }, () => workload.op(parents));
+          const ops = workload.ops(count, parents);
           const rollback = count > 1 && workload.chance(0.3);
           const sqls = ops.map((op) => op.sql);
           const label = `step ${String(step)}: ${sqls.join("; ")}${rollback ? " (rolled back)" : ""}`;
@@ -741,11 +760,22 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
             expected.outcome,
           );
           outcomes.set(actual, (outcomes.get(actual) ?? 0) + 1);
+          for (const [from] of log.moved) {
+            const first = ops.findIndex((op) => op.facts.kind === "rekey" && op.removes === from);
+            const again = ops.slice(first + 1).some(({ facts }) => {
+              const parentKeys = facts.table === "t" ? [facts.newKeys, facts.matchedKeys] : [];
+              const references = facts.references.map(({ value }) => value);
+              return [...parentKeys, references].flat().includes(from);
+            });
+            if (again) reach.set("moved key again", (reach.get("moved key again") ?? 0) + 1);
+          }
           const rows = await allRows(pg);
           // The current engine: equal to PostgreSQL, or an intended divergence (R21).
           let result = await stepOnCurrent(current, sqls, rollback, expected, rows);
-          if (!result.same) {
-            const divergence = intendedDivergence({
+          let expired = false;
+          const movedInStep = new Map([["t", new Map(log.moved)]]);
+          const explain = () =>
+            intendedDivergence({
               statements: ops.map((op) => ({ sql: op.sql, ...op.facts })),
               oracle: {
                 outcome: result.outcome,
@@ -768,8 +798,11 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
                 ]),
                 rekeyedAway: new Map([["t", rekeyedAway]]),
                 movedTo: new Map([["t", movedTo]]),
+                movedInStep,
               },
             });
+          if (!result.same) {
+            const divergence = explain();
             expect(
               divergence?.id,
               `the current engine differs from PostgreSQL at ${label}: ${String(result.error)} vs ${String(expected.message)} (unregistered)`,
@@ -785,13 +818,25 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
             rekeyedAway.clear();
             movedTo.clear();
             result = await stepOnCurrent(current, sqls, rollback, expected, rows);
+            // Or only for the keys the step itself moved, which forward to its next statement.
+            // With the window past between any two statements it has PostgreSQL's rows.
+            if (!result.same && explain() !== null) {
+              const committed = expected.outcome === "ok" && !rollback;
+              for (const text of committed ? sqls : []) {
+                await current.execute(text);
+                clock.ms += DEFAULT_KEY_FORWARD_RETENTION_MS + 1;
+              }
+              if (committed) reach.set("replayed", (reach.get("replayed") ?? 0) + 1);
+              expired = true;
+              result = { ...result, same: true };
+            }
             expect(
               result.same,
               `${label}: still differs once forwards expired (${String(result.error)})`,
             ).toBe(true);
           }
           compared += 1;
-          if (expected.outcome === "ok" && !rollback)
+          if (expected.outcome === "ok" && !rollback && !expired)
             for (const [from, to] of log.moved) {
               rekeyedAway.set(from, clock.ms);
               movedTo.set(from, to);
@@ -820,8 +865,10 @@ describe("write path vs PostgreSQL and the current engine (generated)", () => {
       `intended divergences (R21):\n${observed.map((o) => `  ${o.divergence.id} at ${o.step}: ${String(o.current)}`).join("\n")}\ncompared with the current engine: ${String(compared)} steps`,
     );
     console.info(`foreign-key actions reached: ${JSON.stringify(Object.fromEntries(reach))}`);
-    for (const action of ["restrict", "cascade", "setNull", "follow"])
+    for (const action of ["restrict", "cascade", "setNull", "follow", "moved key again"])
       expect(reach.get(action) ?? 0, `reach: ${action}`).toBeGreaterThanOrEqual(10);
+    // Rare (a few a run of all seeds), so one seed alone need not meet it.
+    if (SEEDS.length > 1) expect(reach.get("replayed") ?? 0, "reach: replayed").toBeGreaterThan(0);
     expect(observed.length).toBeGreaterThan(0);
     expect(new Set(observed.map((o) => o.divergence.id))).toEqual(new Set(["key-forwarding"]));
   });
