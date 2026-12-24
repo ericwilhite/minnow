@@ -90,6 +90,16 @@ export const MAINTENANCE_GENERATED_REACH = [
   "filter on an indexed column",
 ] as const;
 
+/** next/exec/kernels/retyped-dictionaries.test.ts: what happened to a dictionary between casts. */
+export const RETYPED_REACH = [
+  "entries added in place",
+  "entries added in a new object",
+  "entries replaced",
+  "an object used again for other entries",
+  "a cast that changes nothing",
+  "the same dictionary again",
+] as const;
+
 /** `next-cast-order`: values cast between an enum, TEXT and JSON, sorted against PostgreSQL. */
 export const CAST_ORDER_REACH = [
   "m::text",
