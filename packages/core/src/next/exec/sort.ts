@@ -2783,7 +2783,7 @@ class Emitter {
   }
 
   /** Copies rows in; returns how many it took (fewer when the chunk is full: flush first). */
-  take(range: Range, from: number, count: number, rowNumber: number): number {
+  take(range: Range, from: number, count: number, rowNumber: number, step: 0 | 1 = 1): number {
     const before = this.out.rows;
     const room = BATCH_ROWS - before;
     const n = Math.min(room, count);
@@ -2793,7 +2793,7 @@ class Emitter {
         ? this.out.appendFrom(this.sorter.store, this.payload, range.ids, from, n)
         : this.out.append(range.columns.slice(0, this.sorter.width), null, from, n);
     if (this.rowNumbers !== null)
-      for (let i = 0; i < taken; i++) this.rowNumbers[before + i] = rowNumber + i;
+      for (let i = 0; i < taken; i++) this.rowNumbers[before + i] = rowNumber + i * step;
     return taken;
   }
 
@@ -2849,10 +2849,11 @@ function* emitJob(
   count: number,
   rowNumber: number,
   slice: Slice,
+  step: 0 | 1 = 1,
 ): SlicedJob<void> {
   let done = 0;
   while (done < count) {
-    done += emitter.take(range, from + done, count - done, rowNumber + done);
+    done += emitter.take(range, from + done, count - done, rowNumber + done * step, step);
     if (done >= count && !emitter.full) return;
     if (emitter.out.rows === 0) {
       yield emitter.sorter.io.need(rowNeed(emitter, range, from + done));
@@ -3426,24 +3427,55 @@ export class GroupTopKOperator implements Operator {
     const ids = yield* sorter.sortJob(slice);
     if (ids === null) return false;
     const kept = sorter.mode === "keys" ? yield* sorter.cutJob(ids, slice) : ids;
+    const range: Range = { kind: "store", ids: kept, from: 0, count: kept.length };
+    const isRank = this.spec.ranking === "rank";
     let rowNumber = 0,
       rank = 1,
       previous = -1;
+    // Batch contiguous runs whose output ranks either step by +1 (distinct rows / row_number)
+    // or stay constant (step = 0, tied peer run under rank), avoiding one emitJob per row.
+    let runStart = -1,
+      runRank = 0,
+      runStep: 0 | 1 = 1;
     for (let i = 0; i < kept.length; i++) {
       const id = kept[i] ?? 0;
-      if (previous < 0 || !sorter.samePartitionIds(previous, id)) {
+      const newPartition = previous < 0 || !sorter.samePartitionIds(previous, id);
+      if (newPartition) {
         rowNumber = 0;
         rank = 1;
-      } else if (sorter.compareIds(previous, id) !== 0) rank = rowNumber + 1;
+      } else if (isRank && sorter.compareIds(previous, id) !== 0) rank = rowNumber + 1;
       rowNumber++;
-      const value = this.spec.ranking === "rank" ? rank : rowNumber;
+      const value = isRank ? rank : rowNumber;
       if (value <= k) {
-        const range: Range = { kind: "store", ids: kept, from: i, count: 1 };
-        yield* emitJob(this.#emitter, range, i, 1, value, slice);
+        if (runStart < 0) {
+          runStart = i;
+          runRank = value;
+          runStep = 1;
+        } else if (i === runStart + 1 && !newPartition && value === runRank) {
+          runStep = 0;
+        } else if (newPartition || value !== runRank + (i - runStart) * runStep) {
+          yield* emitJob(this.#emitter, range, runStart, i - runStart, runRank, slice, runStep);
+          runStart = i;
+          runRank = value;
+          runStep = 1;
+        }
+      } else if (runStart >= 0) {
+        yield* emitJob(this.#emitter, range, runStart, i - runStart, runRank, slice, runStep);
+        runStart = -1;
       }
       previous = id;
       if (slice.tick()) yield;
     }
+    if (runStart >= 0)
+      yield* emitJob(
+        this.#emitter,
+        range,
+        runStart,
+        kept.length - runStart,
+        runRank,
+        slice,
+        runStep,
+      );
     const flushed = this.#emitter.flush();
     if (isPromise(flushed)) yield flushed;
     return true;

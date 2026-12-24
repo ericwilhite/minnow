@@ -411,7 +411,6 @@ export class WindowOperator implements Operator {
         this.#groupedTopK = null;
       }
     if (
-      !this.#boundedRanking &&
       this.#groupedTopK === null &&
       spec.sortPath !== "sort" &&
       groupedSortable(spec.types, spec.partitionBy, spec.orderBy)
@@ -557,17 +556,19 @@ export class WindowOperator implements Operator {
           : sortProfile;
       profile.boundedRanking = true;
       // A checkpoint may replay fewer candidates than original arrivals.
-      profile.rowsIn = this.spec.checkpointable
-        ? Number(this.#nextOrdinal)
-        : tk !== null
-          ? tk.rowsIn
-          : this.#topKRowsIn > 0
-            ? this.#topKRowsIn + sortProfile.rowsIn
-            : sortProfile.rowsIn;
-      profile.rowsOut =
-        tk !== null || (this.#topKRowsIn > 0 && profile.rowsOut > 0)
-          ? profile.rowsOut + sortProfile.rowsOut
-          : sortProfile.rowsOut;
+      if (profile.groupedRows === 0) {
+        profile.rowsIn = this.spec.checkpointable
+          ? Number(this.#nextOrdinal)
+          : tk !== null
+            ? tk.rowsIn
+            : this.#topKRowsIn > 0
+              ? this.#topKRowsIn + sortProfile.rowsIn
+              : sortProfile.rowsIn;
+        profile.rowsOut =
+          tk !== null || (this.#topKRowsIn > 0 && profile.rowsOut > 0)
+            ? profile.rowsOut + sortProfile.rowsOut
+            : sortProfile.rowsOut;
+      }
     } else {
       profile.sort = sortProfile;
       profile.boundedRanking = false;
@@ -643,15 +644,16 @@ export class WindowOperator implements Operator {
     try {
       // Queued behind its fence: an abort may have landed before it started.
       this.#evaluator.checkAborted();
-      if (this.spec.checkpointable) await this.#enableOrdinals();
+      if (this.spec.checkpointable && !this.#boundedRanking) await this.#enableOrdinals();
       const store = grouped.store;
       for (let k = store.chunkCount - 1; k >= 0; k--) {
         const columns = grouped.batchColumns(k);
         const length = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
+        const raw = { length, columns, selection: null };
         if (
           length > 0 &&
           this.#sort.push(
-            this.#withOrdinals({ length, columns, selection: null }, BigInt(k * store.chunkRows)),
+            this.#boundedRanking ? raw : this.#withOrdinals(raw, BigInt(k * store.chunkRows)),
           ) === "blocked"
         )
           await this.#sort.ready();
@@ -809,17 +811,25 @@ export class WindowOperator implements Operator {
         if (grouped !== null) {
           // Once sorted, the sort operator is not needed: released before the evaluator ends.
           const sorted = this.#evaluator.finishGrouped(grouped, () => {
-            if (this.#sort instanceof SortOperator) this.#sort.discard();
+            if (this.#sort instanceof GroupTopKOperator)
+              this.#sort.abort(new Error("Window ranking route retired"));
+            else this.#sort.discard();
           });
           const after = (done: boolean): MaybePromise<void> => {
             if (done) {
               this.#grouped = null;
-              return;
+              return this.#sort instanceof GroupTopKOperator ? this.#sort.closed : undefined;
             }
             // The grant refused the sort's arrays: the sort operator sorts instead.
             return this.#track(Promise.resolve().then(() => this.#fallback())).then(() => {
               this.#dropOrdinals();
-              return this.#sort.finish();
+              const inner = this.#sort.finish();
+              if (!(this.#sort instanceof GroupTopKOperator)) return inner;
+              const close = async () => {
+                this.#evaluator.close();
+                await this.closed;
+              };
+              return isPromise(inner) ? inner.then(close) : close();
             });
           };
           result = isPromise(sorted) ? sorted.then(after) : after(sorted);
@@ -1589,6 +1599,21 @@ class Evaluator implements Operator {
     const { ids, starts, breaks, groupOf } = order;
     this.profile.rowsIn += rows.rows;
     this.profile.groupedRows += rows.rows;
+    const soleCall = this.spec.functions.length === 1 ? this.spec.functions[0] : undefined;
+    const isSoleRanking =
+      soleCall?.frame === null &&
+      (soleCall.fn === "row_number" || soleCall.fn === "rank" || soleCall.fn === "dense_rank");
+    const topK =
+      isSoleRanking &&
+      this.spec.topK !== undefined &&
+      Number.isSafeInteger(this.spec.topK) &&
+      this.spec.topK > 0
+        ? this.spec.topK
+        : null;
+    if (isSoleRanking && soleCall !== undefined) {
+      yield* this.#emitGroupedRanking(rows, order, soleCall, topK);
+      return true;
+    }
     for (let p = 0; p + 1 < starts.length && !this.context.stopped?.(); p++) {
       const s = starts[p] ?? 0;
       const e = starts[p + 1] ?? 0;
@@ -1617,6 +1642,125 @@ class Evaluator implements Operator {
     }
     yield* this.#pushPacked();
     return true;
+  }
+
+  /**
+   * Batch-coalesced emission for sole `row_number`/`rank`/`dense_rank` over `GroupedRows`:
+   * avoids per-partition staging when there are many small partitions, and slices each
+   * partition at `topK` (preserving boundary peers for `rank` and peer groups for `dense_rank`).
+   */
+  *#emitGroupedRanking(
+    rows: GroupedRows,
+    order: {
+      readonly ids: Int32Array;
+      readonly starts: Int32Array;
+      readonly breaks: Uint8Array;
+      readonly groupOf: Int32Array;
+    },
+    call: WindowFunctionSpec,
+    topK: number | null,
+  ): SlicedJob<void> {
+    const { ids, starts, breaks, groupOf } = order;
+    const output = this.#outputs.value?.[0];
+    if (output === undefined) throw new RangeError("No window output");
+    const partCol = this.#partitionColumn;
+    const skippedPart = rows.skippedPartition && partCol >= 0;
+    const gatherCols = skippedPart ? this.#heldColumns : this.#allColumns;
+    const batchIds = this.#identity;
+    const batchGids = output.ids;
+    const batchF64 = output.f64;
+    const batchI32 = output.i32;
+    const isI32 = call.type.kind === "int32";
+    const fn = call.fn;
+    const gatherStore = (this.#block ??= new ColumnStore(
+      skippedPart
+        ? this.spec.types.map((type, c) => (c === partCol ? { kind: "bool" } : type))
+        : this.spec.types,
+      this.pool,
+      { chunkRows: BATCH_ROWS, targetBytes: Infinity, varlenBytes: 4096 },
+    ));
+    let batchCount = 0;
+    let batchTarget = 1;
+    const flushBatch = function* (self: Evaluator): SlicedJob<void> {
+      if (batchCount === 0) return;
+      gatherStore.reset(true);
+      let done = 0;
+      while (done < batchCount) {
+        const added = gatherStore.appendFrom(
+          rows.store,
+          gatherCols,
+          batchIds,
+          done,
+          batchCount - done,
+        );
+        if (added === 0) {
+          yield self.io.need(
+            gatherStore.appendFromNeed(rows.store, gatherCols, batchIds[done] ?? 0),
+          );
+          continue;
+        }
+        done += added;
+      }
+      const columns: Vector[] = self.spec.types.map((_, c) => gatherStore.chunk(c, 0));
+      if (skippedPart) {
+        const partVec = rows.partitionColumnFor(batchGids, 0, batchCount);
+        if (partVec !== null) columns[partCol] = partVec;
+      }
+      const rankVec: FlatVector = isI32
+        ? {
+            form: "flat",
+            type: call.type,
+            length: batchCount,
+            validity: null,
+            data: { layout: "i32", values: batchI32 },
+          }
+        : {
+            form: "flat",
+            type: call.type,
+            length: batchCount,
+            validity: null,
+            data: { layout: "int64", values: { repr: "safe", values: batchF64 } },
+          };
+      columns.push(rankVec);
+      self.profile.rowsOut += batchCount;
+      const n = batchCount;
+      batchCount = 0;
+      if (batchTarget < BATCH_ROWS) batchTarget = Math.min(BATCH_ROWS, batchTarget * 4);
+      if (self.downstream.push({ length: n, columns, selection: null }) === "blocked")
+        yield self.downstream.ready();
+    };
+    const groups = starts.length - 1;
+    for (let p = 0; p < groups && !this.context.stopped?.(); p++) {
+      const s = starts[p] ?? 0;
+      const e = starts[p + 1] ?? 0;
+      const gid = groupOf[p] ?? 0;
+      let rank = 0;
+      let pos = 0;
+      for (let i = s; i < e; i++, pos++) {
+        if (fn === "row_number") {
+          rank = pos + 1;
+          if (topK !== null && rank > topK) break;
+        } else if (fn === "rank") {
+          if (pos === 0 || (breaks[i] ?? 1) !== 0) rank = pos + 1;
+          if (topK !== null && rank > topK) break;
+        } else {
+          if (pos === 0 || (breaks[i] ?? 1) !== 0) rank++;
+          if (topK !== null && rank > topK) break;
+        }
+        batchIds[batchCount] = ids[i] ?? 0;
+        if (skippedPart) batchGids[batchCount] = gid;
+        if (isI32) batchI32[batchCount] = rank;
+        else batchF64[batchCount] = rank;
+        batchCount++;
+        if (batchCount >= batchTarget) {
+          yield* flushBatch(this);
+          if (this.context.stopped?.()) return;
+        }
+        if (this.slice.tick()) yield;
+      }
+      if (this.slice.tick()) yield;
+    }
+    yield* flushBatch(this);
   }
 
   /** Materialize `#held`'s rows into `#args` and direct-shift `#sources` before spilling `#held`. */

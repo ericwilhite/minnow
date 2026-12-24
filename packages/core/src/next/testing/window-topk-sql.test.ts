@@ -10,6 +10,7 @@ import { oracleRows } from "./differential-adapter.js";
 import { rankingBounds } from "../exec/window-topk-plan.js";
 import { WindowOperator } from "../exec/window.js";
 import { createExecutor } from "../exec/create.js";
+import { Governor } from "../memory/governor.js";
 const reach = createReach("bounded ranking SQL", WINDOW_TOPK_SQL_REACH);
 let pg: PGlite;
 beforeAll(async () => {
@@ -266,3 +267,70 @@ for (const seed of seedsFor("next-window-topk-sql", [0xb720, 0xb721]))
       await core.close();
     }
   }, 60000);
+
+it("uses GroupedRows partition slicing and batched GroupTopK emission past TOP_K_FAST_MAX", async () => {
+  const core = await new StorageCore().open();
+  try {
+    await pg.exec("DROP TABLE IF EXISTS wlarge");
+    const both = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    await both(
+      "CREATE TABLE wlarge (id INT PRIMARY KEY, p INT, k INT, j JSONB, v INT NOT NULL)",
+    );
+    // 400 rows across 4 partitions (including NULL partition) with heavy ties on k and j.
+    await both(
+      "INSERT INTO wlarge SELECT id, CASE WHEN id % 4 = 0 THEN NULL ELSE id % 4 END, CASE WHEN id % 19 = 0 THEN NULL ELSE (id % 35) END, CASE WHEN id % 17 = 0 THEN NULL ELSE ('{\"n\":' || (id % 25) || '}')::jsonb END, (id * 13) % 97 FROM generate_series(1, 400) AS s(id)",
+    );
+    const same = async (
+      sql: string,
+      params: readonly number[] = [],
+      governor?: Governor,
+    ) => {
+      const expected = (await pg.query(sql, [...params])).rows.map((r) => Object.values(r));
+      const actual = await core.execute(sql, params, undefined, governor);
+      if (!("batches" in actual)) throw new Error("Expected rows");
+      expect(canon(oracleRows(actual).map((r) => Object.values(r))), sql).toEqual(canon(expected));
+      return core.lastProfile?.operators.find((o) => o.op === "window");
+    };
+    // GroupedRows path (k = 20, 65 > TOP_K_FAST_MAX = 16) slices partitions and matches PGlite.
+    for (const fn of ["row_number", "rank", "dense_rank"] as const) {
+      for (const pred of ["r <= 20", "r = 20", "r <= 65", "r = 65", "r = $1", "r <= $1"] as const) {
+        const params = pred.includes("$1") ? [25] : [];
+        const sql = `SELECT id, p, k, r FROM (SELECT id, p, k, ${fn}() OVER (PARTITION BY p ORDER BY k NULLS LAST, id) AS r FROM wlarge) s WHERE ${pred} ORDER BY p NULLS LAST, r, id`;
+        const win = await same(sql, params);
+        // For row_number with k=20 across 4 partitions (100 rows each), at most 80 rows leave window.
+        if (fn === "row_number" && (pred === "r <= 20" || pred === "r = 20")) {
+          expect(win?.rowsOut, sql).toBeLessThanOrEqual(80);
+        }
+      }
+      // Ties at the exact rank=20 boundary (ORDER BY k alone, many ties on k).
+      // row_number breaks ties arbitrarily, so check (p, k, r); rank/dense_rank are deterministic on id.
+      const tieSql =
+        fn === "row_number"
+          ? `SELECT p, k, r FROM (SELECT p, k, ${fn}() OVER (PARTITION BY p ORDER BY k NULLS LAST) AS r FROM wlarge) s WHERE r <= 20 ORDER BY p NULLS LAST, r, k NULLS LAST`
+          : `SELECT id, p, k, r FROM (SELECT id, p, k, ${fn}() OVER (PARTITION BY p ORDER BY k NULLS LAST) AS r FROM wlarge) s WHERE r <= 20 ORDER BY p NULLS LAST, r, id`;
+      await same(tieSql);
+    }
+    // JSONB ORDER BY is not groupedSortable -> exercises GroupTopKOperator.#memoryJob batched emission with ties.
+    for (const fn of ["row_number", "rank"] as const) {
+      for (const bound of [30, 200]) {
+        const sql =
+          fn === "row_number"
+            ? `SELECT p, j::text, r FROM (SELECT p, j, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r`
+            : `SELECT id, p, r FROM (SELECT id, p, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r, id`;
+        await same(sql);
+        if (bound === 30) await same(sql, [], new Governor(12 << 20));
+      }
+    }
+    // Empty input.
+    await both("DELETE FROM wlarge");
+    await same(
+      "SELECT id, r FROM (SELECT id, row_number() OVER (PARTITION BY p ORDER BY k, id) AS r FROM wlarge) s WHERE r = 20",
+    );
+  } finally {
+    await core.close();
+    await pg.exec("DROP TABLE IF EXISTS wlarge");
+  }
+}, 60_000);

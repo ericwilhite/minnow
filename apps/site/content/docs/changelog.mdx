@@ -165,6 +165,10 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Fast top-K window ranking for any bound `k` (`@minnowdb/core`).** `WindowOperator` now uses
+  `GroupedRows` with batch-coalesced ranking emission and per-partition slicing whenever
+  `k > TOP_K_FAST_MAX` (16), and `GroupTopKOperator` emits contiguous runs in batches instead of
+  one row per generator call, removing the slowdown on `rn = k` and `rn <= k` for large `k`.
 - **Synchronous batch kernel for bounded `NUMERIC(p, s)::text` casts (`@minnowdb/core`).**
   Declared `NUMERIC(p, s)` casts with `0 <= s <= p <= 38` (at most 41 ASCII bytes) now run in the
   synchronous precharged `ScalarText` batch kernel instead of routing through the resumable

@@ -773,6 +773,14 @@ export class GroupedRows {
     return this.#parts.partitionValue(gid);
   }
 
+  get skippedPartition(): boolean {
+    return this.#parts.skipped;
+  }
+
+  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
+    return this.#parts.reconstructColumn(gids, from, count);
+  }
+
   /**
    * Chunk k's rows as a batch of the input's columns (the fallback to the sort operator): a
    * skipped partition column comes back as a dictionary vector over the byte set.
@@ -1203,7 +1211,7 @@ const RANK_DIRECT_MAX = 1 << RANK_BITS;
 const SORT_CHUNK_ROWS = SLICE_ROWS * 4;
 
 /** Maximum `topK` bound eligible for the streaming per-partition `GroupedTopK` fast path. */
-export const TOP_K_FAST_MAX = 64;
+export const TOP_K_FAST_MAX = 16;
 
 function fillIdentityIds(ids: Int32Array, from: number, to: number): void {
   for (let i = from; i < to; i++) ids[i] = i;
