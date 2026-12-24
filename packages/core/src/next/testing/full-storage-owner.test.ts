@@ -275,7 +275,7 @@ it("does not replace an owner sooner than restartMs after it started", async () 
   expect(opened[1]).toBeGreaterThanOrEqual(700);
 });
 
-it.each(["import", "close"] as const)("%s waits for a running check for room", async (what) => {
+it("close waits for a running check for room, and an import is refused beside it", async () => {
   const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   const gate = deferred();
   let checking = false;
@@ -300,15 +300,15 @@ it.each(["import", "close"] as const)("%s waits for a running check for room", a
   holding = true;
   world.disk.free();
   await expect.poll(() => checking, { timeout: 5_000 }).toBe(true);
-  const work = what === "import" ? db.importSnapshot(snapshot) : db.close();
-  const waits = !(await settledWithin(work, 80));
-  expect({ waits, others }).toEqual({ waits: true, others: 0 });
+  // This owner stays full until it reopens, whatever the check finds.
+  expect(await refusal(db.importSnapshot(snapshot))).toBeInstanceOf(StoreQuotaError);
+  expect((await db.query("SELECT id FROM t WHERE id = 1")).rows()).toEqual([{ id: 1 }]);
+  const closing = db.close();
+  const waits = !(await settledWithin(closing, 80));
   holding = false;
   gate.resolve();
-  // This owner stays full until it reopens: it refuses the import, and nothing is half done.
-  await work.catch((error: unknown) => {
-    expect(error).toBeInstanceOf(StoreQuotaError);
-  });
+  expect({ waits, others }).toEqual({ waits: true, others: 0 });
+  await closing;
 });
 
 it.each(["OPFS", "IndexedDB"] as const)(

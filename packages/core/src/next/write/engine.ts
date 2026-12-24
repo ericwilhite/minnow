@@ -6280,6 +6280,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  /** Throws what a write would now fail with; counts as one that was refused (`refusedWrites`). */
+  checkWritable(): void {
+    this.#check();
+  }
+
   /** Before a read: full storage does not stop it (access/write-path.ts "Full storage"). */
   #checkReadable(): void {
     if (this.#closed) throw new WritePathClosedError();

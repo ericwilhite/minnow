@@ -20,7 +20,7 @@ import {
 } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
-import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
+import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -476,6 +476,28 @@ async function openResources(
     };
     wait();
   };
+  /**
+   * Before the write path is closed for an import: every commit it acknowledged is stored, or this
+   * rejects and nothing changed. Relaxed commits may be in memory only, and a close drops those that
+   * storage refuses. Once storage is full an import has no room either: it waits for the reopen.
+   */
+  const settleForImport = async (current: WritePathImpl) => {
+    try {
+      current.checkWritable();
+      while (current.durableLsn < current.appliedLsn) await current.durable(current.appliedLsn);
+    } catch (error) {
+      // Any other failure is the path's own, and an import may still replace what it cannot write.
+      if (quotaRefusal(error) === null) return;
+      throw new StoreQuotaError(
+        "The browser's storage for this site is full, so the import did not start and this " +
+          "database did not change. " +
+          (current.unsavedCommits === null
+            ? ""
+            : "It holds commits that are not stored yet, which an import would lose. ") +
+          "Free space, then import again once writes work.",
+      );
+    }
+  };
   const watchFull = (opened: WritePathImpl) => {
     probesStopped = false;
     opened.onStorageFull((refusal) => {
@@ -689,6 +711,9 @@ async function openResources(
       fatal: false,
       exportMinimumBytes: 8 << 20,
       importGrants: snapshotSpoolGrants(SNAPSHOT_TRANSFER_BYTES),
+      importable: async () => {
+        if (path !== null) await settleForImport(path);
+      },
       async export(sink, signal, grant) {
         if (path === null) throw new SnapshotScopeError("Native owner is not open");
         validateSnapshotScope(path.catalog);
@@ -703,6 +728,8 @@ async function openResources(
       async import(source, signal, funding) {
         if (path === null || space === null || spill === null || snapshotScratch === null)
           throw new SnapshotScopeError("Native owner is not open");
+        // Again: commits may have been acknowledged since `importable`.
+        await settleForImport(path);
         const previousId = path.databaseId;
         let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
         const faults: ImportFaults = {};

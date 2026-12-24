@@ -741,6 +741,8 @@ class Connection {
       if (request.op === "snapshotImportOpen") {
         if (this.#snapshots?.active === true)
           throw new SnapshotHandleError("Close this connection's active snapshot first");
+        await (this.#server.options.snapshots ?? this.#server.engine.snapshots)?.importable?.();
+        abort.signal.throwIfAborted();
         reserved = true;
         await this.#server.reserveReplacement(this, request.seq, abort.signal);
       }
