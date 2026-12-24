@@ -102,6 +102,11 @@ export const CAST_ORDER_REACH = [
   "ordered aggregate",
   "MIN and MAX",
   "stored",
+  "one column as two types",
+  "unlabelled text beside a comparison",
+  "unlabelled text beside MIN and MAX",
+  "unlabelled text beside a join",
+  "a row that is read is no label",
 ] as const;
 
 /** `next-integrity-under-writes`: checkIntegrity() beside a writer that never pauses. */

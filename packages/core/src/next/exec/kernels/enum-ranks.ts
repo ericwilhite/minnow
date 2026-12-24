@@ -1,5 +1,5 @@
 /** An enum operand as its labels' declaration ranks, which `<`, `<=`, `>` and `>=` compare. */
-import { enumRank } from "../../keys/key-encoding.js";
+import { enumRank, enumRankOrNone } from "../../keys/key-encoding.js";
 import type { EnumType, PhysicalType } from "../../types.js";
 import type {
   Batch,
@@ -9,6 +9,7 @@ import type {
   Validity,
   Vector,
 } from "../../vector/vector.js";
+import { notALabel } from "./enum.js";
 import { constantIsNull } from "./numeric.js";
 import {
   countIn,
@@ -34,6 +35,8 @@ export class EnumRanks implements Compiled {
   #entries = new Int32Array(0);
   #entryId = -1;
   #ranked = 0;
+  /** Whether one of them is no label (−1): text cast to an enum, in rows a filter left out. */
+  #unlabelled = false;
 
   constructor(
     readonly input: Compiled,
@@ -65,6 +68,13 @@ export class EnumRanks implements Compiled {
     if (input.form === "dictionary") {
       const entries = this.#entriesOf(input),
         { codes } = input;
+      if (this.#unlabelled)
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] ?? 0,
+            entry = codes[row] ?? 0;
+          if (validAt(input.validity, row) && (entries[entry] ?? 0) < 0)
+            throw notALabel(this.#type, input.dictionary, entry);
+        }
       for (let k = 0; k < count; k++) {
         const row = rows[k] ?? 0;
         ranks[row] = entries[codes[row] ?? 0] ?? 0;
@@ -100,10 +110,12 @@ export class EnumRanks implements Compiled {
     return enumRank(this.#type, data.bytes, data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
   }
 
+  /** Every entry's rank, also of those no row names: only a row that is read may be refused. */
   #entriesOf({ dictionary, dictionaryId }: DictionaryVector): Int32Array {
     if (this.#entryId !== dictionaryId) {
       this.#entryId = dictionaryId;
       this.#ranked = 0;
+      this.#unlabelled = false;
     }
     const { length } = dictionary;
     const old = this.#entries;
@@ -113,9 +125,20 @@ export class EnumRanks implements Compiled {
       this.#entries.set(old);
       if (old.length > 0) this.#arena.give(old.byteLength);
     }
-    for (; this.#ranked < length; this.#ranked++)
-      if (validAt(dictionary.validity, this.#ranked))
-        this.#entries[this.#ranked] = this.#rank(dictionary, this.#ranked);
+    const { data } = dictionary;
+    if (data.layout !== "varlen") throw new TypeError("Expected enum labels");
+    for (; this.#ranked < length; this.#ranked++) {
+      const at = this.#ranked;
+      if (!validAt(dictionary.validity, at)) continue;
+      const rank = enumRankOrNone(
+        this.#type,
+        data.bytes,
+        data.offsets[at] ?? 0,
+        data.offsets[at + 1] ?? 0,
+      );
+      this.#entries[at] = rank;
+      this.#unlabelled ||= rank < 0;
+    }
     return this.#entries;
   }
 }

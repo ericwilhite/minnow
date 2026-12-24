@@ -38,7 +38,7 @@ import {
   type GroupAggregateRecord,
 } from "../../page/group-aggregate.js";
 import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
-import { enumRank } from "../../keys/key-encoding.js";
+import { enumRank, enumRankOrNone } from "../../keys/key-encoding.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
@@ -52,6 +52,7 @@ import {
 import { CardinalityError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
 import type { VarianceFn } from "../../ir/ir.js";
 import { integerAverages, numericDivide } from "../kernels/decimal-div.js";
+import { notALabel } from "../kernels/enum.js";
 import {
   SCRATCH,
   addTo,
@@ -3402,9 +3403,11 @@ interface Ranking {
    * current batch's own entries).
    */
   readonly flat: WeakRef<FlatVector>;
+  /** −1: an enum's dictionary holds text that is no label, in rows a filter left out. */
   readonly rank: Int32Array;
   readonly byRank: Int32Array;
   readonly ranks: number;
+  readonly unlabelled: boolean;
 }
 
 /**
@@ -3563,6 +3566,7 @@ class MinMaxAccumulator implements Accumulator {
       4 * vector.dictionary.length <= count
     ) {
       const ranking = this.#rankingOf(vector);
+      if (ranking.unlabelled) this.#refuseUnlabelled(vector, ranking, rows, count);
       if (this.batchDictionary) this.#updateBatchRanked(vector, ranking, gids, rows, count, scalar);
       else this.#updateRanked(vector, ranking, gids, rows, count, scalar);
       return;
@@ -3715,13 +3719,20 @@ class MinMaxAccumulator implements Accumulator {
     const known = this.#ranking;
     if (
       known !== null &&
-      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary)
+      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary) &&
+      // It may have grown under the same id.
+      known.rank.length === vector.dictionary.length
     )
       return known;
     const flat = vector.dictionary;
     const size = flat.length;
     const bytes = entryBytes(flat);
-    const order = Array.from({ length: size }, (_, code) => code);
+    const { type } = this;
+    const order = Array.from({ length: size }, (_, code) => code).filter(
+      (code) =>
+        type.kind !== "enum" ||
+        enumRankOrNone(type, bytes, entryStart(flat, code), entryEnd(flat, code)) >= 0,
+    );
     const compare = (a: number, b: number): number =>
       orderBytes(
         this.type,
@@ -3737,8 +3748,10 @@ class MinMaxAccumulator implements Accumulator {
     const charged = 8 * size;
     const rank = this.#memory.make(Int32Array, size);
     const byRank = this.#memory.make(Int32Array, size);
+    const unlabelled = order.length < size;
+    if (unlabelled) rank.fill(-1);
     let ranks = 0;
-    for (let k = 0; k < size; k++) {
+    for (let k = 0; k < order.length; k++) {
       const code = order[k] ?? 0;
       if (k === 0 || compare(order[k - 1] ?? 0, code) !== 0) byRank[ranks++] = code;
       rank[code] = ranks - 1;
@@ -3752,8 +3765,25 @@ class MinMaxAccumulator implements Accumulator {
       rank,
       byRank,
       ranks,
+      unlabelled,
     };
     return this.#ranking;
+  }
+
+  /** Text that is no label of the enum is an error for a row that is read. */
+  #refuseUnlabelled(
+    { codes, validity, dictionary }: Vector & { form: "dictionary" },
+    { rank }: Ranking,
+    rows: Uint16Array,
+    count: number,
+  ): void {
+    if (this.type.kind !== "enum") return;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const entry = codes[row] ?? 0;
+      if ((rank[entry] ?? 0) < 0) throw notALabel(this.type, dictionary, entry);
+    }
   }
 
   /**

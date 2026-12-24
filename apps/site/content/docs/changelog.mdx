@@ -384,7 +384,8 @@ for the semver and stored-format compatibility policy.
   `CREATE TYPE ... AS ENUM` type failed with `0A000`, and so did `<>`, `<`, `>`, `BETWEEN`,
   `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
   order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
-  type too.
+  type too. In `name::status < 'shipped'`, a `name` that is not one of the type's values fails with
+  `22P02`, and only when the query reads that row.
 - **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
   over each time the database wrote new pages, so in an app that writes all the time it might never
   end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
