@@ -50,15 +50,20 @@ without native takeovers cannot pass this integration mode.
 
 ## Optional work
 
-Work a statement can do without (a probe that may prove a faster plan) never waits for a large
-amount of memory. When it needs more than the progress reserve, it asks
-`MemoryGovernor.canAdmitOptional(bytes, includesProgress)` right before its admission, and is skipped
-when the answer is no: something is queued, or the bytes do not fit now, after caches are evicted and
-holders have returned the credit they keep idle. Waiting, it would stand at the head of the queue
-with every other statement's admission behind it, for something its statement does not need. A
-request within the reserve takes its turn in the queue: ordinary admissions leave the reserve free,
-so it is served soon after it reaches the head. `testing/optional-probe.test.ts` checks this on the
-dictionary probe (`exec/agg/dictionary-probe.ts`), whose read bound can be most of a small cap.
+Work a statement can do without (a probe that may prove a faster plan) asks for little: what it
+usually uses, never more than the progress reserve, and less than the statement's own next step.
+Ordinary admissions leave the reserve free, so the request is served soon after it reaches the head
+of the queue, and it waits for nothing the statement would not wait for itself. That holds in a
+trigger's body too, where the native root funds both the probe and that next step. Past its request
+the work grows only when memory is free at once. When it is not, the work gives up: the statement
+takes its other plan and returns the same rows, and the refusal is never an error.
+
+A request for the whole read bound breaks this. It can be most of a small cap, and while it waits at
+the head of the queue every other statement waits behind it, for something its own statement does not
+need. Skipping such a request when it would have to wait is no better: at the default cap the bound
+is just over the reserve, so queries that start together lose their faster plan.
+`testing/optional-probe.test.ts` checks these rules on the dictionary probe
+(`exec/agg/dictionary-probe.ts`).
 
 ## Write-owner minimum
 

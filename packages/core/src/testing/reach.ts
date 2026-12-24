@@ -12389,10 +12389,10 @@ export const MIXED_LOAD_PRESSURE_REACH = [
 
 /** Probes for faster plans under memory pressure (next/testing/optional-probe.test.ts). */
 export const OPTIONAL_PROBE_REACH = [
-  "aggregate probe served",
-  "percentile probe served",
-  "skipped beside a holder",
-  "skipped behind a queued request",
+  "aggregate probe made",
+  "percentile probe made",
+  "grew past what it asked for",
+  "refused more, and gave up",
 ] as const;
 
 /** Every charge of a publication refused once (next/testing/publication-refusal.test.ts). */

@@ -37,7 +37,6 @@ export interface PrepaidQueryScope {
     | "permanentBytes"
     | "loanedBytes"
     | "evictableCacheBytes"
-    | "canAdmitOptional"
     | "otherWorkHeldBytes"
     | "grantsHeldBytes"
   >;
@@ -97,12 +96,6 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
   }
   get evictableCacheBytes() {
     return this.scope.governor.evictableCacheBytes ?? 0;
-  }
-  /** From the root's idle source credit, else when the governor can fund the root at once
-   * (`scope.prepare` then finds the room; a producer in progress admits nothing more). */
-  canAdmitOptional(bytes: number, includesProgress: boolean): boolean {
-    if (this.scope.source.held - this.scope.source.allocated >= bytes) return true;
-    return this.#held === 0 && this.scope.governor.canAdmitOptional(bytes, includesProgress);
   }
   otherWorkHeldBytes(holdings: WaitingHoldings) {
     return this.scope.governor.otherWorkHeldBytes?.(holdings) ?? 0;

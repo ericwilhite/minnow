@@ -128,14 +128,6 @@ export class PreparationGovernor implements MemoryGovernor {
   get evictableCacheBytes(): number {
     return this.governor.evictableCacheBytes;
   }
-  /**
-   * Whether optional work of `bytes` would be served at once: from the attempt's credit, or by the
-   * governor. It neither waits nor restarts the attempt with a larger credit.
-   */
-  canAdmitOptional(bytes: number, includesProgress: boolean): boolean {
-    if (this.#preparing && bytes <= this.#room()) return true;
-    return this.governor.canAdmitOptional(bytes, includesProgress);
-  }
   otherWorkHeldBytes(holdings: WaitingHoldings): number {
     return this.governor.otherWorkHeldBytes(holdings);
   }

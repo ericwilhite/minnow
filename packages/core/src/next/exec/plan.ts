@@ -6702,7 +6702,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       return execute();
     }
     const sizeSources = function* (): SlicedJob<void> {
-      const fixedMinimums = entries.map((entry) => entry.minimum);
+      const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
       let windows = true,
         singleRows = false,
         // The last recipe before refusing: two copies of each out-of-line value, not the
@@ -7108,12 +7108,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             jsonProgressColumns,
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
-        for (const [index, entry] of entries.entries())
+        for (const [index, entry] of entries.entries()) {
+          // Each round chooses again, and a probe that succeeded in the last one may be refused in
+          // this one: the slots a choice gave up come back with the plan that needs them.
+          entry.loanSlots = fixedAdmissions[index]?.loanSlots ?? 0;
           entry.minimum =
-            (fixedMinimums[index] ?? 0) +
+            (fixedAdmissions[index]?.minimum ?? 0) +
             (bounds.get(entry.rel.id)?.bytes ?? 0) +
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
+        }
         runtime.sourceBounds(bounds);
         runtime.readMinimum(
           io,

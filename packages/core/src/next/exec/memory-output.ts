@@ -1,4 +1,5 @@
 /** Native, caller-owned outputs for the publication-stable MemorySegment contract. */
+import { PageBudgetError } from "../page/reader.js";
 import type { ChunkOutput, MemoryOutputNeed } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -48,7 +49,8 @@ export class MemoryOutputs {
     const bytes =
       OBJECT_OVERHEAD_BYTES +
       needs.reduce((sum, need) => sum + need.bytes + 24 * OBJECT_OVERHEAD_BYTES + 8, 0);
-    if (!this.budget.allocate(bytes)) throw new RangeError("Admitted memory output did not fit");
+    // A refusal like any other read's: a reader admitted for less than its bound gives up on it.
+    if (!this.budget.allocate(bytes)) throw new PageBudgetError(bytes);
     try {
       const out = needs.map((need, i): ChunkOutput => {
         const type = this.types[i];

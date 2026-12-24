@@ -423,12 +423,6 @@ export interface MemoryGovernor {
   servableNow?(own: WaitingHoldings, includesProgress?: boolean, unasked?: boolean): number;
   /** Whether `bytes` could be admitted at once, without waiting (`Governor.canAdmitNow`). */
   canAdmitNow?(bytes: number, includesProgress: boolean): boolean;
-  /**
-   * `canAdmitNow` for work the caller can do without (a probe for a faster plan), which must never
-   * wait: asked right before its admission, and the work is skipped when it answers false
-   * (`Governor.canAdmitOptional`). Required, so no facade silently turns such work off.
-   */
-  canAdmitOptional(bytes: number, includesProgress: boolean): boolean;
   /** The turnstile before a credit-free writer takes the writer turn (`Governor.turnstile`). */
   turnstile?(signal?: AbortSignal): Promise<void> | null;
   /** A writer turn ended (`Governor.writerTurnEnded`). */
@@ -4643,18 +4637,6 @@ export class Governor implements MemoryGovernor {
     }
   }
 
-  /** Whether a request of any kind waits, or the drain is serving them now. */
-  #anyQueued(): boolean {
-    return (
-      this.#draining ||
-      this.#loans.length > 0 ||
-      this.#reads.length > 0 ||
-      this.#holders.length > 0 ||
-      this.#session.length > 0 ||
-      this.#admissions.length > 0
-    );
-  }
-
   /**
    * Whether an admission of `bytes` would be served at once: nothing is queued and it fits now,
    * after evicting caches (a private-progress group may use the reserve). Takes no credit; an
@@ -4662,26 +4644,16 @@ export class Governor implements MemoryGovernor {
    */
   canAdmitNow(bytes: number, includesProgress: boolean): boolean {
     // Any queued request, holder growth included (GOVERNOR-WAIT-POLICY): never "at once" past it.
-    if (this.#anyQueued()) return false;
+    if (
+      this.#draining ||
+      this.#loans.length > 0 ||
+      this.#reads.length > 0 ||
+      this.#holders.length > 0 ||
+      this.#session.length > 0 ||
+      this.#admissions.length > 0
+    )
+      return false;
     return this.#room(bytes, includesProgress);
-  }
-
-  /**
-   * `canAdmitNow`, after also asking the holders for the credit they keep idle and can return at
-   * once (`onIdleRequest`, as growth does). For optional work, which never waits: a wait would
-   * put a request the statement can do without at the head of the queue, with every other
-   * request behind it. An admission of that size made next, synchronously, is served at once.
-   */
-  canAdmitOptional(bytes: number, includesProgress: boolean): boolean {
-    if (this.canAdmitNow(bytes, includesProgress)) return true;
-    // Asked only when nothing is queued: idle credit is otherwise the queued requests' first.
-    if (this.#anyQueued()) return false;
-    for (const holder of this.idleHolders) {
-      if (holder.closed) continue;
-      holder.idleRequest?.(this.#missing(bytes, includesProgress));
-      if (this.canAdmitNow(bytes, includesProgress)) return true;
-    }
-    return false;
   }
 
   /**

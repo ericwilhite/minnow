@@ -342,6 +342,9 @@ for the semver and stored-format compatibility policy.
   write that ran out of memory kept a lock, and rows could no longer be written to storage after an
   index of their table was replaced while they were being written, alone or together with other
   tables' indexes.
+- **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
+  could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
+  It now returns its rows.
 - **The reason for a failed write (`@minnowdb/core`).** When storage failed while rows were written to
   pages, the error could say `The builder is sealed`. It now gives the storage's own error, such as a
   full disk.
