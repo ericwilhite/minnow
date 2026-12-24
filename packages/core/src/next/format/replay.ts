@@ -54,6 +54,9 @@
  * ## Rules for the transaction at LSN L (applied when its last part is read)
  * - FTS claims apply iff L > both globalLsn and the native FTS checkpoint LSN.
  *   A checkpoint can lead global coverage; replaying rows never claims that FTS delta twice.
+ * - A createIndex with L ≤ globalLsn whose table is checkpointed below L builds the index's
+ *   entries again, from the rows replayed up to it: the rows before it in the log were replayed
+ *   under a catalog that has the index already, and a delete among them names no tombstone for it.
  * - Global effects apply iff L > globalLsn, in order:
  *   - createTable(id): id ≥ nextTableId; the table starts with flushedThroughLsn = L − 1, version 1.
  *   - alterTable(id, v): the table exists and v = version + 1.

@@ -38,6 +38,9 @@ const input: Array<Record<string, number | string | null>> = Array.from(
     );
   },
 );
+const PROJECTED = "p0";
+/** Columns the query names twice, which a stored read must be asked for once. */
+const REPEATED = "p1 AS a, id AS b, p1 AS c, p2 AS d, p2 AS e";
 const bounds = [0, 1, 7, 100, 2048, null, -1, 9223372036854775808n] as const;
 
 it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
@@ -55,6 +58,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
       textKey ? "text-key" : "integer-key",
       "wide-payload",
       "projected-payload",
+      "repeated-column",
       "memory",
       "stored",
       "mixed",
@@ -277,9 +281,9 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
           fc.boolean(),
           fc.boolean(),
           fc.boolean(),
-          fc.boolean(),
+          fc.constantFrom("*", PROJECTED, REPEATED),
           async (state, li, oi, descending, parameter, useIR, projection) => {
-            const small = projection && !useIR;
+            const selected = useIR ? "*" : projection;
             explicit = useIR;
             reach.beginHistory();
             Object.assign(stats, {
@@ -297,7 +301,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
               offset = bounds[oi];
             if (!table || limit === undefined || offset === undefined) throw new Error("dimension");
             const bound = parameter || li >= 6 || oi >= 6 || limit === null || offset === null;
-            const sql = `SELECT ${small ? "p0" : "*"} FROM ${table} ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${bound ? "$1" : String(limit)} OFFSET ${bound ? "$2" : String(offset)}`;
+            const sql = `SELECT ${selected} FROM ${table} ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${bound ? "$1" : String(limit)} OFFSET ${bound ? "$2" : String(offset)}`;
             const args = bound ? [limit, offset] : [];
             let code: unknown, expected: unknown;
             try {
@@ -317,7 +321,13 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
               if (!useIR && stats.admitted > 0) reach.reach("admitted SQL cursor");
               expect(actual).toEqual(expected);
               if (actual.length > 0) {
-                reach.reach(small ? "projected-payload" : "wide-payload");
+                reach.reach(
+                  selected === "*"
+                    ? "wide-payload"
+                    : selected === REPEATED
+                      ? "repeated-column"
+                      : "projected-payload",
+                );
                 reach.reach(textKey ? "text-key" : "integer-key");
               }
               let legacyError: unknown;
@@ -391,17 +401,19 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
           seed,
           numRuns: 20,
           examples: [
-            [0, 3, 2, false, false, false, false],
-            [1, 3, 2, true, true, true, false],
-            [2, 2, 0, false, true, false, false],
-            [3, 2, 0, false, false, true, false],
-            [0, 0, 0, false, false, false, false],
-            [0, 5, 5, false, true, true, false],
-            [0, 0, 6, true, true, false, false],
-            [0, 0, 7, true, true, true, false],
-            [4, 3, 1, true, true, true, false],
-            [0, 3, 2, false, true, false, true],
-            [0, 1, 2, false, true, false, false],
+            [0, 3, 2, false, false, false, "*"],
+            [1, 3, 2, true, true, true, "*"],
+            [2, 2, 0, false, true, false, "*"],
+            [3, 2, 0, false, false, true, "*"],
+            [0, 0, 0, false, false, false, "*"],
+            [0, 5, 5, false, true, true, "*"],
+            [0, 0, 6, true, true, false, "*"],
+            [0, 0, 7, true, true, true, "*"],
+            [4, 3, 1, true, true, true, "*"],
+            [0, 3, 2, false, true, false, PROJECTED],
+            [0, 1, 2, false, true, false, "*"],
+            [0, 3, 2, false, false, false, REPEATED],
+            [2, 3, 1, true, true, false, REPEATED],
           ],
         },
       );

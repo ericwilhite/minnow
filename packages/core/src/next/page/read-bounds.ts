@@ -111,7 +111,12 @@ interface Snapshot {
           readonly kind: "group";
           readonly rowCount: number;
           readonly liveRowCount?: number;
-          readonly group: { readonly root: BlobRef; readonly deletions?: BlobRef | null };
+          readonly group: {
+            readonly root: BlobRef;
+            readonly deletions?: BlobRef | null;
+            /** Rows the group stores. A re-pointed memory snapshot sees fewer (`rowCount`). */
+            readonly rowCount?: number;
+          };
         }
     >;
   }>;
@@ -846,6 +851,9 @@ export function boundSource(
               : caches.read(source.tableId, segment.group.root, cachePages, budget, queryColumns),
           );
           const rootCols = root.value.columns;
+          // Statistics count the whole stored group, also the rows a re-pointed memory snapshot
+          // does not see: against its own `rowCount`, those rows' NULLs could pass for all of them.
+          const storedRows = segment.group.rowCount ?? segment.rowCount;
           let colMap: Map<number, (typeof rootCols)[number]> | null = null;
           const findChunk = (columnId: number, hintIndex: number) => {
             const direct = rootCols[hintIndex];
@@ -857,7 +865,7 @@ export function boundSource(
             return colMap.get(columnId);
           };
           if (source.domainColumn !== undefined && segment.liveRowCount !== 0)
-            certificate.stored(segment.rowCount, findChunk(source.domainColumn, 0));
+            certificate.stored(storedRows, findChunk(source.domainColumn, 0));
           if (floatColsMask !== 0) {
             for (let c = 0; c < source.columns.length && c < 31; c++) {
               if ((floatColsMask & (1 << c)) === 0) continue;
@@ -867,7 +875,7 @@ export function boundSource(
               if (ch?.type.kind !== "float64") continue;
               const stats = ch.statistics;
               if (
-                stats.nullCount === segment.rowCount ||
+                stats.nullCount === storedRows ||
                 (typeof stats.min === "number" &&
                   typeof stats.max === "number" &&
                   Math.abs(stats.min) <= SAFE_FLOAT_MAX_ABS &&

@@ -38,6 +38,21 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/write/index-check.test.ts: the indexes compared with their rows, and how. */
+export const INDEX_CHECK_REACH = [
+  "a sound index",
+  "missing entries",
+  "orphan entries",
+  "entries of deleted rows",
+  "over 1,000 rows in flushed groups",
+  "rows in memtables",
+  "a null in a later key column",
+  "in order, nothing written",
+  "sorted in pieces",
+  "pieces merged",
+  "damage of both kinds, sorted in pieces",
+] as const;
+
 /** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
 export const COMPACTION_TYPES_REACH = [
   "rows rewritten",
@@ -46,6 +61,31 @@ export const COMPACTION_TYPES_REACH = [
   "a dropped column",
   "every type indexed",
   "reopened after the rewrite",
+] as const;
+
+/** next/testing/maintenance-generated-pglite.test.ts: what its histories met between their writes. */
+export const MAINTENANCE_GENERATED_REACH = [
+  "store memory",
+  "store sim",
+  "store opfs",
+  "store indexeddb",
+  "row groups rewritten",
+  "row groups moved lower",
+  "empty row groups dropped",
+  "index runs merged",
+  "power loss",
+  "old snapshot read",
+  "old cursor read",
+  "live query read",
+  "as many NULLs in a group as a snapshot sees rows",
+  "settled beside a reader",
+  "reindexed",
+  "exported and imported",
+  "transaction undone",
+  "column added with a default",
+  "column dropped",
+  "full-text index",
+  "filter on an indexed column",
 ] as const;
 
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
@@ -114,6 +154,24 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
+export const FROZEN_GROUPS_REACH = [
+  "growth funded",
+  "resident",
+  "new group",
+  "selection",
+  "dictionary",
+  "all key families",
+  "64-bit keys small",
+  "64-bit keys negative",
+  "64-bit keys low word past 2^31",
+  "64-bit keys epoch milliseconds",
+  "64-bit keys past 2^53",
+  "64-bit keys below -2^53",
+  "64-bit keys found in the other representation",
+  "released",
+] as const;
+
 /** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
 export const SORT_RUN_STEP_REACH = [
   "page written inside a step",
@@ -146,6 +204,46 @@ export const INDEX_BUILD_REACH = [
   "power lost before the build's flush",
   "rebuilt as sorted pieces at open",
   "reopened under a smaller cap",
+] as const;
+
+/** next/testing/index-root-generated-1..4.test.ts: what an index was logged on, and what roots it met. */
+export const INDEX_ROOT_REACH = [
+  "index logged",
+  "indexed after its TRUNCATE in one transaction",
+  "truncated after its index in one transaction",
+  "indexed after all its rows were deleted",
+  "indexed in the transaction that made it",
+  "indexed under a dropped table's name",
+  "several indexes in one transaction",
+  "index dropped in the transaction that made it",
+  "support index rebuilt by ALTER TABLE",
+  "truncated while a build is pending",
+  "index dropped while a build is pending",
+  "root published below a pending build",
+  "root published below the DROP of a table no root had",
+  "builds in sorted pieces",
+  "rows deleted before the index in the transaction that made their table",
+  "keys moved before the index in the transaction that made their table",
+  "keys moved and moved back before the index in the transaction that made their table",
+  "rows changed under a savepoint rolled back before the index",
+  "a key too long for the index deleted before it",
+  "indexed in the CREATE TABLE AS transaction that made it",
+  "index build replayed under a root whose catalog has it",
+  "index build replayed after a close under a root whose catalog has it",
+  "covered index build replayed as sorted pieces",
+  "index builds replayed",
+  "several builds in sorted pieces replayed",
+  "several tables' builds in sorted pieces replayed",
+  "rows staged for an empty table whose root lacks its index",
+  "power lost after the commit",
+  "power lost at a storage step",
+] as const;
+
+/** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
+export const MANY_TABLES_REACH = [
+  "tables' metadata moved together",
+  "tables flushed together",
+  "tables imported together",
 ] as const;
 
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
@@ -17562,4 +17660,23 @@ export const JOIN_WIDE_PRESSURE_REACH = [
   "LEFT JOIN",
   "RIGHT JOIN",
   "FULL JOIN",
+] as const;
+
+/** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
+export const KEYLESS_UNIQUE_REACH = [
+  "nullable",
+  "NOT NULL",
+  "column constraint",
+  "table constraint",
+  "two UNIQUE columns",
+  "composite UNIQUE",
+  "several NULLs stored",
+  "NULL refused by NOT NULL",
+  "duplicate refused",
+  "conflict updated",
+  "conflict skipped",
+  "set to NULL",
+  "set from NULL",
+  "NULL rows deleted",
+  "flushed and compacted",
 ] as const;
