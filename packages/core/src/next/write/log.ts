@@ -224,6 +224,11 @@ export class LogAppender {
     return !this.#strict && this.#refused !== null && this.#durable.lsn < this.#encodedLsn;
   }
 
+  /** What `recover` has to write for them, at most. */
+  get unsavedBytes(): number {
+    return this.unsaved ? this.#inFlightBytes + this.#queuedCost : 0;
+  }
+
   #check(): void {
     if (this.#failure !== null) throw this.#failure;
     if (this.#refused !== null) throw this.#refused;

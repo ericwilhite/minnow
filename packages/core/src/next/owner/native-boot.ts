@@ -20,7 +20,7 @@ import {
 } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
-import { quotaRefusal } from "../storage-errors.js";
+import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -54,7 +54,6 @@ import { OwnerServer, type ServerPort } from "./server.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
   startOwnerHost,
-  STORAGE_FULL_CONTEXT,
   type OwnerEngineFactory,
   type OwnerHostInit,
   type OwnerHostDeps,
@@ -158,6 +157,8 @@ interface Resources {
   onFailure(listener: (error: Error) => void): () => void;
   /** Reports full storage, at once if it already is; one watch at a time. Returns its end. */
   watchFullStorage(watch: StorageFullWatch): () => void;
+  /** host.ts `OwnerEngineFactory.unsavedCommits`. */
+  unsavedCommits(): StoreQuotaError | null;
   closeStorage(): Promise<void>;
   close(): Promise<void>;
 }
@@ -423,15 +424,32 @@ async function openResources(
     await probing;
   };
   /**
-   * While `frozen` is full, asks for room on a doubling interval. Once there is some, the owner is
-   * told to reopen, but never sooner after its own start than `restartMs`: a disk that is full
-   * again at once would otherwise have it reopen in a loop.
+   * While `frozen` is full, asks for room, each time later (`fullStorageTiming`): soon while someone
+   * tries to write or acknowledged commits are not stored, seldom while the database is only read.
+   * Once there is room, the owner is told to reopen, but never sooner after its own start than
+   * `restartMs`: a disk that is full again at once would otherwise have it reopen in a loop.
    */
-  const probeLater = (frozen: WritePathImpl, wait: number) => {
-    probeTimer = setTimeout(() => {
+  const probeLater = (frozen: WritePathImpl, refusals = 0, wroteBytes = 0) => {
+    const { probeMs, probeMaxMs, probeIdleMaxMs, probeBytesPerMs, probeIdleBytesPerMs } =
+      fullStorageTiming;
+    const since = performance.now();
+    const refusedWrites = frozen.refusedWrites;
+    const doubled = probeMs * 2 ** refusals;
+    const soon = Math.max(Math.min(doubled, probeMaxMs), wroteBytes / probeBytesPerMs);
+    const seldom = Math.max(Math.min(doubled, probeIdleMaxMs), wroteBytes / probeIdleBytesPerMs);
+    const current = () => !probesStopped && path === frozen && !frozen.closed;
+    const wait = () => {
+      const wanted = frozen.refusedWrites !== refusedWrites || frozen.unsavedCommits !== null;
+      const rest = since + (wanted ? soon : seldom) - performance.now();
+      probeTimer = setTimeout(
+        rest <= probeMaxMs ? ask : wait,
+        Math.max(0, Math.min(rest, probeMaxMs)),
+      );
+    };
+    const ask = () => {
       probeTimer = null;
-      const current = () => !probesStopped && path === frozen && !frozen.closed;
       if (!current()) return;
+      const before = frozen.probedBytes;
       probing = frozen
         .probeStorage()
         .then(
@@ -448,20 +466,21 @@ async function openResources(
           },
           () => {
             if (current() && frozen.failure === null)
-              probeLater(frozen, Math.min(wait * 2, fullStorageTiming.probeMaxMs));
+              probeLater(frozen, refusals + 1, frozen.probedBytes - before);
             else notifyIfFailed();
           },
         )
         .finally(() => {
           probing = null;
         });
-    }, wait);
+    };
+    wait();
   };
   const watchFull = (opened: WritePathImpl) => {
     probesStopped = false;
     opened.onStorageFull((refusal) => {
       fullWatch?.full(refusal);
-      probeLater(opened, fullStorageTiming.probeMs);
+      probeLater(opened);
     });
   };
   const clearHealthTimer = () => {
@@ -859,6 +878,7 @@ async function openResources(
           if (fullWatch === watch) fullWatch = null;
         };
       },
+      unsavedCommits: () => path?.unsavedCommits ?? null,
       onFailure(listener) {
         failureListeners.add(listener);
         const existing = healthError();
@@ -937,7 +957,7 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
   });
   const unwatchFull = resources.watchFullStorage({
-    full: (refusal) => server.broadcastDiagnostic("maintenance", STORAGE_FULL_CONTEXT, refusal),
+    full: (refusal) => server.reportStorageFull(refusal),
     room: reopen,
   });
   let unwatchFailure: (() => void) | null = null;
@@ -1076,6 +1096,7 @@ export async function startNativeOwnerHost(
     onFatalFailure: (fence, listener) => fence.resources?.onFailure(listener) ?? (() => undefined),
     watchFullStorage: (fence, watch) =>
       fence.resources?.watchFullStorage(watch) ?? (() => undefined),
+    unsavedCommits: (fence) => fence.resources?.unsavedCommits() ?? null,
   };
   // The worker speaks its own build's whole range, whatever the page sent: `protocol` alone would
   // make it a single-version owner (host.ts) that refuses an older tab it can still serve.

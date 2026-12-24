@@ -13,6 +13,7 @@ import {
   type NativeBackfillOptions,
 } from "../../engine/migration-backfill.js";
 import { nativeMigrationHooks } from "../lower/native-migration-hooks.js";
+import type { CatalogView } from "../access/catalog.js";
 import type { WritePath } from "../access/write-path.js";
 import type { StatementPlanner } from "./planner.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -31,6 +32,23 @@ export interface MigrationOptions extends PlanMigrationOptions {
 export interface CatalogMigrationResult extends MigrationPlan {
   readonly changedTables: readonly number[];
 }
+/** The steps that take `catalog` to `definition`; none when it is there already. */
+function planCatalog(
+  catalog: CatalogView,
+  definition: SchemaDefinition<readonly AnyTable[]>,
+  options: MigrationOptions,
+): MigrationPlan {
+  if (options.expectedVersion !== undefined && options.expectedVersion !== catalog.version)
+    throw new PlanningError("Schema changed while planning migration", "40001");
+  const planningOptions: PlanMigrationOptions & NativeBackfillOptions = {
+    schemaOwnsDatabase: options.schemaOwnsDatabase === true,
+    [coerceMigrationBackfill]: (name, column, value) =>
+      migrationBackfill(name, column, value, catalog),
+    [planNativeSchema]: nativeMigrationHooks,
+  };
+  return planMigration(inspectCatalog(catalog), definition, planningOptions);
+}
+
 export async function migrateCatalog(
   path: WritePath,
   lowerer: StatementPlanner,
@@ -38,21 +56,16 @@ export async function migrateCatalog(
   definition: SchemaDefinition<readonly AnyTable[]>,
   options: MigrationOptions = {},
 ): Promise<CatalogMigrationResult> {
+  // Full storage refuses every writer, and nothing else can change the catalog meanwhile: a schema
+  // the database already has needs no writer. Every page that migrates at start-up asks for this.
+  if (path.storageFull != null) {
+    const plan = planCatalog(path.catalog, definition, options);
+    if (plan.steps.length === 0) return { ...plan, changedTables: [] };
+  }
   const transaction = await path.begin(options.signal ? { signal: options.signal } : undefined);
   const context = { statistics: { table: () => null }, costs: EXECUTOR_COSTS };
   try {
-    if (
-      options.expectedVersion !== undefined &&
-      options.expectedVersion !== transaction.catalog.version
-    )
-      throw new PlanningError("Schema changed while planning migration", "40001");
-    const planningOptions: PlanMigrationOptions & NativeBackfillOptions = {
-      schemaOwnsDatabase: options.schemaOwnsDatabase === true,
-      [coerceMigrationBackfill]: (name, column, value) =>
-        migrationBackfill(name, column, value, transaction.catalog),
-      [planNativeSchema]: nativeMigrationHooks,
-    };
-    const plan = planMigration(inspectCatalog(transaction.catalog), definition, planningOptions);
+    const plan = planCatalog(transaction.catalog, definition, options);
     if (options.allowDestructive !== true && plan.steps.some(isDestructiveStep))
       throw new PlanningError("Migration would destroy data; pass allowDestructive: true", "0A000");
     const changedTables = new Set(transaction.catalog.tables.map((table) => table.id));

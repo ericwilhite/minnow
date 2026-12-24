@@ -36,7 +36,12 @@ import { validateStoreName } from "../store-name.js";
  * Release failure or a drain timeout is logged and reported as SessionLostError(effect unknown)
  * with a reload suggestion. A stolen fence forces release immediately. Hidden on desktop only
  * flushes. Abrupt page destruction can still kill the worker before this protocol finishes.
-
+ *
+ * Full storage: commits acknowledged under relaxed durability may then be in this owner's memory
+ * only. Its last act is one more try to store them; if storage still refuses, they are lost, which
+ * is reported as such (`COMMITS_LOST_CONTEXT`, `commitsLost`), without a reload suggestion: the
+ * release itself was clean. A mobile owner does not step down for being hidden while it holds
+ * such commits. It must for a freeze, a pagehide, a close or a lost fence.
  */
 import { OwnershipLostError, type OwnerLease } from "../storage/contract.js";
 import { acquireFenced, type HeldLock } from "../storage/fence.js";
@@ -60,7 +65,12 @@ import {
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
 import { fullStorageTiming } from "./full-storage-timing.js";
-import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, type StepDown } from "./protocol.js";
+import {
+  COMMITS_LOST_CONTEXT,
+  MIN_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
+  type StepDown,
+} from "./protocol.js";
 import { OwnerServer } from "./server.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
 
@@ -94,10 +104,6 @@ export interface StorageFullWatch {
   room(): void;
 }
 
-/** The context of the diagnostic an owner sends its clients when storage becomes full. */
-export const STORAGE_FULL_CONTEXT =
-  "storage: the browser refused space; writes are refused until space is freed";
-
 /** Messages the host posts to its page. */
 export type OwnerHostStatus =
   | { readonly t: "minnow:ready"; readonly ownerId: string }
@@ -113,6 +119,8 @@ export type OwnerHostStatus =
       readonly stepDownMs: number;
       /** Release did not settle cleanly: the page should reload before continuing. */
       readonly reloadSuggested?: boolean;
+      /** Relaxed commits were lost: storage refused them until the owner had to stop. */
+      readonly commitsLost?: ReturnType<typeof toWireError>;
     };
 
 /** Messages the page posts to its owner worker after `minnow:host`. */
@@ -120,6 +128,8 @@ export type OwnerHostCommand =
   | { readonly t: "minnow:lifecycle"; readonly event: LifecycleEvent; readonly platform: Platform }
   /** Step down gracefully (DECISIONS.md "Step-down"): the page terminates the worker on `stopped`. */
   | { readonly t: "minnow:stepDown"; readonly reason?: StepDown["reason"] }
+  /** A new connection for the page that hosts this owner, where no broker brings one. */
+  | { readonly t: "minnow:client"; readonly clientPort: MessagePort }
   /** Replaces the owner's broker port after a SharedWorker replacement (WebKit 26.6). */
   | { readonly t: "minnow:broker"; readonly brokerPort: MessagePort };
 
@@ -160,6 +170,12 @@ export interface OwnerEngineFactory<F> {
   onFatalFailure?(fence: F, listener: (error: Error) => void): () => void;
   /** Optional reports about full storage (one watch per opened fence). Returns its end. */
   watchFullStorage?(fence: F, watch: StorageFullWatch): () => void;
+  /**
+   * The refusal, while commits acknowledged under relaxed durability are in this owner's memory
+   * only because storage refused them; null otherwise. Closing the fence then loses them, unless
+   * its last try to store them finds room.
+   */
+  unsavedCommits?(fence: F): StoreQuotaError | null;
 }
 
 export interface OwnerHost {
@@ -543,21 +559,31 @@ async function startHost<F>(
     return fenceClosing;
   };
   const isReleasing = () => fenceClosing !== null;
+  /** Only full storage ends an owner with its release clean: a reload would bring nothing back. */
+  const reportRelease = (message: string, error: unknown) => {
+    console.error(quotaRefusal(error) === null ? message : COMMITS_LOST_CONTEXT, error);
+  };
+  const forceRelease = () => {
+    void closeFence().catch((error: unknown) => {
+      reportRelease("Forced owner release failed; reload this page", error);
+    });
+  };
   /** Removes the locks' loss listeners when the owner lets them go (#84 round 5 review, P2). */
   const lossWatches: Array<() => void> = [];
   const stop = (reason: StepDown["reason"], graceful: boolean, fatal = false): Promise<void> => {
     if (stopped !== null) {
-      if (!graceful)
-        void closeFence().catch((error: unknown) => {
-          console.error("Forced owner release failed; reload this page", error);
-        });
+      if (!graceful) forceRelease();
       return stopped;
     }
     cancelRegistration();
     clearTimeout(quotaStepDown);
     const started = performance.now();
     const quiescence = graceful ? server.quiesce(reason) : null;
-    if (!graceful) server.stepDown(reason);
+    if (!graceful) {
+      const lost = factory.unsavedCommits?.(fence) ?? null;
+      if (lost !== null) server.broadcastDiagnostic("maintenance", COMMITS_LOST_CONTEXT, lost);
+      server.stepDown(reason);
+    }
     stopped = (async () => {
       let failure: unknown;
       if (quiescence !== null) {
@@ -592,9 +618,8 @@ async function startHost<F>(
       // closeFence is the public lease.release adapter. In particular, do not swallow
       // ReleaseUnsettledError or terminate before its bounded abort-settle wait completes.
       try {
-        const closing = closeFence();
         if (graceful) {
-          const report = await closing;
+          const report = await closeFence();
           if (
             report !== undefined &&
             "unsettled" in report &&
@@ -604,14 +629,12 @@ async function startHost<F>(
             failure = new Error(
               `Lease release reported ${String(report.unsettled)} unsettled transaction(s)`,
             );
-        } else
-          void Promise.resolve(closing).catch((error: unknown) => {
-            console.error("Forced owner release failed; reload this page", error);
-          });
+        } else forceRelease();
       } catch (error) {
         failure = error;
       }
-      if (failure !== undefined) console.error("Owner release failed; reload this page", failure);
+      const lost = quotaRefusal(failure);
+      if (failure !== undefined) reportRelease("Owner release failed; reload this page", failure);
       if (fatal) {
         // Let queued error and maintenance diagnostic frames on client MessagePorts deliver before
         // stepDown / lock release / minnow:stopped trigger immediate host replacement.
@@ -646,7 +669,11 @@ async function startHost<F>(
         t: "minnow:stopped",
         reason,
         stepDownMs: Math.round(performance.now() - started),
-        ...(failure === undefined ? {} : { reloadSuggested: true }),
+        ...(failure === undefined
+          ? {}
+          : lost !== null
+            ? { commitsLost: toWireError(lost) }
+            : { reloadSuggested: true }),
       });
     })();
     return stopped;
@@ -691,7 +718,7 @@ async function startHost<F>(
   });
   if (unwatchHealth !== undefined) lossWatches.push(unwatchHealth);
   const unwatchFull = factory.watchFullStorage?.(fence, {
-    full: (refusal) => server.broadcastDiagnostic("maintenance", STORAGE_FULL_CONTEXT, refusal),
+    full: (refusal) => server.reportStorageFull(refusal),
     // Its successor replays the log and writes again; this owner's memory holds refused rows.
     room: () => void stop("closing", true, true),
   });
@@ -711,6 +738,16 @@ async function startHost<F>(
     epoch,
   } satisfies SkewSignal);
 
+  /**
+   * A hidden page may be suspended, so its owner makes way for another page's. Not while it alone
+   * has commits that storage refuses: it stays, and leaves as soon as there is room (`room`).
+   */
+  let hidden = false;
+  const stepAside = async () => {
+    await engine.flushPending().catch(() => undefined);
+    if (hidden && (factory.unsavedCommits?.(fence) ?? null) === null) await stop("hidden", true);
+  };
+
   const host: OwnerHost = {
     ownerId,
     server,
@@ -724,10 +761,14 @@ async function startHost<F>(
     },
     lifecycle(event, platform) {
       if (stopped !== null) return;
+      hidden = event === "hidden";
       const action = lifecycleAction(event, platform);
       if (action === "flush") void engine.flushPending().catch(() => undefined);
-      else if (action === "stepDown") void stop("hidden", true);
-      else if (action === "terminate") void stop(event === "freeze" ? "freeze" : "pagehide", true);
+      else if (action === "stepDown") {
+        if (factory.unsavedCommits === undefined) void stop("hidden", true);
+        else void stepAside();
+      } else if (action === "terminate")
+        void stop(event === "freeze" ? "freeze" : "pagehide", true);
     },
     attachBroker(nextPort) {
       if (stopped !== null) {
@@ -794,10 +835,12 @@ export function serveOwnerWorker<F>(
         else if (message.t === "minnow:broker") {
           if (started.attachBroker !== undefined) started.attachBroker(message.brokerPort);
           else message.brokerPort.close();
-        } else void started.stop(message.reason ?? "closing", true);
+        } else if (message.t === "minnow:client") started.server.accept(message.clientPort);
+        else void started.stop(message.reason ?? "closing", true);
       })
       .catch(() => {
         if (message.t === "minnow:broker") message.brokerPort.close();
+        else if (message.t === "minnow:client") message.clientPort.close();
       }); // Startup already reported failure after releasing its lease.
   };
 }

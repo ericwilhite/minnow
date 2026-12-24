@@ -281,6 +281,8 @@ export interface WritePath {
   readonly failure: Error | null;
   /** The refusal every writer gets once storage is full (see "Full storage"); null before. */
   readonly storageFull?: StoreQuotaError | null;
+  /** `storageFull`, while relaxed commits it acknowledged are not stored (see "Full storage"). */
+  readonly unsavedCommits?: StoreQuotaError | null;
   /** Calls `listener` once, when storage becomes full (at once if it already is). */
   onStorageFull?(listener: (refusal: StoreQuotaError) => void): void;
   /** Resolves when the browser has room again and a reopen can go on writing; else rejects. */

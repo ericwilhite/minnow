@@ -335,14 +335,21 @@ for the semver and stored-format compatibility policy.
   `StoreQuotaError`, which now always means that nothing was stored. After space is freed, writes work
   again on their own, also for a database opened with `MinnowDatabase.open()`, which stayed broken
   until it was reopened. An existing OPFS database opens on a full disk, and after an open that failed,
-  statements report `StoreQuotaError`, not `OwnerUnreachableError`. A request already sent then still
-  fails with `OwnerUnreachableError`, with the `StoreQuotaError` as its `cause`. `DELETE` still cannot free space
+  statements report `StoreQuotaError`, not `OwnerUnreachableError`. Of the requests already sent then,
+  a plain read fails with `StoreQuotaError`, a write with `OutcomeUnknownError`, and one inside a
+  transaction with `OwnerUnreachableError`; the last two have the `StoreQuotaError` as their `cause`.
+  A page with live queries connects again by itself once there is room. `migrate()` with an unchanged
+  schema works on a full disk. A hidden mobile tab keeps relaxed commits that are not stored yet, and
+  `close()` rejects with `StoreQuotaError` if it loses some. `DELETE` still cannot free space
   on a full disk. The stored format does not change. See
   [When storage is full](/docs/storage#when-storage-is-full).
 - **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
   live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
   failed until the next commit to its tables. It now keeps its last result and runs again within about
   a second. It reports the error only if this goes on for five seconds, and still recovers by itself.
+- **Query after a failed import (`@minnowdb/core`).** In a worker client without a broker, a failed
+  `importSnapshot()` left the next query without an answer for about 17 seconds, and then it failed
+  with `OwnerUnreachableError`. The client now connects to its database again at once.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with

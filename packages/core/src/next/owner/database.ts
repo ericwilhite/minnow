@@ -5,7 +5,8 @@
  * An owner that storage refused space answers reads and refuses writes until it is closed and
  * opened again (`Owner.onReopenDue`). This facade does that itself, on the same client: requests
  * made meanwhile wait and go to the new owner. If the disk is too full even to open, requests fail
- * with `StoreQuotaError` and the open is tried again every `fullStorageTiming.restartMs`.
+ * with `StoreQuotaError` and the open is tried again every `fullStorageTiming.restartMs`; those
+ * made during a try wait for it.
  */
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import { MinnowDatabaseClient } from "./database-client.js";
@@ -14,7 +15,7 @@ import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
 import { createLocalChannel } from "./local-port.js";
 import { fullStorageTiming } from "./full-storage-timing.js";
-import { openOwner, type OwnerBootOptions } from "./native-boot.js";
+import { openOwner, type Owner, type OwnerBootOptions } from "./native-boot.js";
 export class MinnowDatabase extends MinnowDatabaseClient {
   static async open(input: OwnerBootOptions): Promise<MinnowDatabase> {
     const options = { ...input };
@@ -30,6 +31,8 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     /** The refusal that keeps the store from opening again, while it does. */
     let storageFull: StoreQuotaError | null = null;
     let reopening: Promise<void> | null = null;
+    /** The owner a reopen closes: its step-down is expected, however late the channel brings it. */
+    let retired: Owner | null = null;
     let reopenTimer: ReturnType<typeof setTimeout> | undefined;
     const stopped = () =>
       storageFull === null
@@ -89,6 +92,7 @@ export class MinnowDatabase extends MinnowDatabaseClient {
       const reopen = () => {
         if (closed || replaced !== null || reopening !== null) return;
         setStatus("reconnecting");
+        retired = owner;
         const attempt = (async () => {
           await owner.close().catch((error: unknown) => {
             console.error("Native owner close before reopening failed", error);
@@ -118,12 +122,13 @@ export class MinnowDatabase extends MinnowDatabaseClient {
         reopening = attempt;
       };
       owner.onReopenDue(reopen);
+      client.onRequestWhileFull = () => reopening !== null;
       client.onDatabaseReplaced = (error) => {
         replaced = error;
         setStatus("closed");
       };
       client.onStepDown = (reason) => {
-        if (closed || replaced !== null || reopening !== null) return;
+        if (closed || replaced !== null || owner === retired) return;
         stopMessage = `The local native owner stopped (${reason})`;
         client.giveUp(stopMessage);
         setStatus("unresponsive");

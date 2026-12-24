@@ -986,6 +986,12 @@ export class ProtocolClient {
       : new StoreQuotaError(this.#storageFull.message);
   }
 
+  /**
+   * After a give-up over full storage: whether the owner is being started again, or is now because
+   * of this request, which then waits for the outcome (another give-up, or the connection).
+   */
+  onRequestWhileFull: (() => boolean) | null = null;
+
   /** Whether the client gave up (`giveUp`) and has not connected since. */
   get gaveUp(): boolean {
     return this.#unreachable !== null;
@@ -1952,6 +1958,10 @@ export class ProtocolClient {
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
+    if (this.#storageFull !== null && this.onRequestWhileFull?.() === true) {
+      this.#unreachable = null;
+      this.#storageFull = null;
+    }
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
       // connector tries to connect again.

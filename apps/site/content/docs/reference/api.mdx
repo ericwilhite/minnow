@@ -53,7 +53,7 @@ description: Clean overview of Minnow 1.0 package entry points, client methods, 
 | `db.ready()`                                                                                           | Resolves once the owner is connected and ready; rejects immediately on terminal startup errors (`LegacyDataError`, `StoreCorruptionError`, etc.). Call it again after you fix the cause. |
 | `db.status`                                                                                            | `"connecting" \| "ready" \| "reconnecting" \| "unresponsive" \| "superseded" \| "closed"`.                                                                                               |
 | `db.onStatusChange(listener)`                                                                          | Subscribes to status transitions (returns an unsubscribe function); ideal for global unresponsive/superseded handling.                                                                   |
-| `db.close()`                                                                                           | Flushes pending work, closes sessions, and terminates any hosted worker cleanly.                                                                                                         |
+| `db.close()`                                                                                           | Flushes pending work, closes sessions, and terminates any hosted worker cleanly. Rejects with `StoreQuotaError` if full storage made this tab lose relaxed commits.                      |
 
 ### SQL & batch operations
 

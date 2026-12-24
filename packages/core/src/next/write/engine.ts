@@ -888,6 +888,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #failure: Error | null = null;
   /** Storage is full: what every writer is refused with (`#stopWriting`). */
   #full: StoreQuotaError | null = null;
+  #refusedWrites = 0;
+  #probedBytes = 0;
   #onStorageFull: ((refusal: StoreQuotaError) => void) | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
@@ -6181,6 +6183,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#full;
   }
 
+  get unsavedCommits(): StoreQuotaError | null {
+    return this.#appender.unsaved ? this.#full : null;
+  }
+
+  /** Calls refused because storage is full: whether someone waits for room, or nobody does. */
+  get refusedWrites(): number {
+    return this.#refusedWrites;
+  }
+
+  /** Bytes the checks for room (`probeStorage`) have written, at most, successful or not. */
+  get probedBytes(): number {
+    return this.#probedBytes;
+  }
+
   /** Nothing may be written or published any more: the path failed, or its storage is full. */
   get #halted(): boolean {
     return this.failure !== null || this.#full !== null;
@@ -6189,7 +6205,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Before every step that writes. */
   #check(): void {
     this.#checkReadable();
-    if (this.#full !== null) throw this.#full;
+    if (this.#full !== null) {
+      this.#refusedWrites += 1;
+      throw this.#full;
+    }
   }
 
   /** Before a read: full storage does not stop it (access/write-path.ts "Full storage"). */
@@ -6266,6 +6285,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   async probeStorage(): Promise<void> {
     if (this.#full === null) return;
     this.#checkReadable();
+    this.#probedBytes += this.#appender.unsavedBytes;
     await this.#appender.recover();
     const bytes = Math.min(
       ROOM_PROBE_MAX_BYTES,
@@ -6282,6 +6302,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (let at = bytes - block.length; at >= 0; at -= block.length) {
         this.#checkReadable();
         await this.#session.writeData(start + at, block);
+        this.#probedBytes += block.length;
         await yieldTask();
       }
       await this.#session.flushLog();

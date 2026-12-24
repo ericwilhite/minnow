@@ -366,7 +366,12 @@ it("names full storage as the reason when that is why no owner could start", asy
     expect(writeError).toBeInstanceOf(OutcomeUnknownError);
     expect((writeError as Error).cause).toBeInstanceOf(StoreQuotaError);
     // Sent beside that write, so its own effect is not proven either: the reason is its cause.
-    expect(await read).toMatchObject({ cause: expect.any(StoreQuotaError) as unknown });
+    const readError = await read;
+    expect(readError).toBeInstanceOf(OwnerUnreachableError);
+    expect(readError).toMatchObject({
+      effect: "unknown",
+      cause: expect.any(StoreQuotaError) as unknown,
+    });
     const later = await failure(client.query("SELECT 2"));
     expect(later).toBeInstanceOf(StoreQuotaError);
     expect(classifyError(later)).toMatchObject({

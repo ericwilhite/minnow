@@ -16,24 +16,12 @@ import { FULL_STORAGE_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { SessionLostError } from "../errors.js";
 import { SnapshotHandleError } from "../snapshot-errors.js";
-import { MemoryAdmissionError } from "../memory-values.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { classifyError } from "../owner/classify-error.js";
-import { connectClient } from "../owner/client-connect.js";
-import type { StartOwner } from "../owner/connector.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
-import { MinnowDatabase } from "../owner/database.js";
-import { fromWireError, ownerErrorRegistry } from "../owner/errors.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
-import type { OwnerHostStatus } from "../owner/host.js";
-import { startNativeOwnerHost } from "../owner/native-boot.js";
-import { SpillQuotaError, StoreQuotaError, type StorageBackend } from "../storage/contract.js";
-import { createIndexedDbBackend } from "../storage/indexeddb.js";
-import { createOpfsBackend } from "../storage/opfs.js";
-import { QuotaDisk } from "../storage/quota-disk.test-support.js";
-import { SimLocks } from "../storage/sim-disk.js";
-import { simIndexedDb } from "../storage/sim-idb.js";
-import { FakeLockRegistry } from "./fake-locks.js";
+import { SpillQuotaError, StoreQuotaError } from "../storage/contract.js";
+import { FullStorageWorld } from "./full-storage.test-support.js";
 
 vi.setConfig({ testTimeout: 240_000 });
 const STEPS = 45;
@@ -46,7 +34,6 @@ const SEEDS = seedsFor(
   Array.from({ length: 16 }, (_, k) => 104 + k),
 );
 const reach = createReach("next-full-storage-generated", FULL_STORAGE_REACH);
-const CAP = 32 * 1024 * 1024;
 const TIMING = { ...fullStorageTiming };
 const STACKS = Error.stackTraceLimit;
 
@@ -70,22 +57,11 @@ const listed = (rows: Rows) =>
 const key = (rows: Rows) => JSON.stringify(listed(rows));
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
-/** One browser profile: its disk, and the process (locks, owners) that uses it. */
-class World {
-  readonly disk: QuotaDisk;
-  locks = new SimLocks();
-  registry = new FakeLockRegistry();
+/** One browser profile, opened the way the history's client does. */
+class World extends FullStorageWorld {
   opening = false;
+  /** The worker client of an open that failed: it stays, and works once there is room. */
+  refusedOpen: MinnowDatabaseClient | null = null;
 
   constructor(
     readonly store: "OPFS" | "IndexedDB",
@@ -93,54 +69,14 @@ class World {
     readonly client: "in-page database" | "worker client",
     seed: number,
   ) {
-    this.disk = new QuotaDisk({
-      seed,
-      // A refused IndexedDB transaction leaves nothing; a refused file write may leave a part.
-      ...(store === "IndexedDB"
-        ? { refusal: () => new StoreQuotaError("IndexedDB refused space (QuotaExceededError)") }
-        : { tear: seed % 3 !== 0 }),
-    });
-  }
-
-  backend(locks = this.locks): StorageBackend {
-    const disk = () => {
-      // A process that lost power reaches nothing any more.
-      if (locks !== this.locks) throw new Error("This process lost power");
-      return this.disk;
-    };
-    return this.store === "OPFS"
-      ? createOpfsBackend({
-          name: "db",
-          locks,
-          directory: {
-            getFileHandle: async (name) => ({
-              createSyncAccessHandle: async () => disk().open(name, true),
-            }),
-          },
-        })
-      : createIndexedDbBackend({ name: "db", locks, database: async () => simIndexedDb(disk()) });
+    super({ store, durability, seed, tear: seed % 3 !== 0 });
   }
 
   async open(): Promise<MinnowDatabaseClient> {
     this.opening = true;
     try {
-      const options = { memoryLimitBytes: CAP, durability: this.durability };
-      if (this.client === "in-page database")
-        return await MinnowDatabase.open({ backend: this.backend(), ...options });
-      const db = connectClient({
-        database: "db",
-        locks: this.registry.context(),
-        openBroker: null,
-        startOwner: this.#host(options),
-        announcements: false,
-        lifecycleTarget: null,
-        context: () => ({
-          kind: "page",
-          visible: true,
-          platform: { mobile: false },
-          superseded: false,
-        }),
-      });
+      if (this.client === "in-page database") return await this.page();
+      const { db } = this.tab({ openBroker: null });
       try {
         await db.ready();
       } catch (error) {
@@ -151,54 +87,6 @@ class World {
     } finally {
       this.opening = false;
     }
-  }
-  /** The worker client of an open that failed: it stays, and works once there is room. */
-  refusedOpen: MinnowDatabaseClient | null = null;
-
-  #host(options: { memoryLimitBytes: number; durability: "strict" | "relaxed" }): StartOwner {
-    const { registry, locks } = this;
-    return (init) => {
-      const ready = deferred<string>();
-      const stopped = deferred<"closing">();
-      ready.promise.catch(() => undefined);
-      stopped.promise.catch(() => undefined);
-      const host = startNativeOwnerHost(
-        { ...init, t: "minnow:host" },
-        () => this.backend(locks),
-        options,
-        {
-          locks: registry.context(),
-          post: (status: OwnerHostStatus) => {
-            if (status.t === "minnow:ready") ready.resolve(status.ownerId);
-            else if (status.t === "minnow:stopped") stopped.resolve("closing");
-            else if (status.t === "minnow:failed")
-              ready.reject(fromWireError(status.error, ownerErrorRegistry));
-          },
-        },
-      );
-      host.catch((error: unknown) => {
-        ready.reject(error);
-        stopped.resolve("closing"); // As the worker's handle does for a start that failed.
-      });
-      return {
-        ready: ready.promise,
-        stopped: stopped.promise,
-        lifecycle: () => undefined,
-        stepDown: (reason: "closing") =>
-          host.then(
-            (owner) => owner.stop(reason, true),
-            () => undefined,
-          ),
-        terminate: () => void host.then((owner) => owner.stop("closing", false)).catch(() => 0),
-      };
-    };
-  }
-
-  /** Power is lost: every process of the profile is gone. */
-  powerLoss(): void {
-    this.disk.powerLoss();
-    this.locks = new SimLocks();
-    this.registry = new FakeLockRegistry();
   }
 }
 
@@ -274,13 +162,6 @@ for (const seed of SEEDS) {
         .poll(
           () => {
             const seen = live?.getSnapshot();
-            // The small memory cap can refuse a live query while a write runs, full disk or not
-            // (53200, "retry"): subscribe again, as an application would.
-            if (seen?.status === "error" && seen.error instanceof MemoryAdmissionError) {
-              void live?.close();
-              watch();
-              return "refused memory";
-            }
             return seen?.status === "error" ? String(seen.error) : seen?.rows;
           },
           { timeout: 5_000 },
@@ -620,11 +501,7 @@ for (const seed of SEEDS) {
               },
             );
             if (lost) expect(shape.durability).toBe("relaxed");
-            // A worker client's close does not wait for what its owner could still store.
-            await open(
-              lost ||
-                (wasFull && shape.durability === "relaxed" && shape.client === "worker client"),
-            );
+            await open(lost);
           },
         ],
         [
