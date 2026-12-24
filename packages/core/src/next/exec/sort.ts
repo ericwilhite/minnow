@@ -263,6 +263,9 @@ interface Cursor {
   pos: number;
 }
 
+/** Per sort key, the rank of each stored row's value (-1 NULL); null for byte-comparable keys. */
+type RankedKeys = Array<Int32Array | null>;
+
 /** A small open-addressing set of byte strings (ICU ranks), charged; ids in insertion order. */
 export class ByteSet {
   #slots = new Int32Array(64).fill(-1);
@@ -1681,6 +1684,7 @@ class Sorter {
         y.offsets[j + 1] ?? 0,
       );
     }
+    if (this.#ranks !== null) return this.#compareRanks(this.#ranks, this.spec.keys.length, a, b);
     if (this.#stepCompare)
       return this.#semanticStep().compare(
         this,
@@ -1834,6 +1838,8 @@ class Sorter {
     const store = this.store;
     const shift = store.chunkShift;
     const mask = store.chunkMask;
+    if (this.#ranks !== null)
+      return this.#compareRanks(this.#ranks, this.spec.partition, a, b) === 0;
     if (this.mode !== "keys")
       return (
         compareRows(
@@ -2314,9 +2320,11 @@ class Sorter {
     // Inside the reserve (ids and the merge buffer are 8 of its bytes per row).
     const temp = new Int32Array(n);
     if (this.mode === "ranks") {
-      const order = yield* this.#rankOrder(slice);
-      if (order !== null) {
-        yield* mergeSortJob(ids, temp, order, slice);
+      const ranks = yield* this.#rankKeys(slice);
+      if (ranks !== null) {
+        this.#ranks = ranks;
+        const keys = this.spec.keys.length;
+        yield* mergeSortJob(ids, temp, (a, b) => this.#compareRanks(ranks, keys, a, b), slice);
         return ids;
       }
       this.#toCompare();
@@ -2335,15 +2343,16 @@ class Sorter {
   }
 
   /**
-   * Ranks mode (C8): a comparator over query-wide ranks of the collated keys, or null when the
-   * ranks or their decoded strings do not fit (compare mode then). Sliced like the sort.
+   * Ranks mode (C8): per key, the rank of each row's collated value (null for a key that is
+   * byte-comparable), or null when the ranks or their decoded strings do not fit (compare mode
+   * then). Sliced like the sort.
    */
-  *#rankOrder(slice: Slice): SlicedJob<((a: number, b: number) => number) | null> {
+  *#rankKeys(slice: Slice): SlicedJob<RankedKeys | null> {
     // Internal semantic consumers may cache ranks only from ordinary credit too.
     if (this.context.semanticStep && this.context.grant.loaned > 0) return null;
     const store = this.store;
     const n = store.rows;
-    const ranks: Array<Int32Array | null> = [];
+    const ranks: RankedKeys = [];
     for (let k = 0; k < this.spec.keys.length; k++) {
       const set = this.#sets[k];
       const key = this.spec.keys[k];
@@ -2410,37 +2419,45 @@ class Sorter {
         this.charge.free(charged);
       }
     }
-    const keys = this.spec.keys;
-    const types = this.spec.types;
-    return (a, b) => {
-      for (let k = 0; k < keys.length; k++) {
-        const key = keys[k];
-        if (key === undefined) continue;
-        const rank = ranks[k];
-        if (rank !== null && rank !== undefined) {
-          const x = rank[a] ?? -1;
-          const y = rank[b] ?? -1;
-          if (x < 0 || y < 0) {
-            if (x < 0 && y < 0) continue;
-            return x < 0 === (key.nulls === "first") ? -1 : 1;
-          }
-          if (x !== y) return (key.direction === "desc" ? y - x : x - y) < 0 ? -1 : 1;
-          continue;
-        }
-        // Ranks mode's other keys are byte-comparable (no operands).
-        const order = compareRows(
-          types,
-          [key],
-          chunkColumns(store, a >>> store.chunkShift),
-          a & store.chunkMask,
-          chunkColumns(store, b >>> store.chunkShift),
-          b & store.chunkMask,
-        );
-        if (order !== 0) return order;
-      }
-      return 0;
-    };
+    return ranks;
   }
+
+  /** Order of store rows a, b by the first `count` keys, over the ranks of the last sort. */
+  #compareRanks(ranks: RankedKeys, count: number, a: number, b: number): number {
+    const store = this.store;
+    for (let k = 0; k < count; k++) {
+      const key = this.spec.keys[k];
+      if (key === undefined) continue;
+      const rank = ranks[k];
+      if (rank !== null && rank !== undefined) {
+        const x = rank[a] ?? -1;
+        const y = rank[b] ?? -1;
+        if (x < 0 || y < 0) {
+          if (x < 0 && y < 0) continue;
+          return x < 0 === (key.nulls === "first") ? -1 : 1;
+        }
+        if (x !== y) return (key.direction === "desc" ? y - x : x - y) < 0 ? -1 : 1;
+        continue;
+      }
+      // Ranks mode's other keys are byte-comparable (no operands).
+      const order = compareRows(
+        this.spec.types,
+        [key],
+        chunkColumns(store, a >>> store.chunkShift),
+        a & store.chunkMask,
+        chunkColumns(store, b >>> store.chunkShift),
+        b & store.chunkMask,
+      );
+      if (order !== 0) return order;
+    }
+    return 0;
+  }
+
+  /**
+   * The ranks of the stored rows after a sort in ranks mode: ties and partitions are read off
+   * them, since that mode decodes no operands. Charged in `#rankBytes`, dropped with it.
+   */
+  #ranks: RankedKeys | null = null;
   #rankBytes = 0;
 
   // --- runs ------------------------------------------------------------------------------
@@ -2661,6 +2678,7 @@ class Sorter {
     // The scratch goes back with the rows: the next run reserves its own.
     if (this.#reserved > 0) this.charge.free(this.#reserved);
     this.#reserved = 0;
+    this.#ranks = null;
     if (this.#rankBytes > 0) {
       this.charge.free(this.#rankBytes);
       this.#rankBytes = 0;
@@ -3341,6 +3359,7 @@ class Sorter {
     this.#operandLoan = null;
     this.#reserved = 0;
     this.#rankBytes = 0;
+    this.#ranks = null;
     this.pages.close();
     this.#mergeStep?.();
     this.#mergeStep = null;
