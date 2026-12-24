@@ -39,6 +39,13 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     ["SELECT * FROM (VALUES (1),(2) LIMIT $1) x", [1]],
     ["WITH c AS (VALUES (1),(2) LIMIT $1) SELECT * FROM c", [1]],
   ],
+  "an outer column in the select list of EXISTS": [
+    "DELETE FROM q WHERE EXISTS (SELECT q.k FROM (SELECT min(id) AS m FROM e) c) RETURNING id",
+    "DELETE FROM q WHERE NOT EXISTS (SELECT v.id, q.k FROM v) RETURNING id",
+    "SELECT p.id FROM p JOIN e ON EXISTS (SELECT e.v FROM (SELECT min(id) AS m FROM q) c)",
+    "UPDATE q SET k = k WHERE EXISTS (SELECT q.k FROM (SELECT id FROM e) z) RETURNING id",
+    "UPDATE q SET k = k WHERE EXISTS (SELECT q.k FROM v) RETURNING id",
+  ],
   "one subquery named twice": [
     "SELECT DISTINCT ON (m) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, p.id FROM p ORDER BY m, 2",
     "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) + 1 AS m, p.id FROM p ORDER BY 1, 2",

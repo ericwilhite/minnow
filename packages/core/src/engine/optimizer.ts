@@ -4446,6 +4446,13 @@ function decorrelatePredicate(
     const inner = existence.rows;
     active.add(inner);
     try {
+      // Only the select list read the outer row, and an EXISTS does not use it.
+      if (!blockReferencesOutside(inner))
+        return {
+          left: { ...node, block: inner, negated },
+          operator: "IS TRUE",
+          right: { kind: "literal", value: true },
+        };
       const answered = decorrelateAggregateExists(block, inner, negated, scope, nextAlias);
       if (answered !== undefined)
         return {
