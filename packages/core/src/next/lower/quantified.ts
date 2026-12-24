@@ -240,6 +240,10 @@ export function arrayTest(
   };
 }
 
+/** Whether some row is left of any rows: a constant LIMIT above zero, or none, and no OFFSET. */
+const keepsOne = ({ limit, offset }: Extract<Rel, { op: "limit" | "sort" }>): boolean =>
+  offset === null && (limit === null || (limit.kind === "const" && limit.value >= 1));
+
 /**
  * The rows of `block`, an EXISTS subquery, without what cannot change whether there is one:
  * PostgreSQL computes neither its select list nor its ORDER BY, DISTINCT or GROUP BY, which may
@@ -256,13 +260,13 @@ export function rowsForExists(rows: Rel, block: CompiledQuery, builder: PlanBuil
   let read: Rel = rows;
   for (;;) {
     if (read.op === "limit") {
-      const { limit, offset } = read;
-      if (!limits || offset !== null || limit?.kind !== "const" || limit.value < 1) break;
+      if (!limits || !keepsOne(read)) break;
     } else if (read.op === "aggregate") {
       const { aggregates, groupBy, groupingSets } = read;
       if (!groups || aggregates.length > 0 || groupBy.length === 0 || groupingSets !== null) break;
     } else if (read.op === "sort") {
-      if (!sorts) break;
+      // A sort that keeps the first rows holds the LIMIT itself.
+      if (!sorts || !keepsOne(read)) break;
     } else if (read.op !== "project") break;
     read = read.input;
   }
