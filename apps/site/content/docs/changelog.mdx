@@ -367,6 +367,9 @@ for the semver and stored-format compatibility policy.
   failed with "Invalid quoted identifier", and `SET DEFAULT ''';'` or a default in dollar quotes could be
   cut off or refused. Text in quotes can now hold quotes, semicolons, comment marks, and dollar signs in
   every definition. A statement that ends with a comment after its semicolon now works.
+- **`column.array()` on a table made in SQL (`@minnowdb/core`).** `migrate()` refused
+  `column.array("integer")` for an existing `INTEGER[]` column with "Column domains cannot change". The
+  case of the type's name, and which of its names you use (`int`, `int4`), no longer matter.
 - **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
   defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
