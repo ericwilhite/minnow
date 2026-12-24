@@ -19,7 +19,12 @@ export class StepLoans {
     signal?.throwIfAborted();
     if (this.#closed) throw new GrantClosedError(this.label);
     if (this.#active)
-      throw new RangeError(`${this.label} must repay its step loan before borrowing`);
+      throw new MemoryAdmissionError(
+        this.label,
+        bytes,
+        0,
+        "must repay its step loan before borrowing",
+      );
     if (bytes > this.capacity) throw new MemoryAdmissionError(this.label, bytes, this.capacity);
     this.#active = true;
     let repaid = false;

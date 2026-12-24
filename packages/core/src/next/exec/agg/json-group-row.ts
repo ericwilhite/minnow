@@ -1,4 +1,5 @@
 /** A representative group key never retains a progress loan between input rows. */
+import { noRoom } from "../errors.js";
 import type { Grant } from "../../memory/governor.js";
 import type { SpillService } from "../../spill/contract.js";
 import type { PhysicalType } from "../../types.js";
@@ -54,7 +55,7 @@ export class JsonGroupRow {
     if (this.#resident.appendNeed(columns, row) <= RESIDENT_BYTES) {
       // The fixed aggregate workspace funds this bounded state, never a loan.
       if (this.#resident.append(columns, null, row, 1) !== 1)
-        throw new Error("JSON resident group key was not admitted");
+        throw noRoom("aggregate", RESIDENT_BYTES, "a group's key");
       return;
     }
     const file = new JsonRecords(this.io, this.spill, this.types);
@@ -77,8 +78,7 @@ export class JsonGroupRow {
     await this.pool.need(bytes + extraBytes + IO_BYTES, this.grant, this.signal);
     const release = this.pool.pinStep();
     try {
-      if (!this.pool.allocate(bytes))
-        throw new Error("JSON group key restoration was not admitted");
+      if (!this.pool.allocate(bytes)) throw noRoom("aggregate", bytes, "a group's key");
       try {
         await file.read(this.io, bytes, async (columns) => visit(columns));
       } finally {

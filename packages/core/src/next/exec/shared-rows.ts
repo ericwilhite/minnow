@@ -234,6 +234,7 @@ async function computeRows(
     preparation,
   );
   runtime.inheritInitPlans(parent, referencedSlots);
+  runtime.runsWithin(parent, () => [grant]);
   runtime.atomicResult(result, 0);
   runtime.resultGrant(result);
   runtime.resultAllocator(deferredResultAllocator(result, parent.signal));

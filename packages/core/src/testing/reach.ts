@@ -128,6 +128,30 @@ export const SPILL_POOL_REACH = [
   "loan",
   "loan beside granted room",
   "granted room in use past its step",
+  "another holder took bytes during a loan",
+  "row's loan held while buffers were freed",
+  "row's loan held beside a buffer of the grant's",
+  "row asked again for more",
+  "row refused for asking the same again",
+  "a partition's rows on the grant",
+  "a partition's rows on the pool",
+  "a partition's rows refused beside a step",
+] as const;
+
+/** next/exec/agg/growth.test.ts: the batches whose growth bound was checked. */
+export const AGG_GROWTH_REACH = [
+  "flat text",
+  "flat uuid",
+  "flat wide NUMERIC",
+  "dictionary text",
+  "dictionary uuid",
+  "dictionary wide NUMERIC",
+  "constant text",
+  "constant uuid",
+  "constant wide NUMERIC",
+  "selected rows",
+  "tight growth",
+  "one group copied many values",
 ] as const;
 
 /** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
@@ -2168,6 +2192,58 @@ export const COLUMN_STORE_REACH = [
   "very wide rows take the smallest chunk",
   "chunk dropped behind the reader",
   "reset with several chunks",
+] as const;
+
+/** next/exec/column-store-need.test.ts: rows a store took with exactly the bytes it asked for. */
+export const COLUMN_STORE_NEED_REACH = [
+  "row from vectors with exactly its need",
+  "row from another store with exactly its need",
+  "new chunk",
+  "wide decimal row",
+  "existing rows became wide",
+  "two columns changed representation in one row",
+  "NULL row in a wide column",
+  "many rows refused partway",
+  "rows refused beside a wide column",
+  "wide values given back",
+  "two columns widened within their step",
+] as const;
+
+/** next/exec/large-row-steps.test.ts: operators whose rows are large beside their room. */
+export const LARGE_ROW_STEP_REACH = [
+  "join",
+  "join of several spilled partitions",
+  "join padded its unmatched rows",
+  "join with wide decimals",
+  "top rows of a window",
+  "window value of another row",
+  "window default of another column",
+  "sort",
+  "a step borrowed the progress lane",
+  "growth refused",
+] as const;
+
+/** next/testing/memory-pressure-pglite.test.ts: what ran short of memory. */
+export const MEMORY_PRESSURE_SQL_REACH = [
+  "concurrent joins spilled",
+  "a join waited for admission",
+  "wide join in memory",
+  "wide join spilled",
+  "12 or more 128-bit columns spilled",
+  "128-bit columns beside other types spilled",
+  "UPDATE ... FROM spilled its sources as the build side",
+  "UPDATE ... FROM spilled its sources as the probe side",
+  "DISTINCT without GROUP BY spilled",
+  "row_number spilled",
+  "rank spilled",
+  "WITH TIES spilled",
+] as const;
+
+/** next/testing/open-memory.test.ts: opening a database at caps around the smallest that opens it. */
+export const OPEN_MEMORY_REACH = [
+  "opened",
+  "refused below the owner's minimum",
+  "refused for the opening's metadata",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */
@@ -5933,6 +6009,7 @@ export const WINDOW_PACKING_REACH = [
   "a blocked consumer",
   "a lazy default",
   "a column default",
+  "a large partition short of memory after small ones",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -7946,9 +8023,27 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "repeated keys spilled",
   "JSONB keys spilled",
   "array keys spilled",
+  "BIGINT keys spilled",
+  "TIMESTAMPTZ keys spilled",
   "recent rows",
   "stored rows",
   "refused below its minimum",
+] as const;
+
+/** The same answers when memory is refused at any request, over a few very wide rows. */
+export const SPILL_REFUSAL_REACH = [
+  "GROUP BY",
+  "ORDER BY",
+  "join",
+  "semi join",
+  "mark join",
+  "set operation",
+  "window over small and large partitions",
+  "window of wide values",
+  "window over wide keys",
+  "not refused",
+  "completed",
+  "ended with 53200",
 ] as const;
 
 /** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */
@@ -17506,6 +17601,72 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "refused beside a flush that waits for it",
 ] as const;
 
+/** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
+export const JOIN_SPILL_PRESSURE_REACH = [
+  "more than one spill level",
+  "chunked single-key partitions",
+  "NULL keys spilled",
+  "build side swapped",
+  "zero-growth spill",
+  "cancelled spill",
+  "wide right unmatched blocked growth",
+  "wide full output blocked growth",
+  "wide left output blocked growth",
+  "pool empty before close",
+] as const;
+
+/** next/exec/agg/byte-growth.test.ts: dictionary and constant values in variable-width aggregates. */
+export const AGG_DICTIONARY_CONST_REACH = [
+  "dictionary min/max",
+  "constant min/max",
+  "dictionary single_value",
+  "constant single_value",
+  "tight compacting growth",
+  "batch split on tight state",
+  "spilled dictionary groups",
+  "zero balances",
+] as const;
+
+/** next/exec/join-replay-passes.test.ts: the spilled joins whose replays were counted. */
+export const JOIN_REPLAY_PASS_REACH = [
+  "inner spilled",
+  "left spilled",
+  "right spilled",
+  "full spilled",
+  "semi spilled",
+  "anti spilled",
+  "mark spilled",
+  "more chunks than partitions",
+  "a replay found its step's room",
+  "a replay borrowed for its step",
+  "a partition split again",
+  "text on the probe side only",
+  "rows of one key in chunks",
+] as const;
+
+/** next/exec/join-source-order.test.ts: the joins whose match order was checked. */
+export const JOIN_SOURCE_ORDER_REACH = [
+  "wide rows of the build side spilled",
+  "wide rows of the probe side spilled",
+  "a partition split again",
+  "pages of the build side with wide rows went on whole",
+  "pages of the probe side with wide rows went on whole",
+  "joined in chunks",
+] as const;
+
+/** next/exec/join.test.ts: joins of 2-16 columns a side (with 128-bit NUMERIC) under refused growth. */
+export const JOIN_WIDE_PRESSURE_REACH = [
+  "swapped partition",
+  "chunked fallback",
+  "pair-batch path",
+  "decimal 128-bit upgraded",
+  "16+ columns spilled",
+  "INNER JOIN",
+  "LEFT JOIN",
+  "RIGHT JOIN",
+  "FULL JOIN",
+] as const;
+
 /** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
 export const KEYLESS_UNIQUE_REACH = [
   "nullable",
@@ -17570,4 +17731,21 @@ export const FULL_STORAGE_REACH = [
   "power loss during a write",
   "recovered without reopen",
   "failed open recovered",
+] as const;
+
+/** Ties and per-group cuts of text ordered by an ICU collation (`icu-ties-pglite`). */
+export const ICU_TIES_REACH = [
+  "WITH TIES",
+  "WITH TIES kept rows past the limit",
+  "WITH TIES after OFFSET",
+  "rank per group",
+  "dense_rank per group",
+  "row_number per group",
+  "partitioned by collated text",
+  "a second collated key",
+  "a key of another type first",
+  "NULL among the ties",
+  "ICU-equal texts of different bytes",
+  "in memory",
+  "spilled",
 ] as const;

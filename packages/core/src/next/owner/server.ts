@@ -695,7 +695,12 @@ class Connection {
   async #snapshotRequest(request: Extract<Request, { t: "admin" }>): Promise<void> {
     if (!isSnapshotOp(request.op)) throw new ProtocolError("Not a snapshot command");
     if (this.#running.has(request.seq)) return;
-    if (request.retry || request.generation !== this.generation) {
+    // An open belongs to no earlier connection: its transfer starts here, and one a first send
+    // may have started ended with that connection. So a resent open runs as a new one. That is an
+    // ordinary case: a finished import resets every connection just after its answer, and the
+    // caller's next transfer may be sent between the two.
+    const opens = request.op === "snapshotImportOpen" || request.op === "snapshotExportOpen";
+    if (!opens && (request.retry || request.generation !== this.generation)) {
       this.#voidedSeqs.delete(request.seq);
       this.post({
         t: "error",
