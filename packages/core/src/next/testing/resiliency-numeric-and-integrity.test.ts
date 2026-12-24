@@ -12,6 +12,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import {
@@ -578,6 +579,31 @@ describe("logical index integrity verification and online reindex() self-healing
     }
   }, 60_000);
 
+  it("classifies a checkIntegrity() whose storage audit is refused memory as out of memory", async () => {
+    const owner = await publicOwner({ capBytes: 64 << 20 });
+    const client = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await client.execute("CREATE TABLE oom_a (id INT PRIMARY KEY)");
+      await client.execute("INSERT INTO oom_a VALUES (1), (2), (3)");
+      const gov = owner.core.harness.governor;
+      const query = await gov.admit({ label: "test query", minimumBytes: 0, spillable: true });
+      for (let step = gov.capBytes; step >= 1; step = Math.floor(step / 2))
+        while (query.tryGrow(step));
+      const signal = AbortSignal.timeout(10_000);
+      const error = await owner.core.harness.path
+        .checkIntegrity({ signal })
+        .catch((reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "ParseBudgetError", sqlState: "53200" });
+      expect(classifyError(error)).toMatchObject({ kind: "transient", retryable: true });
+      query.close();
+      expect((await client.checkIntegrity()).ok).toBe(true);
+    } finally {
+      await client.close();
+      await owner.close();
+      expect(owner.core.harness.governor.usedBytes).toBe(0);
+    }
+  });
+
   it("rethrows MemoryAdmissionError during checkIntegrity() instead of reporting indexes as corrupt", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const client = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
@@ -587,12 +613,12 @@ describe("logical index integrity verification and online reindex() self-healing
       await client.execute("INSERT INTO oom_t VALUES (1, 10), (2, 20)");
 
       const gov = owner.core.harness.governor;
-      const origAdmit = gov.admit.bind(gov);
-      const spy = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
+      const origAdmitGroup = gov.admitGroup.bind(gov);
+      const spy = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
         if (req.label === "checkIntegrity index scan") {
-          throw new MemoryAdmissionError(req.label, req.minimumBytes, 0);
+          throw new MemoryAdmissionError(req.label, req.grants[0]?.minimumBytes ?? 0, 0);
         }
-        return origAdmit(req);
+        return origAdmitGroup(req);
       });
       try {
         await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(
@@ -621,13 +647,13 @@ describe("logical index integrity verification and online reindex() self-healing
       await client.execute("INSERT INTO kb_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
 
       const gov = owner.core.harness.governor;
-      const origAdmit = gov.admit.bind(gov);
+      const origAdmitGroup = gov.admitGroup.bind(gov);
 
-      // Case 1: first 4096-byte allocation on checkGrant fails once -> makeRoom retries cleanly -> ok: true, 0 leak.
+      // Case 1: first 4096-byte allocation on the rows' grant fails once -> makeRoom retries cleanly -> ok: true, 0 leak.
       let refusedOnce = false;
-      const spyRetry = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
-        const grant = await origAdmit(req);
-        if (req.label === "checkIntegrity") {
+      const spyRetry = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
+        const grants = await origAdmitGroup(req);
+        for (const grant of grants.filter(({ label }) => label === "checkIntegrity rows")) {
           const origAllocate = grant.allocate.bind(grant);
           vi.spyOn(grant, "allocate").mockImplementation((bytes) => {
             if (!refusedOnce && bytes === 4096) {
@@ -637,7 +663,7 @@ describe("logical index integrity verification and online reindex() self-healing
             return origAllocate(bytes);
           });
         }
-        return grant;
+        return grants;
       });
       try {
         const report = await owner.core.harness.path.checkIntegrity();
@@ -651,16 +677,16 @@ describe("logical index integrity verification and online reindex() self-healing
 
       // Case 2: KeyBatch 4096-byte allocation stays refused and makeRoom returns false ->
       // rethrows ReadDeniedError (not corrupt) and closes cursorGrant so usedBytes returns to 0.
-      const spyExhausted = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
-        const grant = await origAdmit(req);
-        if (req.label === "checkIntegrity") {
+      const spyExhausted = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
+        const grants = await origAdmitGroup(req);
+        for (const grant of grants.filter(({ label }) => label === "checkIntegrity rows")) {
           const origAllocate = grant.allocate.bind(grant);
           vi.spyOn(grant, "allocate").mockImplementation((bytes) =>
             bytes === 4096 ? false : origAllocate(bytes),
           );
           vi.spyOn(grant, "makeRoom").mockResolvedValue(false);
         }
-        return grant;
+        return grants;
       });
       try {
         await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(ReadDeniedError);

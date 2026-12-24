@@ -14,16 +14,16 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createReach, INDEX_CHECK_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import type { IntegrityReport } from "../access/write-path.js";
+import { WritePathClosedError, type IntegrityReport } from "../access/write-path.js";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
 import type { Grant } from "../memory/governor.js";
 import { StoreQuotaError } from "../storage-errors.js";
+import type { StoreSession } from "../storage/contract.js";
 import type { BlobRef } from "../storage/extents.js";
 import { taskClock } from "../task.js";
 import { need } from "./bytes.js";
 import { WritePathImpl } from "./engine.js";
-import { SORT_FAN_IN } from "./index-check.js";
-import { isBudgetRefusal } from "./memory-read.js";
+import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN } from "./index-check.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import {
   autocommit,
@@ -39,6 +39,7 @@ import {
   texts,
   watchGrants,
 } from "./test-support.js";
+import { SnapshotImpl } from "./view.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -46,6 +47,7 @@ afterEach(() => {
 
 const encoder = new TextEncoder();
 const SORT = "checkIntegrity sort",
+  SCAN = "checkIntegrity index scan",
   PIECE = "index build piece",
   MERGE = "index build merge";
 
@@ -55,6 +57,7 @@ interface Shape {
   readonly group: number;
   /** Distinct keys, about; every row its own when null. */
   readonly keys: number | null;
+  /** Some rows have a null key, in either column of a composite one. */
   readonly nulls: boolean;
   readonly composite: boolean;
   readonly unique: boolean;
@@ -66,6 +69,8 @@ interface Shape {
   readonly kept: number;
   readonly flushed: boolean;
   readonly seed: number;
+  /** Bytes each key is longer. */
+  readonly pad?: number;
 }
 
 const SHAPE: Shape = {
@@ -88,7 +93,7 @@ const minus = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
   [...a].filter((entry) => !b.has(entry)).length;
 
 /** The index key of a row, by the encoder's one-tuple form. */
-const keyBytes = (k: string | null, n?: number) =>
+const keyBytes = (k: string | null, n?: number | null) =>
   encodeEqualityKey([
     { type: TEXT, value: k === null ? null : encoder.encode(k) },
     ...(n === undefined ? [] : [{ type: INT, value: n }]),
@@ -103,7 +108,10 @@ async function setUp(shape: Shape) {
   });
   /** What every check so far was granted. */
   const grants: Grant[] = [];
+  /** The extent space's memory, which a storage audit works with. */
+  let spaceGrant: Grant | null = null;
   watchGrants(harness.governor, (grant) => {
+    if (grant.label === "startup") spaceGrant = grant;
     if (grant.label.startsWith("checkIntegrity")) grants.push(grant);
   });
   const path = await harness.open();
@@ -137,14 +145,13 @@ async function setUp(shape: Shape) {
     if (shape.nulls && random() < 0.1) return null;
     if (shape.serial) return `k${String(id).padStart(8, "0")}`;
     if (shape.keys !== null) return `k${String(Math.floor(random() * shape.keys))}`;
-    return `${String(Math.floor(random() * 1e9))}-${String(id)}`;
+    return `${String(Math.floor(random() * 1e9))}-${String(id)}`.padEnd(shape.pad ?? 0, "x");
   };
   const insert = (from: number, to: number) => {
     const ids = Array.from({ length: to - from }, (_, k) => from + k);
+    const second = ids.map((id) => (shape.nulls && id % 11 === 0 ? null : id % 7));
     return autocommit(path, (s) =>
-      s
-        .table(t)
-        .insert(batch(ints(ids), texts(ids.map(keyOf)), ints(ids.map((id) => id % 7))), null),
+      s.table(t).insert(batch(ints(ids), texts(ids.map(keyOf)), ints(second)), null),
     );
   };
   for (let from = 0; from < shape.rows; from += 500)
@@ -160,9 +167,10 @@ async function setUp(shape: Shape) {
         locator,
         rowId: table.rowId(locator),
         nulls: values[1] === null || (shape.composite && values[2] === null),
+        laterNull: shape.composite && values[1] !== null && values[2] === null,
         key: keyBytes(
           values[1] as string | null,
-          shape.composite ? (values[2] as number) : undefined,
+          shape.composite ? (values[2] as number | null) : undefined,
         ),
       }));
     } finally {
@@ -224,6 +232,7 @@ async function setUp(shape: Shape) {
   };
   return {
     grants,
+    spaceGrant: need<Grant>(spaceGrant),
     shape,
     harness,
     path,
@@ -240,23 +249,71 @@ async function setUp(shape: Shape) {
 }
 type Store = Awaited<ReturnType<typeof setUp>>;
 
-/** Refuses the check's sort all memory, from its first use of what it was granted. */
-function refuseSort({ harness }: Store) {
+const isSort = (grant: Grant) => grant.label === SORT;
+
+/** Hands each grant of the check that `which` picks to `change` before the check has it. */
+function changeGrants(
+  { harness }: Store,
+  which: (grant: Grant) => boolean,
+  change: (grant: Grant) => void,
+) {
   const { governor } = harness;
-  const admit = governor.admit.bind(governor);
-  return vi
-    .spyOn(governor, "admit")
-    .mockImplementation(async (options) => withoutSort(await admit(options)));
+  const before = {
+    admit: governor.admit.bind(governor),
+    admitGroup: governor.admitGroup.bind(governor),
+  };
+  const changes = {
+    count: 0,
+    mockRestore: () => {
+      Object.assign(governor, before);
+    },
+  };
+  watchGrants(governor, (grant) => {
+    if (!which(grant)) return;
+    changes.count++;
+    change(grant);
+  });
+  return changes;
 }
-function withoutSort(grant: Grant): Grant {
-  if (grant.label === SORT) grant.allocate = () => false;
-  return grant;
+/** Refuses the check's sort all memory, from its first use of what it was granted. */
+const refuseSort = (store: Store) =>
+  changeGrants(store, isSort, (grant) => {
+    grant.allocate = () => false;
+  });
+
+/** Timers of a check that waits for memory end after `ms`, and are counted. */
+function shortenWaits(ms = 1) {
+  const { setTimeout: real } = globalThis;
+  const waits = { count: 0 };
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, wanted?: number) => {
+    if (wanted === ROOM_RETRY_MS) waits.count++;
+    return real(work, Math.min(wanted ?? 0, ms));
+  }) as typeof setTimeout);
+  return { real, waits };
+}
+/** Takes all that is free, for `grant`. */
+function takeAll(grant: Grant, bytes: number): void {
+  for (let step = bytes; step >= 1; step = Math.floor(step / 2)) while (grant.tryGrow(step));
+}
+/** Calls `then` at the `at`th step of the scans of indexes from here on. */
+function atScanStep(at: number, then: () => void) {
+  const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+  let calls = 0;
+  return vi.spyOn(StreamingRangeCursor.prototype, "nextWithKeys").mockImplementation(function (
+    this: StreamingRangeCursor,
+    out,
+    keys,
+  ) {
+    if (++calls === at) then();
+    return nextWithKeys.call(this, out, keys);
+  });
 }
 
 /** Runs the check, counting what it asks the extent space for and which runs it writes. */
 async function watched(store: Store, sortRefused = false) {
   const { harness, path } = store;
   const { governor, space } = harness;
+  const refused = sortRefused ? refuseSort(store) : null;
   const asked = new Map<string, number>();
   let counting = false;
   /** Where the sort's own runs are. */
@@ -270,13 +327,12 @@ async function watched(store: Store, sortRefused = false) {
   const read = space.read.bind(space),
     peek = space.peek.bind(space),
     beginWrite = space.beginWrite.bind(space),
-    admit = governor.admit.bind(governor);
+    admitGroup = governor.admitGroup.bind(governor);
   const spies = [
     // From here on it reads tables and indexes; before, the space audits itself.
-    vi.spyOn(governor, "admit").mockImplementation(async (options) => {
+    vi.spyOn(governor, "admitGroup").mockImplementation((options) => {
       counting ||= options.label === "checkIntegrity";
-      const grant = await admit(options);
-      return sortRefused ? withoutSort(grant) : grant;
+      return admitGroup(options);
     }),
     vi.spyOn(space, "read").mockImplementation((refs, options) => {
       refs.forEach(count);
@@ -317,6 +373,7 @@ async function watched(store: Store, sortRefused = false) {
     };
   } finally {
     for (const spy of spies) spy.mockRestore();
+    refused?.mockRestore();
   }
 }
 
@@ -534,7 +591,7 @@ describe("an index check", () => {
           expectModel(store, await store.path.checkIntegrity());
           const refused = refuseSort(store);
           expectModel(store, await store.path.checkIntegrity());
-          expect(refused).toHaveBeenCalled();
+          expect(refused.count).toBeGreaterThan(0);
           refused.mockRestore();
           await store.harness.close();
         }
@@ -563,6 +620,9 @@ describe("an index check", () => {
         },
         "of no row": (at) => {
           at[1] = 70_000 * 65_536;
+        },
+        "past its segment's rows": (at) => {
+          at[1] = Math.floor((at[1] ?? 0) / 65_536) * 65_536 + 65_535;
         },
       };
       for (const [kind, change] of Object.entries(alter))
@@ -612,8 +672,7 @@ describe("an index check", () => {
     need(DAMAGE["an entry with a wrong key"]).do(store);
     need(DAMAGE["a missing entry"]).do(store);
     const { space, governor } = store.harness;
-    const beginWrite = space.beginWrite.bind(space),
-      admit = governor.admit.bind(governor);
+    const beginWrite = space.beginWrite.bind(space);
     /** The `at`th write of a check's sort finds the store full. */
     const noSpace = async (at: number) => {
       let writes = 0;
@@ -630,14 +689,10 @@ describe("an index check", () => {
     /** From its `at`th request on, a sort is refused memory. */
     const noMemory = async (at: number) => {
       let refused = 0;
-      const spy = vi.spyOn(governor, "admit").mockImplementation(async (options) => {
-        const grant = await admit(options);
-        if (options.label === SORT) {
-          let asked = 0;
-          const allocate = grant.allocate.bind(grant);
-          grant.allocate = (bytes) => (++asked < at ? allocate(bytes) : (refused++, false));
-        }
-        return grant;
+      const spy = changeGrants(store, isSort, (grant) => {
+        let asked = 0;
+        const allocate = grant.allocate.bind(grant);
+        grant.allocate = (bytes) => (++asked < at ? allocate(bytes) : (refused++, false));
       });
       expectModel(store, await store.path.checkIntegrity());
       expect(refused).toBeGreaterThan(0);
@@ -655,10 +710,7 @@ describe("an index check", () => {
     const store = await setUp({ ...SHAPE, ...SORTS["in merged pieces"] });
     need(DAMAGE["an entry with a wrong key"]).do(store);
     const { governor } = store.harness;
-    // The tries for the sort's memory, sooner after each other.
-    const { setTimeout: real } = globalThis;
-    vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, ms?: number) =>
-      real(work, Math.min(ms ?? 0, 1))) as typeof setTimeout);
+    const { real, waits } = shortenWaits();
     const other = await governor.admit({ label: "test query", minimumBytes: 0, spillable: true });
     let sorts = 0,
       blocked = 0,
@@ -703,7 +755,42 @@ describe("an index check", () => {
     expect(unsorted.length, reached).toBeGreaterThan(0);
     expect(refused).toBeGreaterThan(0);
     expect(blocked).toBe(0);
+    // A sort that has not begun is worth no wait: the check goes on without it at once.
+    expect(waits.count).toBe(0);
     other.close();
+    await store.harness.close();
+  }, 60_000);
+
+  it("begins no sort without room for the rows it reads beside it", async () => {
+    // Chunks of rows about as large as a chunk may be.
+    const store = await setUp({ ...SHAPE, group: 4_096, pad: 200, bound: 2 ** 16 });
+    const { governor } = store.harness;
+    const { waits } = shortenWaits();
+    let sorts = 0,
+      refused = 0;
+    changeGrants(store, isSort, (grant) => {
+      const tryGrow = grant.tryGrow.bind(grant);
+      grant.tryGrow = (bytes) => {
+        const grown = tryGrow(bytes);
+        if (grown) sorts++;
+        else refused++;
+        return grown;
+      };
+    });
+    for (let free = 5; free <= 12; free += 0.25) {
+      const kept = governor.capBytes - governor.reserveBytes - governor.usedBytes - free * 2 ** 20;
+      const reader = await governor.admit({
+        label: "test reader",
+        minimumBytes: kept,
+        spillable: false,
+      });
+      expectModel(store, await store.path.checkIntegrity());
+      expect(waits.count, `${String(free)} MiB free`).toBe(0);
+      reader.close();
+    }
+    expect(sorts).toBeGreaterThan(0);
+    expect(refused).toBeGreaterThan(0);
+    await expectNothingHeld(store);
     await store.harness.close();
   }, 60_000);
 
@@ -712,10 +799,7 @@ describe("an index check", () => {
     async (how) => {
       const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
       const { governor } = store.harness;
-      const { setTimeout: real } = globalThis;
-      vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, ms?: number) =>
-        real(work, Math.min(ms ?? 0, 1))) as typeof setTimeout);
-      const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+      const { real } = shortenWaits();
       if (how === "not sorted") refuseSort(store);
       const refused = new Set<string>();
       let reported = 0;
@@ -725,16 +809,9 @@ describe("an index check", () => {
           minimumBytes: 0,
           spillable: true,
         });
-        let calls = 0;
-        const spy = vi
-          .spyOn(StreamingRangeCursor.prototype, "nextWithKeys")
-          .mockImplementation(function (this: StreamingRangeCursor, out, keys) {
-            // At this step of an index's scan, the query takes all that is free.
-            if (++calls === at)
-              for (let bytes = governor.capBytes; bytes >= 1; bytes = Math.floor(bytes / 2))
-                while (query.tryGrow(bytes));
-            return nextWithKeys.call(this, out, keys);
-          });
+        const spy = atScanStep(at, () => {
+          takeAll(query, governor.capBytes);
+        });
         const check = store.path.checkIntegrity();
         // One that may wait, holding nothing, goes on once the query ends.
         const waited = new Promise((resolve) => real(resolve, 500));
@@ -744,7 +821,7 @@ describe("an index check", () => {
           expectModel(store, await check);
           reported++;
         } catch (error) {
-          if (!isBudgetRefusal(error)) throw error;
+          expect(error).toMatchObject({ sqlState: "53200" });
           refused.add((error as Error).name);
         }
         spy.mockRestore();
@@ -758,14 +835,690 @@ describe("an index check", () => {
     60_000,
   );
 
+  it.each(["sorted", "not sorted"])(
+    "never waits holding memory that growth queued before it needs: %s",
+    async (how) => {
+      const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+      const { governor } = store.harness;
+      const { real } = shortenWaits();
+      const admitGroup = governor.admitGroup.bind(governor);
+      const chain = governor.openHolderChain("test owner", "owner");
+      let reported = 0;
+      // Just after the scan's memory is granted (0), then at steps of the scan.
+      for (const at of [0, 1, 2, 4, 6, 8, 12])
+        for (const over of [0.5, 1, 2]) {
+          const asked: Array<Promise<Grant>> = [];
+          const { capBytes, reserveBytes } = governor;
+          const grow = () => {
+            if (asked.length > 0) return;
+            const free = () => capBytes - reserveBytes - governor.usedBytes;
+            const ask = async (label: string, minimumBytes: number, holder: object) => {
+              const grants = [{ label, minimumBytes, spillable: false }];
+              return need((await admitGroup({ label, grants, ...holder }))[0]);
+            };
+            asked.push(ask("test reader", free() - 4 * 2 ** 20, {}));
+            // More than is free, and less than is once the check gives back what it holds.
+            const growth = ask("test growth", (4 + over) * 2 ** 20, {
+              holdsCredit: chain,
+              nameless: true,
+            });
+            asked.push(growth);
+            // Once it has the memory it soon ends: the check may wait for that.
+            void growth.then((grant) => {
+              grant.close();
+            });
+          };
+          const granted = changeGrants(
+            store,
+            () => true,
+            (grant) => {
+              if (how === "not sorted" && isSort(grant)) grant.allocate = () => false;
+              if (at === 0 && grant.label === SCAN) grow();
+            },
+          );
+          const steps = at === 0 ? null : atScanStep(at, grow);
+          const check = store.path.checkIntegrity().then(
+            (report) => {
+              expectModel(store, report);
+              reported++;
+            },
+            (error: unknown) => {
+              expect(error).toMatchObject({ sqlState: "53200" });
+            },
+          );
+          const late = new Promise((resolve) => real(() => resolve("both wait for good"), 10_000));
+          const both = check.then(() => Promise.all(asked)).then(() => "both ended");
+          expect(await Promise.race([both, late]), `at ${String(at)}`).toBe("both ended");
+          granted.mockRestore();
+          steps?.mockRestore();
+          expect(asked, `at ${String(at)}`).toHaveLength(2);
+          for (const grant of await Promise.all(asked)) grant.close();
+          await expectNothingHeld(store);
+        }
+      expect(reported).toBeGreaterThan(0);
+      await store.harness.close();
+    },
+    60_000,
+  );
+
+  it("queues nothing while it sorts, and stops at once when cancelled as it waits", async () => {
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    const { governor } = store.harness;
+    const { real, waits } = shortenWaits();
+    let taken = 0;
+    for (let at = 1; at <= 12; at++) {
+      const query = await governor.admit({ label: "test query", minimumBytes: 0, spillable: true });
+      // It gives memory back when asked, but only after a while, and none this time.
+      query.onReclaimRequest(() => new Promise((resolve) => real(resolve, 5)));
+      const controller = new AbortController();
+      const reason = new Error("test: enough");
+      let queued = 0,
+        since = -1,
+        running = true;
+      const watch = () => {
+        queued = Math.max(queued, governor.queueLengths.reads, governor.queueLengths.admissions);
+        // Its first wait for memory: from there on it may make no more than the one under way.
+        if (since < 0 && waits.count > 0) {
+          since = waits.count;
+          controller.abort(reason);
+        }
+        if (running) setImmediate(watch);
+      };
+      waits.count = 0;
+      const spy = atScanStep(at, () => {
+        takeAll(query, governor.capBytes);
+        setImmediate(watch);
+      });
+      const end = await store.path.checkIntegrity({ signal: controller.signal }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      running = false;
+      if (since >= 0) {
+        taken++;
+        expect(end).toBe(reason);
+        expect(waits.count - since, `at ${String(at)}`).toBeLessThanOrEqual(1);
+        expect(queued, `at ${String(at)}`).toBe(0);
+      }
+      query.close();
+      spy.mockRestore();
+      await expectNothingHeld(store);
+    }
+    expect(taken).toBeGreaterThan(0);
+    await store.harness.close();
+  }, 60_000);
+
+  it("begins no other sort once one was refused under way", async () => {
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    let begun = 0;
+    const spy = changeGrants(store, isSort, (grant) => {
+      const tryGrow = grant.tryGrow.bind(grant);
+      grant.tryGrow = (bytes) => tryGrow(bytes) && ++begun > 0;
+      grant.allocate = () => false;
+    });
+    const report = await store.path.checkIntegrity();
+    expect(report.checkedIndexes).toBe(2);
+    expect(begun).toBe(1);
+    spy.mockRestore();
+    // Refused by a query that keeps the memory, it waits a little, and once for all indexes.
+    const { governor } = store.harness;
+    const { waits } = shortenWaits();
+    const query = await governor.admit({ label: "test query", minimumBytes: 0, spillable: true });
+    let most = 0;
+    for (let at = 1; at <= 12; at++) {
+      waits.count = 0;
+      const step = atScanStep(at, () => {
+        takeAll(query, governor.capBytes);
+      });
+      expectModel(store, await store.path.checkIntegrity());
+      most = Math.max(most, waits.count);
+      step.mockRestore();
+      query.release(query.held);
+    }
+    // About 0.1 s: the check can go on without the sort.
+    expect(most * ROOM_RETRY_MS).toBe(100);
+    query.close();
+    // The next check may sort again.
+    expect((await watched(store)).pieces).toBeGreaterThan(0);
+    await store.harness.close();
+  });
+
+  it("holds a bounded part of wide keys, and gives back what a segment took", async () => {
+    // 1 KB keys: a chunk of 4,096 rows, the most by their number, would hold over 4 MB of them.
+    const store = await setUp({ ...SHAPE, rows: 12_288, group: 4_096, pad: 1_000, bound: 2 ** 20 });
+    let peak = 0,
+      unused = -1,
+      grant: Grant | null = null;
+    changeGrants(
+      store,
+      (granted) => granted.label === "checkIntegrity rows",
+      (granted) => {
+        grant = granted;
+        const allocate = granted.allocate.bind(granted);
+        granted.allocate = (bytes) => {
+          const done = allocate(bytes);
+          peak = Math.max(peak, granted.allocated);
+          return done;
+        };
+      },
+    );
+    const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+    vi.spyOn(StreamingRangeCursor.prototype, "nextWithKeys").mockImplementation(function (
+      this: StreamingRangeCursor,
+      out,
+      keys,
+    ) {
+      // The last step of an index's scan comes after all rows are read.
+      const { held, allocated } = need<Grant>(grant);
+      unused = held - allocated;
+      return nextWithKeys.call(this, out, keys);
+    });
+    expectModel(store, await store.path.checkIntegrity());
+    expect(unused).toBe(0);
+    // The keys of a chunk, once in their pages and once as vectors, and the check's own buffers.
+    expect(peak).toBeLessThan(4 * 2 ** 20);
+    await store.harness.close();
+  });
+
+  it("keeps the root of one segment at a time, however many there are", async () => {
+    const store = await setUp({ ...SHAPE, group: 64 });
+    const hold = Reflect.get(SnapshotImpl.prototype, "hold"),
+      unhold = Reflect.get(SnapshotImpl.prototype, "unhold");
+    const held = new Set<object>();
+    let most = 0,
+      roots = 0;
+    vi.spyOn(SnapshotImpl.prototype, "hold").mockImplementation(function (
+      this: SnapshotImpl,
+      root,
+      key,
+    ) {
+      const kept = hold.call(this, root, key);
+      if (kept && key !== undefined) {
+        held.add(root);
+        roots++;
+        most = Math.max(most, held.size);
+      }
+      return kept;
+    });
+    vi.spyOn(SnapshotImpl.prototype, "unhold").mockImplementation(function (
+      this: SnapshotImpl,
+      root,
+      key,
+    ) {
+      held.delete(root);
+      unhold.call(this, root, key);
+    });
+    expectModel(store, await store.path.checkIntegrity());
+    expect(most).toBe(1);
+    // Each segment's, once for each of the two indexes.
+    expect(roots).toBeGreaterThan(100);
+    await store.harness.close();
+  });
+
+  it("leaves a store that is nearly full its room for other writes", async () => {
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    const { harness } = store;
+    const { backend } = harness;
+    const open = backend.open.bind(backend);
+    const headroom = 64 * 2 ** 20;
+    /** What the store says it has room for: when it is first asked, and later. */
+    let says: readonly [number | null, number | null] = [null, null];
+    let limit = Infinity,
+      asks = 0,
+      refused = 0,
+      session: StoreSession | null = null;
+    vi.spyOn(backend, "open").mockImplementation(async (lease) => {
+      const opened = (session = await open(lease));
+      opened.estimateRoom = () => Promise.resolve(says[asks++ === 0 ? 0 : 1]);
+      const writeData = opened.writeData.bind(opened);
+      opened.writeData = (offset, bytes, options) => {
+        if (offset + bytes.length <= limit) return writeData(offset, bytes, options);
+        refused++;
+        return Promise.reject(new StoreQuotaError("test: the store is full"));
+      };
+      return opened;
+    });
+    Object.assign(store, { path: await harness.reopen() });
+    const pieces = async (before: number | null, after = before) => {
+      says = [before, after];
+      asks = 0;
+      const work = await watched(store);
+      expectModel(store, work.report);
+      return work.pieces;
+    };
+    // A store that does not say, or has room for the sort and the headroom.
+    const all = await pieces(null);
+    expect(all).toBeGreaterThan(3);
+    expect(await pieces(headroom + 2 ** 20)).toBe(all);
+    // Room for one of them alone, though each piece is far smaller than the headroom.
+    expect(await pieces(headroom)).toBe(0);
+    expect(await pieces(2 ** 20)).toBe(0);
+    // Room for the first piece, and then no more: others took it.
+    expect(await pieces(headroom + 2 ** 20, 0)).toBe(1);
+    // What is free inside a file is the store's already, but not inside a store that gives it back.
+    const { space } = harness;
+    const stats = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(space), "stats");
+    const spy = vi.spyOn(space, "stats", "get").mockImplementation(() => ({
+      ...(stats?.get?.call(space) as typeof space.stats),
+      freeBytes: 2 * headroom,
+    }));
+    expect(await pieces(0)).toBe(all);
+    Object.assign(need<StoreSession>(session), { reclaimsInterior: true });
+    expect(await pieces(0)).toBe(0);
+    spy.mockRestore();
+    // The last of the store is for the writes beside the check: none finds it full.
+    says = [0, 0];
+    limit = space.stats.dataBytes + 256 * 1024;
+    const { path } = store;
+    const checks = (async () => {
+      for (let k = 0; k < 4; k++) expect((await path.checkIntegrity()).storageOk).toBe(true);
+    })();
+    for (let id = 5_000; id < 5_040; id++)
+      await autocommit(path, (s) =>
+        s.table(store.t).insert(batch(ints([id]), texts([`late ${String(id)}`]), ints([1])), null),
+      );
+    await checks;
+    expect(refused).toBe(0);
+    await harness.close();
+  });
+
+  it.each(["once", "from then on"])(
+    "refused memory at each of its requests in turn, reports what is so or is out of memory: %s",
+    async (how) => {
+      const store = await setUp({ ...SHAPE, rows: 300, group: 64, bound: 2_048 });
+      need(DAMAGE["an entry with a wrong key"]).do(store);
+      const { governor } = store.harness;
+      shortenWaits();
+      let asked = 0,
+        at = Infinity,
+        by = "",
+        checking = false;
+      /** Counts a request, and says whether it is refused: the `at`th, or any later one too. */
+      const refuse = (step: string, label: string, inHand = false) => {
+        if (!checking || inHand) return false;
+        asked++;
+        const refused = how === "once" ? asked === at : asked >= at;
+        if (refused) by = `${step} of ${label}`;
+        return refused;
+      };
+      const from = (grant: Grant) => {
+        const allocate = grant.allocate.bind(grant),
+          tryGrow = grant.tryGrow.bind(grant);
+        // (What a grant of the check holds is its own: no other work can take it back.)
+        const inHand = (bytes: number) =>
+          grant !== store.spaceGrant && bytes <= grant.held - grant.allocated - grant.loaned;
+        grant.allocate = (bytes) =>
+          !refuse("allocate", grant.label, inHand(bytes)) && allocate(bytes);
+        grant.tryGrow = (bytes) => !refuse("tryGrow", grant.label) && tryGrow(bytes);
+        const makeRoom = grant.makeRoom?.bind(grant),
+          reclaimRoom = grant.reclaimRoom?.bind(grant);
+        if (makeRoom !== undefined)
+          grant.makeRoom = (...args) =>
+            refuse("makeRoom", grant.label) ? Promise.resolve(false) : makeRoom(...args);
+        if (reclaimRoom !== undefined)
+          grant.reclaimRoom = (...args) =>
+            refuse("reclaimRoom", grant.label) ? Promise.resolve(false) : reclaimRoom(...args);
+      };
+      from(store.spaceGrant);
+      watchGrants(governor, (grant) => {
+        if (grant.label.startsWith("checkIntegrity")) from(grant);
+      });
+      const run = async () => {
+        asked = 0;
+        checking = true;
+        try {
+          return await store.path.checkIntegrity();
+        } finally {
+          checking = false;
+        }
+      };
+      expectModel(store, await run());
+      const whole = asked;
+      const ends = { reported: 0, refused: 0 };
+      const unmended = new Set<string>();
+      for (at = 1; at <= whole; at++)
+        try {
+          expectModel(store, await run());
+          ends.reported++;
+        } catch (error) {
+          expect(error, `request ${String(at)}`).toMatchObject({ sqlState: "53200" });
+          ends.refused++;
+          // One refusal of a step of its own is made good; the storage audit's is not.
+          if (how === "once") unmended.add(by);
+        }
+      if (how === "once") expect(ends.reported).toBeGreaterThan(0);
+      expect(ends.refused).toBeGreaterThan(0);
+      expect([...unmended].filter((step) => !step.endsWith("startup"))).toEqual([]);
+      at = Infinity;
+      expectModel(store, await run());
+      await expectNothingHeld(store);
+      await store.harness.close();
+    },
+    60_000,
+  );
+
+  it.each(["sorted", "not sorted"])(
+    "names what it holds as it waits, so that no growth waits for it in turn: %s",
+    async (how) => {
+      const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+      const { governor } = store.harness;
+      const { real } = shortenWaits();
+      const admitGroup = governor.admitGroup.bind(governor);
+      const chain = governor.openHolderChain("test owner", "owner");
+      /** Of the check's requests for a scan's memory, the one that finds the growth queued. */
+      const last = how === "sorted" ? 1 : 2;
+      let scans = 0,
+        refused = 0;
+      if (how === "not sorted") refuseSort(store);
+      let growth: Promise<unknown> = Promise.resolve();
+      const inner = governor.admitGroup.bind(governor);
+      governor.admitGroup = async (options) => {
+        if (options.label !== SCAN || ++scans !== last) return await inner(options);
+        // Whatever others would give back is taken first, then given up: it is free now. The
+        // first time, that has rows in memory written out: once they are, nothing else runs.
+        for (let round = 0; round < 2; round++) {
+          const taker = await governor.admit({
+            label: "test taker",
+            minimumBytes: 0,
+            spillable: true,
+          });
+          for (let step = governor.capBytes; step >= 1; step = Math.floor(step / 2))
+            while ((await taker.reclaimRoom?.(step)) === true) taker.allocate(step);
+          taker.close();
+          await store.path.quiesce();
+        }
+        // A statement holds all of it but 64 KB, and its growth needs that and half of what the
+        // check keeps. Growth is served before any other request: the check's waits behind it.
+        const kept = need(store.grants.find((grant) => grant.allocated > 0)).allocated;
+        const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const held = await governor.admit({
+          label: "test statement",
+          minimumBytes: free - 65_536,
+          spillable: false,
+        });
+        growth = admitGroup({
+          label: "test growth",
+          grants: [{ label: "test growth", minimumBytes: 65_536 + kept / 2, spillable: false }],
+          holdsCredit: chain,
+          holdings: () => ({ grants: [held] }),
+        })
+          .then(
+            (grants) => {
+              for (const grant of grants) grant.close();
+            },
+            (error: unknown) => {
+              expect(error).toMatchObject({ sqlState: "53200" });
+              refused++;
+            },
+          )
+          .finally(() => {
+            held.close();
+          });
+        expect(governor.queueLengths.holders).toBe(1);
+        return await inner(options);
+      };
+      const check = store.path.checkIntegrity().then(
+        (report) => {
+          expectModel(store, report);
+        },
+        (error: unknown) => {
+          expect(error).toMatchObject({ sqlState: "53200" });
+          refused++;
+        },
+      );
+      const late = new Promise((resolve) => real(() => resolve("both wait for good"), 10_000));
+      const both = check.then(() => growth).then(() => "both ended");
+      expect(await Promise.race([both, late])).toBe("both ended");
+      expect(scans).toBeGreaterThanOrEqual(last);
+      expect(refused).toBe(1);
+      governor.admitGroup = admitGroup;
+      chain.close();
+      await expectNothingHeld(store);
+      await store.harness.close();
+    },
+  );
+
+  describe("asks the store for its room, and", () => {
+    /** The store's `estimateRoom` from the next open on is `answer`. */
+    const opened = async (answer: () => Promise<number | null>) => {
+      const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+      const { backend } = store.harness;
+      const open = backend.open.bind(backend);
+      const asked = { count: 0 };
+      vi.spyOn(backend, "open").mockImplementation(async (lease) => {
+        const session = await open(lease);
+        session.estimateRoom = () => {
+          asked.count++;
+          return answer();
+        };
+        return session;
+      });
+      Object.assign(store, { path: await store.harness.reopen() });
+      return { store, asked };
+    };
+    const never = () => new Promise<never>(() => undefined);
+
+    it.each<[string, () => Promise<number | null>]>([
+      ["null", () => Promise.resolve(null)],
+      ["undefined", () => Promise.resolve(undefined as never)],
+      ["NaN", () => Promise.resolve(Number.NaN)],
+      ["text", () => Promise.resolve("much" as never)],
+      ["a rejection", () => Promise.reject(new Error("test: blocked by a policy"))],
+      [
+        "an exception",
+        () => {
+          throw new TypeError("test: no estimate");
+        },
+      ],
+    ])("sorts when the answer is %s: that says nothing of the index", async (_, answer) => {
+      const { store, asked } = await opened(answer);
+      const work = await watched(store);
+      expectModel(store, work.report);
+      expect(work.report.ok).toBe(true);
+      expect(work.pieces).toBeGreaterThan(3);
+      expect(asked.count).toBe(work.pieces);
+      await expectNothingHeld(store);
+      await store.harness.close();
+    });
+
+    it("waits a second for an answer that never comes, and only once", async () => {
+      const { store, asked } = await opened(never);
+      const { setTimeout: real } = globalThis;
+      const waits: number[] = [];
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, ms?: number) => {
+        if (ms === ROOM_ANSWER_MS) waits.push(ms);
+        return real(work, Math.min(ms ?? 0, 1));
+      }) as typeof setTimeout);
+      const work = await watched(store);
+      expectModel(store, work.report);
+      expect(work.pieces).toBeGreaterThan(3);
+      expect([asked.count, waits]).toEqual([1, [1_000]]);
+      await store.harness.close();
+    });
+
+    it.each(["its signal", "a close"])("ends at once by %s as it waits", async (how) => {
+      const { store, asked } = await opened(never);
+      const { path } = store;
+      const { setTimeout: real } = globalThis;
+      // The second it may wait never passes here: only what stops the check can end it.
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((work: () => void, ms?: number) =>
+        ms === ROOM_ANSWER_MS ? 0 : real(work, ms)) as typeof setTimeout);
+      const controller = new AbortController();
+      const reason = new Error("test: enough");
+      const check = path.checkIntegrity({ signal: controller.signal });
+      const ended = check.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      while (asked.count === 0) await new Promise((resolve) => real(resolve, 1));
+      if (how === "its signal") controller.abort(reason);
+      const closing = how === "a close" ? store.harness.close() : null;
+      const late = new Promise((resolve) => real(() => resolve("it waits for good"), 10_000));
+      const error = await Promise.race([ended, late]);
+      if (closing === null) {
+        expect(error).toBe(reason);
+        await expectNothingHeld(store);
+      } else expect(error).toBeInstanceOf(WritePathClosedError);
+      expect(await Promise.race([closing ?? store.harness.close(), late])).toBe(undefined);
+      expect(store.harness.governor.usedBytes).toBe(0);
+    });
+  });
+
+  it("fails with an error that is no proof of damage, wherever it meets one", async () => {
+    // A read the platform fails, a defect, a path that failed: none says what is stored.
+    const errors = [
+      new DOMException("test: the file could not be read", "NotReadableError"),
+      new TypeError("test: a defect"),
+      new RangeError("test: another defect"),
+    ];
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    const { space } = store.harness;
+    const { path } = store;
+    const at: Record<string, (error: Error) => { mockRestore(): void }> = {
+      "the storage audit": (error) => vi.spyOn(space, "audit").mockRejectedValue(error),
+      "the index's scan": (error) =>
+        atScanStep(2, () => {
+          throw error;
+        }),
+    };
+    for (const sort of [true, false]) {
+      const refused = sort ? null : refuseSort(store);
+      for (const [where, fail] of Object.entries(at))
+        for (const error of errors) {
+          const spy = fail(error);
+          const end = await path.checkIntegrity().catch((thrown: unknown) => thrown);
+          expect(end, `${where}, ${error.name}`).toBe(error);
+          spy.mockRestore();
+        }
+      refused?.mockRestore();
+    }
+    expectModel(store, await path.checkIntegrity());
+    await expectNothingHeld(store);
+    await store.harness.close();
+  });
+
+  it("fails with the error of a table's page that cannot be read", async () => {
+    const store = await setUp({ ...SHAPE });
+    const { backend } = store.harness;
+    const open = backend.open.bind(backend);
+    const error = new DOMException("test: the file could not be read", "NotReadableError");
+    let failing = false;
+    vi.spyOn(backend, "open").mockImplementation(async (lease) => {
+      const session = await open(lease);
+      const readDataInto = session.readDataInto.bind(session);
+      session.readDataInto = (...args) => (failing ? Promise.reject(error) : readDataInto(...args));
+      return session;
+    });
+    const path = await store.harness.reopen();
+    const audit = store.harness.space.audit.bind(store.harness.space);
+    const spy = vi.spyOn(store.harness.space, "audit").mockImplementation(async (signal) => {
+      await audit(signal);
+      failing = true;
+    });
+    await expect(path.checkIntegrity()).rejects.toBe(error);
+    spy.mockRestore();
+    failing = false;
+    expect((await path.checkIntegrity()).ok).toBe(true);
+    await store.harness.close();
+  });
+
+  it("closes each scan before it opens another, and before it ends", async () => {
+    // A sort that is refused leaves its scan to nobody: open, it keeps the pages it reads.
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    const { path } = store;
+    const opened = new Set<StreamingRangeCursor>(),
+      open = new Set<StreamingRangeCursor>();
+    const capacity = need(
+      Object.getOwnPropertyDescriptor(StreamingRangeCursor.prototype, "keyCapacity"),
+    );
+    const close = need(Object.getOwnPropertyDescriptor(StreamingRangeCursor.prototype, "close"));
+    let most = 0;
+    // Each scan asks for it as it opens.
+    vi.spyOn(StreamingRangeCursor.prototype, "keyCapacity", "get").mockImplementation(function (
+      this: StreamingRangeCursor,
+    ) {
+      if (!opened.has(this)) open.add(this);
+      opened.add(this);
+      most = Math.max(most, open.size);
+      return Number(capacity.get?.call(this));
+    });
+    vi.spyOn(StreamingRangeCursor.prototype, "close").mockImplementation(function (
+      this: StreamingRangeCursor,
+    ) {
+      open.delete(this);
+      Reflect.apply(close.value as () => void, this, []);
+    });
+    /** Scans opened since the last call: none of them is open now. */
+    let before = 0;
+    const scans = () => {
+      const since = opened.size - before;
+      before = opened.size;
+      expect([most, open.size]).toEqual([1, 0]);
+      return since;
+    };
+    expect((await path.checkIntegrity()).ok).toBe(true);
+    const sorted = scans();
+    expect(sorted).toBeGreaterThan(0);
+    const reason = new Error("test: enough");
+    const spy = atScanStep(2, () => {
+      throw reason;
+    });
+    await expect(path.checkIntegrity()).rejects.toBe(reason);
+    expect(scans()).toBeGreaterThan(0);
+    spy.mockRestore();
+    const refused = refuseSort(store);
+    expect((await path.checkIntegrity()).ok).toBe(true);
+    // The scan of a sort refused, and that of the comparison without one.
+    expect(scans()).toBeGreaterThan(sorted);
+    refused.mockRestore();
+    await store.harness.close();
+  });
+
+  it("ends every check, running or queued, when the path closes", async () => {
+    const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
+    const { path, harness } = store;
+    let steps = 0,
+      after = -1;
+    // One step may be under way when the close comes, and none begins later.
+    const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+    vi.spyOn(StreamingRangeCursor.prototype, "nextWithKeys").mockImplementation(function (
+      this: StreamingRangeCursor,
+      out,
+      keys,
+    ) {
+      steps++;
+      if (after >= 0) after++;
+      return nextWithKeys.call(this, out, keys);
+    });
+    const ends: unknown[] = [];
+    const checks = Array.from({ length: 5 }, () =>
+      path.checkIntegrity().then(
+        () => ends.push("reported"),
+        (error: unknown) => ends.push(error),
+      ),
+    );
+    while (steps < 3) await new Promise((resolve) => setImmediate(resolve));
+    after = 0;
+    const closing = harness.close();
+    await expect(path.checkIntegrity()).rejects.toBeInstanceOf(WritePathClosedError);
+    await closing;
+    // The close waited for them: none reads, or holds memory, once it is done.
+    expect(ends).toHaveLength(5);
+    for (const end of ends) expect(end).toBeInstanceOf(WritePathClosedError);
+    expect(after).toBeLessThanOrEqual(1);
+    expect(harness.governor.usedBytes).toBe(0);
+    await Promise.all(checks);
+    await expect(path.checkIntegrity()).rejects.toBeInstanceOf(WritePathClosedError);
+  });
+
   it("waits for the check before it, but not once it is cancelled", async () => {
     const store = await setUp({ ...SHAPE, ...SORTS["in pieces"] });
     const { path } = store;
     const ended: string[] = [];
-    const run = (name: string, signal?: AbortSignal) =>
-      path.checkIntegrity(signal === undefined ? {} : { signal }).then(
+    const run = (name: string, signal?: AbortSignal, verifyIndexes = true) =>
+      path.checkIntegrity({ verifyIndexes, ...(signal === undefined ? {} : { signal }) }).then(
         (report) => {
-          expectModel(store, report);
+          expect(report.ok).toBe(true);
           ended.push(name);
         },
         (error: unknown) => {
@@ -776,12 +1529,13 @@ describe("an index check", () => {
     const controller = new AbortController();
     const first = run("first"),
       second = run("second", controller.signal),
-      third = run("third");
+      third = run("storage only", undefined, false),
+      fourth = run("fourth");
     controller.abort(new Error("test: enough"));
     await second;
     expect(ended).toEqual(["second cancelled"]);
-    await Promise.all([first, third]);
-    expect(ended).toEqual(["second cancelled", "first", "third"]);
+    await Promise.all([first, third, fourth]);
+    expect(ended).toEqual(["second cancelled", "first", "storage only", "fourth"]);
     await expectNothingHeld(store);
     await store.harness.close();
   });
@@ -823,7 +1577,8 @@ describe("an index check", () => {
         spy.mockRestore();
       }
     };
-    await during(Infinity, () => undefined);
+    // The second run finds the page cache as the later ones do.
+    for (let run = 0; run < 2; run++) await during(Infinity, () => undefined);
     const whole = reads;
     let aborted = 0;
     for (let part = 1; part < 20; part++) {
@@ -894,7 +1649,7 @@ describe("an index check", () => {
     }
     await expectNothingHeld(store);
     await store.harness.close();
-  });
+  }, 60_000);
 });
 
 it("a check cancelled while its audit meets a write ends with its signal's reason", async () => {
@@ -963,6 +1718,8 @@ describe("damage to generated indexes", () => {
               if (store.rows.length > 1_000 && made.flushed)
                 reach.reach("over 1,000 rows in flushed groups");
               if (!made.flushed) reach.reach("rows in memtables");
+              if (store.rows.some((row) => row.laterNull))
+                reach.reach("a null in a later key column");
               if (made.serial && made.bound < 9_000 && work.pieces === 0 && made.rows > 300)
                 reach.reach("in order, nothing written");
               if (work.pieces > 0) reach.reach("sorted in pieces");

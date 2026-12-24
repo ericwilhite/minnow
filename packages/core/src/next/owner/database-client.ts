@@ -623,6 +623,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   readonly #liveStores = new Set<WeakRef<{ close(): Promise<void> }>>();
   readonly #snapshotStreams = new Set<{ close(): Promise<void> }>();
   readonly #activeTransactions = new Set<Scope>();
+  /** Ends this client's integrity checks, which may take long: `close()` waits for its calls. */
+  readonly #checkAbort = ownedController();
   liveQuery<R extends object = Row>(
     sql: string,
     params: readonly Param[] = [],
@@ -818,7 +820,9 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
       callTask(
         this.shared.protocol,
         this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args }),
-        options.signal,
+        options.signal === undefined
+          ? this.#checkAbort.signal
+          : sharedSignal([this.#checkAbort.signal, options.signal]),
       ),
     );
     return task.value as IntegrityReport;
@@ -1038,6 +1042,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   close(): Promise<void> {
     if (this.#close !== null) return this.#close;
     this.shared.closing = true;
+    this.#checkAbort.abort(new ClientClosedError());
     // Queued startup calls have never reached an owner; draining them needs no connection.
     if (!this.shared.protocol.connected) this.shared.protocol.close();
     return (this.#close = (async () => {

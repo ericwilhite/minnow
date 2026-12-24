@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { ensureOriginPersistence, OriginPersistenceRequiredError } from "./persistence.js";
+import { MemoryOpfs } from "../../testing/opfs-shim.js";
+import { createIndexedDbBackend } from "./indexeddb.js";
+import { createOpfsBackend } from "./opfs.js";
+import {
+  ensureOriginPersistence,
+  estimatedRoom,
+  OriginPersistenceRequiredError,
+} from "./persistence.js";
+import { simIndexedDb } from "./sim-idb.js";
+import { SimDisk, SimLocks } from "./sim-disk.js";
 
 describe("ensureOriginPersistence (1.0)", () => {
   it("validates policies and reports an unavailable host without prompting", async () => {
@@ -156,5 +165,42 @@ describe("ensureOriginPersistence (1.0)", () => {
         },
       }),
     ).rejects.toMatchObject({ cause });
+  });
+});
+
+describe("estimatedRoom", () => {
+  it("is what the quota leaves, or null where the platform does not say", async () => {
+    const says = (estimate: { readonly quota?: number; readonly usage?: number }) =>
+      estimatedRoom({ estimate: () => Promise.resolve(estimate) });
+    expect(await says({ quota: 100, usage: 30 })).toBe(70);
+    expect(await says({ quota: 100, usage: 130 })).toBe(0);
+    expect(await says({ quota: 100 })).toBe(null);
+    expect(await says({ usage: 30 })).toBe(null);
+    expect(await estimatedRoom({})).toBe(null);
+    expect(await estimatedRoom({ estimate: () => Promise.reject(new Error("blocked")) })).toBe(
+      null,
+    );
+  });
+
+  it("is what the browser's stores pass on", async () => {
+    const locks = new SimLocks();
+    const backends = [
+      createIndexedDbBackend({ name: "room", locks, database: () => simIndexedDb(new SimDisk()) }),
+      createOpfsBackend({ name: "room", locks, directory: new MemoryOpfs().root }),
+    ];
+    for (const backend of backends) {
+      const lease = await backend.acquire();
+      const session = await backend.open(lease);
+      vi.stubGlobal("navigator", {
+        storage: { estimate: () => Promise.resolve({ quota: 100, usage: 30 }) },
+      });
+      try {
+        expect(await session.estimateRoom?.()).toBe(70);
+      } finally {
+        vi.unstubAllGlobals();
+        await session.close();
+        await lease.release();
+      }
+    }
   });
 });

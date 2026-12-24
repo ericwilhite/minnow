@@ -284,6 +284,8 @@ export interface Grant {
   release(bytes: number): void;
   /** Rule 5. */
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan>;
+  /** The most a loan taken now could be: more is refused at once, however long it waited. */
+  readonly lendable?: number | undefined;
   /** Rule 7. */
   onReclaimRequest(callback: (bytes: number) => unknown): void;
   /**
@@ -1484,6 +1486,9 @@ class GrantImpl implements Grant {
   get loaned(): number {
     return this.loan;
   }
+  get lendable(): number {
+    return this.governor.reserveBytes;
+  }
 
   release(bytes: number): void {
     this.governor.assertMutable();
@@ -1514,7 +1519,9 @@ class GrantImpl implements Grant {
     if (this.closed || this.governor.isIdleCredit(this))
       return Promise.reject(new GrantClosedError(this.label));
     if (this.loan > 0 || this.loanPending)
-      return Promise.reject(new RangeError(`${this.label} must repay its loan before borrowing`));
+      return Promise.reject(
+        new MemoryAdmissionError(this.label, bytes, 0, "must repay its loan before borrowing"),
+      );
     this.loanPending = true;
     return this.governor.lend(this, bytes, signal).then(
       () => {

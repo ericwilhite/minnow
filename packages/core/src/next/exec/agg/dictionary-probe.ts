@@ -234,7 +234,9 @@ export function probeDictionaryGroups(
               continue;
             }
             const nullable = chunk.statistics.nullCount > 0;
-            if (chunk.statistics.nullCount === segment.rowCount) {
+            // Of the stored group's rows: a re-pointed memory snapshot sees fewer (`rowCount`), and
+            // the NULLs of rows it does not see must not pass for its own.
+            if (chunk.statistics.nullCount === segment.group.rowCount) {
               if (key && !probe.offerDomain(index, null, true)) return null;
               continue;
             }

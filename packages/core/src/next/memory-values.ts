@@ -5,6 +5,7 @@ export const OBJECT_OVERHEAD_BYTES = 64;
 /** Bytes a BigInt occupies in V8 (header plus 64-bit digits). */
 export function bigintBytes(value: bigint): number {
   const magnitude = value < 0n ? -value : value;
+  if (magnitude <= 0xffff_ffff_ffff_ffffn) return 24;
   return 16 + 8 * Math.max(1, Math.ceil(magnitude.toString(16).length / 16));
 }
 

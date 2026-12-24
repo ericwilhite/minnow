@@ -2004,6 +2004,35 @@ export class ViewIndex implements IndexReader {
     return rows;
   }
 
+  pointProbeMinimumBytes(): number | null {
+    this.table.snapshot.check();
+    if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
+    if (!this.def.unique || this.table.snapshot.bound >= PENDING_BASE + MAX_STATEMENTS) {
+      return null;
+    }
+    // Fixed-width columns cannot exceed MAX_KEY_BYTES, so no concurrent flush on a pinned
+    // snapshot can produce an encoding-2 overflow run for this index.
+    const allFixed = this.def.columnIds.every((colId) => {
+      const kind = this.table.column(colId)?.type.kind;
+      return (
+        kind === "bool" ||
+        kind === "int32" ||
+        kind === "int64" ||
+        kind === "float32" ||
+        kind === "float64" ||
+        kind === "date" ||
+        kind === "time" ||
+        kind === "timestamp" ||
+        kind === "uuid" ||
+        kind === "interval"
+      );
+    });
+    if (!allFixed || this.#hasOverflowRuns()) return null;
+    // Always return POINT_PROBE_RUN_BYTES (never 0) so publication of a live memtable after
+    // planning cannot increase the planned minimum.
+    return POINT_PROBE_RUN_BYTES;
+  }
+
   planProbe(key: Uint8Array): IndexRangePlan {
     this.table.snapshot.check();
     if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);

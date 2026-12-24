@@ -714,6 +714,31 @@ describe("page writer contract", () => {
     ).rejects.toBeInstanceOf(RangeError);
   });
 
+  it("stores every coefficient of at most 128 bits, in the bigint form too", async () => {
+    const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
+    const space = new MemoryExtentSpace();
+    const writer = new GroupWriter({
+      columns: [{ columnId: 1, type }],
+      writer: space.beginWrite("test"),
+    });
+    const coefficients = [2n ** 127n - 1n, -(2n ** 127n), 2n ** 63n, -1n, 0n];
+    const values = coefficients.map((coefficient) => ({ coefficient, special: 0 }));
+    const vector = vectorOf(
+      type,
+      values.map(({ special }) => ({ coefficient: 0n, special })),
+      { scale: 2 },
+    );
+    const wide = {
+      ...vector,
+      data: { ...vector.data, coefficients: { repr: "wide", values: coefficients } },
+    } as typeof vector;
+    await writer.append([wide], values.length);
+    const group = await writer.finish();
+    expect(await readChunk(space, defined(group.columns[0]))).toEqual(
+      values.map((value) => ({ ...value, scale: 2 })),
+    );
+  });
+
   it("stores a uniform-scale batch of an unconstrained NUMERIC as one page scale", async () => {
     const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
     const space = new MemoryExtentSpace();

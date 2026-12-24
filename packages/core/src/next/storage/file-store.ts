@@ -86,6 +86,8 @@ export class FileStoreSession implements StoreSession {
     epoch: number,
     guard: () => void,
     readonly publication?: PublicationGate,
+    /** `StoreSession.estimateRoom`, for files whose platform limits them. */
+    readonly estimateRoom: () => Promise<number | null> = () => Promise.resolve(null),
   ) {
     this.#files = files;
     this.epoch = epoch;

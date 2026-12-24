@@ -24,7 +24,7 @@ import { isPromise } from "./pipeline.js";
 import { RecursiveTape, type TapeReader } from "./recursive-tape.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
-import { Charge, Pool, SpillIo } from "./spill-pool.js";
+import { Charge, Pool, RowStep, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
 
 /** Bytes of one value; a column that is not listed varies in width. */
@@ -185,13 +185,15 @@ export class WorkQueue {
       varlenBytes: VARLEN_BYTES,
     }));
     const ids = batch.selection?.rows ?? null;
+    const step = new RowStep(this.#io, "work queue", "a queued row");
     let at = from;
     while (at < count) {
       context.check();
       const paced = context.pace();
       if (paced !== null) await paced;
-      const copied = staging.append(batch.columns, ids, at, count - at);
+      const copied = staging.append(batch.columns, ids, at, step.held ? 1 : count - at);
       at += copied;
+      if (copied > 0) step.end();
       if (at === count) return;
       if (staging.rows > 0) await this.#flush(staging, tape);
       const row = ids === null ? at : (ids[at] ?? 0);
@@ -203,7 +205,7 @@ export class WorkQueue {
         this.#pages.shrinkIf(true);
         at++;
       } else if (copied === 0) {
-        await this.#io.need(2 * staging.appendNeed(batch.columns, row) + 65536);
+        await step.ask(2 * staging.appendNeed(batch.columns, row) + 65536);
       }
     }
   }

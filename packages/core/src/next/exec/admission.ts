@@ -86,6 +86,11 @@ export class ReservedGrant implements Grant {
   get loaned(): number {
     return this.extra.loaned + (this.#loan?.bytes ?? 0);
   }
+  get lendable(): number | undefined {
+    return this.progress === null
+      ? this.extra.lendable
+      : this.progress.capacity + Math.max(0, this.#credit - this.#used);
+  }
   allocate(bytes: number): boolean {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("nonnegative byte count required");

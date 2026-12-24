@@ -7,8 +7,14 @@
  * page costing three scratch writes and two reads. The buffer uses only spare room of the
  * operator's pool and is optional: a row that does not fit is split among the partitions alone.
  */
+import { noRoom } from "../errors.js";
 import { xxHash32 } from "../../hash/xxhash32.js";
-import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
+import {
+  KeyBatch,
+  encodeKeyBatch,
+  encodeOneKey,
+  equalityKeyRoom,
+} from "../../keys/key-encoding.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import { BATCH_ROWS, type Batch } from "../../vector/vector.js";
@@ -97,7 +103,7 @@ export class HashPartitions {
       throw new Error("Invalid hash partition count");
     this.#shift = 32 - bits;
     const bytes = 3 * BATCH_ROWS + 8 * (FANOUT + 1);
-    if (!charge.allocate(bytes)) throw new Error("Hash partition scratch was not admitted");
+    if (!charge.allocate(bytes)) throw noRoom("aggregate", bytes, "the partitions of a pass");
     this.#rows = new Uint16Array(BATCH_ROWS);
     this.#buckets = new Uint8Array(BATCH_ROWS);
     this.#starts = new Int32Array(FANOUT + 1);
@@ -176,14 +182,18 @@ export class HashPartitions {
     });
     starts.fill(0);
     for (let done = 0; done < count;) {
-      let result = encodeKeyBatch("equality", keys, batch, this.#keys, from + done);
-      if (!result.done && result.encoded === 0) {
-        await this.io.need(result.requiredBytes);
-        result = encodeKeyBatch("equality", keys, batch, this.#keys, from + done);
-        if (!result.done && result.encoded === 0)
-          throw new Error("Partition key exceeded its admitted step");
+      const result = encodeKeyBatch("equality", keys, batch, this.#keys, from + done);
+      let encoded = Math.min(result.encoded, count - done);
+      if (!result.done && encoded === 0) {
+        // Not one key fits: a step for this row's, however many parts it has.
+        const vectors = keys.map((key) => key.vector);
+        const active = from + done;
+        const row = batch.selection === null ? active : (batch.selection.rows[active] ?? 0);
+        await this.io.need(equalityKeyRoom(vectors, row));
+        if (!encodeOneKey(vectors, row, this.#keys))
+          throw noRoom("aggregate", equalityKeyRoom(vectors, row), "a row's key");
+        encoded = 1;
       }
-      const encoded = Math.min(result.encoded, count - done);
       for (let k = 0; k < encoded; k++) {
         // A shift by 32 keeps every bit in JavaScript, so one partition is its own case.
         const p =

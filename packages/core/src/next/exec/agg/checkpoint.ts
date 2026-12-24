@@ -2,6 +2,7 @@
  * logical DISTINCT membership, never partial aggregate results or combined float states.
  * One lane per transition owner bounds its row independently of the number of aggregates.
  */
+import { noRoom } from "../errors.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { FlatVector } from "../../vector/vector.js";
@@ -62,7 +63,7 @@ export class GroupCheckpoint {
         row.columns,
         1,
       );
-      if (!page) throw new Error("Checkpoint row exceeded its admitted I/O step");
+      if (!page) throw noRoom("aggregate", io.pages.growthFor(row.columns, 1), "a group's page");
     }
     if (!lane.tape.write) throw new Error("Missing checkpoint writer");
     await lane.tape.write(page, 1);
