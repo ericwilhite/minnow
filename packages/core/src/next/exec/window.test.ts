@@ -3196,6 +3196,248 @@ describe("window: a streamed partition across ring slides", () => {
     ).toBe(false);
   });
 
+  it("rolls back dense_rank state cleanly at every allocation refusal point against a model (E-4)", () => {
+    const denseModel = (
+      rows: readonly Row[],
+      k: number,
+      orderBy: readonly { column: number; direction: "asc" | "desc" }[],
+    ) => {
+      const byPart = new Map<number, Row[]>();
+      for (const row of rows) {
+        const p = Number(row[0]);
+        let list = byPart.get(p);
+        if (list === undefined) {
+          list = [];
+          byPart.set(p, list);
+        }
+        list.push(row);
+      }
+      const cmpRow = (a: Row, b: Row): number => {
+        for (const o of orderBy) {
+          const av = a[o.column];
+          const bv = b[o.column];
+          if (av === null || bv === null) {
+            if (av === bv) continue;
+            return av === null ? 1 : -1;
+          }
+          if (Number(av) !== Number(bv)) {
+            const cmp = Number(av) < Number(bv) ? -1 : 1;
+            return o.direction === "desc" ? -cmp : cmp;
+          }
+        }
+        return 0;
+      };
+      const out: string[] = [];
+      for (const p of [...byPart.keys()].sort((a, b) => a - b)) {
+        const list = byPart.get(p) ?? [];
+        list.sort((a, b) => cmpRow(a, b) || Number(a[3]) - Number(b[3]));
+        let rank = 0;
+        let prev: Row | null = null;
+        for (const row of list) {
+          if (prev === null || cmpRow(prev, row) !== 0) rank++;
+          if (rank > k) break;
+          out.push(`${String(p)}:${String(row[3])}:${String(rank)}`);
+          prev = row;
+        }
+      }
+      return out.sort();
+    };
+
+    const readTopK = (topK: GroupedTopK): string[] => {
+      const plan = topK.planEmit();
+      if (plan === null) throw new Error("expected planEmit after rollback");
+      const out: string[] = [];
+      for (let i = 0; i < plan.totalOut; i++) {
+        const id = plan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const pCol = topK.store.chunk(0, c);
+        const idCol = topK.store.chunk(3, c);
+        const p = pCol.form === "flat" && pCol.data.layout === "i32" ? pCol.data.values[r] : -1;
+        const rowId =
+          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        out.push(`${String(p)}:${String(rowId)}:${String(plan.ranks[i])}`);
+      }
+      return out.sort();
+    };
+
+    const runScenario = (
+      types: readonly PhysicalType[],
+      orderBy: readonly {
+        column: number;
+        direction: "asc" | "desc";
+        nulls: "first" | "last";
+        collation: null;
+      }[],
+      keyCols: readonly number[],
+      k: number,
+      seedRows: readonly Row[],
+      failRows: readonly Row[],
+      probeRows: readonly Row[],
+    ): number => {
+      // First pass: count how many allocations happen during `failRows`.
+      let allocsBefore = 0;
+      let allocsTotal = 0;
+      {
+        const charge = {
+          allocate: () => {
+            allocsTotal++;
+            return true;
+          },
+          free: () => undefined,
+        };
+        const topK = new GroupedTopK(types, [0], orderBy, k, "dense_rank", charge, true);
+        try {
+          for (const b of batchesOf(types, seedRows, { batchRows: 64 }))
+            expect(topK.add(b)).toBe(true);
+          allocsBefore = allocsTotal;
+          for (const b of batchesOf(types, failRows, { batchRows: failRows.length })) {
+            expect(topK.add(b)).toBe(true);
+          }
+        } finally {
+          topK.close();
+        }
+      }
+      expect(allocsTotal).toBeGreaterThan(allocsBefore);
+
+      const expectedBefore = denseModel(seedRows, k, orderBy);
+      const expectedAfterProbe = denseModel([...seedRows, ...probeRows], k, orderBy);
+      let rollbacksVerified = 0;
+
+      // Refuse each allocation inside `failRows` one by one and verify full rollback parity.
+      for (let failAt = allocsBefore + 1; failAt <= allocsTotal; failAt++) {
+        let calls = 0;
+        let held = 0;
+        let armRefusal = true;
+        const charge = {
+          allocate: (bytes: number): boolean => {
+            calls++;
+            if (armRefusal && calls >= failAt) return false;
+            held += bytes;
+            return true;
+          },
+          free: (bytes: number): void => {
+            held -= bytes;
+          },
+        };
+        const topK = new GroupedTopK(types, [0], orderBy, k, "dense_rank", charge, true);
+        try {
+          for (const b of batchesOf(types, seedRows, { batchRows: 64 })) {
+            expect(topK.add(b)).toBe(true);
+          }
+          const evictedBefore = topK.evicted;
+          const liveBefore = topK.liveRows;
+          const [failBatch] = batchesOf(types, failRows, { batchRows: failRows.length });
+          if (failBatch === undefined) throw new Error("missing failBatch");
+          expect(topK.add(failBatch)).toBe(false);
+          armRefusal = false;
+          rollbacksVerified++;
+
+          // Immediate post-rollback invariants: evicted count, live rows, and planEmit match pre-batch model.
+          expect(topK.evicted).toBe(evictedBefore);
+          expect(topK.liveRows).toBe(liveBefore);
+          expect(readTopK(topK)).toEqual(expectedBefore);
+
+          // Follow-up probe batch tests threshold restoration (full[g] and threshI32/threshHi/Lo).
+          for (const b of batchesOf(types, probeRows, { batchRows: 64 })) {
+            expect(topK.add(b)).toBe(true);
+          }
+          expect(readTopK(topK)).toEqual(expectedAfterProbe);
+          // Compaction after rollback + probe must also preserve exact model output.
+          expect(topK.compact()).toBe(true);
+          expect(readTopK(topK)).toEqual(expectedAfterProbe);
+        } finally {
+          topK.close();
+          expect(held).toBe(0);
+          expect(topK.chargedBytes).toBe(0);
+        }
+      }
+      return rollbacksVerified;
+    };
+
+    const bigText = "x".repeat(70_000);
+    const smallText = "a";
+    const singleKeyTypes: PhysicalType[] = [INT, INT, TEXT, INT];
+    const singleOrder = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+    ];
+
+    // Deterministic stress scenario hitting all 3 undo kinds (tie, insert, evict) + forward-vs-reverse
+    // ordering + threshold restoration (both tightened full partition and newly filled partition).
+    const seedRows: Row[] = [
+      // Partition 0: full (k=3) with distinct values 20, 40, 60 (including a tie at 40 and 60).
+      [0, 60, smallText, 1],
+      [0, 40, smallText, 2],
+      [0, 20, smallText, 3],
+      [0, 40, smallText, 4],
+      [0, 60, smallText, 5],
+      // Partition 1: NOT full yet (only 2 distinct values: 30, 50).
+      [1, 50, smallText, 6],
+      [1, 30, smallText, 7],
+    ];
+    // failRows mutates both partitions heavily before store.append hits a new varlen chunk via bigText.
+    const failRows: Row[] = [
+      [0, 60, smallText, 10], // tie on tail (kind 0)
+      [0, 40, smallText, 11], // tie in middle (kind 0)
+      [0, 10, smallText, 12], // insert at 0 (kind 1) + evict 60 (kind 2)
+      [0, 5, smallText, 13], // insert at 0 (kind 1) + evict 40 (kind 2) -> kills forward undo!
+      [0, 10, smallText, 14], // tie on newly inserted 10 (kind 0)
+      [1, 10, smallText, 15], // fills partition 1 to k=3 (sets full[1]=2, thresh=50)
+      [1, 1, bigText, 16], // tightens partition 1 to thresh=30 + forces varlen chunk allocation!
+    ];
+    // probeRows tests values between rolled-back tighter thresholds and true pre-batch thresholds:
+    // - partition 0 true threshold is 60 (not 20): 50 MUST be accepted and evict 60!
+    // - partition 1 was NOT full (only 2 distinct): 90 MUST be accepted as 3rd distinct value!
+    const probeRows: Row[] = [
+      [0, 50, smallText, 20],
+      [0, 55, smallText, 21],
+      [1, 90, smallText, 22],
+      [1, 45, smallText, 23],
+    ];
+
+    // Path 1: fastI32Dense (single flat non-null int32 key).
+    expect(
+      runScenario(singleKeyTypes, singleOrder, [1], 3, seedRows, failRows, probeRows),
+    ).toBeGreaterThanOrEqual(1);
+
+    // Path 2: general useDensePeers (two-key ORDER BY).
+    const multiOrder = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+      { column: 3, direction: "desc" as const, nulls: "last" as const, collation: null },
+    ];
+    expect(
+      runScenario(singleKeyTypes, multiOrder, [1, 3], 3, seedRows, failRows, probeRows),
+    ).toBeGreaterThanOrEqual(1);
+
+    // Randomized fuzz scenarios driven by seedsFor (replays via MINNOW_SEED).
+    for (const seed of seedsFor("next-window-dense-undo-fuzz", [0xd401, 0xd402])) {
+      let state = seed >>> 0;
+      const nextInt = (max: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state % max;
+      };
+      const k = 2 + nextInt(3);
+      const groups = 2 + nextInt(3);
+      const rSeed: Row[] = [];
+      const rFail: Row[] = [];
+      const rProbe: Row[] = [];
+      let id = 1;
+      for (let i = 0; i < 24; i++) rSeed.push([nextInt(groups), nextInt(12) * 5, smallText, id++]);
+      for (let i = 0; i < 16; i++) {
+        rFail.push([
+          nextInt(groups),
+          i === 15 ? 0 : nextInt(12) * 5,
+          i === 15 ? bigText : smallText,
+          id++,
+        ]);
+      }
+      for (let i = 0; i < 12; i++) rProbe.push([nextInt(groups), nextInt(12) * 5, smallText, id++]);
+      expect(
+        runScenario(singleKeyTypes, singleOrder, [1], k, rSeed, rFail, rProbe),
+      ).toBeGreaterThanOrEqual(1);
+    }
+  });
+
   it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {
     const types: PhysicalType[] = [INT, INT, INT];
     const governor = new Governor(64 << 20);
