@@ -1305,14 +1305,14 @@ describe("generated wide multi-column joins under refused growth (F3, C1, C2)", 
 
   for (let idx = 0; idx < WIDE_SEEDS.length; idx++) {
     const seed = WIDE_SEEDS[idx] ?? 1;
-    it(`matches oracle across 1-32 cols, 128-bit NUMERIC and refused growth with bounded steps (seed ${String(seed)})`, async () => {
+    it(`matches oracle across 2-16 columns a side, 128-bit NUMERIC and refused growth with bounded steps (seed ${String(seed)})`, async () => {
       wideReach.beginHistory();
       const rng = mulberry32(seed);
       const pick = <T>(items: readonly T[]): T => defined(items[Math.floor(rng() * items.length)]);
       // Rotate join kinds across the campaign so every kind is exercised with wide schemas.
       const kind = defined(OUTER_KINDS[idx % OUTER_KINDS.length]);
       // Cycle shapes: swapped (small probe, large build), chunked fallback (hot key + wide),
-      // and standard pair-batch (1-32 cols with 128-bit NUMERIC).
+      // and standard pair-batch (2-16 columns a side with 128-bit NUMERIC).
       const shape = idx % 3;
       const useNum128 = shape !== 0 || idx % 2 === 1;
       const payloadType: PhysicalType = useNum128 ? ANYNUM : pick([BIG, DBL, INT]);
@@ -1332,8 +1332,9 @@ describe("generated wide multi-column joins under refused growth (F3, C1, C2)", 
       ];
       const textWidth = shape === 1 ? 1800 : shape === 0 ? 1200 : 1400;
       const buildCount = shape === 0 ? 1600 : shape === 1 ? 900 : 1200;
-      const probeCount = shape === 0 ? 90 : shape === 1 ? 40 : 400;
-      const keyDomain = shape === 1 ? 1 : Math.max(8, Math.min(80, Math.floor(probeCount * 0.8)));
+      // A probe side much smaller than the build side would swap with it.
+      const probeCount = shape === 0 ? 90 : shape === 1 ? 40 : 1200;
+      const keyDomain = shape === 1 ? 1 : shape === 0 ? 72 : 240;
 
       const makeRow = (i: number, side: number, types: readonly PhysicalType[]): Row => {
         const key =
@@ -1424,7 +1425,10 @@ describe("generated wide multi-column joins under refused growth (F3, C1, C2)", 
 
         if ((join.profile.swappedPartitions ?? 0) > 0) wideReach.reach("swapped partition");
         if (join.profile.chunkPasses > 0) wideReach.reach("chunked fallback");
-        if (join.profile.spilledBytes > 0 && (join.profile.swappedPartitions ?? 0) === 0)
+        // Every build key repeats, so a matched row of a join that neither swapped its sides nor
+        // ran in chunks was gathered with the others of its key.
+        const matched = sink.rows.some((row) => row[0] !== null && row[probeTypes.length] !== null);
+        if (matched && join.profile.chunkPasses + (join.profile.swappedPartitions ?? 0) === 0)
           wideReach.reach("pair-batch path");
         if (useNum128) wideReach.reach("decimal 128-bit upgraded");
         if (buildTypes.length + probeTypes.length >= 16) wideReach.reach("16+ columns spilled");

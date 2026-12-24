@@ -299,6 +299,7 @@ export class JoinTable {
   #resumeSlot = -1;
   #resumeMatchedHead = 0;
   #syncMatched = 0;
+  /** First slots of the keys being inserted. Lookups keep theirs in the heads they fill. */
   readonly #slotScratch: Int32Array;
 
   private constructor(
@@ -1602,7 +1603,8 @@ export class JoinTable {
     const stride = this.#stride;
     const level = this.#level;
     const hashes = scratch.hashes;
-    const starts = this.#slotScratch;
+    // The first slots go where the heads will: row k's slot is read before its head is written.
+    const starts = heads;
     const precomputed = this.#touch || level !== 0;
     if (precomputed) {
       for (let k = 0; k < count; k++)
@@ -1611,7 +1613,7 @@ export class JoinTable {
         // Touch every first slot before comparing: the misses overlap instead of serialising.
         let sink = 0;
         for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
-        if (sink === 0x7fff_ffff) heads[0] = 0;
+        if (sink === 0x7fff_ffff) starts[0] = starts[0] ?? 0;
       }
     }
     if (this.kind === "words") {
@@ -1789,7 +1791,8 @@ export class JoinTable {
     const rawOffsets = this.#rawOffsets;
     const rawBytes = this.#rawBytes;
     const rawViews = this.#rawViews;
-    const starts = this.#slotScratch;
+    // As in `lookup`: a row's first slot is read before its head replaces it.
+    const starts = heads;
     const useTouch =
       this.#touch && startK === 0 && startSlot < 0 && count >= 64 && count <= starts.length;
     if (useTouch && !shortOnly) {
@@ -1801,7 +1804,7 @@ export class JoinTable {
       }
       let sink = 0;
       for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
-      if (sink === 0x7fff_ffff) heads[0] = 0;
+      if (sink === 0x7fff_ffff) starts[0] = starts[0] ?? 0;
     }
 
     let matched = 0;
@@ -1840,7 +1843,7 @@ export class JoinTable {
               }
             }
           }
-          if (sink === 0x7fff_ffff) heads[wStart] = 0;
+          if (sink === 0x7fff_ffff) starts[wStart] = starts[wStart] ?? 0;
         }
         for (let k = wStart; k < wEnd; k++) {
           let head = 0;

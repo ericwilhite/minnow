@@ -726,7 +726,9 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
         expect(res.governor.usedBytes).toBe(0);
         expect(res.spill.bytesInUse).toBe(0);
         if ((res.join.profile.maxLevel ?? 0) >= 2) spillReach.reach("more than one spill level");
-        if (res.join.profile.spilledBytes > 0) spillReach.reach("zero-growth spill");
+        const { spilledBytes, peakHeldBytes } = res.join.profile;
+        if (spilledBytes > 0 && peakHeldBytes <= hashJoinMinimumBytes(makeSpec(kind)))
+          spillReach.reach("zero-growth spill");
       }
 
       // 2. Swapped build side: large build partition paired with much smaller probe partition.

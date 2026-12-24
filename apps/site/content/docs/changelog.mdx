@@ -204,16 +204,16 @@ for the semver and stored-format compatibility policy.
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
-- **Steady spilling and point reads under tight memory (`@minnowdb/core`).** Spilled hash joins now
-  reuse their working pool when the governor cannot grow the grant, right-size spilled chunk rows
-  and per-row tier-upgrade reserves (including 128-bit `NUMERIC` and wide-column joins), chunk
-  single-key partitions directly, route unmatchable `NULL` build rows out of hash partitions, and
-  build on the smaller side after partitioning, avoiding multi-second stalls and retry livelocks
-  under mixed read/write load. Spilled sorts omit duplicate normalized key bytes on disk, `GROUP BY`
-  coalesces small spilled partitions, bounds dictionary/constant variable-width aggregates per
-  group, and retries refused doubling with exact compacting growth instead of evicting, and unique
-  fixed-width point reads reserve only what a point probe needs so they do not queue behind waiting
-  writers.
+- **Steady spilling and point reads under tight memory (`@minnowdb/core`).** A query that
+  runs short of memory writes part of its rows to temporary storage. Several changes make this
+  faster, and make it finish where it could stall for seconds, run without end, or fail:
+  - Joins that run while other queries use most of the memory no longer split the same rows again
+    and again, and no longer read one side of the join once for every row of the other.
+  - Joins of tables with many `NUMERIC` columns complete under the same conditions.
+  - `UPDATE ... FROM` with several matches takes the first source row in that case too.
+  - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, and sorts write fewer bytes per row.
+  - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so more
+    of these reads run at once.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less

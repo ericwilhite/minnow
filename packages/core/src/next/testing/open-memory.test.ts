@@ -39,7 +39,8 @@ it.each(seedsFor("open-memory", [0x09e1, 0x09e2]))(
         expect(owner.core.harness.governor.usedBytes).toBe(0);
         reach.reach("opened");
       }),
-      { seed, numRuns: 60 },
+      // The cap at which a restore was seen to throw the budget's own error, with no SQLSTATE.
+      { seed, numRuns: 60, examples: [[22_675_456]] },
     );
   },
 );

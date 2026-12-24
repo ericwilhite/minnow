@@ -50,17 +50,24 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  *   waits); the batch stays borrowed and the join resumes it inside `ready()`.
  *
  * ## Spill: grant-or-spill, never refuse
- * - When the build store or table is refused memory the join partitions: 16 ways by the top bits
- *   of the level's hash (a mark join cannot partition by T: it uses one partition, processed in
- *   chunks). Every row goes to typed, checksummed spill pages (exec/spill-pages.ts). At the end of
- *   the build, partitions are read back while they fit (hybrid): their probe rows join at once;
- *   the others' probe rows are spilled too.
- * - After the probe, each spilled partition pair is joined by a sub-join one level down, whose
- *   hash bits are independent (join-keys.ts `levelHash`); it partitions again if it overflows.
- * - A partition that does not split (every row in one partition: a heavy-hitter key) or a mark
- *   join is processed in **chunks**: as many build pages as fit form a table, the whole probe run
- *   is replayed against it, per-probe-row state (matched, mark class) survives across chunks, and
- *   a final replay emits unmatched / mark rows. Bounded memory, always terminates.
+ * - When the build store or table is refused memory the join partitions by the top bits of the
+ *   level's hash: 16 ways at first, and 2 to 16 ways further down (`chooseFanout`: as many as the
+ *   partition needs). A mark join has one partition, as it cannot split by T. Every row goes to
+ *   typed, checksummed spill pages (exec/spill-pages.ts). At the end of the build, partitions are
+ *   read back while they fit (hybrid): their probe rows join at once; the others' are spilled too.
+ * - Right and full joins write build rows with a NULL key, which match nothing, to a run of their
+ *   own, and emit them from there. Other kinds drop them.
+ * - After the probe, each spilled partition pair is joined one level down, whose hash bits are
+ *   independent (join-keys.ts `levelHash`), in one of three ways:
+ *   - **Swapped**, when the probe side is clearly the smaller one and the join is inner or outer
+ *     without a residual: the table is built on the probe rows and the build rows stream by.
+ *   - **A sub-join** over the build rows, which splits again if they overflow.
+ *   - **Chunks**, for a partition that does not split (one hash, or a mark join): as many build
+ *     rows as fit form a table, the whole probe run is replayed against it, per-probe-row state
+ *     (matched, mark class) survives across chunks, and a final replay emits unmatched / mark rows.
+ *     Bounded memory, always terminates. A sub-join that cannot hold one page's rows does the same.
+ * - The rows of a sub-join or chunk leave the replay beside them room for its step, but keep half
+ *   of the pool themselves (`replayKeep`): the replay borrows before a chunk shrinks to a row.
  * - I/O per external pass ≈ 2 × (spilled build + spilled probe bytes); recursion adds passes.
  *
  * ## Memory
@@ -139,7 +146,7 @@ import {
 } from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { ColumnStore, columnStoreFixedBytes, nullConstant } from "./column-store.js";
-import { Charge, Pool, RowStep, SpillIo } from "./spill-pool.js";
+import { Charge, Pool, RowStep, SpillIo, SubCharge } from "./spill-pool.js";
 import { JoinTable, chunkKeys } from "./join-table.js";
 import { BuildDictCapture, BuildTextDict, ProbeTextDict } from "./join-text-dict.js";
 import { JoinCheckpoint } from "./join-checkpoint.js";
@@ -196,7 +203,10 @@ export interface VectorPredicate {
 export type HashJoinKind = Exclude<JoinKind, "cross">;
 
 export interface HashJoinSpec {
-  /** Modification joins visit duplicate build keys in source order. */
+  /**
+   * A row of either side meets the rows that match it in the order those were read, spilled or
+   * not: `UPDATE ... FROM` takes the first source row, and the target may be either side.
+   */
   readonly oldestFirst?: boolean;
   readonly kind: HashJoinKind;
   readonly probeTypes: readonly PhysicalType[];
@@ -426,12 +436,30 @@ function fitSpillChunkRows(
   return rows;
 }
 
+/** The most fixed bytes an output store of decimals takes once each is in the 128-bit tier. */
+const OUTPUT_DECIMAL_BYTES = 256 * 1024;
+
+/**
+ * Rows per chunk of an output store once the join is short of memory. A decimal column is widened
+ * in place when its first large value arrives, and with 2,048 rows that takes more than the 1 MiB
+ * reserve from 12 columns on, so one pair of rows would be refused. The fast paths that fill a
+ * whole 2,048-row chunk without `append` never take a decimal column: only a store that holds one
+ * gets smaller chunks.
+ */
+function tightOutputRows(types: readonly PhysicalType[], skipped: ReadonlySet<number>): number {
+  return types.some((type, c) => type.kind === "decimal" && !skipped.has(c))
+    ? fitSpillChunkRows(types, skipped, BATCH_ROWS, OUTPUT_DECIMAL_BYTES)
+    : BATCH_ROWS;
+}
+
 /**
  * Pool floor when the build side has live varlen columns: guarantees a near-reserve (1 MiB - 1)
  * build row and a coexisting near-reserve spill page fit within `minimum + 1 MiB reserve`
  * (governor rules 3-5, join-reserve-boundary law).
  */
 const VARLEN_BUILD_POOL_FLOOR = (1 << 20) + 192 * 1024;
+
+const NO_COLUMNS: ReadonlySet<number> = new Set();
 
 /** Active output chunk bytes actually allocated by `spec` (pruned/unused columns & kinds skipped). */
 function outputPoolBytes(spec: HashJoinSpec, layout: KeyLayout, correlated: number): number {
@@ -612,7 +640,10 @@ class Shared {
   readonly aligned = new Int32Array(this.#scratchBuf, BATCH_ROWS * 4, BATCH_ROWS);
   readonly pairBuild = new Int32Array(this.#scratchBuf, BATCH_ROWS * 8, BATCH_ROWS);
   readonly order = new Int32Array(this.#scratchBuf, BATCH_ROWS * 12, BATCH_ROWS);
-  /** Reused by `JoinTable.buildJob` (build phase only; disjoint from `pairBuild` in probe phase). */
+  /**
+   * Lent to `JoinTable.buildJob`, which writes it while it inserts keys. No probe batch is open
+   * then, so no pairs are held in it; a lookup never writes it.
+   */
   readonly slotScratch = this.pairBuild;
   readonly counts = new Int32Array(this.#scratchBuf, BATCH_ROWS * 16, FANOUT + 1);
   readonly markValidity = new Uint32Array(
@@ -700,6 +731,8 @@ class Shared {
    */
   readonly dictCaptureCols: ReadonlyMap<number, number>;
   readonly buildPart: ColumnStore;
+  /** Rows per chunk of each output store once memory is short (`tightOutputRows`). */
+  readonly #tightRows: Readonly<Record<"probeOut" | "buildOut" | "buildPart", number>>;
   readonly profile: HashJoinProfile = {
     rowsOut: 0,
     batchesOut: 0,
@@ -730,8 +763,6 @@ class Shared {
   readonly runTiers = new WeakMap<SpilledRun, Uint8Array>();
   /** Runs with a page of more than one row. The row of a one-row page is lent to the output. */
   readonly sharedPages = new WeakSet<SpilledRun>();
-  /** Active output chunk bytes used to size chunk-mode replay headroom. */
-  readonly outputKeepBytes: number;
   /** Compiled pre-gather residual filter for inner hash joins (null if unsupported or non-inner). */
   readonly preFilter: ResidualPreFilter | null;
   /** Reusable per-batch probe column views for `preFilter` (zero per-batch allocation). */
@@ -753,7 +784,6 @@ class Shared {
     this.charge = new Charge(context.grant);
     if (!this.charge.allocate(SCRATCH_BYTES))
       throw new RangeError("A join's minimum must be admitted before it is built");
-    this.outputKeepBytes = outputPoolBytes(spec, this.layout, this.correlated);
     const poolSize = poolBytes(spec, this.layout, this.correlated);
     const outputTarget = Math.min(
       BATCH_TARGET_BYTES,
@@ -863,8 +893,9 @@ class Shared {
       }
     }
     if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
+    const gatherTypes = this.gatherColumns.map((c) => columnOf(spec.buildTypes, c));
     this.buildPart = new ColumnStore(
-      this.gatherColumns.map((c) => columnOf(spec.buildTypes, c)),
+      gatherTypes,
       this.pool,
       allGatherVarlenCaptured
         ? { targetBytes: outputTarget, varlenBytes: 64 }
@@ -882,11 +913,13 @@ class Shared {
     }
     this.unusedProbe = unusedProbe;
     this.probeGatherColumns = spec.probeTypes.map((_, c) => c).filter((c) => !unusedProbe.has(c));
-    this.probeOut = new ColumnStore(
-      this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c)),
-      this.pool,
-      { targetBytes: outputTarget },
-    );
+    const probeGatherTypes = this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c));
+    this.probeOut = new ColumnStore(probeGatherTypes, this.pool, { targetBytes: outputTarget });
+    this.#tightRows = {
+      probeOut: tightOutputRows(probeGatherTypes, NO_COLUMNS),
+      buildOut: tightOutputRows(spec.buildTypes, droppedBuild),
+      buildPart: tightOutputRows(gatherTypes, NO_COLUMNS),
+    };
     this.probeDicts = this.probeGatherColumns.map((c) => {
       const type = columnOf(spec.probeTypes, c);
       return type.kind === "text" ? new ProbeTextDict(type, this.charge) : null;
@@ -1014,12 +1047,35 @@ class Shared {
   /**
    * Gives back the output buffers, and with them the room their step was lent. A spilled partition
    * measures its room before it starts, and buffers grown or widened for the one before would
-   * leave the pool in debt, which keeps a sub-join from using the grant.
+   * leave the pool in debt, which keeps a sub-join from using the grant. From here on the buffers
+   * are the small ones a tight step can widen.
    */
   releaseOutputs(): void {
-    for (const store of [this.probeOut, this.buildOut, this.buildPart]) store.release();
+    this.probeOut.release(this.#tightRows.probeOut);
+    this.buildOut.release(this.#tightRows.buildOut);
+    this.buildPart.release(this.#tightRows.buildPart);
     this.resetKeys();
     this.pool.settle();
+  }
+
+  /** One pair of rows found no room in the pair buffers: empties them, and makes them small ones. */
+  tightenPairs(): void {
+    for (const name of ["probeOut", "buildPart"] as const) {
+      const store = this[name];
+      if (store.chunkRows > this.#tightRows[name]) store.release(this.#tightRows[name]);
+      else store.reset(true);
+    }
+  }
+
+  /**
+   * The pool room that a store of spilled rows leaves to the replay after it: that replay's whole
+   * step (`step`), as long as the store has half of the room. A store with less would hold a row at
+   * a time and replay the other side for each of them, so the replay borrows for its step instead,
+   * and only what no loan could cover stays free for it.
+   */
+  replayKeep(step: number, atLeast = 0): number {
+    const lent = this.context.grant.lendable ?? Infinity;
+    return Math.min(step, Math.max(atLeast, step - lent, this.pool.lastingRoom >>> 1));
   }
 
   /**
@@ -1122,37 +1178,6 @@ const getBit = (bits: Uint32Array, i: number) => ((bits[i >>> 5] ?? 0) & (1 << (
 const setBit = (bits: Uint32Array, i: number) => {
   bits[i >>> 5] = (bits[i >>> 5] ?? 0) | (1 << (i & 31));
 };
-
-/**
- * Charge for a spilled sub-join or chunk: uses governor grant growth first when free (so the
- * spill pool stays open for staging/replay, and newly freed memory is adopted automatically),
- * then falls back to the pool's idle lastingRoom while preserving `keep` bytes of replay/staging
- * headroom and never touching loaned step bytes.
- */
-class SubCharge implements ByteCharge {
-  #fromGrant = 0;
-  constructor(
-    readonly grant: ByteCharge,
-    readonly pool: Pool,
-    readonly keep: number,
-  ) {}
-  allocate(bytes: number): boolean {
-    if (!this.pool.owes && this.grant.allocate(bytes)) {
-      this.#fromGrant += bytes;
-      return true;
-    }
-    return this.pool.lastingRoom - bytes >= this.keep && this.pool.allocate(bytes);
-  }
-  free(bytes: number): void {
-    const fromGrant = Math.min(bytes, this.#fromGrant);
-    if (fromGrant > 0) {
-      this.#fromGrant -= fromGrant;
-      this.grant.free(fromGrant);
-    }
-    const fromPool = bytes - fromGrant;
-    if (fromPool > 0) this.pool.free(fromPool);
-  }
-}
 
 /** Right-sized power-of-two fanout in `[2, FANOUT]` from total build bytes and what fit. */
 function chooseFanout(buildBytes: number, fittedBytes: number): number {
@@ -1466,10 +1491,13 @@ class Level {
       if (side === "probe" && parts.resident[p] === true) return false;
       const run = side === "build" ? parts.build[p] : parts.probe[p];
       if (run === undefined) return false;
-      const staged = side === "build" ? parts.buildStaging[p] : null;
-      // Rows of this partition that came earlier go first (`oldestFirst`).
+      const staged = (side === "build" ? parts.buildStaging : parts.probeStaging)[p];
+      // Rows of this partition that came earlier go first (`oldestFirst`), from either side.
       if (shared.spec.oldestFirst === true && staged && staged.rows > 0)
-        await shared.flush(staged, run, { run: this.level, partition: p });
+        await shared.flush(staged, run, {
+          run: side === "build" ? this.level : 0x1000 | this.level,
+          partition: p,
+        });
       shared.noteRunTiers(run, columns, rows);
       shared.keyPage(run, columns, rows, side);
       await shared.files.append(run, bytes, rows);
@@ -3756,6 +3784,9 @@ class Prober {
       });
     }
 
+    // Matched-only outputs reuse probe key vectors; outer ones need nulls, so gather non-fast cols.
+    const store = outer ? shared.buildOut : shared.buildPart;
+    if (batch.length > store.chunkRows) return this.#alignedAsPairs(identity, count);
     aligned.fill(-1, 0, batch.length);
     let anyMiss = false;
     const outerValidity = shared.markValidity;
@@ -3820,8 +3851,6 @@ class Prober {
       }
     }
     if (!outer && out.count === 0) return DONE;
-    // Matched-only outputs reuse probe key vectors; outer ones need nulls, so gather non-fast cols.
-    const store = outer ? shared.buildOut : shared.buildPart;
     shared.reset(store);
     const slowCols = level.anyBuildFast
       ? outer
@@ -3832,14 +3861,8 @@ class Prober {
         : columns;
     const gathered = store.appendFrom(level.store, slowCols, aligned, 0, batch.length);
     if (gathered < batch.length) {
-      // Too many build bytes for one aligned batch: emit as pairs instead.
       shared.reset(store);
-      if (shared.trackRowState) {
-        if (identity) shared.rowState.fill(0, 0, count);
-        else for (let k = 0; k < count; k++) shared.rowState[resident.rows[k] ?? 0] = 0;
-      }
-      this.#phase = 3;
-      return DONE;
+      return this.#alignedAsPairs(identity, count);
     }
     const buildCols = outer
       ? shared.buildColumns.map((c) =>
@@ -3893,6 +3916,17 @@ class Prober {
       columns: [...batch.columns, ...buildCols],
       selection: identity && out.count === batch.length ? null : out,
     });
+  }
+
+  /** The build side of one aligned batch does not fit its output store: phase 3 emits pairs instead. */
+  #alignedAsPairs(identity: boolean, count: number): Step {
+    const { rowState, resident, trackRowState } = this.shared;
+    if (trackRowState) {
+      if (identity) rowState.fill(0, 0, count);
+      else for (let k = 0; k < count; k++) rowState[resident.rows[k] ?? 0] = 0;
+    }
+    this.#phase = 3;
+    return DONE;
   }
 
   /** Phase 3: expands matches into dense pair batches (exact matches, class TRUE). */
@@ -5539,10 +5573,9 @@ class Prober {
       limit = Math.max(1, taken >> 1);
     }
     if (taken === 0) {
-      // One output pair is one bounded step: shrink arenas first so appendNeed/appendFromNeed
-      // measure row 0 across all columns from empty.
-      probeOut.reset(true);
-      buildOut.reset(true);
+      // One output pair is one bounded step: shrink the buffers first so appendNeed and
+      // appendFromNeed measure row 0 across all columns from empty.
+      shared.tightenPairs();
       this.#carry = n;
       this.#carryPreFiltered = skipResidual;
       // The one row of a single-row table is lent to the output, not copied.
@@ -10785,7 +10818,11 @@ export class HashJoin {
     return 4 * buildPage + 2 * probePage <= this.#shared.pool.room;
   }
 
-  /** Whether a spilled partition pair may swap build and probe to build on the smaller probe side. */
+  /**
+   * Whether a spilled partition pair may swap build and probe to build on the smaller probe side.
+   * An `oldestFirst` join never does: a swapped table is not chained oldest first, so the rows of
+   * one side would meet their matches out of order.
+   */
   #canSwap(build: SpilledRun, probe: SpilledRun): boolean {
     const kind = this.spec.kind;
     if (kind !== "inner" && kind !== "left" && kind !== "right" && kind !== "full") return false;
@@ -10834,8 +10871,9 @@ export class HashJoin {
         ? 0
         : shared.buildPart.stepBytesForTiers(buildTiers, shared.gatherColumns) +
           oneRowVarlenReserve(buildVarlens, buildPage, shared.buildPart.targetBytes);
-    const keep =
-      buildPage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve;
+    const keep = shared.replayKeep(
+      buildPage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve,
+    );
     const subCharge = new SubCharge(shared.charge, shared.pool, keep);
     const swapChunkRows = fitSpillChunkRows(
       this.spec.probeTypes,
@@ -11172,10 +11210,11 @@ export class HashJoin {
         ? 0
         : shared.probeOut.stepBytesForTiers(probeTiers, shared.probeGatherColumns) +
           oneRowVarlenReserve(probeVarlens, probePage, shared.probeOut.targetBytes);
-    const replayKeep = Math.max(
-      probePage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve,
-      stagingBytes(shared.buildTypes) + STAGING_TARGET_BYTES,
-    );
+    // A partition that splits again stages its rows beside the store.
+    const staging = stagingBytes(shared.buildTypes) + STAGING_TARGET_BYTES;
+    const replayStep =
+      probePage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve;
+    const replayKeep = shared.replayKeep(Math.max(replayStep, staging), staging);
     const subCharge = new SubCharge(shared.charge, shared.pool, replayKeep);
     const subChunkRows = fitSpillChunkRows(
       shared.buildTypes,
@@ -11361,9 +11400,11 @@ export class HashJoin {
             ? 0
             : shared.probeOut.stepBytesForTiers(probeTiers, shared.probeGatherColumns) +
               oneRowVarlenReserve(probeVarlens, probePage, shared.probeOut.targetBytes);
-        const keep = Math.max(
-          baseKeep,
-          probePage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve,
+        const keep = shared.replayKeep(
+          Math.max(
+            baseKeep,
+            probePage + Math.max(2 * keyPage, probeRowReserve + buildRowReserve) + outputReserve,
+          ),
         );
         // A single-row chunk lends its build row to the output. A probe page of one row is lent as
         // well; a page of more has its pairs gathered, one probe row at a time if need be.
