@@ -110,7 +110,7 @@ it("reports an unknown outcome when the refused bytes cannot be removed", async 
 });
 
 it("keeps relaxed commits and writes them, in order, once there is room", async () => {
-  const { log, store, length } = await open(false);
+  const { log, store, length, session } = await open(false);
   store.full = true;
   store.lands = 10;
   for (let k = 0; k < 3; k++) await log.append(new Uint8Array(100).fill(k));
@@ -121,12 +121,69 @@ it("keeps relaxed commits and writes them, in order, once there is room", async 
   store.full = false;
   await log.recover();
   expect(log.unsaved).toBe(false);
-  const { log: other, length: expected } = await open(false);
+  // As the same commits are stored without a refusal, byte for byte: a replay chains the frames.
+  const { log: other, session: expected } = await open(false);
   for (let k = 0; k < 3; k++) await other.append(new Uint8Array(100).fill(k));
+  await other.flush();
+  expect(await session.readLog(0, length())).toEqual(
+    await expected.readLog(0, expected.logLength()),
+  );
   await other.close();
-  expect(length()).toBe(expected());
   await log.close();
 });
+
+it("writes a commit acknowledged while the refused group was being written after that group", async () => {
+  const { log, session } = await open(false);
+  const append = session.appendLog.bind(session);
+  // The refusal comes while a second group is already queued behind the first.
+  let refuse!: () => void;
+  const written = new Promise<void>((resolve) => {
+    session.appendLog = async () => {
+      resolve();
+      await new Promise<void>((held) => (refuse = held));
+      throw new StoreQuotaError("no room");
+    };
+  });
+  for (let k = 0; k < 2; k++) await log.append(new Uint8Array(100).fill(k));
+  await written;
+  for (let k = 2; k < 4; k++) await log.append(new Uint8Array(100).fill(k));
+  refuse();
+  await expect.poll(() => log.refused).not.toBeNull();
+  session.appendLog = append;
+  await log.recover();
+  const { log: other, session: expected } = await open(false);
+  for (let k = 0; k < 4; k++) await other.append(new Uint8Array(100).fill(k));
+  await other.flush();
+  expect(await session.readLog(0, session.logLength())).toEqual(
+    await expected.readLog(0, expected.logLength()),
+  );
+  await other.close();
+  await log.close();
+});
+
+it.each([true, false])(
+  "cuts a log that a recycle started anew at its own end (strict: %s)",
+  async (strict) => {
+    const { log, store, session, length } = await open(strict);
+    await log.durable(await log.append(new Uint8Array(300)));
+    const cut = log.beginRecycle();
+    await log.flushEncoded();
+    await session.resetLog();
+    await log.finishRecycle({ salt: 2, firstLsn: cut + 1, rootSequence: 2 });
+    // The first commit of the new log is refused: its end is 0, not where the old log ended.
+    store.full = true;
+    store.lands = 60;
+    const lsn = await log.append(new Uint8Array(100));
+    expect(await outcome(log.durable(lsn))).toBeInstanceOf(StoreQuotaError);
+    expect(log.failure).toBeNull();
+    expect([...new Set(store.cuts)]).toEqual([0]);
+    expect(length()).toBe(0);
+    store.full = false;
+    await log.recover();
+    expect(log.unsaved).toBe(false);
+    await log.close();
+  },
+);
 
 it("says at close that relaxed commits were not stored", async () => {
   const { log, store } = await open(false);
