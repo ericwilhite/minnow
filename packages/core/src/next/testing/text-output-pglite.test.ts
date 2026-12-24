@@ -56,21 +56,27 @@ for (const seed of seedsFor("text-output", [47065, 47066]))
             }
             const table = core.harness.path.catalog.tableByName(name);
             if (!table) throw new Error("Missing table");
-            await core.insertVectors(table, {
+            // A NUMERIC past 2^127 - 1 without its point is not stored (docs: sql/ddl, "Column
+            // types"), so its text comes from a constant.
+            const input = c.input ?? "",
+              past = s.family === 3 && input.replace(/\D/gu, "").length > 39;
+            const stored = core.insertVectors(table, {
               length: 1,
               selection: null,
               columns: [outputVector({ kind: "float64" }, id), outputVector(c.type, c.value)],
             });
+            if (past) {
+              await expect(stored).rejects.toMatchObject({ sqlState: "0A000" });
+              reach.reach("numeric past the stored limit");
+            } else await stored;
             await pg.query(`INSERT INTO ${name} VALUES($1,$2::${c.sqlType})`, [id, c.input]);
-            const source =
-                s.scope === 0
-                  ? `${name} WHERE i=${String(id)}`
-                  : `(SELECT v FROM ${name} WHERE i=${String(id)})q`,
+            const from = past ? `(SELECT '${input}'::numeric v)c` : `${name} WHERE i=${String(id)}`,
+              source = s.scope === 0 ? from : `(SELECT v FROM ${from})q`,
               value = s.family === 15 ? "v::text" : "v",
               select = `SELECT v::text t,'x'::text||${value} lhs,${value}||'y'::text rhs FROM ${source}`,
               sql =
                 s.scope === 2
-                  ? `WITH z AS(SELECT v FROM ${name} WHERE i=${String(id)}) SELECT v::text t,'x'::text||${value} lhs,${value}||'y'::text rhs FROM z`
+                  ? `WITH z AS(SELECT v FROM ${from}) SELECT v::text t,'x'::text||${value} lhs,${value}||'y'::text rhs FROM z`
                   : select;
             const expected = (await pg.query(sql)).rows,
               actual = await core.execute(sql);
@@ -116,6 +122,7 @@ for (const seed of seedsFor("text-output", [47065, 47066]))
           numRuns: 96,
           examples: [
             ...Array.from({ length: 16 }, (_, family) => [{ ...base, family }] as [OutputShape]),
+            [{ ...base, family: 3, scale: 12 }],
             [{ ...base, family: 8, scale: 0 }],
             [{ ...base, family: 7, scale: 0 }],
             [{ ...base, family: 9, scale: 1 }],

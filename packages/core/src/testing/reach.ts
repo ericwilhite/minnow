@@ -8154,6 +8154,7 @@ export const SINGLE_ROW_REACH = [
 export const CONCAT_SLICE_REACH = ["complete", "cancel", "bitmap yield", "zero"] as const;
 
 export const TEXT_OUTPUT_REACH = [
+  "numeric past the stored limit",
   "int2",
   "int4",
   "int8",
