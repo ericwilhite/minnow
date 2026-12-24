@@ -25,7 +25,7 @@ import { column, schema, table } from "../../engine/schema.js";
 import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
 import { UNLIMITED } from "../page/memory-extents.js";
 import type { ExtentList } from "../storage/extent-list.js";
-import type { ExtentRef } from "../storage/extents.js";
+import type { ExtentRef, ExtentWriter } from "../storage/extents.js";
 import { SimBackend } from "../storage/sim-disk.js";
 import { captureWriterExtents, capturedWriterReferences } from "../storage/writer-extents.js";
 import { WRITER_INVENTORY_WINDOW } from "../storage/writer-inventory.js";
@@ -54,12 +54,52 @@ const end = (extents: Iterable<ExtentRef>, list: ExtentList) => {
     if (!pages.has(offset)) last = Math.max(last, offset + length);
   return last;
 };
+/** Set while another writer takes the room below that a move of tables' metadata counted on. */
+let crowded = false;
+/** The most extents a move of tables' metadata wrote that was then given up. */
+let givenUp = 0;
 beforeEach(() => {
   sealed.clear();
   moves.length = 0;
+  crowded = false;
+  givenUp = 0;
   const open = WritePathImpl.open.bind(WritePathImpl);
   vi.spyOn(WritePathImpl, "open").mockImplementation((input) => {
     const { space } = input;
+    const begin = space.beginWrite.bind(space);
+    let other: ExtentWriter | null = null;
+    /** Fills every hole of 4 KB or more below the end of the data. */
+    const fill = async () => {
+      if (!crowded || other !== null) return;
+      other = begin("the room below");
+      for (;;) {
+        const { largest } = need(space.freeSpaceBelow?.(space.stats.dataBytes));
+        if (largest < 4096) return;
+        await other.write([new Uint8Array(largest)]);
+      }
+    };
+    const leave = async () => {
+      const writer = other;
+      other = null;
+      await writer?.abort();
+    };
+    space.beginWrite = (label, options) => {
+      const writer = begin(label, options);
+      if (label !== "compact tail relocate") return writer;
+      const write = writer.write.bind(writer);
+      writer.write = async (...input) => {
+        // The engine looks for room again before each table's metadata: taken as this one writes.
+        if ((writer.extentOrdinal ?? 0) > WRITER_INVENTORY_WINDOW) await fill();
+        return write(...input);
+      };
+      const abort = writer.abort.bind(writer);
+      writer.abort = async () => {
+        givenUp = Math.max(givenUp, writer.extentOrdinal ?? 0);
+        await abort();
+        await leave();
+      };
+      return writer;
+    };
     const publish = space.publish.bind(space);
     let list: ExtentList = [];
     space.publish = async (root, change) => {
@@ -77,6 +117,7 @@ beforeEach(() => {
       }
       const generation = await publish(root, change);
       list = change.list ?? [];
+      await leave();
       for (const [label, count] of sizes)
         sealed.set(label, Math.max(sealed.get(label) ?? 0, count));
       return generation;
@@ -295,6 +336,32 @@ it("migrates 200 tables together, then compacts and opens again", async () => {
     expect(await db.checkIntegrity()).toMatchObject({ ok: true, issues: [] });
     movedLower("migrated");
     expect(sealed.get("compact tail relocate")).toBeGreaterThan(WRITER_INVENTORY_WINDOW);
+  } finally {
+    await db.close().catch(() => undefined);
+  }
+});
+
+it("gives up a move of 150 tables' metadata that finds no room below", async () => {
+  const count = 150;
+  const db = await open(new FastSimDisk({ seed: 1 }), 64);
+  try {
+    await db.transaction(async (tx) => {
+      for (let k = 0; k < count; k++)
+        await tx.execute(`CREATE TABLE f${String(k)} (id INT PRIMARY KEY, w TEXT)`);
+    });
+    for (let k = 0; k < count; k++)
+      await db.execute(
+        `INSERT INTO f${String(k)} SELECT g, repeat('z', 200) FROM generate_series(1, 60) x(g)`,
+      );
+    await db.compact();
+    for (let k = 0; k < count; k++) await db.execute(`DELETE FROM f${String(k)} WHERE id > 20`);
+    // With 64 extents written lower, the next finds the room gone and lands past them all.
+    crowded = true;
+    await db.compact();
+    movedLower("no room below");
+    expect(givenUp).toBeGreaterThan(WRITER_INVENTORY_WINDOW);
+    expect((await db.query("SELECT count(*)::int FROM f149")).tuples()).toEqual([[20]]);
+    expect(await db.checkIntegrity()).toMatchObject({ ok: true, issues: [] });
   } finally {
     await db.close().catch(() => undefined);
   }
