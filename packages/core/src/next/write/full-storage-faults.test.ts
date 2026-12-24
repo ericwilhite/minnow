@@ -29,6 +29,7 @@ import {
   INT,
   ints,
   rowsOf,
+  rules,
   tableInput,
   TEXT,
   texts,
@@ -451,3 +452,44 @@ it.each(["before the check", "for the first piece of its sort", "once its sort i
     await harness.close();
   },
 );
+
+/** A relaxed commit of one row that is told at once, before it is stored. */
+async function acknowledged(path: WritePathImpl, table: number) {
+  const tx = await path.begin();
+  const statement = tx.statement({ rules });
+  await statement.table(table).insert(batch(ints([5]), texts(["x".repeat(5000)])), null);
+  await statement.end();
+  return tx.commit(null);
+}
+
+it.each(["before the close", "while it closes", "after the close"] as const)(
+  "tells a relaxed receipt first asked %s that the close lost its commit",
+  async (when) => {
+    const { harness, disk, table } = await opened("relaxed");
+    const { path } = harness;
+    disk.fill();
+    const receipt = await acknowledged(path, table);
+    await expect.poll(() => path.storageFull).not.toBeNull();
+    let told: Promise<Error | null> | undefined;
+    if (when === "before the close") told = settled(receipt.durable);
+    const closing = settled(harness.close());
+    if (when === "while it closes") told = settled(receipt.durable);
+    const lost = await closing;
+    expect(lost).toBeInstanceOf(StoreQuotaError);
+    told ??= settled(receipt.durable);
+    const answer = await Promise.race([
+      told,
+      new Promise((resolve) => setTimeout(resolve, 2_000, "no answer")),
+    ]);
+    expect(answer).toBe(lost);
+  },
+);
+
+it("says at close that a failed log lost relaxed commits", async () => {
+  const { harness, session, table } = await opened("relaxed");
+  const { path } = harness;
+  session.appendLog = () => Promise.reject(new Error("I/O error"));
+  await acknowledged(path, table);
+  await expect.poll(() => path.failure).toBeInstanceOf(WritePathFailedError);
+  expect(await settled(harness.close())).toBe(path.failure);
+});

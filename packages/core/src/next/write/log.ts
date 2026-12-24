@@ -173,6 +173,8 @@ export class LogAppender {
     readonly resolve: () => void;
     readonly reject: (error: Error) => void;
   }> = [];
+  /** What `close` reported when it lost acknowledged frames: a receipt asked later hears it too. */
+  #lost: Error | null = null;
   /** A refused reset (`refuseRecycle`, relaxed mode): the incarnation `recover` switches to. */
   #switch: LogIncarnation | null = null;
   readonly #onFailure: (error: Error) => void;
@@ -641,6 +643,7 @@ export class LogAppender {
   stored(lsn: number): Promise<void> | null {
     if (this.#strict || this.#failure !== null || lsn <= this.#durable.lsn)
       return this.durable(lsn);
+    if (this.#lost !== null) return Promise.reject(this.#lost);
     return this.#wait(lsn, true);
   }
 
@@ -955,6 +958,7 @@ export class LogAppender {
       this.#queuedCost = 0;
       this.#dropDeferred();
       if (unsaved !== null) {
+        this.#lost = unsaved;
         for (const waiter of this.#waiters.splice(0)) waiter.reject(unsaved);
         throw unsaved;
       }

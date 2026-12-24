@@ -334,7 +334,8 @@ export interface WritePath {
    * transactions (rolled back) and pending begins with `WritePathClosedError`. Idempotent.
    * Existing read snapshots remain caller-owned: their resident rows and native row account
    * stay charged until those callers release the last pin after execution settles. Close
-   * transfers that lifetime without copying or waiting on the readers themselves.
+   * transfers that lifetime without copying or waiting on the readers themselves. Rejects, once
+   * all is released, when it loses relaxed commits: full storage or a failed log never took them.
    */
   close(): Promise<void>;
 }
@@ -378,7 +379,10 @@ export interface CommitReceipt {
   readonly wrote: boolean;
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;
-  /** Resolves when the commit is durable (at once when nothing was written). */
+  /**
+   * Resolves when the commit is durable (at once when nothing was written). Rejects when a close
+   * lost it, also when first asked after that close.
+   */
   readonly durable: Promise<void>;
 }
 
