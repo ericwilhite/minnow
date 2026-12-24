@@ -3119,8 +3119,9 @@ describe("window: a streamed partition across ring slides", () => {
       for (const batch of batchesOf(types, rows, { batchRows: 2048 })) {
         expect(topK.add(batch)).toBe(true);
       }
-      expect(topK.liveRows).toBe(40_000);
-      expect(topK.evicted).toBe(18_000);
+      // Buffered mode (k = 100 > 16) holds up to bufCap pending tail rows per group until flush/planEmit.
+      expect(topK.liveRows).toBeGreaterThanOrEqual(40_000);
+      expect(topK.liveRows).toBeLessThanOrEqual(40_500);
       expect(topK.needsCompaction()).toBe(false);
       // Peer link arrays (12 bytes/row across capacity >= 58,000) are charged inside chargedBytes.
       expect(topK.chargedBytes).toBeGreaterThanOrEqual(58_000 * (12 + 12 + 9));
@@ -3128,6 +3129,8 @@ describe("window: a streamed partition across ring slides", () => {
       // 2. Cooperative compactJob yields multiple times under a 0 ms slice budget and preserves
       //    exact live rows and ranks.
       const beforePlan = topK.planEmit();
+      expect(topK.liveRows).toBe(40_000);
+      expect(topK.evicted).toBe(18_000);
       if (beforePlan === null) throw new Error("expected beforePlan");
       const beforePairs: string[] = [];
       for (let i = 0; i < beforePlan.totalOut; i++) {
@@ -3176,7 +3179,7 @@ describe("window: a streamed partition across ring slides", () => {
     }
   });
 
-  it("excludes undeclared and wide NUMERIC sort keys from GroupedTopK while keeping fixed-scale safe NUMERIC (E-3)", async () => {
+  it("keeps wide and undeclared NUMERIC keys in GroupedTopK for small k while handing off large decExact sets (E-3, H2)", async () => {
     const order = [
       { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
     ];
@@ -3185,13 +3188,100 @@ describe("window: a streamed partition across ring slides", () => {
     ).toBe(true);
     expect(
       groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: null }], [0], order),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: 2 }], [0], order),
-    ).toBe(false);
+    ).toBe(true);
     expect(
-      groupedTopKSortable([INT, { kind: "decimal", precision: 18, scale: 2 }], [0], order),
-    ).toBe(false);
+      groupedTopKSortable([INT, { kind: "decimal", precision: 18, scale: 4 }], [0], order),
+    ).toBe(true);
+
+    // Small k (k = 10, 1,000 groups): stays resident in GroupedTopK even with wide decExact values.
+    const wideTypes: PhysicalType[] = [INT, { kind: "decimal", precision: 18, scale: 4 }, INT];
+    const gov = new Governor(64 << 20);
+    const grant = await gov.admit({ label: "h2-dec", minimumBytes: 48 << 20, spillable: false });
+    try {
+      const mkWideBatch = (start: number, count: number, groups: number): Batch => {
+        const g = new Int32Array(count);
+        const id = new Int32Array(count);
+        const coeff: bigint[] = [];
+        for (let i = 0; i < count; i++) {
+          const idx = start + i;
+          g[i] = idx % groups;
+          id[i] = idx;
+          // Values past 2^53 force wide bigint representation -> decExact Map entries.
+          coeff.push(10_000_000_000_000_000n + BigInt((idx * 48271) % 1_000_003));
+        }
+        return {
+          length: count,
+          selection: null,
+          columns: [
+            {
+              form: "flat",
+              type: INT,
+              length: count,
+              validity: null,
+              data: { layout: "i32", values: g },
+            },
+            {
+              form: "flat",
+              type: { kind: "decimal", precision: 18, scale: 4 },
+              length: count,
+              validity: null,
+              data: {
+                layout: "decimal",
+                scale: 4,
+                scales: null,
+                specials: null,
+                coefficients: { repr: "wide", values: coeff },
+              },
+            },
+            {
+              form: "flat",
+              type: INT,
+              length: count,
+              validity: null,
+              data: { layout: "i32", values: id },
+            },
+          ],
+        };
+      };
+
+      const smallK = new GroupedTopK(
+        wideTypes,
+        [0],
+        order,
+        10,
+        "row_number",
+        new KeptCharge(grant),
+      );
+      try {
+        for (let off = 0; off < 16_384; off += 2048)
+          expect(smallK.add(mkWideBatch(off, 2048, 1000))).toBe(true);
+        expect(smallK.shouldFallbackToSpillSort(56 << 20, 400_000)).toBe(false);
+      } finally {
+        smallK.close();
+      }
+
+      // Large k with high retention (k = 1000, 4,200 groups, 300k rows): hands off early to avoid large decExact Map.
+      const largeK = new GroupedTopK(
+        wideTypes,
+        [0],
+        order,
+        1000,
+        "dense_rank",
+        new KeptCharge(grant),
+      );
+      try {
+        for (let off = 0; off < 10_240; off += 2048)
+          expect(largeK.add(mkWideBatch(off, 2048, 4200))).toBe(true);
+        expect(largeK.shouldFallbackToSpillSort(56 << 20, 300_000)).toBe(true);
+      } finally {
+        largeK.close();
+      }
+    } finally {
+      grant.close();
+    }
   });
 
   it("rolls back dense_rank state cleanly at every allocation refusal point against a model (E-4)", () => {
@@ -3443,7 +3533,8 @@ describe("window: a streamed partition across ring slides", () => {
       spillable: false,
     });
     if (grant === null) throw new Error("expected grant");
-    // 1. Small k (k = 2) with 10,000 groups (maxKept = 20,000 > TOP_K_GROUP_BUDGET): must stay in GroupedTopK.
+    // 1. Small k (k = 2) with 10,000 groups of 5 rows (40% kept): stays in GroupedTopK.
+    //    High retention (k = 8, 40,000 groups of 10 rows -> 80% kept, H3): switches to GroupedRows.
     const smallK = new GroupedTopK(
       types,
       [0],
@@ -3454,16 +3545,38 @@ describe("window: a streamed partition across ring slides", () => {
       true,
     );
     try {
-      const sample: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+      const sample: Row[] = Array.from({ length: 24_000 }, (_, i) => [
         i % 10_000,
         (i * 37) % 1000,
         i,
       ]);
       for (const b of batchesOf(types, sample, { batchRows: 2048 }))
         expect(smallK.add(b)).toBe(true);
-      expect(smallK.shouldSwitchToGroupedRows(64 << 20, 20_000)).toBe(false);
+      expect(smallK.shouldSwitchToGroupedRows(64 << 20, 50_000)).toBe(false);
     } finally {
       smallK.close();
+    }
+
+    const highRetK8 = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      8,
+      "rank",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      const sample: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+        i % 10_000,
+        (i * 37) % 1000,
+        i,
+      ]);
+      for (const b of batchesOf(types, sample, { batchRows: 2048 }))
+        expect(highRetK8.add(b)).toBe(true);
+      expect(highRetK8.shouldSwitchToGroupedRows(64 << 20, 100_000)).toBe(true);
+    } finally {
+      highRetK8.close();
     }
 
     // 2. Narrow INT rows with large k (k = 1000), 4,200 groups, estimatedRows = 1_000_000, room = 64 MB:
@@ -3766,18 +3879,18 @@ describe("window: a streamed partition across ring slides", () => {
           yields++;
         }
         expect(yields).toBeGreaterThanOrEqual(5);
-        expect(plan).not.toBeNull();
+        if (plan === null) throw new Error("planEmitJob returned null");
         const afterPlan = topK.chargedBytes;
-        const slicedIds = Array.from(plan!.ids);
-        const slicedRanks = Array.from(plan!.ranks);
-        const slicedStarts = Array.from(plan!.starts);
-        const slicedGroups = Array.from(plan!.groupOf);
+        const slicedIds = Array.from(plan.ids);
+        const slicedRanks = Array.from(plan.ranks);
+        const slicedStarts = Array.from(plan.starts);
+        const slicedGroups = Array.from(plan.groupOf);
         const syncPlan = topK.planEmit();
-        expect(syncPlan).not.toBeNull();
-        expect(slicedIds).toEqual(Array.from(syncPlan!.ids));
-        expect(slicedRanks).toEqual(Array.from(syncPlan!.ranks));
-        expect(slicedStarts).toEqual(Array.from(syncPlan!.starts));
-        expect(slicedGroups).toEqual(Array.from(syncPlan!.groupOf));
+        if (syncPlan === null) throw new Error("planEmit returned null");
+        expect(slicedIds).toEqual(Array.from(syncPlan.ids));
+        expect(slicedRanks).toEqual(Array.from(syncPlan.ranks));
+        expect(slicedStarts).toEqual(Array.from(syncPlan.starts));
+        expect(slicedGroups).toEqual(Array.from(syncPlan.groupOf));
 
         // Abort mid-way through runSliced(planEmitJob): generator finally must run and restore
         // chargedBytes cleanly (no leaked temp sort buffer or uncommitted plan arrays).
@@ -3798,16 +3911,21 @@ describe("window: a streamed partition across ring slides", () => {
     // L2: aborting WindowOperator mid-compaction must close compactJob via finally so zero
     // compaction bytes remain charged on topK or the grant after op.closed.
     {
-      const origCompactJob = GroupedTopK.prototype.compactJob;
+      const compactDesc = Object.getOwnPropertyDescriptor(GroupedTopK.prototype, "compactJob");
+      const origCompactJob = compactDesc?.value as
+        ((this: GroupedTopK, slice: Slice) => Generator<void, boolean, undefined>) | undefined;
+      if (!origCompactJob) throw new Error("missing GroupedTopK.prototype.compactJob");
       let capturedTopK: GroupedTopK | null = null;
       let step = 0;
       const ac = new AbortController();
+      const setCaptured = (tk: GroupedTopK): void => {
+        capturedTopK = tk;
+      };
       vi.spyOn(GroupedTopK.prototype, "compactJob").mockImplementation(function (
         this: GroupedTopK,
-        slice: Slice,
       ) {
-        capturedTopK = this;
-        const inner = origCompactJob.call(this, slice);
+        setCaptured(this);
+        const inner = origCompactJob.call(this, new Slice(0));
         const origNext = inner.next.bind(inner);
         inner.next = () => {
           if (++step === 2) ac.abort(new Error("stop compact"));
@@ -3830,25 +3948,24 @@ describe("window: a streamed partition across ring slides", () => {
         };
         const op = new WindowOperator(
           {
-            topK: 300,
+            topK: 16,
             types,
             partitionBy: [0],
             orderBy,
             functions: [{ fn: "dense_rank", arg: null, frame: null, type: BIG }],
             roomBytes: 256 << 20,
-            estimatedRows: 3_000_000,
           },
           { grant, spill: new MemorySpillService(), queryId: 1, signal: ac.signal },
           sink,
         );
         let caught: unknown = null;
         try {
-          for (let off = 0; off < 600_000; off += 2048) {
+          for (let off = 0; off < 60_000; off += 2048) {
             const b = mkBatch(
               off,
               2048,
-              (i) => i % 400,
-              (i) => -((i / 3) | 0),
+              (i) => i % 200,
+              (i) => -((i / 2) | 0),
             );
             if (op.push(b) === "blocked") await op.ready();
           }
@@ -3866,6 +3983,692 @@ describe("window: a streamed partition across ring slides", () => {
         expect(gov.usedBytes).toBe(0);
       } finally {
         vi.restoreAllMocks();
+      }
+    }
+  });
+
+  it("kills remaining window top-K mutants: post-compaction peerTail/peerCount, handover 1.15x, decExact compaction/refusal/NaN growth, compact-retry transfer, and extended refusal fuzz (M1)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const ascOrder: SortColumn[] = [
+      { column: 1, direction: "asc", nulls: "last", collation: null },
+    ];
+    const mkIntBatch = (rows: ReadonlyArray<[number, number, number]>): Batch => {
+      const n = rows.length;
+      const g = new Int32Array(n);
+      const v = new Int32Array(n);
+      const id = new Int32Array(n);
+      for (let i = 0; i < n; i++) {
+        const r = rows[i];
+        if (!r) throw new Error("missing row");
+        g[i] = r[0];
+        v[i] = r[1];
+        id[i] = r[2];
+      }
+      return {
+        length: n,
+        selection: null,
+        columns: [
+          {
+            form: "flat",
+            type: INT,
+            length: n,
+            validity: null,
+            data: { layout: "i32", values: g },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: n,
+            validity: null,
+            data: { layout: "i32", values: v },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: n,
+            validity: null,
+            data: { layout: "i32", values: id },
+          },
+        ],
+      };
+    };
+    const readIntPlan = (tk: GroupedTopK): string[] => {
+      const p = tk.planEmit();
+      if (p === null) throw new Error("planEmit null");
+      const out: string[] = [];
+      for (let i = 0; i < p.totalOut; i++) {
+        const idx = p.ids[i] ?? 0;
+        const c = idx >>> tk.store.chunkShift;
+        const r = idx & tk.store.chunkMask;
+        const gv =
+          (tk.store.chunk(0, c).data as { layout: "i32"; values: Int32Array }).values[r] ?? 0;
+        const iv =
+          (tk.store.chunk(2, c).data as { layout: "i32"; values: Int32Array }).values[r] ?? 0;
+        out.push(`${String(gv)}:${String(iv)}:${String(p.ranks[i])}`);
+      }
+      return out.sort();
+    };
+    const modelDenseInt = (rows: ReadonlyArray<[number, number, number]>, k: number): string[] => {
+      const byG = new Map<number, Array<[number, number, number]>>();
+      for (const r of rows) {
+        let l = byG.get(r[0]);
+        if (!l) byG.set(r[0], (l = []));
+        l.push(r);
+      }
+      const out: string[] = [];
+      for (const [g, l] of byG) {
+        l.sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+        let rk = 0;
+        let prev = NaN;
+        for (const r of l) {
+          if (r[1] !== prev) {
+            rk++;
+            prev = r[1];
+          }
+          if (rk > k) break;
+          out.push(`${String(g)}:${String(r[2])}:${String(rk)}`);
+        }
+      }
+      return out.sort();
+    };
+
+    // 1. Kills `wrong peerTail after compaction` & `wrong peerCount after compaction`:
+    //    Insert ties across multiple ranks, trigger eviction + compaction, then insert MORE ties
+    //    to surviving peer groups (tests peerTail) AND better keys that evict surviving multi-peer
+    //    groups (tests peerCount -> liveRows & subsequent compaction).
+    for (const k of [4, 20]) {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "m1-peers",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(types, [0], ascOrder, k, "dense_rank", grant);
+      try {
+        const all: Array<[number, number, number]> = [];
+        let id = 1;
+        // Phase A: create multi-peer groups (each value appears 5 times), then push worse & better
+        // keys so evictions happen before compaction.
+        const phaseA: Array<[number, number, number]> = [];
+        for (let g = 0; g < 3; g++) {
+          for (let v = 100; v >= 100 - k - 5; v--) {
+            for (let rep = 0; rep < 5; rep++) phaseA.push([g, v, id++]);
+          }
+        }
+        all.push(...phaseA);
+        for (let off = 0; off < phaseA.length; off += 256) {
+          expect(tk.add(mkIntBatch(phaseA.slice(off, off + 256)))).toBe(true);
+        }
+        expect(tk.compact()).toBe(true);
+        expect(tk.evicted).toBe(0);
+
+        // Phase B: append new ties to EVERY surviving peer group (if peerTail wasn't updated at
+        // compaction, new ties overwrite peerNext[newRep] and silently drop 4 of 5 existing peers!).
+        const phaseB: Array<[number, number, number]> = [];
+        for (let g = 0; g < 3; g++) {
+          for (let v = 100 - k - 5; v <= 100 - 4; v++) {
+            phaseB.push([g, v, id++]);
+            phaseB.push([g, v, id++]);
+          }
+        }
+        all.push(...phaseB);
+        expect(tk.add(mkIntBatch(phaseB))).toBe(true);
+        expect(readIntPlan(tk)).toEqual(modelDenseInt(all, k));
+        expect(tk.liveRows).toBe(modelDenseInt(all, k).length);
+
+        // Phase C: insert strictly better keys to evict surviving multi-peer groups (if peerCount
+        // wasn't preserved at compaction, liveRows drifts and compact() produces wrong output!).
+        const phaseC: Array<[number, number, number]> = [];
+        for (let g = 0; g < 3; g++) {
+          for (let v = 1; v <= 3; v++) phaseC.push([g, v, id++]);
+        }
+        all.push(...phaseC);
+        expect(tk.add(mkIntBatch(phaseC))).toBe(true);
+        expect(tk.compact()).toBe(true);
+        const want = modelDenseInt(all, k);
+        expect(tk.liveRows).toBe(want.length);
+        expect(readIntPlan(tk)).toEqual(want);
+      } finally {
+        tk.close();
+        grant.close();
+      }
+    }
+
+    // 2. Kills `handover threshold 1.15x -> 4x`: when projected total is ~1.8x roomBytes
+    //    (above 1.15x, well below 4x), shouldFallbackToSpillSort MUST return true.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "m1-handover",
+        minimumBytes: 32 << 20,
+        spillable: false,
+      });
+      const tk = new GroupedTopK(types, [0], ascOrder, 1000, "row_number", grant);
+      try {
+        const rows: Array<[number, number, number]> = Array.from({ length: 16_384 }, (_, i) => [
+          i % 1000,
+          (i * 48271) % 1_000_003,
+          i,
+        ]);
+        for (let off = 0; off < rows.length; off += 2048) {
+          expect(tk.add(mkIntBatch(rows.slice(off, off + 2048)))).toBe(true);
+        }
+        // Choose roomBytes where held >= 20% room AND projected total for 100k rows (~6 MB) is ~1.8x room.
+        const room = 3_500_000;
+        expect(tk.chargedBytes).toBeGreaterThanOrEqual(Math.floor(room * 0.2));
+        expect(tk.shouldFallbackToSpillSort(room, 100_000)).toBe(true);
+      } finally {
+        tk.close();
+        grant.close();
+      }
+    }
+
+    // 3. Kills `decExact charge not freed at compaction`, `later key refusal leaks earlier key
+    //    decExact charge`, and `stored NaN lost when key arrays grow`.
+    {
+      const decType: PhysicalType = { kind: "decimal", precision: null, scale: null };
+      const twoDecTypes: PhysicalType[] = [INT, decType, decType, INT];
+      const twoDecOrder: SortColumn[] = [
+        { column: 1, direction: "asc", nulls: "last", collation: null },
+        { column: 2, direction: "asc", nulls: "last", collation: null },
+      ];
+      const mkDecBatch = (
+        entries: ReadonlyArray<{ g: number; k1: bigint | "NaN"; k2: bigint | "NaN"; id: number }>,
+      ): Batch => {
+        const n = entries.length;
+        const g = new Int32Array(n);
+        const id = new Int32Array(n);
+        const mkDecCol = (pick: (e: (typeof entries)[number]) => bigint | "NaN"): Vector => {
+          const specials = new Uint8Array(n);
+          const scales = new Uint16Array(n);
+          const coeffs: bigint[] = [];
+          for (let i = 0; i < n; i++) {
+            const entry = entries[i];
+            if (!entry) throw new Error("missing entry");
+            const v = pick(entry);
+            if (v === "NaN") {
+              specials[i] = 1;
+              coeffs.push(0n);
+            } else {
+              coeffs.push(v);
+            }
+          }
+          return {
+            form: "flat",
+            type: decType,
+            length: n,
+            validity: null,
+            data: {
+              layout: "decimal",
+              scale: null,
+              scales,
+              specials,
+              coefficients: { repr: "wide", values: coeffs },
+            },
+          };
+        };
+        for (let i = 0; i < n; i++) {
+          const entry = entries[i];
+          if (!entry) throw new Error("missing entry");
+          g[i] = entry.g;
+          id[i] = entry.id;
+        }
+        return {
+          length: n,
+          selection: null,
+          columns: [
+            {
+              form: "flat",
+              type: INT,
+              length: n,
+              validity: null,
+              data: { layout: "i32", values: g },
+            },
+            mkDecCol((e) => e.k1),
+            mkDecCol((e) => e.k2),
+            {
+              form: "flat",
+              type: INT,
+              length: n,
+              validity: null,
+              data: { layout: "i32", values: id },
+            },
+          ],
+        };
+      };
+
+      // (3a) decExact freed at compaction:
+      {
+        let held = 0;
+        const charge = {
+          allocate: (b: number) => {
+            held += b;
+            return true;
+          },
+          free: (b: number) => {
+            held -= b;
+          },
+        };
+        const tk = new GroupedTopK(twoDecTypes, [0], twoDecOrder, 2, "row_number", charge);
+        try {
+          // Insert 200 descending huge wide decimals (evicting 198 decExact entries per key!).
+          const entries = Array.from({ length: 200 }, (_, i) => ({
+            g: 0,
+            k1: 10n ** 60n * BigInt(500 - i),
+            k2: 10n ** 60n * BigInt(500 - i),
+            id: i + 1,
+          }));
+          expect(tk.add(mkDecBatch(entries))).toBe(true);
+          const beforeCompact = held;
+          expect(tk.compact()).toBe(true);
+          // Must have freed at least the ~396 evicted wide-decimal Map entries (> 25 KB).
+          expect(beforeCompact - held).toBeGreaterThan(25_000);
+        } finally {
+          tk.close();
+        }
+        expect(held).toBe(0);
+      }
+
+      // (3b) Refusing key 1's decExact allocation frees key 0's decExact charge (no leak):
+      {
+        let held = 0;
+        let exactAllocs = 0;
+        let failSecondExact = false;
+        const charge = {
+          allocate: (b: number) => {
+            if (failSecondExact && b < 256) {
+              exactAllocs++;
+              if (exactAllocs === 2) return false;
+            }
+            held += b;
+            return true;
+          },
+          free: (b: number) => {
+            held -= b;
+          },
+        };
+        const tk = new GroupedTopK(twoDecTypes, [0], twoDecOrder, 4, "row_number", charge);
+        try {
+          // Warm key/group arrays so next batch hits only decExact allocations in #storeTuple.
+          expect(tk.add(mkDecBatch([{ g: 0, k1: 10n ** 40n, k2: 10n ** 40n, id: 1 }]))).toBe(true);
+          const before = held;
+          failSecondExact = true;
+          expect(tk.add(mkDecBatch([{ g: 0, k1: 10n ** 39n, k2: 10n ** 39n, id: 2 }]))).toBe(false);
+          expect(held).toBe(before);
+        } finally {
+          tk.close();
+        }
+        expect(held).toBe(0);
+      }
+
+      // (3c) Stored NaN survives #reserveKeys array growth past 1,024 rows:
+      {
+        const gov = new Governor(64 << 20);
+        const grant = await gov.admit({
+          label: "m1-nan-grow",
+          minimumBytes: 32 << 20,
+          spillable: false,
+        });
+        const descOrder: SortColumn[] = [
+          { column: 1, direction: "desc", nulls: "last", collation: null },
+          { column: 2, direction: "asc", nulls: "last", collation: null },
+        ];
+        const tk = new GroupedTopK(twoDecTypes, [0], descOrder, 2, "rank", grant);
+        try {
+          // Group 0 gets a NaN in batch 1 (DESC -> NaN is rank 1, highest possible value!).
+          expect(
+            tk.add(
+              mkDecBatch([
+                { g: 0, k1: "NaN", k2: 1n, id: 9999 },
+                { g: 0, k1: 5n, k2: 1n, id: 9998 },
+              ]),
+            ),
+          ).toBe(true);
+          // Push 1,200 rows across other groups to force #reserveKeys growth (1,024 -> 2,048).
+          const grow = Array.from({ length: 1200 }, (_, i) => ({
+            g: 1 + (i % 600),
+            k1: BigInt(i),
+            k2: 1n,
+            id: i + 1,
+          }));
+          expect(tk.add(mkDecBatch(grow))).toBe(true);
+          // Now push a large finite value into group 0: NaN (id 9999) MUST still outrank 999999!
+          expect(tk.add(mkDecBatch([{ g: 0, k1: 999_999n, k2: 1n, id: 9997 }]))).toBe(true);
+          const plan = tk.planEmit();
+          if (plan === null) throw new Error("planEmit null");
+          const g0Start = plan.starts[0] ?? 0;
+          const g0End = plan.starts[1] ?? 0;
+          const g0Ids: number[] = [];
+          for (let i = g0Start; i < g0End; i++) {
+            const idx = plan.ids[i] ?? 0;
+            const c = idx >>> tk.store.chunkShift;
+            const r = idx & tk.store.chunkMask;
+            g0Ids.push(
+              (tk.store.chunk(3, c).data as { layout: "i32"; values: Int32Array }).values[r] ?? 0,
+            );
+          }
+          expect(g0Ids).toEqual([9999, 9997]);
+        } finally {
+          tk.close();
+          grant.close();
+        }
+      }
+    }
+
+    // 4. Kills `batch transfer not released after compact-and-retry`:
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({
+        label: "m1-transfer",
+        minimumBytes: windowMinimumBytes(types),
+        spillable: true,
+      });
+      const sink = {
+        push: () => "ready" as const,
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const op = new WindowOperator(
+        {
+          topK: 4,
+          types,
+          partitionBy: [0],
+          orderBy: ascOrder,
+          functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+          roomBytes: 32 << 20,
+        },
+        { grant, spill: new MemorySpillService(), queryId: 1 },
+        sink,
+      );
+      const addDesc = Object.getOwnPropertyDescriptor(GroupedTopK.prototype, "add");
+      const origAdd = addDesc?.value as ((this: GroupedTopK, b: Batch) => boolean) | undefined;
+      if (!origAdd) throw new Error("missing GroupedTopK.prototype.add");
+      let refusedOnce = false;
+      const spy = vi.spyOn(GroupedTopK.prototype, "add").mockImplementation(function (
+        this: GroupedTopK,
+        batch: Batch,
+      ) {
+        if (!refusedOnce && this.evicted > 0) {
+          refusedOnce = true;
+          return false;
+        }
+        return origAdd.call(this, batch);
+      });
+      try {
+        // Batch 1 creates evicted rows (> k = 4 in group 0).
+        const b1 = mkIntBatch(Array.from({ length: 20 }, (_, i) => [0, 100 - i, i + 1]));
+        if (op.push(b1) === "blocked") await op.ready();
+        // Batch 2 hits simulated refusal -> compact -> retry add succeeds -> MUST release transfer!
+        const release = vi.fn();
+        const b2 = mkIntBatch([[0, 1, 99]]);
+        if (op.push(b2, { release }) === "blocked") await op.ready();
+        expect(refusedOnce).toBe(true);
+        expect(release).toHaveBeenCalledTimes(1);
+        await op.finish();
+        await op.closed;
+      } finally {
+        spy.mockRestore();
+        grant.close();
+      }
+    }
+
+    // 5. Extended E-4 refusal fuzzer across row_number, rank, dense_rank (both k <= 16 inline
+    //    and k > 16 buffered), FLOAT64 / BIGINT / undeclared NUMERIC with NaN & NULL.
+    for (const seed of seedsFor("next-window-topk-refusal-extended", [0xe401, 0xe402])) {
+      const rng = mulberry32(seed);
+      const pick = <T>(arr: readonly T[]): T => {
+        const item = arr[Math.floor(rng() * arr.length)];
+        if (item === undefined) throw new Error("empty pick");
+        return item;
+      };
+      for (const ranking of ["row_number", "rank", "dense_rank"] as const) {
+        for (const k of [3, 20]) {
+          const decType: PhysicalType = { kind: "decimal", precision: null, scale: null };
+          const fTypes: PhysicalType[] = [INT, decType, DBL, TEXT, INT];
+          const ord: SortColumn[] =
+            ranking === "row_number"
+              ? [
+                  {
+                    column: 1,
+                    direction: pick(["asc", "desc"]),
+                    nulls: pick(["first", "last"]),
+                    collation: null,
+                  },
+                  { column: 4, direction: "asc", nulls: "last", collation: null },
+                ]
+              : [
+                  {
+                    column: 1,
+                    direction: pick(["asc", "desc"]),
+                    nulls: pick(["first", "last"]),
+                    collation: null,
+                  },
+                  {
+                    column: 2,
+                    direction: pick(["asc", "desc"]),
+                    nulls: pick(["first", "last"]),
+                    collation: null,
+                  },
+                ];
+          interface FRow {
+            g: number;
+            dec: { nan: boolean; c: bigint; s: number } | null;
+            dbl: number | null;
+            txt: string;
+            id: number;
+          }
+          const mkFRow = (id: number, big: boolean): FRow => {
+            const q = rng();
+            const dec =
+              q < 0.1
+                ? null
+                : q < 0.25
+                  ? { nan: true, c: 0n, s: 0 }
+                  : {
+                      nan: false,
+                      c: BigInt(Math.floor(rng() * 15) - 7) * (q < 0.5 ? 10n ** 18n : 1n),
+                      s: Math.floor(rng() * 3),
+                    };
+            const dq = rng();
+            const dbl =
+              dq < 0.1 ? null : dq < 0.2 ? NaN : dq < 0.3 ? -0 : Math.floor(rng() * 8) - 4;
+            return { g: Math.floor(rng() * 3), dec, dbl, txt: big ? "z".repeat(40_000) : "a", id };
+          };
+          const toBatch = (list: readonly FRow[]): Batch => {
+            const n = list.length;
+            const g = new Int32Array(n);
+            const id = new Int32Array(n);
+            const decVal = new Uint32Array((n + 31) >>> 5);
+            const scales = new Uint16Array(n);
+            const specials = new Uint8Array(n);
+            const coeffs: bigint[] = [];
+            const dblVal = new Uint32Array((n + 31) >>> 5);
+            const dbls = new Float64Array(n);
+            for (let i = 0; i < n; i++) {
+              const r = list[i];
+              if (!r) throw new Error("missing fuzz row");
+              g[i] = r.g;
+              id[i] = r.id;
+              if (r.dec !== null) {
+                decVal[i >>> 5] = (decVal[i >>> 5] ?? 0) | (1 << (i & 31));
+                scales[i] = r.dec.s;
+                specials[i] = r.dec.nan ? 1 : 0;
+                coeffs.push(r.dec.c);
+              } else {
+                coeffs.push(0n);
+              }
+              if (r.dbl !== null) {
+                dblVal[i >>> 5] = (dblVal[i >>> 5] ?? 0) | (1 << (i & 31));
+                dbls[i] = r.dbl;
+              }
+            }
+            const txtVec = vectorOf(
+              TEXT,
+              list.map((r) => r.txt),
+            );
+            return {
+              length: n,
+              selection: null,
+              columns: [
+                {
+                  form: "flat",
+                  type: INT,
+                  length: n,
+                  validity: null,
+                  data: { layout: "i32", values: g },
+                },
+                {
+                  form: "flat",
+                  type: decType,
+                  length: n,
+                  validity: decVal,
+                  data: {
+                    layout: "decimal",
+                    scale: null,
+                    scales,
+                    specials,
+                    coefficients: { repr: "wide", values: coeffs },
+                  },
+                },
+                {
+                  form: "flat",
+                  type: DBL,
+                  length: n,
+                  validity: dblVal,
+                  data: { layout: "f64", values: dbls },
+                },
+                txtVec,
+                {
+                  form: "flat",
+                  type: INT,
+                  length: n,
+                  validity: null,
+                  data: { layout: "i32", values: id },
+                },
+              ],
+            };
+          };
+          const cmpFRow = (a: FRow, b: FRow): number => {
+            for (const o of ord) {
+              if (o.column === 4) {
+                if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+                continue;
+              }
+              if (o.column === 1) {
+                if (a.dec === null || b.dec === null) {
+                  if (a.dec === b.dec) continue;
+                  return (a.dec === null) === (o.nulls === "first") ? -1 : 1;
+                }
+                let c = (a.dec.nan ? 1 : 0) - (b.dec.nan ? 1 : 0);
+                if (c === 0 && !a.dec.nan) {
+                  const s = Math.max(a.dec.s, b.dec.s);
+                  const av = a.dec.c * 10n ** BigInt(s - a.dec.s);
+                  const bv = b.dec.c * 10n ** BigInt(s - b.dec.s);
+                  c = av < bv ? -1 : av > bv ? 1 : 0;
+                }
+                if (c !== 0) return o.direction === "desc" ? -c : c;
+              } else {
+                if (a.dbl === null || b.dbl === null) {
+                  if (a.dbl === b.dbl) continue;
+                  return (a.dbl === null) === (o.nulls === "first") ? -1 : 1;
+                }
+                const an = Number.isNaN(a.dbl);
+                const bn = Number.isNaN(b.dbl);
+                let c = (an ? 1 : 0) - (bn ? 1 : 0);
+                if (c === 0 && !an) c = a.dbl < b.dbl ? -1 : a.dbl > b.dbl ? 1 : 0;
+                if (c !== 0) return o.direction === "desc" ? -c : c;
+              }
+            }
+            return 0;
+          };
+          const modelF = (rows: readonly FRow[]): string[] => {
+            const byG = new Map<number, FRow[]>();
+            for (const r of rows) {
+              let l = byG.get(r.g);
+              if (!l) byG.set(r.g, (l = []));
+              l.push(r);
+            }
+            const out: string[] = [];
+            for (const [g, l] of byG) {
+              l.sort((a, b) => cmpFRow(a, b) || a.id - b.id);
+              let rk = 0;
+              let dr = 0;
+              for (let i = 0; i < l.length; i++) {
+                const cur = l[i];
+                if (!cur) throw new Error("missing row");
+                const prev = i > 0 ? l[i - 1] : undefined;
+                if (prev === undefined || cmpFRow(prev, cur) !== 0) {
+                  dr++;
+                  rk = i + 1;
+                }
+                const val = ranking === "row_number" ? i + 1 : ranking === "rank" ? rk : dr;
+                if (val > k) break;
+                out.push(`${String(g)}:${String(cur.id)}:${String(val)}`);
+              }
+            }
+            return out.sort();
+          };
+          const readF = (tk: GroupedTopK): string[] => {
+            const p = tk.planEmit();
+            if (p === null) throw new Error("planEmit null");
+            const out: string[] = [];
+            for (let i = 0; i < p.totalOut; i++) {
+              const idx = p.ids[i] ?? 0;
+              const c = idx >>> tk.store.chunkShift;
+              const r = idx & tk.store.chunkMask;
+              const gv =
+                (tk.store.chunk(0, c).data as { layout: "i32"; values: Int32Array }).values[r] ?? 0;
+              const iv =
+                (tk.store.chunk(4, c).data as { layout: "i32"; values: Int32Array }).values[r] ?? 0;
+              out.push(`${String(gv)}:${String(iv)}:${String(p.ranks[i])}`);
+            }
+            return out.sort();
+          };
+
+          const seedList = Array.from({ length: 45 }, (_, i) => mkFRow(i + 1, false));
+          const failList = Array.from({ length: 20 }, (_, i) => mkFRow(100 + i, i === 19));
+          const probeList = Array.from({ length: 20 }, (_, i) => mkFRow(200 + i, false));
+          const wantBefore = modelF(seedList);
+          const wantAfter = modelF([...seedList, ...probeList]);
+          // Refuse at 3 distinct points inside failList (early decExact, mid decExact, store.append).
+          for (const refuseOffset of [1, 5, 12]) {
+            let allocs = 0;
+            let held = 0;
+            let arm = false;
+            let failAt = 0;
+            const charge = {
+              allocate: (b: number) => {
+                allocs++;
+                if (arm && allocs >= failAt) return false;
+                held += b;
+                return true;
+              },
+              free: (b: number) => {
+                held -= b;
+              },
+            };
+            const tk = new GroupedTopK(fTypes, [0], ord, k, ranking, charge, true);
+            try {
+              expect(tk.add(toBatch(seedList))).toBe(true);
+              failAt = allocs + refuseOffset;
+              arm = true;
+              const ok = tk.add(toBatch(failList));
+              arm = false;
+              if (!ok) {
+                expect(readF(tk)).toEqual(wantBefore);
+                expect(tk.add(toBatch(probeList))).toBe(true);
+                expect(readF(tk)).toEqual(wantAfter);
+                expect(tk.compact()).toBe(true);
+                expect(readF(tk)).toEqual(wantAfter);
+              }
+            } finally {
+              tk.close();
+            }
+            expect(held).toBe(0);
+            expect(tk.chargedBytes).toBe(0);
+          }
+        }
       }
     }
   });
