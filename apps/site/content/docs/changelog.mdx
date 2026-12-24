@@ -568,6 +568,9 @@ for the semver and stored-format compatibility policy.
   instead of `0%`. Restoring a snapshot warns that it replaces the database, and says when a file was written
   by a newer Minnow. A failed query clears the old rows, `isOpen` is `false` after `destroy()`, and
   mounting twice in one container removes the first panel.
+- **Snapshot transfer right after a refused import (`@minnowdb/core`).** With the database in a
+  worker, calling `importSnapshot()` or `exportSnapshot()` as soon as an earlier import was refused
+  failed with `SnapshotHandleError`. It now runs.
 
 ## 1.0.0-beta.3 — December 18, 2026
 
