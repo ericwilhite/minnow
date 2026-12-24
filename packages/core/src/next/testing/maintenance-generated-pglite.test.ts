@@ -717,10 +717,17 @@ for (const seed of SEEDS)
       LOG = "SELECT k::text AS k, v FROM lg",
       CHI = "SELECT id::text AS id, p::text AS p, q::text AS q, v FROM chi";
     let family: Dump = new Map();
-    /** Maps `chi.id` and `lg.k` to their joint numeric rank so lawful sequence gaps after a
-     * refused statement (e.g. trigger-batch fallback) do not fail comparison while preserving
-     * exact row order and every trigger's `NEW.id`/`OLD.id` correspondence. */
+    let familyGap = false;
+    /** Compares exact `(chi.id, lg.k)` until the first refused `INSERT INTO chi`, then maps them
+     * by joint numeric rank so lawful sequence gaps after a refused statement (e.g. trigger-batch
+     * fallback) do not fail comparison while preserving exact row order and trigger correspondence. */
     const canonicalFamily = (par: Rows, chi: Rows, lg: Rows): Dump => {
+      if (!familyGap)
+        return new Map([
+          ["par", par],
+          ["chi", chi],
+          ["lg", lg],
+        ]);
       const asText = (value: unknown): string | null =>
         typeof value === "string" || typeof value === "number" || typeof value === "bigint"
           ? String(value)
@@ -776,19 +783,23 @@ for (const seed of SEEDS)
     };
     const familyStep = async () => {
       const from = int(300);
-      await both(
-        pick([
-          `INSERT INTO par SELECT g, 'p' || g FROM generate_series(${String(from)}, ${String(from + 60)}) x(g) ON CONFLICT DO NOTHING`,
-          `INSERT INTO chi(p, q, v) SELECT id, CASE WHEN id % 3 = 0 THEN id END, 'c' || id FROM par WHERE id >= ${String(from)} ORDER BY id`,
-          `INSERT INTO chi(p, q, v) SELECT g, NULL, 'x' FROM generate_series(${String(from)}, ${String(from + 3)}) x(g)`,
-          `DELETE FROM par WHERE id BETWEEN ${String(from)} AND ${String(from + 40)}`,
-          `DELETE FROM par WHERE id % 7 = ${String(int(7))}`,
-          `UPDATE par SET id = id + 1000 WHERE id BETWEEN ${String(from)} AND ${String(from + 5)}`,
-          `UPDATE par SET v = 'w' || id WHERE id % 2 = 0`,
-          `DELETE FROM chi WHERE p % 3 = ${String(int(3))}`,
-          `DELETE FROM lg WHERE v = ${int(2) === 0 ? "'INSERT'" : "'DELETE'"}`,
-        ]),
-      );
+      const sql = pick([
+        `INSERT INTO par SELECT g, 'p' || g FROM generate_series(${String(from)}, ${String(from + 60)}) x(g) ON CONFLICT DO NOTHING`,
+        `INSERT INTO chi(p, q, v) SELECT id, CASE WHEN id % 3 = 0 THEN id END, 'c' || id FROM par WHERE id >= ${String(from)} ORDER BY id`,
+        `INSERT INTO chi(p, q, v) SELECT g, NULL, 'x' FROM generate_series(${String(from)}, ${String(from + 3)}) x(g)`,
+        `DELETE FROM par WHERE id BETWEEN ${String(from)} AND ${String(from + 40)}`,
+        `DELETE FROM par WHERE id % 7 = ${String(int(7))}`,
+        `UPDATE par SET id = id + 1000 WHERE id BETWEEN ${String(from)} AND ${String(from + 5)}`,
+        `UPDATE par SET v = 'w' || id WHERE id % 2 = 0`,
+        familyGap
+          ? `DELETE FROM chi WHERE p % 3 = ${String(int(3))}`
+          : `DELETE FROM chi WHERE id % 3 = ${String(int(3))}`,
+        familyGap
+          ? `DELETE FROM lg WHERE v = ${int(2) === 0 ? "'INSERT'" : "'DELETE'"}`
+          : `DELETE FROM lg WHERE k % 2 = ${String(int(2))}`,
+      ]);
+      const ok = await both(sql);
+      if (!ok && sql.startsWith("INSERT INTO chi")) familyGap = true;
       family = canonicalFamily(
         (await pg.query<Rows[0]>(PAR)).rows,
         (await pg.query<Rows[0]>(CHI)).rows,
