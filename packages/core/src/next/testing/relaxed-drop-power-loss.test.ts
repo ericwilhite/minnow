@@ -7,7 +7,8 @@
  * claims an LSN below the DROP, so it still names both and must have them as they were.
  *
  * Pinned: the flush of another table is held just before it chooses its root, the DROP commits
- * there with the log's sync held back, and power is lost at the root's switch.
+ * there with the log's sync held back, and power is lost at the root's switch. The dropped table
+ * is in no root yet, or in one made before its index was, which the root then must not claim.
  */
 import { expect, it } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -24,8 +25,11 @@ async function client(harness: Harness) {
   return { db, path: owner.core.harness.path, close: () => owner.close() };
 }
 
-/** The store after `setup`, then `drop`, lost to a power loss at the switch of a root below it. */
-async function losing(setup: readonly string[], drop: string) {
+/**
+ * The store after `setup`, then `drop`, lost to a power loss at the switch of a root below it.
+ * With `late`, `setup` is in a compacted root, and `late` commits durably just before `drop`.
+ */
+async function losing(setup: readonly string[], drop: string, late: readonly string[] = []) {
   let beforePublish: (() => Promise<void>) | null = null;
   const images: SimDisk[] = [];
   let dropped = false;
@@ -57,16 +61,19 @@ async function losing(setup: readonly string[], drop: string) {
     await db.execute("CREATE TABLE u (id INT PRIMARY KEY, v INT)");
     for (const sql of setup) await db.execute(sql);
     await path.flush();
+    if (late.length > 0) await db.compact();
     let release: () => void = () => undefined;
+    const commits = async () => {
+      for (const sql of late) await db.execute(sql);
+      if (late.length > 0)
+        await expect.poll(() => path.durableLsn).toBeGreaterThanOrEqual(path.appliedLsn);
+      gate = new Promise((resume) => (release = resume));
+      await db.execute(drop);
+      expect(path.durableLsn, "the DROP is not durable yet").toBeLessThan(path.appliedLsn);
+      dropped = true;
+    };
     const ran = new Promise<void>((resolve, reject) => {
-      beforePublish = async () => {
-        gate = new Promise((resume) => (release = resume));
-        await db.execute(drop).then(() => {
-          expect(path.durableLsn, "the DROP is not durable yet").toBeLessThan(path.appliedLsn);
-          dropped = true;
-          resolve();
-        }, reject);
-      };
+      beforePublish = () => commits().then(resolve, reject);
     });
     const rows = `generate_series(1, ${String(3 * MEMTABLE_ROWS)})`;
     await db.execute(`INSERT INTO u SELECT g, g FROM ${rows} x(g)`);
@@ -81,15 +88,17 @@ async function losing(setup: readonly string[], drop: string) {
   return client(new Harness("relaxed", "sim", MEMTABLE_ROWS, images[0]));
 }
 
-it("brings a dropped table back with its index entries", async () => {
-  const { db, close } = await losing(
-    [
-      "CREATE TABLE a (id INT PRIMARY KEY, v INT)",
-      "INSERT INTO a SELECT g, g % 3 FROM generate_series(1, 9) x(g)",
-      "CREATE INDEX a_ix ON a (v)",
-    ],
-    "DROP TABLE a",
-  );
+const TABLE = [
+  "CREATE TABLE a (id INT PRIMARY KEY, v INT)",
+  "INSERT INTO a SELECT g, g % 3 FROM generate_series(1, 9) x(g)",
+];
+const INDEX = ["CREATE INDEX a_ix ON a (v)"];
+
+it.each([
+  ["in no root yet", [...TABLE, ...INDEX], []],
+  ["in a root made before its index", TABLE, INDEX],
+])("brings a dropped table back with its index entries: %s", async (_, setup, late) => {
+  const { db, close } = await losing(setup, "DROP TABLE a", late);
   try {
     expect((await db.query("SELECT count(*)::int FROM a")).tuples()).toEqual([[9]]);
     expect((await db.query("SELECT id FROM a WHERE v = 1 ORDER BY id")).tuples()).toEqual([
