@@ -4219,7 +4219,9 @@ not require a home cache directory.
   next/'s own scope analysis), except under an untyped NULL, which each item is compared with on
   its own. A quoted constant is converted while the statement is lowered, by the executor's own
   kernel (`inputCast`, lower/coerce.ts), so a malformed one fails with its type's class 22 error
-  even where no row reaches it; a DEFAULT's length or range is checked only when it is used.
+  even where no row reaches it; a DEFAULT's length or range is checked only when it is used. A
+  column whose collations conflict is undetermined, not an error: 42P22 for sorting or comparing
+  it is raised after every other error of the statement (`withUndeterminedCollations`).
   NULLIF coerces both arguments to their common type before
   either settles, so an untyped `$n` takes it. Common types (`matchTypes`) treat an untyped `$n` lowered
   before its type was deduced as unknown, enums as category E and json beside jsonb as

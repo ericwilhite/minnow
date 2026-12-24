@@ -17357,6 +17357,7 @@ export const WINDOW_INTERVAL_REACH = [
 /** next/testing/collation-pglite.test.ts: where a derived collation is used, and its refusals. */
 export const COLLATION_REACH = [
   ...["value", "filter", "group", "aggregate", "mode", "string", "window", "order", "union"],
+  ...["key", "distinct"],
   ...["upper", "lower", "initcap", "stored", "inlined"],
   ...["42P21", "42P22"],
 ] as const;

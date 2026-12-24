@@ -549,6 +549,10 @@ for the semver and stored-format compatibility policy.
 - **Quoted defaults of other types (`@minnowdb/core`).** `CREATE TABLE` accepts a default that needs a
   conversion, such as `count INTEGER DEFAULT '1'`, `active BOOLEAN DEFAULT 't'`, or
   `label TEXT DEFAULT 5`. Before, it failed with "Default source differs from declared type".
+- **Collation conflicts (`@minnowdb/core`).** `GROUP BY` and `COUNT(DISTINCT ...)` over text of two
+  different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now
+  fail with `42P21`, as `ORDER BY` did. A column of a subquery that mixes them can be selected, and
+  only sorting or comparing it fails, with `42P22`.
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.

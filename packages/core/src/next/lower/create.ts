@@ -39,6 +39,7 @@ import {
   withScalarConstEvaluator,
   type ScalarConstEvaluator,
 } from "./active-const-eval.js";
+import { withUndeterminedCollations } from "./collation.js";
 import { createAstConstEvaluator } from "./const-eval.js";
 import { ParameterTypes } from "./coerce.js";
 import { markEitherJoins } from "./either-joins.js";
@@ -467,7 +468,7 @@ function volatileViews(catalog: CatalogView): ReadonlySet<string> {
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
   return compileWithVolatileRelations(volatileViews(context.catalog), () =>
-    lowerStatementText(text, context),
+    withUndeterminedCollations(() => lowerStatementText(text, context)),
   );
 }
 

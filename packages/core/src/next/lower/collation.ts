@@ -15,6 +15,12 @@ export interface Collating {
   readonly explicitCollation?: true;
   /** Two columns of different collations: an operation that needs one refuses (42P22). */
   readonly collationConflict?: readonly [string, string];
+  /**
+   * A column whose expression had such a conflict. The column has no collation of its own: an
+   * operation on it alone is 42P22, while beside another input, and through a function, it counts
+   * for nothing (`upper(x)` fails, `upper(x || 'a')` does not).
+   */
+  readonly undeterminedCollation?: true;
 }
 
 /** A typed value with its collation (C8). */
@@ -50,7 +56,8 @@ function isLocale(tag: string): boolean {
 
 /** The collation two inputs of one expression give it. */
 export function joinCollations(a: Collating, b: Collating): Collating {
-  if (a === b || b === NO_COLLATION) return a;
+  if (a.undeterminedCollation) return b.undeterminedCollation ? NO_COLLATION : b;
+  if (a === b || b === NO_COLLATION || b.undeterminedCollation) return a;
   if (a === NO_COLLATION) return b;
   if (a.explicitCollation && b.explicitCollation) {
     if (a.collation !== b.collation)
@@ -79,7 +86,8 @@ export function collatingOf(value: Collated): Collating {
   if (
     value.collation === undefined &&
     value.explicitCollation === undefined &&
-    value.collationConflict === undefined
+    value.collationConflict === undefined &&
+    value.undeterminedCollation === undefined
   )
     return NO_COLLATION;
   return collatable(value.expr.type) ? value : NO_COLLATION;
@@ -92,12 +100,13 @@ export function collationFields(from: Collating): Collating {
     ...(from.collation === undefined ? {} : { collation: from.collation }),
     ...(from.explicitCollation ? { explicitCollation: true as const } : {}),
     ...(from.collationConflict ? { collationConflict: from.collationConflict } : {}),
+    ...(from.undeterminedCollation ? { undeterminedCollation: true as const } : {}),
   };
 }
 
 /** `value` as a column that carries it: a COLLATE inside it is the column's collation. */
 export function asColumn(value: Collated): Collated {
-  if (!value.explicitCollation) return value;
+  if (!value.explicitCollation && !value.collationConflict) return value;
   return withCollation(value, columnCollation(value));
 }
 
@@ -108,14 +117,16 @@ export function withCollation<T extends Typed>(value: T, from: Collating): T & C
     collation: _collation,
     explicitCollation: _explicit,
     collationConflict: _conflict,
+    undeterminedCollation: _undetermined,
     ...rest
   } = value as T & Collating;
-  void [_collation, _explicit, _conflict];
+  void [_collation, _explicit, _conflict, _undetermined];
   return { ...rest, ...collationFields(from) } as T & Collating;
 }
 
 /** What a reference to a column that carries `from` sees. */
 export function columnCollation(from: Collating): Collating {
+  if (from.collationConflict) return { undeterminedCollation: true };
   const { explicitCollation: _written, ...column } = collationFields(from);
   void _written;
   return column;
@@ -126,6 +137,10 @@ export function columnCollation(from: Collating): Collating {
  * undetermined, except where the operation itself compares rows (all but UNION ALL).
  */
 export function setCollation(left: Collating, right: Collating, compares: boolean): Collating {
+  if (left.undeterminedCollation && right.undeterminedCollation) {
+    if (compares) refuseUndetermined("string comparison");
+    return left;
+  }
   const joined = joinCollations(left, right);
   if (compares) checkSortable(joined);
   return collationFields(joined);
@@ -145,12 +160,52 @@ function executed(collation: string | undefined): Collation {
   return collation === undefined ? null : collation === "POSIX" ? "C" : collation;
 }
 
+/** The first 42P22 of the statement being lowered; `undefined` outside one. */
+let undetermined: PlanningError | null | undefined;
+
+/**
+ * Lowers one statement with `run`. PostgreSQL finds that an operation's collation is undetermined
+ * (42P22) when the operation runs, so any error of the statement's analysis comes before it: the
+ * GROUP BY key's own mismatch (42P21), an unknown column. It is thrown once `run` is done.
+ */
+export function withUndeterminedCollations<T>(run: () => T): T {
+  const outer = undetermined;
+  undetermined = null;
+  try {
+    const lowered = run();
+    // Read through a call: `run` assigns it.
+    const error = firstUndetermined();
+    if (error !== null) throw error;
+    return lowered;
+  } finally {
+    undetermined = outer;
+  }
+}
+const firstUndetermined = (): PlanningError | null => undetermined ?? null;
+
+/** `operation` has no collation: 42P22, once the statement is lowered. */
+function refuseUndetermined(operation: string): null {
+  const error = new PlanningError(
+    `could not determine which collation to use for ${operation}`,
+    "42P22",
+  );
+  if (undetermined === undefined) throw error;
+  undetermined ??= error;
+  return null;
+}
+
 /** The one collation `values` agree on, for `operation`; two columns' that differ are 42P22. */
 export function collationOf(values: readonly Collated[], operation: string): Collation {
-  let joined = NO_COLLATION;
-  for (const value of values) joined = joinCollations(joined, collatingOf(value));
-  if (joined.collationConflict)
-    throw new PlanningError(`could not determine which collation to use for ${operation}`, "42P22");
+  let joined = NO_COLLATION,
+    unknown = false,
+    known = false;
+  for (const value of values) {
+    const own = collatingOf(value);
+    if (own.undeterminedCollation) unknown = true;
+    else known ||= collatable(value.expr.type);
+    joined = joinCollations(joined, own);
+  }
+  if (joined.collationConflict || (unknown && !known)) return refuseUndetermined(operation);
   return executed(joined.collation);
 }
 
@@ -167,6 +222,8 @@ export function keyCollation(
 ): Collation {
   requireKeyType(type, what);
   checkSortable(from);
+  if (from.undeterminedCollation)
+    return refuseUndetermined(what === "equality" ? "string hashing" : "string comparison");
   return executed(from.collation);
 }
 
