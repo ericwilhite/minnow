@@ -36,7 +36,6 @@ import { isMinted, mint } from "./minted-names.js";
 import {
   blockHasOuterOnlyAggregate,
   blockHasVolatileOrSequenceCall,
-  blockReferencesOutside,
   collectOutsideReferences,
   columnSpelling,
   correlationKeyAlias,
@@ -681,15 +680,6 @@ export function outerColumns(
   });
 }
 
-/** Whether `block.select` has a wildcard covering any alias in `aliases`. */
-function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): boolean {
-  return block.select.some(
-    ({ expression }) =>
-      expression.kind === "wildcard" &&
-      (expression.table === undefined || aliases.has(expression.table)),
-  );
-}
-
 function sourceHasWorkTable(source: TableSource): boolean {
   if (source.workTable === true) return true;
   if (source.derived !== undefined && blockHasWorkTable(source.derived)) return true;
@@ -773,6 +763,10 @@ function predicateCanMoveToPrefix(
  * inside it so predicate pushdown and unused-column pruning preserve PostgreSQL's error semantics
  * and selectivity.
  *
+ * Only runs when `declaredTypesActive()` and `nextAlias.resolvedNames` are true (after
+ * `prepareTypedQuery` has already expanded wildcards, merged `USING`/`NATURAL` joins, and
+ * top-down `optimizeBlock` has decorrelated enclosing outer blocks).
+ *
  * Returns the updated index of the LATERAL join (`0` when materialized, `index` unchanged otherwise).
  */
 export function shareLateralPrefix(
@@ -799,9 +793,6 @@ export function shareLateralPrefix(
   const prefixJoins = block.joins.slice(0, index);
   const prefixBase = block.base;
   const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
-  if (hasPrefixWildcard(block, prefixAliases)) return index;
-  if (block.joins.slice(index).some((join) => join.using !== undefined || join.natural === true))
-    return index;
 
   const shell: CompiledQuery = {
     sql: "(lateral prefix)",
@@ -817,7 +808,6 @@ export function shareLateralPrefix(
   // `lower/shared-ctes.ts` clears `workTables` when lowering a SharedCte, so never share a
   // prefix that reads a recursive CTE's work table.
   if (blockHasWorkTable(shell)) return index;
-  if (blockReferencesOutside(shell)) return index;
 
   const cteAlias = nextAlias();
   const remainingJoins = block.joins.slice(index);

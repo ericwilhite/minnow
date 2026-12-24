@@ -499,7 +499,10 @@ it("yields cooperatively on wide JSON and array @>, hashes linear arrays, and ho
       } finally {
         spy.mockRestore();
       }
-      expect(dueCalls, "@> must have started and yielded before mid-flight cancel").toBeGreaterThanOrEqual(3);
+      expect(
+        dueCalls,
+        "@> must have started and yielded before mid-flight cancel",
+      ).toBeGreaterThanOrEqual(3);
       expect(governor.usedBytes, "mid-flight cancel must release all governor bytes").toBe(0);
     }
 
@@ -614,6 +617,139 @@ it("yields cooperatively on wide JSON and array @>, hashes linear arrays, and ho
           if (res === "blocked") await op.ready();
           arena.close();
           return { res, yields: taskClock.epoch - before };
+        },
+      ],
+      [
+        "constant scalar array @> mid-array yield + hash (kills q6-constant-array-no-yield & q6-array-hash-quadratic-again)",
+        async () => {
+          const bigScalarArr = enc.encode(
+            `[${Array.from({ length: 1500 }, (_, i) => `"item_${"x".repeat(36)}_${String(i).padStart(4, "0")}"`).join(",")}]`,
+          );
+          const rhsScalarArr = enc.encode(
+            `[${Array.from({ length: 1500 }, (_, i) => `"item_${"x".repeat(36)}_${String(1499 - i).padStart(4, "0")}"`).join(",")}]`,
+          );
+          const oneBatch: Batch = {
+            length: 1,
+            selection: null,
+            columns: [
+              {
+                form: "flat",
+                type: JSONB_T,
+                length: 1,
+                validity: null,
+                data: {
+                  layout: "varlen",
+                  bytes: bigScalarArr,
+                  offsets: new Int32Array([0, bigScalarArr.length]),
+                },
+              },
+            ],
+          };
+          const rhsLit = {
+            form: "flat" as const,
+            type: JSONB_T,
+            length: 1,
+            validity: null,
+            data: {
+              layout: "varlen" as const,
+              bytes: rhsScalarArr,
+              offsets: new Int32Array([0, rhsScalarArr.length]),
+            },
+          };
+          const arena = new OutputArena(freeCharge, 4);
+          ensureRowExpressionHost(arena);
+          const op = new FilterOperator(
+            {
+              op: "call",
+              fn: "jsonb_contains",
+              args: [
+                { op: "column", index: 0, type: JSONB_T },
+                { op: "literal", value: rhsLit, type: JSONB_T },
+              ],
+              type: BOOL,
+            },
+            { arena, input: [JSONB_T], params: { slots: [] } },
+            sink,
+          );
+          let compiledHashes = 0;
+          observeJsonbArrayHashForTest(() => {
+            compiledHashes++;
+          });
+          const dueSpy = vi.spyOn(Slice.prototype, "due").mockReturnValue(true);
+          const before = taskClock.epoch;
+          try {
+            const res = op.push(oneBatch);
+            if (res === "blocked") await op.ready();
+            expect(compiledHashes, "constant array must compile scalar hash index").toBe(1);
+            return { res, yields: taskClock.epoch - before };
+          } finally {
+            dueSpy.mockRestore();
+            observeJsonbArrayHashForTest(null);
+            arena.close();
+          }
+        },
+      ],
+      [
+        "constant object row-loop yield (kills q6-constant-rows-no-yield)",
+        async () => {
+          const smallObj = enc.encode('{"a": 1, "b": "x3"}');
+          const rows256 = 256;
+          const buf = new Uint8Array(smallObj.length * rows256);
+          const offs = new Int32Array(rows256 + 1);
+          for (let i = 0; i < rows256; i++) {
+            buf.set(smallObj, i * smallObj.length);
+            offs[i + 1] = (i + 1) * smallObj.length;
+          }
+          const smallBatch: Batch = {
+            length: rows256,
+            selection: null,
+            columns: [
+              {
+                form: "flat",
+                type: JSONB_T,
+                length: rows256,
+                validity: null,
+                data: { layout: "varlen", bytes: buf, offsets: offs },
+              },
+            ],
+          };
+          const rhsObj = enc.encode('{"b": "x3"}');
+          const rhsLit = {
+            form: "flat" as const,
+            type: JSONB_T,
+            length: 1,
+            validity: null,
+            data: {
+              layout: "varlen" as const,
+              bytes: rhsObj,
+              offsets: new Int32Array([0, rhsObj.length]),
+            },
+          };
+          const arena = new OutputArena(freeCharge, rows256);
+          ensureRowExpressionHost(arena);
+          const op = new FilterOperator(
+            {
+              op: "call",
+              fn: "jsonb_contains",
+              args: [
+                { op: "column", index: 0, type: JSONB_T },
+                { op: "literal", value: rhsLit, type: JSONB_T },
+              ],
+              type: BOOL,
+            },
+            { arena, input: [JSONB_T], params: { slots: [] } },
+            sink,
+          );
+          const dueSpy = vi.spyOn(Slice.prototype, "due").mockReturnValue(true);
+          const before = taskClock.epoch;
+          try {
+            const res = op.push(smallBatch);
+            if (res === "blocked") await op.ready();
+            return { res, yields: taskClock.epoch - before };
+          } finally {
+            dueSpy.mockRestore();
+            arena.close();
+          }
         },
       ],
     ] as const) {

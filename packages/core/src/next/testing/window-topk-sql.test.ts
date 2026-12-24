@@ -9,6 +9,7 @@ import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { rankingBounds } from "../exec/window-topk-plan.js";
 import { WindowOperator } from "../exec/window.js";
+import { ColumnStore } from "../exec/column-store.js";
 import { GroupedRows } from "../exec/window-sort.js";
 import { Slice } from "../exec/slices.js";
 import { createExecutor } from "../exec/create.js";
@@ -319,10 +320,18 @@ it("uses GroupedRows partition slicing and batched GroupTopK emission past TOP_K
           fn === "row_number"
             ? `SELECT p, j::text, r FROM (SELECT p, j, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r`
             : `SELECT id, p, r FROM (SELECT id, p, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r, id`;
-        const win = await same(sql);
         if (fn === "row_number" && bound === 200) {
-          // Batched contiguous-run emission coalesces rows instead of emitting 1 row per batch.
-          expect(win?.batchesOut ?? Infinity, sql).toBeLessThan((win?.rowsOut ?? 0) / 4);
+          const appendSpy = vi.spyOn(ColumnStore.prototype, "appendFrom");
+          try {
+            const win = await same(sql);
+            // Batched contiguous-run emission coalesces runs instead of calling emitJob once per row
+            // (kills q2-memjob-per-row-again: 4 runs vs ~400 per-row calls).
+            expect(appendSpy.mock.calls.length, sql).toBeLessThan((win?.rowsOut ?? 0) / 8);
+          } finally {
+            appendSpy.mockRestore();
+          }
+        } else {
+          await same(sql);
         }
         if (bound === 30) await same(sql, [], new Governor(12 << 20));
       }
@@ -405,9 +414,10 @@ it("adapts bounded top-K path to groups * k, cuts dense_rank, and ramps/stops gr
         const denseWin = await same(denseSql);
         expect(denseWin?.rowsOut, denseSql).toBe(4 * 1050);
         expect(ticks, "emitGroupedRanking must tick slice").toBeGreaterThan(100);
-        expect(taskClock.epoch - beforeEpoch, "emitGroupedRanking must yield").toBeGreaterThanOrEqual(
-          10,
-        );
+        expect(
+          taskClock.epoch - beforeEpoch,
+          "emitGroupedRanking must yield",
+        ).toBeGreaterThanOrEqual(10);
       } finally {
         tickSpy.mockRestore();
       }

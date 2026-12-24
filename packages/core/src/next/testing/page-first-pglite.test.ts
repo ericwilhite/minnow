@@ -930,14 +930,6 @@ describe("the work of a page", () => {
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at <= 666) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
       );
 
-      // Parameterized fallbackRange inside a materialized CTE whose parameter slot is remapped
-      // from $2 -> sub-plan slot 0 (kills q3-fallback-params-not-remapped).
-      const cteParamSql = `WITH p AS MATERIALIZED (
-        SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = $2 AND o.created_at IS NOT NULL) AS n
-        FROM pf_u u ORDER BY u.id LIMIT 20
-      ) SELECT p.id, p.n FROM p WHERE p.id > $1 ORDER BY p.id`;
-      await same(cteParamSql, [0, "rare"]);
-
       // Many-keys path (LIMIT 400 > lookupLimits.keys) uses fallbackRange before scanning all
       // 20,000 rows (kills q3-many-keys-path-no-fallback).
       const manyKeysSql =
@@ -1034,25 +1026,79 @@ describe("the work of a page", () => {
         }
       }
 
-      // With known column statistics (stored row groups), a selective high-cardinality status
-      // indexRange must stay on the status index rather than being replaced by the user index
-      // (kills q3-stats-guard-dropped).
+      // With known column statistics (stored row groups with integer min/max range), a selective
+      // high-cardinality code indexRange must stay on pf_st_code rather than being replaced by
+      // pf_st_user (kills q3-stats-guard-dropped).
       await pg.exec("DROP TABLE IF EXISTS pf_st");
       await execBoth(
-        "CREATE TABLE pf_st (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, created_at INT)",
+        "CREATE TABLE pf_st (id INT PRIMARY KEY, user_id INT NOT NULL, code INT NOT NULL, created_at INT)",
       );
       await execBoth("CREATE INDEX pf_st_user ON pf_st (user_id)");
-      await execBoth("CREATE INDEX pf_st_status ON pf_st (status, created_at)");
+      await execBoth("CREATE INDEX pf_st_code ON pf_st (code, created_at)");
       await execBoth(
-        "INSERT INTO pf_st SELECT g, (g % 50) + 1, 's' || (g % 500), g FROM generate_series(1, 5000) AS s(g)",
+        "INSERT INTO pf_st SELECT g, (g % 300) + 1, (g % 2000) + 1, g FROM generate_series(1, 5000) AS s(g)",
+      );
+      // Parameterized fallbackRange inside a page-first sharedPlan attempt whose parameter slots
+      // are remapped from outer $2/$3 (slots 1, 2) -> attempt slots 0, 1
+      // (kills q3-fallback-params-not-remapped).
+      const attemptParamSql = `SELECT $1::int AS tag, top.sid, top.oid FROM (
+        SELECT s.id AS sid, o.id AS oid
+        FROM pf_st s
+        JOIN pf_o o ON o.user_id = s.id AND o.status = $2 AND o.created_at <= $3
+        ORDER BY s.id, o.id
+        LIMIT 5
+      ) top`;
+      const attemptLowered = local.lowerer.lower(attemptParamSql, local.context());
+      if (attemptLowered.kind !== "query") throw new Error("Expected query");
+      const attemptPlan = attemptLowered.plan;
+      expect(
+        (attemptPlan.sharedPlans ?? []).some((sp) => {
+          let found = false;
+          const walk = (rel: Rel): void => {
+            if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) found = true;
+            if ("input" in rel) walk(rel.input);
+            if ("left" in rel) {
+              walk(rel.left);
+              walk(rel.right);
+            }
+            if ("inputs" in rel) for (const child of rel.inputs) walk(child);
+            if (rel.op === "recursive") {
+              walk(rel.base);
+              walk(rel.step);
+            }
+          };
+          walk(sp.plan);
+          return found;
+        }),
+        "expected parameterized fallbackRange inside a sharedPlan attempt",
+      ).toBe(true);
+      await same(attemptParamSql, [7, "rare", 5000]);
+      // The attempt must succeed via its remapped fallbackRange without falling back to the main page.
+      let mainPageId: number | undefined;
+      const findShared = (rel: Rel): void => {
+        if ("shared" in rel && rel.op === "project") mainPageId = rel.input.id;
+        if ("input" in rel) findShared(rel.input);
+        if ("left" in rel) {
+          findShared(rel.left);
+          findShared(rel.right);
+        }
+        if ("inputs" in rel) for (const child of rel.inputs) findShared(child);
+      };
+      findShared(attemptPlan.root);
+      expect(mainPageId).toBeDefined();
+      const mainPageRan = local.lastProfile?.operators.some(
+        ({ relId, batchesOut }) => relId === mainPageId && batchesOut > 0,
+      );
+      expect(mainPageRan, "expected sharedPlan attempt to succeed with remapped params").toBe(
+        false,
       );
       await local.harness.path.recycleLog();
       const statsSql =
-        "SELECT u.id, (SELECT count(*) FROM pf_st o WHERE o.user_id = u.id AND o.status = 's1' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+        "SELECT u.id, (SELECT count(*) FROM pf_st o WHERE o.user_id = u.id AND o.code = 1 AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 5";
       const statsPlan = scanOps(statsSql);
       const stIdxId = local.harness.path.catalog
         .tableByName("pf_st")
-        ?.indexes.find((ix) => ix.name === "pf_st_status")?.id;
+        ?.indexes.find((ix) => ix.name === "pf_st_code")?.id;
       expect(
         statsPlan.some((r) => r.op === "indexRange" && r.indexId === stIdxId),
         "known selective index stats must keep indexRange instead of blind page-key override",
@@ -1089,9 +1135,7 @@ describe("the work of a page", () => {
           await local.execute(sql);
         };
         await execBoth("CREATE TABLE pfs_u (id INT PRIMARY KEY, name TEXT NOT NULL)");
-        await execBoth(
-          "INSERT INTO pfs_u SELECT g, 'u' || g FROM generate_series(1, 500) AS s(g)",
-        );
+        await execBoth("INSERT INTO pfs_u SELECT g, 'u' || g FROM generate_series(1, 500) AS s(g)");
         const makeChild = async (name: string, skewed: boolean) => {
           await execBoth(
             `CREATE TABLE ${name} (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, created_at INT)`,
@@ -1118,7 +1162,9 @@ describe("the work of a page", () => {
         await local.harness.path.recycleLog();
         await makeChild("pfs_even", false);
         await makeChild("pfs_skew", true);
-        await pg.exec("ANALYZE pfs_u; ANALYZE pfs_even; ANALYZE pfs_skew; ANALYZE pfs_even_s; ANALYZE pfs_skew_s");
+        await pg.exec(
+          "ANALYZE pfs_u; ANALYZE pfs_even; ANALYZE pfs_skew; ANALYZE pfs_even_s; ANALYZE pfs_skew_s",
+        );
         local.useStoredStatistics();
 
         const skewCase = fc.record({

@@ -656,16 +656,16 @@ it("keeps zero-match residual page walks within a small probe budget", async () 
   }
 
   // After matching an early row, a very sparse filter (row 1 + every 500th row = 41 total) for
-  // LIMIT 50 must still give up early via the affordable-cost extrapolation check (not burn the
-  // whole budget).
+  // LIMIT 50 under a 200k budget must still give up early via the affordable-cost extrapolation
+  // check (~800 tested rows, vs ~4,896 if the check is removed).
   {
     const sparseSql =
       "SELECT id, j->>'k' AS k FROM zpage WHERE (id = 1 OR id % 500 = 0) AND j->>'k' <> 'z' ORDER BY id LIMIT 50";
-    const page = await paged(sparseSql, 20_000);
+    const page = await paged(sparseSql, 200_000);
     const expected = (await pg.query<Record<string, unknown>>(sparseSql)).rows;
     expect(text(page.rows), sparseSql).toEqual(text(expected));
     expect(page.found, sparseSql).toBeNull();
-    expect(page.tested, sparseSql).toBeLessThan(300);
+    expect(page.tested, sparseSql).toBeLessThan(1200);
   }
 
   // Matching residual filters at 5%, 10%, and 20% match rates across shifted windows must not
@@ -736,8 +736,7 @@ it("charges OrderedPage's grant for JSON residual filter buffers", async () => {
     return grant;
   });
   try {
-    const sql =
-      "SELECT id FROM jcharge WHERE length(j->>'k') > 1000 ORDER BY id LIMIT 5";
+    const sql = "SELECT id FROM jcharge WHERE length(j->>'k') > 1000 ORDER BY id LIMIT 5";
     const page = await paged(sql, Infinity);
     const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
     expect(text(page.rows)).toEqual(text(expected));
@@ -755,9 +754,7 @@ it.each(seedsFor("next-ordered-page-residual", [0x0b21, 0x0b22]))(
     const reach = createReach<string>("ordered page residuals", ORDERED_PAGE_RESIDUAL_REACH);
     core = await new StorageCore().open();
     await pg.exec("DROP TABLE IF EXISTS rpage");
-    await both(
-      "CREATE TABLE rpage (id INT PRIMARY KEY, bucket INT NOT NULL, j JSONB NOT NULL)",
-    );
+    await both("CREATE TABLE rpage (id INT PRIMARY KEY, bucket INT NOT NULL, j JSONB NOT NULL)");
     await both(
       `INSERT INTO rpage
        SELECT g, ((g * 7919 + ${String(seed)}) % 100),

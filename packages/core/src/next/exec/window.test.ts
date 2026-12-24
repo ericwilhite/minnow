@@ -2766,6 +2766,33 @@ describe("window: R23 slices and the abort signal", () => {
       }
     },
   );
+
+  it("closes the evaluator grant when finish-time grouped ranking falls back to GroupTopKOperator (kills q2-fallback-keeps-evaluator-open)", async () => {
+    const sink = new CollectSink();
+    const topKSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [
+        { column: K, direction: "asc", nulls: "last", collation: null },
+        { column: ID, direction: "asc", nulls: "last", collation: null },
+      ],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+      topK: 1050,
+    };
+    const { op, governor } = await operator(topKSpec, sink);
+    // eslint-disable-next-line require-yield -- simulates grant refusal of sort arrays during finish()
+    const sorting = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* () {
+      return null;
+    });
+    try {
+      await pushAll(op, generateRows(mulberry32(17), 3000, 4));
+      await op.finish();
+      // Without external abort(), finish() itself must have closed the evaluator and released its grant.
+      expect(governor.usedBytes).toBe(0);
+    } finally {
+      sorting.mockRestore();
+    }
+  });
 });
 
 describe("window: a streamed partition across ring slides", () => {
