@@ -1947,7 +1947,7 @@ class Sorter {
         5 * staging.fixedBytes(options.chunkRows) + 4 * options.targetBytes + 64 * 1024;
       staging.close();
       let loan: { repay(): void } | null = null;
-      const reserve = this.context.grant.lendable;
+      const reserve = this.context.grant.lendable ?? Infinity;
       for (;;) {
         const need = this.store.appendNeed(columns, row);
         const scratchRows = this.#shrunkChunk ? Math.max(64, this.store.chunkRows) : 2048;
