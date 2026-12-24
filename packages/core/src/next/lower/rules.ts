@@ -4,7 +4,7 @@
  * expressions inlined into insert and update plans.
  */
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
-import { identifierSource } from "../../engine/identifier-sources.js";
+import { entryName, identifierSource } from "../../engine/identifier-sources.js";
 import { expressionObjects } from "./expression-objects.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
@@ -23,9 +23,10 @@ import { integerLiteral, nullLiteral } from "./literals.js";
 /** A scope over one row of `table` whose column `i` (catalog order) is `values(i)`. */
 export function rowScope(
   table: TableDef,
-  qualifiers: readonly string[],
+  names: readonly string[],
   values: (position: number, def: ColumnDef) => Typed,
 ): Scope {
+  const qualifiers = names.map(entryName);
   return {
     columnParts: (parts) => {
       if (parts.length > 1 && !qualifiers.includes(parts[0] ?? "")) return undefined;

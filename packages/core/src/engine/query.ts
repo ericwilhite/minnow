@@ -2,6 +2,7 @@ import {
   identifierSource,
   rememberIdentifierSource,
   copyIdentifierSource,
+  entryName,
 } from "./identifier-sources.js";
 import {
   asLoweredCopy,
@@ -9150,6 +9151,21 @@ function nativeSeriesDatetimeKind(expression: Expression): DatetimeTypeKind | un
   }
 }
 
+/** A reference to a column by its name alone, which may hold a dot. */
+function columnNamed(name: string): Expression {
+  const expression: Expression = { kind: "column", reference: name };
+  if (name.includes(".")) rememberIdentifierSource(expression, [name], [true]);
+  return expression;
+}
+
+/** The name of a column that is written without its source. */
+function bareName(expression: Expression): string | undefined {
+  if (expression.kind !== "column") return undefined;
+  const parts = identifierSource(expression)?.parts;
+  if (parts !== undefined) return parts.length === 1 ? parts[0] : undefined;
+  return expression.reference.includes(".") ? undefined : expression.reference;
+}
+
 function generateSeriesSource(
   args: readonly Expression[],
   alias: string,
@@ -9246,7 +9262,7 @@ function generateSeriesSource(
   const next: Expression = {
     kind: "binary",
     operator: "+",
-    left: { kind: "column", reference: column },
+    left: columnNamed(column),
     right: carriedStep,
   };
   const block = (
@@ -9293,7 +9309,7 @@ function generateSeriesSource(
       sql: "(generate_series)",
       base: recursive,
       joins: [],
-      select: [{ expression: { kind: "column", reference: column }, alias: column }],
+      select: [{ expression: columnNamed(column), alias: column }],
       predicates: [],
       groupBy: [],
       having: [],
@@ -11288,10 +11304,10 @@ function rewriteUpsertExpression(
   }
   const rewrite = (node: Expression): Expression => {
     if (node.kind === "column") {
+      // next/'s lowering resolves the names itself (a bare one is ambiguous with EXCLUDED, 42702).
+      if (recordDeclaredTypes) return node;
       const parts = node.reference.split(".");
-      // Lowering resolves bare names itself (PostgreSQL: ambiguous with EXCLUDED, 42702).
-      if (parts.length === 1)
-        return recordDeclaredTypes ? node : { ...node, reference: `${table}.${node.reference}` };
+      if (parts.length === 1) return { ...node, reference: `${table}.${node.reference}` };
       if (parts.length === 2 && parts[0]?.toUpperCase() === "EXCLUDED") {
         return { ...node, reference: `EXCLUDED.${parts[1] ?? ""}` };
       }
@@ -11758,7 +11774,7 @@ class Parser {
         direction = "desc";
       }
       columns.push({ name, direction });
-    } while (this.#peek().text === ",");
+    } while (this.#symbolAhead(","));
     this.#expectPunctuation(")");
     this.#take("eof");
     return {
@@ -12931,7 +12947,7 @@ class Parser {
     let alias: string | undefined;
     if (this.#isKeyword("AS")) {
       this.#keyword("AS");
-      alias = this.#identifier();
+      alias = this.#entryName(this.#identifier());
     }
     const aliased = alias === undefined ? {} : { alias };
     const columns: string[] = [];
@@ -13171,7 +13187,7 @@ class Parser {
   ): { returning?: string[] | "*"; returningItems?: ReturningItem[] } {
     if (!this.#isKeyword("RETURNING")) return {};
     this.#keyword("RETURNING");
-    if (this.#peek().text === "*") {
+    if (this.#symbolAhead("*")) {
       this.#index += 1;
       return { returning: "*" };
     }
@@ -13179,16 +13195,12 @@ class Parser {
     let plain = true;
     for (;;) {
       const start = this.#peek();
-      if (
-        start.kind === "identifier" &&
-        this.tokens[this.#index + 1]?.text === "." &&
-        this.tokens[this.#index + 2]?.text === "*"
-      ) {
+      if (start.kind === "identifier" && this.#symbolAhead(".", 1) && this.#symbolAhead("*", 2)) {
         this.#index += 3;
-        if (start.text !== table && start.text !== alias) {
+        if (start.text !== table && this.#entryName(start.text) !== alias) {
           throw new TypeError(`RETURNING qualifier must name the target table: ${alias ?? table}`);
         }
-        if (items.length > 0 || this.#peek().text === ",") {
+        if (items.length > 0 || this.#symbolAhead(",")) {
           throw new TypeError("RETURNING target.* must be the only returned item");
         }
         return { returning: "*" };
@@ -13204,9 +13216,9 @@ class Parser {
       }
       let column: string | undefined;
       if (expression.kind === "column") {
-        const parts = expression.reference.split(".");
+        const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
         if (parts.length === 1) column = parts[0];
-        else if (parts.length === 2 && (parts[0] === table || parts[0] === alias))
+        else if (parts.length === 2 && (parts[0] === this.#entryName(table) || parts[0] === alias))
           column = parts[1];
         else {
           // PostgreSQL's RETURNING may also read UPDATE … FROM and DELETE … USING sources;
@@ -13255,10 +13267,10 @@ class Parser {
     this.#keyword("MERGE");
     this.#keyword("INTO");
     const table = this.#identifier();
-    const alias = this.#sourceAlias() ?? table;
+    const alias = this.#entryName(this.#sourceAlias() ?? table);
     this.#keyword("USING");
     let source: Extract<CompiledStatement, { kind: "merge" }>["source"];
-    if (this.#peek().text === "(") {
+    if (this.#symbolAhead("(")) {
       const open = this.#peek();
       this.#expectPunctuation("(");
       const before = this.parameterCount;
@@ -13272,10 +13284,13 @@ class Parser {
       this.#expectPunctuation(")");
       const sourceAlias = this.#sourceAlias();
       if (sourceAlias === undefined) throw new TypeError("A MERGE source query requires an alias");
-      source = { alias: sourceAlias, sql: this.text.slice(open.start + 1, close.start).trim() };
+      source = {
+        alias: this.#entryName(sourceAlias),
+        sql: this.text.slice(open.start + 1, close.start).trim(),
+      };
     } else {
       const name = this.#identifier();
-      source = { alias: this.#sourceAlias() ?? name, table: name };
+      source = { alias: this.#entryName(this.#sourceAlias() ?? name), table: name };
     }
     if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
     if (source.alias === alias) throw new TypeError("MERGE source and target need distinct names");
@@ -13454,7 +13469,8 @@ class Parser {
       throw new TypeError("UPDATE assignments must set each column once");
     }
     const from = this.#mutationSources("FROM");
-    if (from !== undefined) assertDistinctSourceNames([from.base, ...from.joins], alias ?? table);
+    if (from !== undefined)
+      assertDistinctSourceNames([from.base, ...from.joins], alias ?? this.#entryName(table));
     const predicates = this.#mutationPredicates();
     return {
       kind: "update",
@@ -13504,7 +13520,8 @@ class Parser {
     const table = this.#identifier();
     const alias = this.#mutationAlias("WHERE", "USING", "RETURNING");
     const from = this.#mutationSources("USING");
-    if (from !== undefined) assertDistinctSourceNames([from.base, ...from.joins], alias ?? table);
+    if (from !== undefined)
+      assertDistinctSourceNames([from.base, ...from.joins], alias ?? this.#entryName(table));
     const predicates = this.#mutationPredicates();
     return {
       kind: "delete",
@@ -13523,19 +13540,19 @@ class Parser {
   #mutationAlias(...clauses: string[]): string | undefined {
     if (this.#isKeyword("AS")) {
       this.#keyword("AS");
-      return this.#identifier();
+      return this.#entryName(this.#identifier());
     }
     const token = this.#peek();
     if (token.kind !== "identifier") return undefined;
     if (token.quoted !== true && clauses.includes(token.text.toUpperCase())) return undefined;
-    return this.#identifier();
+    return this.#entryName(this.#identifier());
   }
 
   /** An assignment target, optionally qualified by the table or its alias (`SET u.total = …`). */
   #mutationTargetColumn(table: string, alias: string | undefined): string {
     const first = this.#identifier();
     if (!this.#punctuation(".")) return first;
-    if (first !== table && first !== alias) {
+    if (first !== table && this.#entryName(first) !== alias) {
       throw new TypeError(`SET qualifier must name the target table: ${alias ?? table}`);
     }
     return this.#identifier();
@@ -13907,8 +13924,8 @@ class Parser {
       const targets: string[] = [];
       if (this.#isKeyword("OF")) {
         this.#keyword("OF");
-        targets.push(this.#identifier());
-        while (this.#punctuation(",")) targets.push(this.#identifier());
+        do targets.push(this.#entryName(this.#identifier()));
+        while (this.#punctuation(","));
       }
       // An outer lock propagates through FROM subqueries, but never through CTE references.
       const locks =
@@ -14176,7 +14193,7 @@ class Parser {
       const item = parts.select[expression.value - 1];
       if (item === undefined)
         throw new TypeError(`${clause} position ${String(expression.value)} is not in select list`);
-      return { kind: "column", reference: item.alias };
+      return columnNamed(item.alias);
     };
     distinctOn = distinctOn.map((expression) => position(expression, "DISTINCT ON"));
     parts = {
@@ -14197,19 +14214,17 @@ class Parser {
     // that labels a column is replaced too: `a AS b … ORDER BY b` orders by `a`, even when the
     // block has a column called `b`.
     const windowExpression = (expression: Expression): Expression => {
-      if (expression.kind === "column" && !expression.reference.includes(".")) {
-        const labelled = aliased.get(expression.reference);
-        if (labelled !== undefined) return labelled;
-      }
-      return expression;
+      const name = bareName(expression);
+      return (name === undefined ? undefined : aliased.get(name)) ?? expression;
     };
     assertDistinctOnLeadsOrder(distinctOn, parts.orderBy, parts.select, windowExpression);
     const outerOrderBy: CompiledQuery["orderBy"] = [];
     parts.orderBy.forEach((order, index) => {
       const expression = order.expression;
+      const name = bareName(expression);
       const output =
-        expression.kind === "column" && !expression.reference.includes(".")
-          ? parts.select.find((item) => item.alias === expression.reference)
+        name !== undefined
+          ? parts.select.find((item) => item.alias === name)
           : parts.select.find(
               (item) =>
                 item.expression.kind !== "wildcard" &&
@@ -14220,7 +14235,7 @@ class Parser {
         alias = mint("distinct on order", index);
         innerSelect.push({ expression, alias });
       }
-      outerOrderBy.push({ ...order, expression: { kind: "column", reference: alias } });
+      outerOrderBy.push({ ...order, expression: columnNamed(alias) });
     });
     innerSelect.push({
       expression: {
@@ -14266,7 +14281,7 @@ class Parser {
     const outerSelect: SelectItem[] = parts.select.map((item) =>
       item.expression.kind === "wildcard" || late.has(item)
         ? item
-        : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
+        : rowSelectItem(item, { expression: columnNamed(item.alias) }),
     );
     return assembleBlock(
       {
@@ -14389,7 +14404,7 @@ class Parser {
       }
     };
     while (
-      this.#peek().text === "," ||
+      this.#symbolAhead(",") ||
       this.#isKeyword("NATURAL") ||
       this.#isKeyword("JOIN") ||
       this.#isKeyword("INNER") ||
@@ -14957,6 +14972,7 @@ class Parser {
       this.nextDerivedSequence(),
       noFromSource,
     );
+    source.alias = this.#entryName(source.alias);
     // A constant or a parameter takes the document's type, as an argument of this function does.
     const document: Expression = untypedOperand(argument)
       ? {
@@ -15003,7 +15019,7 @@ class Parser {
       }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
-    if (this.#peek().text === "(") {
+    if (this.#symbolAhead("(")) {
       // Two row-producing sources the executors have no operator for; both parse far enough to
       // say so, rather than failing on the punctuation that follows.
       const upper = table.toUpperCase();
@@ -15090,7 +15106,13 @@ class Parser {
           column = this.#identifier();
           this.#expectPunctuation(")");
         }
-        return generateSeriesSource(args, alias, column, this.nextDerivedSequence, this.legacy);
+        return generateSeriesSource(
+          args,
+          this.#entryName(alias),
+          column,
+          this.nextDerivedSequence,
+          this.legacy,
+        );
       }
       if (upper === "JSON_TABLE") {
         this.#expectPunctuation("(");
@@ -15144,7 +15166,7 @@ class Parser {
       const parsedAlias = this.#sourceAlias();
       const recSource: TableSource = {
         table: candidate.reference,
-        alias: parsedAlias ?? table,
+        alias: this.#entryName(parsedAlias ?? table),
         ...(recordDeclaredTypes ? { workTable: true as const } : {}),
       };
       if (recordDeclaredTypes && this.#punctuation("("))
@@ -15153,7 +15175,7 @@ class Parser {
       return recSource;
     }
     const parsedAlias = this.#sourceAlias();
-    const alias = parsedAlias ?? table;
+    const alias = this.#entryName(parsedAlias ?? table);
     const cte = this.#ctes.get(table);
     if (cte !== undefined) {
       this.#cteRefCounts.set(cte, (this.#cteRefCounts.get(cte) ?? 0) + 1);
@@ -15167,7 +15189,7 @@ class Parser {
         Math.max(1, tableToken.end - tableToken.start),
       );
       this.#cteReferences.add(source);
-      if (this.#peek().text === "(") {
+      if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
         this.#applyColumnAliases(source);
       }
@@ -15198,25 +15220,33 @@ class Parser {
       if (parsedAlias !== undefined) markExplicitSourceAlias(recSource);
       return recSource;
     }
-    if (this.#peek().text === "(") {
+    if (this.#symbolAhead("(")) {
       // E051-09: `FROM t AS y(a, b)` renames the table's columns positionally. The names are
       // kept on the source because the table's own column order is only known at execution.
       this.#expectPunctuation("(");
       const columnAliases = this.#columnAliases();
       if (volatileRelations?.has(table) === true) this.#volatileCte = true;
       const aliasedSource: TableSource = { table, alias, columnAliases };
+      if (recordDeclaredTypes && tableToken.quoted === true)
+        rememberIdentifierSource(aliasedSource, [table], [true]);
       if (parsedAlias !== undefined) markExplicitSourceAlias(aliasedSource);
       return aliasedSource;
     }
     if (volatileRelations?.has(table) === true) this.#volatileCte = true;
     const plainSource: TableSource = { table, alias };
+    if (recordDeclaredTypes && tableToken.quoted === true)
+      rememberIdentifierSource(plainSource, [table], [true]);
     if (parsedAlias !== undefined) markExplicitSourceAlias(plainSource);
     return plainSource;
   }
 
   /** A reference to a volatile CTE: like a table's, whose rows the statement computes once. */
   #sharedCteSource(cte: SharedCte, name: string, parsedAlias: string | undefined): TableSource {
-    const source: TableSource = { table: cte.name, alias: parsedAlias ?? name, cte };
+    const source: TableSource = {
+      table: cte.name,
+      alias: this.#entryName(parsedAlias ?? name),
+      cte,
+    };
     if (this.#punctuation("(")) source.columnAliases = this.#columnAliases();
     if (parsedAlias !== undefined) markExplicitSourceAlias(source);
     return source;
@@ -15234,10 +15264,12 @@ class Parser {
       this.#keyword("AS");
       return this.#identifier();
     }
+    const next = this.#peek();
+    // A quoted word is a name, whatever it spells.
     if (
-      this.#peek().kind === "identifier" &&
-      !clauseKeywords.has(this.#peek().text.toUpperCase()) &&
-      !this.#isKeyword("ON")
+      next.kind === "identifier" &&
+      (next.quoted === true ||
+        (!clauseKeywords.has(next.text.toUpperCase()) && !this.#isKeyword("ON")))
     ) {
       return this.#identifier();
     }
@@ -15245,7 +15277,7 @@ class Parser {
   }
 
   #derivedSource(derived: CompiledQuery, alias: string): TableSource {
-    return derivedTableSource(derived, alias, this.nextDerivedSequence);
+    return derivedTableSource(derived, this.#entryName(alias), this.nextDerivedSequence);
   }
 
   #expressionList(): Expression[] {
@@ -16099,7 +16131,7 @@ class Parser {
     if (this.#punctuation("(")) {
       if (this.#atSubquery()) return { kind: "subquery", block: this.#subqueryBody() };
       const expression = this.#expression();
-      if (this.#peek().text === ",") {
+      if (this.#symbolAhead(",")) {
         // F641: a parenthesized list of values is a row constructor. Comparisons against it
         // desugar into field-wise conditions, so no executor ever sees a row value.
         const items = [expression];
@@ -16151,12 +16183,16 @@ class Parser {
         // E051-07: `"alias".*` selects one source's columns, same as the unquoted form.
         if (this.#peek().kind === "operator" && this.#peek().text === "*") {
           this.#index += 1;
-          return { kind: "wildcard", table: identifier };
+          const table = this.#entryName(identifier);
+          const every: Expression = { kind: "wildcard", table };
+          if (recordDeclaredTypes) rememberIdentifierSource(every, [table], quoted);
+          return every;
         }
         quoted.push(this.#peek().quoted === true);
         const name = this.#identifier();
-        parts.push(name);
-        reference += `.${name}`;
+        const entry = this.#entryName(identifier);
+        parts.splice(0, 1, entry, name);
+        reference = `${entry}.${name}`;
       }
       const result: Expression = { kind: "column", reference };
       if (recordDeclaredTypes) rememberIdentifierSource(result, parts, quoted);
@@ -16226,7 +16262,7 @@ class Parser {
     if (
       !this.parsingTypeModifiers &&
       (upper === "MATCH" || upper === "BM25") &&
-      this.#peek().text === "("
+      this.#symbolAhead("(")
     ) {
       // MySQL-style full-text grammar for both nodes: MATCH(col, ... | *) AGAINST 'query' is
       // the boolean document predicate, BM25(col, ... | *) AGAINST 'query' the relevance score.
@@ -16273,7 +16309,7 @@ class Parser {
     if (statementDatetimeAliases.has(upper) && (reservedClock.test(upper) || next.text === "(")) {
       // F051-06/07/08. The optional empty parentheses are the CURRENT_TIMESTAMP() spelling;
       // an explicit precision is not accepted, since the engine keeps milliseconds either way.
-      if (this.#peek().text === "(") {
+      if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
         if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
         // NOW has no overload with arguments (PostgreSQL's 42883); CURRENT_TIME,
@@ -16322,7 +16358,7 @@ class Parser {
       const restore = this.#index;
       this.#expectPunctuation("(");
       // SUBSTRING() names no overload (PostgreSQL's 42883), not a malformed expression.
-      if (this.#peek().text === ")") {
+      if (this.#symbolAhead(")")) {
         if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
         throw new TypeError("SUBSTRING requires a string argument");
       }
@@ -17010,7 +17046,7 @@ class Parser {
   /** The parenthesized column set of a full-text expression: `(*)` or `(col[, col...])`. */
   #ftsColumns(): Expression[] | "*" {
     this.#expectPunctuation("(");
-    if (this.#peek().text === "*") {
+    if (this.#symbolAhead("*")) {
       this.#index += 1;
       this.#expectPunctuation(")");
       return "*";
@@ -17642,6 +17678,17 @@ class Parser {
   #operator(value: string): void {
     const token = this.#take("operator");
     if (token.text !== value) throw new TypeError(`Expected ${value}, found ${token.text}`);
+  }
+
+  /** Whether the symbol comes next: a quoted name may spell one (`"*"`). */
+  #symbolAhead(value: string, offset = 0): boolean {
+    const token = this.tokens[this.#index + offset];
+    return (token?.kind === "punctuation" || token?.kind === "operator") && token.text === value;
+  }
+
+  /** A FROM entry's name, and that name before a column's. */
+  #entryName(name: string): string {
+    return recordDeclaredTypes ? entryName(name) : name;
   }
 
   #punctuation(value: string): boolean {

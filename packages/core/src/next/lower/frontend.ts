@@ -1,6 +1,10 @@
 import { installWindowInputs } from "./window-inputs.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
-import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
+import {
+  entryName,
+  identifierSource,
+  rememberIdentifierSource,
+} from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
 import { rememberRowField, rowFieldSource } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
@@ -546,9 +550,14 @@ function bindQuotedIdentifiers(
           rememberRowField(expression, match.entry.alias, match.ordinal);
         }
         expression.reference = `${match.entry.alias}.${name}`;
-      } else if (source.parts.length === 1 && sources.some((entry) => entry.alias === name)) {
+      } else if (
+        source.parts.length === 1 &&
+        !(aliasMode === "fallback" && outputAliases.has(name)) &&
+        sources.some((entry) => entry.alias === entryName(name))
+      ) {
         // No column has the name but a source does: the whole row, which `expandRowReferences`
         // expands next, as it does for the unquoted spelling.
+        expression.reference = entryName(name);
         return;
       } else if (
         !(allowUnresolvedOuter && source.parts.length === 1) &&

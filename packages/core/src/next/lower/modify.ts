@@ -9,6 +9,7 @@
  * UPDATE … FROM and DELETE … USING join the target with their sources (lower/from.ts; a row
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
+import { entryName } from "../../engine/identifier-sources.js";
 import { mint } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
@@ -145,7 +146,7 @@ function returningList(
       });
   } else if (statement.returning !== undefined) {
     for (const name of statement.returning) {
-      const typed = scope.column(name);
+      const typed = scope.columnParts?.([name]);
       if (typed === undefined) throw new PlanningError(`column "${name}" does not exist`, "42703");
       typedItems.push({ name, typed });
     }
@@ -525,7 +526,7 @@ function targetRows(
   builder: PlanBuilder,
   extraJoins: readonly JoinPlan[] = [],
 ): TargetRows {
-  const base: TableSource = { table: table.name, alias: alias ?? table.name };
+  const base: TableSource = { table: table.name, alias: alias ?? entryName(table.name) };
   const joins: JoinPlan[] = [
     ...(sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins]),
     ...extraJoins,
@@ -573,37 +574,32 @@ function returningWithSources(
 ): { returning: { exprs: ScalarExpr[]; columns: RelColumn[] } | null; passthrough: Typed[] } {
   const passthrough: Typed[] = [];
   const width = table.columns.length;
-  const scope: Scope = {
-    column: (reference) => {
-      // The shared parser normalizes plain target-qualified RETURNING lists to
-      // bare names. Resolve those against the affected target before join sources.
-      const own = reference.includes(".")
-        ? undefined
-        : table.columns.find((def) => def.name === reference);
-      if (own)
-        return {
-          expr: column(table.columns.indexOf(own), own),
-          nullable: own.nullable,
-          big: own.type.kind === "int64",
-        };
-      const typed = target.scope.column(reference);
-      if (typed?.expr.op !== "column") return typed;
-      const index = typed.expr.index;
-      if (sourceOf(index) === target.targetSource) {
-        const columnId = target.read.columns[index - target.targetSource * SOURCE_STRIDE];
-        const position = table.columns.findIndex((def) => def.id === columnId);
-        const def = table.columns[position];
-        if (def === undefined) throw new PlanningError(`column "${reference}" vanished`, "XX000");
-        return {
-          expr: column(position, def),
-          nullable: def.nullable,
-          big: def.type.kind === "int64",
-        };
-      }
-      passthrough.push(typed);
-      return { ...typed, expr: column(width + passthrough.length - 1, typed.expr) };
-    },
+  // The shared parser normalizes plain target-qualified RETURNING lists to
+  // bare names. Resolve those against the affected target before join sources.
+  const own = tableRowScope(table, []);
+  const affected = (typed: Typed | undefined, name: string): Typed | undefined => {
+    if (typed?.expr.op !== "column") return typed;
+    const index = typed.expr.index;
+    if (sourceOf(index) === target.targetSource) {
+      const columnId = target.read.columns[index - target.targetSource * SOURCE_STRIDE];
+      const position = table.columns.findIndex((def) => def.id === columnId);
+      const def = table.columns[position];
+      if (def === undefined) throw new PlanningError(`column "${name}" vanished`, "XX000");
+      return {
+        expr: column(position, def),
+        nullable: def.nullable,
+        big: def.type.kind === "int64",
+      };
+    }
+    passthrough.push(typed);
+    return { ...typed, expr: column(width + passthrough.length - 1, typed.expr) };
   };
+  const scope = {
+    column: (reference) =>
+      own.column(reference) ?? affected(target.scope.column(reference), reference),
+    columnParts: (parts) =>
+      own.columnParts?.(parts) ?? affected(target.scope.columnParts?.(parts), parts.at(-1) ?? ""),
+  } satisfies Scope;
   const items: Array<{ name: string; typed: Typed }> = [];
   if (statement.returningItems !== undefined) {
     for (const item of statement.returningItems)
@@ -623,7 +619,7 @@ function returningWithSources(
       });
   } else if (statement.returning !== undefined) {
     for (const name of statement.returning) {
-      const typed = scope.column(name);
+      const typed = scope.columnParts([name]);
       if (typed === undefined) throw new PlanningError(`column "${name}" does not exist`, "42703");
       items.push({ name, typed });
     }
@@ -666,7 +662,7 @@ function prepareMutationSubqueries(
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {
     sql: "(modify)",
-    base: { table: table.name, alias: alias ?? table.name },
+    base: { table: table.name, alias: alias ?? entryName(table.name) },
     joins: baseJoins,
     select:
       assignments.length === 0
@@ -803,7 +799,9 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
     returning === null && dependents.length === 0 && table.checks.length === 0
       ? []
       : table.columns.map((def) => {
-          const value = target.scope.column(`${statement.alias ?? table.name}.${def.name}`);
+          const value = target.scope.column(
+            `${statement.alias ?? entryName(table.name)}.${def.name}`,
+          );
           if (value === undefined) throw new PlanningError(`column ${def.name} vanished`, "XX000");
           return value;
         });
@@ -921,7 +919,9 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
     returning === null
       ? []
       : table.columns.map((def) => {
-          const value = target.scope.column(`${statement.alias ?? table.name}.${def.name}`);
+          const value = target.scope.column(
+            `${statement.alias ?? entryName(table.name)}.${def.name}`,
+          );
           if (value === undefined) throw new PlanningError(`column ${def.name} vanished`, "XX000");
           return value;
         });
