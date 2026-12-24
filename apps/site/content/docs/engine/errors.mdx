@@ -103,6 +103,7 @@ Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values
 | `23001`           | A `RESTRICT` foreign key blocked the change (`RestrictViolationError`)                            |
 | `23514`           | `CHECK` constraint violation                                                                      |
 | `22P02` / `22003` | Invalid input syntax or numeric out of range                                                      |
+| `54000`           | A size limit was passed: a value, a write batch, an index key, or a [definition](/docs/sql/ddl)   |
 | `25006`           | Write attempted inside a `READ ONLY` transaction                                                  |
 | `2BP01`           | Dependent object refusal (such as attempting to drop or `reindex()` a primary key index directly) |
 

@@ -45,9 +45,9 @@
  * the at most two records straddling its ends (the only record reads on a write path): no step,
  * recursion or callback per record.
  */
-import { StoreCorruptionError, type RangeRead } from "./contract.js";
+import { StoreCorruptionError, type AuditTurn, type RangeRead } from "./contract.js";
 import type { CacheMemory } from "./extents.js";
-import type { IdbDatabaseLike, IdbKey, IdbTransactionLike } from "./idb-like.js";
+import type { IdbDatabaseLike, IdbKey, IdbRange, IdbTransactionLike } from "./idb-like.js";
 
 /** Records are at most this long (writes are split). */
 export const IDB_RECORD_BYTES = 256 * 1024;
@@ -440,9 +440,23 @@ export class ByteStore {
     return new ByteStore(name, IntervalIndex.builder(memory).finish(), end);
   }
 
-  /** Full physical integrity, without retaining the whole index (audit and test-build open). */
-  static async audit(db: IdbDatabaseLike, name: string, signal?: AbortSignal): Promise<void> {
-    await ByteStore.#scan(db, name, () => undefined, signal);
+  /**
+   * Full physical integrity, without retaining the whole index (audit and test-build open). Each
+   * page is a transaction of its own, so writes run between them. A page starts at the entry the
+   * one before it ended with, so two neighbours are always read together, from one state.
+   */
+  static async audit(
+    db: IdbDatabaseLike,
+    name: string,
+    signal?: AbortSignal,
+    turn: AuditTurn = (step) => step(),
+  ): Promise<void> {
+    const page = { from: null as number | null };
+    do {
+      await turn(async () => {
+        page.from = await ByteStore.#scan(db, name, () => undefined, signal, page);
+      });
+    } while (page.from !== null);
   }
 
   static async #scan(
@@ -450,10 +464,13 @@ export class ByteStore {
     name: string,
     visit: (offset: number, end: number) => void,
     signal?: AbortSignal,
-  ): Promise<void> {
+    /** One page, from the entry at `from`; returns where the next one starts, or null at the end. */
+    page?: { readonly from: number | null },
+  ): Promise<number | null> {
     signal?.throwIfAborted();
     const indexName = `${name}-index`;
-    let previousEnd = 0;
+    let previousEnd = 0,
+      next: number | null = null;
     const check = (entries: unknown[], indexKeys: IdbKey[], recordKeys: IdbKey[]) => {
       signal?.throwIfAborted();
       if (entries.length !== indexKeys.length) throw corrupt(`${indexName} changed while loading`);
@@ -481,8 +498,7 @@ export class ByteStore {
       }
     };
     await db.transaction([name, indexName], "readonly", "relaxed", (tx) => {
-      const page = (after: number | null) => {
-        const range = after === null ? {} : { lower: after, lowerOpen: true };
+      const read = (range: IdbRange) => {
         // Queue all three bulk requests before any callback. Their results describe one
         // transaction snapshot; validate only after the last callback, then enqueue a page.
         let left = 3;
@@ -493,7 +509,9 @@ export class ByteStore {
           if (--left !== 0) return;
           check(entries, indexKeys, recordKeys);
           const last = indexKeys.at(-1);
-          if (indexKeys.length >= LOAD_PAGE && typeof last === "number") page(last);
+          if (indexKeys.length < LOAD_PAGE || typeof last !== "number") return;
+          if (page === undefined) read({ lower: last, lowerOpen: true });
+          else next = last;
         };
         tx.store(indexName).getAll(
           range,
@@ -520,9 +538,10 @@ export class ByteStore {
           LOAD_PAGE,
         );
       };
-      page(null);
+      read(typeof page?.from === "number" ? { lower: page.from } : {});
     });
     signal?.throwIfAborted();
+    return next;
   }
 
   /** The end of the last record (the space's length). */

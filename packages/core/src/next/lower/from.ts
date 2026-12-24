@@ -4114,8 +4114,8 @@ function exhaustiveOrder(
   const outside: number[] = [];
   const connected: number[] = [];
   for (let mask = 1; mask <= full; mask += 1) {
+    if (at(last, mask) === -1) continue;
     const current = at(cost, mask);
-    if (current === Infinity) continue;
     outside.length = 0;
     connected.length = 0;
     for (let index = 0; index < n; index += 1) {
@@ -4129,7 +4129,8 @@ function exhaustiveOrder(
       const next = mask | (1 << index);
       const total =
         current + stepCost(at(rows, mask), at(ready, index).rows, at(rows, next), keyed, costs);
-      if (total < at(cost, next)) {
+      // An estimate over deep joins or CTE chains can overflow to Infinity; keep the first valid step.
+      if (at(last, next) === -1 || total < at(cost, next)) {
         cost[next] = total;
         last[next] = index;
       }

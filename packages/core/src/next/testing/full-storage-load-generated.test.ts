@@ -35,7 +35,7 @@ const REFUSALS = {
     "SnapshotHandleError",
     "OwnerUnreachableError",
   ],
-  integrity: ["StoreQuotaError", "MemoryAdmissionError", "ParseBudgetError", "ReadDeniedError"],
+  integrity: ["StoreQuotaError", "MemoryAdmissionError"],
 };
 
 const TIMING = { ...fullStorageTiming };

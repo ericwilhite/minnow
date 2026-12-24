@@ -3877,7 +3877,10 @@ not require a home cache directory.
   to pending calls as `SessionLostError` with effect `unknown`, with a reload suggestion.
   A stolen fence still forces immediate shutdown. Similarly, if this page hosts an owner worker
   that fails `SILENT_PROBES_LIMIT` consecutive silence probes, the connector terminates the worker
-  immediately without step-down and releases its host lock so another owner can be elected at once.
+  immediately without step-down and releases its host lock so another owner can be elected. The
+  browser may take seconds to end a busy worker and free its locks (WebKit took over 3 s), so the
+  page also announces the termination (`terminated` on the BroadcastChannel), and every tab's
+  give-up (`unresponsiveAfterMs`) counts from it instead of from the start of the silence.
   Abrupt page destruction may prevent graceful shutdown; the storage backend's serialized chain
   remains the defense against that kill.
 - Every request has a per-client `seq` (the ledger sequence) and exactly one terminal reply.
@@ -4030,7 +4033,7 @@ not require a home cache directory.
   At the production deadline: a ping at 2.5 s, unanswered at 3.5 s; a ping at 6.0 s, unanswered at
   7.0 s; a ping at 9.5 s, and the connection is replaced at 10.5 s.
   That is about 10.5 s plus scheduling, lock-query and broker delays (about 13–14 s total with
-  the 3 s dead-owner handshake probe), while the client gets
+  the 3 s dead-owner handshake probe; longer when the owner's page terminated it, see above), while the client gets
   execution time. The connection is dead whatever the lock or the broker says: a live owner is
   not a live connection, so the client opens a new generation and resolves through the ledger.
   Before this (B5-p2d review 2, D2), a resume left the deadline expired and rediscovery ran with

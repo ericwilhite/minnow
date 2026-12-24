@@ -302,20 +302,22 @@ describe("sort", () => {
 
   it("merges in passes when there are more runs than one merge reads", async () => {
     const random = mulberry32(9);
-    const rows = generate(random, 120_000, 1_000_000);
+    // With zero-copy page views (`1 * page` per open merge cursor), a 1 MiB pool merges ~16 runs
+    // in one pass; 250,000 rows exceed one pass's fan-in so multi-pass merging is exercised.
+    const rows = generate(random, 250_000, 1_000_000);
     const keys: SortColumn[] = [
       { column: 3, direction: "asc", nulls: "first", collation: null },
       { column: 5, direction: "asc", nulls: "first", collation: null },
     ];
-    const result = await runSort(TYPES, keys, rows, { tight: 0, limit: 10, offset: 100_000 });
-    expect(result.profile.runs).toBeGreaterThan(8);
+    const result = await runSort(TYPES, keys, rows, { tight: 0, limit: 10, offset: 200_000 });
+    expect(result.profile.runs).toBeGreaterThan(16);
     expect(result.profile.mergePasses).toBeGreaterThan(1);
     checkOrder(
       TYPES,
       keys,
       rows,
       result.rows,
-      [...rows].sort(oracleCompare(TYPES, keys)).slice(100_000, 100_010),
+      [...rows].sort(oracleCompare(TYPES, keys)).slice(200_000, 200_010),
     );
   }, 120_000);
 

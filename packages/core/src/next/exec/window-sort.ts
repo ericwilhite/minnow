@@ -164,8 +164,8 @@ class PartitionMap {
   nullGroup = -1;
   #dictionaryId = -1;
   #translated: WindowOwner<Int32Array> | null = null;
-  #fallbackOffsets: Int32Array | null = null;
-  #fallbackSetOf = new Int32Array(0);
+  #fallbackOffsets: WindowOwner<Int32Array> | null = null;
+  #fallbackCodes: WindowOwner<Int32Array> | null = null;
 
   constructor(
     readonly types: readonly PhysicalType[],
@@ -314,16 +314,13 @@ class PartitionMap {
     return id;
   }
 
-  sortOrder(): number[] {
-    const groups = this.groups;
-    const order = Array.from({ length: groups }, (_, g) => g);
-    if (groups <= 1) return order;
+  #groupComparator(): (a: number, b: number) => number {
     const values = this.values;
     const set = this.bytes;
     const nullGroup = this.nullGroup;
     if (set !== null) {
       const { arena, starts: bStarts, ends: bEnds } = set;
-      order.sort((a, b) => {
+      return (a, b) => {
         if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
         const ia = values[a] as number;
         const ib = values[b] as number;
@@ -335,15 +332,302 @@ class PartitionMap {
           bStarts[ib] ?? 0,
           bEnds[ib] ?? 0,
         );
-      });
-    } else {
-      order.sort((a, b) => {
-        if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
-        const x = values[a] ?? 0;
-        const y = values[b] ?? 0;
-        return x < y ? -1 : x > y ? 1 : 0;
-      });
+      };
     }
+    return (a, b) => {
+      if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
+      const x = values[a] ?? 0;
+      const y = values[b] ?? 0;
+      return x < y ? -1 : x > y ? 1 : 0;
+    };
+  }
+
+  /** Sorts partition ids `0 .. groups - 1` into `order` in bounded slices using `temp`. */
+  *sortOrderJob(order: Int32Array, temp: Int32Array, slice: Slice): SlicedJob<void> {
+    const groups = this.groups;
+    const nullGroup = this.nullGroup;
+    const set = this.bytes;
+    const values = this.values;
+    let nonNull = 0;
+    let sorted = set === null;
+    let prev: number | bigint = 0;
+    for (let g = 0; g < groups; g++) {
+      if (g !== nullGroup) {
+        if (sorted) {
+          const val = values[g] ?? 0;
+          if (nonNull > 0 && val < prev) sorted = false;
+          prev = val;
+        }
+        order[nonNull++] = g;
+      }
+      if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    }
+    if (nullGroup >= 0) order[nonNull] = nullGroup;
+    if (nonNull <= 1 || sorted) return;
+    if (set !== null) {
+      yield* this.#radixSortTextGroups(order, temp, nonNull, set, slice);
+      return;
+    }
+    if (this.kind === "i32" && nonNull > 64) {
+      yield* this.#radixSortI32Groups(order, temp, nonNull, slice);
+      return;
+    }
+    const subOrder = nonNull === groups ? order : order.subarray(0, nonNull);
+    const subTemp = nonNull === groups ? temp : temp.subarray(0, nonNull);
+    yield* mergeSortJob(subOrder, subTemp, this.#groupComparator(), slice);
+  }
+
+  /**
+   * Sliced LSD byte-radix sort of `count` non-null signed 32-bit partition ids in
+   * `order[0..count]` using `temp` as ping-pong scratch (skips constant bytes, yields every
+   * `SLICE_ROWS`).
+   */
+  *#radixSortI32Groups(
+    order: Int32Array,
+    temp: Int32Array,
+    count: number,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const values = this.values;
+    const counts = new Int32Array(256);
+    let src = order;
+    let dst = temp;
+    for (let shift = 0; shift < 32; shift += 8) {
+      counts.fill(0);
+      let firstByte = -1;
+      let same = true;
+      for (let i = 0; i < count; i++) {
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const key = ((values[src[i] ?? 0] as number) ^ 0x8000_0000) >>> 0;
+        const b = (key >>> shift) & 0xff;
+        if (firstByte < 0) firstByte = b;
+        else if (b !== firstByte) same = false;
+        counts[b] = (counts[b] ?? 0) + 1;
+      }
+      if (same) continue;
+      let sum = 0;
+      for (let b = 0; b < 256; b++) {
+        const c = counts[b] ?? 0;
+        counts[b] = sum;
+        sum += c;
+      }
+      for (let i = 0; i < count; i++) {
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const g = src[i] ?? 0;
+        const key = ((values[g] as number) ^ 0x8000_0000) >>> 0;
+        const b = (key >>> shift) & 0xff;
+        const pos = counts[b] ?? 0;
+        dst[pos] = g;
+        counts[b] = pos + 1;
+      }
+      const next = src;
+      src = dst;
+      dst = next;
+    }
+    if (src !== order) {
+      for (let at = 0; at < count; at += SLICE_ROWS) {
+        order.set(src.subarray(at, Math.min(count, at + SLICE_ROWS)), at);
+        if (slice.due()) yield;
+      }
+    }
+  }
+
+  /**
+   * Sliced introspective MSD byte-radix sort of `count` non-null `ByteSet` partition ids in
+   * `order[0..count]` using `temp` as scatter scratch (zero per-partition heap allocations,
+   * byte-counted slice yields, shared-prefix skipping before leaf insertion sort, and fallback to
+   * `mergeSortJob` whenever a level hardly splits so every bucket shrinks by at least 25% every
+   * two levels and adversarial prefix chains stay O(N log N)).
+   */
+  *#radixSortTextGroups(
+    order: Int32Array,
+    temp: Int32Array,
+    count: number,
+    set: ByteSet,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const SLICE_BYTES = 256 * 1024;
+    const values = this.values;
+    const { arena, starts: bStarts, ends: bEnds } = set;
+    const compareFromDepth =
+      (startDepth: number) =>
+      (a: number, b: number): number => {
+        const idA = values[a] as number;
+        const idB = values[b] as number;
+        const endA = bEnds[idA] ?? 0;
+        const endB = bEnds[idB] ?? 0;
+        const startA = Math.min((bStarts[idA] ?? 0) + startDepth, endA);
+        const startB = Math.min((bStarts[idB] ?? 0) + startDepth, endB);
+        return compareRanges(arena, startA, endA, arena, startB, endB);
+      };
+    const counts = new Int32Array(257);
+    const offsets = new Int32Array(257);
+    const stack: number[] = [0, count, 0];
+    let workBytes = 0;
+    while (stack.length > 0) {
+      const rawDepth = stack.pop() ?? 0;
+      const hi = stack.pop() ?? 0;
+      const lo = stack.pop() ?? 0;
+      const stalled = rawDepth < 0;
+      const depth = stalled ? ~rawDepth : rawDepth;
+      const len = hi - lo;
+      if (len <= 1) continue;
+      if (len === 2) {
+        const g0 = order[lo] ?? 0;
+        const g1 = order[lo + 1] ?? 0;
+        const id0 = values[g0] as number;
+        const id1 = values[g1] as number;
+        const s0 = (bStarts[id0] ?? 0) + depth;
+        const e0 = bEnds[id0] ?? 0;
+        const s1 = (bStarts[id1] ?? 0) + depth;
+        const e1 = bEnds[id1] ?? 0;
+        const l0 = e0 - s0;
+        const l1 = e1 - s1;
+        const common = l0 < l1 ? l0 : l1;
+        let k = 0;
+        while (k < common) {
+          const chunkEnd = Math.min(common, k + SLICE_BYTES);
+          while (k < chunkEnd && arena[s0 + k] === arena[s1 + k]) k++;
+          if (k < chunkEnd) break;
+          if (k < common) {
+            workBytes = 0;
+            if (slice.due()) yield;
+          }
+        }
+        workBytes += k + 32;
+        if (workBytes >= SLICE_BYTES) {
+          workBytes = 0;
+          if (slice.due()) yield;
+        }
+        if (k < common ? (arena[s0 + k] ?? 0) > (arena[s1 + k] ?? 0) : l0 > l1) {
+          order[lo] = g1;
+          order[lo + 1] = g0;
+        }
+        continue;
+      }
+      // Skip any shared prefix starting at `depth` in one pass (counting compared bytes so long
+      // shared prefixes yield within the 8 ms slice budget) before small-group insertion sort so
+      // groups of <= 32 sharing a long prefix never re-scan it O(len^2) times.
+      const id0 = values[order[lo] ?? 0] as number;
+      const s0 = (bStarts[id0] ?? 0) + depth;
+      let common = (bEnds[id0] ?? 0) - s0;
+      for (let i = lo + 1; i < hi && common > 0; i++) {
+        const id = values[order[i] ?? 0] as number;
+        const si = (bStarts[id] ?? 0) + depth;
+        const avail = (bEnds[id] ?? 0) - si;
+        if (avail < common) common = avail;
+        let k = 0;
+        while (k < common) {
+          const chunkEnd = Math.min(common, k + SLICE_BYTES);
+          while (k < chunkEnd && arena[s0 + k] === arena[si + k]) k++;
+          if (k < chunkEnd) break;
+          if (k < common) {
+            workBytes = 0;
+            if (slice.due()) yield;
+          }
+        }
+        common = k;
+        workBytes += k + 32;
+        if (workBytes >= SLICE_BYTES) {
+          workBytes = 0;
+          if (slice.due()) yield;
+        }
+      }
+      const d = depth + common;
+      if (len <= 32) {
+        for (let i = lo + 1; i < hi; i++) {
+          const gKey = order[i] ?? 0;
+          const idKey = values[gKey] as number;
+          const ks = (bStarts[idKey] ?? 0) + d;
+          const ke = bEnds[idKey] ?? 0;
+          let j = i - 1;
+          while (j >= lo) {
+            const gCur = order[j] ?? 0;
+            const idCur = values[gCur] as number;
+            const cs = (bStarts[idCur] ?? 0) + d;
+            const ce = bEnds[idCur] ?? 0;
+            const cmp = compareRanges(arena, cs, ce, arena, ks, ke);
+            workBytes += Math.min(ce - cs, ke - ks) + 32;
+            if (workBytes >= SLICE_BYTES) {
+              workBytes = 0;
+              if (slice.due()) yield;
+            }
+            if (cmp <= 0) break;
+            order[j + 1] = gCur;
+            j--;
+          }
+          order[j + 1] = gKey;
+        }
+        continue;
+      }
+      counts.fill(0);
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const id = values[order[i] ?? 0] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        counts[bucket] = (counts[bucket] ?? 0) + 1;
+      }
+      let maxBucket = 0;
+      for (let b = 1; b < 257; b++) {
+        const c = counts[b] ?? 0;
+        if (c > maxBucket) maxBucket = c;
+      }
+      // Fall back to O(N log N) merge sort before scattering when one non-ending bucket holds
+      // >= 75% of the range and either some strings ended here (extending chain `repeat('a', g)`)
+      // or the previous level already stalled (leading spaces / `repeat('a', g % 1500) || 'b'` /
+      // `node/node/...`). Allowing a single unbalanced split when `counts[0] === 0` lets radix
+      // peel off 1% outliers before skipping long shared prefixes (e.g. 99% URLs) in one pass,
+      // while keeping depth strictly bounded by 2 log_{4/3}(N).
+      const poorSplit = maxBucket * 4 >= len * 3;
+      if (poorSplit && (stalled || (counts[0] ?? 0) > 0)) {
+        yield* mergeSortJob(
+          order.subarray(lo, hi),
+          temp.subarray(lo, hi),
+          compareFromDepth(d),
+          slice,
+        );
+        continue;
+      }
+      let sum = lo;
+      for (let b = 0; b < 257; b++) {
+        offsets[b] = sum;
+        sum += counts[b] ?? 0;
+      }
+      for (let i = lo; i < hi; i++) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const g = order[i] ?? 0;
+        const id = values[g] as number;
+        const pos = (bStarts[id] ?? 0) + d;
+        const bucket = pos < (bEnds[id] ?? 0) ? (arena[pos] ?? 0) + 1 : 0;
+        const dst = offsets[bucket] ?? lo;
+        temp[dst] = g;
+        offsets[bucket] = dst + 1;
+      }
+      for (let at = lo; at < hi; at += SLICE_ROWS) {
+        const end = Math.min(hi, at + SLICE_ROWS);
+        order.set(temp.subarray(at, end), at);
+        if (slice.due()) yield;
+      }
+      // Bucket 0 holds strings that ended at `d` (unique in ByteSet); push remaining buckets > 1.
+      const nextDepth = d + 1;
+      let cursor = lo + (counts[0] ?? 0);
+      for (let b = 1; b < 257; b++) {
+        const c = counts[b] ?? 0;
+        if (c > 1) {
+          const childDepth = poorSplit && c === maxBucket ? ~nextDepth : nextDepth;
+          stack.push(cursor, cursor + c, childDepth);
+        }
+        cursor += c;
+      }
+    }
+  }
+
+  sortOrder(): number[] {
+    const groups = this.groups;
+    const order = Array.from({ length: groups }, (_, g) => g);
+    if (groups <= 1) return order;
+    order.sort(this.#groupComparator());
     return order;
   }
 
@@ -381,29 +665,43 @@ class PartitionMap {
     return { form: "flat", type, length: 1, validity, data };
   }
 
-  reconstructColumn(gids: Int32Array, from: number, count: number): Vector | null {
+  reconstructColumn(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge: ByteCharge = this.charge,
+  ): Vector | { readonly needed: number } | null {
     const part = this.part;
     const set = this.bytes;
     if (!this.skipped || part === null || set === null) return null;
     if (this.#fallbackOffsets === null) {
+      const bytes = (set.size + 1) * 4;
+      if (!charge.allocate(bytes)) return { needed: bytes };
       const offsets = new Int32Array(set.size + 1);
       for (let id = 0; id < set.size; id++) offsets[id + 1] = set.ends[id] ?? 0;
-      const setOf = new Int32Array(this.groups).fill(-1);
-      this.byteGroup.forEach((gid, id) => {
-        setOf[gid] = id;
-      });
-      this.#fallbackOffsets = offsets;
-      this.#fallbackSetOf = setOf;
+      this.#fallbackOffsets = new WindowOwner(offsets, charge, bytes);
     }
-    const offsets = this.#fallbackOffsets;
-    const setOf = this.#fallbackSetOf;
-    const codes = new Int32Array(count);
+    if (this.#fallbackCodes === null || (this.#fallbackCodes.value?.length ?? 0) < count) {
+      const codeBytes = Math.max(count, 64) * 4;
+      if (!charge.allocate(codeBytes)) return { needed: codeBytes };
+      this.#fallbackCodes?.release();
+      const buf = new Int32Array(codeBytes / 4);
+      this.#fallbackCodes = new WindowOwner(buf, charge, codeBytes);
+    }
+    const offsets = this.#fallbackOffsets.value;
+    const codesBuf = this.#fallbackCodes.value;
+    if (offsets === null || codesBuf === null) return null;
+    const codes = codesBuf.subarray(0, count);
+    const values = this.values;
+    const nullGroup = this.nullGroup;
     let validity: Uint32Array | null = null;
     for (let i = 0; i < count; i++) {
-      const id = setOf[gids[from + i] ?? 0] ?? -1;
+      const gid = gids[from + i] ?? 0;
+      const id = gid === nullGroup ? -1 : ((values[gid] as number | undefined) ?? -1);
       if (id < 0) {
         validity ??= new Uint32Array(Math.ceil(count / 32)).fill(0xffff_ffff);
         validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        codes[i] = 0;
       } else codes[i] = id;
     }
     const type = this.types[part] ?? { kind: "text" };
@@ -424,7 +722,15 @@ class PartitionMap {
     };
   }
 
+  releaseReconstruct(): void {
+    this.#fallbackOffsets?.release();
+    this.#fallbackOffsets = null;
+    this.#fallbackCodes?.release();
+    this.#fallbackCodes = null;
+  }
+
   close(): void {
+    this.releaseReconstruct();
     this.bytes?.close();
     this.#translated?.release();
     this.#translated = null;
@@ -479,6 +785,23 @@ export class GroupedRows {
 
   get groups(): number {
     return this.#parts.groups;
+  }
+
+  get skippedPartition(): boolean {
+    return this.#parts.skipped;
+  }
+
+  partitionColumnFor(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge?: ByteCharge,
+  ): Vector | { readonly needed: number } | null {
+    return this.#parts.reconstructColumn(gids, from, count, charge);
+  }
+
+  releaseReconstruct(): void {
+    this.#parts.releaseReconstruct();
   }
 
   /** Bytes per row of the per-row arrays. */
@@ -777,17 +1100,42 @@ export class GroupedRows {
    * Chunk k's rows as a batch of the input's columns (the fallback to the sort operator): a
    * skipped partition column comes back as a dictionary vector over the byte set.
    */
-  batchColumns(k: number): Vector[] {
+  batchColumns(k: number, charge?: ByteCharge): Vector[] | { readonly needed: number } {
     const store = this.store;
     const columns: Vector[] = this.types.map((_, c) => store.chunk(c, k));
+    if (!this.#parts.skipped) return columns;
     const part = this.#parts.part;
-    const reconstructed = this.#parts.reconstructColumn(
-      this.#heldArrays.gids,
-      k * store.chunkRows,
-      columns[0]?.length ?? 0,
-    );
-    if (reconstructed !== null && part !== null) columns[part] = reconstructed;
+    if (part !== null) {
+      const reconstructed = this.#parts.reconstructColumn(
+        this.#heldArrays.gids,
+        k * store.chunkRows,
+        columns[0]?.length ?? 0,
+        charge,
+      );
+      if (reconstructed !== null) {
+        if ("needed" in reconstructed) return reconstructed;
+        columns[part] = reconstructed;
+      }
+    }
     return columns;
+  }
+
+  /**
+   * Releases sort/grouping metadata that fallback/handover does not read before chunks move out,
+   * returning their bytes to the shared grant immediately (keeping `SortOperator` in `"keys"`
+   * radix-sort mode rather than starving it into `"compare"` mode).
+   */
+  releaseTracking(): void {
+    if (this.#closed) return;
+    this.releaseSort();
+    if (!this.#parts.skipped) {
+      this.#parts.close();
+      this.#arrays.release();
+    }
+  }
+
+  prepareFallback(): void {
+    this.releaseTracking();
   }
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */
@@ -843,12 +1191,16 @@ export class GroupedRows {
     if (!this.charge.allocate(bytes)) return null;
     const allocations: object[] = [];
     const work = (this.#sortWork = new WindowOwner(allocations, this.charge, bytes));
-    // Partition ranks: ascending values, NULL last.
-    const order = this.#parts.sortOrder();
+    // Partition ranks: ascending values, NULL last (sliced so 100k text partitions stay <= 8 ms).
+    const groupOf = new Int32Array(groups);
     const rankOf = new Int32Array(groups);
-    allocations.push(order, rankOf);
-    work.own(rankOf);
-    for (let rank = 0; rank < groups; rank++) rankOf[order[rank] ?? 0] = rank;
+    allocations.push(groupOf, rankOf);
+    work.own(groupOf, rankOf);
+    yield* this.#parts.sortOrderJob(groupOf, rankOf, slice);
+    for (let rank = 0; rank < groups; rank++) {
+      rankOf[groupOf[rank] ?? 0] = rank;
+      if ((rank & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    }
     // Partition sizes, so partition r is ids[starts[r] … starts[r + 1]).
     const starts = new Int32Array(groups + 1);
     allocations.push(starts);
@@ -860,7 +1212,10 @@ export class GroupedRows {
         countPartitionsChunk(gids, rankOf, starts, at, Math.min(at + SORT_CHUNK_ROWS, n));
         if (slice.due()) yield;
       }
-      for (let r = 0; r < groups; r++) starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
+      for (let r = 0; r < groups; r++) {
+        starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
+        if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+      }
     }
     const ids = new Int32Array(n);
     const breaks = new Uint8Array(n);
@@ -900,6 +1255,7 @@ export class GroupedRows {
           const s = starts[r] ?? 0;
           const e = starts[r + 1] ?? 0;
           if (e > s) breaks[s] = 1;
+          if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
         }
       } else if (this.#firstStrict) {
         breaks.fill(1);
@@ -915,9 +1271,6 @@ export class GroupedRows {
           }
         }
       }
-      const groupOf = Int32Array.from(order);
-      allocations.push(groupOf);
-      work.own(groupOf);
       return { ids, starts, breaks, groupOf, allUniquePeers };
     }
 
@@ -941,9 +1294,6 @@ export class GroupedRows {
       yield* this.#sortRange(ids, breaks, starts[r] ?? 0, starts[r + 1] ?? 0, radix, slice);
       if ((r & 63) === 63 && slice.due()) yield;
     }
-    const groupOf = Int32Array.from(order);
-    allocations.push(groupOf);
-    work.own(groupOf);
     return { ids, starts, breaks, groupOf };
   }
 
@@ -1203,7 +1553,9 @@ const RANK_DIRECT_MAX = 1 << RANK_BITS;
 const SORT_CHUNK_ROWS = SLICE_ROWS * 4;
 
 /** Maximum `topK` bound eligible for the streaming per-partition `GroupedTopK` fast path. */
-export const TOP_K_FAST_MAX = 64;
+export const TOP_K_FAST_MAX = 1024;
+/** Maximum estimated candidate count (`groups * k`) kept in `GroupedTopK` before switching to `GroupedRows`. */
+export const TOP_K_GROUP_BUDGET = 16_384;
 
 function fillIdentityIds(ids: Int32Array, from: number, to: number): void {
   for (let i = from; i < to; i++) ids[i] = i;
@@ -1910,6 +2262,43 @@ export class GroupedTopK {
     return this.#parts.skipped;
   }
 
+  /** Live rows currently retained across all partitions (`<= groups * k` plus ties). */
+  get liveRows(): number {
+    return this.#storedRows - this.#evicted;
+  }
+
+  /**
+   * Whether per-partition top-K tracking is keeping nearly every input row AND buffering the
+   * whole input in `GroupedRows` fits comfortably in `roomBytes` without spilling.
+   * Never switches when `groups * k` is small compared to total rows (whether known from
+   * `estimatedRows` or from rows dropped so far).
+   */
+  shouldSwitchToGroupedRows(roomBytes: number, estimatedRows?: number): boolean {
+    const minSample = estimatedRows !== undefined ? 2_048 : 32_768;
+    if (this.rowsIn < minSample) return false;
+    const g = this.#parts.groups;
+    const maxKept = g * this.k;
+    // Small bounded sets stay in GroupedTopK: tiny memory (O(g * k)) and fast rejection.
+    if (maxKept <= TOP_K_GROUP_BUDGET) return false;
+    // If bounded tracking is already dropping at least 25% of rows (via threshold rejection or
+    // heap eviction), it is paying off regardless of arrival order.
+    const dropped = this.rowsIn - this.liveRows;
+    if (dropped * 4 >= this.rowsIn) return false;
+    // When table row count is known and `groups * k` is much smaller than the table, stay bounded
+    // so memory stays O(groups * k) instead of buffering all rows.
+    if (estimatedRows !== undefined && estimatedRows > this.rowsIn && maxKept * 3 < estimatedRows) {
+      return false;
+    }
+    // Only switch when buffering the full input in GroupedRows fits well inside available room.
+    const rowBytes = Math.max(
+      32,
+      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + 24,
+    );
+    const projectedRows =
+      estimatedRows !== undefined && estimatedRows > this.rowsIn ? estimatedRows : this.rowsIn * 4;
+    return projectedRows * rowBytes * 2 <= roomBytes;
+  }
+
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
   #reown(): WindowOwner<object> {
     const owner = new WindowOwner<object>(
@@ -2516,7 +2905,18 @@ export class GroupedTopK {
         return;
       }
       let pos = fullList ? kLimit - 1 : list.length;
-      while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
+      if (pos > 16) {
+        let lo = 0;
+        let hi = pos;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (before(list[mid] ?? 0)) lo = mid + 1;
+          else hi = mid;
+        }
+        pos = lo;
+      } else {
+        while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
+      }
       list.splice(pos, 0, newId);
       if (fullList) {
         if (!isRank) {
@@ -2848,29 +3248,82 @@ export class GroupedTopK {
     return this.#parts.partitionValue(gid);
   }
 
-  /** Live candidate row ids across all partitions (for fallback / checkpointing to GroupTopKOperator). */
+  /** Live candidate row ids across all partitions (convenience wrapper over `liveRowIdsByChunk`). */
   liveRowIds(): { ids: Int32Array; gids: Int32Array; count: number } {
+    const { ids, gids, count } = this.liveRowIdsByChunk();
+    return { ids, gids, count };
+  }
+
+  /**
+   * Live candidate row ids bucketed by `store` chunk (`[offsets[c] .. offsets[c + 1])`),
+   * allowing reverse-chunk draining that truncates `store` as each chunk moves out.
+   */
+  liveRowIdsByChunk(): {
+    ids: Int32Array;
+    gids: Int32Array;
+    offsets: Int32Array;
+    count: number;
+  } {
     const groups = this.#parts.groups;
+    const chunks = this.store.chunkCount;
+    const shift = this.store.chunkShift;
+    const offsets = new Int32Array(chunks + 1);
     let total = 0;
-    for (let g = 0; g < groups; g++) total += this.#pRows[g]?.length ?? 0;
+    for (let g = 0; g < groups; g++) {
+      const list = this.#pRows[g];
+      if (list === undefined) continue;
+      total += list.length;
+      for (const id of list) {
+        const c = id >>> shift;
+        offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+      }
+    }
+    for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
-    let pos = 0;
+    const cursor = offsets.slice(0, chunks);
     for (let g = 0; g < groups; g++) {
       const list = this.#pRows[g];
       if (list === undefined) continue;
       for (const id of list) {
+        const c = id >>> shift;
+        const pos = cursor[c] ?? 0;
+        cursor[c] = pos + 1;
         ids[pos] = id;
         gids[pos] = g;
-        pos++;
       }
     }
-    return { ids, gids, count: total };
+    return { ids, gids, offsets, count: total };
+  }
+
+  /**
+   * Releases per-group tracking buffers and key arrays while keeping `store` (and `#parts` when
+   * needed to reconstruct a skipped partition column) so fallback can drain `store` without
+   * holding tracking memory alongside the target operator.
+   */
+  releaseTracking(): void {
+    if (this.#closed) return;
+    if (this.#decExactBytes > 0) {
+      this.charge.free(this.#decExactBytes);
+      this.#decExactBytes = 0;
+    }
+    this.#owned.release();
+    this.#pRows.length = 0;
+    if (!this.#parts.skipped) this.#parts.close();
   }
 
   /** Reconstruct a skipped partition column for `gids[from .. from + count)` as a dictionary vector. */
-  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
-    return this.#parts.reconstructColumn(gids, from, count);
+  partitionColumnFor(
+    gids: Int32Array,
+    from: number,
+    count: number,
+    charge?: ByteCharge,
+  ): Vector | { readonly needed: number } | null {
+    return this.#parts.reconstructColumn(gids, from, count, charge);
+  }
+
+  releaseReconstruct(): void {
+    this.#parts.releaseReconstruct();
   }
 
   close(): void {

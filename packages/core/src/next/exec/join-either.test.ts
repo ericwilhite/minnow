@@ -173,7 +173,10 @@ it.each(seedsFor("next-either-join-operator", [0x7b11, 0x7b12]))(
               const id = row[width];
               if (row[0] === null || typeof id !== "number") continue;
               expect(id).toBeGreaterThan(seen.get(row[0]) ?? -1);
-              if (seen.has(row[0])) reach.reach("oldest rows first");
+              if (seen.has(row[0])) {
+                reach.reach("oldest rows first");
+                if (built > 0) reach.reach("oldest rows first with index");
+              }
               seen.set(row[0], id);
             }
           }

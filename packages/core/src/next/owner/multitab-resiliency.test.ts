@@ -268,6 +268,8 @@ function makeMockOwner(
     readonly hung?: { value: boolean };
     readonly onRequest?: (msg: ClientMessage) => void;
     readonly onTerminate?: () => void;
+    /** How long after `terminate()` the browser frees the worker's locks and ports. */
+    readonly releaseDelayMs?: number;
   },
 ) {
   return (init: {
@@ -363,11 +365,15 @@ function makeMockOwner(
       if (dead) return;
       dead = true;
       options.onTerminate?.();
-      for (const port of ports) port.close();
-      init.brokerPort?.close();
-      releaseHost();
-      workerLocks.kill();
-      resolveStopped("pagehide");
+      const free = () => {
+        for (const port of ports) port.close();
+        init.brokerPort?.close();
+        releaseHost();
+        workerLocks.kill();
+        resolveStopped("pagehide");
+      };
+      if (options.releaseDelayMs === undefined) free();
+      else setTimeout(free, options.releaseDelayMs);
     };
 
     cleanups.push(terminate);
@@ -476,6 +482,83 @@ describe("Target 1 (P0): self-hosted hung owner worker is terminated and replace
     expect(clientA.ownerId).toBe("owner-2");
     expect(clientB.ownerId).toBe("owner-2");
     expect(connA.hosting).toBe(true);
+  });
+});
+
+describe("a terminated hung worker that the browser frees late", () => {
+  // Silence is proven after about 1.5 s (pings of 150 ms, backing off), past the 1 s give-up.
+  const timings = { silenceDeadlineMs: 150, handshakeTimeoutMs: 100, unresponsiveAfterMs: 1_000 };
+
+  const twoTabs = async (database: string, releaseDelayMs: number) => {
+    const registry = new TestLockRegistry();
+    const broker = new Broker(registry.context());
+    const openBroker = () => {
+      const ch = new MessageChannel();
+      broker.accept(ch.port1);
+      cleanups.push(() => {
+        ch.port1.close();
+        ch.port2.close();
+      });
+      return ch.port2;
+    };
+    const hung = { value: false };
+    const terminatedAt: number[] = [];
+    let spawned = 0;
+    const startOwner = (init: Parameters<ReturnType<typeof makeMockOwner>>[0]) => {
+      spawned++;
+      return makeMockOwner(registry, {
+        id: `owner-${String(spawned)}`,
+        epoch: spawned,
+        ...(spawned === 1
+          ? { hung, releaseDelayMs, onTerminate: () => terminatedAt.push(Date.now()) }
+          : {}),
+      })(init);
+    };
+    const tab = async (hosts: boolean) => {
+      const client = new ProtocolClient();
+      const connector = new OwnerConnector({
+        database,
+        client,
+        locks: registry.context(),
+        openBroker,
+        startOwner: hosts ? startOwner : null,
+        context: pageContext,
+        ...timings,
+      });
+      cleanups.push(() => connector.close());
+      await connector.start();
+      return client;
+    };
+    const a = await tab(true);
+    const b = await tab(false);
+    expect([a.ownerId, b.ownerId]).toEqual(["owner-1", "owner-1"]);
+    hung.value = true;
+    const outcomes = Promise.all(
+      [a, b].map((client) =>
+        client.query("SELECT 1").then(
+          () => client.ownerId,
+          (error: unknown) => error,
+        ),
+      ),
+    );
+    return { outcomes, terminatedAt, spawned: () => spawned };
+  };
+
+  it("keeps every tab's requests waiting for the successor instead of failing them", async () => {
+    // Freed after four dead-owner handshakes: WebKit took 0.2-3 s and more, the handshake is 3 s.
+    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 400);
+    expect(await outcomes).toEqual(["owner-2", "owner-2"]);
+    expect(terminatedAt).toHaveLength(1);
+    expect(spawned()).toBe(2);
+  });
+
+  it("still fails every tab's requests one give-up after the termination when it is never freed", async () => {
+    const { outcomes, terminatedAt } = await twoTabs("never-freed", 30_000);
+    const errors = await outcomes;
+    const waited = Date.now() - (terminatedAt[0] ?? 0);
+    for (const error of errors) expect(error).toBeInstanceOf(OwnerUnreachableError);
+    expect(waited).toBeGreaterThanOrEqual(timings.unresponsiveAfterMs - 50);
+    expect(waited).toBeLessThan(5_000);
   });
 });
 

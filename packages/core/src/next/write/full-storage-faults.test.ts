@@ -8,12 +8,9 @@
  * - A sequence never gives a value twice (PostgreSQL `nextval`; docs, SQL, "Sequences").
  */
 import { expect, it, vi } from "vitest";
-import {
-  DATA_ALIGN,
-  StoreCorruptionError,
-  StoreQuotaError,
-  type StoreSession,
-} from "../storage/contract.js";
+import { DATA_ALIGN, StoreQuotaError, type StoreSession } from "../storage/contract.js";
+import { SpaceFailedError } from "../storage-errors.js";
+import { BoundedFreeSpaceMap } from "../storage/bounded-free-space.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { QuotaDisk } from "../storage/quota-disk.test-support.js";
 import { SimLocks } from "../storage/sim-disk.js";
@@ -360,7 +357,12 @@ it("says that the storage audit did not run, not that it found damage, when it w
   await harness.close();
 });
 
-it("does not take what a refused step left half done for damage", async () => {
+// The audit asks whether the space has failed as it copies who owns what, behind the writers'
+// barrier. A step refused before that ends it; one refused after it changes nothing it still reads.
+it.each([
+  ["before the audit copies who owns what", false],
+  ["as soon as the audit has copied it", true],
+])("does not take what a refused step left half done for damage: %s", async (_when, copied) => {
   const { harness, session, table } = await opened();
   const { path, space } = harness;
   await insert(path, table, 1, 1, 10);
@@ -368,23 +370,40 @@ it("does not take what a refused step left half done for damage", async () => {
   const release = session.releaseData.bind(session);
   const found: unknown[] = [];
   space.audit = async (signal) => {
-    // The check has begun when a writer beside it (a flush, say) is refused at the end of a seal,
-    // giving back the room its extent did not need. The audit finds it before it gives up.
-    const writer = space.beginWrite("a flush");
-    const builder = writer.open(1_000_000);
+    // A writer beside the check (a flush, say) is refused at the end of a seal, giving back the
+    // room its extent did not need.
+    const builder = space.beginWrite("a flush").open(1_000_000);
     await builder.append([new Uint8Array(10_000)]);
-    session.releaseData = () => Promise.reject(refusal());
-    await settled(builder.seal());
-    session.releaseData = release;
-    await audit(signal).catch((error: unknown) => {
+    let refused: Promise<unknown> | null = null;
+    const refuse = () => {
+      session.releaseData = () => Promise.reject(refusal());
+      refused = settled(builder.seal()).finally(() => (session.releaseData = release));
+      return refused;
+    };
+    if (!copied) await refuse();
+    else
+      vi.spyOn(BoundedFreeSpaceMap.prototype, "copyRuns").mockImplementationOnce(function (
+        this: BoundedFreeSpaceMap,
+        target,
+      ) {
+        // The seal waits for the barrier the copy is made behind, and is the next to have it.
+        void refuse();
+        return this.copyRuns(target);
+      });
+    try {
+      await audit(signal);
+      found.push("nothing");
+    } catch (error) {
       found.push(error);
       throw error;
-    });
+    } finally {
+      expect(refused).not.toBeNull();
+      expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
+    }
   };
   const report = await path.checkIntegrity();
-  expect(path.storageFull).toBeInstanceOf(StoreQuotaError);
-  expect(found).toEqual([expect.any(StoreCorruptionError)]);
-  expect(report).toMatchObject({ ok: true, storageOk: true, storageChecked: false, issues: [] });
+  expect(found).toEqual([copied ? "nothing" : expect.any(SpaceFailedError)]);
+  expect(report).toMatchObject({ ok: true, storageOk: true, storageChecked: copied, issues: [] });
   const reopened = await harness.reopen();
   expect(await reopened.checkIntegrity()).toMatchObject({ ok: true, storageChecked: true });
   expect(await ids(reopened, table)).toEqual([1]);

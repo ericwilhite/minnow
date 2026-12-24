@@ -135,6 +135,8 @@ const customersV2 = table("customers", {
 });
 ```
 
+Keep the `.backfill(...)` in the schema afterwards: `migrate()` refuses a schema that removes or changes it. The value that SQL's `ALTER TABLE ... ADD COLUMN ... DEFAULT` gave the existing rows is not a backfill, so a schema can declare such a column without one, and with any `.default(...)` or none.
+
 ## Typed table handles
 
 `typedTable(db, table)` wraps one declared table in a typed handle. Inserts need every non-nullable column without a default, updates and deletes address rows by the table's key, and reads return the full inferred row type. Every call runs ordinary parameterized SQL, so it behaves exactly as the same `INSERT`, `UPDATE`, `DELETE`, or `SELECT` would. It works on a database, a client, or a transaction (`typedTable(tx, table)`).

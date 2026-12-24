@@ -155,6 +155,8 @@ export interface ExpressionState {
   volatile: boolean;
   /** Stable explicit casts are legal in queries/defaults but not stored generation. */
   stable?: boolean;
+  /** `clock_timestamp()` was read: one value for all rows is not what PostgreSQL gives. */
+  advancingClock?: boolean;
   sequences: boolean;
   /** What the inputs of the expression being lowered give it (`lowerExpression`); undefined
    * outside one. */
@@ -1620,6 +1622,7 @@ function lowerCall(
         state,
       );
     case "CURRENT_TIMESTAMP":
+      if (expression.advancingClock === true) state.advancingClock = true;
       return {
         expr: { op: "param", slot: state.clock(), type: TIMESTAMPTZ },
         nullable: false,

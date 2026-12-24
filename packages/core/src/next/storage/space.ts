@@ -84,7 +84,7 @@ import {
   type ReconstructedState,
 } from "./extent-snapshot.js";
 import { RetirementTickets } from "./retirement-tickets.js";
-import { pairPhase, type MetadataWork } from "./metadata-work.js";
+import { PAIR_FRAMES_START, pairPhase, type MetadataWork } from "./metadata-work.js";
 import { sortExtents, mergeExtents, openPairs } from "./metadata-extents.js";
 import { validatePublication, releaseWorklist, discardPrepared } from "./publication-validation.js";
 const alignDown = (value: number) => value - (value % DATA_ALIGN);
@@ -107,6 +107,13 @@ class Mutex {
 }
 interface MutationGuard {
   readonly space: Space;
+}
+/** A copy of the allocator's side of the books. */
+interface FreeRuns {
+  /** Tracked runs in order, as `start, end` pairs. */
+  readonly pairs: Float64Array;
+  readonly end: number;
+  readonly untracked: number;
 }
 type ListLease = ReturnType<NonNullable<ReachableExtents["openList"]>>;
 function listLease(
@@ -576,8 +583,6 @@ class Space implements ExtentSpace {
   readonly #publishing = new Mutex();
   readonly #mutations = new Mutex();
   #activeMutation: MutationGuard | null = null;
-  #mutationEpoch = 0;
-  #activeWrites = 0;
   #closing = false;
   #closePromise: Promise<void> | null = null;
   readonly writeLock = new Mutex();
@@ -817,7 +822,6 @@ class Space implements ExtentSpace {
       throw error;
     }
     this.writers.add(writer);
-    this.reserved();
     return writer;
   }
 
@@ -935,22 +939,17 @@ class Space implements ExtentSpace {
   cleanupAllowed(): void {
     if (this.#closing || this.#closed) throw new StoreClosedError();
   }
-  /** Monotonic reservation adds ownership and only consumes tracked holes or contiguous EOF.
-   * It may run during final-phase awaits: it cannot take bytes owned by a root or sealed writer.
-   * Every removal/transition instead joins mutate(), including abort/free/discard/relocate/seal.
+  /** Every removal and transition of ownership runs here: abort, free, discard, relocate, seal and
+   * publication. A reservation (`beginWrite`, `open`, `extend`) does not: it only adds ownership,
+   * from tracked holes or contiguous EOF, so it cannot take bytes a root or a sealed writer owns.
    */
-  reserved(): void {
-    this.#mutationEpoch++;
-  }
   mutate<T>(work: (guard: MutationGuard) => Promise<T>): Promise<T> {
     return this.#mutations.run(async () => {
       const guard: MutationGuard = { space: this };
       this.#activeMutation = guard;
-      this.#mutationEpoch++;
       try {
         return await work(guard);
       } finally {
-        this.#mutationEpoch++;
         this.#activeMutation = null;
       }
     });
@@ -963,17 +962,12 @@ class Space implements ExtentSpace {
   /** A session call that writes: ownership loss fails the space, and so does refused space. */
   /** `transfer`: the space hands `bytes` (a whole buffer it will never touch again) over. */
   async sessionWrite(offset: number, bytes: Uint8Array, transfer = false): Promise<void> {
-    this.#mutationEpoch++;
-    this.#activeWrites++;
     try {
       await this.#session.writeData(offset, bytes, transfer ? { transfer } : undefined);
       this.#fileLength = Math.max(this.#fileLength, offset + bytes.length);
     } catch (error) {
       if (error instanceof OwnershipLostError || quotaRefusal(error) !== null) this.fail(error);
       throw error;
-    } finally {
-      this.#activeWrites--;
-      this.#mutationEpoch++;
     }
   }
 
@@ -1449,7 +1443,8 @@ class Space implements ExtentSpace {
     writers: Iterable<ExtentWriter>,
     io: MetadataWork,
     work: TaskWork | undefined,
-    includeBuilders: boolean,
+    /** What the writers' open builders hold, where that counts too. */
+    builders: Iterable<DataRange> | null,
   ): Promise<number> {
     const capture: AuditCapture = { head: 0, tail: 0 };
     let part = 0,
@@ -1472,23 +1467,13 @@ class Space implements ExtentSpace {
         // records may already be released; do not audit them as live extents.
         if (writer.state === "aborted" && this.#failed !== null) throw failedAs(this.#failed);
         await enqueue((await writer.inventory.captureInside(io, 0, work)).handle);
-        if (includeBuilders && writer.builders.size > 0)
-          await enqueue(
-            await saveExtentInput(
-              this.journal,
-              (function* () {
-                for (const builder of writer.builders) yield* builder.ownedRanges();
-              })(),
-              false,
-              Infinity,
-              work,
-              io,
-              true,
-            ),
-          );
       }
-      if (capture.head !== 0 && capture.head === capture.tail) {
-        // The one native writer's capture is already ordered unless builders were queued too.
+      if (builders !== null)
+        await enqueue(
+          await saveExtentInput(this.journal, builders, false, Infinity, work, io, true),
+        );
+      if (builders === null && capture.head !== 0 && capture.head === capture.tail) {
+        // One writer's capture is already ordered.
         result = capture.head;
         capture.head = capture.tail = 0;
       } else {
@@ -1695,7 +1680,7 @@ class Space implements ExtentSpace {
           });
         throw error;
       }
-      ownerRaw = await this.#writerOwnership(change.writers, io, change, false);
+      ownerRaw = await this.#writerOwnership(change.writers, io, change, null);
       owners = ownerRaw;
       ownerRaw = 0;
       // Retirement authority is ONLY the two immutable root lists. No free-map complement,
@@ -1817,10 +1802,18 @@ class Space implements ExtentSpace {
 
   // ── Audit ────────────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Whether the store holds what its roots reach, and accounts for every byte once.
+   *
+   * It ends under any load: it reads the current and the previous root to the end, whatever is
+   * published meanwhile, and never starts over. Writers wait for one of its steps at most: a turn of the metadata
+   * workspace, as for a publication, and the mutation barrier only while the owners outside the
+   * roots are copied (`#copyOwners`).
+   */
   async audit(signal?: AbortSignal): Promise<void> {
     this.cleanupAllowed();
     signal?.throwIfAborted();
-    const run = this.#auditing.run(() => this.#auditLoop(signal));
+    const run = this.#auditing.run(() => this.#auditNow(signal === undefined ? {} : { signal }));
     this.#audits.add(run);
     void run.then(
       () => this.#audits.delete(run),
@@ -1828,197 +1821,257 @@ class Space implements ExtentSpace {
     );
     return run;
   }
-  async #auditLoop(signal?: AbortSignal): Promise<void> {
-    for (;;) {
-      signal?.throwIfAborted();
-      const turn = pauseIfDue();
-      if (turn !== undefined) await turn;
-      if (this.#activeWrites > 0) {
-        await this.writeLock.run(async () => undefined);
-        continue;
-      }
-      if (this.#activeMutation !== null) {
-        await this.#mutations.run(async () => undefined);
-        continue;
-      }
-      const epoch = this.#mutationEpoch;
+
+  async #auditNow(work: TaskWork): Promise<void> {
+    work.signal?.throwIfAborted();
+    await this.#session.audit?.(work.signal, (step) => this.#metadata.run(() => step()));
+    await this.#auditRoots(work);
+    work.signal?.throwIfAborted();
+    await this.#auditOwnership(work);
+  }
+
+  /** Each root's extent list names exactly what a walk of that root reaches, all of it allocated. */
+  async #auditRoots(work: TaskWork): Promise<void> {
+    const roots = await this.#metadata.run(async () => {
+      await this.#ensureInitialSnapshots(work);
+      // A ticket's extents are the root's before it: while the generation before the current one
+      // is held, nothing that either root reaches is freed.
+      const release = this.#ledger.hold(this.generation - 1);
+      const current = this.#currentSnapshot,
+        previous = this.#previousSnapshot;
       try {
-        await this.#auditNow(epoch, signal);
+        await this.journal.workspace.run("spool", async () => {
+          await this.journal.retain(current);
+          try {
+            await this.journal.retain(previous);
+          } catch (error) {
+            await this.journal.release(current).catch(() => undefined);
+            throw error;
+          }
+        });
       } catch (error) {
-        // Beside a mutation, what it found may be that mutation half done.
-        signal?.throwIfAborted();
-        if (this.#sameEpoch(epoch)) throw error;
-        continue;
+        release();
+        throw error;
       }
-      if (this.#sameEpoch(epoch)) return;
-      const pause = pauseIfDue();
-      if (pause !== undefined) await pause;
+      return {
+        release,
+        current: { label: "current", listed: current, frame: this.#rootFrame?.retain() ?? null },
+        previous: {
+          label: "previous",
+          listed: previous,
+          frame: this.#previousFrame?.retain() ?? null,
+        },
+      };
+    });
+    let failed = true;
+    try {
+      await this.#auditRoot(roots.current, work);
+      await this.#auditRoot(roots.previous, work);
+      failed = false;
+    } finally {
+      roots.current.frame?.release();
+      roots.previous.frame?.release();
+      try {
+        await this.#metadata.run(() =>
+          discardPrepared(this.journal, [roots.current.listed, roots.previous.listed], failed),
+        );
+      } finally {
+        roots.release();
+      }
     }
   }
 
-  #sameEpoch(epoch: number): boolean {
-    return (
-      epoch === this.#mutationEpoch && this.#activeMutation === null && this.#activeWrites === 0
-    );
-  }
-
-  async #auditNow(epoch: number, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    await this.settled();
-    signal?.throwIfAborted();
-    // Physical audit gets W alone, before any frame phase. It never awaits a caller callback.
-    await this.#metadata.run(async () => {
-      await this.#session.audit?.(signal);
-      await this.#ensureInitialSnapshots();
-    });
-    const captured = await this.#metadata.run(() =>
-      this.journal.workspace.run("spool", async () => {
-        const current = this.#currentSnapshot,
-          previous = this.#previousSnapshot;
-        await this.journal.retain(current);
-        try {
-          await this.journal.retain(previous);
-        } catch (error) {
-          await this.journal.release(current).catch(() => undefined);
-          throw error;
-        }
-        return {
-          current,
-          previous,
-          root: this.#rootFrame?.retain() ?? null,
-          previousRoot: this.#previousFrame?.retain() ?? null,
-        };
-      }),
-    );
-    let currentInput: AuditCapture | null = null,
-      previousInput: AuditCapture | null = null;
-    let currentWalkRaw = 0,
-      previousWalkRaw = 0,
-      currentWalk = 0,
-      previousWalk = 0,
-      writerRaw = 0,
-      writers = 0,
-      union = 0,
-      failed = false;
+  async #auditRoot(
+    root: { readonly label: string; readonly listed: number; readonly frame: RootFrame | null },
+    work: TaskWork,
+  ): Promise<void> {
+    let input: AuditCapture | null = null,
+      raw = 0,
+      walked = 0,
+      failed = true;
     try {
       const source = this.#walk ?? this.#reachable;
-      currentInput = await captureAudit(
+      input = await captureAudit(
         this.journal,
         this.#metadata,
-        rootInput(captured.root?.bytes ?? null, source, this, this.#budget),
+        rootInput(root.frame?.bytes ?? null, source, this, this.#budget, work),
+        work,
       );
-      previousInput = await captureAudit(
-        this.journal,
-        this.#metadata,
-        rootInput(captured.previousRoot?.bytes ?? null, source, this, this.#budget),
-      );
-      await this.#metadata.run(async () => {
-        if (!this.#sameEpoch(epoch)) return;
-        await this.#cache.withReadSlab(async (slab) => {
-          const io = { slab };
-          writerRaw = await this.#writerOwnership(this.writers, io, undefined, true);
-          const sorting = (handle: number, duplicates: "exact" | "refuse") =>
-            pairPhase(this.journal, io, "merge", (slots) =>
-              sortExtents(this.journal, handle, duplicates, undefined, slots),
-            );
-          if (currentInput === null || previousInput === null)
-            throw new Error("Audit capture missing");
-          currentWalkRaw = await flattenCapture(this.journal, currentInput, io);
-          previousWalkRaw = await flattenCapture(this.journal, previousInput, io);
-          {
-            currentWalk = await sorting(currentWalkRaw, "exact");
-            previousWalk = await sorting(previousWalkRaw, "exact");
-            await this.#sameSnapshot(captured.current, currentWalk, "current", io);
-            await this.#sameSnapshot(captured.previous, previousWalk, "previous", io);
-          }
-          await this.#rootAllocated(captured.current, "current", io);
-          await this.#rootAllocated(captured.previous, "previous", io);
-          await this.journal.workspace.run("spool", () => this.journal.retain(captured.current));
-          union = captured.current;
-          const addRoot = async (handle: number) => {
-            const next = await pairPhase(this.journal, io, "merge", (slots) =>
-              mergeExtents(this.journal, union, handle, "union", undefined, "exact", slots),
-            );
-            await disposeSnapshot(this.journal, union);
-            union = next;
-          };
-          await addRoot(captured.previous);
-          await this.#tickets.forEachRoot(addRoot);
-          writers = await sorting(writerRaw, "refuse");
-          const accounted = await pairPhase(this.journal, io, "merge", (slots) =>
-            mergeExtents(this.journal, union, writers, "union", undefined, "refuse", slots),
-          );
-          await disposeSnapshot(this.journal, union);
-          union = accounted;
-          await pairPhase(this.journal, io, "merge", async (slots) => {
-            const pairs = await openPairs(this.journal, union, slots.left, true);
-            let cursor = 0,
-              run = 0,
-              gapBytes = 0,
-              tracked = 0,
-              steps = 0;
-            const gap = (first: number, last: number) => {
-              gapBytes += last - first;
-              while (run < this.#map.runCount && this.#map.runOffset(run) < last) {
-                const offset = this.#map.runOffset(run),
-                  length = this.#map.runLength(run++);
-                if (offset < first || offset + length > last)
-                  throw new StoreCorruptionError(
-                    "Extent audit: tracked free run overlaps owned space",
-                  );
-                tracked += length;
-              }
-            };
-            try {
-              while (await pairs.next()) {
-                if (steps++ % 128 === 0) {
-                  const pending = pauseIfDue();
-                  if (pending !== undefined) await pending;
-                }
-                if (pairs.offset < cursor)
-                  throw new StoreCorruptionError("Extent audit: space is accounted twice");
-                if (pairs.offset > cursor) gap(cursor, pairs.offset);
-                cursor = pairs.offset + this.#map.sizeOf(pairs.length);
-              }
-              if (cursor > this.#map.end)
-                throw new StoreCorruptionError("Extent audit: owned space is past allocator end");
-              gap(cursor, this.#map.end);
-              if (run !== this.#map.runCount || gapBytes - tracked !== this.#map.untrackedFreeBytes)
-                throw new StoreCorruptionError(
-                  "Extent audit: allocated but unaccounted space (a leak or incorrect untracked-free debt)",
-                );
-            } finally {
-              await pairs.close();
-            }
-          });
-        });
-      });
-    } catch (error) {
-      failed = true;
-      throw error;
-    } finally {
-      captured.root?.release();
-      captured.previousRoot?.release();
-      await this.#metadata.run(async () => {
-        if (currentInput !== null) await clearCapture(this.journal, currentInput);
-        if (previousInput !== null) await clearCapture(this.journal, previousInput);
-        await discardPrepared(
-          this.journal,
-          [
-            captured.current,
-            captured.previous,
-            currentWalkRaw,
-            previousWalkRaw,
-            currentWalk,
-            previousWalk,
-            writerRaw,
-            writers,
-            union,
-          ],
-          failed,
+      const walk = input;
+      await this.#auditTurn(async (io) => {
+        raw = await flattenCapture(this.journal, walk, io, work);
+        walked = await pairPhase(this.journal, io, "merge", (slots) =>
+          sortExtents(this.journal, raw, "exact", work, slots),
         );
+        await this.#sameSnapshot(root.listed, walked, root.label, io);
+        await this.#rootAllocated(root.listed, root.label, io);
+      });
+      failed = false;
+    } finally {
+      await this.#metadata.run(async () => {
+        if (input !== null) await clearCapture(this.journal, input);
+        await discardPrepared(this.journal, [raw, walked], failed);
       });
     }
+  }
+
+  /** `metadataTurn` for reads: what an audit finds does not fail the space. */
+  #auditTurn<T>(work: (io: MetadataWork) => Promise<T>): Promise<T> {
+    return this.#metadata.run(() => this.#cache.withReadSlab((slab) => work({ slab })));
+  }
+
+  /** Every byte up to the allocator's end has one owner (a root, a ticket or a writer) or is free. */
+  async #auditOwnership(work: TaskWork): Promise<void> {
+    await this.#auditTurn(async (io) => {
+      let rooted = 0,
+        writers = 0,
+        owned = 0,
+        failed = true;
+      try {
+        // Publications, tickets and reclaims wait for the metadata workspace, so the roots' side
+        // stands still. Only what writers and the allocator hold needs the barrier.
+        const { free, held } = await this.mutate(() => this.#copyOwners(io, work));
+        writers = held;
+        rooted = await this.#rootedExtents(io, work);
+        owned = await pairPhase(this.journal, io, "merge", (slots) =>
+          mergeExtents(this.journal, rooted, writers, "union", work, "refuse", slots),
+        );
+        await this.#accounted(owned, free, io);
+        failed = false;
+      } finally {
+        await discardPrepared(this.journal, [rooted, writers, owned], failed);
+      }
+    });
+  }
+
+  /**
+   * The allocator's free runs and what unpublished writers hold, as of one moment. The runs and the
+   * open builders' ranges are copied before the first await: a reservation may change both then.
+   * The copy lies in the read slab, below the frames `pairPhase` uses.
+   */
+  async #copyOwners(
+    io: MetadataWork,
+    work: TaskWork,
+  ): Promise<{ readonly free: FreeRuns; readonly held: number }> {
+    if (this.#failed !== null) throw new SpaceFailedError(this.#failed);
+    const room = new Float64Array(io.slab.buffer, io.slab.byteOffset, PAIR_FRAMES_START / 8);
+    let used = this.#map.copyRuns(room);
+    const free: FreeRuns = {
+      pairs: room.subarray(0, used),
+      end: this.#map.end,
+      untracked: this.#map.untrackedFreeBytes,
+    };
+    const writers = [...this.writers],
+      first = used;
+    for (const writer of writers)
+      for (const builder of writer.builders)
+        for (const { offset, length } of builder.ownedRanges()) {
+          if (used + 2 > room.length) throw new ReadDeniedError(io.slab.length);
+          room[used++] = offset;
+          room[used++] = length;
+        }
+    const builders = room.subarray(first, used);
+    const ranges = function* () {
+      for (let at = 0; at < builders.length; at += 2)
+        yield { offset: builders[at] ?? 0, length: builders[at + 1] ?? 0 };
+    };
+    const held = await this.#writerOwnership(
+      writers,
+      io,
+      work,
+      builders.length > 0 ? ranges() : null,
+    );
+    return { free, held };
+  }
+
+  /** What the current root reaches and what waiting tickets retired, each extent once, in order. */
+  async #rootedExtents(io: MetadataWork, work: TaskWork): Promise<number> {
+    // Lists of like weight are merged first, so many tickets do not each pass over the whole store.
+    const lists: Array<{ readonly handle: number; readonly weight: number }> = [];
+    const merged = (a: number, b: number, mode: "union" | "difference") =>
+      pairPhase(this.journal, io, "merge", (slots) =>
+        mergeExtents(this.journal, a, b, mode, work, "refuse", slots),
+      );
+    const union = async () => {
+      const [a, b] = lists.slice(-2);
+      if (a === undefined || b === undefined) throw new TypeError("Nothing to merge");
+      const handle = await merged(a.handle, b.handle, "union");
+      lists.splice(-2, 2, { handle, weight: a.weight + b.weight });
+      await disposeSnapshot(this.journal, a.handle);
+      await disposeSnapshot(this.journal, b.handle);
+    };
+    const retained = async (handle: number) => {
+      await this.journal.workspace.run("spool", () => this.journal.retain(handle));
+      return handle;
+    };
+    try {
+      const retired = async (before: number, after: number, difference = 0) => {
+        const handle =
+          difference === 0 ? await merged(before, after, "difference") : await retained(difference);
+        lists.push({ handle, weight: 1 });
+        while (lists.length > 1 && (lists.at(-2)?.weight ?? 0) <= (lists.at(-1)?.weight ?? 0))
+          await union();
+      };
+      // An audit while the space opens runs before the first ticket is made.
+      if (!this.#initialized) await retired(this.#previousSnapshot, this.#currentSnapshot);
+      await this.#tickets.forEachWaiting(
+        ({ before, after, difference }) => retired(before, after, difference),
+        work,
+      );
+      lists.push({ handle: await retained(this.#currentSnapshot), weight: 1 });
+      while (lists.length > 1) await union();
+      const [all] = lists.splice(0);
+      if (all === undefined) throw new TypeError("No root list");
+      return all.handle;
+    } finally {
+      await discardPrepared(
+        this.journal,
+        lists.map(({ handle }) => handle),
+        true,
+      );
+    }
+  }
+
+  #accounted(owned: number, free: FreeRuns, io: MetadataWork): Promise<void> {
+    return pairPhase(this.journal, io, "merge", async (slots) => {
+      const pairs = await openPairs(this.journal, owned, slots.left, true);
+      let cursor = 0,
+        run = 0,
+        gapBytes = 0,
+        tracked = 0,
+        steps = 0;
+      const gap = (first: number, last: number) => {
+        gapBytes += last - first;
+        for (; run < free.pairs.length && (free.pairs[run] ?? 0) < last; run += 2) {
+          const start = free.pairs[run] ?? 0,
+            end = free.pairs[run + 1] ?? 0;
+          if (start < first || end > last)
+            throw new StoreCorruptionError("Extent audit: tracked free run overlaps owned space");
+          tracked += end - start;
+        }
+      };
+      try {
+        while (await pairs.next()) {
+          if (steps++ % 128 === 0) {
+            const pending = pauseIfDue();
+            if (pending !== undefined) await pending;
+          }
+          if (pairs.offset < cursor)
+            throw new StoreCorruptionError("Extent audit: space is accounted twice");
+          if (pairs.offset > cursor) gap(cursor, pairs.offset);
+          cursor = pairs.offset + this.#map.sizeOf(pairs.length);
+        }
+        if (cursor > free.end)
+          throw new StoreCorruptionError("Extent audit: owned space is past allocator end");
+        gap(cursor, free.end);
+        if (run !== free.pairs.length || gapBytes - tracked !== free.untracked)
+          throw new StoreCorruptionError(
+            "Extent audit: allocated but unaccounted space (a leak or incorrect untracked-free debt)",
+          );
+      } finally {
+        await pairs.close();
+      }
+    });
   }
 
   #sameSnapshot(listed: number, walked: number, label: string, io: MetadataWork): Promise<void> {
@@ -2251,7 +2304,6 @@ class Writer implements ExtentWriter {
     if (this.budget?.allocate(size) === true)
       builder.own = { buffer: new Uint8Array(size), start: 0, length: 0 };
     this.builders.add(builder);
-    this.space.reserved();
     return builder;
   }
 
@@ -2433,9 +2485,7 @@ class Builder implements ExtentBuilder {
   extend(bytes: number): boolean {
     this.#usable();
     if (!(Number.isSafeInteger(bytes) && bytes >= 0)) throw new RangeError("Bad extend size");
-    const result = this.reservation.extend(bytes);
-    this.writer.space.reserved();
-    return result;
+    return this.reservation.extend(bytes);
   }
 
   async append(parts: readonly Uint8Array[]): Promise<PendingBlob[]> {

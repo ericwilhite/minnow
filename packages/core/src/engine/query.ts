@@ -1324,6 +1324,11 @@ export function sharedCtesParsed(): boolean {
   return sharedCtes > 0;
 }
 
+/** Creates a shared CTE programmatically (e.g. a materialized LATERAL prefix) and marks it active. */
+export function registerSharedCte(label: string, body: CompiledQuery): SharedCte {
+  return { name: mint("shared cte", ++sharedCtes, label), body };
+}
+
 /**
  * Whether the current compilation runs under `compileWithDeclaredTypes`. There the parser and
  * optimizer keep typed expressions instead of folding them with the current engine's number
@@ -4024,7 +4029,8 @@ export type SyntheticProbeBlockKind =
   | "correlation-probes"
   | "correlation-probes-filtered"
   | "correlation-probe-filter"
-  | "correlated-scalar-input-rows";
+  | "correlated-scalar-input-rows"
+  | "lateral-prefix";
 
 const syntheticProbeBlockKinds = new WeakMap<object, SyntheticProbeBlockKind>();
 
@@ -11877,7 +11883,7 @@ class Parser {
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
-          defaultValue = this.#columnDefault(columnType.sqlDomain);
+          defaultValue = this.#columnDefault(columnType);
           continue;
         }
         if (this.#isKeyword("GENERATED")) {
@@ -12262,12 +12268,28 @@ class Parser {
   }
 
   /** Reads one column DEFAULT while preserving its authored SQL for catalog introspection. */
-  #columnDefault(domain: SqlDomain | undefined): ColumnDefault {
+  #columnDefault(column: { readonly type: string; readonly sqlDomain?: SqlDomain }): ColumnDefault {
     const start = this.#peek().start;
     const expression = this.#expression();
     const sql = this.text.slice(start, this.#peek().start).trim();
     if (sql.length === 0) throw new TypeError("DEFAULT requires an expression");
-    return columnDefaultFor(expression, sql, recordDeclaredTypes && domain?.kind === "numeric");
+    // 1.0 keeps a literal as one only where the column's type holds it as it is written: 7 for an
+    // INTEGER, 'x' for a TEXT. Any other constant ('7' for an INTEGER, 5 for a TEXT, DATE
+    // '2020-01-01', a BIGINT past 2^53) stays the SQL text it is, to be cast as PostgreSQL does.
+    if (recordDeclaredTypes && expression.kind === "literal") {
+      const { value } = expression;
+      const fits =
+        expression.internalSqlValue !== true &&
+        (typeof value === "number"
+          ? column.type === "number" || column.sqlDomain?.kind === "numeric"
+          : typeof value === column.type);
+      if (!fits) return { kind: "expression", sql };
+    }
+    return columnDefaultFor(
+      expression,
+      sql,
+      recordDeclaredTypes && column.sqlDomain?.kind === "numeric",
+    );
   }
 
   /** GENERATED [ALWAYS] AS (expression) STORED. */
@@ -12441,7 +12463,7 @@ class Parser {
         if (recordDeclaredTypes && (identityDeclared || serial))
           throw new TypeError(`Conflicting identity declarations for column ${name}`);
         this.#keyword("DEFAULT");
-        defaultValue = this.#columnDefault(columnType.sqlDomain);
+        defaultValue = this.#columnDefault(columnType);
         continue;
       }
       if (recordDeclaredTypes && this.#isKeyword("GENERATED")) {
@@ -16280,6 +16302,7 @@ class Parser {
         kind: "call",
         name: statementDatetimeAliases.get(upper) as ScalarFunctionName,
         arguments: [],
+        ...(upper === "CLOCK_TIMESTAMP" ? { advancingClock: true as const } : {}),
       };
       // LOCALTIMESTAMP is the same instant typed as a timestamp without time zone, which only
       // its text shows: the cast carries that type, as a written TIMESTAMP cast does.

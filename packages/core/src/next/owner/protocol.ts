@@ -84,7 +84,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   and `resolvedThrough` feed it, and the receiver enforces the retry window. The client keeps
  *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts), and at most that many
  *   requests unanswered; a read-only cursor that has started streaming counts toward the second
- *   bound, not the first (sequence.ts "Rules").
+ *   bound, not the first, and up to 64 administration commands that still run count toward
+ *   neither (sequence.ts "Rules").
  * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
  *   R12, R16.1, R16.2):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
@@ -112,7 +113,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   late completions are not recorded; a commit already past the boundary still records.
  * - After a reconnect, the client resends every request it has no terminal reply for, unchanged
  *   (same seq, same `sentAtMs`, same cloned input), except those it already saw frames of (it
- *   fails those itself).
+ *   fails those itself) and session-free administration commands: it asks for a read again under a
+ *   new seq, and fails one that changes the store with an unknown outcome.
  * - The owner answers a recorded duplicate from the ledger record, not from its plan (the owner
  *   may still plan the text before admission; whether that succeeds changes nothing): a
  *   committed write gets `done` with `summary.replayed: true`, its original command tag and its

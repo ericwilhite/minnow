@@ -485,11 +485,11 @@ it("unlinks an aborted provisional ticket and restores both snapshot references"
     await tickets.prepare(1, a, b, 4096, difference);
     await tickets.abort();
     expect(tickets.waitingBytes).toBe(4096);
-    let visits = 0;
-    await tickets.forEachRoot(async () => {
-      visits++;
+    const waiting: unknown[] = [];
+    await tickets.forEachWaiting(async ({ before, after, difference }) => {
+      waiting.push([before, after, difference]);
     });
-    expect(visits).toBe(2);
+    expect(waiting).toEqual([[a, b, 0]]);
     await f.workspace.run("spool", async () => {
       expect((await f.journal.describe(a)).refs).toBe(2);
       expect((await f.journal.describe(b)).refs).toBe(2);

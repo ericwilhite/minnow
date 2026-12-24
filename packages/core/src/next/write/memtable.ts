@@ -268,6 +268,11 @@ export class Memtable {
   #markRows: number[] = [];
   #markSeqs: number[] = [];
   state: "live" | "frozen" | "staged" | "published" = "live";
+  /**
+   * The first reader (`ReaderRegistry`) whose view can hold this memtable: the next to open when it
+   * was made. Its release waits for no older one. 0: not known, so it waits for all.
+   */
+  firstReader = 0;
   published: Published | null = null;
   /** Set once staged (see "Staged"); kept after a fold for its runs. */
   staged: StagedPart | null = null;

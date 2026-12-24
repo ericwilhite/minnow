@@ -45,7 +45,9 @@ import { validateStoreName } from "../store-name.js";
  *   2.5, 6.0 and 9.5 s; dead at 10.5 s). After `SILENT_PROBES_LIMIT` unanswered probes the
  *   connection is dead whatever the lock or the broker says (a live owner is not a live
  *   connection): if this page hosts that worker, it terminates the worker and releases its host
- *   lock immediately without step-down; otherwise it starts a new generation, resolved through the
+ *   lock immediately without step-down, and tells the other tabs (`terminated`): every tab's
+ *   give-up then counts from the termination, because the browser may free the worker's locks
+ *   seconds later. Otherwise it starts a new generation, resolved through the
  *   ledger. Any message from the owner resets the count.
  *
  * ## Liveness
@@ -306,8 +308,13 @@ export class OwnerConnector {
   #fresh = false;
   /** Owner id proven silent past `SILENT_PROBES_LIMIT`, cleared once any owner welcomes us. */
   #deadOwnerId: string | null = null;
-  /** When continuous silence began against `#deadOwnerId` (`Date.now()` clock). */
+  /**
+   * When continuous silence began against `#deadOwnerId` (`Date.now()` clock), or, once the page
+   * hosting it terminated it, when that was: from then on the wait is for a successor.
+   */
   #deadOwnerSince: number | null = null;
+  /** The last owner known to be terminated by its page (this one or another), and since when. */
+  #terminatedOwner: { readonly id: string; readonly at: number } | null = null;
   /** Owner announcements on the database's channel (host.ts), or null without BroadcastChannel. */
   readonly #announcements: BroadcastChannel | null;
   /** An owner this context is starting (not yet ready), or the host-lock wait before it. */
@@ -566,7 +573,7 @@ export class OwnerConnector {
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
    * retries in between do not restart it. When silence probing already proved the sole held owner
-   * hung, elapsed silence is deducted so waiting requests do not stack another full grace period.
+   * hung, elapsed silence (since its termination, if its page terminated it) is deducted so waiting requests do not stack another full grace period.
    * A connection clears it (`#attach`), and so does close.
    */
   #armUnresponsive(): void {
@@ -1546,7 +1553,18 @@ export class OwnerConnector {
     this.#updateSilence();
   }
 
-  /** An owner announced itself (host.ts). Not ours: ours was replaced; reconnect and resend. */
+  /**
+   * The page hosting owner `id` terminated it as hung. Only the give-up is affected: it counts
+   * from now, once per owner, so a repeated or forged signal cannot keep a client waiting, and no
+   * connection is dropped on its word.
+   */
+  #ownerTerminated(id: string): void {
+    if (this.#terminatedOwner?.id === id) return;
+    const at = Date.now();
+    this.#terminatedOwner = { id, at };
+    if (this.#deadOwnerId === id) this.#deadOwnerSince = at;
+  }
+
   /**
    * An owner announced itself (host.ts). A hint, never proof (B5-p2d review 1, D1): only an epoch
    * above our owner's counts, and then only once the host lock confirms our owner no longer holds
@@ -1554,7 +1572,8 @@ export class OwnerConnector {
    * alone.
    */
   async #announced(signal: SkewSignal): Promise<void> {
-    if (signal.t === "owner") this.#retryIfUnreachable();
+    if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
+    if (signal.t === "owner" || signal.t === "terminated") this.#retryIfUnreachable();
     if (signal.t !== "owner" || !this.#isConnected()) return;
     const current = this.#client.ownerId;
     if (current === null || signal.ownerId === current) return;
@@ -1658,7 +1677,16 @@ export class OwnerConnector {
       const hosting = this.#hosting;
       if (hosting !== null) {
         // This page hosts the hung worker: terminate it at once so hostLock + storage handles are
-        // released and this page (or another tab) can elect a fresh owner immediately.
+        // released and this page (or another tab) can elect a fresh owner. The browser may take
+        // seconds to end a busy worker and free its locks (WebKit: 0.2-3 s and more), so every
+        // tab's give-up counts from here, not from when the silence began.
+        if (this.#deadOwnerId !== null) {
+          this.#announcements?.postMessage({
+            t: "terminated",
+            ownerId: this.#deadOwnerId,
+          } satisfies SkewSignal);
+          this.#ownerTerminated(this.#deadOwnerId);
+        }
         this.#hosting = null;
         this.#hostingBrokerInstance = null;
         this.#stopWatch();
@@ -1670,6 +1698,9 @@ export class OwnerConnector {
         }
         return;
       }
+      const terminated = this.#terminatedOwner;
+      if (terminated !== null && terminated.id === this.#deadOwnerId)
+        this.#deadOwnerSince = Math.max(this.#deadOwnerSince, terminated.at);
       this.#ownerLeft("closing");
       return;
     }

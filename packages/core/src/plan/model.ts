@@ -265,6 +265,11 @@ export type Expression =
       kind: "call";
       name: AggregateName | ScalarFunctionName;
       arguments: Expression[];
+      /**
+       * `clock_timestamp()`, which PostgreSQL reads again for each row. Here it is the statement's
+       * time (`CURRENT_TIMESTAMP`), but ADD COLUMN must not give every row one value for it.
+       */
+      advancingClock?: true;
       distinct?: boolean;
       aggregateOrderBy?: Array<{
         expression: Expression;

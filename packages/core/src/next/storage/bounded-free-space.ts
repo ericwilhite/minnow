@@ -142,6 +142,11 @@ export class BoundedFreeSpaceMap {
   get end(): number {
     return this.#end;
   }
+  /** Copies the tracked runs into `target` as `[start, end)` pairs; returns the numbers written. */
+  copyRuns(target: Float64Array): number {
+    target.set(this.#pairs.subarray(0, 2 * this.#count));
+    return 2 * this.#count;
+  }
   get untrackedFreeBytes(): number {
     return this.#untracked;
   }
