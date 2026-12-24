@@ -6,6 +6,7 @@ import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { WritePathImpl } from "../write/engine.js";
+import { need } from "../write/bytes.js";
 import { yieldTask } from "../task.js";
 import { rowLocator } from "../write/view.js";
 import {
@@ -176,7 +177,7 @@ describe("refusal recovery and loop wakeup", () => {
                 } else if (step.op === "deleteFail") {
                   // Deleting on a flushed table creates a live memtable; rolling back must drop it.
                   await path.compact();
-                  const view = path.state().tables.get(t)!;
+                  const view = need(path.state().tables.get(t));
                   expect(view.memtables.length).toBe(0);
                   if (view.groups.count > 0) {
                     const tx = await path.begin();
@@ -252,7 +253,7 @@ describe("refusal recovery and loop wakeup", () => {
       const pad = "x".repeat(4096);
       const ids = Array.from({ length: 64 }, (_, i) => i + 1);
       await stmt.table(t).insert(batch(ints(ids), texts(ids.map(() => pad))), null);
-      stmt.end();
+      await stmt.end();
 
       extraHoldings = 221 * 1024 * 1024;
       failStage = true;
@@ -270,7 +271,7 @@ describe("refusal recovery and loop wakeup", () => {
       const next = await withTimeout(path.begin(), 2_000, "begin after failed commit relief");
       const s2 = next.statement({ rules });
       await s2.table(t).insert(batch(ints([9999]), texts(["ok"])), null);
-      s2.end();
+      await s2.end();
       await next.commit(null);
       reach.reach("failed commit relief released writer turn");
       await path.quiesce();

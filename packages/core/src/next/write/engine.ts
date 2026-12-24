@@ -6241,13 +6241,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     for (const state of this.#tables.values()) {
       if (state.pendingTruncate !== null) continue;
       const last = state.view.memtables[state.view.memtables.length - 1];
-      if (
-        last === undefined ||
-        last.state !== "live" ||
-        last.staged !== null ||
-        last.rowCount === 0 ||
-        last.bytes < cap
-      )
+      if (last?.state !== "live" || last.staged !== null || last.rowCount === 0 || last.bytes < cap)
         continue;
       if (last.visibleRows(MAX_LSN) > 0) continue;
       const committed = this.#catalog.table(state.tableId);
