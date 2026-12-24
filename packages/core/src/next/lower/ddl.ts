@@ -30,7 +30,7 @@ import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../en
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { dateMilliseconds } from "../../date-value.js";
-import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
+import { defaultLiteralSql, sqlDefaultSourceOf } from "../access/catalog-default-source.js";
 import {
   ENUM_LABEL_LIMIT,
   ENUM_LABEL_BYTES,
@@ -343,7 +343,7 @@ export function tableInput(
         front.defaultValue,
       );
     const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
-    const defaultSource = defaultSourceOf(front.defaultValue);
+    const defaultSource = sqlDefaultSourceOf(front.defaultValue, declared);
     const identitySpec = identityColumnSpec(
       front,
       type,
@@ -873,7 +873,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       const { type, declared } = declaredColumnType(front, `${table.name}.${front.name}`, catalog);
       const { columns, input } = currentInput(table);
       const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
-      const defaultSource = defaultSourceOf(front.defaultValue);
+      const defaultSource = sqlDefaultSourceOf(front.defaultValue, declared);
       const quoted = identifierSource(statement)?.quoted;
       const identitySpec = identityColumnSpec(front, type, "sql", table.name, true, quoted?.[1]);
       const added = {

@@ -537,6 +537,9 @@ for the semver and stored-format compatibility policy.
   ` 0,005.00`, not ` 0005.00`. In datetime templates, `TH` now applies only to the number right
   before it, `FM` only to the field right after it, and a field must be spelled in one case (or as
   `Month`, `Mon`, `Day`, `Dy`).
+- **Quoted defaults of other types (`@minnowdb/core`).** `CREATE TABLE` accepts a default that needs a
+  conversion, such as `count INTEGER DEFAULT '1'`, `active BOOLEAN DEFAULT 't'`, or
+  `label TEXT DEFAULT 5`. Before, it failed with "Default source differs from declared type".
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.
