@@ -21237,8 +21237,22 @@ function desugarWindows(
     !(expression.kind === "call" && volatileScalarFunctionNames.has(expression.name)) &&
     childExpressions(expression).every(repeatable);
 
+  // PostgreSQL computes an item of the select list once for the window clauses that repeat it, or
+  // that name it (DISTINCT ON): a second `nextval`, or a second subquery to plan, is not the same.
+  const selected = new Map<Expression, string>();
+  if (recordDeclaredTypes)
+    select.forEach(({ expression, alias }, index) => {
+      if (expression.kind === "wildcard" || containsWindow(expression)) return;
+      const internal = internalAliases[index] ?? alias;
+      selected.set(expression, internal);
+      if (containsSubquery(expression) && repeatable(expression))
+        hiddenExpressions.set(expressionSignatureWithIdentifiers(expression), internal);
+    });
+
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
+    const shared = selected.get(expression);
+    if (shared !== undefined) return shared;
     const key = repeatable(expression) ? expressionSignatureWithIdentifiers(expression) : undefined;
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;

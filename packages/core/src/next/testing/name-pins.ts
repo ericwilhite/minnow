@@ -30,4 +30,17 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     ["SELECT * FROM (VALUES (1),(2) LIMIT $1) x", [1]],
     ["WITH c AS (VALUES (1),(2) LIMIT $1) SELECT * FROM c", [1]],
   ],
+  "one subquery named twice": [
+    "SELECT DISTINCT ON (m) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, p.id FROM p ORDER BY m, 2",
+    "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) + 1 AS m, p.id FROM p ORDER BY 1, 2",
+    "SELECT DISTINCT ON (1) (SELECT e.v FROM e WHERE e.k = p.k ORDER BY e.v LIMIT 1) AS m, p.id FROM p ORDER BY 1, 2",
+    "SELECT DISTINCT ON (1) coalesce((SELECT max(v) FROM e WHERE e.k = p.k), 0) AS m, p.id FROM p ORDER BY 1, 2",
+    "SELECT DISTINCT ON (1) (SELECT count(*) FROM e WHERE e.k = p.k) AS m, count(*) FROM p GROUP BY k ORDER BY 1, 2",
+    "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, p.id FROM p JOIN q ON q.id = p.id ORDER BY 1, 2",
+    "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) AS k, p.k AS m, p.id FROM p ORDER BY 1, 3",
+    "SELECT DISTINCT ON (k) (SELECT max(v) FROM e WHERE e.k = p.k) AS k, p.id FROM p ORDER BY k, id",
+    "SELECT DISTINCT ON (m) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, (SELECT max(v) FROM e WHERE e.k = p.k) AS m2, p.id FROM p ORDER BY m, id",
+    "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k), (SELECT min(v) FROM e WHERE e.k = p.k), p.id FROM p ORDER BY 1, 2, 3",
+    "SELECT DISTINCT ON (1) (SELECT max(v) FROM e WHERE e.k = p.k) AS m, p.id FROM p ORDER BY 1, 2",
+  ],
 };
