@@ -253,8 +253,11 @@ it("reopens in the page after a refused write whose outcome is unknown", async (
     .toBe(true);
 });
 
-it("does not replace an owner sooner than restartMs after it started", async () => {
+it("does not replace an owner sooner than restartMs after it started, however early a timer fires", async () => {
   Object.assign(fullStorageTiming, { restartMs: 700 });
+  const timer = globalThis.setTimeout;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) =>
+    timer(run, ms > 100 ? ms - 50 : ms)) as typeof setTimeout);
   let started = 0;
   const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   const opened: number[] = [];

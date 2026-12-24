@@ -25,3 +25,27 @@ export const fullStorageTiming = {
   /** Refused starts double the wait to the next, up to this, while only live queries wait. */
   restartMaxMs: 60_000,
 };
+
+/**
+ * Runs `then` once `performance.now()` has reached `due`, never sooner: a timer counts whole
+ * milliseconds from when its loop turn began, so it can fire a little early. `keep` gets each timer
+ * that waits for it, to clear.
+ */
+export function notBefore(
+  due: number,
+  keep: (timer: ReturnType<typeof setTimeout>) => void,
+  then: () => void,
+): void {
+  const wait = () => {
+    keep(
+      setTimeout(
+        () => {
+          if (performance.now() < due) wait();
+          else then();
+        },
+        Math.max(0, due - performance.now()),
+      ),
+    );
+  };
+  wait();
+}

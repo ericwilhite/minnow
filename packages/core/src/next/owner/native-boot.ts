@@ -49,7 +49,7 @@ import {
   type ImportFaults,
   type Publication,
 } from "./snapshot-import-outcome.js";
-import { fullStorageTiming } from "./full-storage-timing.js";
+import { fullStorageTiming, notBefore } from "./full-storage-timing.js";
 import { OwnerServer, type ServerPort } from "./server.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
@@ -455,13 +455,13 @@ async function openResources(
         .then(
           () => {
             if (!current()) return;
-            const rest = openedAt + fullStorageTiming.restartMs - performance.now();
-            probeTimer = setTimeout(
+            notBefore(
+              openedAt + fullStorageTiming.restartMs,
+              (timer) => (probeTimer = timer),
               () => {
                 probeTimer = null;
                 if (current()) fullWatch?.room();
               },
-              Math.max(0, rest),
             );
           },
           () => {
@@ -966,8 +966,7 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
     onFatal: (error) => {
       if (reopenDue !== null && quotaRefusal(error) !== null) {
         // Until then this owner answers each request with the failure, typed (host.ts).
-        const rest = openedAt + fullStorageTiming.restartMs - performance.now();
-        reopenTimer = setTimeout(reopen, Math.max(0, rest));
+        notBefore(openedAt + fullStorageTiming.restartMs, (timer) => (reopenTimer = timer), reopen);
         return;
       }
       console.error("Native owner fatal storage/write-path failure; closing", error);
