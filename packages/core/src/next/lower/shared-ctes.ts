@@ -26,6 +26,8 @@ interface Entry {
   readonly cte: SharedCte;
   /** Lowered on first use. `slot` stands for the CTE until `placeCtes` gives it one of the plan. */
   lowered: { readonly slot: number; readonly rel: LoweredRel } | null;
+  /** Cached lowering failure so repeated scans/column lookups do not re-lower exponentially. */
+  failed?: { readonly error: unknown };
 }
 
 /** The front end binds a query in place. */
@@ -88,14 +90,20 @@ export class SharedCtes {
 
   #lower(entry: Entry): { readonly slot: number; readonly rel: LoweredRel } {
     if (entry.lowered !== null) return entry.lowered;
+    if (entry.failed !== undefined) throw entry.failed.error;
     const { builder } = this;
-    const rel = this.#apart(() =>
-      this.lowerBlock(
-        prepareQuery(copyOf(entry.cte), builder.catalog, { nested: true, ctes: this }),
-        builder,
-      ),
-    );
-    return (entry.lowered = { slot: --this.#lastSlot, rel });
+    try {
+      const rel = this.#apart(() =>
+        this.lowerBlock(
+          prepareQuery(copyOf(entry.cte), builder.catalog, { nested: true, ctes: this }),
+          builder,
+        ),
+      );
+      return (entry.lowered = { slot: --this.#lastSlot, rel });
+    } catch (error) {
+      entry.failed = { error };
+      throw error;
+    }
   }
 
   /** Runs `work` as if its query were a statement of its own. */

@@ -71,6 +71,7 @@ import {
   mapChildExpressions,
   markScopedAliases,
   markSyntheticProbeBlock,
+  mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
   recordedJoinScopesOf,
   recordJoinScopes,
@@ -1081,7 +1082,16 @@ function resolveBlockRefsForSharing(
         }
         if (qualifier !== null && colName !== null) {
           if (nestedAliasInScope(nestedScope, qualifier)) return true;
-          if (!allAliases.has(qualifier)) return false;
+          if (!allAliases.has(qualifier)) {
+            if (nestedScope === null) {
+              // Unknown table qualifier (either an outer correlated table or a user typo): leave
+              // it untouched on `block` so prefix sharing still runs linearly and normal lowering
+              // binds it or raises 42P01 directly instead of expanding exponentially into 54001.
+              onNonPrefix?.();
+              return true;
+            }
+            return false;
+          }
           const cols = colsListByAlias.get(qualifier);
           const ordinals = findColumnOrdinals(cols, colName);
           if (!prefixAliases.has(qualifier)) {
@@ -1126,7 +1136,8 @@ function resolveBlockRefsForSharing(
         if (selectAliasMode === "order" && selectAliases.has(colName)) {
           // PostgreSQL ORDER BY binds a bare output alias before input columns when unique.
           const matchingItems = block.select.filter((item) => item.alias === colName);
-          return matchingItems.length === 1;
+          if (matchingItems.length === 1) return true;
+          throw new TypeError(`ORDER BY "${colName}" is ambiguous`);
         }
         if (selectAliasMode === "group" && selectAliases.has(colName)) {
           // PostgreSQL GROUP BY prefers an input column when present, else a unique output alias.
@@ -1135,7 +1146,21 @@ function resolveBlockRefsForSharing(
             return matchingItems.length === 1;
           }
         }
-        if (matches.length !== 1) return false;
+        if (matches.length === 0) {
+          // Unknown unqualified column (outer correlated ref or typo): leave untouched on `block`
+          // so prefix sharing stays linear and normal lowering binds it or raises 42703 directly.
+          onNonPrefix?.();
+          return true;
+        }
+        if (matches.length > 1) {
+          const isMergedUsing = block.joins.some((j) =>
+            (j.using ?? mergedJoinColumnsOf(j))?.includes(colName),
+          );
+          if (!isMergedUsing && !/\s/u.test(colName)) {
+            throw new TypeError(`column reference "${colName}" is ambiguous`);
+          }
+          return false;
+        }
         const match = matches[0];
         if (match === undefined) return false;
         record({
@@ -1266,6 +1291,106 @@ function resolveBlockRefsForSharing(
 }
 
 /**
+ * Read-only top-level typo check when prefix sharing is declined (e.g. `SELECT *` over a long
+ * LATERAL chain) so unknown/ambiguous identifiers raise their real SQLSTATE (`42703`/`42P01`/`42702`)
+ * immediately instead of expanding unshared LATERAL probes into `54001`.
+ */
+function diagnoseTopLevelRefs(block: CompiledQuery, allSources: readonly TableSource[]): void {
+  if (block.joins.some((j) => j.natural === true)) return;
+  const colsByAlias = new Map<string, readonly string[]>();
+  for (const source of allSources) {
+    const cols = prefixSourceColumns(source);
+    if (cols === undefined) return;
+    colsByAlias.set(source.alias, cols);
+  }
+  const selectAliases = new Set(block.select.map((item) => item.alias));
+  const check = (
+    expr: Expression,
+    selectAliasMode: "none" | "order" | "group",
+    visible: readonly TableSource[],
+  ): void => {
+    if (expr.kind === "wildcard" || expr.kind === "subquery" || expr.kind === "exists") return;
+    if (expr.kind === "column") {
+      if (rowFieldSource(expr) !== undefined || isResolvedOrderTarget(expr)) return;
+      const idSrc = identifierSource(expr);
+      let qualifier: string | null = null;
+      let colName: string | null = null;
+      if (idSrc !== undefined) {
+        if (idSrc.parts.length === 2) {
+          qualifier = idSrc.parts[0] ?? null;
+          colName = idSrc.parts[1] ?? null;
+        } else if (idSrc.parts.length === 1) {
+          colName = idSrc.parts[0] ?? expr.reference;
+        } else {
+          return;
+        }
+      } else {
+        const dot = expr.reference.indexOf(".");
+        if (dot > 0 && !expr.reference.includes(".", dot + 1)) {
+          qualifier = expr.reference.slice(0, dot);
+          colName = expr.reference.slice(dot + 1);
+        } else if (dot !== -1) {
+          return;
+        } else {
+          colName = expr.reference;
+        }
+      }
+      if (qualifier !== null && colName !== null) {
+        const cols = colsByAlias.get(qualifier);
+        if (cols === undefined) {
+          throw new TypeError(`missing FROM-clause entry for table "${qualifier}"`);
+        }
+        if (findColumnOrdinals(cols, colName).length === 0 && !/\s/u.test(expr.reference)) {
+          throw new TypeError(`column ${expr.reference} does not exist`);
+        }
+        return;
+      }
+      if (colName === null || /\s/u.test(colName)) return;
+      if (selectAliasMode === "order" && selectAliases.has(colName)) return;
+      let count = 0;
+      for (const source of visible) {
+        count += findColumnOrdinals(colsByAlias.get(source.alias), colName).length;
+      }
+      if (count === 0) {
+        if (selectAliasMode === "group" && selectAliases.has(colName)) return;
+        throw new TypeError(`column "${colName}" does not exist`);
+      }
+      if (count > 1) {
+        const isMergedUsing = block.joins.some((j) =>
+          (j.using ?? mergedJoinColumnsOf(j))?.includes(colName),
+        );
+        if (!isMergedUsing) throw new TypeError(`column reference "${colName}" is ambiguous`);
+      }
+      return;
+    }
+    if (expr.kind === "window") {
+      for (const p of expr.partitionBy) check(p, "none", visible);
+      for (const o of expr.orderBy) check(o.expression, "none", visible);
+      if (expr.argument !== undefined) check(expr.argument, "none", visible);
+      return;
+    }
+    for (const child of childExpressions(expr)) check(child, "none", visible);
+  };
+
+  for (const item of block.select) check(item.expression, "none", allSources);
+  for (const pred of block.predicates) {
+    const scoped = scopedAliasesOf(pred);
+    const visible =
+      scoped === undefined
+        ? allSources
+        : allSources.filter((source) => scoped.includes(source.alias));
+    check(pred.left, "none", visible);
+    check(pred.right, "none", visible);
+  }
+  for (const pred of block.having) {
+    check(pred.left, "none", allSources);
+    check(pred.right, "none", allSources);
+  }
+  for (const group of block.groupBy) check(group, "group", allSources);
+  for (const order of block.orderBy) check(order.expression, "order", allSources);
+}
+
+/**
  * Materializes `block`'s FROM prefix (`base` and `joins[0 .. index - 1]`) into a `SharedCte`
  * ONLY when the upcoming LATERAL rewrite at `index` would repeat an earlier rewritten LATERAL
  * (chain of two or more probes), in a plain SELECT block without volatile parts, recursive
@@ -1282,6 +1407,7 @@ export function shareLateralPrefix(
   available: Set<string>,
   rewritten: Map<JoinPlan, RewrittenLateral>,
   nextAlias: () => string,
+  isTopLevel = false,
 ): number {
   if (!declaredTypesActive() || !isLateralPrefixSharingEnabled()) return index;
   const isMutationBlock = mutationBaseExcludedJoinCount(block) > 0;
@@ -1304,7 +1430,17 @@ export function shareLateralPrefix(
   const mutationTargetBase = isMutationBlock ? block.base : null;
   const prefixAliases = new Set([prefixBase.alias, ...prefixJoins.map(({ alias }) => alias)]);
   const remainingJoins = block.joins.slice(index);
-  if (hasPrefixWildcard(block, prefixAliases)) return index;
+  if (hasPrefixWildcard(block, prefixAliases)) {
+    if (isTopLevel) {
+      diagnoseTopLevelRefs(block, [
+        ...(mutationTargetBase === null ? [] : [mutationTargetBase]),
+        prefixBase,
+        ...prefixJoins,
+        ...remainingJoins,
+      ]);
+    }
+    return index;
+  }
   // Unexpanded USING/NATURAL joins still need catalog expansion; expanded ones already hold
   // resolved ON conditions and merged column expressions.
   if (remainingJoins.some((join) => join.natural === true)) return index;

@@ -20,6 +20,7 @@ import {
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { withLateralRewriteMode } from "../../engine/optimizer.js";
+import { planCloneStats } from "../../engine/query.js";
 import {
   lateralRewriteFallbackCounts,
   resetLateralRewriteFallbackCounts,
@@ -2916,3 +2917,56 @@ it("keeps non-volatile WHERE guards after volatile predicates protecting fallibl
     await pg.exec("DROP TABLE IF EXISTS p24_p, p24_e; DROP SEQUENCE IF EXISTS p24_s1;");
   }
 }, 90_000);
+
+it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work on 10- and 20-step LATERAL chain typos (P2-5)", async () => {
+  core = await new StorageCore().open();
+  await core.execute("CREATE TABLE p25_p(id INT PRIMARY KEY, a INT, k INT)");
+  await core.execute("CREATE TABLE p25_e(id INT PRIMARY KEY, k INT, v INT)");
+
+  const chain = (len: number, sel: string, tail: string): string => {
+    const parts = ["FROM p25_p p"];
+    let prev = "p.a";
+    for (let i = 1; i <= len; i++) {
+      parts.push(
+        `LATERAL (SELECT max(e.v) AS x FROM p25_e e WHERE e.v < ${prev}) l${String(i)}`,
+      );
+      prev = `l${String(i)}.x`;
+    }
+    return `SELECT ${sel} ${parts.join(", ")} ${tail}`;
+  };
+
+  for (const n of [10, 20]) {
+    const cases: Array<readonly [string, string, string]> = [
+      ["bad where unq", chain(n, "p.id", "WHERE nope = 1"), "42703"],
+      ["bad order", chain(n, "p.id", "ORDER BY zz"), "42703"],
+      ["bad select unq", chain(n, "nope", ""), "42703"],
+      ["bad table", chain(n, "p.id, zz.q", ""), "42P01"],
+      ["ambiguous", chain(n, "x", ""), "42702"],
+      ["star bad where", chain(n, "*", "WHERE nope = 1"), "42703"],
+      ["json type error", chain(n, "p.id", "WHERE l1.x->>'a' = 'b'"), "42883"],
+    ];
+    for (const [label, sql, expectedState] of cases) {
+      resetLateralRewriteFallbackCounts();
+      const beforeNodes = planCloneStats.nodes;
+      let err: unknown;
+      try {
+        core.lowerer.lower(sql, core.context());
+      } catch (e) {
+        err = e;
+      }
+      const clonedNodes = planCloneStats.nodes - beforeNodes;
+      expect(
+        (err as { sqlState?: string } | undefined)?.sqlState,
+        `n=${String(n)} ${label}: ${(err as { message?: string } | undefined)?.message ?? "no error"}`,
+      ).toBe(expectedState);
+      expect(
+        clonedNodes,
+        `n=${String(n)} ${label}: must stay linear in cloned AST nodes`,
+      ).toBeLessThan(60_000);
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    }
+  }
+}, 60_000);
