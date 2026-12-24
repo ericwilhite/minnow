@@ -165,9 +165,10 @@ const USES: readonly Use[] = [
     sql: "SELECT q.g k,q.n::text x,(SELECT count(DISTINCT n) FROM c)::text y FROM (SELECT k%5 g,count(DISTINCT n) n FROM c GROUP BY k%5) q",
   },
   {
+    // From 1 and from 2, so each row is met once: from 0 it would meet 2 again.
     name: "a recursion over the CTE",
     recursive: true,
-    also: "d(k,n) AS (SELECT k,n FROM c WHERE k<=2 UNION ALL SELECT c.k,c.n FROM d JOIN c ON c.k=d.k+2 WHERE d.k<30)",
+    also: "d(k,n) AS (SELECT k,n FROM c WHERE k BETWEEN 1 AND 2 UNION ALL SELECT c.k,c.n FROM d JOIN c ON c.k=d.k+2 WHERE d.k<30)",
     sql: "SELECT d.k,$(d.n) x,(d.n=c.n)::text y FROM d JOIN c ON c.k=d.k",
   },
   {
