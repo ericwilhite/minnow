@@ -322,7 +322,10 @@ for the semver and stored-format compatibility policy.
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
-  It also no longer hangs, or calls a sound index corrupt, when other queries hold the memory it needs.
+  To check a large index it may write temporary data, but not when the store is nearly full. When other
+  queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
+  slowly, or fails with `53200`.
+  A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows no longer fails with `53200` when the index keys do not fit in memory. This also applies
   to `db.reindex()`, migrations, and opening a database whose last change was a new index.

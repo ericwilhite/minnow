@@ -67,6 +67,7 @@ import {
   withRoom,
   type IndexCheckHost,
   type IndexCheckInput,
+  type SortState,
 } from "./index-check.js";
 import { INDEX_BUILD_BYTES, IndexBuild, IndexFill } from "./index-build.js";
 import type { KeyDelta } from "./key-hash.js";
@@ -911,7 +912,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Memtables whose release a held release has claimed (`#claimRelease`). */
   readonly #releaseClaimed = new WeakSet<Memtable>();
   readonly #governorCap: number;
-  readonly #governor: Pick<MemoryGovernor, "admit" | "capBytes" | "reserveBytes" | "usedBytes">;
+  readonly #governor: Pick<
+    MemoryGovernor,
+    "admit" | "admitGroup" | "capBytes" | "reserveBytes" | "usedBytes"
+  >;
   readonly #memtableRows: number;
   /** `EngineInput.tuning.flushMetadataBytes`. */
   readonly #flushMetadataBytes: (() => number) | null;
@@ -7846,14 +7850,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
       };
     }
 
+    // Waits here while it holds nothing. From then on the grant always has some allocated, so no
+    // request of it waits for memory another holder pins (index-check.ts `checkRoom`).
     const checkGrant = await this.#governor.admit({
       label: "checkIntegrity",
-      minimumBytes: 0,
+      minimumBytes: CHECK_REPORT_BYTES,
       spillable: true,
       ...(signal === undefined ? {} : { signal }),
     });
+    const sorts: SortState = { refused: false };
     let snapshot: SnapshotImpl | null = null;
     try {
+      if (!checkGrant.allocate(CHECK_REPORT_BYTES)) throw new ReadDeniedError(CHECK_REPORT_BYTES);
       snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
       const dataError = await this.#verifyTableDataIntegrity(snapshot, checkGrant, issues, signal);
       if (dataError !== null) {
@@ -7929,7 +7937,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             continue;
           }
           await this.#verifyIndexIntegrity(
-            { snapshot, table, def, index, grant: checkGrant, signal },
+            { snapshot, table, def, index, grant: checkGrant, signal, sorts },
             corruptIndexes,
             issues,
           );
@@ -8148,6 +8156,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       },
       startSort: (grant) => this.#checkSort(input, grant),
       endSort: (sort) => this.#discardBuild(sort),
+      hasDiskRoom: (bytes) => this.#hasTemporaryRoom(bytes),
     };
     const corrupt = (missing: number | null, orphans: number | null, issue: string) => {
       corruptIndexes.push({
@@ -8175,6 +8184,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const message = error instanceof Error ? error.message : String(error);
       corrupt(null, null, `failed verification before completion: ${message}`);
     }
+  }
+
+  /**
+   * Whether `bytes` of temporary data leave `DISK_HEADROOM_BYTES` for other writes, as far as the
+   * platform says: a write of the database itself that finds the store full fails for good.
+   */
+  async #hasTemporaryRoom(bytes: number): Promise<boolean> {
+    const room = (await this.#session.estimateRoom?.()) ?? null;
+    if (room === null) return true;
+    // A file keeps the length it has: what is free inside it is stored already.
+    const inside = this.#session.reclaimsInterior === true ? 0 : this.#space.stats.freeBytes;
+    return room + inside >= bytes + DISK_HEADROOM_BYTES;
   }
 
   /** The sorted runs of a check's expected entries: an index build of the check's own memory. */
@@ -14944,6 +14965,11 @@ function decodeCatalogEffect(effect: BodyEffect): LoggedChange | null {
     throw new LogCorruptionError("A catalog effect disagrees with its logged definition");
   return change;
 }
+
+/** What `checkIntegrity` keeps for its report and its own bookkeeping. */
+const CHECK_REPORT_BYTES = 16 * 1024;
+/** What temporary data leaves free in the store: a flush, a merge or two, and their metadata. */
+const DISK_HEADROOM_BYTES = 64 * 1024 * 1024;
 
 function isIntegrityResourceError(error: unknown): boolean {
   return (

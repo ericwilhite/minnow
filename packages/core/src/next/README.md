@@ -196,8 +196,13 @@ histories beside PGlite) and `write/key-sort.test.ts` / `write/key-delta-batch.t
   external sort (fan-in 32, in extents no root names); one merge against the index's cursor counts
   missing and orphan entries exactly. Nothing is written for an index that fits its piece, or while
   the rows come in key order. A sort refused memory or space falls back to comparing each batch of
-  index entries with its rows, which finds the same and rereads pages. The sort tries for its memory
-  for about a second and never queues for it: a queued request stops every other grant from growing.
+  index entries with its rows, which finds the same and rereads pages. The one request of a
+  comparison that queues in the governor is its first: one group for the cursor, the row reads and
+  the sort (0 bytes), which names what the check holds. The sort then begins only with memory free at
+  once, and grows without queueing: a queued request stops every other grant from growing, and may
+  wait for what the check holds. Under way it tries again for about 0.1 s; refused then, no later
+  index of that check is sorted. It writes only while the store has room for the piece and 64 MiB for
+  other writes (`StoreSession.estimateRoom`: the browser's estimate; unknown counts as room).
   One check runs at a time, so two never wait for memory the other holds. Memory refused to the check
   itself is a refusal (53200), never a finding.
 - **An index range is read by page** (`exec/index-access.ts` `#readSelection`), for every statement:
