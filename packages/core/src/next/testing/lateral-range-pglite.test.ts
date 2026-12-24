@@ -2836,3 +2836,83 @@ it("moves prefix-only volatile WHERE predicates with prefix column refs into the
     await pg.exec("DROP TABLE IF EXISTS p23_p, p23_e; DROP SEQUENCE IF EXISTS p23_s1, p23_s2;");
   }
 }, 90_000);
+
+it("keeps non-volatile WHERE guards after volatile predicates protecting fallible JOIN ON conditions while tagging inner ON (P2-4, B2 mutants)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec("DROP TABLE IF EXISTS p24_p, p24_e; DROP SEQUENCE IF EXISTS p24_s1;");
+    const ddl = [
+      "CREATE TABLE p24_p(id INT PRIMARY KEY, a INT, k INT, s TEXT)",
+      "INSERT INTO p24_p VALUES (1,10,1,'1'),(2,20,2,'2'),(3,30,3,'x'),(4,40,4,'4'),(5,50,1,'1'),(6,60,NULL,NULL),(7,0,5,'5')",
+      "CREATE TABLE p24_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO p24_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,0)",
+      "CREATE SEQUENCE p24_s1",
+    ];
+    for (const sql of ddl) {
+      await pg.exec(sql);
+      await db.execute(sql);
+    }
+
+    // 1. All six guarded fallible-join shapes after a volatile WHERE predicate must return PG's rows.
+    const guarded = [
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE random() >= 0 AND p.s ~ '^[0-9]+$'",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND p.a + 0 <> 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND abs(p.a) > 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE random() >= 0 AND p.a % 100 > 0",
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 1 / (p.id - 1) > e.k WHERE random() >= 0 AND p.id + 0 > 1",
+      "SELECT count(*) AS c FROM p24_p p, LATERAL (SELECT e.v FROM p24_e e WHERE e.k = 100 / p.a ORDER BY e.v LIMIT 1) l WHERE random() >= 0 AND p.a + 0 <> 0",
+    ];
+    for (const sql of guarded) {
+      const pgCount = Number((await pg.query<{ c: string }>(sql)).rows[0]?.c);
+      const mRes = await db.execute(sql);
+      expect(Number(resultCell(mRes, 0, 0)), sql).toBe(pgCount);
+    }
+
+    // 2. Kills `B2 ON not tagged`: fallible JOIN ON without an unused non-volatile guard still
+    // joins BEFORE volatile WHERE (`nextval` runs once per joined row, not per Cartesian pair,
+    // and `random() < 0` still raises 22P02 on the unguarded JOIN ON like PostgreSQL).
+    const onTaggedSql =
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE nextval('p24_s1') > 0 AND p.a <> 0";
+    const pgOnCount = Number((await pg.query<{ c: string }>(onTaggedSql)).rows[0]?.c);
+    const pgOnCalls =
+      Number((await pg.query<{ c: string }>("SELECT nextval('p24_s1') AS c")).rows[0]?.c) - 1;
+    const mOnRes = await db.execute(onTaggedSql);
+    const mOnCalls =
+      Number(resultCell(await db.execute("SELECT nextval('p24_s1') AS c"), 0, 0)) - 1;
+    expect(Number(resultCell(mOnRes, 0, 0))).toBe(pgOnCount);
+    expect(mOnCalls, "tagged JOIN ON must join before nextval runs (kills B2 ON not tagged)").toBe(
+      pgOnCalls,
+    );
+
+    let unguardedErr: unknown;
+    try {
+      await db.execute(
+        "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE random() < 0",
+      );
+    } catch (err) {
+      unguardedErr = err;
+    }
+    expect((unguardedErr as { sqlState?: string } | undefined)?.sqlState).toBe("22P02");
+
+    // 3. Kills `B2 ignore proven false/nonvolatile error`: `WHERE false` short-circuits a fallible
+    // JOIN ON, and a non-volatile zero-source error (`1 / 0 = 1`) surfaces 22012 before 22P02.
+    const falseRes = await db.execute(
+      "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON 100 / p.a = e.k WHERE false AND random() < 0",
+    );
+    expect(Number(resultCell(falseRes, 0, 0))).toBe(0);
+
+    let zeroErr: unknown;
+    try {
+      await db.execute(
+        "SELECT count(*) AS c FROM p24_p p JOIN p24_e e ON p.s::int = e.k WHERE 1 / 0 = 1",
+      );
+    } catch (err) {
+      zeroErr = err;
+    }
+    expect((zeroErr as { sqlState?: string } | undefined)?.sqlState).toBe("22012");
+  } finally {
+    await db.close();
+    await pg.exec("DROP TABLE IF EXISTS p24_p, p24_e; DROP SEQUENCE IF EXISTS p24_s1;");
+  }
+}, 90_000);

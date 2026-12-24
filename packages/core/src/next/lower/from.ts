@@ -3969,6 +3969,13 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
+  const hasUnusedNonVolatileGuard = pool.some(
+    (c) =>
+      !c.used &&
+      !c.fromJoinOn &&
+      !exprMayBeVolatile(c.typed.expr) &&
+      (c.sources.size === 0 || unitsOf(c.sources) !== null),
+  );
   let priorZeroBarrierOpen = false;
   let priorZeroNonVolatileError = false;
   for (const [position, conjunct] of pool.entries()) {
@@ -3992,12 +3999,14 @@ function orderInner(
       const analysis = analyzeZeroSourceBool(expr);
       // Correlation and JOIN ON predicates belong to FROM and must join before a volatile WHERE
       // filter runs; non-fallible, non-volatile join predicates also never change error semantics.
+      // A fallible JOIN ON must not jump ahead of an unused non-volatile WHERE guard.
       const safeToJoin =
         (!analysis.mayError && !exprMayBeVolatile(expr)) ||
         (conjunct.fromJoinOn &&
           !exprMayBeVolatile(expr) &&
           !hasProvenFalse &&
-          !priorZeroNonVolatileError);
+          !priorZeroNonVolatileError &&
+          !hasUnusedNonVolatileGuard);
       if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);
