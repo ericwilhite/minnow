@@ -3438,6 +3438,85 @@ describe("window: a streamed partition across ring slides", () => {
     }
   });
 
+  it("keeps small-k partitions in GroupedTopK and switches narrow-row large-k accurately to GroupedRows (E-5)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "e5-switch-check",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    // 1. Small k (k = 2) with 10,000 groups (maxKept = 20,000 > TOP_K_GROUP_BUDGET): must stay in GroupedTopK.
+    const smallK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      2,
+      "row_number",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      const sample: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+        i % 10_000,
+        (i * 37) % 1000,
+        i,
+      ]);
+      for (const b of batchesOf(types, sample, { batchRows: 2048 }))
+        expect(smallK.add(b)).toBe(true);
+      expect(smallK.shouldSwitchToGroupedRows(64 << 20, 20_000)).toBe(false);
+    } finally {
+      smallK.close();
+    }
+
+    // 2. Narrow INT rows with large k (k = 1000), 4,200 groups, estimatedRows = 1_000_000, room = 64 MB:
+    //    exact GroupedRows footprint (~57 MB) fits inside 64 MB, so shouldSwitchToGroupedRows is true.
+    const largeK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      1000,
+      "row_number",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      const sample: Row[] = Array.from({ length: 4096 }, (_, i) => [
+        (i * 7919) % 4200,
+        (i * 48271) % 1_000_003,
+        i,
+      ]);
+      for (const b of batchesOf(types, sample, { batchRows: 2048 }))
+        expect(largeK.add(b)).toBe(true);
+      expect(largeK.shouldSwitchToGroupedRows(64_000_000, 1_000_000)).toBe(true);
+      // At a tight 32 MB room where 57 MB does not fit, must NOT switch to GroupedRows.
+      expect(largeK.shouldSwitchToGroupedRows(32_000_000, 1_000_000)).toBe(false);
+    } finally {
+      largeK.close();
+      grant.close();
+    }
+
+    // 3. Direct-push fast path in Evaluator matches oracle for many small 5-row partitions ordered by TEXT.
+    const txRows: Row[] = Array.from({ length: 2000 }, (_, i) => [
+      i % 400,
+      i,
+      1.0,
+      1n,
+      "key-" + String((i * 48271) % 997).padStart(3, "0"),
+      1,
+      i,
+    ]);
+    const txSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: T, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "rank", arg: null, frame: null, type: BIG }],
+    };
+    const txRes = await runWindow(txSpec, txRows, { batchRows: 256 });
+    checkWindow(txSpec, txRows, txRes.rows);
+  });
+
   it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {
     const types: PhysicalType[] = [INT, INT, INT];
     const governor = new Governor(64 << 20);

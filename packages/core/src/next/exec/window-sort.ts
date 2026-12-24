@@ -2264,6 +2264,8 @@ export class GroupedTopK {
    * `estimatedRows` or from rows dropped so far).
    */
   shouldSwitchToGroupedRows(roomBytes: number, estimatedRows?: number): boolean {
+    // Small k stays in GroupedTopK: tiny per-group insertion beats buffering and sorting all rows.
+    if (this.k <= 8) return false;
     const minSample = estimatedRows !== undefined ? 2_048 : 32_768;
     if (this.rowsIn < minSample) return false;
     const g = this.#parts.groups;
@@ -2274,19 +2276,20 @@ export class GroupedTopK {
     // heap eviction), it is paying off regardless of arrival order.
     const dropped = this.rowsIn - this.liveRows;
     if (dropped * 4 >= this.rowsIn) return false;
-    // When table row count is known and `groups * k` is much smaller than the table, stay bounded
-    // so memory stays O(groups * k) instead of buffering all rows.
-    if (estimatedRows !== undefined && estimatedRows > this.rowsIn && maxKept * 3 < estimatedRows) {
+    // Stay bounded whenever `groups * k` drops at least 25% of the estimated table.
+    if (
+      estimatedRows !== undefined &&
+      estimatedRows > this.rowsIn &&
+      maxKept * 4 < estimatedRows * 3
+    ) {
       return false;
     }
-    // Only switch when buffering the full input in GroupedRows fits well inside available room.
-    const rowBytes = Math.max(
-      32,
-      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + 24,
-    );
+    // Exact GroupedRows footprint: payload store + 4B gid + 8B/order key + 33B sort scratch.
+    const storePerRow = this.store.retainedBytes / Math.max(1, this.#storedRows);
+    const groupedRowBytes = storePerRow + 37 + 8 * this.orderBy.length;
     const projectedRows =
       estimatedRows !== undefined && estimatedRows > this.rowsIn ? estimatedRows : this.rowsIn * 4;
-    return projectedRows * rowBytes * 2 <= roomBytes;
+    return projectedRows * groupedRowBytes <= roomBytes;
   }
 
   /**
@@ -2319,7 +2322,9 @@ export class GroupedTopK {
     const bytesPerIn = netHeld / this.rowsIn;
     const remainingRows = estimatedRows - this.rowsIn;
     const additionalRows = Math.min(Math.max(0, maxKept - this.liveRows), remainingRows);
-    const projectedTotal = held + additionalRows * bytesPerIn;
+    // Include `planEmit`'s 12 bytes/row output arrays so inputs that cannot finish resident hand over early.
+    const emitBytes = (this.liveRows + additionalRows) * 12;
+    const projectedTotal = held + additionalRows * bytesPerIn + emitBytes;
     return projectedTotal > roomBytes * 1.15;
   }
 

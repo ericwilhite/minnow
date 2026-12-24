@@ -588,8 +588,8 @@ export class WindowOperator implements Operator {
                 : 16),
         0,
       ) +
-      44 +
-      16 * spec.orderBy.length;
+      37 +
+      8 * spec.orderBy.length;
     const groupedLikelyFits =
       !this.#boundedRanking ||
       spec.estimatedRows === undefined ||
@@ -1598,6 +1598,7 @@ class Evaluator implements Operator {
   #packTarget = 1;
   /** Offsets and defaults are evaluated after the rows before them were consumed: never packed. */
   readonly #packs: boolean;
+  readonly #directPush: boolean;
   /** A push is on the stack: an error is the consumer's, which takes no more rows. */
   #pushing = false;
   #scratch: WindowOwner<Scratch> | null = null;
@@ -1695,6 +1696,7 @@ class Evaluator implements Operator {
     this.#packs = spec.functions.every(
       (call) => call.offsetValue === undefined && !ordersDefault(call),
     );
+    this.#directPush = this.#packs && spec.functions.every((call) => !VALUE.has(call.fn));
     this.#needsPeers = spec.functions.some((call) => {
       if (
         call.fn === "rank" ||
@@ -3785,6 +3787,27 @@ class Evaluator implements Operator {
         if (this.context.stopped?.()) return;
         throw new NumericOutOfRangeError(message);
       }
+    }
+    // Fast path for pure ranking/aggregate windows without VALUE gathers, offsets, or lazy
+    // defaults: avoids per-partition closures, RowStep, #gathers, and #pushSome generator frames.
+    if (this.#directPush) {
+      const columns = this.#withPartition([...held], count);
+      const outputs = this.#outputs.value;
+      for (let f = 0; f < this.spec.functions.length; f++) {
+        const call = this.spec.functions[f];
+        const output = outputs?.[f];
+        if (call === undefined || output === undefined) continue;
+        columns.push(this.#resultVector(call, output, scratch, f, at, count));
+      }
+      try {
+        if (this.#packs && count === n && n <= PACKED_PARTITION_ROWS) {
+          if (yield* this.#pack(columns, count)) return;
+        } else yield* this.#pushPacked();
+        yield* this.#deliver(columns, count);
+      } finally {
+        this.#decimalResults?.releaseBuffers();
+      }
+      return;
     }
     // Offsets and defaults can throw or be volatile. Split scalar-offset rows and rows
     // needing a lazy default, evaluating each after its preceding output is consumed.
