@@ -6232,6 +6232,53 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return false;
   }
 
+  /** Freezes a live memtable of the open transaction whose own uncommitted rows alone exceed
+   * `#eagerStageBytes()`, so a byte-heavy live memtable stages while metadata headroom remains. */
+  #freezeOversizedLive(): void {
+    const tx = this.#holder;
+    if (tx === null || this.#recovering || this.#closed) return;
+    const cap = this.#eagerStageBytes();
+    for (const state of this.#tables.values()) {
+      if (state.pendingTruncate !== null) continue;
+      const last = state.view.memtables[state.view.memtables.length - 1];
+      if (
+        last === undefined ||
+        last.state !== "live" ||
+        last.staged !== null ||
+        last.rowCount === 0 ||
+        last.bytes < cap
+      )
+        continue;
+      if (last.visibleRows(MAX_LSN) > 0) continue;
+      const committed = this.#catalog.table(state.tableId);
+      const now = tx.catalog.table(state.tableId);
+      if (
+        committed === undefined ||
+        now?.schemaVersion !== committed.schemaVersion ||
+        committed.indexes.some((index) => !now.indexes.some((other) => other.id === index.id))
+      )
+        continue;
+      const epoch = tx.memtableCatalogEpoch.get(last);
+      if (epoch === undefined || epoch < 0) continue;
+      const currentEpoch = tx.tableCatalogEpoch.get(state.tableId) ?? 0;
+      const firstStaged = state.view.memtables.find((m) => m.staged !== null);
+      if (firstStaged !== undefined) {
+        const stagedEpoch = tx.memtableCatalogEpoch.get(firstStaged);
+        if (stagedEpoch !== epoch || stagedEpoch !== currentEpoch) continue;
+      }
+      if (!this.#flushable(state, state.flushedThroughLsn) || !this.#stageable(tx, last)) continue;
+      last.state = "frozen";
+      last.measure();
+      try {
+        this.#freezing(() => {
+          this.#setView(state, { ...state.view });
+        });
+      } catch {
+        last.state = "live";
+      }
+    }
+  }
+
   #admitRows(
     bytes: number,
     growth?: () => number,
@@ -6242,8 +6289,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#check();
     // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
     // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
-    // Whether a memtable can stage is a walk over the transaction's undo log, so it is asked only
-    // when its answer decides something: past the bound, or once this step is not funded.
+    // Freeze a stageable live memtable that alone exceeds `#eagerStageBytes()` first so it stages
+    // before starving metadata admission at tight memory caps.
+    this.#freezeOversizedLive();
     const eager = this.#frozenPastBound() ? this.#stageCandidates() : null;
     if (eager !== null && this.#shouldStageEagerly(eager))
       return this.#stage(eager, signal).then(() =>

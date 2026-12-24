@@ -489,3 +489,36 @@ it("commits UPDATE t SET v = v + 1 over 200,000 rows within a 32 MiB cap and pre
     expect(check.rows()).toEqual([[200_000, (200_000 * 200_001) / 2]]);
   });
 }, 60_000);
+
+it("commits 60,000-row INSERT ... SELECT ... ON CONFLICT DO UPDATE within a 22 MiB cap", async () => {
+  const prevStall = Governor.stallAfterMs;
+  Governor.stallAfterMs = 15_000;
+  const backend = new MemoryBackend();
+  const owner = await openOwner({ backend, memoryLimitBytes: 22 * MiB, durability: "strict" });
+  const channel = new MessageChannel();
+  const client = new ProtocolClient();
+  try {
+    owner.accept(channel.port2);
+    await client.connect(channel.port1);
+    const N = 60_000;
+    await client.query(
+      "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, g INT, u INT, pad TEXT)",
+    );
+    await client.query("CREATE UNIQUE INDEX t_u ON t(u)");
+    await client.query("CREATE INDEX t_g ON t(g, v)");
+    for (let a = 1; a <= N; a += 20_000) {
+      await client.query(
+        `INSERT INTO t SELECT i, i % 101, (i * 7919) % 997, i * 2, md5(i::text) FROM generate_series(${String(a)}, ${String(Math.min(N, a + 19_999))}) AS s(i)`,
+      );
+    }
+    await client.query(
+      `INSERT INTO t SELECT id + ${String(N / 2)}, v, g, u + ${String(N)}, pad FROM t ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v, pad = excluded.pad || 'x'`,
+    );
+    const check = await client.query("SELECT count(*), sum(length(pad)) FROM t");
+    expect(check.rows()).toEqual([[90_000, 90_000 * 32 + 30_000]]);
+  } finally {
+    Governor.stallAfterMs = prevStall;
+    client.close();
+    await owner.close();
+  }
+}, 60_000);
