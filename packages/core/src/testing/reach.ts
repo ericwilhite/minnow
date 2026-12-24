@@ -38,6 +38,16 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
+export const COMPACTION_TYPES_REACH = [
+  "rows rewritten",
+  "a row group moved to a lower place",
+  "a column added after its rows",
+  "a dropped column",
+  "every type indexed",
+  "reopened after the rewrite",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",
@@ -57,6 +67,36 @@ export const BULK_WRITE_REACH = [
   "transaction rolled back",
   "wide rows",
   "reopened",
+] as const;
+
+/** next/testing/wide-text-scan-pglite.test.ts: what met a finished read the scan had no room for. */
+export const WIDE_TEXT_SCAN_REACH = [
+  "a finished read refused",
+  "refused over settled rows",
+  "refused over segments as written",
+  "refused beside deleted rows",
+  "refused under an aggregate",
+  "refused with the text projected",
+  "refused under a sort",
+  "refused under a LIMIT",
+  "one step refused with 53200",
+  "read values of a megabyte",
+] as const;
+
+/** next/exec/spill-pool.test.ts: what a step's loan met. */
+export const SPILL_POOL_REACH = [
+  "loan",
+  "loan beside granted room",
+  "granted room in use past its step",
+] as const;
+
+/** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
+export const SORT_RUN_STEP_REACH = [
+  "page written inside a step",
+  "page of several rows inside a step",
+  "page written on a loan",
+  "very wide rows among the others",
+  "several runs merged",
 ] as const;
 
 /** next/testing/index-build-pglite.test.ts: how an index of existing rows was built, and what met it. */
@@ -5792,6 +5832,38 @@ export const WINDOW_PARTITION_DEMAND_REACH = [
   "mismatching order",
   "full ordered result",
   "multiple partition keys",
+  "earlier partitions meet the limit",
+  "a later partition overflows",
+] as const;
+
+/** next/testing/window-partition-demand.test.ts: where an error or a sequence step waits past a LIMIT. */
+export const LIMIT_DEMAND_REACH = [
+  "an error in a filter",
+  "an error in a projection",
+  "a sequence step in a filter",
+  "a sequence step in a projection",
+  "the limit met before the error",
+  "the error met before the limit",
+  "rows of small partitions",
+  "rows of a sort",
+  "rows of a join",
+  "rows of UNION ALL",
+  "an error in a join key before the limit",
+  "an error in a join key after the limit",
+] as const;
+
+/** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */
+export const WINDOW_PACKING_REACH = [
+  "a streamed partition",
+  "one row per partition",
+  "small partitions only",
+  "small and large partitions",
+  "rows from the sort operator",
+  "rows from the grouped sort",
+  "the grant at its minimum",
+  "a blocked consumer",
+  "a lazy default",
+  "a column default",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -6251,12 +6323,28 @@ export const JSON_BATCH_REACH = [
   "array without NULLs",
   "document cast",
   "JSON read",
+  "column selector",
   "escapes past the batch's bound",
   "wide coefficient",
   "selected rows",
   "row error",
   "spooled plan",
   "every slice due",
+  "a refused growth",
+] as const;
+
+/** Columns of number text cast to each number type (next/testing/text-casts-pglite.test.ts). */
+export const NUMBER_TEXT_REACH = [
+  "integers",
+  "floating point",
+  "numeric",
+  "a declared scale",
+  "plain digits",
+  "past 15 digits",
+  "negative zero",
+  "another spelling",
+  "refused 22P02",
+  "refused 22003",
 ] as const;
 
 /**
@@ -14861,6 +14949,7 @@ export const WRITER_DICTIONARY_FLIP_REACH = [
   "codebook entries exact",
   "abort inside plain windows",
   "one-row windows read each page once",
+  "recent rows probed in batches",
   "abort on codebook read",
 ] as const;
 

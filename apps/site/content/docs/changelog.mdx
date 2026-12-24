@@ -199,8 +199,11 @@ for the semver and stored-format compatibility policy.
   Before, wide rows could cost one or more storage operations each, so a sort or a join of a few
   tens of megabytes could take from seconds to minutes, most of all on IndexedDB. They also start
   under smaller memory limits than before. A query that does fit stays in memory: memory that Minnow
-  sets aside for writes now goes to a query that needs it. Before, a sort of 8 MB under a 64 MiB
-  limit could write to storage each time it ran.
+  sets aside for writes now goes to a query that needs it, unless the query is an open cursor or uses a
+  sequence. Before, a sort of 8 MB under a 64 MiB
+  limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
+  cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
+  a few thousand rows.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
@@ -226,6 +229,10 @@ for the semver and stored-format compatibility policy.
   selects a few rows by key.
 - **Building JSON (`@minnowdb/core`).** `json_build_object`, `to_jsonb`, `row_to_json`, `json_agg`,
   `jsonb_object_agg`, and casts between text and JSON are several times to tens of times faster.
+- **Reading JSON (`@minnowdb/core`).** Filters, groups, and sums over a field, such as
+  `WHERE doc->>'status' = 'open'` or `SUM((doc->>'total')::numeric)`, are two to three times faster
+  for documents up to 4 KB. Text such as `12` or `-3.50` cast to `INTEGER`, `BIGINT`, `NUMERIC`, or
+  `DOUBLE PRECISION` is two to six times faster.
 - **Changing many rows (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to
   three times faster, and `DELETE` of every row of a large table no longer visits the rows when
   nothing needs them.
@@ -292,7 +299,8 @@ for the semver and stored-format compatibility policy.
   a whole table, and twenty times or more over many small groups, such as a median per customer.
 - **Faster window functions (`@minnowdb/core`).** `SUM`, `AVG`, `MIN`, and `MAX` of a `NUMERIC`
   column `OVER` a sliding frame, such as an average of the last 10 orders, are two to five times
-  faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Window
+  faster. `MIN` and `MAX` over long frames no longer read the whole frame again for each row. Many
+  small partitions, such as a total per customer, are about twice as fast. Window
   `MIN` and `MAX` of floating point values now return the last of `0` and `-0` in the frame, as
   PostgreSQL does.
 - **Faster common table expressions (`@minnowdb/core`).** When a query uses a CTE, a view, or the same
@@ -320,6 +328,17 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
+  for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
+  return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
+  `SELECT 1/x FROM (SELECT *, count(*) OVER (PARTITION BY p) FROM t) q LIMIT 5` with an `x` of 0
+  further on.
+- **Cursors beside other queries (`@minnowdb/core`).** A cursor or query that computes a value, such as
+  `md5(name)`, could fail with `53200` for a few bytes while another query was waiting for memory, even
+  with megabytes free, or was using all of it. It now goes on.
+- **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
+  `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
+  them a larger buffer, so a join or filter on the value lost rows. They now return every value.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows can now build an index whose keys do not fit in memory. This also applies to
   `db.reindex()`, migrations, and opening a database whose last change was a new index. It can still
@@ -485,6 +504,10 @@ for the semver and stored-format compatibility policy.
   row, Minnow uses the first one it reads. If the statement did not fit in memory, it could use
   another one. It now always uses the same row. PostgreSQL does not say which row it uses, so make the
   match unique if the value matters.
+- **Queries over long text with little memory (`@minnowdb/core`).** With values of about 1 KB and a
+  small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
+  `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
+  read or write less at a time and finish.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

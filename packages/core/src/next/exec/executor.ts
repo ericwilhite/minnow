@@ -269,6 +269,11 @@ interface ExecuteBase {
   readonly sequences: SequenceAccess | null;
   readonly sequenceSession: SequenceSession | null;
   readonly signal?: AbortSignal;
+  /**
+   * The query ends by itself: neither its caller's pace nor an open transaction can hold it up. It
+   * may then use memory other holders keep idle (`Grant.takesIdle`).
+   */
+  readonly endsByItself?: boolean;
   /** Credit window of the result stream (default `RESULT_WINDOW_BYTES`). */
   readonly resultWindowBytes?: number;
   /** Optional maximum rows per result frame (null/absent: byte-bounded framing only). */

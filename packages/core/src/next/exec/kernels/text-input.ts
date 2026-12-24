@@ -34,6 +34,7 @@ import type {
 } from "../../vector/vector.js";
 import { NumericInputError, NumericRangeError, floatParameter } from "../parameters.js";
 import { DatetimeOverflowError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
+import { PlainNumber, TENS } from "./plain-number.js";
 import { readText } from "./text.js";
 import {
   countIn,
@@ -451,6 +452,7 @@ class TextInputCast implements Compiled {
   readonly #decWide: bigint[] | null = null;
   readonly #decSpecials: Uint8Array | null = null;
   readonly #decLimit: bigint | null = null;
+  readonly #plain = new PlainNumber();
   #decWideDirty = false;
   #null: Vector | null = null;
 
@@ -537,6 +539,21 @@ class TextInputCast implements Compiled {
     const outValidity = value.form === "constant" ? null : value.validity;
     const type = this.type;
 
+    const { data } = flatOf(value);
+    if (data.layout !== "varlen") throw new TypeError("Expected TEXT to cast");
+    const plain = this.#plain;
+    /** Whether the row's value is number text `plain` reads. */
+    const isPlain = (i: number): boolean => {
+      const slot = slotIndex(value, i);
+      return plain.read(data.bytes, data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
+    };
+    /** Fills `wide` from `safe` for the rows before `k`: a batch keeps both once one is wide. */
+    const widen = (safe: Float64Array, wide: bigint[] | BigInt64Array, k: number): void => {
+      while (--k >= 0) {
+        const i = active[k] ?? 0;
+        wide[i] = BigInt(safe[i] ?? 0);
+      }
+    };
     const forValid = (fn: (i: number, text: string) => void): void => {
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;
@@ -555,13 +572,26 @@ class TextInputCast implements Compiled {
       case "int32": {
         const out = (this.#out.data as { values: Int32Array }).values;
         const name = type.bits === 16 ? "smallint" : "integer";
-        forValid((i, text) => {
+        const limit = 2 ** (type.bits - 1);
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          if (
+            isPlain(i) &&
+            plain.scale === 0 &&
+            plain.coefficient >= -limit &&
+            plain.coefficient < limit
+          ) {
+            out[i] = plain.coefficient;
+            continue;
+          }
+          const text = readText(value, i);
           const parsed = integerInput(text, type.bits);
           if (parsed === "22P02") syntaxError(name, text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type ${name}`);
           out[i] = Number(parsed);
-        });
+        }
         break;
       }
       case "int64": {
@@ -572,30 +602,48 @@ class TextInputCast implements Compiled {
         ).values;
         const wide = ((wideVec.data as { values: Int64Values }).values as { values: BigInt64Array })
           .values;
-        forValid((i, text) => {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          if (isPlain(i) && plain.scale === 0) {
+            safe[i] = plain.coefficient;
+            if (result === wideVec) wide[i] = BigInt(plain.coefficient);
+            continue;
+          }
+          const text = readText(value, i);
           const parsed = integerInput(text, 64);
           if (parsed === "22P02") syntaxError("bigint", text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type bigint`);
-          wide[i] = parsed;
           if (parsed >= -SAFE_BIG && parsed <= SAFE_BIG) safe[i] = Number(parsed);
-          else result = wideVec;
-        });
+          else if (result !== wideVec) {
+            widen(safe, wide, k);
+            result = wideVec;
+          }
+          if (result === wideVec) wide[i] = parsed;
+        }
         break;
       }
       case "float32":
       case "float64": {
         const out = (this.#out.data as { values: Float32Array | Float64Array }).values;
-        forValid((i, text) => {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          // Two exact doubles divide to the double nearest the text. A REAL would be rounded twice.
+          if (type.kind === "float64" && isPlain(i)) {
+            out[i] = plain.coefficient / (TENS[plain.scale] ?? 1);
+            continue;
+          }
           try {
-            out[i] = floatParameter(type, text);
+            out[i] = floatParameter(type, readText(value, i));
           } catch (error) {
             if (error instanceof NumericInputError)
               throw new ExecutionError(error.message, "MINNOW_INVALID_TEXT", "22P02");
             if (error instanceof NumericRangeError) throw new NumericOutOfRangeError(error.message);
             throw error;
           }
-        });
+        }
         break;
       }
       case "decimal": {
@@ -615,6 +663,21 @@ class TextInputCast implements Compiled {
           const i = active[k] ?? 0;
           specials[i] = 0;
           if (!isValidSlot(value, i)) continue;
+          if (isPlain(i)) {
+            // Digits the type's own scale and precision take without rounding or a wide product.
+            const target = type.scale ?? plain.scale;
+            const power = TENS[target - plain.scale];
+            const coefficient = power === undefined ? NaN : plain.coefficient * power;
+            if (
+              Math.abs(coefficient) <= MAX_SAFE &&
+              (type.precision === null || Math.abs(coefficient) < 10 ** type.precision)
+            ) {
+              scales[i] = target;
+              safe[i] = coefficient;
+              if (anyWide) wide[i] = BigInt(coefficient);
+              continue;
+            }
+          }
           const text = readText(value, i);
           const parsed = numericInput(text);
           if (parsed === "22P02") syntaxError("numeric", text, "22P02");
@@ -628,7 +691,7 @@ class TextInputCast implements Compiled {
             anySpecial = true;
             scales[i] = 0;
             safe[i] = 0;
-            wide[i] = 0n;
+            if (anyWide) wide[i] = 0n;
             continue;
           }
           let coeff = parsed.coefficient;
@@ -640,12 +703,13 @@ class TextInputCast implements Compiled {
             scale = type.scale === null ? scale : Math.max(0, type.scale);
           }
           scales[i] = scale;
-          wide[i] = coeff;
           if (coeff >= -SAFE_BIG && coeff <= SAFE_BIG) safe[i] = Number(coeff);
-          else {
+          else if (!anyWide) {
+            widen(safe, wide, k);
             anyWide = true;
             this.#decWideDirty = true;
           }
+          if (anyWide) wide[i] = coeff;
         }
         const uniform = type.scale === null ? null : Math.max(0, type.scale);
         return {

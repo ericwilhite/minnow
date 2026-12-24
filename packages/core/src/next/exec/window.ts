@@ -107,6 +107,8 @@ export interface WindowFunctionSpec {
   readonly offsetValue?: (batch: Batch) => Vector;
   /** Evaluated only for DEFAULT_ROW positions of the current (sorted) input batch. */
   readonly defaultValue?: (batch: Batch) => Vector;
+  /** The default is a column: it cannot fail or have an effect, so it needs no order of its own. */
+  readonly plainDefault?: true;
   /** Null: PostgreSQL's default frame. */
   readonly frame: Frame | null;
   readonly type: PhysicalType;
@@ -138,6 +140,10 @@ export interface WindowSpec {
  * refuses streams anyway); larger ones always stream.
  */
 export const STREAM_ROWS = 2 ** 22;
+/** Partitions of at most this many rows are gathered into shared output batches (`#packed`). */
+const PACKED_PARTITION_ROWS = 256;
+/** Text and other varying bytes a gathered output batch holds per column. */
+const PACKED_BYTES = 256 * 1024;
 if (STREAM_ROWS >= 2 ** 31) throw new RangeError("Resident window row indices must fit int32");
 
 export interface WindowProfile {
@@ -279,6 +285,11 @@ export function validateWindowSpec(spec: WindowSpec): void {
         throw new TypeError("RANGE with an offset needs one numeric or temporal ORDER BY key");
     }
   }
+}
+
+/** Whether each default must be evaluated after the rows before its own were consumed. */
+function ordersDefault(call: WindowFunctionSpec): boolean {
+  return call.defaultValue !== undefined && call.plainDefault !== true;
 }
 
 /**
@@ -1083,6 +1094,17 @@ class Evaluator implements Operator {
   #changes: WindowOwner<{ part: Uint8Array; peer: Uint8Array }>;
   /** A shifted input segment when a lazy default requires a row-level delivery boundary. */
   #defaultBatch: ColumnStore | null = null;
+  /**
+   * The output rows of small partitions, gathered into one batch: a partition of one row went
+   * down as a batch of its own, and one sum per customer spent nearly all its time in pushes.
+   * It goes down before a larger partition's rows, a loan or an error, so the rows before those
+   * reach the consumer as they would alone.
+   */
+  #packed: ColumnStore | null = null;
+  /** Offsets and defaults are evaluated after the rows before them were consumed: never packed. */
+  readonly #packs: boolean;
+  /** A push is on the stack: an error is the consumer's, which takes no more rows. */
+  #pushing = false;
   #scratch: WindowOwner<Scratch> | null = null;
   #emitPage: WindowPage | null = null;
   readonly #hasDecimal: boolean;
@@ -1170,6 +1192,9 @@ class Evaluator implements Operator {
     const skip = partitionRead(spec) ? -1 : this.#partitionColumn;
     this.#heldColumns = this.#allColumns.map((c) => (c === skip && c >= 0 ? -1 : c));
     this.#canStream = spec.functions.every((call) => streamable(spec, call) === null);
+    this.#packs = spec.functions.every(
+      (call) => call.offsetValue === undefined && !ordersDefault(call),
+    );
     this.#needsPeers = spec.functions.some((call) => {
       if (
         call.fn === "rank" ||
@@ -1363,7 +1388,7 @@ class Evaluator implements Operator {
     let result: MaybePromise<void>;
     try {
       this.checkAborted();
-      result = this.#sliced(this.#flushPartition());
+      result = this.#sliced(this.#finishJob());
     } catch (error) {
       this.abort(error);
       throw error;
@@ -1379,6 +1404,11 @@ class Evaluator implements Operator {
     };
     if (isPromise(result)) return result.then(done, fail);
     return done().catch(fail);
+  }
+
+  *#finishJob(): SlicedJob<void> {
+    yield* this.#flushPartition();
+    yield* this.#pushPacked();
   }
 
   /**
@@ -1580,6 +1610,7 @@ class Evaluator implements Operator {
       yield* this.#flushPartition(breaks.subarray(s, e));
       this.#partitionValue = null;
     }
+    yield* this.#pushPacked();
     return true;
   }
 
@@ -1711,10 +1742,7 @@ class Evaluator implements Operator {
       if (this.#canStream) return false;
       if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
       const need = target.appendFromNeed(source, columns, ids[at + done] ?? 0) + 64 * 1024;
-      yield this.grant.borrow(need, this.context.signal).then((loan) => {
-        this.#loan = loan;
-        this.profile.loans++;
-      });
+      yield* this.#borrow(need);
     }
     return true;
   }
@@ -1943,10 +1971,7 @@ class Evaluator implements Operator {
       if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
       // One bounded step (rule 5): the next row (its chunk, if it opens one) and headroom.
       const need = store.appendNeed(vectors, from + done) + 64 * 1024;
-      yield this.grant.borrow(need, this.context.signal).then((loan) => {
-        this.#loan = loan;
-        this.profile.loans++;
-      });
+      yield* this.#borrow(need);
     }
     return true;
   }
@@ -2024,6 +2049,18 @@ class Evaluator implements Operator {
 
   /** Computes and emits the current partition, then empties it. */
   *#flushPartition(groupedBreaks?: Uint8Array): SlicedJob<void> {
+    try {
+      yield* this.#evaluatePartition(groupedBreaks);
+    } catch (error) {
+      // The rows before the failing partition come first: a LIMIT may need no more than those.
+      if (this.#pushing || (this.#packed?.rows ?? 0) === 0) throw error;
+      yield* this.#pushPacked();
+      if (this.context.stopped?.() !== true) throw error;
+      yield* this.#reset();
+    }
+  }
+
+  *#evaluatePartition(groupedBreaks: Uint8Array | undefined): SlicedJob<void> {
     const n = this.#rows;
     if (n === 0) return;
     if (this.context.stopped?.()) {
@@ -2066,10 +2103,7 @@ class Evaluator implements Operator {
         }
         if (this.#loan !== null)
           throw new RangeError("A window partition's exact values do not fit");
-        yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
-          this.#loan = loan;
-          this.profile.loans++;
-        });
+        yield* this.#borrow(bytes);
         if (!this.charge.allocate(bytes))
           throw new RangeError("A window partition's exact values could not be held");
       }
@@ -2142,9 +2176,65 @@ class Evaluator implements Operator {
 
   *#pushDense(columns: Vector[], count: number): SlicedJob<void> {
     this.#withPartition(columns, count);
-    this.profile.rowsOut += count;
-    if (this.downstream.push({ length: count, columns, selection: null }) === "blocked")
+    yield* this.#pushPacked();
+    yield* this.#deliver(columns, count);
+  }
+
+  *#deliver(columns: readonly Vector[], length: number): SlicedJob<void> {
+    this.profile.rowsOut += length;
+    this.#pushing = true;
+    if (this.downstream.push({ length, columns, selection: null }) === "blocked")
       yield this.downstream.ready();
+    this.#pushing = false;
+  }
+
+  /** Copies a small partition's output into `#packed`; false when it must go down by itself. */
+  *#pack(columns: readonly Vector[], count: number): SlicedJob<boolean> {
+    const packed = (this.#packed ??= new ColumnStore(
+      [
+        ...this.spec.types,
+        // A sum's scale is its partition's own.
+        ...this.spec.functions.map((call) =>
+          call.type.kind === "decimal" ? { ...call.type, scale: null } : call.type,
+        ),
+      ],
+      this.charge,
+      { chunkRows: BATCH_ROWS, targetBytes: PACKED_BYTES, varlenBytes: 4096 },
+    ));
+    for (;;) {
+      const before = packed.rows;
+      if (packed.append(columns, null, 0, count) === count) return true;
+      // Full, or refused by the grant: a partition's rows stay together.
+      packed.truncate(before);
+      if (before === 0) return false;
+      yield* this.#pushPacked();
+      if (this.context.stopped?.()) return true;
+    }
+  }
+
+  /** Sends the gathered rows of small partitions down. */
+  *#pushPacked(): SlicedJob<void> {
+    const packed = this.#packed;
+    if (packed === null || packed.rows === 0) return;
+    if (this.context.stopped?.() !== true) yield* this.#deliver(packed.vectors(), packed.rows);
+    emptyWideChunks(packed);
+    packed.reset();
+  }
+
+  /** One progress loan, after the gathered output went down and gave its memory back. */
+  *#borrow(bytes: number): SlicedJob<void> {
+    yield* this.#pushPacked();
+    this.#closePacked();
+    yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
+      this.#loan = loan;
+      this.profile.loans++;
+    });
+  }
+
+  #closePacked(): void {
+    if (this.#packed !== null) emptyWideChunks(this.#packed);
+    this.#packed?.close();
+    this.#packed = null;
   }
 
   /** The partition scratch, grown (charged) to `n` rows: reused across partitions. */
@@ -2160,10 +2250,7 @@ class Evaluator implements Operator {
     if (!this.charge.allocate(bytes)) {
       if (this.#canStream) return null;
       if (this.#loan !== null) throw new RangeError("A window partition's scratch does not fit");
-      yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
-        this.#loan = loan;
-        this.profile.loans++;
-      });
+      yield* this.#borrow(bytes);
       if (!this.charge.allocate(bytes))
         throw new RangeError("A window partition's scratch could not be held");
     }
@@ -2653,7 +2740,7 @@ class Evaluator implements Operator {
       this.spec.functions.some(
         (call, f) =>
           call.offsetValue !== undefined ||
-          (call.defaultValue !== undefined &&
+          (ordersDefault(call) &&
             scratch.targets[f]?.subarray(at, at + count).includes(DEFAULT_ROW)),
       )
     ) {
@@ -2663,7 +2750,7 @@ class Evaluator implements Operator {
           this.spec.functions.some(
             (call, f) =>
               call.offsetValue !== undefined ||
-              (call.defaultValue !== undefined && scratch.targets[f]?.[at + row] === DEFAULT_ROW),
+              (ordersDefault(call) && scratch.targets[f]?.[at + row] === DEFAULT_ROW),
           );
         let end = from + 1;
         if (!needsDefault(from)) while (end < count && !needsDefault(end)) end++;
@@ -2756,10 +2843,11 @@ class Evaluator implements Operator {
       }
       columns.push(this.#resultVector(call, output, scratch, f, at, count));
     }
-    this.profile.rowsOut += count;
     try {
-      if (this.downstream.push({ length: count, columns, selection: null }) === "blocked")
-        yield this.downstream.ready();
+      if (this.#packs && count === n && n <= PACKED_PARTITION_ROWS) {
+        if (yield* this.#pack(columns, count)) return;
+      } else yield* this.#pushPacked();
+      yield* this.#deliver(columns, count);
     } finally {
       // Resident NUMERIC reserves one batch of output space, reused by the next push.
       this.#decimalResults?.releaseBuffers();
@@ -3143,6 +3231,7 @@ class Evaluator implements Operator {
     this.#outputs.release();
     this.#block?.close();
     this.#block = null;
+    this.#closePacked();
     this.#partitionStore?.close();
     this.#partitionStore = null;
     this.#partitionValue = null;

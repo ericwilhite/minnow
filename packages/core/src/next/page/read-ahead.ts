@@ -40,9 +40,19 @@ export interface ReadAheadOptions {
 
 /** Whether a read failed only for want of memory, in any account it passes through. */
 export function readRefused(error: unknown): boolean {
-  if (error instanceof ReadDeniedError) return true;
   const code = error instanceof Error && "code" in error ? error.code : null;
-  return code === "MINNOW_PAGE_BUDGET" || code === "MINNOW_READ_STEP_BOUNDARY";
+  return (
+    code === "MINNOW_READ_DENIED" ||
+    code === "MINNOW_PAGE_BUDGET" ||
+    code === "MINNOW_READ_STEP_BOUNDARY"
+  );
+}
+
+/** The bytes a refused read asked for; null for any other error. */
+export function refusedReadBytes(error: unknown): number | null {
+  if (!readRefused(error)) return null;
+  const { bytes } = error as { bytes?: unknown };
+  return typeof bytes === "number" ? bytes : null;
 }
 
 export class ReadAhead {

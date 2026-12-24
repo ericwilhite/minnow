@@ -1421,6 +1421,9 @@ class ComposedSession implements EngineSession {
         resultFrameRows: context.frameRows,
         ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
         returning,
+        ...(context.pacedByCaller !== true && !prepared.usesSequences
+          ? { endsByItself: true }
+          : {}),
         snapshot: target.snapshot,
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),

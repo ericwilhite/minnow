@@ -123,6 +123,8 @@ export interface RunContext {
    * any transaction (client.ts `changesNothing`).
    */
   readonly queryOnly?: boolean;
+  /** A streaming cursor: its rows wait for its caller, who may take them at any pace. */
+  readonly pacedByCaller?: boolean;
   /**
    * Whether the client closed this run's cursor early (`cancel { close: true }`: a `break` out of
    * `for await`, or `cursor.close()`), read when the run's statement ends. As PostgreSQL's

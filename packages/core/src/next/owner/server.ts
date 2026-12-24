@@ -1790,6 +1790,7 @@ class Connection {
       frameRows: result?.frameRows ?? null,
       ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
       ...(request.t === "statement" && request.queryOnly === true ? { queryOnly: true } : {}),
+      ...(result !== null && result.buffered !== true ? { pacedByCaller: true } : {}),
       // Read when the run's statement ends: `cancel { close: true }` (#cancel) sets it first.
       closedEarly: () => this.#running.get(request.seq)?.closeEarly === true,
     };

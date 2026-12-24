@@ -698,6 +698,7 @@ export class HybridAggregateOperator implements Operator {
       await this.#evict(null, peak);
       return [];
     }
+    this.#workspace.keepFunded();
     await this.#hash.finish();
     this.#frozen?.close();
     this.#frozen = null;

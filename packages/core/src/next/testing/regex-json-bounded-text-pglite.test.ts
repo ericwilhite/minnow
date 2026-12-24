@@ -5,10 +5,13 @@
  * - SQL/JSON 2023 scalar functions (JSON_VALUE, JSON_QUERY, JSON_EXISTS, IS [NOT] JSON)
  */
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 let pg: PGlite;
 

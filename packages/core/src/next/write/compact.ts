@@ -16,6 +16,7 @@
  */
 import type { IndexDef, TableDef } from "../access/catalog.js";
 import type { Space, ByteBudget } from "../access/space.js";
+import { ManifestCorruptionError } from "../format/bytes.js";
 import { decodeDeletionBitmap } from "../format/deletion-bitmap.js";
 import {
   readFtsJournal,
@@ -34,7 +35,7 @@ import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { ChunkReader } from "../page/reader.js";
 import { GroupWriter, MAX_GROUP_ROWS, type WriterColumn } from "../page/writer.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
-import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
+import { layoutOf, type PhysicalType } from "../types.js";
 import { taskClock, yieldTask } from "../task.js";
 import { allocateData, type FlatVector, type Vector, type VectorData } from "../vector/vector.js";
 import { need } from "./bytes.js";
@@ -573,7 +574,8 @@ export async function compactGroupBatch(input: {
           for (let colIdx = 0; colIdx < def.columns.length; colIdx++) {
             const column = need(def.columns[colIdx]);
             const stored = groupRoot.columns.find((chunk) => chunk.columnId === column.id);
-            if (stored === undefined || !samePhysicalType(column.type, stored.type)) continue;
+            if (stored === undefined) continue;
+            requireStoredKind(column, stored);
             const opened = ChunkReader.open(space, stored, {
               budget,
               once: true,
@@ -799,8 +801,9 @@ export async function relocateTailGroup(input: {
     }> = [];
     for (const stored of oldRoot.columns) {
       const column = def.columns.find((c) => c.id === stored.columnId);
-      if (column !== undefined && samePhysicalType(column.type, stored.type))
-        keptColumns.push({ column, stored });
+      if (column === undefined) continue;
+      requireStoredKind(column, stored);
+      keptColumns.push({ column, stored });
     }
 
     for (let i = 0; i < keptColumns.length; i++) {
@@ -902,6 +905,21 @@ export async function relocateTailGroup(input: {
     for (const entry of readers) entry.reader.close();
     heldRoot.release();
   }
+}
+
+/**
+ * A chunk is the column's by its id, as for every reader: ids are never reused and a column's type
+ * never changes. The stored type leaves out what no page needs (a VARCHAR's length), so it is not
+ * the declared one, and a difference is never a missing column: that would erase its values.
+ */
+function requireStoredKind(
+  column: TableDef["columns"][number],
+  stored: GroupRoot["columns"][number],
+): void {
+  if (stored.type.kind !== column.type.kind)
+    throw new ManifestCorruptionError(
+      `Column ${column.name} is ${column.type.kind}, but its stored rows are ${stored.type.kind}`,
+    );
 }
 
 async function gatherGroupColumn(

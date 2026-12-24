@@ -11,7 +11,7 @@ import { RowsRefused, SharedRows } from "../exec/shared-rows.js";
 import { createReach, SHARED_ROWS_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { ExpressionOracle, pick, quote, run } from "./expression-oracle.test.fixture.js";
+import { ExpressionOracle, pick, PLAIN, quote, run } from "./expression-oracle.test.fixture.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const oracle = new ExpressionOracle();
@@ -44,6 +44,12 @@ interface Body {
   readonly sql: (table: string) => string;
   readonly joins?: true;
 }
+/** More rows than a batch holds, so a refusal can come part way. */
+const SEVERAL_BATCHES: Body = {
+  name: "windows",
+  sql: (t) =>
+    `SELECT k,row_number() OVER (ORDER BY m,id,c) v,s w FROM ${t} CROSS JOIN (VALUES (0),(1)) x(c)`,
+};
 const BODIES: readonly Body[] = [
   {
     name: "groups",
@@ -81,6 +87,7 @@ const BODIES: readonly Body[] = [
     name: "windows",
     sql: (t) => `SELECT k,row_number() OVER (ORDER BY m,id) v,s w FROM ${t}`,
   },
+  SEVERAL_BATCHES,
   {
     name: "an error",
     sql: (t) => `SELECT k,1/(sum(id)-sum(id)) v,min(s) w FROM ${t} GROUP BY k`,
@@ -88,65 +95,70 @@ const BODIES: readonly Body[] = [
 ];
 const body = fc.constantFrom(...BODIES);
 
-/** Statements over `m` and `n`, each with a total order; `once` when every use reads all of `m`. */
-const USES: ReadonlyArray<{ readonly name: string; readonly sql: string; readonly once: boolean }> =
-  [
-    {
-      name: "scalar subqueries",
-      sql: "SELECT (SELECT max(v)::text FROM m) a,(SELECT min(w) FROM m) b,count(*)::text c FROM m",
-      once: true,
-    },
-    {
-      name: "compared with its own average",
-      sql: "SELECT k,v::text v,w FROM m WHERE v>(SELECT avg(v) FROM m) ORDER BY m.v,k,w",
-      once: true,
-    },
-    {
-      name: "joined with itself",
-      sql: "SELECT a.k,count(*)::text n,max(b.v)::text v FROM m a JOIN m b ON a.k=b.k-1 GROUP BY a.k ORDER BY a.k",
-      once: true,
-    },
-    {
-      name: "joined with itself",
-      sql: "SELECT a.k,a.v::text v,b.w FROM m a LEFT JOIN m b ON a.k=b.k+1 AND a.v<b.v ORDER BY a.k,a.v,a.w,b.w,b.v LIMIT 300",
-      once: true,
-    },
-    {
-      name: "set operation",
-      sql: "SELECT 1 o,max(v)::text v FROM m UNION ALL SELECT 2,min(v)::text FROM m UNION ALL SELECT 3,max(w) FROM m ORDER BY 1",
-      once: true,
-    },
-    {
-      name: "set operation",
-      sql: "SELECT k,w,v::text v FROM m EXCEPT SELECT k+1,w,v::text FROM m ORDER BY 1,2,3",
-      once: true,
-    },
-    {
-      name: "one use narrowed",
-      sql: "SELECT (SELECT count(*)::text FROM m WHERE k=3) a,(SELECT max(v)::text FROM m) b,(SELECT max(w) FROM m) c",
-      once: false,
-    },
-    {
-      name: "a use per row",
-      sql: "SELECT a.k,a.v::text v,(SELECT count(*)::text FROM m b WHERE b.k<=a.k AND b.v<a.v) n FROM m a WHERE a.k<6 ORDER BY a.k,a.v,a.w",
-      once: false,
-    },
-    {
-      name: "stops early",
-      sql: "SELECT EXISTS(SELECT 1 FROM m WHERE k>2) a,(SELECT count(*)::text FROM (SELECT k FROM m LIMIT 5) l) b,(SELECT max(v)::text FROM m) c",
-      once: false,
-    },
-    {
-      name: "a CTE over the CTE",
-      sql: "SELECT a.k,a.t::text t,m.v::text v FROM n a JOIN m ON a.k=m.k WHERE a.t>=(SELECT avg(t) FROM n) ORDER BY a.k,a.t,m.v,m.w LIMIT 300",
-      once: true,
-    },
-    {
-      name: "correlated",
-      sql: "SELECT o.k,o.v::text v,(SELECT max(m) FROM $t WHERE $t.k=o.k)::text a,(SELECT max(m) FROM $t WHERE $t.k=o.k)::text b,(SELECT count(*) FROM $t WHERE $t.k<o.k AND id%5<>o.k)::text c,(SELECT count(*) FROM $t WHERE $t.k<o.k AND id%5<>o.k)::text d FROM m o WHERE o.k<5 ORDER BY 1,2 LIMIT 40",
-      once: false,
-    },
-  ];
+/** A statement over `m` and `n` with a total order; `once` when every use reads all of `m`. */
+interface Use {
+  readonly name: string;
+  readonly sql: string;
+  readonly once: boolean;
+}
+const SCALARS: Use = {
+  name: "scalar subqueries",
+  sql: "SELECT (SELECT max(v)::text FROM m) a,(SELECT min(w) FROM m) b,count(*)::text c FROM m",
+  once: true,
+};
+const USES: readonly Use[] = [
+  SCALARS,
+  {
+    name: "compared with its own average",
+    sql: "SELECT k,v::text v,w FROM m WHERE v>(SELECT avg(v) FROM m) ORDER BY m.v,k,w",
+    once: true,
+  },
+  {
+    name: "joined with itself",
+    sql: "SELECT a.k,count(*)::text n,max(b.v)::text v FROM m a JOIN m b ON a.k=b.k-1 GROUP BY a.k ORDER BY a.k",
+    once: true,
+  },
+  {
+    name: "joined with itself",
+    sql: "SELECT a.k,a.v::text v,b.w FROM m a LEFT JOIN m b ON a.k=b.k+1 AND a.v<b.v ORDER BY a.k,a.v,a.w,b.w,b.v LIMIT 300",
+    once: true,
+  },
+  {
+    name: "set operation",
+    sql: "SELECT 1 o,max(v)::text v FROM m UNION ALL SELECT 2,min(v)::text FROM m UNION ALL SELECT 3,max(w) FROM m ORDER BY 1",
+    once: true,
+  },
+  {
+    name: "set operation",
+    sql: "SELECT k,w,v::text v FROM m EXCEPT SELECT k+1,w,v::text FROM m ORDER BY 1,2,3",
+    once: true,
+  },
+  {
+    name: "one use narrowed",
+    sql: "SELECT (SELECT count(*)::text FROM m WHERE k=3) a,(SELECT max(v)::text FROM m) b,(SELECT max(w) FROM m) c",
+    once: false,
+  },
+  {
+    name: "a use per row",
+    sql: "SELECT a.k,a.v::text v,(SELECT count(*)::text FROM m b WHERE b.k<=a.k AND b.v<a.v) n FROM m a WHERE a.k<6 ORDER BY a.k,a.v,a.w",
+    once: false,
+  },
+  {
+    name: "stops early",
+    sql: "SELECT EXISTS(SELECT 1 FROM m WHERE k>2) a,(SELECT count(*)::text FROM (SELECT k FROM m LIMIT 5) l) b,(SELECT max(v)::text FROM m) c",
+    once: false,
+  },
+  {
+    name: "a CTE over the CTE",
+    sql: "SELECT a.k,a.t::text t,m.v::text v FROM n a JOIN m ON a.k=m.k WHERE a.t>=(SELECT avg(t) FROM n) ORDER BY a.k,a.t,m.v,m.w LIMIT 300",
+    once: true,
+  },
+  {
+    name: "correlated",
+    sql: "SELECT o.k,o.v::text v,(SELECT max(m) FROM $t WHERE $t.k=o.k)::text a,(SELECT max(m) FROM $t WHERE $t.k=o.k)::text b,(SELECT count(*) FROM $t WHERE $t.k<o.k AND id%5<>o.k)::text c,(SELECT count(*) FROM $t WHERE $t.k<o.k AND id%5<>o.k)::text d FROM m o WHERE o.k<5 ORDER BY 1,2 LIMIT 40",
+    once: false,
+  },
+];
 const use = fc.constantFrom(...USES);
 
 it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
@@ -234,7 +246,11 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
           else if (problem === "given back" && reads === 1) reach.reach("given back between uses");
         },
       ),
-      { seed, numRuns: 160 },
+      {
+        seed,
+        numRuns: 160,
+        examples: [[SEVERAL_BATCHES, SCALARS, "a CTE", "refused", PLAIN]],
+      },
     );
     reach.assertReached();
   },
