@@ -142,6 +142,25 @@ export function columnSpellings(
       throw new TypeError(`column ${reference} does not exist`);
     return undefined;
   };
+  const ofBlockField = (
+    inner: CompiledQuery,
+    ordinal: number,
+  ): Spelling | "missing" | undefined => {
+    if (inner.select.some(({ expression }) => expression.kind === "wildcard")) {
+      // A `SELECT *` wrapper over a single source (e.g. VALUES / UNION) keeps positional order.
+      if (
+        inner.select.length === 1 &&
+        inner.select[0]?.expression.kind === "wildcard" &&
+        inner.joins.length === 0
+      ) {
+        return ofSourceField(inner, inner.base.alias, ordinal);
+      }
+      // Mixed or multi-source wildcards shift ordinals; fall back to name lookup.
+      return undefined;
+    }
+    const item = inner.select[ordinal];
+    return item === undefined ? "missing" : ofExpression(inner, item.expression);
+  };
   const ofSourceField = (
     block: CompiledQuery,
     qualifier: string,
@@ -149,23 +168,20 @@ export function columnSpellings(
   ): Spelling | "missing" | undefined => {
     const source = [block.base, ...block.joins].find(({ alias }) => alias === qualifier);
     if (source === undefined || ordinal < 0) return undefined;
-    if (source.derived !== undefined) {
-      const item = source.derived.select[ordinal];
-      return item === undefined ? "missing" : ofExpression(source.derived, item.expression);
-    }
-    if (source.cte !== undefined) {
-      const item = source.cte.body.select[ordinal];
-      return item === undefined ? "missing" : ofExpression(source.cte.body, item.expression);
-    }
+    if (source.derived !== undefined) return ofBlockField(source.derived, ordinal);
+    if (source.cte !== undefined) return ofBlockField(source.cte.body, ordinal);
     if (source.union !== undefined) {
       return common(
         source.union.blocks.map((member) => {
-          const item = member.select[ordinal];
-          return item === undefined ? undefined : ofExpression(member, item.expression);
+          const found = ofBlockField(member, ordinal);
+          return found === "missing" ? undefined : found;
         }),
       );
     }
     if (source.windowed !== undefined) {
+      if (source.windowed.block.select.some(({ expression }) => expression.kind === "wildcard")) {
+        return undefined;
+      }
       const baseLen = source.windowed.block.select.length;
       if (ordinal < baseLen) {
         const item = source.windowed.block.select[ordinal];
@@ -177,10 +193,7 @@ export function columnSpellings(
       if (win !== undefined) return INTEGER_WINDOWS.has(win.name) ? "one" : undefined;
       return "missing";
     }
-    if (source.recursive !== undefined) {
-      const item = source.recursive.base.select[ordinal];
-      return item === undefined ? "missing" : ofExpression(source.recursive.base, item.expression);
-    }
+    if (source.recursive !== undefined) return ofBlockField(source.recursive.base, ordinal);
     const columns = types.get(source.table);
     if (columns === undefined) return undefined;
     const entry = [...columns.values()][ordinal];

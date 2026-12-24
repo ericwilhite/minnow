@@ -1822,3 +1822,49 @@ it.each(seedsFor("next-lateral-page-first", [0x8b11, 0x8b12]))(
   },
   120_000,
 );
+
+it("resolves correlated column spellings through VALUES, UNION, and wildcard wrappers in every rewrite mode (S-1)", async () => {
+  core = await new StorageCore().open();
+  await pg.exec("DROP TABLE IF EXISTS s1_t");
+  try {
+    await both("CREATE TABLE s1_t(id INT PRIMARY KEY, a INT, b TEXT)");
+    await both("INSERT INTO s1_t VALUES (1, 10, 'x'), (2, 20, 'y')");
+    const queries = [
+      // Exact S-1 repro: VALUES with column alias list containing a dotted column name
+      `SELECT p.x FROM (SELECT l2."a.b" x FROM (VALUES (2,15),(3,0)) l2(v,"a.b")) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // VALUES directly wrapped in SELECT *
+      `SELECT p.x FROM (SELECT * FROM (VALUES (1, 100), (2, 200)) v(k, x)) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // UNION wrapped in SELECT * and projected through LATERAL
+      `SELECT p.x FROM (SELECT u.b AS x FROM (SELECT * FROM (SELECT 1 AS a, 15 AS b UNION ALL SELECT 2, 30) raw_u) u) o CROSS JOIN LATERAL (SELECT o.x) p ORDER BY p.x`,
+      // Mixed wildcard + extra expression in derived table
+      `SELECT p.y FROM (SELECT s1_t.*, s1_t.a + 1 AS y FROM s1_t) o CROSS JOIN LATERAL (SELECT o.y) p ORDER BY p.y`,
+      // Chain of 2 LATERALs over VALUES with dotted alias
+      `SELECT o.x, p2.z FROM (SELECT l2."a.b" x FROM (VALUES (2,15),(3,0)) l2(v,"a.b")) o CROSS JOIN LATERAL (SELECT o.x + 1 AS y) p1 CROSS JOIN LATERAL (SELECT p1.y * 2 AS z) p2 ORDER BY o.x`,
+    ];
+    const modes = [
+      { sharePrefix: true, forceLateralProbes: false },
+      { sharePrefix: false, forceLateralProbes: false },
+      { sharePrefix: false, forceLateralProbes: true },
+    ] as const;
+    resetLateralRewriteFallbackCounts();
+    for (const sql of queries) {
+      const expected = (await pg.query(sql)).rows;
+      // Default mode (with fallback instrumentation verifying 0 fallbacks)
+      const defRes = await core.execute(sql);
+      if (!("batches" in defRes)) throw new Error(`no rows: ${sql}`);
+      expect(oracleRows(defRes), `default: ${sql}`).toEqual(expected);
+      // Every explicit rewrite mode without fallback
+      for (const mode of modes) {
+        const modeRes = await withLateralRewriteMode(mode, () => core.execute(sql));
+        if (!("batches" in modeRes)) throw new Error(`no rows: ${sql}`);
+        expect(oracleRows(modeRes), `${JSON.stringify(mode)}: ${sql}`).toEqual(expected);
+      }
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS s1_t");
+  }
+}, 60_000);
