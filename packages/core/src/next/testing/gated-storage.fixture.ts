@@ -7,19 +7,28 @@ export function gatedBackend(
   operation: "publish" | "writeData",
   before: () => Promise<void>,
 ): StorageBackend {
+  const gated = (session: StoreSession): StoreSession => {
+    if (operation === "publish") {
+      const publish = session.publish.bind(session);
+      return Object.assign(session, {
+        publish: async (root: Uint8Array) => {
+          await before();
+          await publish(root);
+        },
+      });
+    }
+    const writeData = session.writeData.bind(session);
+    const held: StoreSession["writeData"] = async (offset, bytes, options) => {
+      await before();
+      await writeData(offset, bytes, options);
+    };
+    return Object.assign(session, { writeData: held });
+  };
   return new Proxy(backend, {
     get(target, key) {
       if (key === "open")
-        return async (...args: Parameters<StorageBackend["open"]>): Promise<StoreSession> => {
-          const session = await target.open(...args);
-          const run = session[operation].bind(session) as (...input: unknown[]) => Promise<void>;
-          return Object.assign(session, {
-            [operation]: async (...input: unknown[]) => {
-              await before();
-              await run(...input);
-            },
-          });
-        };
+        return async (lease: Parameters<StorageBackend["open"]>[0]) =>
+          gated(await target.open(lease));
       const member: unknown = Reflect.get(target, key, target);
       return typeof member === "function" ? (member.bind(target) as unknown) : member;
     },

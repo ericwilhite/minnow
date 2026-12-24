@@ -5552,7 +5552,9 @@ export class GroupTable {
     this.#columns.forEach((column, c) => {
       const type = this.keyTypes[c];
       if (!type) throw new RangeError("Missing key type");
-      bytes += Math.max(...oneRowKeys(type).map((key) => column.growthBytes(key, 1)));
+      let most = 0;
+      for (const key of oneRowKeys(type)) most = Math.max(most, column.growthBytes(key, 1));
+      bytes += most;
     });
     return bytes;
   }
