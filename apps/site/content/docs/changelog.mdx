@@ -328,6 +328,11 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
+  for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
+  return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
+  `SELECT 1/x FROM (SELECT *, count(*) OVER (PARTITION BY p) FROM t) q LIMIT 5` with an `x` of 0
+  further on.
 - **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
   `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
   them a larger buffer, so a join or filter on the value lost rows. They now return every value.

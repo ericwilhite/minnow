@@ -5807,6 +5807,22 @@ export const WINDOW_PARTITION_DEMAND_REACH = [
   "a later partition overflows",
 ] as const;
 
+/** next/testing/window-partition-demand.test.ts: where an error or a sequence step waits past a LIMIT. */
+export const LIMIT_DEMAND_REACH = [
+  "an error in a filter",
+  "an error in a projection",
+  "a sequence step in a filter",
+  "a sequence step in a projection",
+  "the limit met before the error",
+  "the error met before the limit",
+  "rows of small partitions",
+  "rows of a sort",
+  "rows of a join",
+  "rows of UNION ALL",
+  "an error in a join key before the limit",
+  "an error in a join key after the limit",
+] as const;
+
 /** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */
 export const WINDOW_PACKING_REACH = [
   "a streamed partition",

@@ -266,6 +266,7 @@ export class FilterOperator implements Operator {
       const rows = batch.selection?.rows ?? IDENTITY;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
         this.#check();
+        if (this.context.stopped?.()) return;
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         const guard = progress?.grow ? retryGuard("filter expression") : null;
@@ -579,6 +580,7 @@ export class ProjectOperator implements Operator {
       const progress = this.progress;
       for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
         this.#check();
+        if (this.#context.stopped?.()) return;
         const one = { ...batch, selection: { rows: rows.subarray(k, k + 1), count: 1 } };
         if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
         const guard = progress?.grow ? retryGuard("projection expression") : null;
@@ -660,6 +662,7 @@ export class ProjectOperator implements Operator {
       let most = Math.max(1, Math.floor(n / 2));
       for (let start = 0; start < n;) {
         this.#check();
+        if (this.#context.stopped?.()) return;
         let count = n - start;
         if (step) {
           while (count > 1 && step(batch, start, count) > progress.available())

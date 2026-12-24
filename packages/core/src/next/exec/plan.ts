@@ -380,6 +380,9 @@ function sourceTarget(
   return rows === null ? batchTargetFor(cap, 4) : indexReadTarget(input, cap, rows);
 }
 type Stop = () => boolean;
+/** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
+const untilStopped = (context: CompileContext, stops: readonly Stop[]): CompileContext =>
+  stops.length === 0 ? context : { ...context, stopped: () => stops.some((stop) => stop()) };
 type Recipe = (
   runtime: QueryRuntime,
   sink: Operator,
@@ -3496,6 +3499,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           grant?: Grant,
           stops: readonly Stop[] = [],
         ) => {
+          context = untilStopped(context, stops);
           const rowHost = hasJsonExpr
             ? ensureRowExpressionHost(context.arena, {
                 signal: runtime?.signal,
@@ -4625,6 +4629,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           grant: Grant | null,
           downstream: Operator,
           runtime?: QueryRuntime,
+          stops: readonly Stop[] = [],
         ) => {
           const actual = runtime ? starRel(runtime, rel) : rel;
           if (actual.op !== "join") throw new Error("Star join changed operator");
@@ -4812,7 +4817,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const probe = new ProjectOperator(
             lk.exprs,
             {
-              ...context,
+              ...untilStopped(context, stops),
               arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
               input: lt,
             },
@@ -4864,7 +4869,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             lt,
             (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
             BATCH_ROWS,
-            (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
+            (context, grant) =>
+              make(context, grant, counted(runtime, rel, downstream), runtime, stops),
             ({ join, build, probe, gate, keyArena, setKeyGrant, hasVariableKey }) => {
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));
