@@ -67,6 +67,8 @@ export type DeltaVisitor = ((
 ) => void) & {
   /** Bounded output drain; input ownership remains retained through its settlement. */
   flush?: () => MaybePromise<void>;
+  /** True when the visitor has deferred sliceable work (e.g. a closed Bloom partition) to drain now. */
+  needsDrain?: () => boolean;
   singles?: (
     data: SingleEntries,
     from: number,
@@ -1568,6 +1570,10 @@ export class KeyDelta implements OrderHost {
         const limit = Math.min(slot + keySlice, keyCount);
         while (slot < limit) {
           slot = this.#emitSingles(order, slot, limit, bound, visit, keep, singles);
+          if (visit.needsDrain?.() === true) {
+            const drained = visit.flush?.();
+            if (drained instanceof Promise) yield drained;
+          }
           if (slot >= limit) break;
           const keySlot = order === null ? slot++ : (order[slot++] ?? 0);
           const start = starts[keySlot] ?? 0;
@@ -1589,10 +1595,18 @@ export class KeyDelta implements OrderHost {
                 const e1 = firstFirst ? head : second;
                 const e2 = firstFirst ? second : head;
                 visit(arena, start, end, rowIds[e1] ?? 0, tombstones[e1] === 1, kh, bh, false);
+                if (visit.needsDrain?.() === true) {
+                  const drained = visit.flush?.();
+                  if (drained instanceof Promise) yield drained;
+                }
                 visit(arena, start, end, rowIds[e2] ?? 0, tombstones[e2] === 1, kh, bh, false);
               } else {
                 const e = ok1 ? head : second;
                 visit(arena, start, end, rowIds[e] ?? 0, tombstones[e] === 1, kh, bh, false);
+              }
+              if (visit.needsDrain?.() === true) {
+                const drained = visit.flush?.();
+                if (drained instanceof Promise) yield drained;
               }
             }
             continue;
@@ -1635,22 +1649,47 @@ export class KeyDelta implements OrderHost {
           if (!forward && !reverse) yield* sortIndices(scratch, count, compareEntries, check);
           for (let from = 0; from < count; from += 128) {
             if (from > 0) yield* checkpoint(check);
-            emitEntries(
-              scratch,
-              from,
-              Math.min(from + 128, count),
-              reverse,
-              count,
-              rowIds,
-              tombstones,
-              arena,
-              start,
-              end,
-              this.keyHash(keySlot),
-              this.keyBloomHash(keySlot),
-              visit,
-            );
-            if (from + 128 < count) {
+            const sliceEnd = Math.min(from + 128, count);
+            const kh = this.keyHash(keySlot);
+            const bh = this.keyBloomHash(keySlot);
+            if (visit.needsDrain === undefined) {
+              emitEntries(
+                scratch,
+                from,
+                sliceEnd,
+                reverse,
+                count,
+                rowIds,
+                tombstones,
+                arena,
+                start,
+                end,
+                kh,
+                bh,
+                visit,
+              );
+            } else {
+              let at = reverse ? count - 1 - from : from;
+              const step = reverse ? -1 : 1;
+              for (let k = from; k < sliceEnd; k++, at += step) {
+                const entry = scratch[at] ?? 0;
+                visit(
+                  arena,
+                  start,
+                  end,
+                  rowIds[entry] ?? 0,
+                  tombstones[entry] === 1,
+                  kh,
+                  bh,
+                  false,
+                );
+                if (visit.needsDrain()) {
+                  const drained = visit.flush?.();
+                  if (drained instanceof Promise) yield drained;
+                }
+              }
+            }
+            if (from + 128 < count || visit.needsDrain?.() === true) {
               const drained = visit.flush?.();
               if (drained instanceof Promise) yield drained;
             }

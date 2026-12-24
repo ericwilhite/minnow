@@ -72,6 +72,7 @@ import { ByteReader, ByteWriter, charged, copyRange, need, UNCHARGED } from "./b
 import type { BufferAllocator } from "./commit-buffers.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
+import { taskClock, yieldTask } from "../task.js";
 
 export const BLOCK_BYTES = RUN_CODEC.blockBytes;
 
@@ -291,6 +292,12 @@ export class RunEncoder {
   /** Bloom probes (h1, h2) of the current partition's keys, one pair per distinct key per block. */
   #hashes: Uint32Array;
   #hashCount = 0;
+  readonly #deferBloom: boolean;
+  #pendingBloomOut: Uint8Array | null = null;
+  #pendingBloomHashes: Uint32Array | null = null;
+  #pendingBloomCount = 0;
+  #pendingBloomBits = 0;
+  #pendingBloomAt = 0;
   /** The block being filled: entries, and each entry's start. */
   readonly #block: ByteWriter;
   #offsets: Uint16Array;
@@ -338,9 +345,11 @@ export class RunEncoder {
     readonly borrowKeys = false,
     budget: ByteBudget = UNCHARGED,
     readonly encoding: RunEncoding = 1,
+    deferBloom = false,
   ) {
     this.#emit = emit;
     this.#dropTombstones = dropTombstones;
+    this.#deferBloom = deferBloom;
     readRunEncoding(encoding);
     this.#directDisabled = !borrowKeys || encoding === 2;
     this.#scratch = new RunBuffers(budget);
@@ -365,6 +374,11 @@ export class RunEncoder {
 
   get entryCount(): number {
     return this.#entryCount;
+  }
+
+  /** Whether a closed Bloom partition is waiting to be encoded in task slices (`drainBloom`). */
+  get hasPendingBloom(): boolean {
+    return this.#pendingBloomOut !== null;
   }
 
   /** Bytes the block index or the fences would take now (the larger): a run splits past a bound. */
@@ -501,8 +515,14 @@ export class RunEncoder {
         this.#directCount > 0 &&
         (this.#directBytes + entrySize(length) + (this.#directCount + 1) * 2 > BLOCK_BYTES ||
           this.#directCount >= 0xfff0)
-      )
+      ) {
         this.#flushDirectBlock();
+        if (this.#pendingBloomOut !== null) {
+          positions[this.#directCount++] = slot;
+          this.#directBytes += (length < 0x80 ? 1 : 2) + length + 7;
+          return at + 1;
+        }
+      }
       positions[this.#directCount++] = slot;
       this.#directBytes += (length < 0x80 ? 1 : 2) + length + 7;
     }
@@ -531,6 +551,7 @@ export class RunEncoder {
       if (keep !== null && !keep(rowId, tombstone)) continue;
       if (tombstone) this.add(data.arena, start, end, rowId, true, hash, bloomHash);
       else this.addUniqueRange(data.arena, start, end, rowId, hash, bloomHash);
+      if (this.#pendingBloomOut !== null) return at + 1;
     }
     return to;
   }
@@ -565,6 +586,7 @@ export class RunEncoder {
   #flushDirectBlock(): void {
     const count = this.#directCount;
     if (count === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
     const data = need(this.#directData),
       positions = need(this.#directEntries);
     const header = 2 + count * 2;
@@ -832,6 +854,7 @@ export class RunEncoder {
   #closeBlock(): void {
     const count = this.#count;
     if (count === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
     const header = 2 + count * 2;
     const out = this.#output.create(header + this.#block.length);
     const view = new DataView(out.buffer);
@@ -854,6 +877,19 @@ export class RunEncoder {
 
   #closePartition(): void {
     if (this.#blocksInPartition === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
+    if (this.#deferBloom) {
+      const { out, bits } = allocateBloom(this.#hashCount, this.#output);
+      this.#pendingBloomOut = out;
+      this.#pendingBloomHashes = this.#hashes;
+      this.#pendingBloomCount = this.#hashCount;
+      this.#pendingBloomBits = bits;
+      this.#pendingBloomAt = 0;
+      this.#hashes = new Uint32Array(this.#scratch.create(2048 * 4).buffer);
+      this.#blocksInPartition = 0;
+      this.#hashCount = 0;
+      return;
+    }
     const bloom = encodeBloom(this.#hashes, this.#hashCount, this.#output);
     this.#directory.varuint(this.#offset);
     this.#directory.varuint(bloom.length);
@@ -862,6 +898,60 @@ export class RunEncoder {
     this.#partitions += 1;
     this.#blocksInPartition = 0;
     this.#hashCount = 0;
+  }
+
+  #completePendingBloom(): void {
+    const bloom = this.#pendingBloomOut;
+    if (bloom === null) return;
+    const hashes = this.#pendingBloomHashes;
+    this.#pendingBloomOut = null;
+    this.#pendingBloomHashes = null;
+    this.#pendingBloomCount = 0;
+    this.#pendingBloomBits = 0;
+    this.#pendingBloomAt = 0;
+    if (hashes !== null) this.#scratch.release(hashes);
+    this.#directory.varuint(this.#offset);
+    this.#directory.varuint(bloom.length);
+    this.#directory.u32(xxHash32(bloom));
+    this.#put(bloom);
+    this.#partitions += 1;
+  }
+
+  #finishPendingBloomSync(): void {
+    const bloom = this.#pendingBloomOut;
+    const hashes = this.#pendingBloomHashes;
+    if (bloom === null || hashes === null) return;
+    encodeBloomRange(
+      bloom,
+      this.#pendingBloomBits,
+      hashes,
+      this.#pendingBloomAt,
+      this.#pendingBloomCount,
+    );
+    this.#completePendingBloom();
+  }
+
+  /** Encodes any deferred Bloom partition in bounded task-clock slices (2,048 keys per slice). */
+  async drainBloom(check?: () => void): Promise<void> {
+    while (this.#pendingBloomOut !== null && this.#pendingBloomHashes !== null) {
+      const end = Math.min(this.#pendingBloomCount, this.#pendingBloomAt + BLOOM_SLICE_HASHES);
+      encodeBloomRange(
+        this.#pendingBloomOut,
+        this.#pendingBloomBits,
+        this.#pendingBloomHashes,
+        this.#pendingBloomAt,
+        end,
+      );
+      this.#pendingBloomAt = end;
+      if (this.#pendingBloomAt >= this.#pendingBloomCount) {
+        this.#completePendingBloom();
+        return;
+      }
+      if (taskClock.due()) {
+        await yieldTask();
+        check?.();
+      }
+    }
   }
 
   #put(part: Uint8Array): void {
@@ -878,6 +968,24 @@ export class RunEncoder {
     if (this.#hasPending) this.#emitPending();
     this.#closeBlock();
     this.#closePartition();
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
+    return this.#finishTail();
+  }
+
+  /** Async finish that slices any final Bloom partition onto the shared task clock. */
+  async finishAsync(check?: () => void): Promise<RunSummary | null> {
+    this.#flushDirectBlock();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    if (this.#hasPending) this.#emitPending();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    this.#closeBlock();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    this.#closePartition();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    return this.#finishTail();
+  }
+
+  #finishTail(): RunSummary | null {
     const minKey = this.#minKey;
     if (this.#entryCount === 0 || minKey === null) return null;
     const index = this.#index.complete(this.#output, this.#blockCount);
@@ -941,6 +1049,14 @@ export class RunEncoder {
     this.#directEntries = null;
     this.#directCount = 0;
     this.#directBytes = 0;
+    if (this.#pendingBloomOut !== null) {
+      this.#output.release(this.#pendingBloomOut);
+      this.#pendingBloomOut = null;
+      this.#pendingBloomHashes = null;
+      this.#pendingBloomCount = 0;
+      this.#pendingBloomBits = 0;
+      this.#pendingBloomAt = 0;
+    }
     if (!this.#finished) this.#output.close();
   }
 }
@@ -978,6 +1094,7 @@ export class RunBuilder {
     readonly budget: ByteBudget = UNCHARGED,
     readonly encoding: RunEncoding = 1,
     readonly splitBytes: number | null = null,
+    readonly deferBloom = false,
   ) {
     this.#encoder = this.#makeEncoder();
   }
@@ -993,8 +1110,17 @@ export class RunBuilder {
       this.borrowKeys,
       this.budget,
       this.encoding,
+      this.deferBloom,
     );
     return encoder;
+  }
+
+  get hasPendingBloom(): boolean {
+    return this.#encoder.hasPendingBloom;
+  }
+
+  drainBloom(check?: () => void): Promise<void> {
+    return this.#encoder.drainBloom(check);
   }
 
   /** Ends the current run before `(bytes[start … end), rowId)` when past the split bound. */
@@ -1067,7 +1193,7 @@ export class RunBuilder {
     while (at < to && this.#encoder.indexBytes <= this.splitBytes) {
       const stop = Math.min(at + SPLIT_BATCH_KEYS, to);
       const reached = this.#encoder.addSingleBatch(data, at, stop, bound, keep);
-      if (reached < stop) return reached;
+      if (reached < stop || this.#encoder.hasPendingBloom) return reached;
       at = stop;
     }
     return at;
@@ -1127,6 +1253,19 @@ export class RunBuilder {
       this.#encoder.close();
     }
   }
+
+  /** Async finish that slices any pending/final Bloom partition onto the shared task clock. */
+  async finishAsync(check?: () => void): Promise<EncodedRun | null> {
+    try {
+      const summary = await this.#encoder.finishAsync(check);
+      this.#transferred = summary !== null;
+      return summary === null
+        ? null
+        : { parts: this.#queue.filter((item) => item instanceof Uint8Array), ...summary };
+    } finally {
+      this.#encoder.close();
+    }
+  }
 }
 
 /** Encodes sorted keys (byte order; entries per key in row-id order) as a run, or null. */
@@ -1152,12 +1291,13 @@ export function runRef(run: RunSummary, blobs: readonly BlobRef[], level = 0): R
   };
 }
 
-/** One partition's Bloom filter over `count / 2` keys' probe pairs (exported for its test). */
-export function encodeBloom(
-  hashes: Uint32Array,
+/** Hash entries (2 per key) encoded per Bloom task slice (2,048 keys per slice). */
+const BLOOM_SLICE_HASHES = 4096;
+
+function allocateBloom(
   count: number,
   allocator?: BufferAllocator,
-): Uint8Array {
+): { out: Uint8Array; bits: number } {
   const keys = count / 2;
   const bits = Math.max(64, Math.ceil((keys * BLOOM_BITS_PER_KEY) / 8) * 8);
   const out = allocator?.create(5 + bits / 8) ?? new Uint8Array(5 + bits / 8);
@@ -1166,10 +1306,20 @@ export function encodeBloom(
   out[2] = (bits >>> 16) & 0xff;
   out[3] = (bits >>> 24) & 0xff;
   out[4] = BLOOM_HASHES;
+  return { out, bits };
+}
+
+function encodeBloomRange(
+  out: Uint8Array,
+  bits: number,
+  hashes: Uint32Array,
+  from: number,
+  to: number,
+): void {
   // (h1 + p·h2) mod bits, stepped: (h1 mod bits) + p·(h2 mod bits), wrapping at bits. Exactly
   // the same bits (every term is an integer below 2^35), without a double modulo per probe.
   /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-  for (let k = 0; k < count; k += 2) {
+  for (let k = from; k < to; k += 2) {
     let bit = (hashes[k] as number) % bits;
     const step = (hashes[k + 1] as number) % bits;
     // Seven fixed stored probes, unrolled to remove the inner loop's counter and branch.
@@ -1202,6 +1352,16 @@ export function encodeBloom(
     out[idx] = (out[idx] as number) | (1 << (bit & 7));
   }
   /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+/** One partition's Bloom filter over `count / 2` keys' probe pairs (exported for its test). */
+export function encodeBloom(
+  hashes: Uint32Array,
+  count: number,
+  allocator?: BufferAllocator,
+): Uint8Array {
+  const { out, bits } = allocateBloom(count, allocator);
+  encodeBloomRange(out, bits, hashes, 0, count);
   return out;
 }
 

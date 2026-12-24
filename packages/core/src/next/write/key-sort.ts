@@ -14,7 +14,7 @@ const SLOTS = 2 ** SLOT_BITS;
 const SMALL_RUN = 16;
 
 /** Doubles sorted by one native call: under a millisecond, and more are merged in slices. */
-const NATIVE_SORT = 8 * 1024;
+const NATIVE_SORT = 4 * 1024;
 /** Slots a loop below visits between two slice points. */
 const SLICE = 2048;
 

@@ -2514,8 +2514,10 @@ function gatherExactFlatVector(
   });
 }
 
-/** Slice interval for bulk write loops (keeps event-loop stretches well under 8 ms without excessive micro-yields). */
-const WRITE_SLICE_MS = 4;
+/** Slice interval for bulk write loops (keeps event-loop turns under 8 ms without yield overhead). */
+const WRITE_SLICE_MS = 2;
+/** Max rows per synchronous insert/step slice so bulk append + index delta growth stays bounded. */
+const INSERT_SLICE_ROWS = 1024;
 
 export class TableWriterImpl implements TableWriter {
   readonly tableId: number;
@@ -3196,7 +3198,7 @@ export class TableWriterImpl implements TableWriter {
           });
           tx.hooks.assignRollback?.();
         }
-        const take = Math.min(memtable.capacity, plan.count - done),
+        const take = Math.min(memtable.capacity, plan.count - done, INSERT_SLICE_ROWS),
           before = memtable.rowCount;
         const previous = tx.undo[this.#lastRowsUndo];
         const coalesce =
@@ -3711,7 +3713,7 @@ export class TableWriterImpl implements TableWriter {
     reader.skipRunsOutside(lowKey, highKey);
     const run = (first: number): Promise<void> | undefined => {
       for (let entry = first; entry < to; entry++) {
-        if (entry > first && ((entry - first) & 255) === 0 && taskClock.due(WRITE_SLICE_MS))
+        if (entry > first && ((entry - first) & 63) === 0 && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => run(entry)));
         const slot = delta.keyOf(entry);
         if (alone && delta.head(slot) === entry && delta.nextEntry(entry) < 0) continue;
@@ -4266,10 +4268,14 @@ export class TableWriterImpl implements TableWriter {
     const next = (): MaybePromise<void> => {
       while (from < count) {
         const bytes = this.#oldRowBytes;
+        const maxStepRows = this.def.indexes.length > 1 ? 256 : INSERT_SLICE_ROWS;
         const rows =
           bytes === 0
             ? SMALL_STEP_ROWS
-            : Math.max(SMALL_STEP_ROWS, Math.floor(BATCH_TARGET_BYTES / bytes));
+            : Math.min(
+                maxStepRows,
+                Math.max(SMALL_STEP_ROWS, Math.floor(BATCH_TARGET_BYTES / bytes)),
+              );
         const to = Math.min(count, from + rows);
         const done = step(from, to);
         from = to;
@@ -4463,6 +4469,8 @@ export class TableWriterImpl implements TableWriter {
               ),
           );
           if (pending instanceof Promise) return pending.then(next);
+          if (k < slices.length && taskClock.due(WRITE_SLICE_MS))
+            return yieldTask().then(next);
         }
       });
     return next();
@@ -4776,26 +4784,38 @@ export class TableWriterImpl implements TableWriter {
             step,
           ),
           () =>
-            this.#stored(step, () =>
-              this.statement.guard(() => {
-                keyed = indexes.map((index) => {
-                  const copied: Uint8Array[] = [];
-                  for (const { keys, count } of this.#encode(
-                    index,
-                    batch.columns,
-                    rows,
-                    batch.length,
-                  )) {
-                    const offsets = keys.offsets;
-                    const totalBytes = offsets[count] ?? 0;
-                    const slab = keys.writer.bytes.subarray(0, totalBytes).slice();
-                    for (let k = 0; k < count; k++)
-                      copied.push(slab.subarray(offsets[k] ?? 0, offsets[k + 1] ?? 0));
+            this.#stored(step, () => {
+              keyed = indexes.map(() => []);
+              let idx = 0;
+              let iter: Iterator<{ keys: KeyBatch; offset: number; count: number }> | null = null;
+              const encodeMore = (): MaybePromise<void> =>
+                this.statement.guard(() => {
+                  while (idx < indexes.length) {
+                    const index = need(indexes[idx]);
+                    const copied = need(keyed[idx]);
+                    iter ??= this.#encode(index, batch.columns, rows, batch.length)[
+                      Symbol.iterator
+                    ]();
+                    for (;;) {
+                      const nextChunk = iter.next();
+                      if (nextChunk.done === true) {
+                        iter = null;
+                        idx++;
+                        break;
+                      }
+                      const { keys, count } = nextChunk.value;
+                      const offsets = keys.offsets;
+                      const totalBytes = offsets[count] ?? 0;
+                      const slab = keys.writer.bytes.subarray(0, totalBytes).slice();
+                      for (let k = 0; k < count; k++)
+                        copied.push(slab.subarray(offsets[k] ?? 0, offsets[k + 1] ?? 0));
+                      if (taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(encodeMore);
+                    }
                   }
-                  return copied;
+                  return undefined;
                 });
-              }),
-            ),
+              return encodeMore();
+            }),
         );
         return this.statement.after(encoded, () =>
           settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
@@ -4876,7 +4896,7 @@ export class TableWriterImpl implements TableWriter {
           }
         }
         from = 0;
-        if ((k & 255) === 255 && k + 1 < rows.length && taskClock.due(WRITE_SLICE_MS))
+        if ((k & 31) === 31 && k + 1 < rows.length && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(() => decide(k + 1, 0, false)));
       }
       return undefined;

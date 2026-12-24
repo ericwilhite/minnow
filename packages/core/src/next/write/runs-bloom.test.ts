@@ -6,7 +6,8 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { encodeBloom } from "./runs.js";
+import { encodeBloom, RunBuilder } from "./runs.js";
+import { taskClock, withAlwaysDueClock } from "../task.js";
 import { createReach, RUN_BLOOM_STEP_STATES } from "../../testing/reach.js";
 
 const reach = createReach("stored run Bloom probes", RUN_BLOOM_STEP_STATES);
@@ -52,4 +53,65 @@ describe("encodeBloom", () => {
       );
     });
   it("reaches the stored-probe boundary states", () => reach.assertReached());
+
+  it("slices deferred Bloom partition encoding across taskClock yields with identical bytes and zero leak on close", async () => {
+    const encoder = new TextEncoder();
+    // 10,000 sorted 200-byte keys cross >128 16 KiB blocks (more than PARTITION_BLOCKS),
+    // exercising both mid-run #closePartition and final finishAsync Bloom slicing.
+    const keys = Array.from({ length: 10_000 }, (_, i) =>
+      encoder.encode(`key_${String(i).padStart(8, "0")}_${"x".repeat(187)}`),
+    );
+
+    const sync = new RunBuilder();
+    for (let i = 0; i < keys.length; i++) sync.add(keys[i] ?? new Uint8Array(0), i + 1, false);
+    const syncRun = sync.finish();
+    expect(syncRun).not.toBeNull();
+
+    let allocated = 0;
+    const budget = {
+      allocate(bytes: number) {
+        allocated += bytes;
+        return true;
+      },
+      free(bytes: number) {
+        allocated -= bytes;
+      },
+    };
+    const deferred = new RunBuilder(false, false, budget, 1, null, true);
+    let sawPending = false;
+    let deferredRun: ReturnType<RunBuilder["finish"]> = null;
+    await withAlwaysDueClock(async () => {
+      const epochBefore = taskClock.epoch;
+      for (let i = 0; i < keys.length; i++) {
+        deferred.add(keys[i] ?? new Uint8Array(0), i + 1, false);
+        if (deferred.hasPendingBloom) {
+          sawPending = true;
+          await deferred.drainBloom();
+        }
+      }
+      deferredRun = await deferred.finishAsync();
+      expect(taskClock.epoch).toBeGreaterThan(epochBefore);
+    });
+    expect(sawPending).toBe(true);
+    expect(deferredRun).not.toBeNull();
+    expect(deferredRun?.parts.length).toBe(syncRun?.parts.length);
+    for (let p = 0; p < (syncRun?.parts.length ?? 0); p++) {
+      expect(deferredRun?.parts[p]).toEqual(syncRun?.parts[p]);
+    }
+    expect(deferredRun?.minKey).toEqual(syncRun?.minKey);
+    expect(deferredRun?.maxKey).toEqual(syncRun?.maxKey);
+    deferredRun?.release();
+    deferred.close();
+    expect(allocated).toBe(0);
+
+    // Abort mid-Bloom (close() while hasPendingBloom === true) must release every byte.
+    const aborted = new RunBuilder(false, false, budget, 1, null, true);
+    for (let i = 0; i < keys.length; i++) {
+      aborted.add(keys[i] ?? new Uint8Array(0), i + 1, false);
+      if (aborted.hasPendingBloom) break;
+    }
+    expect(aborted.hasPendingBloom).toBe(true);
+    aborted.close();
+    expect(allocated).toBe(0);
+  });
 });

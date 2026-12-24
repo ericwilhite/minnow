@@ -732,6 +732,9 @@ async function mergeHeads(
   let cancelled = 0;
   let slices = 0;
   const open = (): ExtentBuilder => writer.open(Math.max(64 * 1024, estimate - written + 4096));
+  const checkMerge = () => {
+    if (input.stopped()) throw new MergeAbortedError();
+  };
   let encoder = new RunEncoder(
     (part) => {
       queue.push(part);
@@ -741,6 +744,7 @@ async function mergeHeads(
     false,
     grant,
     overflow ? 2 : 1,
+    true,
   );
   const drain = async (): Promise<void> => {
     if (queue.length === 0) return;
@@ -755,7 +759,7 @@ async function mergeHeads(
     for (const part of parts) encoder.releasePart(part);
   };
   const finishRun = async (): Promise<void> => {
-    const summary = encoder.finish();
+    const summary = await encoder.finishAsync(checkMerge);
     try {
       cancelled += encoder.cancelled;
       encoder.close();
@@ -821,6 +825,7 @@ async function mergeHeads(
           false,
           grant,
           overflow ? 2 : 1,
+          true,
         );
         if (policy.sliceEntries === null && taskClock.due()) {
           await yieldTask();
@@ -830,6 +835,10 @@ async function mergeHeads(
         }
       }
       encoder.add(top.bytes, top.keyStart, top.keyEnd, top.rowId, top.tombstone);
+      if (encoder.hasPendingBloom) {
+        await encoder.drainBloom(checkMerge);
+        slices += 1;
+      }
       entriesIn += 1;
       let reloaded = false;
       if (top.advance()) heap.down();
