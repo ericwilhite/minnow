@@ -410,7 +410,8 @@ for the semver and stored-format compatibility policy.
   queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
   slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
   now fails with that error instead of reporting damage. `db.close()` now ends running and queued
-  checks at once, where it used to wait for all of them.
+  checks at once, where it used to wait for all of them. A check that is refused memory always fails
+  with `MemoryAdmissionError`, never with an internal `ParseBudgetError`.
   A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not

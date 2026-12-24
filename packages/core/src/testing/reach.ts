@@ -128,6 +128,15 @@ export const OLDER_READER_REACH = [
   "indexes merged behind a reader",
 ] as const;
 
+/** next/testing/integrity-memory-refusal.test.ts: how a check refused memory ended, and on what. */
+export const INTEGRITY_REFUSAL_REACH = [
+  "refused some in a row",
+  "refused from a request on",
+  "went on without the memory",
+  "deleted rows",
+  "rows still in memory",
+] as const;
+
 /** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
 export const CATALOG_SIZE_REACH = [
   "large default accepted",

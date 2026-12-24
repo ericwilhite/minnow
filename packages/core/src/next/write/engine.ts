@@ -7863,6 +7863,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       await abortable(before, signal);
       return await this.#checkIntegrity(options?.verifyIndexes ?? true, signal);
+    } catch (error) {
+      // A step that was refused memory names only itself, in a class of its own that no caller
+      // knows. To the caller it is the check that did not get its memory, and no sign of damage.
+      if (!isBudgetRefusal(error)) throw error;
+      throw new MemoryAdmissionError(
+        "checkIntegrity",
+        Math.max(1, error.bytes),
+        this.governorFree(),
+        "was refused memory: run it again once memory is free",
+      );
     } finally {
       done();
     }
