@@ -414,6 +414,13 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Window functions near the memory limit (`@minnowdb/core`).** A window query over a table that
+  almost filled `memoryLimitBytes`, such as `SELECT id, row_number() OVER (ORDER BY name, id) FROM t`,
+  could fail with `53200`, or with a plain `RangeError`, for a few kilobytes. It now writes its rows to
+  storage and finishes. So do the calls that must keep part of a partition in memory, such as
+  `lag(id, n)` with `n` from a column: they failed as soon as their rows no longer fit. They can
+  still fail with `53200` when that part alone does not fit. See
+  [Automatic spilling](/docs/engine/memory#automatic-spilling-to-storage).
 - **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
   worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or

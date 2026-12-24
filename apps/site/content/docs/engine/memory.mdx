@@ -36,6 +36,13 @@ Once a query completes and transfers its `Result` to your app, those result buff
 
 When a large `ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, or window function needs more memory than fits in `memoryLimitBytes`, Minnow spills temporary runs to scratch extents on storage and merges them in bounded passes instead of failing.
 
+A few window calls must keep part of each partition in memory, even after its rows went to storage:
+
+- `lag`, `lead`, and `nth_value` with an amount that is not a constant, such as `lag(price, n)`, and `nth_value` past row 4,096.
+- `SUM` and `AVG` of a `REAL` or `DOUBLE PRECISION` column, and `MIN` and `MAX`, over a frame that starts at a moving row and ends at `UNBOUNDED FOLLOWING`.
+
+They need about 100 bytes for each row of the largest partition, and about 25 more for each further window call. `lag`, `lead`, and `nth_value` also keep the column they return. When that does not fit, the query fails with SQLSTATE `53200`: use `PARTITION BY` to make the partitions smaller, or raise `memoryLimitBytes`.
+
 Building an index works the same way: `CREATE INDEX`, `db.reindex()` and migrations sort the keys in parts of at most an eighth of the cap (32 MiB at most) and write each part to storage. So an index can be larger than `memoryLimitBytes`. If the app closes before the new index is saved, the next open builds it again, in the same small parts.
 
 Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (e.g. 68–101+ simultaneous hash joins under the default 256 MiB cap, or 36–49+ under a 128 MiB cap, depending on projected column widths) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
