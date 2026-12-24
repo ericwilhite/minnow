@@ -430,6 +430,8 @@ for the semver and stored-format compatibility policy.
     last row.
   - `COUNT` in a `LATERAL` subquery whose output has the name of a column it reads: it gave `NULL`,
     not `0`, for a row without matches.
+  - `JOIN LATERAL (…) ON` with a condition that holds a subquery, such as `ON EXISTS (…)` or
+    `ON a.id IN (SELECT …)`: it gave no rows when no join followed it.
   - `LIMIT` over a left join whose filter reads both tables: rows with equal sort values could be
     left out.
 - **More names and subqueries are accepted (`@minnowdb/core`).** `LATERAL` works inside a subquery and
@@ -438,7 +440,7 @@ for the semver and stored-format compatibility policy.
   keyword (`"order"`), and a quoted table name or alias with a dot (`"a.b"`) also works in `LATERAL`,
   `HAVING`, `RETURNING`, and `ON CONFLICT`. A `LATERAL` subquery can read a text constant, a condition,
   or a window function of the query before it, which failed with "The type of … is not known in this
-  correlated query".
+  correlated query". The `ON` of an inner join can hold `EXISTS` inside `OR`, `NOT`, or `CASE`.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
