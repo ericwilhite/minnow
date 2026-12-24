@@ -1920,16 +1920,41 @@ export class GroupedTopK {
     return this.#parts.skipped;
   }
 
+  /** Live rows currently retained across all partitions (`<= groups * k` plus ties). */
+  get liveRows(): number {
+    return this.#storedRows - this.#evicted;
+  }
+
   /**
-   * Whether per-partition top-K tracking has too many groups for `k` to filter enough rows
-   * (e.g., 1,000 groups with k=64 or 100,000 groups with k=1..10): handing off early to
-   * `GroupedRows` avoids maintaining large per-partition JS arrays and threshold tables.
+   * Whether per-partition top-K tracking is keeping nearly every input row AND buffering the
+   * whole input in `GroupedRows` fits comfortably in `roomBytes` without spilling.
+   * Never switches when `groups * k` is small compared to total rows (whether known from
+   * `estimatedRows` or from rows dropped so far).
    */
-  shouldSwitchToGroupedRows(): boolean {
-    if (this.rowsIn < 8192) return false;
+  shouldSwitchToGroupedRows(roomBytes: number, estimatedRows?: number): boolean {
+    const minSample = estimatedRows !== undefined ? 2_048 : 32_768;
+    if (this.rowsIn < minSample) return false;
     const g = this.#parts.groups;
-    if (g >= 4096 && this.rejected * 4 < this.rowsIn) return true;
-    return g * this.k > TOP_K_GROUP_BUDGET && this.rejected * 2 < this.rowsIn;
+    const maxKept = g * this.k;
+    // Small bounded sets stay in GroupedTopK: tiny memory (O(g * k)) and fast rejection.
+    if (maxKept <= TOP_K_GROUP_BUDGET) return false;
+    // If bounded tracking is already dropping at least 25% of rows (via threshold rejection or
+    // heap eviction), it is paying off regardless of arrival order.
+    const dropped = this.rowsIn - this.liveRows;
+    if (dropped * 4 >= this.rowsIn) return false;
+    // When table row count is known and `groups * k` is much smaller than the table, stay bounded
+    // so memory stays O(groups * k) instead of buffering all rows.
+    if (estimatedRows !== undefined && estimatedRows > this.rowsIn && maxKept * 3 < estimatedRows) {
+      return false;
+    }
+    // Only switch when buffering the full input in GroupedRows fits well inside available room.
+    const rowBytes = Math.max(
+      32,
+      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + 24,
+    );
+    const projectedRows =
+      estimatedRows !== undefined && estimatedRows > this.rowsIn ? estimatedRows : this.rowsIn * 4;
+    return projectedRows * rowBytes * 2 <= roomBytes;
   }
 
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
@@ -2881,24 +2906,68 @@ export class GroupedTopK {
     return this.#parts.partitionValue(gid);
   }
 
-  /** Live candidate row ids across all partitions (for fallback / checkpointing to GroupTopKOperator). */
+  /** Live candidate row ids across all partitions (convenience wrapper over `liveRowIdsByChunk`). */
   liveRowIds(): { ids: Int32Array; gids: Int32Array; count: number } {
+    const { ids, gids, count } = this.liveRowIdsByChunk();
+    return { ids, gids, count };
+  }
+
+  /**
+   * Live candidate row ids bucketed by `store` chunk (`[offsets[c] .. offsets[c + 1])`),
+   * allowing reverse-chunk draining that truncates `store` as each chunk moves out.
+   */
+  liveRowIdsByChunk(): {
+    ids: Int32Array;
+    gids: Int32Array;
+    offsets: Int32Array;
+    count: number;
+  } {
     const groups = this.#parts.groups;
+    const chunks = this.store.chunkCount;
+    const shift = this.store.chunkShift;
+    const offsets = new Int32Array(chunks + 1);
     let total = 0;
-    for (let g = 0; g < groups; g++) total += this.#pRows[g]?.length ?? 0;
+    for (let g = 0; g < groups; g++) {
+      const list = this.#pRows[g];
+      if (list === undefined) continue;
+      total += list.length;
+      for (const id of list) {
+        const c = id >>> shift;
+        offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+      }
+    }
+    for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
-    let pos = 0;
+    const cursor = offsets.slice(0, chunks);
     for (let g = 0; g < groups; g++) {
       const list = this.#pRows[g];
       if (list === undefined) continue;
       for (const id of list) {
+        const c = id >>> shift;
+        const pos = cursor[c] ?? 0;
+        cursor[c] = pos + 1;
         ids[pos] = id;
         gids[pos] = g;
-        pos++;
       }
     }
-    return { ids, gids, count: total };
+    return { ids, gids, offsets, count: total };
+  }
+
+  /**
+   * Releases per-group tracking buffers and key arrays while keeping `store` (and `#parts` when
+   * needed to reconstruct a skipped partition column) so fallback can drain `store` without
+   * holding tracking memory alongside the target operator.
+   */
+  releaseTracking(): void {
+    if (this.#closed) return;
+    if (this.#decExactBytes > 0) {
+      this.charge.free(this.#decExactBytes);
+      this.#decExactBytes = 0;
+    }
+    this.#owned.release();
+    this.#pRows.length = 0;
+    if (!this.#parts.skipped) this.#parts.close();
   }
 
   /** Reconstruct a skipped partition column for `gids[from .. from + count)` as a dictionary vector. */

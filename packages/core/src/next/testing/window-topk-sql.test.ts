@@ -10,7 +10,7 @@ import { oracleRows } from "./differential-adapter.js";
 import { rankingBounds } from "../exec/window-topk-plan.js";
 import { WindowOperator } from "../exec/window.js";
 import { ColumnStore } from "../exec/column-store.js";
-import { GroupedRows } from "../exec/window-sort.js";
+import { GroupedRows, GroupedTopK } from "../exec/window-sort.js";
 import { Slice } from "../exec/slices.js";
 import { createExecutor } from "../exec/create.js";
 import { Governor } from "../memory/governor.js";
@@ -450,5 +450,159 @@ it("adapts bounded top-K path to groups * k, cuts dense_rank, and ramps/stops gr
   } finally {
     await core.close();
     await pg.exec("DROP TABLE IF EXISTS ws1");
+  }
+}, 60_000);
+
+it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRows, preserves skipped partition handover, and spills exact k rows (R3, R5)", async () => {
+  const core = await new StorageCore().open();
+  try {
+    const both = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    await both("DROP TABLE IF EXISTS wr3");
+    await both(
+      "CREATE TABLE wr3 (id INT PRIMARY KEY, p1k INT NOT NULL, p2k INT NOT NULL, p4200 INT NOT NULL, pt TEXT, v INT NOT NULL)",
+    );
+    // 70,000 rows: large enough that groups*k (4200*1, 1000*17, 2000*16) is well below the input,
+    // and large enough to trigger the 65,536-row GroupedRows -> GroupedTopK return path.
+    await both(
+      "INSERT INTO wr3 SELECT i, i % 1000, i % 2000, i % 4200, CASE WHEN i % 1000 = 0 THEN NULL ELSE 'grp-' || (i % 1000)::text END, ((i::bigint * 104729) % 1000003)::int FROM generate_series(1, 70000) AS s(i)",
+    );
+
+    const same = async (sql: string, governor?: Governor) => {
+      const expected = (await pg.query<Record<string, unknown>>(sql)).rows.map((r) =>
+        Object.values(r),
+      );
+      const actual = await core.execute(sql, [], undefined, governor);
+      if (!("batches" in actual)) throw new Error("Expected rows");
+      expect(canon(oracleRows(actual).map((r) => Object.values(r))), sql).toEqual(canon(expected));
+      return core.lastProfile?.operators.find((o) => o.op === "window");
+    };
+
+    // 1. Pin live row counts and bytes on large-group bounded top-K shapes (R3):
+    //    4,200 groups x k=1 and 1,000 groups x k=17 must NEVER switch to GroupedRows or buffer
+    //    the 70,000-row input; liveRows stays <= groups * k + one batch (2,048).
+    for (const [col, groups, k] of [
+      ["p4200", 4200, 1],
+      ["p1k", 1000, 17],
+    ] as const) {
+      let maxLive = 0;
+      const origAdd = Object.getOwnPropertyDescriptor(GroupedTopK.prototype, "add")
+        ?.value as GroupedTopK["add"];
+      const addSpy = vi.spyOn(GroupedTopK.prototype, "add").mockImplementation(function (
+        this: GroupedTopK,
+        batch,
+      ) {
+        const ok = origAdd.call(this, batch);
+        if (this.liveRows > maxLive) maxLive = this.liveRows;
+        return ok;
+      });
+      const groupedAddSpy = vi.spyOn(GroupedRows.prototype, "add");
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob");
+      const gov = new Governor(64 << 20);
+      try {
+        const sql = `SELECT count(*)::int AS c, sum(id)::bigint AS sid, sum(r)::bigint AS sr FROM (SELECT id, ${col}, v, row_number() OVER (PARTITION BY ${col} ORDER BY v, id) AS r FROM wr3) s WHERE r <= ${String(k)}`;
+        const win = await same(sql, gov);
+        expect(
+          groupedAddSpy,
+          `${sql} must stay in GroupedTopK and never enter GroupedRows`,
+        ).not.toHaveBeenCalled();
+        expect(sortSpy, `${sql} must not switch to GroupedRows`).not.toHaveBeenCalled();
+        expect(maxLive, `${sql} retained rows must stay <= groups*k + batch`).toBeLessThanOrEqual(
+          groups * k + 2048,
+        );
+        expect(maxLive, `${sql} must not buffer whole 70k input`).toBeLessThan(35_000);
+        expect(win?.spilledBytes ?? 0, sql).toBe(0);
+        expect(gov.peakBytes, `${sql} peak bytes must stay bounded`).toBeLessThan(20 << 20);
+      } finally {
+        addSpy.mockRestore();
+        groupedAddSpy.mockRestore();
+        sortSpy.mockRestore();
+      }
+    }
+
+    // 2. Way-back return from GroupedRows to GroupedTopK when table row count is unknown (R3):
+    //    `WHERE id > 0` hides the scan row count, so at 32,768 rows (2,000 groups x k=16 = 32,000)
+    //    the first phase hands off to GroupedRows; at 65,536 rows `groups * k * 2 <= rows`
+    //    triggers #switchGroupedToTopK() and returns to bounded GroupedTopK before finish().
+    {
+      let groupedAdds = 0;
+      const origGroupedAdd = Object.getOwnPropertyDescriptor(GroupedRows.prototype, "add")
+        ?.value as GroupedRows["add"];
+      const groupedAddSpy = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        groupedAdds++;
+        return origGroupedAdd.call(this, batch);
+      });
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob");
+      const gov = new Governor(64 << 20);
+      try {
+        const sql =
+          "SELECT count(*)::int AS c, sum(id)::bigint AS sid, sum(r)::bigint AS sr FROM (SELECT id, p2k, v, row_number() OVER (PARTITION BY p2k ORDER BY v, id) AS r FROM wr3 WHERE id > 0) s WHERE r <= 16";
+        const win = await same(sql, gov);
+        expect(groupedAdds, "filtered 2k*16 should hand off to GroupedRows first").toBeGreaterThan(
+          0,
+        );
+        expect(
+          sortSpy,
+          "filtered 2k*16 must return to GroupedTopK at 65,536 rows instead of finishing in GroupedRows",
+        ).not.toHaveBeenCalled();
+        expect(win?.rowsOut, sql).toBe(32_000);
+        expect(win?.spilledBytes ?? 0, sql).toBe(0);
+      } finally {
+        groupedAddSpy.mockRestore();
+        sortSpy.mockRestore();
+      }
+    }
+
+    // 3. R5 mutant (hand-over's partition column):
+    //    A TEXT partition column (not referenced by window function args or ORDER BY) sets
+    //    `skippedPartition = true` in GroupedTopK. When handing off to GroupedRows (1,000 groups
+    //    x k=64 on 70k rows -> 64k * 3 >= 70k), #switchTopKToGrouped must reconstruct `pt`
+    //    (including NULL partition) rather than emitting NULLs.
+    {
+      const sortSpy = vi.spyOn(GroupedRows.prototype, "sortJob");
+      try {
+        const sql =
+          "SELECT pt, count(*)::int AS c, min(id) AS lo, max(id) AS hi FROM (SELECT id, pt, v, row_number() OVER (PARTITION BY pt ORDER BY v, id) AS r FROM wr3) s WHERE r <= 64 GROUP BY pt ORDER BY pt NULLS LAST LIMIT 15";
+        await same(sql);
+        expect(
+          sortSpy,
+          `${sql} must exercise GroupedTopK -> GroupedRows handover`,
+        ).toHaveBeenCalledTimes(1);
+      } finally {
+        sortSpy.mockRestore();
+      }
+    }
+
+    // 4. R5 mutant (spilled cut keeps k-1 rows):
+    //    Two partition columns route directly to GroupTopKOperator (not groupedSortable) in
+    //    `keys` mode; selecting `w` keeps the 1.5 KB payload unpruned so it spills under a tight
+    //    cap with strictly unique ascending keys (all k=5 winners per partition live in Run 1).
+    await both("DROP TABLE IF EXISTS wspill");
+    await both(
+      "CREATE TABLE wspill (id INT PRIMARY KEY, p INT NOT NULL, p2 INT NOT NULL, v INT NOT NULL, w TEXT NOT NULL)",
+    );
+    await both(
+      "INSERT INTO wspill SELECT i, CASE WHEN i <= 2500 THEN (i - 1) / 5 ELSE (i - 2501) % 500 END, 0, i, repeat('x', 4000) || i::text FROM generate_series(1, 4000) AS s(i)",
+    );
+    for (const fn of ["row_number", "rank"] as const) {
+      const gov = new Governor(14 << 20);
+      const sql =
+        fn === "row_number"
+          ? "SELECT id, p, length(w) AS lw, r FROM (SELECT id, p, p2, v, w, row_number() OVER (PARTITION BY p, p2 ORDER BY v, id) AS r FROM wspill) s WHERE r <= 5 ORDER BY p, r LIMIT 25"
+          : "SELECT id, p, length(w) AS lw, r FROM (SELECT id, p, p2, v, w, rank() OVER (PARTITION BY p, p2 ORDER BY v) AS r FROM wspill) s WHERE r <= 5 ORDER BY p, r, id LIMIT 25";
+      const win = await same(sql, gov);
+      expect(
+        win?.spilledBytes ?? 0,
+        `${sql} must spill under 14 MB cap to exercise spilled cut`,
+      ).toBeGreaterThan(0);
+    }
+  } finally {
+    await core.close();
+    await pg.exec("DROP TABLE IF EXISTS wr3; DROP TABLE IF EXISTS wspill");
   }
 }, 60_000);

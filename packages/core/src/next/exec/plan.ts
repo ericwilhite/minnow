@@ -4503,11 +4503,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             downstream,
           );
           const bound = resolveRankingBound(windowBounds.get(rel.id), runtime?.params.slots);
+          let estimatedWindowRows: number | undefined;
+          if (rel.op === "window" && bound !== undefined && runtime !== undefined) {
+            let cur: Rel = rel.input;
+            while (cur.op === "project") cur = cur.input;
+            if (cur.op === "scan" && cur.filter === null) {
+              estimatedWindowRows = runtime.knownSourceRows(cur.tableId) ?? undefined;
+            }
+          }
           const windowSpec =
             rel.op === "window"
               ? {
                   types: physical.types,
                   ...(bound === undefined ? {} : { topK: bound }),
+                  ...(estimatedWindowRows === undefined
+                    ? {}
+                    : { estimatedRows: estimatedWindowRows }),
+                  ...(runtime === undefined ? {} : { roomBytes: runtime.sizingBytes }),
                   ...(checkpointableWindows.has(rel.id) ? { checkpointable: true } : {}),
                   partitionBy: rel.partitionBy.map(physical.index),
                   orderBy: (keys as ReturnType<typeof setupWindow>).orderBy.map((key) => ({

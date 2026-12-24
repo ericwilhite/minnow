@@ -117,6 +117,10 @@ export interface WindowFunctionSpec {
 export interface WindowSpec {
   /** Proven sole ranking-function upper bound; the outer predicate remains in place. */
   readonly topK?: number;
+  /** Optional resident row count of an unfiltered source scan (for adaptive top-K routing). */
+  readonly estimatedRows?: number;
+  /** Optional query memory sizing budget in bytes (for adaptive top-K routing). */
+  readonly roomBytes?: number;
   /** Phase planner opt-in: preserve peer-stable input on an actual nonempty cut. */
   readonly checkpointable?: boolean;
   readonly types: readonly PhysicalType[];
@@ -348,6 +352,12 @@ export class WindowOperator implements Operator {
   #grouped: GroupedRows | null = null;
   /** Streaming per-partition top-K while it applies (null: GroupTopKOperator has the rows). */
   #groupedTopK: GroupedTopK | null = null;
+  readonly #topKEligible: boolean;
+  readonly #topKRanking: "row_number" | "rank" | "dense_rank";
+  /** True after returning from `GroupedRows` to `GroupedTopK`, preventing oscillation. */
+  #lockedToTopK = false;
+  /** Next `GroupedRows.rows` threshold at which to re-check returning to `GroupedTopK`. */
+  #nextGroupedRecheck = 65_536;
   #topKRowsIn = 0;
   #topKRejected = 0;
   #topKCompactions = 0;
@@ -390,20 +400,22 @@ export class WindowOperator implements Operator {
       call?.frame === null;
     this.#boundedRanking = hasTopK && (call.fn === "rank" || call.fn === "row_number");
     const isDenseRankTopK = hasTopK && call.fn === "dense_rank";
-    if (
+    this.#topKRanking =
+      call?.fn === "dense_rank" ? "dense_rank" : call?.fn === "rank" ? "rank" : "row_number";
+    this.#topKEligible =
       (this.#boundedRanking || isDenseRankTopK) &&
       spec.types.length > 0 &&
       spec.sortPath !== "sort" &&
       (spec.topK ?? 0) <= TOP_K_FAST_MAX &&
-      groupedTopKSortable(spec.types, spec.partitionBy, spec.orderBy)
-    )
+      groupedTopKSortable(spec.types, spec.partitionBy, spec.orderBy);
+    if (this.#topKEligible)
       try {
         this.#groupedTopK = new GroupedTopK(
           spec.types,
           spec.partitionBy,
           spec.orderBy,
           spec.topK ?? 1,
-          call?.fn === "dense_rank" ? "dense_rank" : call?.fn === "rank" ? "rank" : "row_number",
+          this.#topKRanking,
           new Charge(grant),
           partitionRead(spec),
         );
@@ -536,9 +548,9 @@ export class WindowOperator implements Operator {
     const sortProfile = this.#sort.profile;
     if (this.#boundedRanking || this.#groupedTopK !== null || this.#topKFinished) {
       const tk = this.#groupedTopK;
-      const extraIn = tk !== null ? tk.rowsIn : this.#topKRowsIn;
-      const extraRej = tk !== null ? tk.rejected : this.#topKRejected;
-      const extraComp = tk !== null ? tk.compactions : this.#topKCompactions;
+      const extraIn = this.#topKRowsIn + (tk !== null ? tk.rowsIn : 0);
+      const extraRej = this.#topKRejected + (tk !== null ? tk.rejected : 0);
+      const extraComp = this.#topKCompactions + (tk !== null ? tk.compactions : 0);
       profile.sort =
         extraIn > 0 || extraRej > 0 || extraComp > 0
           ? {
@@ -560,7 +572,7 @@ export class WindowOperator implements Operator {
         profile.rowsIn = this.spec.checkpointable
           ? Number(this.#nextOrdinal)
           : tk !== null
-            ? tk.rowsIn
+            ? this.#topKRowsIn + tk.rowsIn
             : this.#topKRowsIn > 0
               ? this.#topKRowsIn + sortProfile.rowsIn
               : sortProfile.rowsIn;
@@ -578,14 +590,19 @@ export class WindowOperator implements Operator {
   }
 
   /**
-   * Hands off early from `GroupedTopK` to `GroupedRows` when `groups * k` is too large for
-   * per-partition lists to filter enough rows; falls back to `this.#sort` if `GroupedRows`
-   * does not fit in the grant.
+   * Hands off from `GroupedTopK` to `GroupedRows` when `groups * k` is large relative to the
+   * input and buffering fits inside the room budget; drains reverse chunks so `topK` frees
+   * memory as `grouped` fills, falling back to `this.#sort` if `GroupedRows` runs out of room.
    */
   async #switchTopKToGrouped(): Promise<void> {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
+    const { ids, gids, offsets, count } = topK.liveRowIdsByChunk();
+    this.#topKRowsIn += topK.rowsIn - count;
+    this.#topKRejected += topK.rejected;
+    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+    topK.releaseTracking();
     let grouped: GroupedRows | null = null;
     try {
       grouped = new GroupedRows(
@@ -596,17 +613,8 @@ export class WindowOperator implements Operator {
         partitionRead(this.spec),
       );
     } catch {
-      // Allocation failed; grouped stays null and falls back below.
+      // Allocation failed; grouped stays null and drains straight to `#sort` below.
     }
-    if (grouped === null) {
-      this.#groupedTopK = topK;
-      await this.#fallbackTopK();
-      return;
-    }
-    const { ids, gids, count } = topK.liveRowIds();
-    this.#topKRowsIn += topK.rowsIn - count;
-    this.#topKRejected += topK.rejected;
-    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
     const cols = this.spec.types.map((_, c) => c);
     const partCol = this.spec.partitionBy[0] ?? -1;
     const tmp = new ColumnStore(topK.store.types, this.#evaluator.pool, {
@@ -617,45 +625,49 @@ export class WindowOperator implements Operator {
     let switched = false;
     try {
       this.#evaluator.checkAborted();
-      let at = 0;
-      let fellBack = false;
-      while (at < count) {
-        tmp.reset(true);
-        const take = Math.min(BATCH_ROWS, count - at);
-        let done = 0;
-        while (done < take) {
-          const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
-          if (added === 0) {
-            await this.#evaluator.io.need(
-              tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
-            );
-            this.#evaluator.checkAborted();
-            continue;
+      let fellBack = grouped === null;
+      for (let c = topK.store.chunkCount - 1; c >= 0; c--) {
+        let at = offsets[c] ?? 0;
+        const end = offsets[c + 1] ?? 0;
+        while (at < end) {
+          tmp.reset(true);
+          const take = Math.min(BATCH_ROWS, end - at);
+          let done = 0;
+          while (done < take) {
+            const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
+            if (added === 0) {
+              await this.#evaluator.io.need(
+                tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
+              );
+              this.#evaluator.checkAborted();
+              continue;
+            }
+            done += added;
           }
-          done += added;
-        }
-        const columns: Vector[] = this.spec.types.map((_, c) => tmp.chunk(c, 0));
-        if (topK.skippedPartition && partCol >= 0) {
-          const partVec = topK.partitionColumnFor(gids, at, take);
-          if (partVec !== null) columns[partCol] = partVec;
-        }
-        const batch: Batch = { length: take, columns, selection: null };
-        if (!fellBack && grouped !== null) {
-          if (!grouped.add(batch)) {
-            fellBack = true;
-            this.#grouped = grouped;
-            grouped = null;
-            await this.#fallback();
+          const columns: Vector[] = this.spec.types.map((_, col) => tmp.chunk(col, 0));
+          if (topK.skippedPartition && partCol >= 0) {
+            const partVec = topK.partitionColumnFor(gids, at, take);
+            if (partVec !== null) columns[partCol] = partVec;
+          }
+          const batch: Batch = { length: take, columns, selection: null };
+          if (!fellBack && grouped !== null) {
+            if (!grouped.add(batch)) {
+              fellBack = true;
+              this.#grouped = grouped;
+              grouped = null;
+              await this.#fallback();
+              if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+            }
+          } else {
             if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
           }
-        } else {
-          if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+          at += take;
+          await yieldTask();
+          this.#evaluator.checkAborted();
         }
-        at += take;
-        await yieldTask();
-        this.#evaluator.checkAborted();
+        topK.store.truncate(c * topK.store.chunkRows);
       }
-      if (!fellBack) {
+      if (!fellBack && grouped !== null) {
         this.#grouped = grouped;
         grouped = null;
         switched = true;
@@ -668,17 +680,94 @@ export class WindowOperator implements Operator {
   }
 
   /**
-   * The grant refused `GroupedTopK` (or a checkpoint was requested): move its surviving
-   * candidates to `GroupTopKOperator`, then release `GroupedTopK`.
+   * Whether `GroupedRows` has accumulated enough rows per group that switching back to bounded
+   * `GroupedTopK` will immediately discard a large fraction of buffered rows and cap all future
+   * memory at `O(groups * k)`.
+   */
+  #canReturnToTopK(grouped: GroupedRows, onRefusal: boolean): boolean {
+    if (!this.#topKEligible || this.#lockedToTopK) return false;
+    const k = this.spec.topK ?? 0;
+    if (k <= 0 || k > TOP_K_FAST_MAX) return false;
+    const keptBound = grouped.groups * k;
+    return onRefusal ? keptBound * 4 <= grouped.rows * 3 : keptBound * 2 <= grouped.rows;
+  }
+
+  /**
+   * Returns from `GroupedRows` to `GroupedTopK`, draining reverse chunks and truncating
+   * `GroupedRows` after each chunk so memory passes cleanly without doubling. Locks the
+   * operator in `GroupedTopK` so it never oscillates. Returns true if `GroupedTopK` now owns
+   * the rows; false if it had to fall back to `this.#sort` (or if `GroupedTopK` could not start).
+   */
+  async #switchGroupedToTopK(): Promise<boolean> {
+    const grouped = this.#grouped;
+    if (grouped === null) return false;
+    let topK: GroupedTopK | null;
+    try {
+      topK = new GroupedTopK(
+        this.spec.types,
+        this.spec.partitionBy,
+        this.spec.orderBy,
+        this.spec.topK ?? 1,
+        this.#topKRanking,
+        new Charge(this.#context.grant),
+        partitionRead(this.spec),
+      );
+    } catch {
+      return false;
+    }
+    this.#grouped = null;
+    this.#lockedToTopK = true;
+    const store = grouped.store;
+    let fellBack = false;
+    try {
+      this.#evaluator.checkAborted();
+      for (let c = store.chunkCount - 1; c >= 0; c--) {
+        const columns = grouped.batchColumns(c);
+        const length = Math.min(store.chunkRows, store.rows - c * store.chunkRows);
+        const raw: Batch = { length, columns, selection: null };
+        if (length > 0) {
+          if (!fellBack && topK !== null) {
+            if (!topK.add(raw)) {
+              fellBack = true;
+              this.#groupedTopK = topK;
+              topK = null;
+              await this.#fallbackTopK();
+              if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+            }
+          } else {
+            if (this.#sort.push(raw) === "blocked") await this.#sort.ready();
+          }
+        }
+        store.truncate(c * store.chunkRows);
+        await yieldTask();
+        this.#evaluator.checkAborted();
+      }
+      if (!fellBack && topK !== null) {
+        this.#groupedTopK = topK;
+        topK = null;
+        return true;
+      }
+      return false;
+    } finally {
+      grouped.close();
+      if (topK !== null) topK.close();
+    }
+  }
+
+  /**
+   * The grant refused `GroupedTopK` (or a checkpoint was requested): release tracking arrays,
+   * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
+   * `topK.store` after each chunk so memory passes cleanly without forcing premature spills.
    */
   async #fallbackTopK(): Promise<void> {
     const topK = this.#groupedTopK;
     if (topK === null) return;
     this.#groupedTopK = null;
-    const { ids, gids, count } = topK.liveRowIds();
+    const { ids, gids, offsets, count } = topK.liveRowIdsByChunk();
     this.#topKRowsIn += topK.rowsIn - count;
     this.#topKRejected += topK.rejected;
     this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+    topK.releaseTracking();
     const cols = this.spec.types.map((_, c) => c);
     const partCol = this.spec.partitionBy[0] ?? -1;
     const tmp = new ColumnStore(topK.store.types, this.#evaluator.pool, {
@@ -688,32 +777,36 @@ export class WindowOperator implements Operator {
     });
     try {
       this.#evaluator.checkAborted();
-      let at = 0;
-      while (at < count) {
-        tmp.reset(true);
-        const take = Math.min(BATCH_ROWS, count - at);
-        let done = 0;
-        while (done < take) {
-          const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
-          if (added === 0) {
-            await this.#evaluator.io.need(
-              tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
-            );
-            this.#evaluator.checkAborted();
-            continue;
+      for (let c = topK.store.chunkCount - 1; c >= 0; c--) {
+        let at = offsets[c] ?? 0;
+        const end = offsets[c + 1] ?? 0;
+        while (at < end) {
+          tmp.reset(true);
+          const take = Math.min(BATCH_ROWS, end - at);
+          let done = 0;
+          while (done < take) {
+            const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
+            if (added === 0) {
+              await this.#evaluator.io.need(
+                tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
+              );
+              this.#evaluator.checkAborted();
+              continue;
+            }
+            done += added;
           }
-          done += added;
+          const columns: Vector[] = this.spec.types.map((_, col) => tmp.chunk(col, 0));
+          if (topK.skippedPartition && partCol >= 0) {
+            const partVec = topK.partitionColumnFor(gids, at, take);
+            if (partVec !== null) columns[partCol] = partVec;
+          }
+          if (this.#sort.push({ length: take, columns, selection: null }) === "blocked")
+            await this.#sort.ready();
+          at += take;
+          await yieldTask();
+          this.#evaluator.checkAborted();
         }
-        const columns: Vector[] = this.spec.types.map((_, c) => tmp.chunk(c, 0));
-        if (topK.skippedPartition && partCol >= 0) {
-          const partVec = topK.partitionColumnFor(gids, at, take);
-          if (partVec !== null) columns[partCol] = partVec;
-        }
-        if (this.#sort.push({ length: take, columns, selection: null }) === "blocked")
-          await this.#sort.ready();
-        at += take;
-        await yieldTask();
-        this.#evaluator.checkAborted();
+        topK.store.truncate(c * topK.store.chunkRows);
       }
     } finally {
       tmp.close();
@@ -822,7 +915,11 @@ export class WindowOperator implements Operator {
         if (topK.add(batch)) {
           transfer?.release();
           if (
-            topK.shouldSwitchToGroupedRows() &&
+            !this.#lockedToTopK &&
+            topK.shouldSwitchToGroupedRows(
+              this.spec.roomBytes ?? this.#grant.held,
+              this.spec.estimatedRows,
+            ) &&
             groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
           ) {
             this.#pending = this.#track(this.#switchTopKToGrouped());
@@ -837,7 +934,52 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (grouped.add(batch)) {
           transfer?.release();
+          if (grouped.rows >= this.#nextGroupedRecheck) {
+            this.#nextGroupedRecheck = grouped.rows + 32_768;
+            if (this.#canReturnToTopK(grouped, false)) {
+              this.#pending = this.#track(this.#switchGroupedToTopK().then(() => undefined));
+              return "blocked";
+            }
+          }
           return "ready";
+        }
+        if (this.#canReturnToTopK(grouped, true)) {
+          this.#pending = this.#track(
+            Promise.resolve()
+              .then(() => this.#switchGroupedToTopK())
+              .then(
+                async (returned) => {
+                  try {
+                    this.#evaluator.checkAborted();
+                  } catch (error) {
+                    transfer?.release();
+                    throw error;
+                  }
+                  if (returned && this.#groupedTopK !== null) {
+                    if (this.#groupedTopK.add(batch)) {
+                      transfer?.release();
+                      return;
+                    }
+                    await this.#fallbackTopK();
+                  } else if (this.#grouped !== null) {
+                    await this.#fallback();
+                  }
+                  try {
+                    this.#evaluator.checkAborted();
+                  } catch (error) {
+                    transfer?.release();
+                    throw error;
+                  }
+                  if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+                    return this.#sort.ready();
+                },
+                (error: unknown) => {
+                  transfer?.release();
+                  throw error;
+                },
+              ),
+          );
+          return "blocked";
         }
         // The fence is published before the fallback starts: an abort it causes waits for it.
         return this.#pushAfterFallback(() => this.#fallback(), batch, start, transfer);
