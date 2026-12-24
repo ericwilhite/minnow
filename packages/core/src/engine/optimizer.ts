@@ -1449,7 +1449,7 @@ function optimizeBlock(
   if (declaredTypesActive() && block.predicates.length > 1) {
     block.predicates = promoteConstantErrorPredicates(block.predicates);
   }
-  pushPredicatesIntoDerived(block);
+  pushPredicatesIntoDerived(block, nextCorrelationAlias.resolvedNames);
   pruneDerivedProjections(block);
   combineDerivedLimit(block);
 }
@@ -11086,7 +11086,7 @@ function truncateCalendarDate(unit: string, value: Date): Date {
 
 // --- Predicate pushdown into derived sources ----------------------------------------------------
 
-function pushPredicatesIntoDerived(block: CompiledQuery): void {
+function pushPredicatesIntoDerived(block: CompiledQuery, resolvedNames = true): void {
   // A left join's null-extended rows must still meet the outer WHERE, and a FULL OUTER JOIN
   // null-extends BOTH sides, so nothing before or at the last FULL OUTER JOIN may accept pushed
   // predicates. Only base (when there is no FULL join) and inner joins strictly after `lastFull`
@@ -11110,7 +11110,12 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
       (hasConstantErrorCandidate(predicate.left, pushMemo) ||
         hasConstantErrorCandidate(predicate.right, pushMemo));
     const isConstFalse = pushMemo !== undefined && isConstantFalsePredicate(predicate, pushMemo);
-    const target = pushdownTarget(predicate, sources, singleSource);
+    // Inside the derived block a name of the subquery that is not resolved yet would read that
+    // block's own sources: `FROM (SELECT k AS a FROM p) t WHERE EXISTS (… WHERE q.id = a)`.
+    const waits =
+      !resolvedNames &&
+      (subqueryNeedsResolvedNames(predicate.left) || subqueryNeedsResolvedNames(predicate.right));
+    const target = waits ? undefined : pushdownTarget(predicate, sources, singleSource);
     if (
       target === undefined ||
       priorConstantFalse ||
@@ -11128,9 +11133,15 @@ function pushPredicatesIntoDerived(block: CompiledQuery): void {
     }
     // The derived block was optimized before this predicate arrived; let it travel on to a
     // nested derived source when one exposes the column it names.
-    pushPredicatesIntoDerived(target.derived);
+    pushPredicatesIntoDerived(target.derived, resolvedNames);
   }
   block.predicates = remaining;
+}
+
+function subqueryNeedsResolvedNames(expression: Expression): boolean {
+  return expression.kind === "subquery" || expression.kind === "exists"
+    ? needsResolvedNames(expression.block)
+    : someChildExpression(expression, subqueryNeedsResolvedNames);
 }
 
 function expressionHasWindow(expression: Expression): boolean {

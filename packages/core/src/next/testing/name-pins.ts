@@ -39,6 +39,16 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     ["SELECT * FROM (VALUES (1),(2) LIMIT $1) x", [1]],
     ["WITH c AS (VALUES (1),(2) LIMIT $1) SELECT * FROM c", [1]],
   ],
+  "a condition on renamed columns": [
+    "SELECT t.c FROM (SELECT id AS c, a FROM p) t WHERE EXISTS (SELECT 1 FROM e WHERE e.id = c)",
+    "SELECT t.i FROM (SELECT k AS a, id AS i FROM p) t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)",
+    "SELECT t.i FROM (SELECT k AS a, id AS i FROM p) t WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.id = a)",
+    "SELECT t.i FROM (SELECT k AS a, id AS i FROM p) t WHERE t.i <= (SELECT count(*) FROM q WHERE q.id = a)",
+    "SELECT t.i FROM (SELECT k AS a, id AS i FROM p) t WHERE t.i = (SELECT q.id FROM q WHERE q.id = a)",
+    "SELECT t.i FROM (SELECT k AS a, id AS i FROM p) t WHERE t.i IN (SELECT q.id FROM q WHERE q.id = a)",
+    "SELECT t.i FROM e JOIN (SELECT k AS a, id AS i FROM p) t ON e.id = t.i WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)",
+    "WITH t AS (SELECT k AS a, id AS i FROM p) SELECT t.i FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = a)",
+  ],
   "an outer column in the select list of EXISTS": [
     "DELETE FROM q WHERE EXISTS (SELECT q.k FROM (SELECT min(id) AS m FROM e) c) RETURNING id",
     "DELETE FROM q WHERE NOT EXISTS (SELECT v.id, q.k FROM v) RETURNING id",
