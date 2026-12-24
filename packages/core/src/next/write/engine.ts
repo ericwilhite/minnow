@@ -3203,17 +3203,34 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const to = Math.min(deletes.rowIds.length, from + MEMORY_CHUNK_ROWS);
         // Tombstones go to the newest memtable (one opens when none is live): admit each
         // index's delta growth for this chunk's keys, and the memtable when it opens.
-        const live = state.view.memtables.at(-1);
-        const usable = live?.state === "live" && live.schemaVersion === def.schemaVersion;
+        // Freeze a delta-heavy live memtable before a single KeyDelta crosses 32,768 entries so
+        // bulk delete replay does not trigger a multi-MiB 262k->524k slot resize spike.
+        let live = state.view.memtables.at(-1);
+        let usable = live?.state === "live" && live.schemaVersion === def.schemaVersion;
+        if (usable && live !== undefined) {
+          let maxDelta = 0;
+          for (const delta of live.deltas.values())
+            if (delta.entryCount > maxDelta) maxDelta = delta.entryCount;
+          if (maxDelta > 0 && maxDelta + (to - from) > 32_768) {
+            live.state = "frozen";
+            live.measure();
+            await this.#replayStep(0, () => {
+              this.#setView(state, { ...state.view });
+            });
+            live = undefined;
+            usable = false;
+          }
+        }
         // `bound`: every tombstone a new key (`StepTable.bound`, admitted when it fits at once);
         // else each key counted once (#70 round 6), the charge a wait or a refusal names.
         // The chunk's deletion marks, charged as their tables grow (`MarkTable`): a memtable's own
         // and each durable group's (#70 round 11 review, P1: with no index, nothing else in the
         // charge grew with the deletes; round 12 review, P1: a memtable's marks were uncharged,
         // and many group maps past a growth point held more than 32 B a mark).
+        const activeLive = usable ? live : undefined;
         const marks = this.#markQuote(state, deletes.rowIds, from, to, lsn);
         const charge = (bound: boolean): number => {
-          let bytes = (usable ? 0 : emptyMemtableBytes(step)) + marks;
+          let bytes = (activeLive !== undefined ? 0 : emptyMemtableBytes(step)) + marks;
           if (bound) {
             // One plain pass over the chunk's keys for every index: no hash, no map (#70 round 9:
             // the per-index closure and map cost about 1% of a replay of updates).
@@ -3225,7 +3242,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               keyBytes[i] = (keyBytes[i] ?? 0) + length;
             });
             for (let i = 0; i < ids.length; i++) {
-              const delta = usable ? live.deltas.get(need(ids[i])) : undefined;
+              const delta = activeLive?.deltas.get(need(ids[i]));
               const count = entries[i] ?? 0;
               bytes += tombstoneBytes(delta, count, keyBytes[i] ?? 0, count);
             }
@@ -3234,7 +3251,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           ids.forEach((indexId, i) => {
             // Each tombstone is an entry; its key is new only when no earlier one in this chunk
             // and no entry the live delta holds has it (KeyDelta.add shares a key).
-            const delta = usable ? live.deltas.get(indexId) : undefined;
+            const delta = activeLive?.deltas.get(indexId);
             const seen = new Map<number, Uint8Array[]>();
             let entries = 0,
               keys = 0,
@@ -10346,19 +10363,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // pure catalog epoch (no table catalog change before or between them), checked in O(1)
       // per memtable via TransactionImpl.memtableCatalogEpoch instead of rescanning `tx.undo`.
       let stagedEpoch: number | null = null;
+      let targetEpoch: number | null = null;
       for (const memtable of state.view.memtables) {
-        if (memtable.staged === null) continue;
         const epoch = tx.memtableCatalogEpoch.get(memtable);
-        if (epoch === undefined || epoch < 0) {
-          stagedEpoch = -1;
-          break;
+        if (memtable.staged !== null) {
+          if (epoch === undefined || epoch < 0) {
+            stagedEpoch = -1;
+            break;
+          }
+          stagedEpoch = epoch;
+        } else if (epoch !== undefined) {
+          targetEpoch = epoch;
         }
-        stagedEpoch = epoch;
       }
       const currentEpoch = tx.tableCatalogEpoch.get(state.tableId) ?? 0;
       if (stagedEpoch !== null && (stagedEpoch < 0 || stagedEpoch !== currentEpoch)) continue;
-      const allowedEpoch = stagedEpoch ?? currentEpoch;
-      if (allowedEpoch < 0) continue;
+      const allowedEpoch = stagedEpoch ?? targetEpoch;
+      if (allowedEpoch === null || allowedEpoch < 0) continue;
       let list: Memtable[] | null = null;
       let staged = false;
       for (const memtable of state.view.memtables) {
