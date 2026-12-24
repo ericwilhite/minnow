@@ -104,6 +104,7 @@
     "next-escape-strings": [770102],
     "next-operator-sqlstate": [770107, 770108],
     "next-referential-batches": [770109],
+    "next-shared-rows": [770109, 770110],
     "next-to-char": [6, 770106],
     "interaction-simulator-next-base": [5, 6, 7, 8, 9, 10, 11, 12],
     "interaction-simulator-next-constraints": [5, 6, 7, 8, 9, 10, 11, 12],

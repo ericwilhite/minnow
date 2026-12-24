@@ -189,11 +189,10 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
     });
     vi.spyOn(SharedRows.prototype, "read").mockImplementation(function (this: SharedRows, ...args) {
       reads++;
-      const done = read.apply(this, args);
-      if (trouble !== "given back") return done;
-      return Promise.resolve(done).then(() => {
-        this.close();
-      });
+      // Someone waits for memory from now on, so the engine gives the rows back by its own rule:
+      // when the last operator that reads them leaves.
+      if (trouble === "given back") vi.spyOn(this.grant, "tryGrow").mockReturnValue(false);
+      return read.apply(this, args);
     });
     await fc.assert(
       fc.asyncProperty(

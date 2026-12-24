@@ -171,6 +171,28 @@ describe("rows that several operators read", () => {
     other.close();
   });
 
+  it("fail a reader whose rows are gone, and never end it early", async () => {
+    const rows = new SharedRows([INT, TEXT], grantOf(), rowsBudget(CAP));
+    for (let from = 0; from < 9000; from += 1500) rows.append(batchOf(from, 1500));
+    rows.complete();
+    let resume = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let enough = false;
+    const a = reader(() => gate),
+      reading = read(rows, a.sink),
+      stopping = read(rows, reader(() => gate).sink, [0], () => enough);
+    // Nothing in the engine does this.
+    rows.close();
+    // That the rows are gone is nothing to a reader that wants no more.
+    enough = true;
+    resume();
+    await expect(reading).rejects.toThrow("given back while they were read");
+    expect(a.rows.length).toBeLessThan(9000);
+    await stopping;
+  });
+
   it("go after their last reader when someone waits for memory", async () => {
     const holder = governor.tryAdmit({
       label: "holder",
