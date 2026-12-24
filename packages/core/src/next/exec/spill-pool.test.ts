@@ -16,7 +16,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
 import { ReservedGrant } from "./admission.js";
-import { Charge, KeptCharge, Pool, RowStep, type SpillIo } from "./spill-pool.js";
+import { Charge, KeptCharge, Pool, RowStep, SubCharge, type SpillIo } from "./spill-pool.js";
 
 const reach = createReach("spill pool steps", SPILL_POOL_REACH);
 afterAll(() => {
@@ -218,3 +218,66 @@ it("refuses to take back more than it lent", async () => {
   grant.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+// The rows of a spilled partition stay while the other side goes by in steps.
+it.each(seedsFor("next-spill-pool-partition", [0x5b1, 0x5b2, 0x5b3, 0x5b4]))(
+  "a partition's rows leave the steps beside them their room (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed);
+    const pick = (n: number) => Math.floor(random() * n);
+    const base = 128 * KB;
+    const governor = new Governor(8 * KB * KB);
+    const grant = await governor.admit({ label: "join", minimumBytes: base, spillable: true });
+    const others = await governor.admit({ label: "others", minimumBytes: 0, spillable: true });
+    const leave = (room: number) => {
+      others.free(others.allocated);
+      others.allocate(
+        Math.max(0, governor.capBytes - governor.reserveBytes - governor.usedBytes - room),
+      );
+    };
+    const pool = new Pool(new Charge(grant), base);
+    const keep = 48 * KB;
+    const rows = new SubCharge(pool.charge, pool, keep);
+    const held: number[] = [];
+    const take = () => {
+      const bytes = 1 + pick(24 * KB);
+      const { lastingRoom, owes } = pool;
+      const { allocated } = grant;
+      const took = rows.allocate(bytes);
+      if (took) held.push(bytes);
+      const fromPool = lastingRoom - pool.lastingRoom;
+      const fromGrant = grant.allocated - allocated;
+      expect(fromPool + fromGrant).toBe(took ? bytes : 0);
+      if (owes) expect(fromGrant, "taken where a step's loan goes back").toBe(0);
+      if (fromPool > 0) {
+        expect(pool.lastingRoom, "the room of the steps").toBeGreaterThanOrEqual(keep);
+        if (!owes) {
+          const free = pool.charge.allocate(bytes);
+          if (free) pool.charge.free(bytes);
+          expect(free, "taken from the pool though the grant has room").toBe(false);
+        }
+      }
+      reach.beginHistory();
+      if (fromGrant > 0) reach.reach("a partition's rows on the grant");
+      if (fromPool > 0) reach.reach("a partition's rows on the pool");
+      if (owes && !took) reach.reach("a partition's rows refused beside a step");
+    };
+    for (let n = 0; n < 400; n++) {
+      if (pick(3) === 0) leave(pick(90 * KB));
+      if (held.length > 0 && pick(3) === 0) rows.free(held.splice(pick(held.length), 1)[0] ?? 0);
+      take();
+      const bytes = 1 + pick(120 * KB);
+      await pool.need(bytes, grant);
+      expect(pool.allocate(bytes), "the step's own room").toBe(true);
+      take();
+      pool.free(bytes);
+      expect(pool.loaned, `a loan outlived step ${String(n)}`).toBe(false);
+    }
+    for (const bytes of held) rows.free(bytes);
+    expect(pool.used).toBe(0);
+    pool.close();
+    grant.close();
+    others.close();
+    expect(governor.usedBytes).toBe(0);
+  },
+);

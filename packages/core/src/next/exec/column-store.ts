@@ -253,7 +253,7 @@ const FITTED_MIN_ROWS = 64;
 
 export class ColumnStore {
   readonly types: readonly PhysicalType[];
-  /** Rows per chunk. Fixed once the store holds a row (see `fitWidth`). */
+  /** Rows per chunk. Fixed while the store holds a row (see `fitWidth` and `release`). */
   chunkRows = 0;
   chunkShift = 0;
   chunkMask = 0;
@@ -1408,9 +1408,13 @@ export class ColumnStore {
     if (this.#wideBytes > 0) this.#releaseAllWide();
   }
 
-  /** Gives back every buffer, wider tiers included; the store then takes rows as a new one does. */
-  release(): void {
+  /**
+   * Gives back every buffer, wider tiers included; the store then takes rows as a new one does,
+   * at most `chunkRows` (a power of two) per chunk.
+   */
+  release(chunkRows = this.chunkRows): void {
     this.truncate(0);
+    if (chunkRows < this.chunkRows) this.#setChunkRows(chunkRows);
     for (const column of this.#columns) {
       column.tier = TIER_SAFE;
       column.hasNulls = false;

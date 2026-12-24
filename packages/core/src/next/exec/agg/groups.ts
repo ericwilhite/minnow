@@ -1818,9 +1818,8 @@ class Int64Keys implements KeyColumn {
         value = data.values.values[index] ?? 0;
       } else {
         const words = int64Words(data.values.values);
-        const low = words[2 * index] ?? 0;
-        const high = words[2 * index + 1] ?? 0;
-        value = high * TWO32 + (low >>> 0);
+        // The low word as it is, the high one with the value's sign.
+        value = ((words[2 * index + 1] ?? 0) | 0) * TWO32 + (words[2 * index] ?? 0);
         if (value > MAX_SAFE || value < -MAX_SAFE) return -1;
       }
       const slotVals = this.#safeSlotVals;
@@ -1842,8 +1841,9 @@ class Int64Keys implements KeyColumn {
       high = h | 0;
     } else {
       const words = int64Words(data.values.values);
-      low = words[2 * index] ?? 0;
-      high = words[2 * index + 1] ?? 0;
+      // Signed, as the table keeps them: an unsigned word of 2^31 or more equals none of its words.
+      low = (words[2 * index] ?? 0) | 0;
+      high = (words[2 * index + 1] ?? 0) | 0;
     }
     let slot = hashWords(low, high) & this.#mask;
     for (;;) {

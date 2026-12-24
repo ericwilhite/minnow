@@ -383,6 +383,40 @@ export class Pool implements ByteCharge {
 }
 
 /**
+ * The charge of what a spilled partition keeps while its other side streams by: the rows of a
+ * sub-join or of one chunk, and their table. It takes from the grant first, so that the pool stays
+ * free for the steps beside it, and then the pool's idle room but the `keep` bytes those steps need.
+ *
+ * It never takes a step's room: while the pool holds one (`Pool.owes`), bytes from the grant would
+ * lie where the step's loan has to go back.
+ */
+export class SubCharge implements ByteCharge {
+  #fromGrant = 0;
+  constructor(
+    readonly grant: ByteCharge,
+    readonly pool: Pool,
+    readonly keep: number,
+  ) {}
+  allocate(bytes: number): boolean {
+    if (!this.pool.owes && this.grant.allocate(bytes)) {
+      this.#fromGrant += bytes;
+      return true;
+    }
+    return this.pool.lastingRoom - bytes >= this.keep && this.pool.allocate(bytes);
+  }
+  /** The grant's bytes go back first: others can use those. */
+  free(bytes: number): void {
+    const fromGrant = Math.min(bytes, this.#fromGrant);
+    if (fromGrant > 0) {
+      this.#fromGrant -= fromGrant;
+      this.grant.free(fromGrant);
+    }
+    const fromPool = bytes - fromGrant;
+    if (fromPool > 0) this.pool.free(fromPool);
+  }
+}
+
+/**
  * The room for one row of a loop that gathers rows into buffers, for when not one row fits.
  *
  * The loop empties its buffers, asks here for what the row needs from empty, and comes back for

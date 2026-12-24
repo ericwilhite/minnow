@@ -79,7 +79,7 @@ class Ledger {
 }
 
 /** Bytes of the buffers and BigInts a store really holds, counted without its own figures. */
-function heldBytes(store: ColumnStore, types: readonly PhysicalType[]): number {
+function heldBytes(store: ColumnStore, types: readonly PhysicalType[]) {
   const buffers = new Set<ArrayBufferLike>();
   let integers = 0;
   const visit = (part: unknown): void => {
@@ -100,7 +100,7 @@ function heldBytes(store: ColumnStore, types: readonly PhysicalType[]): number {
     });
   let total = integers;
   for (const buffer of buffers) total += buffer.byteLength;
-  return total;
+  return { total, integers };
 }
 
 for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
@@ -181,6 +181,46 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
           return flat({ layout: "i32", values: new Int32Array(rows) });
       }
     }
+
+    // Law (`stepBytesForTiers`, `stepBytesFromStore`): the bytes of a row's fixed parts are known
+    // from the tiers of its columns, at the highest moment of the append: a column that widens holds
+    // its old chunks beside its new ones.
+    it("knows the bytes of a row that widens columns from its tiers", () => {
+      for (let history = 0; history < 250; history++) {
+        needReach.beginHistory();
+        const types = Array.from({ length: 1 + under(6) }, () =>
+          pick([INT, BIG, BIG, DECIMAL, DECIMAL, ANYNUM, DATE, { kind: "interval" } as const]),
+        );
+        const ledger = new Ledger();
+        const store = new ColumnStore(types, ledger, { chunkRows: pick([16, 64, 2048]) });
+        const other = new ColumnStore(types, new Ledger(), { chunkRows: 64 });
+        const from = types.map((_, c) => (random() < 0.15 ? -1 : c));
+        // Rows are appended to room that is there: the step counts chunks that widen, not new ones.
+        for (let step = 0; step < 4; step++) {
+          const rows = pick([1, 5]);
+          const batch = types.map((type) => column(type, rows));
+          other.reset(true);
+          other.append(batch, null, 0, rows);
+          const tiers = Uint8Array.from(types, (_, c) => other.tier(c));
+          if (tiers.includes(TIER_WIDE)) break;
+          const before = ledger.held;
+          const old = types.map((_, c) => store.tier(c));
+          const bound = store.stepBytesFromStore(other, from);
+          expect(store.stepBytesForTiers(tiers, from)).toBe(bound);
+          ledger.peak = before;
+          store.appendFrom(other, from, [under(rows)], 0, 1);
+          expect(
+            ledger.peak - before,
+            `history ${String(history)} step ${String(step)} ${types.map((t) => t.kind).join()}`,
+          ).toBeLessThanOrEqual(bound);
+          if (old.filter((tier, c) => store.tier(c) > tier).length > 1 && step > 0)
+            needReach.reach("two columns widened within their step");
+        }
+        store.close();
+        other.close();
+        expect(ledger.held).toBe(0);
+      }
+    });
 
     it("is never more than its need, and never uncounted", () => {
       for (let history = 0; history < 250; history++) {
@@ -284,6 +324,8 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
             });
             check(label(step));
           }
+          const held = ledger.held;
+          const { integers } = heldBytes(store, types);
           if (random() < 0.15) {
             store.reset(random() < 0.5);
             for (const values of expected) values.length = 0;
@@ -292,6 +334,9 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
             store.truncate(keep);
             for (const values of expected) values.length = keep;
           }
+          const dropped = integers - heldBytes(store, types).integers;
+          expect(held - ledger.held, `given back: ${label(step)}`).toBeGreaterThanOrEqual(dropped);
+          if (dropped > 0) needReach.reach("wide values given back");
           check(label(step));
         }
         store.close();
@@ -300,7 +345,7 @@ for (const seed of seedsFor("next-column-store-need", [0x4eed, 0x4eee, 0x4eef]))
 
         function check(what: string): void {
           expect(store.retainedBytes, `counted bytes: ${what}`).toBe(ledger.held);
-          expect(heldBytes(store, types), `uncounted bytes: ${what}`).toBeLessThanOrEqual(
+          expect(heldBytes(store, types).total, `uncounted bytes: ${what}`).toBeLessThanOrEqual(
             ledger.held,
           );
           types.forEach((type, c) => {

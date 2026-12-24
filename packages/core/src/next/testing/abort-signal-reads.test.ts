@@ -84,7 +84,10 @@ it("a spilling GROUP BY under a small cap composes no signal per read and runs n
     };
     setImmediate(tick);
     const { execution, release } = core.start(
-      core.prepare("SELECT a, count(*) AS n, max(s) AS m FROM t GROUP BY a"),
+      // Four copies of the text for each group, about 34 MB: one copy of it fits under the cap.
+      core.prepare(
+        "SELECT a, count(*) AS n, max(s) AS m, max(s || 'a') AS ma, max(s || 'b') AS mb, max(s || 'c') AS mc FROM t GROUP BY a",
+      ),
     );
     let rows = 0;
     try {
