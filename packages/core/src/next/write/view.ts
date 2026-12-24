@@ -920,7 +920,7 @@ export function segmentEnd({ memtables, groups }: TableView, segment: number): n
   if (next < groups.count) return groups.firstRowId(next);
   for (let k = Math.max(0, next - groups.count); k < memtables.length; k++) {
     const memtable = need(memtables[k]);
-    if (memtable.rowCount > 0) return memtable.firstRowId;
+    if (memtable.rowCount !== 0) return memtable.firstRowId;
   }
   return Infinity;
 }
