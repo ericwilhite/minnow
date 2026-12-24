@@ -9767,7 +9767,7 @@ function structuredRefOf(expression: Extract<Expression, { kind: "column" }>): S
   };
 }
 
-function knownSourceColumns(source: TableSource): readonly string[] | undefined {
+export function knownSourceColumns(source: TableSource): readonly string[] | undefined {
   if (source.noFrom === true) return [];
   if (source.columnAliases !== undefined) return source.columnAliases;
   if (source.derived !== undefined) {

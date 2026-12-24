@@ -17496,6 +17496,22 @@ export const LATERAL_PREFIX_GUARD_REACH = [
   "single LATERAL keeps unshared plan",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: unqualified, USING/NATURAL, wildcard, ordinal, alias, derived, FULL JOIN, and fallible WHERE forms on chained LATERALs (R2, R5). */
+export const LATERAL_UNQUALIFIED_REACH = [
+  "unqualified select",
+  "unqualified where",
+  "unqualified group by",
+  "unqualified in subquery",
+  "derived table wrapper",
+  "using join",
+  "natural join",
+  "wildcard",
+  "ordinal order by",
+  "output alias",
+  "full join guard",
+  "fallible where guard",
+] as const;
+
 /** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
 export const KEYLESS_UNIQUE_REACH = [
   "nullable",

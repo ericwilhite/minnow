@@ -11,6 +11,7 @@ import {
   LATERAL_CHAIN_REACH,
   LATERAL_PREFIX_GUARD_REACH,
   LATERAL_RANGE_REACH,
+  LATERAL_UNQUALIFIED_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CteRows } from "../exec/cte-rows.js";
@@ -1019,3 +1020,142 @@ it("preserves PostgreSQL results when chained LATERALs meet USING, NATURAL, wild
       ") l ON true",
   );
 }, 60_000);
+
+it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
+  "matches PostgreSQL across generated unqualified, USING/NATURAL, wildcard, ordinal, alias, FULL JOIN, and fallible WHERE chained LATERALs (R2, R5, seed %i)",
+  async (seed) => {
+    core = await new StorageCore().open();
+    const reach = createReach<string>("lateral unqualified", LATERAL_UNQUALIFIED_REACH);
+    const execBoth = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    for (const name of ["lp_p", "lp_p2", "lp_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    await execBoth("CREATE TABLE lp_p (id INT PRIMARY KEY, a INT NOT NULL)");
+    await execBoth("CREATE TABLE lp_p2 (id INT PRIMARY KEY, a INT NOT NULL, tag INT NOT NULL)");
+    await execBoth("CREATE TABLE lp_e (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL)");
+    await execBoth("INSERT INTO lp_p VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 0), (6, 50)");
+    await execBoth("INSERT INTO lp_p2 VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3), (7, 70, 7)");
+    await execBoth(
+      "INSERT INTO lp_e VALUES (1, 1, 5), (2, 2, 15), (3, 3, 25), (4, 4, 35), (5, 5, 45)",
+    );
+
+    const baseChain =
+      "FROM lp_p p, " +
+      "LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < p.a) l, " +
+      "LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2";
+
+    const forms: ReadonlyArray<{
+      readonly state: (typeof LATERAL_UNQUALIFIED_REACH)[number];
+      readonly sql: string;
+    }> = [
+      { state: "unqualified select", sql: `SELECT id, x, y ${baseChain} ORDER BY 1` },
+      { state: "ordinal order by", sql: `SELECT id, x, y ${baseChain} ORDER BY 1 DESC, 2` },
+      {
+        state: "unqualified where",
+        sql: `SELECT id, x, y ${baseChain} WHERE x > 5 AND y IS NOT NULL ORDER BY 1`,
+      },
+      {
+        state: "unqualified group by",
+        sql: `SELECT x, count(*) AS cnt ${baseChain} GROUP BY x ORDER BY 1`,
+      },
+      {
+        state: "unqualified in subquery",
+        sql: `SELECT id, x, y ${baseChain} WHERE x IN (SELECT v FROM lp_e WHERE k <= 3) ORDER BY 1`,
+      },
+      {
+        state: "derived table wrapper",
+        sql: `SELECT sub.id, sub.x, sub.y FROM (SELECT id, x, y ${baseChain}) sub ORDER BY sub.id`,
+      },
+      {
+        state: "output alias",
+        sql: `SELECT id AS pid, coalesce(x, 0) + 1 AS x1, y ${baseChain} GROUP BY pid, x1, y ORDER BY x1, pid`,
+      },
+      {
+        state: "using join",
+        sql:
+          "SELECT id, x, y, tag FROM lp_p JOIN lp_p2 USING (id), " +
+          "LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < lp_p.a) l, " +
+          "LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2 ORDER BY 1",
+      },
+      {
+        state: "natural join",
+        sql:
+          "SELECT id, a, x, y, tag FROM lp_p NATURAL JOIN lp_p2, " +
+          "LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < lp_p.a) l, " +
+          "LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2 ORDER BY 1",
+      },
+      {
+        state: "wildcard",
+        sql: `SELECT *, x + coalesce(y, 0) AS s ${baseChain} ORDER BY 1`,
+      },
+      // R5: WHERE must NOT move past a FULL JOIN (row id=7 in lp_p2 has NULL p.id after FULL JOIN).
+      {
+        state: "full join guard",
+        sql:
+          "SELECT p.id AS pid, r.id AS rid, l2.y FROM lp_p p " +
+          "LEFT JOIN LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < p.a) l ON true " +
+          "LEFT JOIN LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2 ON true " +
+          "FULL JOIN lp_p2 r ON r.id = p.id WHERE p.id IS NULL ORDER BY r.id",
+      },
+      // R5: fallible WHERE predicate (100 / p.a > 0) must NOT move into the shared prefix ahead of
+      // an earlier false predicate ((SELECT count(*) FROM lp_e) > 999): PostgreSQL returns 0 rows,
+      // while moving 100 / p.a into the CTE raises 22012 on the p.a = 0 row.
+      {
+        state: "fallible where guard",
+        sql:
+          "SELECT p.id, l2.y FROM lp_p p " +
+          "LEFT JOIN LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < p.a) l ON true " +
+          "LEFT JOIN LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2 ON true " +
+          "WHERE (SELECT count(*) FROM lp_e) > 999 AND 100 / p.a > 0 ORDER BY p.id",
+      },
+    ];
+
+    // Verify all 12 forms + generated random combinations (filters, projections, ordering) against PGlite.
+    for (const form of forms) {
+      reach.beginHistory();
+      await matches(form.sql);
+      reach.reach(form.state);
+    }
+    // Also verify missing / ambiguous column errors preserve PostgreSQL SQLSTATE (42703 / 42702).
+    await matches(`SELECT no_such_col, x, y ${baseChain}`);
+    await matches(
+      "SELECT id, x, y FROM lp_p p JOIN lp_p2 r ON r.id = p.id, " +
+        "LATERAL (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < p.a) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2",
+    );
+
+    const generated = fc.record({
+      formIdx: fc.integer({ min: 0, max: forms.length - 1 }),
+      joinKind: fc.constantFrom("LEFT JOIN LATERAL", "CROSS JOIN LATERAL"),
+      thresh: fc.constantFrom(0, 5, 15, 25),
+      qualify: fc.boolean(),
+    });
+    await fc.assert(
+      fc.asyncProperty(generated, async ({ formIdx, joinKind, thresh, qualify }) => {
+        const pick = forms[formIdx];
+        if (pick !== undefined) await matches(pick.sql);
+        const on = joinKind.startsWith("LEFT") ? " ON true" : "";
+        const idExpr = qualify ? "p.id" : "id";
+        const xExpr = qualify ? "l.x" : "x";
+        const yExpr = qualify ? "l2.y" : "y";
+        const sql =
+          `SELECT ${idExpr}, ${xExpr}, ${yExpr} FROM lp_p p ` +
+          `${joinKind} (SELECT max(b.v) AS x FROM lp_e b WHERE b.v < p.a) l${on} ` +
+          `${joinKind} (SELECT min(c.v) AS y FROM lp_e c WHERE c.v > l.x) l2${on} ` +
+          `WHERE ${xExpr} > ${String(thresh)} ORDER BY 1`;
+        await matches(sql);
+      }),
+      { seed, numRuns: 15 },
+    );
+
+    // Confirm unqualified chained LATERALs still share the prefix via SharedCte (not degraded to exponential).
+    const lowered = core.lowerer.lower(`SELECT id, x, y ${baseChain} ORDER BY 1`, core.context());
+    if (lowered.kind !== "query") throw new Error("Expected query");
+    expect(lowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+
+    reach.assertReached();
+    for (const name of ["lp_p", "lp_p2", "lp_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  },
+  60_000,
+);
