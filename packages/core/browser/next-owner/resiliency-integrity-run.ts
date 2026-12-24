@@ -123,7 +123,13 @@ async function timedSql(run: () => Promise<{ rows?: unknown }>, maxRows = 500): 
 
 export async function open(
   name: string,
-  options: { store: StoreKind; broker: boolean; settings?: Record<string, unknown> },
+  options: {
+    store: StoreKind;
+    broker: boolean;
+    settings?: Record<string, unknown>;
+    /** The channel of `full-storage-worker.ts`, whose disk `setFull` fills; absent: a real one. */
+    disk?: string;
+  },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
   s.db = connectWorkerClient({
@@ -145,8 +151,12 @@ export async function open(
     platform: { mobile: false },
     createOwnerWorker: () => {
       s.hosted++;
-      const url = new URL("./resiliency-integrity-worker.ts", import.meta.url);
+      const url =
+        options.disk === undefined
+          ? new URL("./resiliency-integrity-worker.ts", import.meta.url)
+          : new URL("./full-storage-worker.ts", import.meta.url);
       url.searchParams.set("store", options.store);
+      if (options.disk !== undefined) url.searchParams.set("disk", options.disk);
       const worker = new Worker(url, { type: "module" });
       worker.addEventListener("message", (event: MessageEvent) => {
         const data = event.data as { t?: string; reason?: string };
@@ -221,6 +231,34 @@ export async function checkIntegrity(
     };
   }
 }
+
+/** Fills or frees the disk of the owners opened with `disk`. */
+export async function setFull(disk: string, full: boolean): Promise<void> {
+  const channel = new BroadcastChannel(disk);
+  channel.postMessage(full);
+  await new Promise((resolve) => setTimeout(resolve, 100)); // Closed at once, it may drop it.
+  channel.close();
+}
+
+/** Exports the database and imports the copy over it. */
+export function reimport(): Promise<Outcome> {
+  const { db } = current();
+  return timedSql(async () => {
+    await db.importSnapshot(await db.exportSnapshot());
+    return {};
+  });
+}
+
+/** Watches `sql`; `liveRows` is what its subscriber last saw. */
+export function watch(sql: string): void {
+  const live = current().db.liveQuery(sql);
+  live.subscribe(() => {
+    const seen = live.getSnapshot();
+    watched = seen.status === "ready" ? [...seen.rows] : seen.status;
+  });
+}
+let watched: unknown = null;
+export const liveRows = (): unknown => watched;
 
 export async function reindex(
   tableName?: string,

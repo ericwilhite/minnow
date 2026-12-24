@@ -109,10 +109,30 @@ import type { ChangeFeed } from "./changes.js";
  * additionally held by the executor until the owner acknowledges the commit (ruling R2).
  *
  * ## Failure
- * If a log flush or append, or a publish, fails (quota, `OwnershipLostError`, I/O, the space's
+ * If a log flush or append, or a publish, fails (`OwnershipLostError`, I/O, the space's
  * `SpaceFailedError`), the affected commits reject `durable` with `WritePathFailedError`, and so
  * does every later call: later transactions may already depend on the lost group in memory, so
  * the only recovery is to close and reopen. The write path never pretends a failed group happened.
+ *
+ * ## Full storage
+ * The browser refusing space (`StoreQuotaError` from the store) is not such a failure: its outcome
+ * is known. The first refusal, whatever work met it (a commit's log bytes, a flush, a merge, a log
+ * recycle, a scratch page), **freezes** the path for good:
+ * - Nothing is written, published or freed any more. What is stored is what a crash at that moment
+ *   leaves, so recovery needs nothing it does not already handle.
+ * - Reads go on: `pin`, the snapshots already pinned, `checkIntegrity` (without the audit of free
+ *   space, which needs scratch pages of its own). A strict pin stays at `durableLsn`: refused
+ *   commits are above it in memory and no reader ever sees them.
+ * - Every call that writes is refused with the `StoreQuotaError`: `begin`, open transactions, and
+ *   commits not yet durable. Those last are refused only once the log was cut back to its durable
+ *   end, so nothing refused can come back at a reopen. If that cut fails, the outcome is unknown
+ *   and the path fails as above (`WritePathFailedError`).
+ * - Relaxed commits acknowledged before the refusal stay visible and are kept in memory until they
+ *   can be stored (`probeStorage`, or a last try at close).
+ * - The path keeps only the memory that this and its readers need, and registers it with the
+ *   governor (`registerPermanent`), so nothing waits for memory it will not give back.
+ * The path cannot be thawed: rows of refused commits are mixed into its memory. `probeStorage`
+ * says when a reopen will be able to write again, and the owner reopens then.
  *
  * ## Backpressure (no dials)
  * `begin()` and statement calls wait, never fail, while debt is over its bound: log bytes not yet
@@ -196,6 +216,7 @@ import type { CommitFrameBody } from "../format/log-frame.js";
 import type { RequestLedger } from "../format/ledger.js";
 import type { HolderChain, LentHoldings, MemoryGovernor } from "../memory/governor.js";
 import type { StoreSession } from "../storage/contract.js";
+import type { StoreQuotaError } from "../storage-errors.js";
 import type { StatValue } from "../types.js";
 import type { Int64Values } from "../vector/vector.js";
 import type { CatalogView } from "./catalog.js";
@@ -261,6 +282,14 @@ export interface WritePath {
   readonly sequences: SequenceAccess;
   /** Null while healthy; the `WritePathFailedError` once failed. */
   readonly failure: Error | null;
+  /** The refusal every writer gets once storage is full (see "Full storage"); null before. */
+  readonly storageFull?: StoreQuotaError | null;
+  /** `storageFull`, while relaxed commits it acknowledged are not stored (see "Full storage"). */
+  readonly unsavedCommits?: StoreQuotaError | null;
+  /** Calls `listener` once, when storage becomes full (at once if it already is). */
+  onStorageFull?(listener: (refusal: StoreQuotaError) => void): void;
+  /** Resolves when the browser has room again and a reopen can go on writing; else rejects. */
+  probeStorage?(): Promise<void>;
 
   /** A read snapshot (synchronous, O(1)). The caller releases it. */
   pin(options?: PinOptions): Snapshot;
@@ -307,7 +336,8 @@ export interface WritePath {
    * transactions (rolled back) and pending begins with `WritePathClosedError`. Idempotent.
    * Existing read snapshots remain caller-owned: their resident rows and native row account
    * stay charged until those callers release the last pin after execution settles. Close
-   * transfers that lifetime without copying or waiting on the readers themselves.
+   * transfers that lifetime without copying or waiting on the readers themselves. Rejects, once
+   * all is released, when it loses relaxed commits: full storage or a failed log never took them.
    */
   close(): Promise<void>;
 }
@@ -351,7 +381,10 @@ export interface CommitReceipt {
   readonly wrote: boolean;
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;
-  /** Resolves when the commit is durable (at once when nothing was written). */
+  /**
+   * Resolves when the commit is durable (at once when nothing was written). Rejects when a close
+   * lost it, also when first asked after that close.
+   */
   readonly durable: Promise<void>;
 }
 
@@ -467,10 +500,18 @@ export interface CorruptIndexReport extends InvalidIndexReport {
 }
 
 export interface IntegrityReport {
-  /** True when physical/storage audit succeeded and no catalog/index defects were found. */
+  /**
+   * True when no defect was found: in the storage audit, if it ran (`storageChecked`), the catalog
+   * or the indexes.
+   */
   readonly ok: boolean;
   /** Physical and extent-space audit result (`space.audit()`). */
   readonly storageOk: boolean;
+  /**
+   * False when the storage audit did not run, because storage is full: it sorts in temporary space.
+   * `storageOk` then speaks only for the pages of rows, whose checksums are verified without it.
+   */
+  readonly storageChecked: boolean;
   /** Error message when `storageOk` is false, else null. */
   readonly storageError: string | null;
   /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */

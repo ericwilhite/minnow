@@ -1254,6 +1254,7 @@ describe("MinnowDatabaseClient checkIntegrity() and memoryStats()", () => {
       expect(integrity).toEqual({
         ok: true,
         storageOk: true,
+        storageChecked: true,
         storageError: null,
         invalidIndexes: [],
         corruptIndexes: [],

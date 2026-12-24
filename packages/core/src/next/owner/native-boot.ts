@@ -20,6 +20,7 @@ import {
 } from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
+import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -48,6 +49,7 @@ import {
   type ImportFaults,
   type Publication,
 } from "./snapshot-import-outcome.js";
+import { fullStorageTiming, notBefore } from "./full-storage-timing.js";
 import { OwnerServer, type ServerPort } from "./server.js";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
@@ -55,6 +57,7 @@ import {
   type OwnerEngineFactory,
   type OwnerHostInit,
   type OwnerHostDeps,
+  type StorageFullWatch,
 } from "./host.js";
 /** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
 export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -152,6 +155,10 @@ interface Resources {
   readonly spill: SpillService;
   healthError(): Error | null;
   onFailure(listener: (error: Error) => void): () => void;
+  /** Reports full storage, at once if it already is; one watch at a time. Returns its end. */
+  watchFullStorage(watch: StorageFullWatch): () => void;
+  /** host.ts `OwnerEngineFactory.unsavedCommits`. */
+  unsavedCommits(): StoreQuotaError | null;
   closeStorage(): Promise<void>;
   close(): Promise<void>;
 }
@@ -400,8 +407,110 @@ async function openResources(
     importing = false,
     notified = false;
   const failureListeners = new Set<(error: Error) => void>();
+  // Full storage is not a failure: the frozen write path still answers reads.
   const healthError = (): Error | null =>
-    path?.failure ?? (space?.failed ? new SpaceFailedError(space.failed) : null);
+    path?.failure ??
+    (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null);
+  const openedAt = performance.now();
+  let fullWatch: StorageFullWatch | null = null,
+    probing: Promise<void> | null = null,
+    probesStopped = false,
+    probeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Stops asking for room, once a question already asked is answered. */
+  const stopProbing = async () => {
+    probesStopped = true;
+    if (probeTimer !== null) clearTimeout(probeTimer);
+    probeTimer = null;
+    await probing;
+  };
+  /**
+   * While `frozen` is full, asks for room, each time later (`fullStorageTiming`): soon while someone
+   * tries to write or acknowledged commits are not stored, seldom while the database is only read.
+   * Once there is room, the owner is told to reopen, but never sooner after its own start than
+   * `restartMs`: a disk that is full again at once would otherwise have it reopen in a loop.
+   */
+  const probeLater = (frozen: WritePathImpl, refusals = 0, wroteBytes = 0) => {
+    const { probeMs, probeMaxMs, probeIdleMaxMs, probeBytesPerMs, probeIdleBytesPerMs } =
+      fullStorageTiming;
+    const since = performance.now();
+    const refusedWrites = frozen.refusedWrites;
+    const doubled = probeMs * 2 ** refusals;
+    const soon = Math.max(Math.min(doubled, probeMaxMs), wroteBytes / probeBytesPerMs);
+    const seldom = Math.max(Math.min(doubled, probeIdleMaxMs), wroteBytes / probeIdleBytesPerMs);
+    const current = () => !probesStopped && path === frozen && !frozen.closed;
+    const wait = () => {
+      const wanted = frozen.refusedWrites !== refusedWrites || frozen.unsavedCommits !== null;
+      const rest = since + (wanted ? soon : seldom) - performance.now();
+      probeTimer = setTimeout(
+        rest <= probeMaxMs ? ask : wait,
+        Math.max(0, Math.min(rest, probeMaxMs)),
+      );
+    };
+    const ask = () => {
+      probeTimer = null;
+      if (!current()) return;
+      const before = frozen.probedBytes;
+      probing = frozen
+        .probeStorage()
+        .then(
+          () => {
+            if (!current()) return;
+            notBefore(
+              openedAt + fullStorageTiming.restartMs,
+              (timer) => (probeTimer = timer),
+              () => {
+                probeTimer = null;
+                if (current()) fullWatch?.room();
+              },
+            );
+          },
+          () => {
+            if (current() && frozen.failure === null)
+              probeLater(frozen, refusals + 1, frozen.probedBytes - before);
+            else notifyIfFailed();
+          },
+        )
+        .finally(() => {
+          probing = null;
+        });
+    };
+    wait();
+  };
+  /**
+   * Before the write path is closed for an import: every commit it acknowledged so far is stored
+   * (null if that is so already), or this rejects and nothing changed. Relaxed commits may be in
+   * memory only, and a close drops those that storage refuses. A strict commit is acknowledged once
+   * it is stored. Once storage is full an import has no room either: it waits for the reopen.
+   */
+  const settleForImport = (current: WritePathImpl): Promise<void> | null => {
+    const refused = (error: unknown) => {
+      // Any other failure is the path's own, and an import may still replace what it cannot write.
+      if (quotaRefusal(error) === null) return;
+      throw new StoreQuotaError(
+        "The browser's storage for this site is full, so the import did not start and this " +
+          "database did not change. " +
+          (current.unsavedCommits === null
+            ? ""
+            : "It holds commits that are not stored yet, which an import would lose. ") +
+          "Free space, then import again once writes work.",
+      );
+    };
+    try {
+      current.checkWritable();
+    } catch (error) {
+      refused(error);
+      return null;
+    }
+    if (current.durability === "strict") return null;
+    return current.durable(current.appliedLsn)?.catch(refused) ?? null;
+  };
+  const watchFull = (opened: WritePathImpl) => {
+    probesStopped = false;
+    opened.onStorageFull((refusal) => {
+      fullWatch?.full(refusal);
+      probeLater(opened);
+    });
+  };
   const clearHealthTimer = () => {
     if (healthTimer !== null) {
       clearTimeout(healthTimer);
@@ -512,6 +621,7 @@ async function openResources(
     if (!(opened instanceof WritePathImpl)) throw new TypeError("Expected native WritePathImpl");
     const openedPath = opened;
     path = openedPath;
+    watchFull(openedPath);
     engine?.installWritePath(openedPath);
     return openedPath;
   };
@@ -552,6 +662,7 @@ async function openResources(
       throw new TypeError("Expected native WritePathImpl");
     const openedPath = openedWritePath;
     path = openedPath;
+    watchFull(openedPath);
     options.signal?.throwIfAborted();
     checkLease(lease);
     const persistentScratch = backend.scratch(lease);
@@ -606,6 +717,7 @@ async function openResources(
       fatal: false,
       exportMinimumBytes: 8 << 20,
       importGrants: snapshotSpoolGrants(SNAPSHOT_TRANSFER_BYTES),
+      importable: () => (path === null ? null : settleForImport(path)),
       async export(sink, signal, grant) {
         if (path === null) throw new SnapshotScopeError("Native owner is not open");
         validateSnapshotScope(path.catalog);
@@ -620,6 +732,8 @@ async function openResources(
       async import(source, signal, funding) {
         if (path === null || space === null || spill === null || snapshotScratch === null)
           throw new SnapshotScopeError("Native owner is not open");
+        // Again: commits may have been acknowledged since `importable`.
+        await settleForImport(path);
         const previousId = path.databaseId;
         let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
         const faults: ImportFaults = {};
@@ -656,6 +770,7 @@ async function openResources(
         memoryScratch?.beginImport(signal, () => keeps(check));
         try {
           try {
+            await stopProbing();
             await path.close();
             await reserveCheck(ROOT_SLOT_MAX_BYTES, []);
             rootBefore = await rootSequence(session);
@@ -776,12 +891,25 @@ async function openResources(
       originalClose = opened.close.bind(opened);
     let engineClosing: Promise<void> | null = null,
       closing: Promise<void> | null = null;
-    opened.close = () => (engineClosing ??= originalClose());
+    opened.close = () =>
+      (engineClosing ??=
+        probing === null && probeTimer === null
+          ? originalClose()
+          : stopProbing().then(originalClose));
     return {
       engine: opened,
       governor,
       spill,
       healthError,
+      watchFullStorage(watch) {
+        fullWatch = watch;
+        const refusal = path?.storageFull ?? null;
+        if (refusal !== null) watch.full(refusal);
+        return () => {
+          if (fullWatch === watch) fullWatch = null;
+        };
+      },
+      unsavedCommits: () => path?.unsavedCommits ?? null,
       onFailure(listener) {
         failureListeners.add(listener);
         const existing = healthError();
@@ -798,7 +926,7 @@ async function openResources(
     };
   } catch (error) {
     try {
-      await cleanup([() => engine?.close() ?? path?.close(), closeStorage]);
+      await cleanup([stopProbing, () => engine?.close() ?? path?.close(), closeStorage]);
     } catch (closing) {
       throw new AggregateError([error, closing], "Native open and cleanup failed", {
         cause: closing,
@@ -807,12 +935,18 @@ async function openResources(
     throw error;
   }
 }
+
 export interface Owner {
   readonly server: OwnerServer;
   readonly engine: OwnerEngine;
   readonly governor: Governor;
   readonly spill: SpillService;
   accept(port: ServerPort): void;
+  /**
+   * Calls `listener` once when this owner should be closed and opened again because of full
+   * storage: there is room again, or a commit was refused in a way only a reopen can settle.
+   */
+  onReopenDue(listener: () => void): void;
   close(): Promise<void>;
 }
 export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
@@ -826,8 +960,19 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
     await lease.release();
     throw error;
   }
+  const openedAt = performance.now();
+  let reopenDue: (() => void) | null = null;
+  let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+  const reopen = () => {
+    if (closing === null) reopenDue?.();
+  };
   const server = new OwnerServer(resources.engine, {
     onFatal: (error) => {
+      if (reopenDue !== null && quotaRefusal(error) !== null) {
+        // Until then this owner answers each request with the failure, typed (host.ts).
+        notBefore(openedAt + fullStorageTiming.restartMs, (timer) => (reopenTimer = timer), reopen);
+        return;
+      }
       console.error("Native owner fatal storage/write-path failure; closing", error);
       void close().catch((closeError: unknown) => {
         console.error("Native owner close after fatal storage failure failed", closeError);
@@ -841,11 +986,17 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
   });
+  const unwatchFull = resources.watchFullStorage({
+    full: (refusal) => server.reportStorageFull(refusal),
+    room: reopen,
+  });
   let unwatchFailure: (() => void) | null = null;
   let closing: Promise<void> | null = null;
   const close = () =>
     (closing ??= (async () => {
       unwatchFailure?.();
+      unwatchFull();
+      clearTimeout(reopenTimer);
       ownedSignal(lease.signal).removeEventListener("abort", lost);
       const drain = server.quiesce("closing");
       try {
@@ -879,6 +1030,9 @@ export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
       if (closing !== null) throw new TypeError("Native owner is closed");
       checkLease(lease);
       server.accept(port);
+    },
+    onReopenDue: (listener) => {
+      reopenDue = listener;
     },
     close,
   };
@@ -970,6 +1124,9 @@ export async function startNativeOwnerHost(
     epochOf: (fence) => fence.lease.epoch,
     healthError: (fence) => fence.resources?.healthError() ?? null,
     onFatalFailure: (fence, listener) => fence.resources?.onFailure(listener) ?? (() => undefined),
+    watchFullStorage: (fence, watch) =>
+      fence.resources?.watchFullStorage(watch) ?? (() => undefined),
+    unsavedCommits: (fence) => fence.resources?.unsavedCommits() ?? null,
   };
   // The worker speaks its own build's whole range, whatever the page sent: `protocol` alone would
   // make it a single-version owner (host.ts) that refuses an older tab it can still serve.

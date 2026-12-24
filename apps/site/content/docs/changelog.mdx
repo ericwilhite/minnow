@@ -417,6 +417,37 @@ for the semver and stored-format compatibility policy.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.
+- **Full browser storage (`@minnowdb/core`).** When the browser refuses more space, reads now keep
+  working: queries, cursors, live queries, `readOnly` transactions, `exportSnapshot()`, and
+  `checkIntegrity()`. Before, most of them failed until space was freed. The storage audit of
+  `checkIntegrity()` needs temporary space, so on a full disk it does not run, and the report has the
+  new field `storageChecked: false`. Writes fail with
+  `StoreQuotaError`, which now always means that nothing was stored. After space is freed, writes work
+  again on their own, also for a database opened with `MinnowDatabase.open()`, which stayed broken
+  until it was reopened. An existing OPFS database opens on a full disk, and after an open that failed,
+  statements report `StoreQuotaError`, not `OwnerUnreachableError`. Of the requests already sent then,
+  a plain read fails with `StoreQuotaError`, a write with `OutcomeUnknownError`, and one inside a
+  transaction with `OwnerUnreachableError`; the last two have the `StoreQuotaError` as their `cause`.
+  A page with live queries connects again by itself once there is room. `migrate()` with an unchanged
+  schema works on a full disk. A hidden mobile tab keeps relaxed commits that are not stored yet, and
+  `close()` rejects with `StoreQuotaError` if it loses some. With relaxed durability, `migrate()` now
+  resolves as other commits do, without waiting until it is stored. `importSnapshot()` is refused
+  before it starts, so it cannot lose such commits. A read or an export that does not fit in memory
+  beside the rows storage could not take fails at once with `MemoryAdmissionError`. `DELETE` still
+  cannot free space on a full disk.
+  The stored format does not change. See
+  [When storage is full](/docs/storage#when-storage-is-full).
+- **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow
+  replaced its log, could make `nextval` and generated keys give out the same values again after the
+  database was reopened. A value that was given out is now never given out again, on OPFS and on
+  IndexedDB.
+- **Live queries and passing memory refusals (`@minnowdb/core`).** When other work held the memory a
+  live query needed for its next result, the live query failed with `MemoryAdmissionError` and stayed
+  failed until the next commit to its tables. It now keeps its last result and runs again within about
+  a second. It reports the error only if this goes on for five seconds, and still recovers by itself.
+- **Query after a failed import (`@minnowdb/core`).** In a worker client without a broker, a failed
+  `importSnapshot()` left the next query without an answer for about 17 seconds, and then it failed
+  with `OwnerUnreachableError`. The client now connects to its database again at once.
 - **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
   worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
@@ -700,8 +731,6 @@ for the semver and stored-format compatibility policy.
   Temporary OPFS failures in Safari and Chrome are retried. `listDatabases()` and `deleteDatabase()`
   check that an IndexedDB database belongs to Minnow 1.0 before they list or delete it. An OPFS
   database whose log file is missing or cut short is refused, not opened as if it were complete.
-  When browser storage is full, the database no longer restarts over and over without answering:
-  requests get an answer or an error between restarts.
 - **Live queries and migrations (`@minnowdb/core`).** Live queries no longer miss some updates to
   columns outside the primary key. `db.migrate()` accepts a nullable column that was added with
   `ALTER TABLE ... ADD COLUMN ... DEFAULT`. Refusing to rename or drop a column that a view uses now

@@ -62,6 +62,7 @@ import type {
   RunOutcome,
   SyncRun,
 } from "./engine.js";
+import { quotaRefusal, type StoreQuotaError } from "../storage-errors.js";
 import { IdleTransactionTimer } from "./engine.js";
 import {
   CancelledError,
@@ -86,11 +87,13 @@ import {
   ALIVE_INTERVAL_MS,
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   DEFAULT_RESULT_WINDOW_BYTES,
+  COMMITS_LOST_CONTEXT,
   LEASE_RELEASE_FAILURE_CONTEXT,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
+  STORAGE_FULL_CONTEXT,
   helloProtocolRange,
   negotiateCapabilities,
   negotiateProtocol,
@@ -205,6 +208,8 @@ interface QueuedRequest {
    * holds its session inside the transaction instead of waiting for it (#endHolderForRollback).
    */
   readonly rollback: boolean;
+  /** The same request was already here, running or queued, when this one came. */
+  readonly repeats: boolean;
   cancelled: boolean;
   close: boolean;
   /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
@@ -531,6 +536,26 @@ export class OwnerServer {
       connection.post({ t: "diagnostic", kind, context, error: wire });
   }
 
+  /** The refusal, once this owner's storage is full. */
+  storageFull: StoreQuotaError | null = null;
+
+  /**
+   * Tells every client that storage is full and writes are refused from now on; a client that
+   * connects later is told when it is welcomed.
+   */
+  reportStorageFull(refusal: StoreQuotaError): void {
+    this.storageFull = refusal;
+    const error = toWireError(refusal);
+    for (const connection of [...this.#connections])
+      if (connection.isOpen)
+        connection.post({
+          t: "diagnostic",
+          kind: "maintenance",
+          context: STORAGE_FULL_CONTEXT,
+          error,
+        });
+  }
+
   /**
    * Reports a sticky write-path or extent-space failure once: broadcasts a `maintenance`
    * diagnostic when `context` is provided and invokes `onFatal` so the host steps down cleanly
@@ -718,6 +743,13 @@ class Connection {
       if (request.op === "snapshotImportOpen") {
         if (this.#snapshots?.active === true)
           throw new SnapshotHandleError("Close this connection's active snapshot first");
+        const asked = (
+          this.#server.options.snapshots ?? this.#server.engine.snapshots
+        )?.importable?.();
+        if (asked != null) {
+          await asked;
+          abort.signal.throwIfAborted();
+        }
         reserved = true;
         await this.#server.reserveReplacement(this, request.seq, abort.signal);
       }
@@ -982,6 +1014,13 @@ class Connection {
       },
       lockHolder: server.options.lockHolder ?? null,
     });
+    if (server.storageFull !== null)
+      this.post({
+        t: "diagnostic",
+        kind: "maintenance",
+        context: STORAGE_FULL_CONTEXT,
+        error: toWireError(server.storageFull),
+      });
   }
 
   // ---- sessions ----
@@ -1251,6 +1290,9 @@ class Connection {
       session: slot.id,
       ending,
       rollback,
+      repeats:
+        this.#queued.has(request.seq) ||
+        this.#server.inFlight.has(`${this.clientId}:${String(request.seq)}`),
       cancelled: false,
       close: false,
       refused: false,
@@ -1274,8 +1316,11 @@ class Connection {
       if (queued.cancelled) {
         this.#voidedSeqs.delete(request.seq);
         unblock();
-        if (request.retry || this.#peek(request).kind !== "none") {
-          if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
+        // So is one whose first copy has run meanwhile, even if that left no record.
+        const unrecorded = this.#peek(request).kind === "none";
+        if (request.retry || queued.repeats || !unrecorded) {
+          if (!this.#refuseReplaced(request))
+            void this.#refuseForReplacement(request, slot, queued.repeats && unrecorded);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
@@ -2992,6 +3037,11 @@ class Connection {
     return this.#drainWait;
   }
 
+  /** Welcomed, and not ended. */
+  get isOpen(): boolean {
+    return this.#state === "open";
+  }
+
   get isDrained(): boolean {
     return (
       this.#state === "closed" &&
@@ -3010,7 +3060,18 @@ class Connection {
 
   /** The port was retained through release: report uncertainty before asking the client to leave. */
   finishStepDown(reason: StepDown["reason"], error?: unknown): void {
-    if (error !== undefined) {
+    const lost = quotaRefusal(error);
+    if (lost !== null)
+      this.#port.postMessage(
+        {
+          t: "diagnostic",
+          kind: "maintenance",
+          context: COMMITS_LOST_CONTEXT,
+          error: toWireError(lost),
+        } satisfies OwnerMessage,
+        [],
+      );
+    else if (error !== undefined) {
       this.#port.postMessage(
         {
           t: "diagnostic",

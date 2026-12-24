@@ -13055,6 +13055,8 @@ export const LIVE_LIFECYCLE_REACH = [
   "new dependency invalidation",
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
+  "refusal passed unheard",
+  "refusal told once",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
@@ -17991,6 +17993,67 @@ export const KEYLESS_UNIQUE_REACH = [
   "set from NULL",
   "NULL rows deleted",
   "flushed and compacted",
+] as const;
+
+/** A flush that meets the full disk beside a large commit (`full-storage-race-generated`). */
+export const FULL_STORAGE_RACE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "a flush refused between a commit's log parts",
+  "a flush refused between a commit's last log part and its answer",
+  "a flush refused after a commit's answer",
+  "large commit refused",
+  "large commit stored",
+  "closed before a commit's answer",
+  "power loss",
+  "room again without reopen",
+] as const;
+
+/** A full disk under random writes, reads, maintenance and reopens (`full-storage-generated`). */
+export const FULL_STORAGE_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "in-page database",
+  "worker client",
+  "full during the log write",
+  "full during a flush",
+  "full during a merge",
+  "full during open",
+  "reads while full",
+  "a cursor while full",
+  "a read transaction while full",
+  "live rows while full",
+  "export while full",
+  "integrity check while full",
+  "schema read while full",
+  "write refused",
+  "schema change refused",
+  "delete refused",
+  "compact refused",
+  "closed while full",
+  "reopened while full",
+  "power loss while full",
+  "power loss during a write",
+  "recovered without reopen",
+  "failed open recovered",
+] as const;
+
+/** Requests of two tabs at once while the disk fills and frees (`full-storage-load-generated`). */
+export const FULL_STORAGE_LOAD_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "read while full",
+  "export while full",
+  "integrity while full",
+  "write refused",
+  "export refused as retryable",
+  "freed while requests ran",
 ] as const;
 
 /** next/testing/json-suspend-pglite.test.ts: forced-yield row-expression suspension parity. */

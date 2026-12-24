@@ -1111,8 +1111,8 @@ checks future roots leave native epoch/log/root/metadata images unchanged with z
 - At scale: an opt-in Chromium run (`MINNOW_NEXT_STORAGE_HEAVY=1`, `MINNOW_NEXT_STORAGE_GIB`,
   default 4) fills OPFS with gigabytes of extents, reopens (the walk, samples, an exact audit),
   reclaims half and refills it in place, then lowers the origin's quota over CDP: a writer fails
-  with `StoreQuotaError` while the space stays up (the same space then reads retained blobs and
-  audits exactly under the lowered quota, and writes and publishes again once there is room), an
+  with `StoreQuotaError` and the space takes no more writes (it still reads retained blobs under the
+  lowered quota; opened again once there is room, it audits exactly, writes and publishes), an
   oversized publish fails and fails the space, and a new owner recovers exactly the last
   successful root (its round and every blob's coordinates and checksum; finding no root is
   refused) and keeps writing. Chromium refuses even the first megabyte of growth under 32 MiB of

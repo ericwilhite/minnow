@@ -8,6 +8,7 @@ import type { ColumnDef, IndexDef, TableDef, TableInput } from "../access/catalo
 import type { TableRules } from "../access/modify.js";
 import type { Snapshot, TableSnapshot } from "../access/snapshot.js";
 import type {
+  CommitReceipt,
   Durability,
   ExtentDeltaSink,
   WritePath,
@@ -599,8 +600,16 @@ export async function autocommit(
     throw error;
   }
   const receipt = await tx.commit(null);
-  await receipt.durable;
+  await stored(path, receipt);
   return receipt.lsn;
+}
+
+/**
+ * Waits until the commit is stored, in both modes. On a full disk this rejects: the receipt of a
+ * relaxed commit waits for room instead, so a scenario that has the only path would never go on.
+ */
+export async function stored(path: WritePath, receipt: CommitReceipt): Promise<void> {
+  await (path.durability === "strict" ? receipt.durable : path.durable(receipt.lsn));
 }
 
 /** Independent test-only inventory of descriptors charged to the write path's metadata owner.

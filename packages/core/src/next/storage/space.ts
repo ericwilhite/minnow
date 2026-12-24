@@ -54,6 +54,7 @@ import { MAX_SLAB } from "./slabs.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { RootMemory, type RootFrame } from "./root-memory.js";
 import { decodeRootSlot } from "./root-slot.js";
+import { quotaRefusal, StoreQuotaError } from "../storage-errors.js";
 import { logHeaderRootSequence } from "./durable-header.js";
 import { MetadataMutex } from "./metadata-mutex.js";
 import {
@@ -73,6 +74,7 @@ import type {
 } from "./retirement-contract.js";
 import { captureAudit, clearCapture, flattenCapture, type AuditCapture } from "./audit-capture.js";
 import { MetadataJournal, MetadataWorkspace, type ChainPosition } from "./metadata-journal.js";
+import { MetadataOverflow } from "./metadata-overflow.js";
 import {
   saveNativeList,
   saveExtentInput,
@@ -231,7 +233,8 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     nextSequence = 1;
   let workspace: MetadataWorkspace | null = null,
     map: BoundedFreeSpaceMap | null = null,
-    opened: Space | null = null;
+    opened: Space | null = null,
+    overflow: MetadataOverflow | null = null;
   let initialCurrent: ListLease | null = null,
     initialPrevious: ListLease | null = null;
   try {
@@ -310,9 +313,10 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     workspace = MetadataWorkspace.create(options.budget);
     // No cursor frames are live during the paged physical audit; its native index page uses W.
     if (options.verifyAtOpen === true) await session.audit?.(options.signal);
-    const backing = session.metadata?.();
-    if (backing === undefined || backing === null)
+    const pages = session.metadata?.();
+    if (pages === undefined || pages === null)
       throw new TypeError("Extent space needs fenced private metadata backing");
+    const backing = (overflow = new MetadataOverflow(pages, options.registerCache));
     const reader = {
       dataLength,
       read: (refs: readonly BlobRef[], read: ReadOptions) => cache.read(refs, read),
@@ -504,6 +508,7 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
       dataLength,
       workspace,
       journal,
+      backing,
       current,
       previous,
       roots,
@@ -541,10 +546,14 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     }
     map?.close();
     workspace?.close();
+    overflow?.close();
     cache.close();
     throw error;
   }
 };
+
+/** What a failed space refuses writers with: full storage by its own name, else the failure. */
+const failedAs = (failed: Error): Error => quotaRefusal(failed) ?? new SpaceFailedError(failed);
 
 class Space implements ExtentSpace {
   readonly #session: StoreSession;
@@ -600,6 +609,7 @@ class Space implements ExtentSpace {
     dataLength: number,
     readonly workspace: MetadataWorkspace,
     readonly journal: MetadataJournal,
+    readonly overflow: MetadataOverflow,
     currentSnapshot: number,
     previousSnapshot: number,
     readonly roots: RootMemory,
@@ -919,7 +929,7 @@ class Space implements ExtentSpace {
   /** Throws unless writes and publishes are allowed. */
   usable(): void {
     if (this.#closed) throw new StoreClosedError();
-    if (this.#failed !== null) throw new SpaceFailedError(this.#failed);
+    if (this.#failed !== null) throw failedAs(this.#failed);
   }
 
   accepting(): void {
@@ -949,14 +959,14 @@ class Space implements ExtentSpace {
       throw new TypeError("Ownership transition outside its barrier");
   }
 
-  /** A session call that writes: ownership loss fails the space. */
+  /** A session call that writes: ownership loss fails the space, and so does refused space. */
   /** `transfer`: the space hands `bytes` (a whole buffer it will never touch again) over. */
   async sessionWrite(offset: number, bytes: Uint8Array, transfer = false): Promise<void> {
     try {
       await this.#session.writeData(offset, bytes, transfer ? { transfer } : undefined);
       this.#fileLength = Math.max(this.#fileLength, offset + bytes.length);
     } catch (error) {
-      if (error instanceof OwnershipLostError) this.fail(error);
+      if (error instanceof OwnershipLostError || quotaRefusal(error) !== null) this.fail(error);
       throw error;
     }
   }
@@ -965,8 +975,17 @@ class Space implements ExtentSpace {
     await this.#session.readDataInto(offset, target);
   }
 
+  onRefused: ((refusal: StoreQuotaError) => void) | null = null;
+
   fail(error: unknown): void {
-    this.#failed ??= error instanceof Error ? error : new Error(String(error));
+    if (this.#failed !== null) return;
+    this.#failed = error instanceof Error ? error : new Error(String(error));
+    const refusal = quotaRefusal(error);
+    if (refusal !== null) this.onRefused?.(refusal);
+  }
+
+  refuse(refusal: StoreQuotaError): void {
+    this.fail(refusal);
   }
 
   relocated(): void {
@@ -1446,8 +1465,7 @@ class Space implements ExtentSpace {
           throw new TypeError("Foreign native ownership source");
         // A failed abort keeps only an exact scalar ownership count. Its old sealed
         // records may already be released; do not audit them as live extents.
-        if (writer.state === "aborted" && this.#failed !== null)
-          throw new SpaceFailedError(this.#failed);
+        if (writer.state === "aborted" && this.#failed !== null) throw failedAs(this.#failed);
         await enqueue((await writer.inventory.captureInside(io, 0, work)).handle);
       }
       if (builders !== null)
@@ -1690,7 +1708,12 @@ class Space implements ExtentSpace {
       attempted = true;
       root.prepare(this.#session, this.nextSlot, this.nextSequence);
       change.durableWrite?.attempting();
-      await this.#session.publish(root.bytes);
+      try {
+        await this.#session.publish(root.bytes);
+      } catch (error) {
+        if (error instanceof StoreQuotaError) change.durableWrite?.refused?.();
+        throw error;
+      }
       change.durableWrite?.durable();
       this.#tickets.commit();
       const oldPrevious = this.#previousSnapshot;
@@ -1714,7 +1737,7 @@ class Space implements ExtentSpace {
       await disposeSnapshot(this.journal, oldPrevious);
       await releaseWorklist(this.journal, unused, async (ranges) => {
         await this.freeGuarded(ranges, guard);
-        if (this.#failed !== null) throw new SpaceFailedError(this.#failed);
+        if (this.#failed !== null) throw failedAs(this.#failed);
       });
       this.#scheduleReclaim();
       return generation;
@@ -1757,7 +1780,7 @@ class Space implements ExtentSpace {
                 this.#ledger.oldestPinned,
                 async (ranges) => {
                   await this.freeGuarded(ranges, guard, true);
-                  if (this.#failed !== null) throw new SpaceFailedError(this.#failed);
+                  if (this.#failed !== null) throw failedAs(this.#failed);
                 },
                 undefined,
                 { slab },
@@ -2174,6 +2197,7 @@ class Space implements ExtentSpace {
     this.#cache.close();
     this.#map.close();
     this.workspace.close();
+    this.overflow.close();
   }
 }
 
@@ -2432,9 +2456,10 @@ class Builder implements ExtentBuilder {
   }
 
   #usable(): void {
+    // First: a seal that failed says why, not that the builder is sealed.
+    if (this.failure !== null) throw this.failure;
     if (this.#state !== "open") throw new TypeError("The builder is sealed");
     this.writer.usable();
-    if (this.failure !== null) throw this.failure;
   }
 
   /** Returns the own staging buffer to the writer's budget. */

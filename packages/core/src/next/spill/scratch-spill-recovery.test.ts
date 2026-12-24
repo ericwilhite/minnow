@@ -136,6 +136,48 @@ describe("ScratchSpillService quota recovery", () => {
     expect(service.bytesInUse).toBe(0);
   });
 
+  it("closes a file whose space cannot be reset on a full disk, and resets it at a later close", async () => {
+    const dataFile = freshFile();
+    const backing = new FileScratch(dataFile, () => undefined, freshFile());
+    let full = false;
+    const refuse = () => {
+      if (full) throw new StoreQuotaError("Simulated full disk");
+    };
+    const space: ScratchSpace = {
+      metadata: () => backing.metadata(),
+      async write(offset, bytes) {
+        refuse();
+        await backing.write(offset, bytes);
+      },
+      async readInto(offset, target) {
+        refuse(); // IndexedDB stores what is queued before it reads.
+        await backing.readInto(offset, target);
+      },
+      async release(ranges) {
+        refuse();
+        await backing.release(ranges);
+      },
+      async truncate(size) {
+        refuse();
+        await backing.truncate(size);
+      },
+    };
+    const service = new ScratchSpillService(space, { budget: budget(Infinity) });
+    const file = await service.create(1, budget(0));
+    const ref = await file.append(page(8192, 1));
+    full = true;
+    await expect(file.read(ref), "a read names the full disk too").rejects.toThrow(SpillQuotaError);
+    // The statement may have ended well: its answer is not lost to the cleanup.
+    await file.close();
+    full = false;
+    const next = await service.create(2, budget(0));
+    const other = await next.append(page(8192, 2));
+    expectBytes(await next.read(other), page(8192, 2));
+    await next.close();
+    expect(service.bytesInUse).toBe(0);
+    expect(dataFile.getSize(), "the space of the first file came back too").toBe(0);
+  });
+
   it("repairs chain tail when StoreQuotaError hits during a metadata page split (>254 runs)", async () => {
     const dataFile = freshFile();
     const metaFile = freshFile();

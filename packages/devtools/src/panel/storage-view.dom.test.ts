@@ -220,6 +220,36 @@ describe("Storage & Diagnostics view", () => {
     view.destroy();
   });
 
+  it.each([
+    { storageChecked: false, pill: "PASS · Storage not audited", row: "not run: storage is full" },
+    { storageChecked: true, pill: "PASS · Healthy", row: "storage auditok" },
+    // A database of an earlier build does not say.
+    { storageChecked: undefined, pill: "PASS · Healthy", row: "storage auditok" },
+  ])("shows whether the storage audit ran: $storageChecked", async (row) => {
+    const { storageChecked } = row;
+    const report: DevtoolsIntegrityReport = {
+      ok: true,
+      storageOk: true,
+      ...(storageChecked === undefined ? {} : { storageChecked }),
+      storageError: null,
+      checkedTables: 1,
+      checkedIndexes: 0,
+      invalidIndexes: [],
+      corruptIndexes: [],
+      issues: [],
+    };
+    const view = createStorageView(
+      makeTarget({ checkIntegrityNative: () => Promise.resolve(report) }),
+    );
+    document.body.append(view.node);
+    buttonByText(view.node, "Check Integrity").click();
+    await vi.waitFor(() => {
+      expect(view.node.textContent).toContain(row.pill);
+    });
+    expect(view.node.textContent).toContain(row.row);
+    view.destroy();
+  });
+
   it("gates reindex by write permission and requires confirmation before rebuilding", async () => {
     const reindexResult: DevtoolsReindexReport = {
       rebuilt: [{ table: "orders", index: "idx_orders_note", tableId: 1, indexId: 9 }],

@@ -192,6 +192,8 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
       // calling out, so even reentrant close cannot miss a late returned native handle.
       while (lifetimes.size) await Promise.allSettled([...lifetimes]);
       if (failure) throw failure.reason;
+      const lost = await connector.released;
+      if (lost !== null) throw lost;
     },
   };
   const client = new MinnowDatabaseClient(protocol, lifecycle);

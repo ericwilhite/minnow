@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { StoreQuotaError } from "../storage-errors.js";
+import { classifyError } from "./classify-error.js";
 import { ProtocolClient } from "./client.js";
 import { OutcomeUnknownError, OwnerUnreachableError, OwnerUnresponsiveError } from "./errors.js";
 import { LOCAL_BURST_MS, createLocalChannel, postOwnedMessage } from "./local-port.js";
@@ -318,6 +320,65 @@ it("an in-process owner that stopped is reported with its stop reason, never as 
       expect((error as OwnerUnreachableError).detail).toBe(detail);
       expect((error as Error).message).not.toMatch(/did not respond within/u);
     }
+  } finally {
+    client.close();
+    port1.close();
+    port2.close();
+  }
+});
+
+it("names full storage as the reason when that is why no owner could start", async () => {
+  const { port1, port2 } = createLocalChannel();
+  port2.onmessage = (event) => {
+    const message = event.data as { t?: string };
+    if (message.t !== "hello") return;
+    port2.postMessage({
+      t: "welcome",
+      databaseId: 1n,
+      protocol: PROTOCOL_VERSION,
+      build: "x",
+      ownerId: "o",
+      epoch: 1,
+      durability: "strict",
+      limits: {
+        maxOutstanding: 64,
+        retryWindowMs: 60_000,
+        frameBytes: 65_536,
+        aliveIntervalMs: 1_000,
+      },
+      lockHolder: null,
+    });
+  };
+  const failure = (work: Promise<unknown>) =>
+    work.then(
+      () => null,
+      (error: unknown) => error,
+    );
+  const client = new ProtocolClient();
+  try {
+    await client.connect(port1);
+    const write = failure(client.query("INSERT INTO t VALUES (1)", [], { mutation: true }));
+    const read = failure(client.query("SELECT 1"));
+    await settle();
+    client.giveUp("the owner could not open again", new StoreQuotaError("no room"));
+    // The sent write may have committed: that comes first, with the reason as its cause.
+    const writeError = await write;
+    expect(writeError).toBeInstanceOf(OutcomeUnknownError);
+    expect((writeError as Error).cause).toBeInstanceOf(StoreQuotaError);
+    // Sent beside that write, so its own effect is not proven either: the reason is its cause.
+    const readError = await read;
+    expect(readError).toBeInstanceOf(OwnerUnreachableError);
+    expect(readError).toMatchObject({
+      effect: "unknown",
+      cause: expect.any(StoreQuotaError) as unknown,
+    });
+    const later = await failure(client.query("SELECT 2"));
+    expect(later).toBeInstanceOf(StoreQuotaError);
+    expect(classifyError(later)).toMatchObject({
+      kind: "quota",
+      retryable: false,
+      mayHavePublished: false,
+    });
   } finally {
     client.close();
     port1.close();
