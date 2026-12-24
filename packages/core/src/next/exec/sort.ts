@@ -359,25 +359,11 @@ export class ByteSet {
   }
 }
 
-/**
- * Exact decoded BigInt memory of a wide-tier decimal coefficient (matches `spill-pages.ts`
- * `bigintToBytes` + `wideBytes`: two's-complement byte length rounded to 8-byte digits + 16 B).
- */
-function wideDecimalDecodedBytes(value: bigint): number {
-  const mag = value < 0n ? ~value : value;
-  if (mag <= 0x7fff_ffff_ffff_ffffn) return 24;
-  const hexLen = mag.toString(16).length;
-  const top = mag >> BigInt((hexLen - 1) * 4);
-  const bits = (hexLen - 1) * 4 + (top >= 8n ? 4 : top >= 4n ? 3 : top >= 2n ? 2 : 1) + 1;
-  return 16 + 8 * Math.max(1, Math.ceil(bits / 64));
-}
-
-/** Total decoded wide-decimal bytes and widest single-row payload across a spill page. */
+/** Widest single-row dynamic payload and decimal tier presence across a spilled page. */
 function measureSpilledPage(
   columns: readonly FlatVector[],
   rows: number,
-): { wideBytes: number; maxRowPayload: number; hasWide: boolean; hasInt128: boolean } {
-  let wideBytes = 0;
+): { maxRowPayload: number; hasWide: boolean; hasInt128: boolean } {
   let hasWide = false;
   let hasInt128 = false;
   const wideCols: Array<{ validity: Uint32Array | null; values: readonly bigint[] }> = [];
@@ -396,15 +382,13 @@ function measureSpilledPage(
   }
   let maxRowPayload = 0;
   if (wideCols.length === 0 && varlenCols.length === 0) {
-    return { wideBytes: 0, maxRowPayload: 0, hasWide, hasInt128 };
+    return { maxRowPayload: 0, hasWide, hasInt128 };
   }
   for (let r = 0; r < rows; r++) {
     let rowBytes = 0;
     for (const wc of wideCols) {
       if (!validAt(wc.validity, r)) continue;
-      const b = wideDecimalDecodedBytes(wc.values[r] ?? 0n);
-      wideBytes += b;
-      rowBytes += b;
+      rowBytes += bigintBytes(wc.values[r] ?? 0n);
     }
     for (const vc of varlenCols) {
       if (!validAt(vc.validity, r)) continue;
@@ -412,7 +396,7 @@ function measureSpilledPage(
     }
     if (rowBytes > maxRowPayload) maxRowPayload = rowBytes;
   }
-  return { wideBytes, maxRowPayload, hasWide, hasInt128 };
+  return { maxRowPayload, hasWide, hasInt128 };
 }
 
 /** Worst-case fixed chunk bytes (including decimal 128-bit/wide tier upgrade) for sizing sort chunks. */
@@ -754,8 +738,8 @@ class Sorter {
       if (staging.rows === 1 && PageWriter.encodedBytes(columns, 1) > 64 * 1024)
         this.#observeWide(columns, 0);
     };
-    this.io.onPage = (run, columns, rows) => {
-      this.#observeSpilledPage(run, columns, rows);
+    this.io.onPage = (run, columns, rows, _header, encodedBytes, wideDecodeBytes) => {
+      this.#observeSpilledPage(run, columns, rows, encodedBytes, wideDecodeBytes);
     };
     this.direct =
       this.mode === "keys" && spec.partition === 0 && directWidth(spec.types, spec.keys) !== null;
@@ -1962,23 +1946,40 @@ class Sorter {
       const ioBytes =
         5 * staging.fixedBytes(options.chunkRows) + 4 * options.targetBytes + 64 * 1024;
       staging.close();
-      const bytes =
-        rowNeed +
-        (this.#shrunkChunk ? Math.max(64, this.store.chunkRows) : 2048) * SCRATCH_PER_ROW +
-        64 * 1024 +
-        Math.max(0, ioBytes - this.pool.room);
-      const loan = await this.context.grant.borrow(bytes, this.context.signal);
-      try {
-        this.checkAborted();
-      } catch (error) {
-        loan.repay();
-        throw error;
+      let loan: { repay(): void } | null = null;
+      const reserve = this.context.grant.lendable;
+      for (;;) {
+        const need = this.store.appendNeed(columns, row);
+        const scratchRows = this.#shrunkChunk ? Math.max(64, this.store.chunkRows) : 2048;
+        const bytes =
+          need + scratchRows * SCRATCH_PER_ROW + 64 * 1024 + Math.max(0, ioBytes - this.pool.room);
+        if (bytes > reserve) {
+          if (this.store.rows === 0 && this.store.chunkRows > 16) {
+            const smaller = Math.max(16, this.store.chunkRows >>> 1);
+            this.store.close();
+            this.store = this.#newStore(smaller);
+            this.#shrunkChunk = true;
+            continue;
+          }
+          // Even a 16-row step exceeds the governor reserve: spill this single row directly.
+          break;
+        }
+        loan = await this.context.grant.borrow(bytes, this.context.signal);
+        break;
       }
-      this.#rowStep = { loan, release: this.pool.pinStep() };
-      this.profile.loans++;
-      await this.io.need(ioBytes);
-      this.checkAborted();
-      return false;
+      if (loan !== null) {
+        try {
+          this.checkAborted();
+        } catch (error) {
+          loan.repay();
+          throw error;
+        }
+        this.#rowStep = { loan, release: this.pool.pinStep() };
+        this.profile.loans++;
+        await this.io.need(ioBytes);
+        this.checkAborted();
+        return false;
+      }
     }
     const run = new SpilledRun();
     if (payload > 64 * 1024) {
@@ -2062,9 +2063,6 @@ class Sorter {
         partition: 0,
         sequence: run.pages.length,
       };
-      const encoded = PageWriter.encodedBytes(views, 1);
-      if (encoded > 64 * 1024) this.#observeWide(columns, row);
-      this.#observeSpilledPage(run, views, 1, encoded);
       let page = this.pages.encode(header, views, 1);
       if (page === null) {
         await this.io.need(this.pages.growthFor(views, 1));
@@ -2072,6 +2070,8 @@ class Sorter {
         page = this.pages.encode(header, views, 1);
         if (page === null) throw new RangeError("A single sort row could not be encoded");
       }
+      if (page.length > 64 * 1024) this.#observeWide(columns, row);
+      this.#observeSpilledPage(run, views, 1, page.length, this.pages.lastWideBytes);
       await this.files.append(run, page, 1);
     } finally {
       views.length = 0;
@@ -2490,10 +2490,10 @@ class Sorter {
     run: SpilledRun,
     columns: readonly FlatVector[],
     rows: number,
-    precomputedEncoded?: number,
+    encoded: number,
+    wideBytes: number,
   ): void {
-    const encoded = precomputedEncoded ?? PageWriter.encodedBytes(columns, rows);
-    const { wideBytes, maxRowPayload, hasWide, hasInt128 } = measureSpilledPage(columns, rows);
+    const { maxRowPayload, hasWide, hasInt128 } = measureSpilledPage(columns, rows);
     if (hasWide) this.#seenWideDecimal = true;
     if (hasInt128) this.#seenDecimal128 = true;
     const prevEnc = this.#runMaxEncoded.get(run) ?? 0;
@@ -2510,8 +2510,8 @@ class Sorter {
   /**
    * Spill page staging: 64 KiB pages for each column, or 8 KiB (128 rows) when a key is a
    * document, an array or collated text. Multi-column varlen schemas divide the 64 KiB target
-   * across varlen columns, and multi-column wide-decimal schemas cap `chunkRows` so each page's
-   * encoded + decoded BigInt footprint stays bounded for wide merge fan-in.
+   * across varlen columns, and multi-column wide-decimal or wide-schema tables cap `chunkRows`
+   * so each page's encoded + decoded footprint stays bounded for wide merge fan-in.
    */
   #stagingOptions(): { chunkRows: number; targetBytes: number; varlenBytes: number } {
     if (this.#widePageKeys) return { chunkRows: 128, targetBytes: 8 * 1024, varlenBytes: 4096 };
@@ -2523,11 +2523,21 @@ class Sorter {
     }
     const targetBytes =
       varlenCols <= 2 ? 64 * 1024 : Math.max(4096, Math.floor((64 * 1024) / varlenCols));
+    const varlenBytes =
+      varlenCols <= 2
+        ? Math.min(4096, targetBytes)
+        : Math.max(512, Math.min(4096, Math.floor((32 * 1024) / varlenCols)));
     let chunkRows = 512;
     if (this.#seenWideDecimal && decimalCols >= 2) {
       chunkRows = Math.max(64, 512 >>> Math.ceil(Math.log2(decimalCols)));
     }
-    return { chunkRows, targetBytes, varlenBytes: Math.min(4096, targetBytes) };
+    while (
+      chunkRows > 16 &&
+      worstStoreChunkBytes(this.spillTypes, chunkRows, varlenBytes, false) > 96 * 1024
+    ) {
+      chunkRows >>>= 1;
+    }
+    return { chunkRows, targetBytes, varlenBytes };
   }
 
   /** Writes what is in memory as a run, then merges smallest runs first in balanced passes. */
@@ -2863,9 +2873,7 @@ class Sorter {
       this.#releaseCursor(cursor);
       cursor.page++;
       if (cursor.page >= cursor.run.pages.length) return false;
-      const wide = this.#runMaxWide.get(cursor.run) ?? 0;
-      const decodeRoom = wide > 0 ? wide + (this.#runMaxEncoded.get(cursor.run) ?? 0) : 0;
-      const held = await this.io.readPage(cursor.run, cursor.page, decodeRoom);
+      const held = await this.io.readPage(cursor.run, cursor.page);
       cursor.held = held;
       const decoded = await this.io.decode(held, types);
       cursor.columns = decoded.columns;
