@@ -1138,7 +1138,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       still: () => !this.#closed && operations.inFlight === 0,
       moved: () => operations.moved + taskClock.resumed,
       keeps: () => this.#keptWhileWaiting(),
-      taken: () => this.#holder !== null || this.#claimed || this.#maintenanceHolds,
+      taken: () => this.#slotBusy,
+      idleTransaction: () => this.#holder?.writing === false,
     });
     this.#commitBuffers = commitBuffers;
     this.#columns = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);
@@ -4800,20 +4801,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#credits.reclaimNativeStep();
       if (state !== this.#state || this.#grant.allocated < rows) continue;
 
-      const observedState = this.#state,
-        borrower = await this.#nativeBorrowed(signal);
-      // Inspection pins can notify metadata pressure themselves. Capture the wake
-      // generation AFTER retiring that pin, and recheck the observed borrower
-      // synchronously so a release during the scan cannot lose its only wakeup.
-      if (observedState !== this.#state || borrower?.borrowedBytes === 0) continue;
       // Relief may have returned the old metadata forecast. Compare the next
       // complete step, not merely the currently funded (smaller) footprint, or
       // an intrinsic refusal spins forever trying to admit the missing headroom.
       const nextBytes = this.#protectedNativeBytes(this.#metadataHeadroom(owner.catalog));
       if (nextBytes + rootBytes <= capacity && !this.#credits.hasLoans) continue;
       const version = this.#nativeSteps.version;
+      // Rows this statement's own reads borrow stay as long as it waits: only others can leave.
       if (
-        borrower ||
         this.shared.readers.count > owner.nativeReaderCount ||
         this.#credits.hasActiveMerge ||
         this.#credits.hasLoans ||
@@ -4825,28 +4820,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
         continue;
       }
       throw new MemoryAdmissionError("native root and writer", nextBytes + rootBytes, capacity);
-    }
-  }
-
-  async #nativeBorrowed(signal: AbortSignal): Promise<Memtable | null> {
-    const state = this.#state,
-      pin = this.#pinState(state, "native funding borrows");
-    let checked = 0;
-    try {
-      for (const view of state.tables.values())
-        for (const memtable of view.memtables) {
-          signal.throwIfAborted();
-          if (memtable.borrowedBytes > 0) return memtable;
-          if ((++checked & 255) === 0 && taskClock.due()) await yieldTask();
-        }
-      for (const memtable of this.#published) {
-        signal.throwIfAborted();
-        if (memtable.borrowedBytes > 0) return memtable;
-        if ((++checked & 255) === 0 && taskClock.due()) await yieldTask();
-      }
-      return null;
-    } finally {
-      pin.release();
     }
   }
 
@@ -6141,6 +6114,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const read = () => (governor.progressStamp ?? 0) + operations.moved;
     let stamp = read(),
       quiet = 0;
+    const unwatch = governor.waitForWork?.({
+      label: "write path wait",
+      applies,
+      bytes: () => this.#credits.queuedGrowth.ordinary + this.#credits.queuedGrowth.progress,
+      refuse: (error) => {
+        refused.abort(error);
+      },
+    });
     const timer = setInterval(() => {
       const last = stamp;
       stamp = read();
@@ -6159,6 +6140,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       await wait(linked.signal);
     } finally {
+      unwatch?.();
       clearInterval(timer);
       linked.release();
     }

@@ -381,6 +381,14 @@ export interface MemoryGovernor {
    */
   watchQuiet?(owner: QuietOwner): () => void;
   /**
+   * Registers a statement's wait for something in this worker that is no request here: the
+   * writer's own flush, or older readers to leave. What it waits for may wait for memory, so the
+   * quiet watch must know of it: while it is registered, the statement that holds the writer's
+   * turn waits too. It asks for nothing, so it is refused only when no request can be (`refuse`
+   * gets a typed 53200). Returns the unregistration. Optional for wrapping governors.
+   */
+  waitForWork?(wait: WorkWait): () => void;
+  /**
    * Registers work parked on an outside caller: a streaming result whose window of frames is full
    * (or whose last frames are posted) waits for its client to take them, and nothing running here
    * makes it go on. While registered, the open grants `grants` lists (read live) hold credit no
@@ -494,6 +502,18 @@ export interface QuietOwner {
   keeps(): WaitingHoldings;
   /** Whether a statement or an open transaction holds the writer's turn. */
   taken(): boolean;
+  /** Whether an open transaction holds it and runs no statement that writes: its caller's turn. */
+  idleTransaction(): boolean;
+}
+
+/** A statement's wait that is no request (`MemoryGovernor.waitForWork`). */
+export interface WorkWait {
+  readonly label: string;
+  /** Whether it waits for work in this worker now, not for another client's open transaction. */
+  applies(): boolean;
+  /** The bytes the work it waits for asks for, 0 when none is known. */
+  bytes(): number;
+  refuse(error: MemoryAdmissionError): void;
 }
 
 /** What a statement keeps held while one of its requests waits (`servableNow`). */
@@ -2632,7 +2652,18 @@ export class Governor implements MemoryGovernor {
     };
   }
 
-  /** Starts the watch with the first request that waits; the first tick that finds none ends it. */
+  readonly #workWaits = new Set<WorkWait>();
+
+  /** `MemoryGovernor.waitForWork`. */
+  waitForWork(wait: WorkWait): () => void {
+    this.#workWaits.add(wait);
+    this.#watchQueues();
+    return () => {
+      this.#workWaits.delete(wait);
+    };
+  }
+
+  /** Starts the watch with the first wait; the first tick that finds none ends it. */
   #watchQueues(): void {
     if (this.#quietTimer !== null || this.#quietOwner === null) return;
     const read = (owner: QuietOwner | null) => this.progressStamp + (owner?.moved() ?? 0);
@@ -2642,7 +2673,11 @@ export class Governor implements MemoryGovernor {
       const owner = this.#quietOwner;
       if (
         owner === null ||
-        this.#holders.length + this.#session.length + this.#admissions.length === 0
+        this.#holders.length +
+          this.#session.length +
+          this.#admissions.length +
+          this.#workWaits.size ===
+          0
       ) {
         clearInterval(timer);
         this.#quietTimer = null;
@@ -2650,12 +2685,11 @@ export class Governor implements MemoryGovernor {
       }
       const last = stamp;
       stamp = read(owner);
-      const stuck = stamp === last ? this.#stuckRequest(owner) : null;
-      if (stuck === null) quiet = 0;
+      const refuse = stamp === last ? this.#stuckWait(owner) : null;
+      if (refuse === null) quiet = 0;
       else if (++quiet >= QUIET_TICKS) {
         quiet = 0;
-        const queue = this.#queueOf(stuck.request);
-        if (queue !== null) this.#reject(queue, stuck.request, stuck.error());
+        refuse();
       }
     }, QUIET_TICK_MS);
     this.#quietTimer = timer;
@@ -2663,8 +2697,8 @@ export class Governor implements MemoryGovernor {
   }
 
   /**
-   * The youngest waiting request that nothing running could serve, or null while something could.
-   * Structural only: it never says how long things stay so.
+   * Refuses the youngest waiting request that nothing running could serve, or null while something
+   * could. Structural only: it never says how long things stay so.
    *
    * Only requests a statement waits for: background growth (a flush, a merge, recovery) waits, and
    * is served once the statement it waits for is refused. Running work (another statement, a
@@ -2680,54 +2714,68 @@ export class Governor implements MemoryGovernor {
    *   cursor loop waited until the abandoned-stream sweep, 45 s). A statement that holds nothing
    *   others need goes on waiting for the caller, and for an open transaction's end.
    */
-  #stuckRequest(owner: QuietOwner): { request: Request; error: () => MemoryAdmissionError } | null {
+  #stuckWait(owner: QuietOwner): (() => void) | null {
     if (this.#loans.length > 0) return null;
     // Growth is served in order: the head's reclaim was asked, and none is pending.
     const ahead = this.#holders[0];
     if (ahead !== undefined && (ahead.pending.size > 0 || !ahead.reclaimTried)) return null;
     try {
       if (!owner.still()) return null;
-      for (const cache of this.#caches) if (cache.evictableBytes > 0) return null;
-      const writer = owner.keeps(),
-        taken = owner.taken();
+      const writer = owner.keeps();
       const waiting = [...this.#holders, ...this.#session, ...this.#admissions];
+      if (waiting.length > 0)
+        for (const cache of this.#caches) if (cache.evictableBytes > 0) return null;
       const keeps = new Set<Grant>([...writer.grants, ...(writer.lent?.grants ?? [])]);
       const holdsTurn = (request: Request) =>
         request.statementWaits === true || request.holdings?.().lent !== undefined;
-      // An open transaction whose statement does not wait may go on: its caller's turn.
-      const turnWaits = waiting.some(holdsTurn);
+      const works = [...this.#workWaits].filter((wait) => wait.applies());
       for (const request of waiting) {
         if (request.pending.size > 0) return null;
         for (const grant of request.holdings?.().grants ?? []) keeps.add(grant);
       }
       const parked = this.#callerGrants();
-      let onlyParked = this.pinnedCacheBytes > 0;
+      // A caller may go on and free memory: one whose cursor or live query keeps it, or whose
+      // transaction has the writer's turn. Its statement may read (a request) or stream its rows.
+      let callers =
+        this.pinnedCacheBytes > 0 ||
+        owner.idleTransaction() ||
+        writer.grants.some((grant) => parked.has(grant as GrantImpl));
       for (const grant of this.#grants) {
         if (grant.closed || grant.held === 0) continue;
         if (keeps.has(grant) || this.#permanentGrants.has(grant)) continue;
         if (!parked.has(grant)) return null;
-        onlyParked = true;
+        callers = true;
       }
       let youngest: Request | null = null;
       for (const request of waiting) {
         if (request.chain !== undefined && !request.statementWaits && request.holdings === null)
           continue;
-        if (!holdsTurn(request) && (onlyParked || (taken && !turnWaits))) continue;
+        if (!holdsTurn(request) && callers) continue;
         // The drain asks the reclaim when it reaches a statement, which it never does while a read
         // step or growth waits ahead of it. Those wait for memory nothing frees, and the statement
         // for them: only refusing it unties them.
         if (!request.reclaimTried && this.#reads.length === 0 && ahead === undefined) continue;
         if (youngest === null || request.seq > youngest.seq) youngest = request;
       }
-      if (youngest === null) return null;
+      const lent = writer.lent === undefined ? {} : { lent: writer.lent };
+      if (youngest === null) {
+        // A wait that asks for nothing goes last: refusing a request may be all it waits for.
+        const wait = works.at(-1);
+        if (wait === undefined) return null;
+        return () => {
+          wait.refuse(this.#quietRefusal(wait.label, wait.bytes(), writer));
+        };
+      }
       const request = youngest;
-      return {
-        request,
-        error: () =>
-          this.#quietRefusal(request, {
-            ...(request.holdings?.() ?? writer),
-            ...(writer.lent === undefined ? {} : { lent: writer.lent }),
-          }),
+      return () => {
+        const queue = this.#queueOf(request);
+        if (queue === null) return;
+        // What the statement with the turn keeps comes back when it ends, for any other.
+        const holdings =
+          holdsTurn(request) || !owner.taken()
+            ? { ...(request.holdings?.() ?? writer), ...lent }
+            : (request.holdings?.() ?? { grants: [] });
+        this.#reject(queue, request, this.#quietRefusal(request.label, request.bytes, holdings));
       };
     } catch {
       return null;
@@ -2736,7 +2784,7 @@ export class Governor implements MemoryGovernor {
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
    * deterministic (`overCap`) otherwise. */
-  #quietRefusal({ label, bytes }: Request, holdings: WaitingHoldings): MemoryAdmissionError {
+  #quietRefusal(label: string, bytes: number, holdings: WaitingHoldings): MemoryAdmissionError {
     const free = Math.max(0, this.capBytes - this.reserveBytes - this.usedBytes);
     const otherWork = this.otherWorkHeldBytes(holdings);
     return otherWork > 0 && free + otherWork >= bytes

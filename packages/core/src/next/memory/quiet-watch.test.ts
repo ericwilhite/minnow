@@ -61,11 +61,12 @@ async function setup() {
   const writer = await hold("writer", WRITER);
   const lent = { grants: [writer], retained: () => 0 };
   const chain = holderChain(governor, "writer");
-  const state = { still: true, moved: 0, taken: false, kept: [] as Grant[] };
+  const state = { still: true, moved: 0, taken: false, idle: false, kept: [] as Grant[] };
   const owner: QuietOwner = {
     still: () => state.still,
     moved: () => state.moved,
     taken: () => state.taken,
+    idleTransaction: () => state.idle,
     keeps: () => ({ grants: state.kept, lent }),
   };
   const unwatch = governor.watchQuiet(owner);
@@ -223,16 +224,18 @@ it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void
 it("leaves a reader waiting for an open transaction between statements, or for a parked cursor", async () => {
   const { governor, state, ask, hold } = await setup();
   const cursor = await hold("cursor", 1);
-  state.taken = true;
+  state.taken = state.idle = true;
+  state.kept = [cursor];
   const reader = ask("reader", SHORT);
   expect(await after(reader)).toBe(PENDING);
   // The transaction ended; now only a cursor's caller could go on.
   const unpark = governor.waitForCaller(() => ({ grants: [cursor] }));
-  state.taken = false;
+  state.taken = state.idle = false;
   expect(await after(reader)).toBe(PENDING);
   unpark();
   cursor.close();
-  expect(await after(reader)).toMatchObject(refused);
+  // Only the idle writer keeps memory now, for good: the same read would meet it again.
+  expect(await after(reader)).toMatchObject({ ...refused, overCap: true });
 });
 
 it("refuses the statement with the writer's turn beside a parked cursor, to be tried again", async () => {
@@ -243,6 +246,115 @@ it("refuses the statement with the writer's turn beside a parked cursor, to be t
   const wait = ask("query#1/buffers", SHORT - 4 * MiB, statement([]));
   expect(await after(wait)).toMatchObject({ ...refused, overCap: false });
   unpark();
+});
+
+it("refuses the read of an open transaction, and leaves the others to its caller", async () => {
+  const { state, ask, statement } = await setup();
+  const own = statement([]);
+  state.idle = true;
+  const read = ask("query of the transaction", SHORT, own),
+    reader = ask("reader", SHORT);
+  expect(await after(read, 2 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
+  expect(await after(reader)).toBe(PENDING);
+});
+
+it("leaves a reader waiting while an open transaction's own rows go to its caller", async () => {
+  const { governor, state, ask, hold } = await setup();
+  const rows = await hold("query of the transaction", 1);
+  state.taken = true;
+  state.kept = [rows];
+  const unpark = governor.waitForCaller(() => ({ grants: [rows] }));
+  const reader = ask("reader", SHORT);
+  expect(await after(reader)).toBe(PENDING);
+  unpark();
+  expect(await after(reader)).toMatchObject(refused);
+});
+
+it("refuses a reader beside a statement with the turn that waits for it, to be tried again", async () => {
+  const { ask, statement, hold } = await setup();
+  const kept = await hold("query of the statement", MiB);
+  // The statement waits for no memory: for a reader to leave, say. What it keeps comes back.
+  statement([kept]);
+  expect(await after(ask("reader", SHORT))).toMatchObject({ ...refused, overCap: false });
+});
+
+/** A statement's wait for the writer's own work (`waitForWork`), and what it ends with. */
+const work = (governor: Governor, options: { bytes?: number; applies?: boolean } = {}) => {
+  const wait = { applies: options.applies ?? true, error: null as Error | null };
+  const end = governor.waitForWork({
+    label: "write path wait",
+    applies: () => wait.applies,
+    bytes: () => options.bytes ?? 0,
+    refuse: (error) => {
+      wait.error = error;
+      end();
+    },
+  });
+  opened.push({ close: end });
+  return wait;
+};
+const pause = (ms = LONG) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+it("refuses a statement's wait for work that waits for the statement", async () => {
+  const { governor, ask, statement, hold } = await setup();
+  const kept = await hold("query of the statement", MiB);
+  statement([kept]);
+  const flush = ask("flush", SHORT, { growth: "background" });
+  const wait = work(governor, { bytes: SHORT });
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+  // The writer's own work is never refused: it is served once the statement has unwound.
+  expect(await after(flush, QUIET_TICK_MS)).toBe(PENDING);
+});
+
+it("refuses a request before a wait for work, which may be all that wait needs", async () => {
+  const { governor, ask, statement } = await setup();
+  statement([]);
+  const wait = work(governor);
+  const reader = ask("reader", SHORT);
+  expect(await after(reader, 2 * QUIET_TICKS * QUIET_TICK_MS)).toMatchObject(refused);
+  expect(wait.error).toBeNull();
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+});
+
+it.each<readonly [string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void>]>([
+  [
+    "the writer works",
+    ({ state }) => {
+      state.still = false;
+      return Promise.resolve(() => {
+        state.still = true;
+      });
+    },
+  ],
+  [
+    "a reader it may wait for runs",
+    async ({ hold }) => {
+      const reader = await hold("reader", 1);
+      return () => {
+        reader.close();
+      };
+    },
+  ],
+])("leaves a statement's wait for work alone while %s", async (_, begin) => {
+  const test = await setup();
+  test.statement([]);
+  const end = await begin(test);
+  const wait = work(test.governor);
+  await pause();
+  expect(wait.error).toBeNull();
+  end();
+  await pause();
+  expect(wait.error).toMatchObject(refused);
+});
+
+it("leaves a wait for another client's open transaction alone", async () => {
+  const { governor, state } = await setup();
+  state.taken = state.idle = true;
+  const wait = work(governor, { applies: false });
+  await pause();
+  expect(wait.error).toBeNull();
 });
 
 it("watches nothing once the writer has closed", async () => {

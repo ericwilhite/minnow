@@ -445,6 +445,11 @@ export class TransactionImpl implements WriteTransaction {
     return this.#open !== null && !this.#open.readOnly;
   }
 
+  /** A statement of it that writes, or its commit, runs. */
+  get writing(): boolean {
+    return this.hasWritableStatement || this.state === "committing";
+  }
+
   /** True when this transaction has recorded zero uncommitted writes/DDL so far. */
   get isClean(): boolean {
     return this.undo.length === 0 && this.#open === null;

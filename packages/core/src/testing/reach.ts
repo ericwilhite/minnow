@@ -12561,6 +12561,16 @@ export const SLOW_STORAGE_REACH = [
   "waited out a slow writeData",
 ] as const;
 
+/** Statements that could wait for each other or themselves (next/testing/wait-cycles.test.ts). */
+export const WAIT_CYCLES_REACH = [
+  "finished beside nobody",
+  "finished beside a reader",
+  "finished beside a parked cursor",
+  "a reader finished beside the statement",
+  "a reader refused beside the statement",
+  "refused with 53200",
+] as const;
+
 /** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.ts). */
 export const WRITE_FORM_PRESSURE_REACH = [
   "finished: update",
@@ -17724,6 +17734,15 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "refused",
   "a recycle gave its frames back",
   "rows staged",
+  "refused beside a flush that waits for it",
+] as const;
+
+/** The same statements when the writer's figure leaves out what stays. */
+export const BLIND_FIGURE_REACH = [
+  "refused",
+  "completes",
+  "beside a running flush",
+  "beside a recycle",
   "refused beside a flush that waits for it",
 ] as const;
 
