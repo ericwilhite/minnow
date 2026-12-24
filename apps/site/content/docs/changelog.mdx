@@ -358,6 +358,11 @@ for the semver and stored-format compatibility policy.
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
   `DOUBLE PRECISION DEFAULT 'NaN'`. `ADD COLUMN` also refused every `DATE`, `TIME`, `REAL`, `UUID`,
   `INTERVAL`, `JSONB`, and `VARCHAR(n)` default. They now work.
+- **Definitions that are too large (`@minnowdb/core`).** A table definition larger than 4 MiB, for
+  example `ADD COLUMN notes TEXT DEFAULT` with a text of 5 MB, failed with `StoreCorruptionError`,
+  although nothing in the database was damaged. It now fails with SQLSTATE `54000`, and the message
+  names the definition, its size, and the limit. The change is not made, and the database works as
+  before.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the

@@ -60,6 +60,8 @@ Minnow preserves exact precision across the wire — numbers never silently lose
 
 A value larger than 64 MiB can also be refused with `MemoryAdmissionError` (SQLSTATE `53200`) instead, when it is larger than the memory cap allows too: at a 64 MiB `memoryLimitBytes`, a 65 MiB value fails the memory check before the 64 MiB check runs. Either way, nothing is stored.
 
+**Definition limit:** the definition of one table can take at most 4 MiB (4,194,304 bytes) to store. That includes its columns with their default values, its indexes, and its constraints. The same limit applies to one view, one type, and one trigger. A statement that would pass the limit fails with SQLSTATE `54000` and changes nothing. A plain text default of `ADD COLUMN` counts twice, once for new rows and once for the rows that are already there. To give rows a very long text, use `UPDATE`.
+
 A value within 64 MiB still needs room under the memory cap. At the default 256 MiB cap, `db.insert` stores values up to 64 MiB, but other ways to write need more working memory, so their largest single value is smaller. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 
 ## Enums & sequences

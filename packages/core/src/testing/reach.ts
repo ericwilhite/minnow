@@ -100,6 +100,20 @@ export const RETYPED_REACH = [
   "the same dictionary again",
 ] as const;
 
+/** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
+export const CATALOG_SIZE_REACH = [
+  "large default accepted",
+  "computed default refused",
+  "literal default refused",
+  "refused with the columns before it",
+  "CREATE TABLE refused",
+  "CREATE VIEW refused",
+  "SET DEFAULT refused",
+  "an index or a check of an almost full table refused",
+  "refused in a transaction",
+  "reopened",
+] as const;
+
 /** `next-cast-order`: values cast between an enum, TEXT and JSON, sorted against PostgreSQL. */
 export const CAST_ORDER_REACH = [
   "m::text",
