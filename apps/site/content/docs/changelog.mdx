@@ -339,6 +339,11 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
+  worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
+  to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
+  `OutcomeUnknownError`. All tabs now wait up to `unresponsiveAfterMs` (10 seconds) more from the
+  moment the worker is ended, so their waiting calls finish on the new worker.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
