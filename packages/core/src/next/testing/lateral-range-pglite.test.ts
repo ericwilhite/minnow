@@ -10,6 +10,7 @@ import {
   createReach,
   LATERAL_CHAIN_REACH,
   LATERAL_EXISTS_AGG_REACH,
+  LATERAL_PAGE_FIRST_REACH,
   LATERAL_PREFIX_GUARD_REACH,
   LATERAL_RANGE_REACH,
   LATERAL_REWRITE_FALLBACK_REACH,
@@ -32,6 +33,7 @@ import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { LiveStore } from "../owner/live-store.js";
 import { resultCell } from "../owner/result.js";
 import { oracleRows } from "./differential-adapter.js";
+import { checkPlan } from "./ir-check.js";
 import { setup, until } from "./live-runtime.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -1709,3 +1711,114 @@ it("infers expression types through shared LATERAL prefix CTEs without unknown-t
     await pg.exec("DROP TABLE IF EXISTS b5_p");
   }
 }, 60_000);
+
+it.each(seedsFor("next-lateral-page-first", [0x8b11, 0x8b12]))(
+  "places CTEs inside page-first attempts across small and large inner tables (B-1, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral page-first", LATERAL_PAGE_FIRST_REACH);
+    core = await new PlannedCore().open();
+    const tables = ["b1_p", "b1_e_sm", "b1_e_lg"];
+    try {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+      await both("CREATE TABLE b1_p(id INT PRIMARY KEY, a INT, k INT)");
+      await both(
+        "INSERT INTO b1_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      );
+      await both("CREATE TABLE b1_e_sm(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO b1_e_sm VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      );
+      await both("CREATE TABLE b1_e_lg(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO b1_e_lg SELECT i, i % 50, (i * 37) % 5000 FROM generate_series(1, 5000) AS s(i)",
+      );
+      await pg.exec("ANALYZE b1_p; ANALYZE b1_e_sm; ANALYZE b1_e_lg");
+
+      const shapeArb = fc.record({
+        size: fc.constantFrom<"small" | "large">("small", "large"),
+        paging: fc.constantFrom<"ordered" | "plain" | "param" | "offset">(
+          "ordered",
+          "plain",
+          "param",
+          "offset",
+        ),
+        extraWhere: fc.boolean(),
+        limit: fc.constantFrom(2, 5),
+      });
+
+      resetLateralRewriteFallbackCounts();
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ size, paging, extraWhere, limit }) => {
+          reach.beginHistory();
+          const e = size === "small" ? "b1_e_sm" : "b1_e_lg";
+          const whereClause = extraWhere ? " WHERE p.id >= 2" : "";
+          const orderClause = paging === "plain" ? "" : " ORDER BY p.id";
+          const limitClause =
+            paging === "param"
+              ? " LIMIT $1"
+              : paging === "offset"
+                ? ` LIMIT ${String(limit)} OFFSET 1`
+                : ` LIMIT ${String(limit)}`;
+          const sql =
+            `SELECT p.id, l2.n FROM b1_p p, ` +
+            `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < p.k) l1, ` +
+            `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < l1.n) l2` +
+            `${whereClause}${orderClause}${limitClause}`;
+          const params = paging === "param" ? [limit] : [];
+
+          const lowered = core.lowerer.lower(
+            sql,
+            paging === "param"
+              ? { ...core.context(), parameterTypes: [{ kind: "int64" }] }
+              : core.context(),
+          );
+          expect(lowered.kind).toBe("query");
+          if (lowered.kind === "query") {
+            checkPlan(lowered.plan, core.context().catalog);
+            const hasAttemptWithCte =
+              (lowered.plan.sharedPlans?.some((sp) => sp.attempt !== undefined) ?? false) &&
+              (lowered.plan.ctePlans?.length ?? 0) > 0;
+            if (hasAttemptWithCte) reach.reach("page-first attempt with placed CTE");
+          }
+          reach.reach(size === "small" ? "small inner table" : "large inner table");
+          if (paging === "ordered") reach.reach("ordered limit");
+          else if (paging === "plain") reach.reach("plain limit");
+          else if (paging === "param") reach.reach("bound limit parameter");
+          else reach.reach("limit with offset");
+          if (extraWhere) reach.reach("extra where filter");
+
+          const res = await core.execute(sql, params);
+          if (!("batches" in res)) throw new Error(`no rows: ${sql}`);
+          const actual = oracleRows(res).map((r) => JSON.stringify([r.id, r.n]));
+          if (paging === "plain") {
+            const fullSql =
+              `SELECT p.id, l2.n FROM b1_p p, ` +
+              `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < p.k) l1, ` +
+              `LATERAL (SELECT max(e.v) AS n FROM ${e} e WHERE e.v < l1.n) l2${whereClause}`;
+            const allPg = new Set(
+              (await pg.query<{ id: unknown; n: unknown }>(fullSql)).rows.map((r) =>
+                JSON.stringify([r.id, r.n]),
+              ),
+            );
+            expect(actual.length).toBe(Math.min(limit, allPg.size));
+            for (const row of actual) expect(allPg.has(row)).toBe(true);
+          } else {
+            const expected = (
+              await pg.query<{ id: unknown; n: unknown }>(sql, params)
+            ).rows.map((r) => JSON.stringify([r.id, r.n]));
+            expect(actual, sql).toEqual(expected);
+          }
+        }),
+        { seed, numRuns: 24 },
+      );
+      reach.assertReached();
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    } finally {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    }
+  },
+  120_000,
+);

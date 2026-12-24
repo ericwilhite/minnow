@@ -17903,3 +17903,15 @@ export const ICU_TIES_REACH = [
   "in memory",
   "spilled",
 ] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs across table sizes & page-first attempts (B-1). */
+export const LATERAL_PAGE_FIRST_REACH = [
+  "small inner table",
+  "large inner table",
+  "page-first attempt with placed CTE",
+  "ordered limit",
+  "plain limit",
+  "bound limit parameter",
+  "limit with offset",
+  "extra where filter",
+] as const;
