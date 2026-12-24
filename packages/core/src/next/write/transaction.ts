@@ -429,6 +429,8 @@ export class TransactionImpl implements WriteTransaction {
   readonly memtableCatalogEpoch = new WeakMap<Memtable, number>();
   /** Working minimum retained through publication; rollback may leave safe spare credit. */
   ftsMutationPrepared = false;
+  /** Last `governor.refusedGrowths` observed by `#admitRows` (detects real upstream growth pressure). */
+  seenRefusedGrowths = 0;
 
   /** Records a catalog undo entry and advances affected tables' catalog epochs in O(1). */
   recordCatalogUndo(statement: number, before: Catalog, logged: readonly LoggedChange[]): void {

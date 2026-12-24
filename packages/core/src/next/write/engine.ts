@@ -5582,7 +5582,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings, true);
       admitted =
         prepared instanceof Promise
-          ? this.#admitAfterMinimum(prepared, bytes, growth, step)
+          ? this.#admitAfterMinimum(prepared, bytes, growth, step, wait)
           : this.#heldRows(bytes, growth, step);
       // Funded at once: `#funded` held its full need in the same turn.
       if (!(admitted instanceof Promise)) return admitted;
@@ -6226,8 +6226,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
     bytes: number,
     growth: (() => number) | undefined,
     step: object,
+    wait?: RowsWait,
   ): Promise<void> {
-    return prepared.then(() => this.#heldRows(bytes, growth, step));
+    return prepared.then(
+      () => this.#heldRows(bytes, growth, step),
+      (error: unknown) => {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+        this.#current(step);
+        this.#freezeOversizedLive();
+        const candidates = this.#stageCandidates();
+        if (candidates === null) throw error;
+        return this.#stage(candidates, wait?.signal, wait?.holdings).then(() => {
+          this.#current(step);
+          const retry = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings, true);
+          return retry instanceof Promise
+            ? retry.then(() => this.#heldRows(bytes, growth, step))
+            : this.#heldRows(bytes, growth, step);
+        });
+      },
+    );
   }
 
   /** The frozen bytes a transaction may keep resident before its memtables stage eagerly. */
@@ -6262,26 +6279,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return false;
   }
 
-  /** Frozen-memtable backpressure bound: `FROZEN_MEMTABLE_CAP_BYTES` (16 MiB) at normal caps,
-   * scaled down below 64 MiB so leftover frozen memtables flush before starving the next
-   * statement's expression grant at tight memory caps. */
-  #frozenBackpressureCap(): number {
-    return this.#governorCap >= 64 * 1024 * 1024
-      ? FROZEN_MEMTABLE_CAP_BYTES
-      : Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 32));
-  }
-
-  /** Freezes a live memtable of the open transaction whose bytes exceed `#eagerStageBytes()`,
-   * so byte-heavy uncommitted rows stage while metadata and expression headroom remains. */
-  #freezeOversizedLive(): void {
+  /** Freezes a bulk live memtable (`rowCount >= 64`) of the open transaction whose bytes exceed
+   * `#eagerStageBytes()`, invoked only after another grant in the statement actually had a growth
+   * refused (so ordinary writes never fragment memtables or inflate bytes written). */
+  #freezeOversizedLive(): boolean {
     const tx = this.#holder;
-    if (tx === null || tx.undo.length === 0 || this.#recovering || this.#closed) return;
+    if (tx === null || tx.undo.length === 0 || this.#recovering || this.#closed) return false;
     const cap = this.#eagerStageBytes();
-    if (this.#grant.allocated < cap) return;
+    if (this.#grant.allocated < cap) return false;
+    let froze = false;
     for (const state of this.#tables.values()) {
       if (state.pendingTruncate !== null) continue;
       const last = state.view.memtables[state.view.memtables.length - 1];
-      if (last?.state !== "live" || last.staged !== null || last.rowCount === 0 || last.bytes < cap)
+      if (
+        last?.state !== "live" ||
+        last.staged !== null ||
+        last.rowCount < 64 ||
+        last.bytes < cap
+      )
         continue;
       const epoch = tx.memtableCatalogEpoch.get(last);
       if (epoch === undefined || epoch < 0) continue;
@@ -6299,17 +6314,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const stagedEpoch = tx.memtableCatalogEpoch.get(firstStaged);
         if (stagedEpoch !== epoch || stagedEpoch !== currentEpoch) continue;
       }
-      if (!this.#flushable(state, state.flushedThroughLsn) || !this.#stageable(tx, last)) continue;
+      if (!this.#flushable(state, state.flushedThroughLsn)) continue;
+      const mixedCommittedTail =
+        last.visibleRows(MAX_LSN) > 0 && last.visibleRows(MAX_LSN) < last.rowCount;
+      if (!mixedCommittedTail && !this.#stageable(tx, last)) continue;
       last.state = "frozen";
       last.measure();
       try {
         this.#freezing(() => {
           this.#setView(state, { ...state.view });
         });
+        froze = true;
       } catch {
         last.state = "live";
       }
     }
+    return froze;
   }
 
   #admitRows(
@@ -6320,23 +6340,67 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): MaybePromise<void> {
     signal?.throwIfAborted();
     this.#check();
+    // Freeze & stage a bulk oversized live memtable ONLY when another grant in this statement
+    // actually had a growth refused since our last admission (e.g. expression OutputArena hitting
+    // pressure on a wide statement); ordinary writes with zero refused growths take the untouched
+    // path with zero fragmentation or extra bytes written.
+    const tx = this.#holder;
+    const refusedNow = this.#governor.refusedGrowths ?? 0;
+    const noteRefused = () => {
+      if (tx !== null) tx.seenRefusedGrowths = this.#governor.refusedGrowths ?? 0;
+    };
+    const metadataDeficit =
+      tx === null
+        ? 0
+        : Math.max(
+            0,
+            this.#credits.metadata.allocated +
+              this.#metadataHeadroom(tx.catalog) -
+              this.#credits.metadata.held,
+          );
+    const lowMetadataHeadroom =
+      tx !== null &&
+      this.#grant.allocated >= this.#eagerStageBytes() &&
+      this.governorFree() < metadataDeficit + 1024 * 1024;
+    if (tx !== null && (refusedNow !== tx.seenRefusedGrowths || lowMetadataHeadroom)) {
+      tx.seenRefusedGrowths = refusedNow;
+      if (this.#freezeOversizedLive()) {
+        const pressured = this.#stageCandidates();
+        if (pressured !== null)
+          return this.#stage(pressured, signal).then(() => {
+            if (this.#funded(bytes, growth, step)) {
+              noteRefused();
+              return undefined;
+            }
+            return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
+          });
+      }
+    }
     // Stage eagerly only when unstaged frozen rows exceed the memory bound (or reduced memtable
     // tuning is active); otherwise keep them resident while funded and stage lazily on pressure.
-    // Freeze a stageable live memtable that alone exceeds `#eagerStageBytes()` first so it stages
-    // before starving metadata admission at tight memory caps.
-    this.#freezeOversizedLive();
     const eager = this.#frozenPastBound() ? this.#stageCandidates() : null;
     if (eager !== null && this.#shouldStageEagerly(eager))
-      return this.#stage(eager, signal).then(() =>
-        this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
-      );
-    if (this.#funded(bytes, growth, step)) return;
+      return this.#stage(eager, signal).then(() => {
+        if (this.#funded(bytes, growth, step)) {
+          noteRefused();
+          return undefined;
+        }
+        return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
+      });
+    if (this.#funded(bytes, growth, step)) {
+      noteRefused();
+      return;
+    }
     const stage = eager ?? this.#stageCandidates();
     if (stage !== null)
-      return this.#stage(stage, signal).then(() =>
-        this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
-      );
-    return this.#relieve(bytes, growth, signal, step);
+      return this.#stage(stage, signal).then(() => {
+        if (this.#funded(bytes, growth, step)) {
+          noteRefused();
+          return undefined;
+        }
+        return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
+      });
+    return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
   }
 
   #headroom(bytes: number): boolean {
@@ -6634,12 +6698,41 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Every round changes state or ends the wait, and yields a task (review B3-p2b-3 C1): a
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
-      const frozenCap = this.#frozenBackpressureCap();
-      while (this.#frozenBytes() > frozenCap) {
+      // At very tight caps (<= 24 MiB) where fixed writer floors leave little headroom above
+      // resident committed memtables, freeze & flush those committed memtables before the next
+      // statement's SELECT/expression phase runs (only when no external holder holds memory).
+      const tightCommittedMemtables = () => {
+        if (
+          this.#governorCap > 24 * 1024 * 1024 ||
+          this.#memtableBytes() < this.#eagerStageBytes() ||
+          this.governorFree() >= 5 * 1024 * 1024
+        )
+          return false;
+        const writerHeld =
+          this.#credits.rows.held +
+          this.#credits.metadata.held +
+          this.#credits.commits.held +
+          this.#credits.merge.held +
+          this.#credits.activeMergeBytes +
+          this.#credits.ownerHoldingsBytes +
+          this.#space.stats.cache.residentBytes;
+        return this.#governor.usedBytes <= writerHeld + 512 * 1024;
+      };
+      while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES || tightCommittedMemtables()) {
         if (this.#nextFlushReady() === null) {
           // A freeze's state pin waits for its metadata (#freezeBlockingTails / #freezeBuilds).
           const froze = this.#metadataRetry(
-            () => this.#freezeBlockingTails() || this.#freezeBuilds(),
+            () => {
+              if (this.#freezeBlockingTails() || this.#freezeBuilds()) return true;
+              if (!tightCommittedMemtables()) return false;
+              let frozeLive = false;
+              for (const state of this.#tables.values()) {
+                if (this.#liveContent(state) === null) continue;
+                this.#freezeLive(state);
+                frozeLive = true;
+              }
+              return frozeLive;
+            },
             options.signal,
             true,
           );
@@ -6679,6 +6772,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#claimed = false;
     this.#reclaimable();
     const tx = new TransactionImpl(this, this.appliedLsn);
+    tx.seenRefusedGrowths = this.#governor.refusedGrowths ?? 0;
     this.#holder = tx;
     // GOVERNOR-WAIT-POLICY point 6, checked: no other holder chain grows while this is open.
     this.#credits.holderChain.transactionOpen = true;
@@ -8171,7 +8265,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       pins: space.pinCount,
       oldestPin: space.oldestPin,
       backpressure:
-        this.#frozenBytes() > this.#frozenBackpressureCap() ||
+        this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES ||
         (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns),
       retainedBytes: space.retainedBytes,
       cacheResidentBytes: space.cache.residentBytes,
