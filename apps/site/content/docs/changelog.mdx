@@ -333,6 +333,10 @@ for the semver and stored-format compatibility policy.
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
   a 64 MB cap on OPFS went from about 10 s to about 0.1 s.
+- **A column selected twice (`@minnowdb/core`).** A query that sorts by the primary key with a `LIMIT`
+  and names a number, date, or other fixed-size column twice, such as
+  `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
+  the table's newest rows were still in memory. It now returns the rows.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
