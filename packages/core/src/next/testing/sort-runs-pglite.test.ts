@@ -39,7 +39,7 @@ import {
 } from "../exec/join-fixtures.js";
 import { GroupValues } from "../exec/agg/values.js";
 import { drive, TaskClock } from "../exec/pipeline.js";
-import { SortOperator, sortMinimumBytes } from "../exec/sort.js";
+import { HeldRow, SortOperator, sortMinimumBytes } from "../exec/sort.js";
 import { PageWriter, decodePage, wideDecimalSlotBytes } from "../exec/spill-pages.js";
 import { Pool } from "../exec/spill-pool.js";
 import { WindowOperator, windowMinimumBytes, type WindowSpec } from "../exec/window.js";
@@ -2107,6 +2107,373 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
         }
       }
       reach.reach("with-ties wide text sort omits spill key and finishes");
+
+      // 4. Multi-column text `ORDER BY` and `WITH TIES` (8, 20, 32 text columns) with ALL other
+      //    governor memory held (including every byte released by `reclaim()`): kills Cause 1
+      //    (ignoring live output text payload steals cursor room and triggers a second progress
+      //    loan on max-fan-in merges) and Cause 2 (`HeldRow.hold` losing its prepaid step mid-row
+      //    when column 0 grows and frees its old buffer before columns 1..31 allocate).
+      for (const spec of [
+        {
+          textCols: 8,
+          withTies: true,
+          rowsN: 1_200,
+          batchRows: 64,
+          distinctKeys: 400,
+          limit: 599,
+          wantRows: 600,
+          baseW: 100,
+          modW: 200,
+        },
+        {
+          textCols: 20,
+          withTies: false,
+          rowsN: 3_000,
+          batchRows: 64,
+          distinctKeys: 3_000,
+          limit: null,
+          wantRows: 3_000,
+          baseW: 0,
+          modW: 400,
+        },
+        {
+          textCols: 32,
+          withTies: true,
+          rowsN: 3_000,
+          batchRows: 64,
+          distinctKeys: 1_000,
+          limit: 1_499,
+          wantRows: 1_500,
+          baseW: 0,
+          modW: 200,
+        },
+      ]) {
+        const { textCols, withTies, rowsN, batchRows, distinctKeys, limit, wantRows, baseW, modW } =
+          spec;
+        const types: PhysicalType[] = [INT, ...Array.from({ length: textCols }, () => TEXT), INT];
+        const keyCol = textCols + 1;
+        const min = sortMinimumBytes(types);
+        const cap = sortGovernorCap(min, 0);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: `multi-text-${String(textCols)}-${withTies ? "ties" : "sort"}`,
+          minimumBytes: min,
+          spillable: true,
+        });
+        const held: Array<{ close(): void }> = [];
+        const fill = () => {
+          const f = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (f > 0) {
+            const g = governor.tryAdmit({ label: "other", minimumBytes: f, spillable: false });
+            if (g !== null) held.push(g);
+          }
+        };
+        fill();
+        const spill = new MemorySpillService();
+        let rowsOut = 0;
+        let batchesOut = 0;
+        let prevKey = -Infinity;
+        let textLenSum = 0;
+        const op = new SortOperator(
+          { types, keys: [asc(keyCol)], limit, offset: 0, withTies },
+          { grant, spill, queryId: 573 + textCols + (withTies ? 100 : 0) },
+          {
+            push(b) {
+              batchesOut++;
+              const kc = b.columns[keyCol];
+              if (kc?.form === "flat" && kc.data.layout === "i32") {
+                for (let i = 0; i < b.length; i++) {
+                  const k = kc.data.values[i] ?? 0;
+                  if (k < prevKey)
+                    throw new Error(`key out of order: ${String(k)} < ${String(prevKey)}`);
+                  prevKey = k;
+                }
+              }
+              for (let c = 1; c <= textCols; c++) {
+                const tc = b.columns[c];
+                if (tc?.form === "flat" && tc.data.layout === "varlen") {
+                  textLenSum += (tc.data.offsets[b.length] ?? 0) - (tc.data.offsets[0] ?? 0);
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        try {
+          let expectedTextSum = 0;
+          const expectedRowLens = new Int32Array(rowsN);
+          const expectedKeys = new Int32Array(rowsN);
+          for (let at = 0; at < rowsN; at += batchRows) {
+            const len = Math.min(batchRows, rowsN - at);
+            const keysBatch = Array.from(
+              { length: len },
+              (_, i) => ((at + i) * 7919) % distinctKeys,
+            );
+            const cols: Vector[] = [
+              vectorOf(
+                INT,
+                Array.from({ length: len }, (_, i) => at + i),
+              ),
+            ];
+            for (let c = 0; c < textCols; c++) {
+              cols.push(
+                vectorOf(
+                  TEXT,
+                  Array.from({ length: len }, (_, i) => {
+                    const g = at + i;
+                    const w = baseW + ((g * (c + 3)) % modW);
+                    expectedRowLens[g] = (expectedRowLens[g] ?? 0) + w;
+                    return String.fromCharCode(97 + ((g + c) % 26)).repeat(w);
+                  }),
+                ),
+              );
+            }
+            for (let i = 0; i < len; i++) expectedKeys[at + i] = keysBatch[i] ?? 0;
+            cols.push(vectorOf(INT, keysBatch));
+            if (op.push({ length: len, selection: null, columns: cols }) === "blocked") {
+              await op.ready();
+            }
+            await op.reclaim();
+            fill();
+          }
+          await op.finish();
+          await op.closed;
+          const keyCutoff = withTies ? Math.ceil((limit ?? 0) / (rowsN / distinctKeys)) : Infinity;
+          for (let g = 0; g < rowsN; g++) {
+            if (!withTies || (expectedKeys[g] ?? 0) < keyCutoff) {
+              expectedTextSum += expectedRowLens[g] ?? 0;
+            }
+          }
+          expect(rowsOut, `cols=${String(textCols)} ties=${String(withTies)}`).toBe(wantRows);
+          expect(textLenSum, `cols=${String(textCols)} ties=${String(withTies)} lenSum`).toBe(
+            expectedTextSum,
+          );
+          expect(op.profile.runs).toBeGreaterThanOrEqual(2);
+          // Multi-row output batches (never 1 row per batch).
+          expect(batchesOut).toBeLessThanOrEqual(Math.ceil(wantRows / 2));
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          for (const g of held) g.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("multi-column text sort finishes under tight memory");
+
+      // 4b. Direct `HeldRow.hold` step-pinning invariant (kills Cause 2 / `M-R5-2-held-no-withstep`):
+      //     When `pool` has partial room (`chunkFixed + col0Grow <= pool.room < fullRowNeed`) and
+      //     `grant` has 0 free bytes, `HeldRow.hold` calls `io.need(fullRowNeed)`. Without
+      //     `pool.withStep`, growing column 0 from 64 B -> 512 B calls `pool.free(64)` while
+      //     `pool.used <= pool.base`, triggering `pool.settle()` and repaying the step mid-row
+      //     before columns 1..31 allocate (`MemoryAdmissionError: ... for a held row`).
+      {
+        const textCols = 32;
+        const types: PhysicalType[] = [INT, ...Array.from({ length: textCols }, () => TEXT), INT];
+        const poolBytes = 64 * 1024;
+        const cap = sortGovernorCap(poolBytes, 0);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: "held-row-withstep",
+          minimumBytes: poolBytes,
+          spillable: true,
+        });
+        const rest = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const other =
+          rest > 0
+            ? governor.tryAdmit({ label: "other", minimumBytes: rest, spillable: false })
+            : null;
+        const pool = new Pool(grant, poolBytes);
+        // Leave exactly 16 KiB of room in `pool`: enough for `newChunk` + column 0's 512 B grow,
+        // less than the ~22 KiB needed for all 32 columns of 400 B text.
+        const ballast = poolBytes - 16 * 1024;
+        expect(pool.allocate(ballast)).toBe(true);
+        const held = new HeldRow({
+          spillTypes: types,
+          pool,
+          spec: { types, keys: [asc(textCols + 1)] },
+          mode: "keys",
+          decodes: false,
+          io: { need: (bytes) => pool.need(bytes, grant) },
+        });
+        try {
+          const val = "x".repeat(400);
+          const cols: Vector[] = [
+            vectorOf(INT, [1]),
+            ...Array.from({ length: textCols }, () => vectorOf(TEXT, [val])),
+            vectorOf(INT, [7]),
+          ];
+          await held.hold(cols, 0);
+          expect(held.empty).toBe(false);
+          expect(pool.loans).toBe(1);
+        } finally {
+          held.close();
+          pool.free(ballast);
+          pool.close();
+          grant.close();
+          other?.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(governor.loanedBytes).toBe(0);
+        }
+      }
+      reach.reach("HeldRow.hold pins its step across multi-column varlen growth");
+
+      // 5. Compare-mode `#operandLoan` early repay before spill-page staging: an ICU-collated
+      //    sort starts in `ranks` mode, holds 80 repeated 1,602-byte rows (`TextSet` stays ~7 KB
+      //    while decoding UTF-16 operands needs ~259 KB > 250 KB remaining in `grant`), then
+      //    overflows `TextSet` with distinct 50 KB strings so `#toCompare()` fires before `store`
+      //    spills. `#spillRun` MUST borrow `#operandLoan` and repay it before any spill page is
+      //    written (`maxLoansDuringWrite === 0`, `maxConcurrentLoans === 1`).
+      {
+        const types: PhysicalType[] = [INT, TEXT];
+        const min = sortMinimumBytes(types);
+        const cap = sortGovernorCap(min, 0);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: "icu-operand-loan",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const rest = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const other =
+          rest > 0
+            ? governor.tryAdmit({ label: "other", minimumBytes: rest, spillable: false })
+            : null;
+        const spill = new MemorySpillService();
+        let activeLoans = 0;
+        let maxConcurrentLoans = 0;
+        let maxLoansDuringWrite = 0;
+        let totalBorrows = 0;
+        const origBorrow = grant.borrow.bind(grant);
+        grant.borrow = async (bytes, signal) => {
+          totalBorrows++;
+          activeLoans++;
+          if (activeLoans > maxConcurrentLoans) maxConcurrentLoans = activeLoans;
+          const loan = await origBorrow(bytes, signal);
+          let repaid = false;
+          return {
+            bytes: loan.bytes,
+            repay() {
+              if (!repaid) {
+                repaid = true;
+                activeLoans--;
+              }
+              loan.repay();
+            },
+          };
+        };
+        const origCreate = spill.create.bind(spill);
+        spill.create = async (queryId) => {
+          const file = await origCreate(queryId);
+          const origAppend = file.append.bind(file);
+          file.append = (page) => {
+            if (activeLoans > maxLoansDuringWrite) maxLoansDuringWrite = activeLoans;
+            return origAppend(page);
+          };
+          return file;
+        };
+        const coll = new Intl.Collator("en-US");
+        let rowsOut = 0;
+        let prevKey: string | null = null;
+        const op = new SortOperator(
+          {
+            types,
+            keys: [{ column: 1, direction: "asc", nulls: "last", collation: "en-US-x-icu" }],
+            limit: null,
+            offset: 0,
+            withTies: false,
+          },
+          { grant, spill, queryId: 579 },
+          {
+            push(b) {
+              const tc = b.columns[1];
+              if (tc?.form === "flat" && tc.data.layout === "varlen") {
+                const dec = new TextDecoder();
+                for (let i = 0; i < b.length; i++) {
+                  const s = dec.decode(
+                    tc.data.bytes.subarray(tc.data.offsets[i] ?? 0, tc.data.offsets[i + 1] ?? 0),
+                  );
+                  if (prevKey !== null && coll.compare(prevKey, s) > 0) {
+                    throw new Error("ICU order violation");
+                  }
+                  prevKey = s;
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        try {
+          const repeated = Array.from(
+            { length: 4 },
+            (_, g) => `${["a", "B", "\u00e9", "z"][g] ?? "a"}_${"x".repeat(1_600)}`,
+          );
+          let id = 0;
+          for (let at = 0; at < 80; at += 8) {
+            const len = 8;
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: [
+                vectorOf(
+                  INT,
+                  Array.from({ length: len }, () => id++),
+                ),
+                vectorOf(
+                  TEXT,
+                  Array.from({ length: len }, (_, i) => repeated[(at + i) % 4] ?? ""),
+                ),
+              ],
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+          }
+          expect(op.profile.mode).toBe("ranks");
+          expect(op.profile.runs).toBe(0);
+          // Overflow `TextSet` with distinct 50 KB strings so `#toCompare()` fires before
+          // `store` spills; `#spillRun` borrows `#operandLoan` and repays it before writing.
+          const dpad = "d".repeat(50_000);
+          const overflowBatch: Batch = {
+            length: 6,
+            selection: null,
+            columns: [
+              vectorOf(
+                INT,
+                Array.from({ length: 6 }, () => id++),
+              ),
+              vectorOf(
+                TEXT,
+                Array.from({ length: 6 }, (_, i) => `a${String(i)}_${dpad}`),
+              ),
+            ],
+          };
+          if (op.push(overflowBatch) === "blocked") await op.ready();
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(id);
+          expect(op.profile.mode).toBe("compare");
+          expect(totalBorrows).toBeGreaterThanOrEqual(1);
+          expect(maxConcurrentLoans).toBe(1);
+          expect(maxLoansDuringWrite).toBe(0);
+          expect(activeLoans).toBe(0);
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other?.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("compare-mode operand loan repays before spill-page staging");
     },
     180_000,
   );
@@ -2847,11 +3214,25 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       verifyTextOrder([`${hugePrefix}b`, `${hugePrefix}a`], 1, 6);
       verifyTextOrder([`${hugePrefix}a`, hugePrefix], 1, 6);
       reach.reach("text partition small group skips shared prefix before insertion sort");
+
+      // (e) 99% long shared-prefix URLs + 1% outlier keys: level 0 MUST peel off the 1% outliers
+      //     into their own bucket and let level 1 skip the entire shared URL prefix in one pass,
+      //     rather than bailing out to `mergeSortJob` on `maxBucket * 16 >= len * 15`. With radix
+      //     peeling, 4,000 keys with a 2 KB shared URL prefix yield <= 120 times on `Slice(0)`;
+      //     bailing out to `mergeSortJob` compares the 2 KB prefix ~48,000 times (> 1,000 yields).
+      const urlPrefix = `https://example.com/${"segment/".repeat(250)}`;
+      const urlOutlierKeys = Array.from({ length: 4_000 }, (_, i) =>
+        i % 100 === 0
+          ? `other_${String((i * 7919) % 4_000).padStart(5, "0")}`
+          : `${urlPrefix}item_${String((i * 7919) % 4_000).padStart(5, "0")}`,
+      );
+      verifyTextOrder(urlOutlierKeys, 10, 200);
+      reach.reach("text partition radix peels outliers before skipping long shared prefix");
     }
 
     // 7. `mergeSortJob` fast paths (sorted, reverse-sorted with duplicates, all-equal, nearly
-    //    sorted, piecewise reversed, random with duplicates): 100% stable, bounded comparisons,
-    //    and sliced yields on `Slice(0)`.
+    //    sorted, piecewise reversed, short natural descending/ascending runs, random with
+    //    duplicates): 100% stable, bounded comparisons, and sliced yields on `Slice(0)`.
     {
       const runMergeCheck = (
         keys: readonly number[],
@@ -2887,7 +3268,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       };
 
       const m = 4_096;
-      // Already sorted (distinct and with duplicates): O(N) comparisons via `from[mid - 1] <= from[mid]`.
+      // Already sorted (distinct and with duplicates): O(N) comparisons via natural run scan.
       runMergeCheck(
         Array.from({ length: m }, (_, i) => i),
         { maxCmps: m + 4, minYields: 60 },
@@ -2921,9 +3302,31 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
         i < 32 ? (i < 16 ? 10 : 20) : i < 48 ? 0 : 10,
       );
       runMergeCheck(revTie, { maxCmps: 64 * 10, minYields: 1 });
-      // Strictly reversed sorted blocks (triggers `from[hi - 1] < from[lo]` shortcut):
+      // Strictly reversed sorted blocks:
       const revBlocks = Array.from({ length: m }, (_, i) => (i < m / 2 ? m + i : i - m / 2));
       runMergeCheck(revBlocks, { maxCmps: m * 3, minYields: 40 });
+      // Short natural descending runs (`(g * 7919) % 8000` -> 81 descending runs of ~99; without
+      // natural descending run detection, bottom-up merge sort does > 90,000 comparisons; TimSort
+      // natural runs stay <= 64,000, beating V8 `Array.sort`'s 64,105).
+      runMergeCheck(
+        Array.from({ length: 8_000 }, (_, g) => (g * 7919) % 8_000),
+        { maxCmps: 64_000, minYields: 100 },
+      );
+      // Short natural ascending runs (`(g * 81) % 8000` -> 81 ascending runs of ~99):
+      runMergeCheck(
+        Array.from({ length: 8_000 }, (_, g) => (g * 81) % 8_000),
+        { maxCmps: 64_000, minYields: 100 },
+      );
+      // Short descending runs WITH equal-key runs and ascending tails (exercises `[5, 3, 4]`,
+      // `[5, 5, 3, 4]`, `[5, 5, 6, 4]` edge cases and strict stability):
+      const mixedNatural = Array.from({ length: 1_024 }, (_, i) => {
+        const block = Math.floor(i / 17);
+        const pos = i % 17;
+        if (block % 3 === 0) return (16 - pos) >> 1; // descending with duplicate pairs
+        if (block % 3 === 1) return pos >> 1; // ascending with duplicate pairs
+        return pos === 0 ? 5 : pos === 1 ? 3 : pos === 2 ? 4 : pos % 5; // 2-elem desc + asc
+      });
+      runMergeCheck(mixedNatural, { maxCmps: 1_024 * 12, minYields: 10 });
       // Random with heavy duplicates (stability under full merge):
       const rng = mulberry32(4242);
       runMergeCheck(
@@ -2931,6 +3334,7 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
         { maxCmps: 2_048 * 14, minYields: 40 },
       );
       reach.reach("mergeSortJob fast paths preserve stability and slice yields");
+      reach.reach("mergeSortJob detects natural descending and ascending runs stably");
     }
   }, 60_000);
 
