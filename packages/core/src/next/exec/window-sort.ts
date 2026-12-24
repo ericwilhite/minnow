@@ -2225,6 +2225,31 @@ export class GroupedTopK {
     return projectedRows * rowBytes * 2 <= roomBytes;
   }
 
+  /**
+   * Whether `groups * k` already exceeds `roomBytes` with < 25% of rows dropped, so resident
+   * `GroupedTopK` will inevitably spill and should hand off to `GroupTopKOperator` early instead
+   * of filling memory with per-row top-K insertions first.
+   */
+  shouldFallbackToSpillSort(roomBytes: number, estimatedRows?: number): boolean {
+    const minSample = estimatedRows !== undefined ? 2_048 : 8_192;
+    if (this.rowsIn < minSample) return false;
+    const g = this.#parts.groups;
+    const maxKept = g * this.k;
+    if (maxKept <= TOP_K_GROUP_BUDGET) return false;
+    const dropped = this.rowsIn - this.liveRows;
+    if (dropped * 4 >= this.rowsIn) return false;
+    // Account for stored columns, pre-encoded sort keys, per-group heap/bucket arrays, and the
+    // sort reserve that shares `roomBytes`.
+    const rowBytes = Math.max(
+      64,
+      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + this.#keyRowBytes + 24,
+    );
+    if (estimatedRows !== undefined && estimatedRows > this.rowsIn) {
+      return Math.min(maxKept, estimatedRows) * rowBytes > roomBytes;
+    }
+    return maxKept * rowBytes > roomBytes * 2;
+  }
+
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
   #reown(): WindowOwner<object> {
     const owner = new WindowOwner<object>(

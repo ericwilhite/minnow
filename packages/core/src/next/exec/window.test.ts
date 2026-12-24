@@ -3078,4 +3078,73 @@ describe("window: a streamed partition across ring slides", () => {
     expect(grouped.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
     expect(tight.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
   });
+
+  it("hands off early from GroupedTopK to spill sort when groups * k exceeds roomBytes (C6)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "topk-early-fallback",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    expect(grant).not.toBeNull();
+    const topK = new GroupedTopK(
+      types,
+      [0],
+      [
+        { column: 1, direction: "asc", nulls: "last", collation: null },
+        { column: 2, direction: "asc", nulls: "last", collation: null },
+      ],
+      1000,
+      "row_number",
+      new KeptCharge(grant!),
+      true,
+    );
+    try {
+      // 2,048 rows across 1,500 groups with k=1000 and estimatedRows=1,000,000 at 56 MiB room:
+      // maxKept (1.5M) and estimatedRows (1M) cannot fit in 56 MiB, so fall back immediately.
+      const sample: Row[] = Array.from({ length: 2048 }, (_, i) => [i % 1500, (i * 37) % 10000, i]);
+      for (const batch of batchesOf(types, sample, 1024)) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      expect(topK.shouldFallbackToSpillSort(56 << 20, 1_000_000)).toBe(true);
+      // With ample room (256 MiB), stay resident.
+      expect(topK.shouldFallbackToSpillSort(256 << 20, 1_000_000)).toBe(false);
+    } finally {
+      topK.close();
+      grant!.close();
+    }
+
+    // End-to-end WindowOperator falls back to GroupTopKOperator after the first sample batch
+    // rather than filling memory with 12,000 rows in GroupedTopK first.
+    const rows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+      i % 2000,
+      (i * 104729) % 1000003,
+      1.0,
+      1n,
+      "x",
+      1,
+      i,
+    ]);
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [
+        { column: K, direction: "asc", nulls: "last", collation: null },
+        { column: ID, direction: "asc", nulls: "last", collation: null },
+      ],
+      functions: [{ fn: "rank", arg: null, frame: null, type: BIG }],
+      topK: 1000,
+      estimatedRows: 1_000_000,
+      roomBytes: 56 << 20,
+    };
+    const res = await runWindow(spec, rows, { batchRows: 2048 });
+    checkWindow(spec, rows, res.rows);
+    expect(res.profile.groupedRows).toBe(0);
+    expect(res.profile.sort.rowsIn).toBe(rows.length);
+    // With ample room, stays resident without touching GroupTopKOperator.
+    const resident = await runWindow({ ...spec, roomBytes: 256 << 20 }, rows, { batchRows: 2048 });
+    checkWindow(spec, rows, resident.rows);
+    expect(resident.profile.sort.rowsIn).toBe(0);
+  });
 });

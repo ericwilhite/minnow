@@ -1097,17 +1097,22 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (topK.add(batch)) {
           transfer?.release();
+          const room = this.spec.roomBytes ?? this.#grant.held;
           if (
             !this.#lockedToTopK &&
-            topK.shouldSwitchToGroupedRows(
-              this.spec.roomBytes ?? this.#grant.held,
-              this.spec.estimatedRows,
-            ) &&
+            topK.shouldSwitchToGroupedRows(room, this.spec.estimatedRows) &&
             groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
           ) {
             this.#pending = this.#track(
               this.#groupedLikelyFits ? this.#switchTopKToGrouped() : this.#fallbackTopK(),
             );
+            return "blocked";
+          }
+          if (
+            !this.#lockedToTopK &&
+            topK.shouldFallbackToSpillSort(room, this.spec.estimatedRows)
+          ) {
+            this.#pending = this.#track(this.#fallbackTopK());
             return "blocked";
           }
           return "ready";

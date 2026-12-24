@@ -3513,9 +3513,10 @@ async function emitRange(
   from: number,
   count: number,
   rowNumber: number,
+  rankStep: 0 | 1 = 1,
 ): Promise<void> {
   const done = runSliced(
-    emitJob(emitter, range, from, count, rowNumber, emitter.sorter.slice),
+    emitJob(emitter, range, from, count, rowNumber, emitter.sorter.slice, rankStep),
     emitter.sorter.slice,
     () => {
       emitter.sorter.checkAborted();
@@ -3552,25 +3553,33 @@ class HeldRow {
     return this.store.vectors();
   }
 
-  /** Holds row `row` of `columns` in place of the last one; room is made for it when refused. */
-  async hold(columns: readonly Vector[], row: number): Promise<void> {
+  /** Synchronous fast path for `hold`: stores row without async loan when room already exists. */
+  holdSync(columns: readonly Vector[], row: number): boolean {
     const sorter = this.sorter;
     const { types, keys } = sorter.spec;
     const decodes = sorter.mode !== "keys" && sorter.decodes;
-    for (let attempt = 0; ; attempt++) {
-      this.#drop();
-      const stored = this.store.append(columns, null, row, 1) === 1;
-      if (
-        stored &&
-        (!decodes ||
-          decodeOperands(types, keys, columns, row, row + 1, sorter.pool, this.operands) === 0)
-      )
-        return;
-      this.#drop();
-      if (attempt > 0) throw noRoom("sort", this.store.appendNeed(columns, row), "a held row");
-      const operands = decodes ? operandBytes(types, keys, columns, row, row + 1) : 0;
-      await sorter.io.need(this.store.appendNeed(columns, row) + operands);
-    }
+    this.#drop();
+    const stored = this.store.append(columns, null, row, 1) === 1;
+    if (
+      stored &&
+      (!decodes ||
+        decodeOperands(types, keys, columns, row, row + 1, sorter.pool, this.operands) === 0)
+    )
+      return true;
+    this.#drop();
+    return false;
+  }
+
+  /** Holds row `row` of `columns` in place of the last one; room is made for it when refused. */
+  async hold(columns: readonly Vector[], row: number): Promise<void> {
+    if (this.holdSync(columns, row)) return;
+    const sorter = this.sorter;
+    const { types, keys } = sorter.spec;
+    const decodes = sorter.mode !== "keys" && sorter.decodes;
+    const operands = decodes ? operandBytes(types, keys, columns, row, row + 1) : 0;
+    await sorter.io.need(this.store.appendNeed(columns, row) + operands);
+    if (!this.holdSync(columns, row))
+      throw noRoom("sort", this.store.appendNeed(columns, row), "a held row");
   }
 
   #drop(): void {
@@ -4125,48 +4134,110 @@ export class GroupTopKOperator implements Operator {
   /** External output: the merge, row numbers restarting where the partition changes. */
   async #emitMerged(): Promise<void> {
     const sorter = this.#sorter;
+    const emitter = this.#emitter;
     const k = this.spec.k;
-    await sorter.prepareMerge(() => this.#emitter.prepareMergedOutput());
-    // The partition's first row: rows of one partition have equal partition keys.
+    const isRank = this.spec.ranking === "rank";
+    await sorter.prepareMerge(() => emitter.prepareMergedOutput());
+    // Holds the latest partition (and for `rank`, latest peer sort key when `rank <= k`) across
+    // merged range boundaries; updated only when a partition or rank-relevant key changed.
     const first = new HeldRow(sorter);
     let rowNumber = 0,
       rank = 1;
     try {
       for await (const range of sorter.merge()) {
         const end = range.from + range.count;
+        if (end <= range.from) continue;
+        let runStart = -1,
+          runRank = 0,
+          runStep: 0 | 1 = 1;
+        let needHold = false;
         for (let r = range.from; r < end; r++) {
-          if (
-            first.empty ||
-            !sorter.samePartition(
-              first.vectors,
-              0,
-              range.columns,
-              r,
-              first.operands,
-              range.operands,
-            )
-          ) {
+          const atRangeStart = r === range.from;
+          const prevCols = atRangeStart ? first.vectors : range.columns;
+          const prevRow = atRangeStart ? 0 : r - 1;
+          const prevOps = atRangeStart ? first.operands : range.operands;
+          const newPartition =
+            (atRangeStart && first.empty) ||
+            !sorter.samePartition(prevCols, prevRow, range.columns, r, prevOps, range.operands);
+          if (newPartition) {
             rowNumber = 0;
             rank = 1;
-            await first.hold(range.columns, r);
+            needHold = true;
           } else if (
-            this.spec.ranking === "rank" &&
+            isRank &&
             rank <= k &&
-            !sorter.sameKey(first.vectors, 0, range.columns, r, first.operands, range.operands)
+            !sorter.sameKey(prevCols, prevRow, range.columns, r, prevOps, range.operands)
           ) {
             rank = rowNumber + 1;
-            await first.hold(range.columns, r);
+            needHold = true;
           }
           rowNumber++;
-          const value = this.spec.ranking === "rank" ? rank : rowNumber;
-          if (value <= k) await emitRange(this.#emitter, range, r, 1, value);
-          else if ((r & (SLICE_ROWS - 1)) === 0) {
-            const paced = sorter.pace();
-            if (paced !== null) await paced;
+          const value = isRank ? rank : rowNumber;
+          if (value <= k) {
+            if (runStart < 0) {
+              runStart = r;
+              runRank = value;
+              runStep = 1;
+            } else if (r === runStart + 1 && !newPartition && value === runRank) {
+              runStep = 0;
+            } else if (newPartition || value !== runRank + (r - runStart) * runStep) {
+              const count = r - runStart;
+              const done = sorter.wide ? 0 : emitter.take(range, runStart, count, runRank, runStep);
+              if (done < count || emitter.full) {
+                await emitRange(
+                  emitter,
+                  range,
+                  runStart + done,
+                  count - done,
+                  runRank + done * runStep,
+                  runStep,
+                );
+              }
+              runStart = r;
+              runRank = value;
+              runStep = 1;
+            }
+          } else {
+            if (runStart >= 0) {
+              const count = r - runStart;
+              const done = sorter.wide ? 0 : emitter.take(range, runStart, count, runRank, runStep);
+              if (done < count || emitter.full) {
+                await emitRange(
+                  emitter,
+                  range,
+                  runStart + done,
+                  count - done,
+                  runRank + done * runStep,
+                  runStep,
+                );
+              }
+              runStart = -1;
+            }
+            if ((r & (SLICE_ROWS - 1)) === 0) {
+              const paced = sorter.pace();
+              if (paced !== null) await paced;
+            }
           }
         }
+        if (runStart >= 0) {
+          const count = end - runStart;
+          const done = sorter.wide ? 0 : emitter.take(range, runStart, count, runRank, runStep);
+          if (done < count || emitter.full) {
+            await emitRange(
+              emitter,
+              range,
+              runStart + done,
+              count - done,
+              runRank + done * runStep,
+              runStep,
+            );
+          }
+        }
+        if (needHold && !first.holdSync(range.columns, end - 1)) {
+          await first.hold(range.columns, end - 1);
+        }
       }
-      await this.#emitter.flush();
+      await emitter.flush();
     } finally {
       first.close();
     }

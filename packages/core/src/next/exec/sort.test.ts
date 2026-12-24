@@ -666,4 +666,60 @@ describe("sort: ownership across statements and errors", () => {
     // Raw text is ~700 KiB; omitting the duplicate normalized key keeps spilled bytes well below 2x raw.
     expect(res.profile.spilledBytes).toBeLessThan(1_150_000);
   });
+
+  it("batches spilled GroupTopKOperator merged output across partitions and tied rank runs (C6)", async () => {
+    const types: PhysicalType[] = [INT, INT, TEXT];
+    const keys: SortColumn[] = [{ column: 1, direction: "asc", nulls: "last", collation: null }];
+    // Interleaved partitions and ties across multiple spilled runs force range boundaries inside
+    // tied peer runs and across partition boundaries.
+    const rows: Row[] = Array.from({ length: 6_000 }, (_, i) => [
+      (i * 37) % 12,
+      (i * 13) % 7,
+      `${"p".repeat(120)}${String(i)}`,
+    ]);
+    for (const ranking of ["row_number", "rank"] as const) {
+      const minimum = sortMinimumBytes(types);
+      const cap = Math.max(minimum + 192 * 1024 + (1 << 20), Math.ceil(((minimum + 192 * 1024) * 8) / 7));
+      const governor = new Governor(cap);
+      const spill = new MemorySpillService();
+      const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
+      const sink = new CollectSink(3);
+      const op = new GroupTopKOperator(
+        { types, partitionBy: [0], orderBy: keys, k: 250, ranking },
+        { grant, spill, queryId: 9 },
+        sink,
+      );
+      await drive(new ArraySource(batchesOf(types, rows, { batchRows: 512 })), op);
+      await op.closed;
+      expect(op.profile.runs).toBeGreaterThanOrEqual(2);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+
+      // Compute exact expected (partition, key, rank) multiset.
+      const byPart = new Map<number, Row[]>();
+      for (const r of rows) {
+        const p = r[0] as number;
+        let list = byPart.get(p);
+        if (!list) {
+          list = [];
+          byPart.set(p, list);
+        }
+        list.push(r);
+      }
+      const expected: string[] = [];
+      for (const list of byPart.values()) {
+        list.sort((a, b) => (a[1] as number) - (b[1] as number));
+        let rn = 0,
+          rk = 1;
+        for (let i = 0; i < list.length; i++) {
+          if (i > 0 && list[i]![1] !== list[i - 1]![1]) rk = rn + 1;
+          rn++;
+          const v = ranking === "rank" ? rk : rn;
+          if (v <= 250) expected.push(`${String(list[i]![0])}:${String(list[i]![1])}:${String(v)}`);
+        }
+      }
+      const actual = sink.rows.map((r) => `${String(r[0])}:${String(r[1])}:${String(r[3])}`);
+      expect(actual.sort()).toEqual(expected.sort());
+    }
+  });
 });
