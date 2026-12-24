@@ -3488,8 +3488,11 @@ function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
       // The document of a JSON function in FROM stays with its join.
       const { document, on } = takeRowsDocument(join.on);
       if (on !== undefined) block.predicates.push(...splitAndConditionToPredicates(on));
-      if (document === undefined) delete join.on;
-      else join.on = rowsCondition(document, undefined);
+      if (document !== undefined) join.on = rowsCondition(document, undefined);
+      // The rewrite of a LATERAL adds its keys to the join's condition, and takes a join without
+      // one as `left = right`, here null = null.
+      else if (join.lateral === true) join.on = { kind: "literal", value: true };
+      else delete join.on;
     }
     // Probes of the outer rows repeat the block's other conditions (`probePredicates`). They must
     // not see one that is already taken apart: without its correlation it holds for other rows.
