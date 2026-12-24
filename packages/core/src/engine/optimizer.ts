@@ -515,6 +515,9 @@ function runJoinScopeAndCorrelation(
           kind: "column",
           reference: `${source.alias}.${column}`,
         };
+        if (column.includes(".")) {
+          rememberIdentifierSource(rightExpr, [source.alias, column], [true, true]);
+        }
         if (mergedSet.has(column)) {
           const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
           if (leftOwners.length > 1) {
@@ -641,10 +644,23 @@ function runJoinScopeAndCorrelation(
     const check = (expression: Expression): void => {
       if (expression.kind === "subquery" || expression.kind === "exists") return;
       if (expression.kind === "column") {
-        const dot = expression.reference.indexOf(".");
-        if (dot !== -1) {
-          const qualifier = expression.reference.slice(0, dot);
-          const col = expression.reference.slice(dot + 1);
+        const idSrc = identifierSource(expression);
+        const dot = idSrc === undefined ? expression.reference.indexOf(".") : -1;
+        const qualifier =
+          idSrc !== undefined
+            ? idSrc.parts.length >= 2
+              ? idSrc.parts[0]
+              : undefined
+            : dot !== -1
+              ? expression.reference.slice(0, dot)
+              : undefined;
+        const col =
+          idSrc !== undefined
+            ? (idSrc.parts.at(-1) ?? expression.reference)
+            : dot !== -1
+              ? expression.reference.slice(dot + 1)
+              : expression.reference;
+        if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
             if (allKnown) {
@@ -662,12 +678,12 @@ function runJoinScopeAndCorrelation(
           }
           return;
         }
-        const localOwners = innerInfo.byColumn.get(expression.reference) ?? [];
+        const localOwners = innerInfo.byColumn.get(col) ?? [];
         if (localOwners.length > 1) {
-          throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
+          throw new TypeError(`column reference "${col}" is ambiguous`);
         }
         if (localOwners.length === 0 && allKnown) {
-          throw new TypeError(`column "${expression.reference}" does not exist`);
+          throw new TypeError(`column "${col}" does not exist`);
         }
         return;
       }
@@ -750,15 +766,21 @@ function runJoinScopeAndCorrelation(
     node: Extract<Expression, { kind: "column" }>,
     scope: ScopeInfo,
   ): void => {
-    const replacement = scope.byColumnExpr.get(node.reference)?.[0];
+    const idSrc = identifierSource(node);
+    const colName = idSrc?.parts.length === 1 ? (idSrc.parts[0] ?? node.reference) : node.reference;
+    const replacement = scope.byColumnExpr.get(colName)?.[0];
     if (replacement !== undefined && replacement.kind !== "column") {
       delete (node as { reference?: string }).reference;
       Object.assign(node, columnValue(replacement));
     } else {
+      const owner = scope.byColumn.get(colName)?.[0] ?? "";
       node.reference =
-        replacement?.kind === "column"
-          ? replacement.reference
-          : `${scope.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`;
+        replacement?.kind === "column" ? replacement.reference : `${owner}.${colName}`;
+      if (replacement?.kind === "column") {
+        copyIdentifierSource(replacement, node);
+      } else if (colName.includes(".") && owner !== "") {
+        rememberIdentifierSource(node, [owner, colName], [true, true]);
+      }
     }
   };
   const validateBlockScope = (
@@ -965,10 +987,23 @@ function runJoinScopeAndCorrelation(
       if (skipExprs?.has(node) === true) return;
       recordExprs?.add(node);
       if (node.kind === "column") {
-        const dot = node.reference.indexOf(".");
-        if (dot !== -1) {
-          const qualifier = node.reference.slice(0, dot);
-          const col = node.reference.slice(dot + 1);
+        const idSrc = identifierSource(node);
+        const dot = idSrc === undefined ? node.reference.indexOf(".") : -1;
+        const qualifier =
+          idSrc !== undefined
+            ? idSrc.parts.length >= 2
+              ? idSrc.parts[0]
+              : undefined
+            : dot !== -1
+              ? node.reference.slice(0, dot)
+              : undefined;
+        const col =
+          idSrc !== undefined
+            ? (idSrc.parts.at(-1) ?? node.reference)
+            : dot !== -1
+              ? node.reference.slice(dot + 1)
+              : node.reference;
+        if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
             if (forbiddenAliases.has(qualifier) || allKnown) {
@@ -986,10 +1021,10 @@ function runJoinScopeAndCorrelation(
           }
           return;
         }
-        if (selectAliases?.has(node.reference) === true) return;
-        const localOwners = currentScope.byColumn.get(node.reference) ?? [];
+        if (selectAliases?.has(col) === true) return;
+        const localOwners = currentScope.byColumn.get(col) ?? [];
         if (localOwners.length > 1) {
-          throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+          throw new TypeError(`column reference "${col}" is ambiguous`);
         }
         if (localOwners.length === 1 && qualifyBareInPlace && currentScope.allKnown) {
           replaceColumnInPlace(node, currentScope);
@@ -998,10 +1033,10 @@ function runJoinScopeAndCorrelation(
         if (localOwners.length === 0) {
           let resolvedNode: ScopeChain | null = null;
           for (let entry = enclosingScopes; entry !== null; entry = entry.parent) {
-            const owners = entry.scope.byColumn.get(node.reference) ?? [];
+            const owners = entry.scope.byColumn.get(col) ?? [];
             if (owners.length === 0) continue;
             if (owners.length > 1) {
-              throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+              throw new TypeError(`column reference "${col}" is ambiguous`);
             }
             resolvedNode = entry;
             break;
@@ -1009,26 +1044,18 @@ function runJoinScopeAndCorrelation(
           if (resolvedNode !== null) {
             const resolvedOuter = resolvedNode.scope;
             if (qualifyOuterInPlace && resolvedOuter.allKnown) {
-              const replacement: Expression = resolvedOuter.byColumnExpr.get(
-                node.reference,
-              )?.[0] ?? {
+              const replacement: Expression = resolvedOuter.byColumnExpr.get(col)?.[0] ?? {
                 kind: "column",
-                reference: `${resolvedOuter.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`,
+                reference: `${resolvedOuter.byColumn.get(col)?.[0] ?? ""}.${col}`,
               };
-              checkShadowedOuterAliases(
-                node.reference,
-                replacement,
-                currentScope,
-                enclosingScopes,
-                resolvedNode,
-              );
+              checkShadowedOuterAliases(col, replacement, currentScope, enclosingScopes, resolvedNode);
               replaceColumnInPlace(node, resolvedOuter);
             }
             return;
           }
           // The alias of a source in scope is its whole row (`expandRowReferences`).
-          if (allKnown && findScopeByAlias(chain, node.reference) === undefined) {
-            throw new TypeError(`column "${node.reference}" does not exist`);
+          if (allKnown && findScopeByAlias(chain, col) === undefined) {
+            throw new TypeError(`column "${col}" does not exist`);
           }
         }
         return;
@@ -1123,48 +1150,60 @@ function runJoinScopeAndCorrelation(
     const makeRewrite = (currentScope: ScopeInfo, qualifySingleOwner: boolean) => {
       const nextOuter = pushScope(currentScope, outerScopes);
       const rewrite = (expression: Expression): Expression => {
-        if (expression.kind === "column" && !expression.reference.includes(".")) {
-          const localOwners = currentScope.byColumn.get(expression.reference) ?? [];
-          if (localOwners.length > 0) {
-            if (qualifySingleOwner && localOwners.length === 1) {
-              changedReferences.push(expression.reference);
-              const expr = currentScope.byColumnExpr.get(expression.reference)?.[0];
+        if (expression.kind === "column") {
+          const idSrc = identifierSource(expression);
+          const isUnqualified =
+            idSrc !== undefined ? idSrc.parts.length === 1 : !expression.reference.includes(".");
+          if (isUnqualified) {
+            const colName =
+              idSrc !== undefined ? (idSrc.parts[0] ?? expression.reference) : expression.reference;
+            const localOwners = currentScope.byColumn.get(colName) ?? [];
+            if (localOwners.length > 0) {
+              if (qualifySingleOwner && localOwners.length === 1) {
+                changedReferences.push(colName);
+                const expr = currentScope.byColumnExpr.get(colName)?.[0];
+                const ownerAlias = localOwners[0] ?? "";
+                const replacement: Expression =
+                  expr !== undefined
+                    ? clonePlanTree(expr)
+                    : { kind: "column", reference: `${ownerAlias}.${colName}` };
+                if (replacement.kind === "column" && colName.includes(".") && ownerAlias !== "") {
+                  rememberIdentifierSource(replacement, [ownerAlias, colName], [true, true]);
+                }
+                copyJsonCall(expression, replacement);
+                return replacement;
+              }
+              return expression;
+            }
+            for (let outerNode = outerScopes; outerNode !== null; outerNode = outerNode.parent) {
+              const outer = outerNode.scope;
+              const aliases = outer.byColumn.get(colName) ?? [];
+              if (aliases.length === 0) continue;
+              if (aliases.length > 1) {
+                throw new TypeError(`column reference "${colName}" is ambiguous`);
+              }
+              const expr = outer.byColumnExpr.get(colName)?.[0];
+              const ownerAlias = aliases[0] ?? "";
               const replacement: Expression =
                 expr !== undefined
                   ? clonePlanTree(expr)
-                  : {
-                      kind: "column",
-                      reference: `${localOwners[0] ?? ""}.${expression.reference}`,
-                    };
+                  : { kind: "column", reference: `${ownerAlias}.${colName}` };
+              if (replacement.kind === "column" && colName.includes(".") && ownerAlias !== "") {
+                rememberIdentifierSource(replacement, [ownerAlias, colName], [true, true]);
+              }
+              checkShadowedOuterAliases(
+                colName,
+                replacement,
+                currentScope,
+                outerScopes,
+                outerNode,
+              );
+              changedReferences.push(colName);
               copyJsonCall(expression, replacement);
               return replacement;
             }
             return expression;
           }
-          for (let outerNode = outerScopes; outerNode !== null; outerNode = outerNode.parent) {
-            const outer = outerNode.scope;
-            const aliases = outer.byColumn.get(expression.reference) ?? [];
-            if (aliases.length === 0) continue;
-            if (aliases.length > 1) {
-              throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
-            }
-            const expr = outer.byColumnExpr.get(expression.reference)?.[0];
-            const replacement: Expression =
-              expr !== undefined
-                ? clonePlanTree(expr)
-                : { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
-            checkShadowedOuterAliases(
-              expression.reference,
-              replacement,
-              currentScope,
-              outerScopes,
-              outerNode,
-            );
-            changedReferences.push(expression.reference);
-            copyJsonCall(expression, replacement);
-            return replacement;
-          }
-          return expression;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") {
           const innerInfo = resolveBlock(

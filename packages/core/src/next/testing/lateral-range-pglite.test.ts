@@ -1578,3 +1578,43 @@ it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key ref
     for (const name of ["b1_p", "b1_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
   }
 }, 60_000);
+
+it("matches PostgreSQL for quoted dotted columns inside EXISTS, WHERE EXISTS, IN, and scalar subqueries beside chained LATERALs (B3)", async () => {
+  core = await new StorageCore().open();
+  await both('CREATE TABLE b3_p(id INT PRIMARY KEY, a INT, "a.b" INT)');
+  await both("CREATE TABLE b3_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO b3_p VALUES (1,10,5),(2,20,15),(3,30,25),(4,40,99),(5,50,NULL)");
+    await both("INSERT INTO b3_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,3,35)");
+    resetLateralRewriteFallbackCounts();
+    const chain =
+      "FROM b3_p p, " +
+      "LATERAL (SELECT max(b.v) AS x FROM b3_e b WHERE b.v < p.a) l, " +
+      "LATERAL (SELECT min(c.v) AS y FROM b3_e c WHERE c.v > l.x) l2";
+    for (const sql of [
+      `SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z ${chain} ORDER BY 1`,
+      `SELECT p.id, l2.y ${chain} WHERE EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") ORDER BY 1`,
+      `SELECT p.id, l2.y ${chain} WHERE "a.b" IN (SELECT q.v FROM b3_e q WHERE q.v <= l2.y) ORDER BY 1`,
+      `SELECT p.id, (SELECT max(q.id) FROM b3_e q WHERE q.v = "a.b") AS s ${chain} ORDER BY 1`,
+      // Also single LATERAL (unshared path) reading unqualified "a.b" inside EXISTS.
+      'SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z FROM b3_p p, ' +
+        "LATERAL (SELECT max(b.v) AS x FROM b3_e b WHERE b.v < p.a) l ORDER BY 1",
+    ]) {
+      await matches(sql);
+    }
+    const lowered = core.lowerer.lower(
+      `SELECT p.id, EXISTS (SELECT 1 FROM b3_e q WHERE q.v = "a.b") AS z ${chain} ORDER BY 1`,
+      core.context(),
+    );
+    expect(lowered.kind).toBe("query");
+    if (lowered.kind === "query") {
+      expect(lowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b3_p", "b3_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);
