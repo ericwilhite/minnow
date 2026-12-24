@@ -67,6 +67,35 @@ describe("idle publish (ruling R10)", () => {
     await harness.close();
   });
 
+  it("settles beside a reader that holds the retired space, which goes with the reader", async () => {
+    const harness = new Harness("strict", "memory", 8, undefined, {
+      merges: { fanIn: 2 },
+      idleGarbageBytes: 1,
+    });
+    const path = await harness.open();
+    const t = await table(path);
+    await load(path, t, 0, 40);
+    await path.quiesce();
+    const reader = path.pin();
+    await load(path, t, 40, 40);
+    await path.quiesce();
+    await pause(400);
+    // The merges retired runs the reader's root still reaches. They pass the garbage bound, and no
+    // publication frees them.
+    const bound = 0.05 * harness.space.stats.dataBytes;
+    expect(harness.space.stats.waitingBytes).toBeGreaterThan(bound);
+    expect(harness.space.stats.awaitingPublishBytes).toBeLessThanOrEqual(bound);
+    const published = path.maintenance.idlePublishes;
+    await pause(600);
+    expect(path.maintenance.idlePublishes).toBe(published);
+    reader.release();
+    await harness.space.settled?.();
+    expect(harness.space.stats.waitingBytes).toBeLessThanOrEqual(bound);
+    expect(path.maintenance.idlePublishes).toBe(published);
+    await harness.space.audit();
+    await harness.close();
+  });
+
   it("does nothing under the garbage bound, and waits while a transaction is open", async () => {
     const quiet = new Harness("strict", "memory", 8, undefined, { merges: { fanIn: 2 } });
     let path = await quiet.open();

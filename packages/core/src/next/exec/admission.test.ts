@@ -165,3 +165,37 @@ it("unwraps DeferredGrant in allocatableFree and forwards reclaimRoom to its tar
   fixed.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+it("lends a required step from the reserve when nothing else is left, and takes it back", async () => {
+  const governor = new Governor(8 * 1024 * 1024);
+  const fixed = await governor.admit({ label: "fixed", minimumBytes: 1024, spillable: true });
+  const extra = await governor.admit({ label: "extra", minimumBytes: 0, spillable: true });
+  for (const bounded of [false, true]) {
+    const grant = new ReservedGrant(fixed, extra, 1024, null, bounded, undefined, false, true);
+    expect(grant.allocate(1024)).toBe(true);
+    const other = await governor.admit({
+      label: "other",
+      minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+      spillable: false,
+    });
+    expect(await grant.reclaimRoom(32, undefined, true)).toBe(false);
+    expect(grant.allocate(32)).toBe(false);
+    const loan = await grant.borrowRequired(32);
+    expect(loan?.bytes).toBe(32);
+    expect(grant.allocate(33)).toBe(false);
+    expect(grant.allocate(32)).toBe(true);
+    // One loan at a time.
+    expect(await grant.borrowRequired(32)).toBeNull();
+    grant.free(32);
+    loan?.repay();
+    loan?.repay();
+    expect(governor.loanedBytes).toBe(0);
+    expect(grant.allocate(32)).toBe(false);
+    other.close();
+    grant.close();
+    expect(await grant.borrowRequired(32)).toBeNull();
+  }
+  fixed.close();
+  extra.close();
+  expect(governor.usedBytes).toBe(0);
+});

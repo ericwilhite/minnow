@@ -55,6 +55,7 @@
  * without changing the owner's epoch. Ordinary I/O checks epoch; publication checks full identity.
  * Missing identifies a fresh store; malformed/exhausted records refuse, never reset.
  */
+import { estimatedRoom } from "./persistence.js";
 import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 import { DurableFormatError, ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
@@ -1075,6 +1076,10 @@ class IdbSession implements StoreSession {
   async dataLength(): Promise<number> {
     this.#live();
     return this.#currentDataLength();
+  }
+
+  estimateRoom(): Promise<number | null> {
+    return estimatedRoom();
   }
 
   logLength(): number {

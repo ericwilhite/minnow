@@ -125,6 +125,11 @@ export class IndexBuild {
     return this.#built.flatMap((built) => built.runs);
   }
 
+  /** The same runs as `SortedRuns` takes them: a list per sorted run. */
+  get lists(): ReadonlyArray<readonly RunRef[]> {
+    return this.#built.map((built) => built.runs);
+  }
+
   /** The writers whose extents `runs` are: the publication that names the runs takes them. */
   get writers(): readonly ExtentWriter[] {
     return this.#built.map((built) => built.writer);
@@ -164,7 +169,7 @@ export class IndexBuild {
    * checked each piece's own keys (`KeyDelta.repeatedKey`) before it was written.
    */
   repeatedKey(): Promise<Uint8Array | null> {
-    const lists = this.#built.map((built) => built.runs);
+    const { lists } = this;
     // Keys written in order (serial ids) make runs that share no key range: nothing to read.
     if (distinctRuns(this.#built)) return Promise.resolve(null);
     return this.host.step(() => {
@@ -352,8 +357,13 @@ export class IndexFill {
     const own = this.#delta;
     if (own === null) return;
     await this.write(own.delta);
+    this.clear();
+  }
+
+  /** Frees the delta unwritten. */
+  clear(): void {
+    this.#delta?.delta.releaseCharge();
     this.#delta = null;
-    own.delta.releaseCharge();
   }
 
   /** Writes `delta`, which its caller keeps and frees, to the build's runs. */
@@ -376,8 +386,7 @@ export class IndexFill {
 
   /** Gives back what no memtable took: the build ended, failed or was given up. */
   async close(): Promise<void> {
-    this.#delta?.delta.releaseCharge();
-    this.#delta = null;
+    this.clear();
     if (!this.#installed && this.#build !== null) await this.discard(this.#build);
   }
 }

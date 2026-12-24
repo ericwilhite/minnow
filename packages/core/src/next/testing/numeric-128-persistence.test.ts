@@ -99,3 +99,28 @@ for (const [what, setup, write] of WRITES)
       await owner.close();
     }
   }, 60_000);
+
+// A default past int64 is kept as one bigint (lower/literals.ts). Compaction writes it into the rows
+// that were stored before the column, and refused it as past 128 bits: every compact() of the table
+// failed, and its automatic maintenance with it.
+it.each(["9999999999999999999999.25", AT_MAX, AT_MIN])(
+  "compacts rows stored before a NUMERIC column with the default %s",
+  async (value) => {
+    const owner = await publicOwner({ capBytes: 64 << 20 }),
+      db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+      await db.execute("INSERT INTO t SELECT n FROM generate_series(1, 200) x(n)");
+      await owner.core.harness.path.flush();
+      await db.execute(`ALTER TABLE t ADD COLUMN n NUMERIC(100, 2) DEFAULT ${value}`);
+      await db.execute("DELETE FROM t WHERE id > 5");
+      expect((await db.compact()).groupsRewritten).toBe(1);
+      const rows = await db.query("SELECT id, n::text AS n FROM t ORDER BY id");
+      expect(rows.rows()).toEqual([1, 2, 3, 4, 5].map((id) => ({ id, n: value })));
+      expect(await db.checkIntegrity()).toMatchObject({ ok: true, issues: [] });
+    } finally {
+      await owner.close();
+    }
+  },
+  60_000,
+);

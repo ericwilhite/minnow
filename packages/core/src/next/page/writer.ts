@@ -47,8 +47,8 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  * - Input vectors may be flat, constant or dictionary. Their type must equal the column's.
  * - Decimals (DECISIONS.md C2): a declared NUMERIC(p, s) is a fixed-scale chunk (a value at
  *   another scale is a `RangeError`); an unconstrained NUMERIC is a mixed-scale chunk that keeps
- *   every value's own scale. int64 and int128 coefficients are stored; coefficients past 128 bits
- *   (`bigint[]`) raise `UnsupportedPageLayoutError` (no stored form yet).
+ *   every value's own scale. Coefficients of at most 128 bits are stored in every form; larger ones
+ *   (only a `bigint[]` can hold one) raise `UnsupportedPageLayoutError` (no stored form yet).
  */
 import type { ChunkData, ColumnChunk, PageEntry, StatValue } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
@@ -97,7 +97,7 @@ import {
   MAX_VALUE_BYTES,
   VALUE_PART_BYTES,
 } from "./large-value.js";
-import { int128At, setInt128 } from "../vector/int128.js";
+import { INT128_MAX, INT128_MIN, int128At, setInt128 } from "../vector/int128.js";
 import { encodeSortKey } from "../keys/key-encoding.js";
 import { AggregateFold } from "./aggregate-fold.js";
 import { tryEncodeGroupAggregate } from "../format/group-aggregate.js";
@@ -937,8 +937,6 @@ class DecimalWriter extends ColumnWriter {
     const data = flat.data;
     if (data.layout !== "decimal") throw new TypeError("Expected decimal data");
     const coefficients = data.coefficients;
-    if (coefficients.repr === "wide")
-      throw new UnsupportedPageLayoutError("NUMERIC coefficients past 128 bits are not stored yet");
     const words =
       coefficients.repr === "int64"
         ? new Int32Array(
@@ -972,6 +970,17 @@ class DecimalWriter extends ColumnWriter {
         this.limbs[slot + 1] = coefficients.limbs[row * 4 + 1] ?? 0;
         this.limbs[slot + 2] = coefficients.limbs[row * 4 + 2] ?? 0;
         this.limbs[slot + 3] = coefficients.limbs[row * 4 + 3] ?? 0;
+        continue;
+      }
+      if (coefficients.repr === "wide") {
+        // The form is not the size: a column's stored default past int64 (`ColumnDef.missing`,
+        // lower/literals.ts) is wide, and a compaction writes it into the rows that lack it.
+        const value = coefficients.values[row] ?? 0n;
+        if (value < INT128_MIN || value > INT128_MAX)
+          throw new UnsupportedPageLayoutError(
+            "NUMERIC coefficients past 128 bits are not stored yet",
+          );
+        setInt128(this.limbs, at + k, value);
         continue;
       }
       let low: number;

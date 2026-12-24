@@ -149,6 +149,44 @@ it("reserves a waiting read before another breaker can retake the released bytes
   }
 });
 
+/**
+ * A queued request keeps free room from growth its owner can do without (it spills), never from
+ * growth a running statement fails without. The queued one is still served when that one ends.
+ */
+it("gives required growth the free room beside a queued request, and optional growth none", async () => {
+  const gov = new Governor(16 * MiB),
+    room = gov.capBytes - gov.reserveBytes,
+    running = await gov.admit({ label: "running", minimumBytes: 0, spillable: true }),
+    other = await gov.admit({ label: "other", minimumBytes: 0, spillable: true });
+  expect(running.allocate(4 * MiB)).toBe(true);
+  let served = false;
+  const waiting = gov
+    .admit({ label: "waiting", minimumBytes: room - MiB, spillable: true })
+    .then((grant) => {
+      served = true;
+      return grant;
+    });
+  await Promise.resolve();
+  expect(gov.queueLengths.admissions).toBe(1);
+  // 8 MiB are free, and the queued request does not fit in them.
+  expect(await running.reclaimRoom?.(32)).toBe(false);
+  expect(running.tryGrow(32)).toBe(false);
+  expect(await running.reclaimRoom?.(32, undefined, true)).toBe(true);
+  expect(running.allocate(32)).toBe(true);
+  // Never more than is free: the reserve stays, and nobody else's memory is taken.
+  const free = room - gov.usedBytes;
+  expect(await other.reclaimRoom?.(free + 1, undefined, true)).toBe(false);
+  expect(await other.reclaimRoom?.(free, undefined, true)).toBe(true);
+  expect(gov.usedBytes).toBe(room);
+  other.close();
+  expect(served).toBe(false);
+  running.close();
+  const grant = await waiting;
+  expect(gov.usedBytes).toBe(room - MiB);
+  grant.close();
+  expect(gov.usedBytes).toBe(0);
+});
+
 it("re-evaluates free room when parallel column reads share a grant", async () => {
   const gov = new Governor(8 * MiB),
     holder = await gov.admit({ label: "holder", minimumBytes: 7 * MiB, spillable: true }),
