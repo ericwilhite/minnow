@@ -280,12 +280,12 @@ export class FilterOperator implements Operator {
               } else {
                 await next.wait;
               }
-              if (this.#aborted) throw this.#reason;
+              this.#check();
               sel =
                 host && host.nodeCount > 0
                   ? await host.continueAsync(() => this.#predicate.select(batch))
                   : this.#predicate.select(batch);
-              if (this.#aborted) throw this.#reason;
+              this.#check();
               break;
             } catch (retryError) {
               if (

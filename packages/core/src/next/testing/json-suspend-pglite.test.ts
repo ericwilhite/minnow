@@ -81,7 +81,7 @@ afterAll(async () => {
 it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-plans, sequences, and concurrency", async () => {
   const scenario = fc.record({
     every: fc.constantFrom(1, 2, 3),
-    limitKind: fc.constantFrom("before", "past") as fc.Arbitrary<"before" | "past">,
+    limitKind: fc.constantFrom<"before" | "past">("before", "past"),
     kind: fc.constantFrom(
       "filter_downstream_error",
       "project_downstream_error",
@@ -115,7 +115,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
           if (kind === "filter_downstream_error") {
             reach.reach("filter suspension with downstream data error");
             // FilterOperator suspends on d->>'a' and pushes directly into Project(10/z) -> Limit.
-            const sql = `SELECT id, 10 / z AS r FROM j WHERE d->>'a' IS NOT NULL LIMIT ${limit}`;
+            const sql = `SELECT id, 10 / z AS r FROM j WHERE d->>'a' IS NOT NULL LIMIT ${String(limit)}`;
             if (limitKind === "past") {
               await pair.compare(sql);
             } else {
@@ -131,7 +131,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             // ProjectOperator suspends on d->>'a' and pushes into downstream Filter(10/z > 0) -> Limit.
             const sql = `SELECT id, a FROM (
               SELECT id, z, d->>'a' AS a FROM j
-            ) sub WHERE 10 / z > 0 LIMIT ${limit}`;
+            ) sub WHERE 10 / z > 0 LIMIT ${String(limit)}`;
             if (limitKind === "past") {
               await pair.compare(sql);
             } else {
@@ -144,7 +144,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             }
           } else if (kind === "insert_limit") {
             await pair.run("DELETE FROM dst");
-            const insertSql = `INSERT INTO dst SELECT id, 10 / z FROM j WHERE d->>'a' IS NOT NULL LIMIT ${limit}`;
+            const insertSql = `INSERT INTO dst SELECT id, 10 / z FROM j WHERE d->>'a' IS NOT NULL LIMIT ${String(limit)}`;
             if (limitKind === "past") {
               reach.reach("INSERT SELECT aborted by downstream error under LIMIT");
               await pair.compare(insertSql);
@@ -159,7 +159,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             reach.reach("init-plan retry with downstream error");
             const sql = `SELECT id, 10 / z AS r FROM j
               WHERE d->>'a' IS NOT NULL AND id >= (SELECT min(id) FROM j)
-              LIMIT ${limit}`;
+              LIMIT ${String(limit)}`;
             if (limitKind === "past") {
               await pair.compare(sql);
             } else {
@@ -175,7 +175,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
               await pair.compare(
                 `INSERT INTO dst SELECT id, 10 / z FROM j
                  WHERE id >= (SELECT min(id) FROM j) AND d->>'a' IS NOT NULL
-                 LIMIT ${limit}`,
+                 LIMIT ${String(limit)}`,
               );
               await pair.compare("SELECT count(*) FROM dst");
             }
@@ -183,7 +183,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             reach.reach("sequence retry with downstream error");
             const sql = `SELECT id, a FROM (
               SELECT id, z, nextval('s_c1') AS seq, d->>'a' AS a FROM j
-            ) sub WHERE 10 / z > 0 LIMIT ${limit}`;
+            ) sub WHERE 10 / z > 0 LIMIT ${String(limit)}`;
             const pRes = await pair.postgres(sql);
             let mError: string | undefined;
             let mCount = 0;
@@ -202,7 +202,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             reach.reach("volatile nextval with JSON");
             const lim = Math.min(30, limit);
             const sql = `SELECT id, nextval('s_c2') AS n, d->>'a' AS a, d->'o'->>'k' AS k
-              FROM j WHERE d->>'a' IS NOT NULL AND id <= ${lim} ORDER BY id`;
+              FROM j WHERE d->>'a' IS NOT NULL AND id <= ${String(lim)} ORDER BY id`;
             const pRes = await pair.postgres(sql);
             expect(pRes.error).toBeUndefined();
             const mRes = await seqDb.execute<{
@@ -221,7 +221,7 @@ it("generated forced-yield suspension matches PGlite across errors, LIMIT, init-
             expect([[String(mCur.rows()[0]?.currval)]]).toEqual(pCur.rows);
           } else {
             reach.reach("concurrent suspending queries");
-            const q1 = `SELECT id, d->>'a' AS a FROM j WHERE d->'o'->>'k' IS NOT NULL ORDER BY id LIMIT ${Math.min(25, limit)}`;
+            const q1 = `SELECT id, d->>'a' AS a FROM j WHERE d->'o'->>'k' IS NOT NULL ORDER BY id LIMIT ${String(Math.min(25, limit))}`;
             const q2 = `SELECT id, 10 / z AS r FROM j WHERE d->>'a' IS NOT NULL ORDER BY id LIMIT 45`;
             const q3 = `SELECT count(*) AS c FROM j WHERE d->>'a' = 'v' || id AND d->'o'->>'k' = 'k' || id`;
             const [m1, m2, m3] = await Promise.all([
@@ -344,8 +344,10 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
                 expect(draws.length).toBe(200);
                 expect(rows.length).toBe(200);
                 for (let i = 0; i < 200; i++) {
-                  const row = rows[i]!;
-                  const expected = draws[i]! < 0.5 ? `v${row.id}` : `k${row.id}`;
+                  const row = rows[i];
+                  const draw = draws[i];
+                  if (row === undefined || draw === undefined) throw new Error("Missing row/draw");
+                  const expected = draw < 0.5 ? `v${String(row.id)}` : `k${String(row.id)}`;
                   expect(row.picked).toBe(expected);
                 }
               } finally {
@@ -388,7 +390,7 @@ it("volatile random() and gen_random_uuid() are never re-evaluated on suspension
               expect(rows.length).toBe(200);
               const unique = new Set(rows.map((r) => r.u));
               expect(unique.size).toBe(200);
-              for (const r of rows) expect(r.a).toBe(`v${r.id}`);
+              for (const r of rows) expect(r.a).toBe(`v${String(r.id)}`);
             }
           },
         ),
@@ -430,10 +432,11 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     16,
   );
   const host: RowExpressionHost = ensureRowExpressionHost(arena);
-  const out = arena.flat({ kind: "int32" });
+  const out = arena.flat({ kind: "int32", bits: 32 });
   const values = (out.vector.data as { values: Int32Array }).values;
   let calls = 0;
   const node: SlicedEvalNode = {
+    // eslint-disable-next-line require-yield -- synchronous test kernel
     *run(batch: Batch, rows: Selection | null) {
       calls++;
       values.fill(-1);
@@ -452,7 +455,9 @@ it("RowExpressionHost invalidates cached node output when the same node is evalu
     reset() {
       values.fill(-1);
     },
-    discard() {},
+    discard() {
+      values.fill(-1);
+    },
   };
   host.memory(node);
   const batch: Batch = { length: 4, columns: [], selection: null };
