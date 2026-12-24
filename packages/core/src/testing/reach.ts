@@ -63,6 +63,31 @@ export const COMPACTION_TYPES_REACH = [
   "reopened after the rewrite",
 ] as const;
 
+/** next/testing/maintenance-generated-pglite.test.ts: what its histories met between their writes. */
+export const MAINTENANCE_GENERATED_REACH = [
+  "store memory",
+  "store sim",
+  "store opfs",
+  "store indexeddb",
+  "row groups rewritten",
+  "row groups moved lower",
+  "empty row groups dropped",
+  "index runs merged",
+  "power loss",
+  "old snapshot read",
+  "old cursor read",
+  "live query read",
+  "as many NULLs in a group as a snapshot sees rows",
+  "settled beside a reader",
+  "reindexed",
+  "exported and imported",
+  "transaction undone",
+  "column added with a default",
+  "column dropped",
+  "full-text index",
+  "filter on an indexed column",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",

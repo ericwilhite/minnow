@@ -11,6 +11,7 @@ export async function publicOwner(
     planCacheBytes?: number;
     capBytes?: number;
     transactionIdleTimeoutMs?: number;
+    abandonedStreamMs?: number;
     /** The write path's memtable rows and tuning (write/test-support.ts `Harness`). */
     memtableRows?: number;
     tuning?: ConstructorParameters<typeof StorageCore>[1];
@@ -37,6 +38,9 @@ export async function publicOwner(
     ...(options.transactionIdleTimeoutMs === undefined
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
+    ...(options.abandonedStreamMs === undefined
+      ? {}
+      : { abandonedStreamMs: options.abandonedStreamMs }),
   });
   const channel = new MessageChannel();
   const client = new ProtocolClient();

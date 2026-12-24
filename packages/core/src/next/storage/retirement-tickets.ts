@@ -28,6 +28,8 @@ export class RetirementTickets {
   #headGeneration: number | null = null;
   #tail = 0;
   #waiting = 0;
+  /** The newest committed ticket: the only one whose space may still wait for a publish. */
+  #newest = { generation: -1, bytes: 0 };
   #prepared: Ticket | null = null;
   /**
    * Set when a reclaim failed after handing some of the head ticket's ranges to `release`: the
@@ -42,6 +44,13 @@ export class RetirementTickets {
   }
   get waitingBytes(): number {
     return this.#waiting;
+  }
+  /**
+   * The bytes of `waitingBytes` that the publish after `generation` (the current one) makes
+   * eligible. Older tickets have had that publish: they wait only for an older pin.
+   */
+  awaitingPublish(generation: number): number {
+    return this.#newest.generation >= generation ? this.#newest.bytes : 0;
   }
   /**
    * True when `reclaim(generation, oldestPin)` is known, without I/O, to release nothing: there is
@@ -141,6 +150,7 @@ export class RetirementTickets {
     }
     this.#tail = ticket.handle;
     this.#waiting += ticket.bytes;
+    this.#newest = { generation: ticket.generation, bytes: ticket.bytes };
   }
   async abort(): Promise<void> {
     const ticket = this.#prepared;

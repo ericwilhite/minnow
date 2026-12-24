@@ -356,6 +356,18 @@ for the semver and stored-format compatibility policy.
 - **Built JSON when memory is short (`@minnowdb/core`).** `jsonb_build_object()` and
   `jsonb_build_array()` could return `NULL` for a whole block of rows when the memory cap refused
   them a larger buffer, so a join or filter on the value lost rows. They now return every value.
+- **Long read transactions (`@minnowdb/core`).** A read transaction could count the `NULL`s of newer
+  rows as its own when both were stored together, by automatic maintenance or `db.compact()`.
+  `GROUP BY`, `DISTINCT`, and `PERCENTILE_CONT` in it could then fail with an internal error, and
+  `AVG` of a `DOUBLE PRECISION` column whose sum is out of range could give a wrong result instead of
+  SQLSTATE `22003`. Both now match PostgreSQL.
+- **Large `NUMERIC` defaults (`@minnowdb/core`).** After `ALTER TABLE ... ADD COLUMN` with a `NUMERIC`
+  default of more than about 18 digits, `db.compact()` and automatic maintenance failed on that table
+  every time. They now work. No stored value was wrong.
+- **Idle databases with an open reader (`@minnowdb/core`).** After a large delete or a compaction, an
+  idle database with an open read transaction or cursor kept writing to storage about 10 times a
+  second until the reader closed, and `db.checkIntegrity()` could run without end. It now goes quiet,
+  and the space is free again when the reader closes.
 - **Indexes larger than the memory cap (`@minnowdb/core`).** `CREATE INDEX` on a table that already
   has rows can now build an index whose keys do not fit in memory. This also applies to
   `db.reindex()`, migrations, and opening a database whose last change was a new index. It can still
