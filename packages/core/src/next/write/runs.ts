@@ -66,7 +66,6 @@ import { hashKey } from "./key-hashes.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { ParseBudgetError, parseCharge } from "../format/manifest-codec.js";
 import { StoreCorruptionError } from "../storage/contract.js";
-import { ReadDeniedError } from "../storage/extents.js";
 import type { ByteBudget, SpaceReader } from "../access/space.js";
 import { compareBytes } from "../vector/varlen.js";
 import { ByteReader, ByteWriter, charged, copyRange, need, UNCHARGED } from "./bytes.js";
@@ -1212,27 +1211,13 @@ interface Bloom {
   readonly array: Uint8Array;
 }
 
-function validateBloomBytes(bytes: Uint8Array): { bits: number; hashes: number } {
+function parseBloom(bytes: Uint8Array): Bloom {
   requireHeader("runBloom", bytes, StoreCorruptionError);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const bits = view.getUint32(0, true);
   if (bits === 0 || bytes.length !== 5 + bits / 8)
     throw new StoreCorruptionError("A run's Bloom filter is malformed");
-  return { bits, hashes: bytes[4] ?? 0 };
-}
-
-function bloomBytesHas(bytes: Uint8Array, h1: number, h2: number): boolean {
-  const { bits, hashes } = validateBloomBytes(bytes);
-  for (let k = 0; k < hashes; k++) {
-    const bit = (h1 + k * h2) % bits;
-    if (((bytes[5 + (bit >>> 3)] ?? 0) & (1 << (bit & 7))) === 0) return false;
-  }
-  return true;
-}
-
-function parseBloom(bytes: Uint8Array): Bloom {
-  const { bits, hashes } = validateBloomBytes(bytes);
-  return { bits, hashes, array: bytes.slice(5) };
+  return { bits, hashes: bytes[4] ?? 0, array: bytes.slice(5) };
 }
 
 function readRefs(reader: ByteReader, extent: BlobRef["extent"], maximum = Infinity): BlobRef[] {
@@ -1280,12 +1265,7 @@ async function readAll(
 export class RunReader {
   readonly #firstKeys: Uint8Array[];
   readonly #blocks: BlobRef[];
-  /** Eagerly parsed Bloom filters (encoding 2); null for encoding 1, which loads partitions lazily. */
-  readonly #blooms: Bloom[] | null;
-  /** Compact per-partition BlobRef fields (12 B/partition) for lazy Bloom reads on encoding 1. */
-  readonly #bloomOffsets: Uint32Array | null;
-  readonly #bloomLengths: Uint32Array | null;
-  readonly #bloomChecksums: Uint32Array | null;
+  readonly #blooms: Bloom[];
   readonly #partitionBlocks: number;
   /** Resident bytes (charged by the owner of the reader). */
   readonly bytes: number;
@@ -1295,8 +1275,7 @@ export class RunReader {
     fences: Uint8Array,
     index: Uint8Array,
     partitionBlocks: number,
-    blooms: readonly Uint8Array[] | null,
-    bloomRefs: readonly BlobRef[] | null,
+    blooms: readonly Uint8Array[],
     charged: number,
   ) {
     const fenceReader = new ByteReader(fences);
@@ -1315,32 +1294,9 @@ export class RunReader {
     if (this.#blocks.length !== fenceCount)
       throw new StoreCorruptionError("A run's fences and blocks differ");
     this.#partitionBlocks = partitionBlocks;
-    const expectedPartitions = Math.ceil(fenceCount / partitionBlocks);
-    if (blooms !== null) {
-      this.#blooms = blooms.map(parseBloom);
-      if (this.#blooms.length !== expectedPartitions)
-        throw new StoreCorruptionError("A run's Bloom partitions do not cover its blocks");
-      this.#bloomOffsets = null;
-      this.#bloomLengths = null;
-      this.#bloomChecksums = null;
-    } else {
-      const refs = need(bloomRefs);
-      if (refs.length !== expectedPartitions)
-        throw new StoreCorruptionError("A run's Bloom partitions do not cover its blocks");
-      this.#blooms = null;
-      const offsets = new Uint32Array(refs.length);
-      const lengths = new Uint32Array(refs.length);
-      const checksums = new Uint32Array(refs.length);
-      for (let i = 0; i < refs.length; i++) {
-        const part = need(refs[i]);
-        offsets[i] = part.offset;
-        lengths[i] = part.length;
-        checksums[i] = part.checksum;
-      }
-      this.#bloomOffsets = offsets;
-      this.#bloomLengths = lengths;
-      this.#bloomChecksums = checksums;
-    }
+    this.#blooms = blooms.map(parseBloom);
+    if (this.#blooms.length !== Math.ceil(fenceCount / partitionBlocks))
+      throw new StoreCorruptionError("A run's Bloom partitions do not cover its blocks");
     this.bytes = charged;
   }
 
@@ -1381,35 +1337,31 @@ export class RunReader {
     return total;
   }
 
-  static residentChargeLazy(fences: Uint8Array, bloomPartitions: number): number {
-    const count = new ByteReader(fences).varuint();
-    return fences.length + count * (48 + 64) + bloomPartitions * 12;
-  }
-
-  static #buildLazy(
+  static #build(
     ref: RunRef,
     fences: Uint8Array,
     index: Uint8Array,
     partitionBlocks: number,
-    bloomRefs: readonly BlobRef[],
+    blooms: readonly Uint8Array[],
     charge: ByteBudget,
   ): RunReader {
-    const bytes = RunReader.residentChargeLazy(fences, bloomRefs.length);
-    if (!charge.allocate(bytes)) throw new ParseBudgetError(bytes);
+    const bytes = RunReader.residentCharge(fences, blooms);
+    const scratch = (ref.encoding ?? 1) === 2 ? parseCharge(2112) : 0;
+    if (!charge.allocate(bytes + scratch)) throw new ParseBudgetError(bytes + scratch);
     try {
-      return new RunReader(ref, fences, index, partitionBlocks, null, bloomRefs, bytes);
+      return new RunReader(ref, fences, index, partitionBlocks, blooms, bytes);
     } catch (error) {
       charge.free(bytes);
       throw error;
+    } finally {
+      if (scratch > 0) charge.free(scratch);
     }
   }
 
   /**
-   * Loads a run's resident parts (synchronously when they are all cached). Encoding 1 defers
-   * Bloom partition reads until a key lookup probes that partition, avoiding up to megabytes of
-   * Bloom I/O on cold point lookups, range scans, and merges. Reads are leased on `budget`; the
-   * resident parts are charged to `charge` (`bytes`, `ParseBudgetError` on refusal) before they
-   * are built, and the caller frees `bytes` when it drops the reader.
+   * Loads a run's resident parts (synchronously when they are all cached). Reads are leased on
+   * `budget`; the resident parts are charged to `charge` (`bytes`, `ParseBudgetError` on refusal)
+   * before they are built, and the caller frees `bytes` when it drops the reader.
    */
   static open(
     space: SpaceReader,
@@ -1430,13 +1382,9 @@ export class RunReader {
     const directory = space.peek(ref.bloom, peekOptions);
     if (fences !== null && index !== null && directory !== null) {
       const { partitionBlocks, refs } = RunReader.#directory(ref, directory);
-      // Validate any Bloom partition already resident in the cache (e.g. resident corruption checks)
-      // without triggering I/O for cold partitions.
-      for (const blob of refs) {
-        const resident = space.peek(blob, peekOptions);
-        if (resident !== null) validateBloomBytes(resident);
-      }
-      return RunReader.#buildLazy(ref, fences, index, partitionBlocks, refs, charge);
+      const blooms = refs.map((blob) => space.peek(blob, peekOptions));
+      if (blooms.every((bytes): bytes is Uint8Array => bytes !== null))
+        return RunReader.#build(ref, fences, index, partitionBlocks, blooms, charge);
     }
     return (async () => {
       const [fenceBytes, indexBytes, directoryBytes] = await readAll(
@@ -1446,12 +1394,13 @@ export class RunReader {
         site,
       );
       const { partitionBlocks, refs } = RunReader.#directory(ref, need(directoryBytes));
-      return RunReader.#buildLazy(
+      const blooms = await readAll(space, refs, budget, site);
+      return RunReader.#build(
         ref,
         need(fenceBytes),
         need(indexBytes),
         partitionBlocks,
-        refs,
+        blooms,
         charge,
       );
     })();
@@ -1494,15 +1443,7 @@ export class RunReader {
         throw new StoreCorruptionError("Run Bloom bytes exceed its entry bound");
       const blooms = await readAll(space, refs, budget, site);
       const bytes = RunReader.residentCharge(need(fences), blooms);
-      const reader = new RunReader(
-        ref,
-        need(fences),
-        need(index),
-        partitionBlocks,
-        blooms,
-        null,
-        bytes,
-      );
+      const reader = new RunReader(ref, need(fences), need(index), partitionBlocks, blooms, bytes);
       await reader.#verifyBoundaries(space, need(fences), budget);
       retained = bytes;
       return reader;
@@ -1601,15 +1542,6 @@ export class RunReader {
 
   readonly #computed = { first: 0, second: 0 };
 
-  #bloomRef(partition: number): BlobRef {
-    return {
-      extent: this.ref.bloom.extent,
-      offset: need(this.#bloomOffsets)[partition] ?? 0,
-      length: need(this.#bloomLengths)[partition] ?? 0,
-      checksum: need(this.#bloomChecksums)[partition] ?? 0,
-    };
-  }
-
   #bloomHas(
     key: Uint8Array,
     first: number,
@@ -1617,8 +1549,6 @@ export class RunReader {
     hash?: number,
     bloomHash?: number,
   ): boolean {
-    const blooms = this.#blooms;
-    if (blooms === null) return true;
     if (hash === undefined || bloomHash === undefined) {
       hashKey(key, 0, key.length, this.#computed);
       hash = this.#computed.first;
@@ -1628,7 +1558,7 @@ export class RunReader {
       h2 = (bloomHash | 1) >>> 0;
     const size = this.#partitionBlocks;
     for (let partition = Math.floor(first / size); partition * size < end; partition++) {
-      const bloom = blooms[partition];
+      const bloom = this.#blooms[partition];
       if (bloom === undefined) break;
       let hit = true;
       for (let k = 0; k < bloom.hashes && hit; k++) {
@@ -1638,87 +1568,6 @@ export class RunReader {
       if (hit) return true;
     }
     return false;
-  }
-
-  /**
-   * Checks the Bloom partition(s) covering blocks `[first, end)`, reading only the cold partition(s)
-   * needed for this probe. Synchronous when all covering partitions are already cached in `space`.
-   * Under tight read budgets (`allowSkipOnDeny`), skips the Bloom hint on `ReadDeniedError` and
-   * returns `true` so the caller searches the bounded data block(s) directly.
-   */
-  #checkBloom(
-    space: SpaceReader,
-    key: Uint8Array,
-    first: number,
-    end: number,
-    budget: ByteBudget,
-    signal: AbortSignal | undefined,
-    allowSkipOnDeny: boolean,
-    hash?: number,
-    bloomHash?: number,
-  ): MaybePromise<boolean> {
-    if (this.#blooms !== null) return this.#bloomHas(key, first, end, hash, bloomHash);
-    if (hash === undefined || bloomHash === undefined) {
-      hashKey(key, 0, key.length, this.#computed);
-      hash = this.#computed.first;
-      bloomHash = this.#computed.second;
-    }
-    const h1 = hash >>> 0,
-      h2 = (bloomHash | 1) >>> 0;
-    const size = this.#partitionBlocks;
-    const partitionCount = need(this.#bloomOffsets).length;
-    let missing: BlobRef[] | null = null;
-    for (
-      let partition = Math.floor(first / size);
-      partition < partitionCount && partition * size < end;
-      partition++
-    ) {
-      const ref = this.#bloomRef(partition);
-      const cached = space.peek(ref);
-      if (cached !== null) {
-        if (bloomBytesHas(cached, h1, h2)) return true;
-      } else {
-        (missing ??= []).push(ref);
-      }
-    }
-    if (missing === null) return false;
-    // If every candidate data block is already cached in `space`, searching them synchronously
-    // avoids reading a cold Bloom partition from storage.
-    let allBlocksCached = true;
-    for (let block = first; block < end; block++) {
-      if (space.peek(need(this.#blocks[block])) === null) {
-        allBlocksCached = false;
-        break;
-      }
-    }
-    if (allBlocksCached) return true;
-    return this.#readBloomPartitions(space, missing, budget, signal, allowSkipOnDeny, h1, h2);
-  }
-
-  async #readBloomPartitions(
-    space: SpaceReader,
-    refs: readonly BlobRef[],
-    budget: ByteBudget,
-    signal: AbortSignal | undefined,
-    allowSkipOnDeny: boolean,
-    h1: number,
-    h2: number,
-  ): Promise<boolean> {
-    let lease: Awaited<ReturnType<SpaceReader["read"]>>;
-    try {
-      lease = await space.read(refs, { budget, ...(signal === undefined ? {} : { signal }) });
-    } catch (error) {
-      if (allowSkipOnDeny && error instanceof ReadDeniedError) return true;
-      throw error;
-    }
-    try {
-      for (const bytes of lease.bytes) {
-        if (bloomBytesHas(bytes, h1, h2)) return true;
-      }
-      return false;
-    } finally {
-      lease.release();
-    }
   }
 
   mayContain(key: Uint8Array): boolean {
@@ -1761,33 +1610,7 @@ export class RunReader {
       return this.#lookupOverflow(space, key, out, budget, hash, bloomHash);
     if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
     const [first, end] = this.#blocksFor(key);
-    const maybe = this.#checkBloom(
-      space,
-      key,
-      first,
-      end,
-      budget,
-      undefined,
-      true,
-      hash,
-      bloomHash,
-    );
-    if (maybe instanceof Promise)
-      return maybe.then((hit) =>
-        hit ? this.#lookupBlocks(space, key, out, budget, first, end) : undefined,
-      );
-    if (!maybe) return;
-    return this.#lookupBlocks(space, key, out, budget, first, end);
-  }
-
-  #lookupBlocks(
-    space: SpaceReader,
-    key: Uint8Array,
-    out: RunEntry[],
-    budget: ByteBudget,
-    first: number,
-    end: number,
-  ): MaybePromise<void> {
+    if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
     let missing = false;
     const blocks: Array<Uint8Array | null> = [];
     for (let block = first; block < end; block++) {
@@ -1834,24 +1657,7 @@ export class RunReader {
       return this.#lookupOverflow(space, key, out, budget, hash, bloomHash);
     if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
     const [first, end] = this.#blocksFor(key);
-    const maybe = this.#checkBloom(space, key, first, end, budget, signal, true, hash, bloomHash);
-    if (maybe instanceof Promise)
-      return maybe.then((hit) =>
-        hit ? this.#lookupBoundedBlocks(space, key, out, budget, signal, first, end) : undefined,
-      );
-    if (!maybe) return;
-    return this.#lookupBoundedBlocks(space, key, out, budget, signal, first, end);
-  }
-
-  #lookupBoundedBlocks(
-    space: SpaceReader,
-    key: Uint8Array,
-    out: RunEntry[],
-    budget: ByteBudget,
-    signal: AbortSignal,
-    first: number,
-    end: number,
-  ): MaybePromise<void> {
+    if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
     for (let block = first; block < end; block++) {
       signal.throwIfAborted();
       const ref = need(this.#blocks[block]);

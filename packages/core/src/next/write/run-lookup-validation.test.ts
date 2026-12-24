@@ -14,17 +14,20 @@
  * testing/corrupt-maintenance.test.ts does, so the checksum names the damaged bytes and only
  * structural validation can refuse them.
  */
-import { afterAll, describe, expect, it } from "vitest";
-import { createReach, LAZY_RUN_BLOOM_REACH } from "../../testing/reach.js";
+import { describe, expect, it } from "vitest";
 import type { BlobRef } from "../format/manifest.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { StoreCorruptionError } from "../storage/contract.js";
-import { ReadDeniedError } from "../storage/extents.js";
 import { ByteReader, need, UNCHARGED } from "./bytes.js";
-import { blockEntries, RunBuilder, RunReader, runRef, type RunEntry } from "./runs.js";
-
-const lazyBloomReach = createReach("lazy run Bloom", LAZY_RUN_BLOOM_REACH);
+import {
+  blockEntries,
+  PARTITION_BLOCKS,
+  RunBuilder,
+  RunReader,
+  runRef,
+  type RunEntry,
+} from "./runs.js";
 
 const KEYS = 2000;
 const KEY_BYTES = 8;
@@ -163,137 +166,71 @@ it("always validates a caller-owned buffer in blockEntries, even one it decoded 
   }
 });
 
-describe("lazy per-partition Bloom loading", () => {
-  afterAll(() => {
-    lazyBloomReach.assertReached();
-  });
+it("checks every Bloom partition spanning a block-range boundary (not only the first partition)", async () => {
+  // Build a multi-partition run (> 2 * PARTITION_BLOCKS blocks -> >= 3 Bloom partitions)
+  // using 128-byte keys so the start key of block p * PARTITION_BLOCKS has candidate range
+  // [p * PARTITION_BLOCKS - 1, p * PARTITION_BLOCKS + 1), spanning partition (p - 1) and
+  // partition p while the key lives only in partition p.
+  const makeKey = (ordinal: number): Uint8Array => {
+    const buf = new Uint8Array(128);
+    new DataView(buf.buffer).setUint32(0, ordinal);
+    buf.fill((ordinal & 0x7f) | 0x20, 4);
+    return buf;
+  };
+  const builder = new RunBuilder();
+  const targetBlocks = PARTITION_BLOCKS * 3 + 2;
+  // ~115 keys per 16 KiB block at 128-byte keys -> ~125 * targetBlocks covers > 3 partitions.
+  const totalKeys = targetBlocks * 130;
+  for (let k = 0; k < totalKeys; k++) builder.add(makeKey(k), k, false);
+  const run = need(builder.finish());
 
-  function wideKey(ordinal: number): Uint8Array {
-    const bytes = new Uint8Array(100);
-    new DataView(bytes.buffer).setUint32(4, ordinal);
-    return bytes;
+  const total = run.parts.reduce((n, part) => n + part.length, 0);
+  const space = new MemoryExtentSpace();
+  const extent = { offset: 0, length: total };
+  let at = 0;
+  const refs: BlobRef[] = run.parts.map((part) => {
+    space.write(at, part);
+    const ref = { extent, offset: at, length: part.length, checksum: xxHash32(part) };
+    at += part.length;
+    return ref;
+  });
+  const ref = runRef(run, refs);
+  const reader = await RunReader.open(space, ref, UNCHARGED, UNCHARGED);
+
+  // Extract fence keys (firstKey of each block) directly from the stored fences blob.
+  const fencesBlob = need(run.parts[run.parts.length - 2]);
+  const fenceReader = new ByteReader(fencesBlob);
+  const blockCount = fenceReader.varuint();
+  expect(blockCount).toBeGreaterThanOrEqual(PARTITION_BLOCKS * 3);
+  const firstKeys: Uint8Array[] = [];
+  for (let b = 0; b < blockCount; b++) {
+    firstKeys.push(fenceReader.blob().slice());
   }
 
-  function buildMultiPartitionRun(count = 30_000) {
-    const builder = new RunBuilder();
-    for (let k = 0; k < count; k++) builder.add(wideKey(k * 2), k, false);
-    const run = need(builder.finish());
-    const total = run.parts.reduce((n, part) => n + part.length, 0);
-    const space = new MemoryExtentSpace();
-    const extent = { offset: 0, length: total };
-    let at = 0;
-    const refs: BlobRef[] = run.parts.map((part) => {
-      space.write(at, part);
-      const ref = { extent, offset: at, length: part.length, checksum: xxHash32(part) };
-      at += part.length;
-      return ref;
-    });
-    const ref = runRef(run, refs);
-    // Decode Bloom directory to identify the Bloom partition offsets.
-    const dirBytes = need(run.parts[run.parts.length - 1]);
-    const dr = new ByteReader(dirBytes);
-    dr.varuint(); // partitionBlocks
-    const partCount = dr.varuint();
-    const bloomOffsets = new Set<number>();
-    for (let i = 0; i < partCount; i++) {
-      bloomOffsets.add(dr.varuint());
-      dr.varuint(); // length
-      dr.u32(); // checksum
-    }
-    expect(bloomOffsets.size).toBeGreaterThanOrEqual(3);
-    space.evict();
-    return { space, ref, bloomOffsets, run, refs };
+  // Test the first key of blocks PARTITION_BLOCKS, 2*PARTITION_BLOCKS, 3*PARTITION_BLOCKS:
+  // each spans [b - 1, b + 1) across a Bloom partition boundary while the key exists only in
+  // partition b / PARTITION_BLOCKS.
+  const ac = new AbortController();
+  for (const boundaryBlock of [PARTITION_BLOCKS, PARTITION_BLOCKS * 2, PARTITION_BLOCKS * 3]) {
+    const boundaryKey = need(firstKeys[boundaryBlock]);
+    const expectedRowId = new DataView(
+      boundaryKey.buffer,
+      boundaryKey.byteOffset,
+      boundaryKey.byteLength,
+    ).getUint32(0);
+
+    expect(reader.mayContain(boundaryKey)).toBe(true);
+
+    const out1: RunEntry[] = [];
+    await reader.lookup(space, boundaryKey, out1, UNCHARGED);
+    expect(out1, `lookup at partition boundary block ${String(boundaryBlock)}`).toEqual([
+      { rowId: expectedRowId, tombstone: false },
+    ]);
+
+    const out2: RunEntry[] = [];
+    await reader.lookupBounded(space, boundaryKey, out2, UNCHARGED, ac.signal);
+    expect(out2, `lookupBounded at partition boundary block ${String(boundaryBlock)}`).toEqual([
+      { rowId: expectedRowId, tombstone: false },
+    ]);
   }
-
-  it("defers Bloom reads at open, loads only the probed partition, caches misses synchronously, and skips Bloom on cursor", async () => {
-    lazyBloomReach.beginHistory();
-    const { space, ref, bloomOffsets } = buildMultiPartitionRun();
-    const readOffsets: number[] = [];
-    const origRead = space.read.bind(space);
-    space.read = (refs, options) => {
-      for (const r of refs) readOffsets.push(r.offset);
-      return origRead(refs, options);
-    };
-
-    const reader = await RunReader.open(space, ref, UNCHARGED, UNCHARGED);
-    expect(reader.bytes).toBeLessThanOrEqual(RunReader.residentBound(ref));
-    const bloomsAtOpen = readOffsets.filter((o) => bloomOffsets.has(o));
-    expect(bloomsAtOpen).toHaveLength(0);
-    lazyBloomReach.reach("cold open skipped Bloom partitions");
-
-    // Range scan via cursor reads zero Bloom partitions.
-    readOffsets.length = 0;
-    let scanned = 0;
-    await reader.cursor(space, UNCHARGED, () => {
-      scanned += 1;
-      return scanned >= 50;
-    });
-    expect(scanned).toBe(50);
-    expect(readOffsets.filter((o) => bloomOffsets.has(o))).toHaveLength(0);
-    lazyBloomReach.reach("cursor read zero Bloom partitions");
-
-    // Cold lookup probes a key in the last partition: reads at most 1 Bloom partition (not all).
-    space.evict();
-    readOffsets.length = 0;
-    const hitOut: RunEntry[] = [];
-    await reader.lookup(space, wideKey(29_990 * 2), hitOut, UNCHARGED);
-    expect(hitOut).toEqual([{ rowId: 29_990, tombstone: false }]);
-    const bloomsForProbe = readOffsets.filter((o) => bloomOffsets.has(o));
-    expect(bloomsForProbe).toHaveLength(1);
-    lazyBloomReach.reach("cold lookup read only probed Bloom partition");
-
-    // Warm miss in the same partition (odd keys are absent): synchronous, zero storage reads!
-    readOffsets.length = 0;
-    const missOut: RunEntry[] = [];
-    const maybe = reader.lookup(space, wideKey(29_991 * 2 - 1), missOut, UNCHARGED);
-    expect(maybe).toBeUndefined();
-    expect(missOut).toEqual([]);
-    expect(readOffsets).toHaveLength(0);
-    lazyBloomReach.reach("warm miss checked cached Bloom synchronously");
-  });
-
-  it("refuses a corrupt cold Bloom partition with StoreCorruptionError on first lookup", async () => {
-    lazyBloomReach.beginHistory();
-    const { space, ref, bloomOffsets } = buildMultiPartitionRun();
-    const reader = await RunReader.open(space, ref, UNCHARGED, UNCHARGED);
-    const origRead = space.read.bind(space);
-    space.read = async (refs, options) => {
-      const lease = await origRead(refs, options);
-      const bytes = lease.bytes.map((b, i) =>
-        bloomOffsets.has(need(refs[i]).offset) ? new Uint8Array([0, 0, 0, 0, 7]) : b,
-      );
-      return { bytes, release: () => lease.release() };
-    };
-    const out: RunEntry[] = [];
-    await expect(reader.lookup(space, wideKey(100), out, UNCHARGED)).rejects.toThrow(
-      StoreCorruptionError,
-    );
-    lazyBloomReach.reach("corrupt cold Bloom partition refused on lookup");
-  });
-
-  it("lookupBounded falls back to reading the data block when a cold Bloom read is denied", async () => {
-    lazyBloomReach.beginHistory();
-    const { space, ref, bloomOffsets } = buildMultiPartitionRun();
-    const reader = await RunReader.open(space, ref, UNCHARGED, UNCHARGED);
-    const origRead = space.read.bind(space);
-    let deniedBloom = false;
-    space.read = (refs, options) => {
-      if (refs.some((r) => bloomOffsets.has(r.offset))) {
-        deniedBloom = true;
-        return Promise.reject(new ReadDeniedError(65536));
-      }
-      return origRead(refs, options);
-    };
-    const out: RunEntry[] = [];
-    await reader.lookupBounded(
-      space,
-      wideKey(25_000 * 2),
-      out,
-      UNCHARGED,
-      new AbortController().signal,
-    );
-    expect(deniedBloom).toBe(true);
-    expect(out).toEqual([{ rowId: 25_000, tombstone: false }]);
-    lazyBloomReach.reach("lookupBounded fell back to block on Bloom ReadDeniedError");
-  });
 });
