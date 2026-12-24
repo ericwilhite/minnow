@@ -224,6 +224,21 @@ export function flatOf(vector: Vector): FlatVector {
       : vector.dictionary;
 }
 
+/**
+ * `vector` as a value of `type`, without a copy of its bytes. What holds the values takes the type
+ * too: a sort key, for one, is written from the dictionary's entries by the dictionary's type.
+ */
+export function retyped(vector: Vector, type: PhysicalType): Vector {
+  switch (vector.form) {
+    case "flat":
+      return { ...vector, type };
+    case "constant":
+      return { ...vector, type, value: { ...vector.value, type } };
+    case "dictionary":
+      return { ...vector, type, dictionary: { ...vector.dictionary, type } };
+  }
+}
+
 /** The slot of `flatOf(vector)` holding row `row` (no allocation, unlike `slotOf`). */
 export function slotIndex(vector: Vector, row: number): number {
   return vector.form === "flat" ? row : vector.form === "constant" ? 0 : (vector.codes[row] ?? 0);

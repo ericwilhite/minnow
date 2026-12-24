@@ -61,6 +61,7 @@ import {
   isValidSlot,
   nullConstant,
   countIn,
+  retyped,
   rowsIn,
   slotOf,
   validAt,
@@ -867,15 +868,7 @@ class Retype implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    const value = this.input.evaluate(batch, rows);
-    switch (value.form) {
-      case "flat":
-        return { ...value, type: this.type };
-      case "constant":
-        return { ...value, type: this.type, value: { ...value.value, type: this.type } };
-      case "dictionary":
-        return { ...value, type: this.type };
-    }
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 

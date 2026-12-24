@@ -349,6 +349,11 @@ for the semver and stored-format compatibility policy.
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
   the table's newest rows were still in memory. It now returns the rows.
+- **Sorting a value cast from an enum or JSON column (`@minnowdb/core`).** For rows already written to
+  storage, `ORDER BY status::text` with a `LIMIT`, in a window, or in an aggregate sorted by the
+  enum's own order, not by the text, and could return the wrong rows. `ORDER BY data::text` on a
+  `JSON` column failed, and `name::status` could report a value as invalid that was in a row the query
+  does not read.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other

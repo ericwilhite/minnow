@@ -88,6 +88,20 @@ export const MAINTENANCE_GENERATED_REACH = [
   "filter on an indexed column",
 ] as const;
 
+/** `next-cast-order`: values cast between an enum, TEXT and JSON, sorted against PostgreSQL. */
+export const CAST_ORDER_REACH = [
+  "m::text",
+  "s::mood",
+  "j::text",
+  "LIMIT",
+  "window",
+  "GROUP BY",
+  "DISTINCT ON",
+  "ordered aggregate",
+  "MIN and MAX",
+  "stored",
+] as const;
+
 /** next/testing/added-column-defaults-pglite.test.ts: the defaults, and the rows they met. */
 export const ADDED_DEFAULT_REACH = [
   "literal default",

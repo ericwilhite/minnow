@@ -65,7 +65,14 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import { flatOf, isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  flatOf,
+  isValidSlot,
+  retyped,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -193,7 +200,7 @@ class RetypeNode implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    return { ...this.input.evaluate(batch, rows), type: this.type };
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 

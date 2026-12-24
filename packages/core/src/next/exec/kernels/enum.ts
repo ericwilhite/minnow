@@ -4,7 +4,7 @@ import type { Batch, Selection, Vector, VectorData } from "../../vector/vector.j
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 import { varlenMatchesString } from "../../vector/varlen.js";
 import { ExecutionError } from "../errors.js";
-import { countIn, rowsIn, slotOf, validAt, type Compiled } from "./vectors.js";
+import { countIn, isValidSlot, retyped, rowsIn, slotOf, type Compiled } from "./vectors.js";
 
 export class EnumCast implements Compiled {
   constructor(
@@ -16,8 +16,10 @@ export class EnumCast implements Compiled {
       active = rowsIn(rows),
       count = countIn(rows, batch.length);
     for (let i = 0; i < count; i++) {
-      const [flat, slot] = slotOf(value, active[i] ?? 0);
-      if (!validAt(flat.validity, slot)) continue;
+      const row = active[i] ?? 0;
+      // A NULL's dictionary code means nothing: it may name an entry no computed row has.
+      if (!isValidSlot(value, row)) continue;
+      const [flat, slot] = slotOf(value, row);
       if (flat.data.layout !== "varlen") throw new TypeError("Enum input is not text");
       if (
         !this.type.labels.some((label) => varlenMatchesString(flat.data as VarlenData, slot, label))
@@ -28,13 +30,6 @@ export class EnumCast implements Compiled {
           "22P02",
         );
     }
-    switch (value.form) {
-      case "flat":
-        return { ...value, type: this.type };
-      case "constant":
-        return { ...value, type: this.type, value: { ...value.value, type: this.type } };
-      case "dictionary":
-        return { ...value, type: this.type };
-    }
+    return retyped(value, this.type);
   }
 }
