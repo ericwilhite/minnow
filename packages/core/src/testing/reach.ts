@@ -17766,3 +17766,19 @@ export const ICU_TIES_REACH = [
   "in memory",
   "spilled",
 ] as const;
+
+/** Forced-yield write-path slicing and mutant guards (`write-task-slicing`). */
+export const WRITE_TASK_SLICING_REACH = [
+  "unique violation at exact suspect yield boundary",
+  "unique violation past suspect yield boundary",
+  "non-uniform backfill delta rejected from staging",
+] as const;
+
+/** Forced-yield DML differential suite (`forced-yield-dml`). */
+export const FORCED_YIELD_DML_REACH = [
+  "forced-yield bulk insert with concurrent flush and merge",
+  "forced-yield update and delete across flushed groups and memtables",
+  "forced-yield upsert with 1-row and multi-row conflict paths",
+  "forced-yield mid-statement abort",
+  "forced-yield savepoint and transaction rollback",
+] as const;
