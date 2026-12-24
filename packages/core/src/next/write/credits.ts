@@ -610,7 +610,11 @@ export class WriteCredits {
    *
    * - Rows: the row floor (the row minimum or a prepared row step) beyond the lifetime controls
    *   charged there (`rowsLifetime`), or the memtable rows (`stayingRows`) if more: while the
-   *   turn is held no idle spill runs, and with no work of the owner's own no flush runs.
+   *   turn is held no idle spill runs, and with no work of the owner's own no flush runs. While
+   *   a step waits for rows (`holdRowsWhileWaiting`), what a snapshot returns when it closes
+   *   (`returningRows`, a flushed memtable it still reads) is taken out: the snapshot's pins count
+   *   it, and it becomes that step's credit. Counted twice, a write that fits once a cursor closes
+   *   was refused as one that never can. For any other request those bytes stay, under the floor.
    * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations,
    *   and the allocations that stay (`stayingMetadata`, `WritePathImpl.#stayingMetadataBytes`),
    *   as `stayingRows` for the memtable rows. That figure is conservative: every allocation
@@ -643,6 +647,7 @@ export class WriteCredits {
     stayingRows = 0,
     ownWorkIdle = true,
     stayingMetadata = 0,
+    returningRows = 0,
   ): number {
     if (!ownWorkIdle) return 0;
     const rows = Math.max(0, Math.min(stayingRows, this.rows.held - rowsLifetime));
@@ -650,7 +655,7 @@ export class WriteCredits {
       Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
     const rowFloor = Math.min(this.rows.held, Math.max(this.#rowMinimum, this.#rowsKept));
     return (
-      Math.max(rowFloor - rowsLifetime, rows) +
+      Math.max(rowFloor - rowsLifetime - (this.#rowWait > 0 ? returningRows : 0), rows) +
       // Allocated, so never beside the idle term's bytes: the account holds both.
       Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
       idle(

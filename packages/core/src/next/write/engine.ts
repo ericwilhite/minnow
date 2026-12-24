@@ -5867,8 +5867,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // hold, `admit`): reclaim for this very admission must not return them (it did, and the
         // step asked again forever), nor a later admission's before the append (G1).
         this.#holdNeed(need);
-        const deficit = need - (this.#grant.held - this.#grant.allocated);
-        const credit = await this.#admitBeside("write path memtable", deficit, holdings, signal);
+        const free = this.#grant.held - this.#grant.allocated;
+        let credit: Grant | undefined;
+        try {
+          credit = await this.#admitBeside("write path memtable", need - free, holdings, signal);
+        } catch (error) {
+          // Rows a snapshot kept came back while it waited: they are this step's credit now, and
+          // it asks again for what it still lacks.
+          if (
+            error instanceof MemoryAdmissionError &&
+            !this.#closed &&
+            this.#grant.held - this.#grant.allocated > free
+          )
+            continue;
+          throw error;
+        }
         try {
           this.#check();
           // Served after its statement ended and a later step began: the credit is closed, and
@@ -6759,6 +6772,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#stayingRowBytes(),
             this.#ownWorkIdle(),
             this.#stayingMetadataBytes(),
+            this.#returningRowBytes(),
           );
         // The owner's work waits in the governor for growth, served before the statement's
         // requests: until it is served it frees nothing, and neither does the work that holds
@@ -6826,6 +6840,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#marksLifetimeBytes() -
         this.#arenaPool.bytes,
     );
+  }
+
+  /**
+   * Row bytes that come back when the snapshots reading them close: what the open readers keep
+   * from release (`ReaderRegistry.blockedBytes`), as far as the row account holds it beyond what
+   * stays. Their pins count these bytes already (`ViewPinSpace`).
+   */
+  #returningRowBytes(): number {
+    const { readers } = this.shared;
+    if (readers.heldPins === 0) return 0;
+    const unnamed =
+      this.#grant.allocated -
+      this.#rowsLifetimeBytes() -
+      this.#marksLifetimeBytes() -
+      this.#arenaPool.bytes -
+      this.#stayingRowBytes();
+    return unnamed <= 0 ? 0 : Math.min(unnamed, readers.heldBytes());
   }
 
   /**

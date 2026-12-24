@@ -887,6 +887,11 @@ their pages should they be flushed: about 25 MB for each cursor. Its read-ahead 
 the cap, and none below 1 MiB. It needs nothing back later: it goes on with what it holds
 (`testing/parked-cursor-memory.test.ts`).
 
+While a write step waits for rows, the rows that a snapshot keeps in the writer's row account are
+counted once, as the snapshot's (`WritePathImpl.#returningRowBytes`). When it closes, they are the
+row account's free credit, and the step asks again for what it still lacks
+(`testing/refusal-label-beside-cursor.test.ts`, `write/row-wait.test.ts`).
+
 A read whose `nextval` waits for the writing transaction to end (it restarted the sequence:
 `SequenceAccess.waitsForTransaction`) reports itself the same way for that wait
 (`Execution.callerHoldings`): the transaction may not wait for memory that comes back only after it.

@@ -18293,3 +18293,11 @@ export const ICU_TIES_REACH = [
   "in memory",
   "spilled",
 ] as const;
+
+/** Refusals beside an open cursor and what they promise (next/testing/refusal-label-beside-cursor). */
+export const REFUSAL_LABEL_REACH = [
+  "answered beside the cursor",
+  "never fits",
+  "retried after a reopen",
+  "retried on the first owner",
+] as const;

@@ -310,6 +310,11 @@ export class ReaderRegistry {
     return this.#pins.length;
   }
 
+  /** The memory every hold returns (`blockedBytes` of all live readers: each hold waits for one). */
+  heldBytes(): number {
+    return this.blockedBytes(this.#live);
+  }
+
   /** Holds whose figure is read live (`holdUntilOlderClose`'s `"live"`): while any is registered,
    * no union of these readers' pins is memoized (`ViewPinSpace`). */
   get liveFigures(): number {
