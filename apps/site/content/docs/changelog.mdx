@@ -359,6 +359,11 @@ for the semver and stored-format compatibility policy.
   `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
   order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
   type too.
+- **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
+  over each time the database wrote new pages, so in an app that writes all the time it might never
+  end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
+  A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
+  a long check in it.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other

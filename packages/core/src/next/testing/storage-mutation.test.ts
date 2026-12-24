@@ -197,7 +197,7 @@ for (const fail of [false, true])
     expect(budget.used).toBe(0);
   });
 
-it("restarts an audit whose captured previous root was reclaimed by a concurrent generation", async () => {
+it("keeps an audit's previous root until its end, beside a concurrent generation", async () => {
   const backend = new MemoryBackend(),
     lease = await backend.acquire(),
     session = await backend.open(lease),
@@ -270,11 +270,14 @@ it("restarts an audit whose captured previous root was reclaimed by a concurrent
     expect(published, "read-only audit must allow publication to advance").toBe(true);
     await publishing;
     const isReleased = () => released;
-    for (let t = 0; t < 50 && !isReleased(); t++) await turn();
-    expect(released, "the captured previous root reached native release").toBe(true);
+    for (let t = 0; t < 50; t++) await turn();
+    expect(isReleased(), "the audit still reads the previous root").toBe(false);
     resume();
     await audit;
-    expect(calls).toBeGreaterThanOrEqual(5); // two captured roots, one publish input, two restarted roots
+    // Two captured roots and one publish input: the audit did not start over.
+    expect(calls).toBe(3);
+    for (let t = 0; t < 50 && !isReleased(); t++) await turn();
+    expect(isReleased(), "nothing holds the previous root after the audit").toBe(true);
   } finally {
     resume();
     await Promise.allSettled([audit, publishing]);

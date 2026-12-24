@@ -102,6 +102,13 @@ export const CAST_ORDER_REACH = [
   "stored",
 ] as const;
 
+/** `next-integrity-under-writes`: checkIntegrity() beside a writer that never pauses. */
+export const INTEGRITY_UNDER_WRITES_REACH = [
+  "transactions committed during the check",
+  "roots published during the check",
+  "damage reported",
+] as const;
+
 /** `next-enum-comparison`: enum comparisons against PostgreSQL. */
 export const ENUM_COMPARISON_REACH = [
   "parameter",

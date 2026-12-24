@@ -394,6 +394,8 @@ async function expectNothingHeld({ grants, harness }: Store): Promise<void> {
     expect([grant.label, grant.allocated, grant.held]).toEqual([grant.label, 0, 0]);
   await harness.path.quiesce();
   await harness.space.audit();
+  // A flush may have begun since: its writer has extents too, until it has published them.
+  await harness.path.quiesce();
   expect(harness.space.stats.writerBytes).toBe(0);
 }
 
