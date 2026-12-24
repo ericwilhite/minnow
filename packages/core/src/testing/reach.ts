@@ -142,6 +142,7 @@ export const INDEX_ROOT_REACH = [
   "builds in sorted pieces",
   "index builds replayed",
   "several builds in sorted pieces replayed",
+  "several tables' builds in sorted pieces replayed",
   "power lost after the commit",
   "power lost at a storage step",
 ] as const;

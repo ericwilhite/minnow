@@ -170,10 +170,17 @@ type Step =
   | { readonly op: "create"; readonly table: string; readonly keyed: boolean }
   | { readonly op: "index"; readonly table: string; readonly on: string }
   | { readonly op: "unindex"; readonly table: string };
-type After = "none" | "other flush" | "compact" | "quiesce" | "reopen" | "power loss";
+type After =
+  "none" | "other flush" | "other root" | "compact" | "quiesce" | "reopen" | "power loss";
 interface Unit {
   readonly steps: readonly Step[];
+  /**
+   * `other flush` fills `u`'s memtables; `other root` also waits for the root they make, and
+   * loses power there.
+   */
   readonly after: After;
+  /** Its transaction must have staged rows before it committed. */
+  readonly stages?: boolean;
 }
 
 const reach = createReach("index roots", INDEX_ROOT_REACH);
@@ -340,6 +347,7 @@ async function history(
         reach.reach("index dropped while a build is pending");
       const next = clone(model);
       const { publications } = store.path;
+      const { stages } = store.path.maintenance;
       const named = new Set(store.path.state().root.tables.map((table) => table.tableId));
       const unnamed = unit.steps.some(
         ({ op, table }) =>
@@ -359,8 +367,12 @@ async function history(
         pending = next;
       });
       settle();
+      const staged = store.path.maintenance.stages - stages;
+      if (unit.stages === true)
+        expect(staged, `${label}: rows staged by unit ${String(at)}`).toBeGreaterThan(0);
       const held = store.path.pendingIndexBuilds > 0;
-      if (unit.after === "other flush") {
+      const other = unit.after === "other flush" || unit.after === "other root";
+      if (other) {
         const flushed = clone(model);
         const rows: Step = { op: "insert", table: "u", rows: 3 * MEMTABLE_ROWS };
         pending = flushed;
@@ -373,7 +385,11 @@ async function history(
         pending = null;
         committed.push({ lsn: store.path.appliedLsn, model: content(model) });
       }
-      if (unit.after === "quiesce" || unit.after === "other flush") await store.path.quiesce();
+      if (unit.after === "other root")
+        await expect
+          .poll(() => store.path.publications, { timeout: 20_000 })
+          .toBeGreaterThan(publications);
+      if (unit.after === "quiesce" || other) await store.path.quiesce();
       if (held && store.path.pendingIndexBuilds > 0 && store.path.publications > publications)
         reach.reach("root published below a pending build");
       if (builds > 0 && unnamed && store.path.publications > publications)
@@ -385,8 +401,14 @@ async function history(
         if (store.path.pendingIndexBuilds > 0) reach.reach("index builds replayed");
         if (options.pieces && store.path.pendingIndexBuilds > 1)
           reach.reach("several builds in sorted pieces replayed");
+        const twice = NAMES.filter(
+          (name) => unit.steps.filter(({ op, table }) => op === "index" && table === name)[1],
+        );
+        if (options.pieces && twice.length > 1 && store.path.pendingIndexBuilds >= 4)
+          reach.reach("several tables' builds in sorted pieces replayed");
       }
-      if (unit.after === "power loss" && durability === "strict") {
+      // (Quiesced, relaxed commits are durable too.)
+      if (unit.after === "other root" || (unit.after === "power loss" && durability === "strict")) {
         reach.reach("power lost after the commit");
         await survives(
           powerLossImage(disk),
@@ -423,6 +445,8 @@ async function history(
 
 const index = (table: string, on = "v"): Step => ({ op: "index", table, on });
 const rows = (table: string, count: number): Step => ({ op: "insert", table, rows: count });
+/** Statements enough that all but the last memtables stage before the commit. */
+const many = (table: string): Step[] => Array.from({ length: 4 }, () => rows(table, 20));
 const on = (op: "delete" | "truncate" | "drop" | "support" | "unindex", table: string): Step => ({
   op,
   table,
@@ -435,37 +459,37 @@ const EMPTIED: Record<string, readonly Unit[]> = {
   "truncated in the index's transaction": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
-    { steps: [on("truncate", "a"), index("a"), index("b")], after: "other flush" },
+    { steps: [on("truncate", "a"), index("a"), index("b")], after: "other root" },
   ],
   "truncated after its index, both held": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
     { steps: [index("a"), index("b")], after: "none" },
-    { steps: [on("truncate", "a")], after: "other flush" },
+    { steps: [on("truncate", "a")], after: "other root" },
   ],
   "truncated after its index in one transaction": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
-    { steps: [index("a"), on("truncate", "a"), index("b")], after: "other flush" },
+    { steps: [index("a"), on("truncate", "a"), index("b")], after: "other root" },
   ],
   "truncated, indexed, then truncated again": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
     { steps: [on("truncate", "a"), index("a"), index("b")], after: "none" },
-    { steps: [rows("a", 3), on("truncate", "a"), index("a", "w")], after: "other flush" },
+    { steps: [rows("a", 3), on("truncate", "a"), index("a", "w")], after: "other root" },
   ],
   "all rows deleted": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
-    { steps: [on("delete", "a"), index("a"), index("b")], after: "other flush" },
+    { steps: [on("delete", "a"), index("a"), index("b")], after: "other root" },
   ],
-  "never written": [HOLD, { steps: [index("a"), index("b")], after: "other flush" }],
+  "never written": [HOLD, { steps: [index("a"), index("b")], after: "other root" }],
   "made in the index's transaction": [
     { steps: [on("drop", "a")], after: "none" },
     HOLD,
     {
       steps: [{ op: "create", table: "a", keyed: false }, index("a"), index("b")],
-      after: "other flush",
+      after: "other root",
     },
   ],
   "made again under its name": [
@@ -479,31 +503,34 @@ const EMPTIED: Record<string, readonly Unit[]> = {
         index("a"),
         index("b"),
       ],
-      after: "other flush",
+      after: "other root",
     },
   ],
   "its index dropped again": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
     { steps: [on("truncate", "a"), index("a"), index("b")], after: "none" },
-    { steps: [on("unindex", "a"), index("a", "w")], after: "other flush" },
+    { steps: [on("unindex", "a"), index("a", "w")], after: "other root" },
   ],
   "dropped after its index": [
     { steps: [rows("a", 5)], after: "compact" },
     HOLD,
     { steps: [index("a"), index("b")], after: "none" },
-    { steps: [on("drop", "a")], after: "other flush" },
+    { steps: [on("drop", "a")], after: "other root" },
   ],
-  // (`a`'s rows, their DELETE and its DROP are all in the log above the first root.)
+  // (`a`'s rows, their DELETE and its DROP are all in the log above the first root, its rows in
+  // commits of their own below the one that root's LSN is.)
   "dropped before any root had it": [
-    { steps: [rows("a", 5), rows("b", 6)], after: "none" },
+    { steps: [rows("a", 5)], after: "none" },
+    { steps: [rows("a", 3)], after: "none" },
+    HOLD,
     { steps: [index("b"), on("delete", "a")], after: "none" },
-    { steps: [on("drop", "a")], after: "other flush" },
+    { steps: [on("drop", "a")], after: "other root" },
   ],
   "truncated, its support index rebuilt": [
     { steps: [rows("c", 5)], after: "compact" },
     HOLD,
-    { steps: [on("truncate", "c"), on("support", "c"), index("b")], after: "other flush" },
+    { steps: [on("truncate", "c"), on("support", "c"), index("b")], after: "other root" },
   ],
 };
 
@@ -559,19 +586,52 @@ it("two indexes of one table, replayed as sorted pieces: power lost between thei
   expect(taken).toBe(SOAK ? taken : 15);
 });
 
-it("an index dropped before its transaction's rows are staged: power lost beside the stage", async () => {
+it("two tables with two indexes each, replayed as sorted pieces: power lost between their roots", async () => {
   reach.beginHistory();
-  // Three memtables of rows: the first two are staged before the commit.
-  const steps = [index("b", "w"), rows("b", 37), on("unindex", "b"), index("d")];
-  const taken = await history([{ steps, after: "none" }, HOLD], {
+  const units: Unit[] = [
+    { steps: [rows("a", 20), rows("b", 20)], after: "compact" },
+    { steps: [rows("a", 3), rows("b", 3)], after: "none" },
+    { steps: [index("a"), index("b"), index("a", "w"), index("b", "w")], after: "reopen" },
+  ];
+  // Each table's builds hold back the root of the other's flush.
+  const taken = await history([...units, { steps: [rows("a", 1)], after: "other flush" }], {
     durability: "strict",
-    pieces: false,
-    sample: (_step, _unit, sync) => sync,
-    most: 20,
-    label: "staged, dropped",
+    pieces: true,
+    sample: (step, unit, sync) => unit === units.length && (sync || step % 7 === 0),
+    most: 24,
+    label: "two tables' pieces",
   });
-  expect(taken).toBeGreaterThan(5);
+  expect(taken).toBe(SOAK ? taken : 24);
 });
+
+/** Indexes dropped in the transaction whose staged rows took their entries. */
+const TEMPORARY: Record<string, readonly Step[]> = {
+  // Three memtables of rows: the first two are staged before the commit.
+  "dropped after the last rows": [index("b", "w"), rows("b", 37), on("unindex", "b")],
+  // The first memtable has entries of both, the second of one, and the last staged of neither.
+  "dropped between rows": [
+    index("b", "w"),
+    index("b"),
+    rows("b", 20),
+    on("unindex", "b"),
+    rows("b", 20),
+    on("unindex", "b"),
+    ...many("b"),
+  ],
+};
+for (const [name, steps] of Object.entries(TEMPORARY))
+  it(`an index ${name} of the transaction that made it: power lost beside its stage`, async () => {
+    reach.beginHistory();
+    const units: Unit[] = [{ steps: [...steps, index("d")], after: "none", stages: true }, HOLD];
+    const taken = await history(units, {
+      durability: "strict",
+      pieces: false,
+      sample: (_step, _unit, sync) => sync,
+      most: 20,
+      label: name,
+    });
+    expect(taken).toBeGreaterThan(5);
+  });
 
 for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a]))
   it(`keeps every index through random DDL and power loss (seed ${String(seed)})`, async () => {
