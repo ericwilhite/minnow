@@ -4463,7 +4463,20 @@ export class TableWriterImpl implements TableWriter {
       for (const rowId of ids) deleted.add(rowId);
     }
     // Tombstones go to the newest memtable, full or not (no freeze just for them).
-    const live = tx.hooks.liveMemtable(this.tableId, 0).memtable;
+    // When no live memtable exists yet, record a rollback freeze entry so statement or
+    // transaction rollback drops the emptied memtable and returns all its delta memory.
+    tx.hooks.reserveRollback?.();
+    const { memtable: live, created, frozen } = tx.hooks.liveMemtable(this.tableId, 0);
+    if (created) {
+      tx.undo.push({
+        kind: "freeze",
+        statement: this.statement.ordinal,
+        tableId: this.tableId,
+        created: live,
+        frozen,
+      });
+      tx.hooks.assignRollback?.();
+    }
     const keys: PackedKeys[] = [];
     for (const index of this.def.indexes) {
       const packed = new PackedKeys(ids.length);

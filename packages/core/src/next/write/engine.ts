@@ -6807,6 +6807,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     for (const state of this.#tables.values()) {
       const live = this.#liveContent(state);
       if (live !== null) reclaimable += live.bytes + live.deletions.bytes;
+      else {
+        const empty = this.#emptyLiveMemtable(state);
+        if (empty !== null) reclaimable += empty.bytes;
+      }
     }
     return reclaimable >= 262_144;
   }
@@ -7211,7 +7215,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * (and drains committed flushes) whenever retained rows would otherwise push the commit step's
    * complete minimum past ordinary capacity (53200).
    */
-  async #relieveForCommit(tx: TransactionImpl): Promise<void> {
+  async #relieveForCommit(tx: TransactionImpl, holdings: () => StatementHoldings): Promise<void> {
     if (!this.#commitExceedsOrdinary(tx)) return;
     this.#arenaPool.clear();
     for (let attempt = 0; attempt < 16 && this.#commitExceedsOrdinary(tx); attempt++) {
@@ -7238,7 +7242,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         froze++;
       }
       const stage = this.#stageCandidates();
-      if (stage !== null) await this.#stage(stage, this.#commitAbort.signal);
+      if (stage !== null) await this.#stage(stage, this.#commitAbort.signal, holdings);
       this.#scheduleFlush();
       await this.#appender.flush();
       await this.#awaitFlushes(this.#commitAbort.signal);
@@ -7288,14 +7292,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
     };
     if (this.#commitExceedsOrdinary(tx)) {
-      return this.#trackCommit(
-        this.#relieveForCommit(tx).then(run, (error: unknown) => {
-          tx.undoTo(0);
-          this.release(tx);
-          throw error;
-        }),
-        tx,
-      );
+      return this.#trackCommit(this.#relieveForCommit(tx, commitHoldings).then(run), tx);
     }
     return run();
   }
@@ -7332,7 +7329,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         );
         this.#ftsMutationCommit = { tx, reservation };
       }
-      if (this.#commitExceedsOrdinary(tx)) await this.#relieveForCommit(tx);
+      if (this.#commitExceedsOrdinary(tx)) await this.#relieveForCommit(tx, holdings);
       const staging = this.#txStaging.get(tx);
       const names = staging === undefined ? null : await this.#restage(tx, staging, holdings);
       if (await hasFtsInserts(tx, { signal: this.#commitAbort.signal })) {
@@ -9066,6 +9063,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
       : null;
   }
 
+  /** An empty live memtable still retaining preallocated delta buffers (for example after rollback). */
+  #emptyLiveMemtable(state: TableState): Memtable | null {
+    if (state.pendingTruncate !== null) return null;
+    const memtable = state.view.memtables[state.view.memtables.length - 1];
+    return memtable?.state === "live" &&
+      memtable.rowCount === 0 &&
+      !hasDeltaEntries(memtable) &&
+      memtable.deletions.size === 0 &&
+      memtable.bytes > 0
+      ? memtable
+      : null;
+  }
+
   /**
    * Reclaim on an idle writer (GOVERNOR-WAIT-POLICY, lifetime holdings): unflushed memtable rows
    * are credit only a flush frees, and without another write no flush comes, so a queued
@@ -9081,7 +9091,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (cleanHolder !== undefined && this.#holder === cleanHolder && cleanHolder.isClean);
     if (this.#closed || this.failure !== null || !canHold()) return false;
     if (
-      ![...this.#tables.values()].some((state) => this.#liveContent(state) !== null) &&
+      ![...this.#tables.values()].some(
+        (state) => this.#liveContent(state) !== null || this.#emptyLiveMemtable(state) !== null,
+      ) &&
       !this.#unpublishedIdleState()
     )
       return false;
@@ -9092,15 +9104,43 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // Re-checked on every attempt: a transaction may take the slot while this waits.
           if (!canHold()) return false;
           let frozen = false;
+          const dropped: Memtable[] = [];
+          const prevViews: Array<{ state: TableState; view: TableView }> = [];
           for (const state of this.#tables.values()) {
             const memtable = this.#liveContent(state);
-            if (memtable === null) continue;
-            memtable.state = "frozen";
-            state.view = { ...state.view };
-            frozen = true;
+            if (memtable !== null) {
+              memtable.state = "frozen";
+              state.view = { ...state.view };
+              frozen = true;
+              continue;
+            }
+            const empty = this.#emptyLiveMemtable(state);
+            if (empty !== null) {
+              prevViews.push({ state, view: state.view });
+              state.view = {
+                ...state.view,
+                memtables: state.view.memtables.slice(0, -1),
+              };
+              dropped.push(empty);
+            }
           }
           // Republished even when an earlier attempt froze and then failed to pin.
-          this.#publishState();
+          try {
+            this.#publishState();
+          } catch (error) {
+            for (const { state, view } of prevViews) state.view = view;
+            throw error;
+          }
+          if (dropped.length > 0) {
+            const held = this.#claimRelease(dropped);
+            this.#holdRelease(
+              () => {
+                for (const memtable of held) memtable.releaseAll();
+              },
+              () => this.#memtableReleaseBytes(held),
+              "resident",
+            );
+          }
           return frozen || this.#hasFrozen();
         }),
       )
@@ -10320,6 +10360,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #stage(
     candidates: ReadonlyMap<TableState, readonly Memtable[]>,
     signal?: AbortSignal,
+    holdings?: () => StatementHoldings,
   ): Promise<void> {
     // A table this staging adds is dropped by republishing if the transaction rolls back: its
     // pin is reserved first.
@@ -10339,7 +10380,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         () => this.#stageNow(candidates, signal),
         signal,
         true,
-        this.#holder?.memoryWait()?.holdings,
+        holdings ?? this.#holder?.memoryWait()?.holdings,
       ),
     );
   }
@@ -11629,8 +11670,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#merges = this.#merges.then(async () => {
       this.#mergeScheduled = false;
       this.#mergeLoop = true;
-      this.#reclaimable();
       try {
+        this.#reclaimable();
         for (;;) {
           if (this.failure !== null || this.#closed) return;
           const job = this.#nextMerge();

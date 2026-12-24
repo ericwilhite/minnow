@@ -17564,6 +17564,15 @@ export const LAZY_RUN_BLOOM_REACH = [
   "lookupBounded fell back to block on Bloom ReadDeniedError",
 ] as const;
 
+/** Recovery after refused large statements, failed commit relief, and flush-loop exit (`refusal-recovery.test.ts`). */
+export const REFUSAL_RECOVERY_REACH = [
+  "refused delete rolled back created live memtable",
+  "refused cascade delete answered subsequent reads and writes",
+  "idle reclaim dropped empty live memtable",
+  "failed commit relief released writer turn",
+  "flush loop error exit woke begin waiter",
+] as const;
+
 /** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
 export const KEYLESS_UNIQUE_REACH = [
   "nullable",
