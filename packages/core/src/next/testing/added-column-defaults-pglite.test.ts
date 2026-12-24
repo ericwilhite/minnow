@@ -13,7 +13,7 @@
  * Generated: for every SQL column type, constants PostgreSQL takes and refuses, as literals and
  * inside casts, CASE, COALESCE and functions; NOT NULL; a table without rows, with rows in memory,
  * stored, or written by the same transaction, which commits or rolls back; then later writes, a
- * reopen and a compaction.
+ * reopen and a compaction. Some defaults also in CREATE TABLE.
  *
  * Limits: one owner over an in-memory store. CHAR(n) and BYTEA columns, which SQL cannot write
  * here, and inline constraints on ADD COLUMN, which are syntax errors here, are left out.
@@ -32,10 +32,11 @@ const reach = createReach("next-added-defaults", ADDED_DEFAULT_REACH);
 
 /** Defaults by column type. Each is used as it stands, and some inside a larger expression. */
 const DEFAULTS: Readonly<Record<string, readonly string[]>> = {
-  BOOLEAN: ["true", "FALSE", "1 < 2", "1", "'maybe'"],
-  SMALLINT: ["7", "-32768", "3 + 4", "40000", "true"],
+  BOOLEAN: ["true", "FALSE", "'t'", "'yes'", "1 < 2", "1", "'maybe'"],
+  SMALLINT: ["7", "-32768", "'12'", "3 + 4", "40000", "true"],
   INTEGER: [
     "-5",
+    "'7'",
     "1.5",
     "2147483647",
     "2147483648",
@@ -45,9 +46,16 @@ const DEFAULTS: Readonly<Record<string, readonly string[]>> = {
     "'x'",
     "true",
   ],
-  BIGINT: ["5000000000", "-9223372036854775808"],
-  REAL: ["1.5", "0.1", "16777217", "1e40", "-0.0"],
-  "DOUBLE PRECISION": ["0.1", "1e308", "pi()", "1 / 3::float8", "3"],
+  BIGINT: [
+    "5000000000",
+    "9007199254740993",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "9223372036854775808",
+    "'12'",
+  ],
+  REAL: ["1.5", "0.1", "'NaN'", "'-Infinity'", "16777217", "1e40", "-0.0"],
+  "DOUBLE PRECISION": ["0.1", "'NaN'", "'Infinity'", "1e308", "pi()", "1 / 3::float8", "3"],
   NUMERIC: [
     "1.500",
     "'NaN'",
@@ -66,18 +74,37 @@ const DEFAULTS: Readonly<Record<string, readonly string[]>> = {
     "repeat('q', 70000)",
     "'a' || 'b'",
     "upper('é')",
+    "5",
+    "1.50",
+    "true",
     "concat('a', 1, NULL)",
     "E'a\\nb'",
   ],
   "VARCHAR(3)": ["'abc'", "'abcd'", "'abc   '", "'é€x'", "repeat('z', 4)", "'abcd'::varchar(3)"],
-  DATE: ["'2021-02-03'", "'2021-02-03'::date + 1", "'infinity'", "'0001-01-01'", "'2021-02-30'"],
-  TIME: ["'12:34:56'", "'24:00:00'", "'25:00'"],
-  TIMESTAMP: ["TIMESTAMP '1900-01-01'"],
+  DATE: [
+    "'2021-02-03'",
+    "DATE '2021-02-03'",
+    "'2021-02-03'::date + 1",
+    "'infinity'",
+    "'0001-01-01'",
+    "'2021-02-30'",
+  ],
+  TIME: ["'12:34:56'", "TIME '12:34:56.789'", "'24:00:00'", "'25:00'"],
+  TIMESTAMP: [
+    "'2020-01-01 01:02:03'",
+    "'2020-01-01 01:02:03.123456'",
+    "TIMESTAMP '1900-01-01'",
+    "'-infinity'",
+  ],
   TIMESTAMPTZ: [
+    "'2020-01-01 00:00:00+00'",
+    "'2020-01-01 00:00:00.123456+02'",
+    "'2020-01-01'",
     "TIMESTAMPTZ '2020-01-01 00:00:00+00'",
+    "'infinity'",
     "'2020-01-01'::timestamptz + interval '1 day'",
   ],
-  INTERVAL: ["'1 day 02:03:04'", "'-1.5 hours'", "'one'"],
+  INTERVAL: ["'1 day 02:03:04'", "INTERVAL '-3 months 2 days'", "'-1.5 hours'", "'one'"],
   UUID: ["'00000000-0000-0000-0000-0000000000FF'", "md5('a')::uuid", "'nope'"],
   JSON: [`'{"b":1,  "a":2}'`, "'null'", "'oops'"],
   JSONB: [
@@ -228,7 +255,7 @@ for (const seed of seedsFor("next-added-defaults", [1, 2, 3]))
       }
     }
 
-    for (const { table, type, sql, notNull, kind, state } of columns) {
+    for (const [at, { table, type, sql, notNull, kind, state }] of columns.entries()) {
       const alter = `ALTER TABLE ${table} ADD COLUMN c ${type} DEFAULT ${sql}${notNull ? " NOT NULL" : ""}`;
       reach.reach(state);
       if (state === "rows of the same transaction") {
@@ -298,6 +325,16 @@ for (const seed of seedsFor("next-added-defaults", [1, 2, 3]))
           /^(?:-?[\d.]+|'[^']*'|true|false)$/iu.test(sql) ? "literal default" : "computed default",
         );
       if (notNull && hasRows) reach.reach("NOT NULL filled");
+      // CREATE TABLE takes the same default, and an INSERT computes the same value.
+      if (kind === "constant" && at % 3 === seed % 3) {
+        reach.reach("the default of CREATE TABLE");
+        await both(`CREATE TABLE ${table}_new(id INTEGER PRIMARY KEY, c ${type} DEFAULT ${sql})`);
+        await both(`INSERT INTO ${table}_new VALUES (1, DEFAULT)`);
+        await both(`INSERT INTO ${table}_new(id) VALUES (2)`);
+        expect(await rowsOf(db, dump(`${table}_new`)), `${type} DEFAULT ${sql}`).toEqual(
+          await pgRows(dump(`${table}_new`)),
+        );
+      }
       if (type.endsWith("[]") && sql.includes("NULL") && hasRows) reach.reach("an array with NULL");
 
       // Rows written later beside the old ones: the default again, a NULL, an old row changed.

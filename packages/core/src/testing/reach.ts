@@ -106,6 +106,7 @@ export const ADDED_DEFAULT_REACH = [
   "ADD COLUMN undone",
   "reopened",
   "compacted",
+  "the default of CREATE TABLE",
 ] as const;
 
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
