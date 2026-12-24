@@ -23,7 +23,8 @@ import type { BlobRef } from "../storage/extents.js";
 import { taskClock } from "../task.js";
 import { need } from "./bytes.js";
 import { WritePathImpl } from "./engine.js";
-import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN } from "./index-check.js";
+import { ROOM_ANSWER_MS, ROOM_RETRY_MS, SORT_FAN_IN, WRITE_WAIT_MS } from "./index-check.js";
+import { KeyDelta } from "./key-hash.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import {
   autocommit,
@@ -898,6 +899,85 @@ describe("an index check", () => {
           await expectNothingHeld(store);
         }
       expect(reported).toBeGreaterThan(0);
+      await store.harness.close();
+    },
+    60_000,
+  );
+
+  it.each(["sorted", "sorting", "not sorted"])(
+    "gives way to a write that waits for the memory it holds: %s",
+    async (how) => {
+      const store = await setUp({ ...SHAPE, rows: 60_000, group: 8_192 });
+      const { governor } = store.harness;
+      if (how === "not sorted") refuseSort(store);
+      let steps = 0,
+        asks = 0,
+        waited = false,
+        ended = 0;
+      const query = await governor.admit({ label: "test query", minimumBytes: 0, spillable: true });
+      const admitGroup = governor.admitGroup.bind(governor);
+      governor.admitGroup = (options) => {
+        if (!options.label.startsWith("complete grow") || steps < 3) return admitGroup(options);
+        const wanted = options.grants.reduce((sum, { minimumBytes }) => sum + minimumBytes, 0);
+        // The first is 1 MB more than is free, which the check holds; the rest fit.
+        const first = asks++ === 0;
+        if (first) while (free() >= wanted - 2 ** 20 && query.tryGrow(4_096));
+        else query.close();
+        const granted = admitGroup(options);
+        if (first) waited = governor.queueLengths.holders === 1;
+        return granted;
+      };
+      const free = () => governor.capBytes - governor.reserveBytes - governor.usedBytes;
+      const commits: Array<Promise<unknown>> = [];
+      /** One step of a check of a large index on a slow disk: 50 ms, until the write has ended. */
+      const step = async () => {
+        if (++steps === 3) {
+          // More than is free, so the write path gives back what it keeps for its next commit.
+          const minimumBytes = free() + 2 ** 21;
+          (await governor.admit({ label: "test reader", minimumBytes, spillable: false })).close();
+          const commit = autocommit(store.path, (s) =>
+            s.table(store.t).insert(batch(ints([900_000]), texts(["late"]), ints([1])), null),
+          );
+          commits.push(commit.then(() => (ended = steps)));
+        }
+        if (ended === 0) await new Promise((resolve) => setTimeout(resolve, 50));
+      };
+      const nextWithKeys = Reflect.get(StreamingRangeCursor.prototype, "nextWithKeys");
+      vi.spyOn(StreamingRangeCursor.prototype, "nextWithKeys").mockImplementation(async function (
+        this: StreamingRangeCursor,
+        out,
+        keys,
+      ) {
+        await step();
+        return nextWithKeys.call(this, out, keys);
+      });
+      const order = Reflect.get(KeyDelta.prototype, "buildBulkOrderInSlices");
+      if (how === "sorting")
+        vi.spyOn(KeyDelta.prototype, "buildBulkOrderInSlices").mockImplementation(async function (
+          this: KeyDelta,
+          stopped,
+        ) {
+          while (steps < 233 && ended === 0) {
+            await step();
+            stopped();
+          }
+          await order.call(this, stopped);
+        });
+      const end = await store.path.checkIntegrity().then(
+        (report) => ({ report }),
+        (error: unknown) => ({ error }),
+      );
+      expect(waited, "the write waited").toBe(true);
+      await Promise.all(commits);
+      // At most `WRITE_WAIT_MS` and a quarter, at 50 ms a step, and as much again to spare.
+      expect(ended - 3).toBeLessThan((2.5 * WRITE_WAIT_MS) / 50);
+      if ("report" in end) expectModel(store, end.report);
+      else expect(end.error).toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200" });
+      // Without the sort it needs little, and may go on beside the write that has its memory.
+      if (how === "not sorted") expect(end).toHaveProperty("error");
+      query.close();
+      await expectNothingHeld(store);
+      expectModel(store, await store.path.checkIntegrity());
       await store.harness.close();
     },
     60_000,

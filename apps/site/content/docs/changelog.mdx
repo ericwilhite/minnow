@@ -394,12 +394,14 @@ for the semver and stored-format compatibility policy.
 - **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
   over each time the database wrote new pages, so in an app that writes all the time it might never
   end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
+  With a `memoryLimitBytes` of about 32 MB or less, a full check beside steady writes often still fails with
+  `53200`, because both do not fit: check at a quiet time, or pass `{ verifyIndexes: false }`.
   A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
   a long check in it.
 - **Writes beside a long `checkIntegrity()` (`@minnowdb/core`).** After about 190 more requests from the
   same tab, every write and query waited until the check had ended, which on a large database can take
   half a minute. The same happened beside `compact()`, `reindex()`, and `migrate()`. They no longer
-  wait.
+  wait. When memory is short, the check gives way to a write that has waited for about a second.
 - **Writes beside a long read (`@minnowdb/core`).** While a long query, an open cursor, or
   `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
   memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was

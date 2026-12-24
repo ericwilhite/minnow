@@ -81,12 +81,13 @@ if (!report.ok) {
 
 `checkIntegrity()` verifies storage health — including streaming checksum verification of live table data blobs — and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
 
-- The check ends even if your app writes all the time. It checks the data as it was when the check began, and writes go on beside it. Space that those writes free is reused after the check has let go of it.
+- The check does not start over when your app writes. It checks the data as it was when the check began, and writes go on beside it, so it takes longer in an app that writes all the time. Space that those writes free is reused after the check has let go of it.
 - The check reads each table and index page a small, fixed number of times, even when only a few of them fit in memory. Its time grows with the amount of stored data.
 - To check a large index, Minnow sorts its keys and may write temporary data to the database's own storage: up to about twice the size of that index. The space is free again when the check ends.
 - The check leaves about 64 MB of storage free for your own writes. When less would be left, by the browser's own estimate of free storage, it writes no temporary data. It does the same when other queries hold the memory for the sort. The check then takes longer but finds the same problems.
 - Checks asked for at the same time run one after another.
 - If other queries hold the memory the check needs, it waits. If it cannot get the memory, it fails with `53200`; run it again later. That error does not mean the data is damaged.
+- Writes come before the check. When a write has waited about a second for memory, the check gives back what it can, and fails with `53200` if that is not enough. With a `memoryLimitBytes` of about 32 MB or less, expect that error from a full check in an app that writes all the time. Check at a quiet time, raise the limit, or pass `{ verifyIndexes: false }`, which needs less memory.
 - The report names only damage the check has found in stored data. If the check cannot go on, for example because the browser fails to read a file, it fails with that error.
 - Pass a `signal` to stop the check early: `db.checkIntegrity({ signal })`. `db.close()` also stops running and queued checks. They fail with `ClientClosedError`.
 

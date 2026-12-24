@@ -62,6 +62,8 @@ interface OwnWait {
   readonly includesProgress: boolean;
   /** Withdraws it from the governor's queue once the owner's own idle credit funds it. */
   readonly withdraw: AbortController;
+  /** When it began to wait (`performance.now()`). */
+  readonly since: number;
   left: boolean;
 }
 
@@ -1064,6 +1066,7 @@ export class WriteCredits {
         ask: parts.reduce((sum, part) => sum + part.minimumBytes, 0),
         includesProgress,
         withdraw: ownedController(),
+        since: performance.now(),
         left: false,
       };
       const leave = () => {
@@ -1236,6 +1239,11 @@ export class WriteCredits {
   /** The owner's own growth waiting in the governor (`#growTo`), until it leaves the queue. Credit
    * of its own going idle then checks it (`#ownCreditFreed`). */
   readonly #ownWaits = new Set<OwnWait>();
+  /** How long the owner's growth that has waited longest has waited; 0 when none waits. */
+  get waitedMs(): number {
+    for (const { since } of this.#ownWaits) return performance.now() - since;
+    return 0;
+  }
   #ownRecheck = false;
   /** The commit and merge accounts' `free`, and its watched form (`#watchFrees`). */
   readonly #frees: Array<{ account: Grant; free: Grant["free"]; watched: Grant["free"] }> = [];

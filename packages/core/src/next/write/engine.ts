@@ -8253,6 +8253,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       startSort: (grant) => this.#checkSort(input, grant),
       endSort: (sort) => this.#discardBuild(sort),
       hasDiskRoom: (bytes) => this.#hasTemporaryRoom(bytes, input),
+      writeWaitedMs: () => this.#credits.waitedMs,
     };
     const corrupt = (missing: number | null, orphans: number | null, issue: string) => {
       corruptIndexes.push({
