@@ -596,7 +596,7 @@ export class WindowOperator implements Operator {
         partitionRead(this.spec),
       );
     } catch {
-      grouped = null;
+      // Allocation failed; grouped stays null and falls back below.
     }
     if (grouped === null) {
       this.#groupedTopK = topK;

@@ -39,8 +39,6 @@ import {
 const MAX_COMPARE_DEPTH = 2000;
 /** Depth up to which a constant RHS of `@>` is precompiled once per batch. */
 const MAX_COMPILE_DEPTH = 64;
-/** Array size above which scalar containment hashes elements instead of scanning quadratically. */
-const ARRAY_HASH_THRESHOLD = 8;
 /** Byte/row cadence for cooperative slice checks inside `@>`. */
 const INSPECT_CHECK_BYTES = 16384;
 const INSPECT_CHECK_ROWS = 64;

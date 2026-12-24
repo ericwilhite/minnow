@@ -695,7 +695,7 @@ export class JsonNode implements Compiled {
       if (flat.data.layout !== "varlen") continue;
       const total = flat.data.offsets[flat.length] ?? 0;
       if (vec.form === "flat" ? total > count * 256 : total > WIDE_READ_CHECK_BYTES) {
-        if (wideInputs === null) wideInputs = [];
+        wideInputs ??= [];
         wideInputs.push({ vec, offsets: flat.data.offsets, isFlat: vec.form === "flat" });
       }
     }
@@ -709,8 +709,7 @@ export class JsonNode implements Compiled {
       const row = indexes[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
       if (wideInputs !== null) {
-        for (let i = 0; i < wideInputs.length; i++) {
-          const entry = wideInputs[i]!;
+        for (const entry of wideInputs) {
           if (entry.isFlat) {
             readBytes += (entry.offsets[row + 1] ?? 0) - (entry.offsets[row] ?? 0);
           } else if (isValidSlot(entry.vec, row)) {

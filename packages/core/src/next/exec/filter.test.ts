@@ -215,7 +215,9 @@ describe("filter and project", () => {
           discarded = true;
         }
       },
-      reset() {},
+      reset() {
+        // No state to reset in this stub node.
+      },
       discard(job) {
         job.return(numbers(I32, [1]));
       },
