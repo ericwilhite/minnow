@@ -9833,7 +9833,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           },
           () => pin.bytes ?? 0,
           "resident",
-          Math.min(...flushed.map((memtable) => memtable.firstReader)),
+          flushed.reduce((first, { firstReader }) => Math.min(first, firstReader), Infinity),
         );
         for (const memtable of set) {
           const entry = item.published.get(memtable);

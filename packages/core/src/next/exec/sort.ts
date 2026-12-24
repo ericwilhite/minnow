@@ -3150,7 +3150,7 @@ class Sorter {
     }
     if (narrow.length >= 2) {
       this.runs.length = 0;
-      this.runs.push(...wide);
+      for (const run of wide) this.runs.push(run);
       try {
         while (narrow.length > 1) {
           sortRunsSmallestFirst(narrow);
@@ -3164,7 +3164,7 @@ class Sorter {
           narrow.push(await mergeNarrowBatch(inputs));
         }
       } finally {
-        this.runs.push(...narrow);
+        for (const run of narrow) this.runs.push(run);
       }
     }
 
