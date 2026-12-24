@@ -64,6 +64,18 @@ export const INDEX_CHANGE_FLUSH_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/index-change-tables.test.ts: tables whose index builds hold one another back. */
+export const INDEX_CHANGE_TABLES_REACH = [
+  "several tables indexed in two or more commits behind one flush",
+  "more than two builds a table waiting",
+  "a table emptied by TRUNCATE between index changes",
+  "a table dropped and made again between index changes",
+  "builds replayed after power loss",
+  "flushed beside an open transaction",
+  "power lost beside an open transaction",
+  "commits not durable yet",
+] as const;
+
 /** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
 export const COMPACTION_TYPES_REACH = [
   "rows rewritten",

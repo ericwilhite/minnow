@@ -4868,6 +4868,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#tables.delete(tableId);
     this.#droppedStates.set(tableId, state);
     this.#publishDeferred();
+    // Its builds may have held back other tables' frozen rows, and no write may follow.
+    if (!this.#recovering && this.#hasFrozen()) this.#scheduleFlush();
   }
 
   /** Dropped tables whose state without them is not yet current (`#dropTableState`). */
@@ -7645,22 +7647,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Whether a flush could run now, ignoring durability waits. */
   #nextFlushReady(): true | null {
-    const held: Array<{
-      readonly state: TableState;
-      readonly set: readonly Memtable[];
-      readonly through: number;
-    }> = [];
+    const held: TableState[] = [];
     for (const state of this.#tables.values()) {
       const prefix = this.#frozenFlushPrefix(state);
       if (prefix === null) continue;
       const to = Math.max(prefix.through, state.flushedThroughLsn);
       if (this.#flushable(state, to)) return true;
-      held.push({ state, set: prefix.set, through: to });
+      held.push(state);
     }
-    for (const candidate of held) {
-      const batch = this.#coFlushBatch(candidate, false);
-      if (batch !== null && "entries" in batch) return true;
-    }
+    for (const state of held)
+      if (
+        this.#publishableEntries(state, Math.max(this.durableLsn, this.#appender.lastLsn)) !== null
+      )
+        return true;
     return null;
   }
 
@@ -8709,13 +8708,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #spilling = false;
   /** The running idle spill; close waits for it (nothing publishes after close resolves). */
   #spillRun: Promise<void> | null = null;
-  /** The last logged change an idle-spill publication covered (none: -1). */
+  /** The last logged change an idle-spill publication was made for (none: -1). */
   #spillPublishedAt = -1;
+  /** `publications` after it: one held below that change is tried again once another came. */
+  #spillPublication = -1;
 
   /** Idle state only a publication releases, not yet published for: FTS mutation entries past
    * the covered LSN, or pending index records. */
   #unpublishedIdleState(): boolean {
-    if (this.#spillPublishedAt === this.#appender.lastLsn) return false;
+    const last = this.#appender.lastLsn;
+    if (
+      this.#spillPublishedAt === last &&
+      (this.#root.globalLsn >= last || this.#spillPublication === this.publications)
+    )
+      return false;
     const mutations = this.#ftsMutations;
     return (
       this.#pendingIndexes.size > 0 ||
@@ -8782,14 +8788,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // requests never publish in a loop.
         if (!this.#closed && this.failure === null && canHold() && this.#unpublishedIdleState()) {
           const at = this.#appender.lastLsn;
+          // The root claims what is durable: before that it would settle nothing of `at`'s.
+          await this.#appender.durable(at);
           // Marked only once published: a skipped publication (a transaction took the slot)
           // leaves the state eligible for the next idle reclaim.
           if (
             await this.#metadataAsync(() =>
               this.#publishUnchanged("idle spill", () => !this.closed && canHold()),
             )
-          )
+          ) {
             this.#spillPublishedAt = at;
+            this.#spillPublication = this.publications;
+          }
         }
       })
       .catch((error: unknown) => {
@@ -8840,84 +8850,110 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * A table whose unflushed index build holds the root of a flush of `changed` at `globalLsn`, and
-   * so must flush in the same root; null when no other table does.
+   * A table not in `changed` whose unflushed index build holds the root of a flush of `changed` at
+   * `globalLsn`; null when no other table does.
    */
   #blockingBuild(
     changed: ReadonlyMap<number, { readonly flushedThroughLsn: number }>,
     globalLsn: number,
-  ): { readonly state: TableState; readonly lsn: number } | null {
+  ): TableState | null {
     for (const pending of this.#pendingIndexes.values()) {
       if (changed.has(pending.tableId)) continue;
       if (pending.droppedAt !== null && globalLsn >= pending.droppedAt) continue;
       const state = this.#committedTable(pending.tableId);
       if (state === undefined || state.flushedThroughLsn >= pending.lsn || quietTable(state))
         continue;
-      return { state, lsn: pending.lsn };
+      return state;
     }
     return null;
   }
 
   /**
-   * The flush that can publish `seed`, which cannot publish as it is. Either tables share a
-   * circular `#pendingIndexes` dependency (`createIndex` on several tables in one `migrate()`
-   * commit), so none publishes a root alone and they flush together; or the prefix ends before a
-   * commit that dropped a stored index and created another (a REINDEX that committed while the
-   * flush of that prefix was still writing): the root it would make names an index the table no
-   * longer has, so the prefix grows past that commit. Null when neither publishes it now.
+   * The flush that publishes `seed`, which cannot publish as it is, with every table that must be
+   * in the same root: tables that indexed each other's commits (`createIndex` on several tables in
+   * one `migrate()`) hold each other back, and a table whose stored index was replaced needs a
+   * root past that commit. `wait` when only commits that are not durable yet are missing; null
+   * when no flush can publish `seed` now.
    */
   #coFlushBatch(
-    seed: FlushBatchEntry,
-    requireDurable: boolean,
+    seed: TableState,
   ): { readonly entries: readonly FlushBatchEntry[] } | { readonly wait: Promise<void> } | null {
-    const entries: FlushBatchEntry[] = [seed];
-    const changed = new Map<number, { readonly flushedThroughLsn: number }>([
-      [seed.state.tableId, { flushedThroughLsn: seed.through }],
-    ]);
-    for (;;) {
-      const globalLsn = this.#rootLsn(changed);
-      const held = entries.findIndex(
-        (entry) => !this.#flushable(entry.state, entry.through, globalLsn),
-      );
-      if (held < 0) return { entries };
-      const blocking = this.#blockingBuild(changed, globalLsn);
-      if (blocking === null) {
-        const entry = need(entries[held]);
-        const longer = this.#frozenFlushPrefix(entry.state, entry.through + 1);
-        if (longer === null || longer.through <= entry.through) return null;
-        if (requireDurable && longer.through > this.durableLsn) {
-          const wait = this.#appender.durable(longer.through);
-          return wait === null ? null : { wait };
-        }
-        entries[held] = { state: entry.state, set: longer.set, through: longer.through };
-        changed.set(entry.state.tableId, { flushedThroughLsn: longer.through });
-        continue;
-      }
-      const { state: blocker, lsn } = blocking;
-      const prefix = this.#frozenFlushPrefix(blocker, lsn);
-      let targetThrough: number;
-      if (prefix === null) {
-        if (
-          blocker.pendingTruncate !== null ||
-          blocker.view.memtables.length > 0 ||
-          this.#holder !== null
-        )
-          return null;
-        targetThrough = Math.max(blocker.flushedThroughLsn, lsn);
-      } else {
-        targetThrough = Math.max(prefix.through, blocker.flushedThroughLsn);
-        if (targetThrough < lsn) {
-          if (prefix.complete && this.#holder === null) targetThrough = lsn;
-          else return null;
-        }
-      }
-      if (requireDurable && targetThrough > this.durableLsn) {
-        const wait = this.#appender.durable(targetThrough);
-        return wait === null ? null : { wait };
-      }
-      entries.push({ state: blocker, set: prefix?.set ?? [], through: targetThrough });
-      changed.set(blocker.tableId, { flushedThroughLsn: targetThrough });
+    const entries = this.#publishableEntries(seed, this.durableLsn);
+    if (entries !== null) return { entries };
+    const last = this.#appender.lastLsn;
+    if (last <= this.durableLsn || this.#publishableEntries(seed, last) === null) return null;
+    const wait = this.#appender.durable(last);
+    return wait === null ? null : { wait };
+  }
+
+  /**
+   * The flush entries of the lowest root that carries `seed`'s frozen rows, were the log durable
+   * through `durableLsn`; null when no set of tables can publish them.
+   *
+   * It ends: a root's LSN (`#rootLsn`) is the ceiling or lies just below a pending build, so there
+   * is one cut to try for each build and one more, and each is one pass over the builds.
+   *
+   * It finds a set when one exists. Let S publish `seed` in a root at G, which is one of the cuts.
+   * No build may hold a root at G, so S covers each build that would, and `#flushEntriesAt(G)`
+   * takes exactly those tables, each with its shortest prefix that covers them. S's is as long or
+   * longer. So its root claims G or more, and what `#flushable` asks for holds at any higher LSN
+   * and for any shorter prefix that covers the same builds. No order of the builds or tables
+   * matters: a search that grows one table at a time has to guess which.
+   *
+   * With no transaction open, everything frozen and the log durable, the ceiling always works:
+   * every table can cover every build of its own. So rows wait only for one of those three.
+   */
+  #publishableEntries(seed: TableState, durableLsn: number): readonly FlushBatchEntry[] | null {
+    const ceiling = this.#rootCeiling(durableLsn);
+    const cuts = new Set([ceiling]);
+    for (const pending of this.#pendingIndexes.values())
+      cuts.add(Math.min(ceiling, Math.max(pending.lsn - 1, this.#root.globalLsn)));
+    // The lowest first: it needs the fewest tables, so the least memory.
+    for (const cut of [...cuts].sort((a, b) => a - b)) {
+      const entries = this.#flushEntriesAt(seed, cut, durableLsn);
+      if (entries !== null) return entries;
     }
+    return null;
+  }
+
+  /**
+   * `seed` and every table with a build that holds a root at `cut`, each with its shortest frozen
+   * prefix that covers those builds; null when that set cannot publish.
+   */
+  #flushEntriesAt(
+    seed: TableState,
+    cut: number,
+    durableLsn: number,
+  ): readonly FlushBatchEntry[] | null {
+    const covers = new Map<TableState, number>([[seed, 0]]);
+    for (const pending of this.#pendingIndexes.values()) {
+      if (pending.lsn > cut || (pending.droppedAt !== null && cut >= pending.droppedAt)) continue;
+      const state = this.#committedTable(pending.tableId);
+      if (state === undefined) return null;
+      if (state.flushedThroughLsn >= pending.lsn || (state !== seed && quietTable(state))) continue;
+      covers.set(state, Math.max(covers.get(state) ?? 0, pending.lsn));
+    }
+    const entries: FlushBatchEntry[] = [];
+    const changed = new Map<number, { readonly flushedThroughLsn: number }>();
+    for (const [state, lsn] of covers) {
+      // A pending TRUNCATE replaced it: that table flushes once the truncate is settled.
+      if (this.#tables.get(state.tableId) !== state) return null;
+      const prefix = this.#frozenFlushPrefix(state, lsn);
+      let through = Math.max(prefix?.through ?? 0, state.flushedThroughLsn);
+      if (through < lsn) {
+        // All it has is older than the build: with no transaction to add to it, that covers it.
+        const whole = prefix === null ? state.view.memtables.length === 0 : prefix.complete;
+        if (!whole) return null;
+        through = lsn;
+      }
+      if (through > durableLsn) return null;
+      entries.push({ state, set: prefix?.set ?? [], through });
+      changed.set(state.tableId, { flushedThroughLsn: through });
+    }
+    const globalLsn = this.#rootLsn(changed, durableLsn);
+    return entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn))
+      ? entries
+      : null;
   }
 
   #flushBatchByteCap(): number {
@@ -8926,7 +8962,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** The next table flush (or chunked multi-table batch) that can run now, or a wait for durability. */
   #nextFlush(): Promise<void> | null {
-    const held: FlushBatchEntry[] = [];
+    const held: TableState[] = [];
     const ready: FlushBatchEntry[] = [];
     const readyChanged = new Map<number, { readonly flushedThroughLsn: number }>();
     let readyGlobalLsn = -1;
@@ -8977,7 +9013,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.maintenance.flushesHeld += 1;
               // Waits for an index build elsewhere; that table's flush settles it.
               if (this.#freezeBuilds()) return this.#nextFlush();
-              held.push({ state, set: set.slice(), through: to });
+              held.push(state);
             }
             break;
           }
@@ -8989,11 +9025,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     if (ready.length > 0) return this.#flushBatch(ready, true);
-    for (const candidate of held) {
-      const plan = this.#coFlushBatch(candidate, true);
+    for (const state of held) {
+      const plan = this.#coFlushBatch(state);
       if (plan === null) continue;
-      if ("wait" in plan) return plan.wait;
-      return this.#flushBatch(plan.entries);
+      if ("entries" in plan) return this.#flushBatch(plan.entries);
+      durableWait ??= plan.wait;
     }
     return durableWait;
   }
@@ -9075,7 +9111,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #compactionFlushEntries(state: TableState): FlushBatchEntry[] | null {
     const entries: FlushBatchEntry[] = [];
     const changed = new Map<number, { readonly flushedThroughLsn: number }>();
-    for (let next: TableState | undefined = state; ;) {
+    for (let next: TableState | null = state; ;) {
       if (next?.pendingTruncate !== null) return null;
       this.#freezeLive(next);
       const through = Math.max(next.flushedThroughLsn, this.durableLsn);
@@ -9084,7 +9120,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const globalLsn = this.#rootLsn(changed);
       if (entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn)))
         return entries;
-      next = this.#blockingBuild(changed, globalLsn)?.state;
+      next = this.#blockingBuild(changed, globalLsn);
     }
   }
 
@@ -13584,15 +13620,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * each index build no table checkpoint covers yet (its catalog must not be in a root whose
    * table has no runs for it). A quiet table's build never holds it: that root settles it.
    */
-  #rootLsn(changed: ReadonlyMap<number, { readonly flushedThroughLsn: number }>): number {
-    let globalLsn = Math.max(this.#root.globalLsn, this.durableLsn);
-    // A committed TRUNCATE still pending (not yet the table's committed state: its finalize has
-    // not run) is in no root this cut can carry, which holds the storage it replaced: the root
-    // claims below it, so replay applies it. Whatever kept it pending (#88 r3 review P1: close()
-    // suppressed its finalize, and a flush close() waited for claimed its LSN; the rows came back
-    // after a clean reopen).
-    const truncate = this.#pendingTruncateLsn();
-    if (truncate !== null) globalLsn = Math.min(globalLsn, truncate - 1);
+  #rootLsn(
+    changed: ReadonlyMap<number, { readonly flushedThroughLsn: number }>,
+    durableLsn = this.durableLsn,
+  ): number {
+    let globalLsn = this.#rootCeiling(durableLsn);
     // A later build may lower the checkpoint into an earlier cancelled build's CREATE/DROP
     // interval. Revisit skipped drops until no newly exposed build holds it further back.
     let before: number;
@@ -13609,6 +13641,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     } while (globalLsn < before);
     return Math.max(globalLsn, this.#root.globalLsn);
+  }
+
+  /** The highest LSN a root can claim with the log durable through `durableLsn`, whatever builds. */
+  #rootCeiling(durableLsn: number): number {
+    const ceiling = Math.max(this.#root.globalLsn, durableLsn);
+    // A committed TRUNCATE still pending (not yet the table's committed state: its finalize has
+    // not run) is in no root this cut can carry, which holds the storage it replaced: the root
+    // claims below it, so replay applies it. Whatever kept it pending (#88 r3 review P1: close()
+    // suppressed its finalize, and a flush close() waited for claimed its LSN; the rows came back
+    // after a clean reopen).
+    const truncate = this.#pendingTruncateLsn();
+    return truncate === null
+      ? ceiling
+      : Math.max(this.#root.globalLsn, Math.min(ceiling, truncate - 1));
   }
 
   /**

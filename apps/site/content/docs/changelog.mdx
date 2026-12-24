@@ -339,8 +339,9 @@ for the semver and stored-format compatibility policy.
 - **Statements that never finished under a small memory cap (`@minnowdb/core`).** With a cap such as
   32 MB, changing rows while other queries, `checkIntegrity()`, or `db.reindex()` ran could stop every
   statement until the database was opened again. There were two causes, both fixed: a background
-  write that ran out of memory kept a lock, and a table whose index was replaced while its rows were
-  being written to storage could not write them any more.
+  write that ran out of memory kept a lock, and rows could no longer be written to storage after an
+  index of their table was replaced while they were being written, alone or together with other
+  tables' indexes.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in
