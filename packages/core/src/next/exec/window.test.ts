@@ -1,3 +1,4 @@
+import { Slice } from "./slices.js";
 /**
  * The window operator against an oracle with PostgreSQL's window semantics: the reference
  * interpreter's `windowRows` (testing/ir-reference.ts on rebuild/lower-p2b, itself checked
@@ -3086,6 +3087,95 @@ describe("window: a streamed partition across ring slides", () => {
         .map(keyOfRow)
         .sort(),
     ).toEqual(expectedTop3);
+  });
+
+  it("charges flat dense_rank peer links, amortizes compaction, and slices compactJob cooperatively (E-2)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "dense-flat-peers",
+      minimumBytes: 32 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    const topK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      100,
+      "dense_rank",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      // 1. Arriving group by group in descending key order (150 rows/group across 400 groups =
+      //    60,000 rows, k = 100): every row after the first 100 per group evicts one row, so
+      //    40,000 live rows and 20,000 evicted (>= 16,384, < liveRows). Amortized trigger stays false.
+      const rows: Row[] = Array.from({ length: 60_000 }, (_, i) => [
+        Math.floor(i / 150),
+        1_000_000 - i,
+        i,
+      ]);
+      for (const batch of batchesOf(types, rows, { batchRows: 2048 })) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      expect(topK.liveRows).toBe(40_000);
+      expect(topK.evicted).toBe(20_000);
+      expect(topK.needsCompaction()).toBe(false);
+      // Peer link arrays (12 bytes/row across capacity >= 60,000) are charged inside chargedBytes.
+      expect(topK.chargedBytes).toBeGreaterThanOrEqual(60_000 * (12 + 12 + 9));
+
+      // 2. Cooperative compactJob yields multiple times under a 0 ms slice budget and preserves
+      //    exact live rows and ranks.
+      const beforePlan = topK.planEmit();
+      if (beforePlan === null) throw new Error("expected beforePlan");
+      const beforePairs: string[] = [];
+      for (let i = 0; i < beforePlan.totalOut; i++) {
+        const id = beforePlan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const idCol = topK.store.chunk(2, c);
+        const val =
+          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        beforePairs.push(`${String(val)}:${String(beforePlan.ranks[i])}`);
+      }
+
+      const gen = topK.compactJob(new Slice(0));
+      let yields = 0;
+      let compacted = false;
+      for (;;) {
+        const step = gen.next();
+        if (step.done) {
+          compacted = step.value;
+          break;
+        }
+        yields++;
+      }
+      expect(compacted).toBe(true);
+      expect(yields).toBeGreaterThanOrEqual(4);
+      expect(topK.evicted).toBe(0);
+      expect(topK.liveRows).toBe(40_000);
+      expect(topK.compactions).toBe(1);
+
+      const afterPlan = topK.planEmit();
+      if (afterPlan === null) throw new Error("expected afterPlan");
+      expect(afterPlan.totalOut).toBe(40_000);
+      const afterPairs: string[] = [];
+      for (let i = 0; i < afterPlan.totalOut; i++) {
+        const id = afterPlan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const idCol = topK.store.chunk(2, c);
+        const val =
+          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        afterPairs.push(`${String(val)}:${String(afterPlan.ranks[i])}`);
+      }
+      expect(afterPairs).toEqual(beforePairs);
+    } finally {
+      topK.close();
+      expect(topK.chargedBytes).toBe(0);
+      grant.close();
+    }
   });
 
   it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {

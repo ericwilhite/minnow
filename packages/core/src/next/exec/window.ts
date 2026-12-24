@@ -944,6 +944,45 @@ export class WindowOperator implements Operator {
    * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
    * `topK.store` after each chunk so memory passes cleanly without forcing premature spills.
    */
+  /** Cooperatively compacts dead evicted rows in `#groupedTopK` in bounded slices. */
+  async #compactTopK(): Promise<boolean> {
+    const topK = this.#groupedTopK;
+    if (topK === null || topK.evicted === 0) return false;
+    const slice = new Slice(YIELD_INTERVAL_MS);
+    const done = runSliced(topK.compactJob(slice), slice, () => this.#evaluator.checkAborted());
+    return isPromise(done) ? await done : done;
+  }
+
+  /** On grant refusal with dead rows present, compact cooperatively and retry `add` once before falling back. */
+  #compactThenRetryOrFallback(batch: Batch, start: bigint, transfer?: Transfer): PushResult {
+    this.#pending = this.#track(
+      Promise.resolve().then(
+        async () => {
+          try {
+            const compacted = await this.#compactTopK();
+            this.#evaluator.checkAborted();
+            if (compacted && this.#groupedTopK !== null && this.#groupedTopK.add(batch)) {
+              transfer?.release();
+              return;
+            }
+            await this.#fallbackTopK();
+            this.#evaluator.checkAborted();
+            if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+              return this.#sort.ready();
+          } catch (error) {
+            transfer?.release();
+            throw error;
+          }
+        },
+        (error: unknown) => {
+          transfer?.release();
+          throw error;
+        },
+      ),
+    );
+    return "blocked";
+  }
+
   async #fallbackTopK(): Promise<void> {
     const topK = this.#groupedTopK;
     if (topK === null) return;
@@ -1103,6 +1142,10 @@ export class WindowOperator implements Operator {
             : this.#grant.held;
           const otherAllocated = Math.max(0, this.#grant.allocated - topK.chargedBytes);
           const room = Math.max(0, Math.min(cap, grantCap) - otherAllocated);
+          if (topK.needsCompaction(room)) {
+            this.#pending = this.#track(this.#compactTopK().then(() => undefined));
+            return "blocked";
+          }
           if (
             !this.#lockedToTopK &&
             topK.shouldSwitchToGroupedRows(room, this.spec.estimatedRows) &&
@@ -1121,6 +1164,9 @@ export class WindowOperator implements Operator {
             return "blocked";
           }
           return "ready";
+        }
+        if (topK.evicted > 0) {
+          return this.#compactThenRetryOrFallback(batch, start, transfer);
         }
         return this.#pushAfterFallback(() => this.#fallbackTopK(), batch, start, transfer);
       }
