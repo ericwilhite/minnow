@@ -17058,6 +17058,7 @@ export const PAGE_JOINS_REACH = [
   "a lateral limit that drops",
   "an inner join",
   "two inner joins",
+  "a filter between two joins",
   "a filter over both sides",
   "a joined table's filter",
   "a residual condition",

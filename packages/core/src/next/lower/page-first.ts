@@ -132,6 +132,13 @@ function mayBeNull(expr: ScalarExpr, input: readonly OutputColumn[]): boolean {
   return [...columnsIn(expr)].some((index) => input[index]?.nullable !== false);
 }
 
+interface TableColumn {
+  readonly table: TableDef;
+  readonly column: TableDef["columns"][number];
+  /** A row of the table may be there more than once. */
+  readonly repeats: boolean;
+}
+
 /** The predicate a restricted relation's rows must meet, over that relation's output. */
 interface KeyFilter {
   readonly key: ScalarExpr;
@@ -441,7 +448,7 @@ class PageFirst {
     const sources = keys.map((key) => this.#tableColumn(input, key.expr, crosses));
     const [first] = sources;
     if (first == null) return "many";
-    const { table, column: leading } = first;
+    const { table, column: leading, repeats } = first;
     const sorted = sources.map((source) => (source?.table === table ? source.column.id : null));
     if (
       table.indexes.some(
@@ -454,7 +461,7 @@ class PageFirst {
           ),
       )
     )
-      return "none";
+      return repeats ? "few" : "none";
     this.#builder.dependsOnStatistics();
     const distinct = estimatedDistinct(table, leading.id, this.#builder);
     if (distinct !== null)
@@ -466,26 +473,38 @@ class PageFirst {
       : "many";
   }
 
-  /** The column of a table that `expr` over `rel` is, below the joins and filters it `crosses`. */
+  /**
+   * The column of a table that `expr` over `rel` is, below the joins and filters it `crosses`.
+   * `repeats`: a join below a filter that is not crossed is part of the outer rows, and may give a
+   * row of the table more than once.
+   */
   #tableColumn(
     rel: Rel,
     expr: ScalarExpr | null,
     crosses: Crossing,
-  ): { readonly table: TableDef; readonly column: TableDef["columns"][number] } | null {
+    inOuter = false,
+  ): TableColumn | null {
     if (expr?.op !== "column") return null;
     switch (rel.op) {
       case "project":
-        return this.#tableColumn(rel.input, at(rel.exprs, expr.index), crosses);
+        return this.#tableColumn(rel.input, at(rel.exprs, expr.index), crosses, inOuter);
       case "filter":
-        return this.#tableColumn(rel.input, expr, crosses);
-      case "join":
-        return crosses(rel) ? this.#tableColumn(rel.left, expr, crosses) : null;
+        return this.#tableColumn(rel.input, expr, crosses, inOuter || !crosses(rel));
+      case "join": {
+        if (!crosses(rel) || expr.index >= rel.left.output.length) return null;
+        const found = this.#tableColumn(rel.left, expr, crosses, inOuter);
+        return found !== null && inOuter && !this.#keepsLeft(rel)
+          ? { ...found, repeats: true }
+          : found;
+      }
       case "scan":
       case "indexRange":
       case "keyLookup": {
         const table = this.#builder.catalog.table(rel.tableId);
         const column = table?.columns.find(({ id }) => id === rel.columns[expr.index]);
-        return table === undefined || column === undefined ? null : { table, column };
+        return table === undefined || column === undefined
+          ? null
+          : { table, column, repeats: false };
       }
       default:
         return null;
