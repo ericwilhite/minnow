@@ -2520,3 +2520,100 @@ it("kills volatile-prefix, work-table, mutation-base, volatile-predicate, unchec
     );
   }
 }, 90_000);
+
+it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTEs, and 127 nested jsonb_build_array without false 54001 (P2-1)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p21_p(id INT PRIMARY KEY, k INT, a INT)");
+  await both("CREATE TABLE p21_w(id INT PRIMARY KEY, a INT)");
+  try {
+    await both(
+      "INSERT INTO p21_p VALUES (1,1,10),(2,2,20),(3,3,30),(4,NULL,40),(260,260,50),(1999,1999,60)",
+    );
+    await both("INSERT INTO p21_w VALUES (1,1),(2,2),(260,260),(1999,1999)");
+
+    const pairs = (n: number): string =>
+      Array.from({ length: n }, (_, i) => `(${String(i)},${String(i)})`).join(",");
+
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>) =>
+      rows.map((r) =>
+        Object.fromEntries(
+          Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? String(v) : v]),
+        ),
+      );
+    const check = async (sql: string, params: unknown[] = []): Promise<void> => {
+      const pgRes = (
+        params.length > 0
+          ? await pg.query<Record<string, unknown>>(sql, params)
+          : await pg.query<Record<string, unknown>>(sql)
+      ).rows;
+      const mRes = await core.execute(sql, params);
+      if (!("batches" in mRes)) throw new Error(`expected rows for: ${sql.slice(0, 80)}`);
+      expect(norm(oracleRows(mRes)), sql.slice(0, 120)).toEqual(norm(pgRes));
+    };
+
+    // 1. Row-value IN / NOT IN past 256 (literals and bound parameters, plus JOIN at 2,000 rows).
+    await check(`SELECT count(*) AS c FROM p21_p WHERE (id, k) IN (${pairs(300)})`);
+    await check(`SELECT id FROM p21_p WHERE (id, k) NOT IN (${pairs(300)}) ORDER BY id`);
+    const nBind = 260;
+    const boundList = Array.from(
+      { length: nBind },
+      (_, i) => `($${String(2 * i + 1)}::int,$${String(2 * i + 2)}::int)`,
+    ).join(",");
+    const boundParams = Array.from({ length: 2 * nBind }, (_, i) => (i >> 1) + 1);
+    await check(`SELECT count(*) AS c FROM p21_p WHERE (id, k) IN (${boundList})`, boundParams);
+    await check(
+      `SELECT p.id FROM p21_p p JOIN p21_w w ON w.id = p.id WHERE (p.id, w.a) IN (${pairs(300)}) ORDER BY p.id`,
+    );
+    // Balanced OR tree handles 2,000-row composite IN inside a JOIN without hitting JS stack depth,
+    // and keeps the lowered filter expression tree logarithmic in length (depth <= 25 for 2,000 rows).
+    const join2000Sql = `SELECT p.id FROM p21_p p JOIN p21_w w ON w.id = p.id WHERE (p.id, w.a) IN (${pairs(2000)}) ORDER BY p.id`;
+    const join2000Plan = core.lowerer.lower(join2000Sql, core.context());
+    if (join2000Plan.kind !== "query") throw new Error("expected query plan");
+    const exprDepth = (node: unknown): number => {
+      if (typeof node !== "object" || node === null) return 0;
+      const obj = node as Record<string, unknown>;
+      let best = 0;
+      if (obj.left !== undefined) best = Math.max(best, exprDepth(obj.left));
+      if (obj.right !== undefined) best = Math.max(best, exprDepth(obj.right));
+      if (obj.operand !== undefined) best = Math.max(best, exprDepth(obj.operand));
+      if (Array.isArray(obj.args)) {
+        for (const a of obj.args) best = Math.max(best, exprDepth(a));
+      }
+      return best + 1;
+    };
+    const maxFilterDepth = (rel: Rel): number => {
+      let best = rel.op === "filter" ? exprDepth(rel.predicate) : 0;
+      mapInputs(rel, (input) => {
+        best = Math.max(best, maxFilterDepth(input));
+        return input;
+      });
+      return best;
+    };
+    expect(
+      maxFilterDepth(join2000Plan.plan.root),
+      "row-value IN must lower as a balanced O(log n) OR tree",
+    ).toBeLessThanOrEqual(25);
+    const join2000 = await core.execute(join2000Sql);
+    if (!("batches" in join2000)) throw new Error("expected rows for 2,000-row IN join");
+    expect(oracleRows(join2000).map((r) => Number(r.id))).toEqual([1, 2, 260, 1999]);
+
+    // 2. View over a 300-row composite IN list.
+    await both(`CREATE VIEW p21_v AS SELECT id FROM p21_p WHERE (id, k) IN (${pairs(300)})`);
+    await check("SELECT id FROM p21_v ORDER BY id");
+
+    // 3. 130 chained CTEs and 127 nested jsonb_build_array calls.
+    const cte130 =
+      "WITH c0 AS (SELECT id, k FROM p21_p)" +
+      Array.from(
+        { length: 130 },
+        (_, i) => `, c${String(i + 1)} AS (SELECT id, k FROM c${String(i)})`,
+      ).join("") +
+      " SELECT count(*) AS c FROM c130";
+    await check(cte130);
+    await check(
+      `SELECT ${"jsonb_build_array(".repeat(127)}1${")".repeat(127)} IS NOT NULL AS ok`,
+    );
+  } finally {
+    await pg.exec("DROP VIEW IF EXISTS p21_v; DROP TABLE IF EXISTS p21_p, p21_w;");
+  }
+}, 90_000);
