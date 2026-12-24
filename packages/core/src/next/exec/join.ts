@@ -109,6 +109,7 @@ import {
   type Transfer,
 } from "./pipeline.js";
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
+import { noRoom } from "./errors.js";
 import { DeferredInitPlanError } from "./kernels/compile.js";
 import { JoinRuntimeFilter, kindPublishes } from "./join-filter.js";
 import { EitherIndex, type EitherCursor, type JoinEither } from "./join-either.js";
@@ -938,8 +939,8 @@ class Shared {
    * Return that loan before asking the staging/output step for another resource. */
   resetKeys(): void {
     if (!this.pool.owes) return;
-    this.scratch.encoded?.writer.reset();
-    this.scratch.encodedParts?.writer.reset();
+    this.scratch.encoded?.shrink();
+    this.scratch.encodedParts?.shrink();
     this.pool.settle();
   }
 
@@ -1291,27 +1292,31 @@ class Level {
     try {
       const keyColumns = side === "build" ? shared.spec.buildKeys : shared.spec.probeKeys;
       const keys = keyColumns.map((c) => columnOf(columns, c));
-      await extractAll(shared, keys, null, 0, rows, shared.scratch);
       const mask = this.unmatchableMask();
-      for (let k = 0; k < rows; k++)
-        if (((shared.scratch.nulls[k] ?? 0) & mask) !== 0) return false;
-      const counts = this.groupByPartition(null, 0, rows, false);
-      for (let p = 0; p < parts.fanout; p++) {
-        if ((counts[p + 1] ?? 0) - (counts[p] ?? 0) !== rows) continue;
-        if (side === "probe" && parts.resident[p] === true) return false;
-        const run = side === "build" ? parts.build[p] : parts.probe[p];
-        if (run === undefined) return false;
-        const staged = side === "build" ? parts.buildStaging[p] : null;
-        // Rows of this partition that came earlier go first (`oldestFirst`).
-        if (shared.spec.oldestFirst === true && staged && staged.rows > 0)
-          await shared.flush(staged, run, { run: this.level, partition: p });
-        shared.keyPage(run, columns, rows, side);
-        await shared.files.append(run, bytes, rows);
-        shared.profile.spilledBytes = shared.files.written;
-        shared.profile.forwardedPages++;
-        return true;
+      let p = -1;
+      for (let at = 0, n = rows; at < rows;) {
+        n = await extractSome(shared, keys, null, at, Math.min(2 * n, rows - at), shared.scratch);
+        for (let k = 0; k < n; k++) if (((shared.scratch.nulls[k] ?? 0) & mask) !== 0) return false;
+        const counts = this.groupByPartition(null, at, n, false);
+        if (p < 0) p = counts.indexOf(n) - 1;
+        // Every row of the page belongs to one partition, or its rows are routed.
+        if (p < 0 || (counts[p + 1] ?? 0) - (counts[p] ?? 0) !== n) return false;
+        // The hashes are read: the page's own step may need the room.
+        shared.resetKeys();
+        at += n;
       }
-      return false;
+      if (side === "probe" && parts.resident[p] === true) return false;
+      const run = side === "build" ? parts.build[p] : parts.probe[p];
+      if (run === undefined) return false;
+      const staged = side === "build" ? parts.buildStaging[p] : null;
+      // Rows of this partition that came earlier go first (`oldestFirst`).
+      if (shared.spec.oldestFirst === true && staged && staged.rows > 0)
+        await shared.flush(staged, run, { run: this.level, partition: p });
+      shared.keyPage(run, columns, rows, side);
+      await shared.files.append(run, bytes, rows);
+      shared.profile.spilledBytes = shared.files.written;
+      shared.profile.forwardedPages++;
+      return true;
     } finally {
       shared.resetKeys();
     }
@@ -1489,10 +1494,11 @@ class Level {
     const parts = this.parts;
     if (parts === null) throw new TypeError("Not partitioned");
     const keys = shared.spec.buildKeys.map((c) => columnOf(vectors, c));
-    for (let at = 0; at < count; at += BATCH_ROWS) {
+    let n = BATCH_ROWS;
+    for (let at = 0; at < count; at += n) {
       shared.checkAborted();
-      const n = Math.min(BATCH_ROWS, count - at);
-      await extractAll(shared, keys, ids, from + at, n, shared.scratch);
+      const most = Math.min(BATCH_ROWS, 2 * n, count - at);
+      n = await extractSome(shared, keys, ids, from + at, most, shared.scratch);
       const counts = this.groupByPartition(ids, from + at, n, this.#dropsUnmatchedBuild());
       // `order` is overwritten by the next group: copy each partition's ids out first.
       const order = shared.order.slice(0, n);
@@ -2243,15 +2249,19 @@ class Level {
   }
 }
 
-/** Extracts keys, borrowing a progress loan when the `enc` encoder is refused memory. */
-async function extractAll(
+/**
+ * Extracts the keys of as many of `count` rows as there is room for, and returns how many: all of
+ * them unless memory is short, and at least one (a progress loan holds one row's key). The callers
+ * keep only the hashes and null masks, so the rows after those are the next step.
+ */
+async function extractSome(
   shared: Shared,
   keys: readonly Vector[],
   ids: ArrayLike<number> | null,
   from: number,
   count: number,
   scratch: KeyScratch,
-): Promise<void> {
+): Promise<number> {
   // Bytes keys hash in byte steps (a task yield when the slice is due); words at once.
   const extract = async (): Promise<number> => {
     const done = runSliced(
@@ -2263,11 +2273,12 @@ async function extractAll(
     );
     return isPromise(done) ? await done : done;
   };
-  if ((await extract()) === count) return;
-  // The batch's keys are one bounded step (≤ 2,048 keys): room for all of them at once. The last
-  // size refused is only that of the rows it had halved down to.
-  await shared.need(Math.max(2 * scratch.requiredBytes, scratch.batchBytes));
-  if ((await extract()) !== count) throw new RangeError("Join keys could not be encoded");
+  const done = await extract();
+  if (done > 0 || count === 0) return done;
+  await shared.need(scratch.rowBytes);
+  const first = await extract();
+  if (first === 0) throw noRoom("join", scratch.rowBytes, "a row's key");
+  return first;
 }
 
 /**
@@ -2313,6 +2324,8 @@ class Prober {
   #candidateCursor = 0;
   /** A resumable key job of the current phase (hashing, then lookups). */
   #job: SlicedJob<number> | null = null;
+  /** Ends the step that holds the room for one output pair (`#pairBatch`). */
+  #pairStep: (() => void) | null = null;
   #routeHashed = false;
   #identity = false;
   #directMatched = -1;
@@ -2527,7 +2540,7 @@ class Prober {
       } else done = extractKeys(keys, ids, 0, active, shared.scratch);
       if (done < active) {
         this.#phase = 0;
-        return shared.need(2 * shared.scratch.requiredBytes);
+        return shared.need(shared.scratch.batchBytes);
       }
       this.#routeHashed = true;
     }
@@ -2938,7 +2951,7 @@ class Prober {
               const step = this.#job.next();
               if (step.done !== true) return step.value ?? this.#yieldStep();
               this.#job = null;
-              if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+              if (step.value < 0) return shared.need(shared.scratch.batchBytes);
             }
           } else {
             // Bytes keys: hashing, then lookups with resumable comparisons (review B7-p2c-2);
@@ -2947,12 +2960,12 @@ class Prober {
             const step = this.#job.next();
             if (step.done !== true) return step.value ?? this.#yieldStep();
             this.#job = null;
-            if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+            if (step.value < 0) return shared.need(shared.scratch.batchBytes);
           }
         } else {
           const hashed = table?.hashed ?? false;
           if (extractKeys(keys, rows, 0, count, shared.scratch, hashed) < count)
-            return shared.need(2 * shared.scratch.requiredBytes);
+            return shared.need(shared.scratch.batchBytes);
           if (table === null) shared.heads.fill(0, 0, count);
           else table.lookup(shared.scratch, count, shared.heads);
         }
@@ -4953,8 +4966,31 @@ class Prober {
   /**
    * Gathers `n` pairs, applies the residual, and emits them (inner/outer kinds) or folds them
    * into per-row state. A byte-bounded output may take fewer: the rest are carried.
+   *
+   * When not one pair fits, it asks for room and is called again for that one pair. The room is
+   * pinned until the pair is out: buffers sized for more pairs, or a buffer freed in between,
+   * would leave too little, and the same step would be refused and ask again without end.
    */
   #pairBatch(batch: Batch, level: Level, n: number, cls: number, skipResidual = false): Step {
+    const release = this.#pairStep;
+    if (release === null) return this.#gatherPairs(batch, level, n, cls, skipResidual, false);
+    this.#pairStep = null;
+    try {
+      return this.#gatherPairs(batch, level, n, cls, skipResidual, true);
+    } finally {
+      release();
+    }
+  }
+
+  /** `#pairBatch`; `pinned`: room for one pair is held, so not even one is a refusal. */
+  #gatherPairs(
+    batch: Batch,
+    level: Level,
+    n: number,
+    cls: number,
+    skipResidual: boolean,
+    pinned: boolean,
+  ): Step {
     const shared = this.shared;
     const kind = shared.kind;
     const probeOut = shared.probeOut;
@@ -5198,7 +5234,7 @@ class Prober {
     }
     const skipBuildAppend = level.allBuildFast && !level.hasBuildFastCol;
     const buildAppendCols = level.anyBuildFast ? level.slowGatherColumns : shared.gatherColumns;
-    let limit = n;
+    let limit = pinned ? 1 : n;
     let taken: number;
     let borrowBuildFallback: boolean;
     for (;;) {
@@ -5235,14 +5271,17 @@ class Prober {
       buildOut.reset(true);
       this.#carry = n;
       this.#carryPreFiltered = skipResidual;
-      return shared.need(
+      const bytes =
         (borrowProbe || probeSource.length === 0
           ? 0
           : probeOut.appendNeed(probeSource, shared.pairProbe[0] ?? 0)) +
-          (buildAppendCols.length === 0 || skipBuildAppend
-            ? 0
-            : buildOut.appendFromNeed(level.store, buildAppendCols, shared.pairBuild[0] ?? 0)),
-      );
+        (buildAppendCols.length === 0 || skipBuildAppend
+          ? 0
+          : buildOut.appendFromNeed(level.store, buildAppendCols, shared.pairBuild[0] ?? 0));
+      if (pinned) throw noRoom("join", bytes, "one pair of rows");
+      return shared.need(bytes).then(() => {
+        this.#pairStep = shared.pool.pinStep();
+      });
     }
     let probeColumns: readonly Vector[];
     if (borrowProbe) {
@@ -5398,20 +5437,19 @@ class Prober {
         const keys = shared.spec.probeKeys
           .slice(0, correlated)
           .map((c) => columnOf(batch.columns, c));
-        const done = yield* extractKeysJob(
-          keys,
-          this.#identity ? IDENTITY_ROWS : resident.rows,
-          0,
-          resident.count,
-          level.groupScratch,
-          work,
-          slice,
-        );
-        if (done < resident.count) throw new RangeError("A mark join's group keys did not fit");
-        yield* level.groups.lookupJob(level.groupScratch, resident.count, groupHeads, work, slice);
+        const scratch = level.groupScratch;
+        const rows = this.#identity ? IDENTITY_ROWS : resident.rows;
+        const extract = (): SlicedJob<number> =>
+          extractKeysJob(keys, rows, 0, resident.count, scratch, work, slice);
+        if ((yield* extract()) < resident.count) {
+          const bytes = scratch.batchBytes;
+          yield shared.need(bytes);
+          if ((yield* extract()) < resident.count) throw noRoom("join", bytes, "a batch's keys");
+        }
+        yield* level.groups.lookupJob(scratch, resident.count, groupHeads, work, slice);
         if (shared.pool.owes) {
-          level.groupScratch.encoded?.writer.reset();
-          level.groupScratch.encodedParts?.writer.reset();
+          scratch.encoded?.shrink();
+          scratch.encodedParts?.shrink();
         }
       } else
         groupHeads.fill(
@@ -10097,12 +10135,18 @@ export class HashJoin {
           const parts = level.parts;
           if (!parts) throw new Error("Missing restored join partitions");
           const keys = this.spec.probeKeys.map((c) => columnOf(columns, c));
-          await extractAll(shared, keys, null, 0, rows, shared.scratch);
-          const counts = level.groupByPartition(null, 0, rows, false);
-          for (let p = 0; p < parts.fanout; p++) {
-            const start = counts[p] ?? 0,
-              count = (counts[p + 1] ?? 0) - start;
-            if (count) await level.stageProbe(p, columns, shared.order, start, count);
+          for (let at = 0, n = rows; at < rows; at += n) {
+            const most = Math.min(2 * n, rows - at);
+            n = await extractSome(shared, keys, null, at, most, shared.scratch);
+            const counts = level.groupByPartition(null, at, n, false);
+            // `order` is overwritten by the next rows; the keys' room is the staging step's.
+            const order = shared.order.slice(0, n);
+            shared.resetKeys();
+            for (let p = 0; p < parts.fanout; p++) {
+              const start = counts[p] ?? 0;
+              const count = (counts[p + 1] ?? 0) - start;
+              if (count) await level.stageProbe(p, columns, order, start, count);
+            }
           }
           await level.flushStaging("probe");
         },
@@ -10529,7 +10573,7 @@ export class HashJoin {
     // The state lives across every chunk: from the pool's idle staging room, else the grant.
     const stateCharge: ByteCharge = shared.pool.allocate(stateBytes) ? shared.pool : shared.charge;
     if (stateCharge === shared.charge && !shared.charge.allocate(stateBytes))
-      throw new RangeError("Chunk state for a spilled partition could not be allocated");
+      throw noRoom("join", stateBytes, "the matches of a spilled partition");
     const chunk: ChunkState = {
       matched: new Uint32Array(words),
       nulls: new Uint32Array(words),
@@ -10587,7 +10631,7 @@ export class HashJoin {
               let taken = sub.store.append(columns, null, row, loadingFirst ? 1 : rows - row);
               loadingFirst = false;
               if (taken === 0 && sub.store.rows === 0) {
-                if (reserved) throw new RangeError("A build row could not be allocated");
+                if (reserved) throw noRoom("join", sub.store.appendNeed(columns, row), "a row");
                 // Give the page back before reserving the step. Loading holds the page;
                 // replay holds its headroom after that page is released. These peaks
                 // overlap the build row/table, but not each other.
@@ -10677,7 +10721,7 @@ export class HashJoin {
           };
           while (!(await buildTable())) {
             if (sub.store.rows <= 1)
-              throw new RangeError("A join chunk table could not be allocated for one row");
+              throw noRoom("join", JoinTable.estimateBytes(shared.layout, 1), "one row's table");
             let drop = sub.store.rows >> 1;
             sub.store.truncate(sub.store.rows - drop);
             while (drop > 0) {
@@ -10814,18 +10858,27 @@ export class HashJoin {
     }
     const ids = shared.pairBuild;
     let n = 0;
+    /** Ends the step that holds the room for one row, pinned as in `#pairBatch`. */
+    let release: (() => void) | null = null;
+    const endStep = () => {
+      release?.();
+      release = null;
+    };
     const flush = async () => {
       let at = 0;
       while (at < n) {
         let taken: number;
         if (hasUnmatchedSlow) {
-          shared.reset(shared.buildOut);
-          taken = shared.buildOut.appendFrom(store, unmatchedCols, ids, at, n - at);
+          const held = release !== null;
+          if (!held) shared.reset(shared.buildOut);
+          taken = shared.buildOut.appendFrom(store, unmatchedCols, ids, at, held ? 1 : n - at);
           if (taken === 0) {
-            // One unmatched build row is one bounded step.
-            await shared.need(
-              shared.buildOut.appendFromNeed(store, shared.buildColumns, ids[at] ?? 0),
-            );
+            // One unmatched build row is one bounded step, from empty buffers.
+            shared.buildOut.reset(true);
+            const bytes = shared.buildOut.appendFromNeed(store, shared.buildColumns, ids[at] ?? 0);
+            if (held) throw noRoom("join", bytes, "an unmatched row");
+            await shared.need(bytes);
+            release = shared.pool.pinStep();
             continue;
           }
         } else {
@@ -10858,22 +10911,27 @@ export class HashJoin {
           await shared.waitDownstream();
           shared.checkAborted();
         }
+        endStep();
         at += taken;
         const paced = shared.pace();
         if (paced !== null) await paced;
       }
       n = 0;
     };
-    for (let row = 0; row < store.rows; row++) {
-      if ((row & (SLICE_ROWS - 1)) === SLICE_ROWS - 1) {
-        const paced = shared.pace();
-        if (paced !== null) await paced;
+    try {
+      for (let row = 0; row < store.rows; row++) {
+        if ((row & (SLICE_ROWS - 1)) === SLICE_ROWS - 1) {
+          const paced = shared.pace();
+          if (paced !== null) await paced;
+        }
+        if (matched[row] === 1) continue;
+        ids[n++] = row;
+        if (n === BATCH_ROWS) await flush();
       }
-      if (matched[row] === 1) continue;
-      ids[n++] = row;
-      if (n === BATCH_ROWS) await flush();
+      if (n > 0) await flush();
+    } finally {
+      endStep();
     }
-    if (n > 0) await flush();
   }
 
   #releaseOwned(): void {

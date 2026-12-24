@@ -1341,6 +1341,83 @@ describe("window: partitions of mixed sizes against the oracle", () => {
           ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 1);
       }
     }, 120_000);
+
+  // The rows small partitions left gathered are the first memory a large one gets back, then its
+  // own rows, then the progress loan: however little there is, it completes. Its calls have no
+  // streamed form, so its per-row arrays and its exact results, an object a row, are all charged.
+  for (const seed of seedsFor("next-window-packing-memory", [0x9d1, 0x9d2, 0x9d3]))
+    it(`a large partition after small ones completes in a tight grant (seed ${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      const texts = Array.from({ length: 6 }, (_, c) => String(c).repeat(200));
+      // p, order and id, offset, amount, text.
+      const types = [INT, INT, INT, ANYNUM, ...texts.map(() => TEXT)];
+      // `batchesOf` gives a NUMERIC without a scale one by its place in the batch; a sum has the
+      // largest of its frame's, and the rows compare by coefficient.
+      const scaleAt = (i: number): number => (i % 2048) % 3;
+      for (let round = 0; round < 12; round++) {
+        // One row each, and enough text to fill a gathered batch: up to 256 KiB for each column.
+        const small = 1100 + Math.floor(random() * 300);
+        // On both sides of where the arrays alone need the loan; then of at most one batch, which
+        // gives the gathered rows up only when it is refused memory.
+        const large =
+          round < 6
+            ? 13_000 + Math.floor(((round + random()) * 10_000) / 6)
+            : 257 + Math.floor(random() * 1792);
+        const amounts = Array.from({ length: small + large }, () =>
+          BigInt(Math.floor(random() * 1e6)),
+        );
+        const rows = amounts.map((amount, i): Row => [
+          i < small ? i : small,
+          i,
+          i % 3,
+          amount,
+          ...(i < small ? texts : texts.map(() => "z")),
+        ]);
+        const back = 1 + Math.floor(random() * 4);
+        const spec: WindowSpec = {
+          types,
+          partitionBy: [0],
+          orderBy: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+          functions: [
+            { fn: "lag", arg: 1, amount: { column: 2 }, frame: null, type: INT },
+            {
+              fn: "sum",
+              arg: 3,
+              frame: {
+                unit: "rows",
+                start: { kind: "preceding", offset: back },
+                end: { kind: "current-row", offset: null },
+                exclude: random() < 0.5 ? "no-others" : "ties",
+              },
+              type: ANYNUM,
+            },
+          ],
+        };
+        expect(spec.functions.some((call) => streamable(spec, call) !== null)).toBe(true);
+        const expected = amounts.map((_, i) => {
+          const first = i < small ? i : small;
+          const frame: number[] = [];
+          for (let k = Math.max(first, i - back); k <= i; k++) frame.push(k);
+          const scale = Math.max(...frame.map(scaleAt));
+          const sum = frame.reduce(
+            (total, k) => total + (amounts[k] ?? 0n) * 10n ** BigInt(scale - scaleAt(k)),
+            0n,
+          );
+          return [i, i - (i % 3) >= first ? i - (i % 3) : null, String(sum)];
+        });
+        // From the minimum on, where the arrays or the results do not fit beside other rows.
+        for (const slack of [0, Math.floor(random() * 40 * large)]) {
+          const { rows: found, profile } = await runWindow(spec, rows, { slack });
+          expect(
+            found.map((row) => [row[1], row[types.length], String(row[types.length + 1])]),
+            `${String(small)} small partitions, ${String(large)} rows, slack ${String(slack)}`,
+          ).toEqual(expected);
+          if (profile.loans + profile.spilledBytes === 0) continue;
+          reach.beginHistory();
+          reach.reach("a large partition short of memory after small ones");
+        }
+      }
+    }, 120_000);
 });
 
 describe("window: exact int64, wide floats and long offsets against the oracle", () => {

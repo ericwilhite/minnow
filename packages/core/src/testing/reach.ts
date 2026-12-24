@@ -78,6 +78,7 @@ export const SPILL_POOL_REACH = [
   "loan",
   "loan beside granted room",
   "granted room in use past its step",
+  "another holder took bytes during a loan",
 ] as const;
 
 /** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
@@ -5809,6 +5810,7 @@ export const WINDOW_PACKING_REACH = [
   "a blocked consumer",
   "a lazy default",
   "a column default",
+  "a large partition short of memory after small ones",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -7824,6 +7826,22 @@ export const SPILL_DIFFERENTIAL_REACH = [
   "recent rows",
   "stored rows",
   "refused below its minimum",
+] as const;
+
+/** The same answers when memory is refused at any request, over a few very wide rows. */
+export const SPILL_REFUSAL_REACH = [
+  "GROUP BY",
+  "ORDER BY",
+  "join",
+  "semi join",
+  "mark join",
+  "set operation",
+  "window over small and large partitions",
+  "window of wide values",
+  "window over wide keys",
+  "not refused",
+  "completed",
+  "ended with 53200",
 ] as const;
 
 /** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */

@@ -25,6 +25,7 @@ import {
   type SpillFiles,
   type SpilledRun,
 } from "./spill-pages.js";
+import { noRoom } from "./errors.js";
 
 /** An operator's charge on its grant, tracking the peak it held. */
 export class Charge implements ByteCharge {
@@ -48,6 +49,16 @@ export class Charge implements ByteCharge {
 export class KeptCharge extends Charge {
   #kept = 0;
   #used = 0;
+  /**
+   * The grant past the room it keeps, for a pool's progress loan. Room that is kept but not in use
+   * would take in part of the loan, and the other could then hold the rest when it is repaid.
+   */
+  readonly loans: ByteCharge = {
+    allocate: (bytes) => super.allocate(bytes),
+    free: (bytes) => {
+      super.free(bytes);
+    },
+  };
   /** Holds `bytes`, those in use included, from now on. */
   keep(bytes: number): boolean {
     return this.#set(bytes, this.#used);
@@ -81,6 +92,8 @@ export class Pool implements ByteCharge {
   #size: number;
   #base: number;
   #loan: Loan | null = null;
+  /** Where the loan's bytes are charged. */
+  readonly #loans: ByteCharge;
   /** Bytes added to the pool for the current step (from the grant or the loan). */
   #extra = 0;
   /** The part of `#extra` the loan paid for. */
@@ -99,6 +112,7 @@ export class Pool implements ByteCharge {
     readonly splitOverflow = false,
   ) {
     if (!charge.allocate(size)) throw new RangeError("A join's spill pool must be admitted");
+    this.#loans = charge instanceof KeptCharge ? charge.loans : charge;
     this.#size = size;
     this.#base = size;
   }
@@ -203,19 +217,19 @@ export class Pool implements ByteCharge {
     if (this.#loan !== null) {
       // trimStep returned unused backing, not the active loan's ownership. Refill
       // that same prepaid step without a second borrow or any new admission.
-      if (shortfall <= this.#trimmed && this.charge.allocate(shortfall)) {
+      if (shortfall <= this.#trimmed && this.#loans.allocate(shortfall)) {
         this.#trimmed -= shortfall;
         this.#size += shortfall;
         this.#lent += shortfall;
         this.#beginStep(shortfall);
         return;
       }
-      throw new RangeError("A join step needed a second progress loan before repaying its first");
+      throw noRoom(grant.label, shortfall, "a second progress loan before repaying its first");
     }
     const loan = await grant.borrow(shortfall, signal);
     this.loans++;
     this.largestLoan = Math.max(this.largestLoan, shortfall);
-    if (!this.charge.allocate(shortfall)) {
+    if (!this.#loans.allocate(shortfall)) {
       loan.repay();
       throw new RangeError("A progress loan could not be held");
     }
@@ -272,7 +286,7 @@ export class Pool implements ByteCharge {
     if (this.#steps !== 0 || this.#pins > 0 || this.#extra === 0 || !this.#consumed) return;
     const lent = this.#lent;
     if (lent > 0 && lent < this.#extra && this.#trimmed === 0 && this.#used <= this.#size - lent) {
-      this.charge.free(lent);
+      this.#loans.free(lent);
       this.#size -= lent;
       this.#extra -= lent;
       this.#lent = 0;
@@ -281,7 +295,8 @@ export class Pool implements ByteCharge {
       loan?.repay();
     }
     if (this.#used > this.#size - this.#extra) return;
-    this.charge.free(this.#extra);
+    this.#loans.free(this.#lent);
+    this.charge.free(this.#extra - this.#lent);
     this.#size -= this.#extra;
     this.#extra = 0;
     this.#lent = 0;
@@ -300,10 +315,12 @@ export class Pool implements ByteCharge {
       Math.max(0, this.#size - Math.max(this.#base, this.#used)),
     );
     if (unused > 0) {
-      this.charge.free(unused);
+      const lent = Math.min(this.#lent, unused);
+      this.#loans.free(lent);
+      this.charge.free(unused - lent);
       this.#size -= unused;
       this.#extra -= unused;
-      this.#lent -= Math.min(this.#lent, unused);
+      this.#lent -= lent;
       if (this.#loan !== null) this.#trimmed += unused;
     }
     if (this.#extra === 0) {
@@ -317,7 +334,8 @@ export class Pool implements ByteCharge {
   close(): void {
     if (this.#overflow > 0) this.charge.free(this.#overflow);
     this.#overflow = 0;
-    this.charge.free(this.#size);
+    this.#loans.free(this.#lent);
+    this.charge.free(this.#size - this.#lent);
     this.#size = this.#base;
     this.#pins = 0;
     this.#trimmed = 0;
@@ -474,11 +492,12 @@ export class SpillIo {
   ): Promise<DecodedPage> {
     this.#checkOpen();
     let decoded = decodePage(page.bytes, types, this.pool);
-    if ("needed" in decoded) {
+    // An unaligned page is copied before its wide decimals can be sized: each may ask once.
+    for (let asked = 0; "needed" in decoded; asked++) {
+      if (asked === 2) throw new RangeError("A spill page could not be decoded");
       await this.need(decoded.needed);
       this.#checkOpen();
       decoded = decodePage(page.bytes, types, this.pool);
-      if ("needed" in decoded) throw new RangeError("A spill page could not be decoded");
     }
     if (decoded.alignedBytes !== undefined) {
       // Decoder views now own the aligned copy. Drop the original before giving its charge
@@ -566,7 +585,12 @@ export class SpillIo {
               views,
               1,
             );
-            if (page === null) throw new RangeError("Prepaid spill row could not be encoded");
+            if (page === null)
+              throw noRoom(
+                this.context.grant.label,
+                this.pages.growthFor(views, 1),
+                "a row's page",
+              );
             if (run.write) await run.write(page, 1);
             else await this.files.append(run, page, 1);
             this.pages.shrinkIf(true);
@@ -606,7 +630,7 @@ export class SpillIo {
       try {
         await this.need(staging.retainedBytes + 2 * rowBytes + 64 * 1024);
         const one = staging.append(vectors, ids, from + done, 1);
-        if (one === 0) throw new RangeError("A spill staging row could not be allocated");
+        if (one === 0) throw noRoom(this.context.grant.label, rowBytes, "a row to spill");
         done += one;
         await this.flush(staging, run, header);
       } finally {

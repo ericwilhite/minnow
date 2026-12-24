@@ -30,12 +30,17 @@
 import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
-import { NumericOutOfRangeError } from "./errors.js";
+import { NumericOutOfRangeError, noRoom } from "./errors.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { bigintBytes } from "../memory/governor.js";
 import { decimalAverages, integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
-import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
+import {
+  DecimalFrame,
+  decimalWindowVector,
+  isDecimalWindow,
+  type DecimalWindowKind,
+} from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
@@ -1111,6 +1116,8 @@ class Evaluator implements Operator {
   #decimalFrame: DecimalFrame | null = null;
   /** Per argument column: see `#findScales`. −1 where excluded rows need `DecimalFrame`. */
   readonly #scales: Array<number | null>;
+  /** The most bytes one of this operator's numeric results took. */
+  #widestResult = 96;
   #decimalResults: WindowOwner<Array<Array<DecimalResult | null> | undefined>> | null = null;
   /** Reservation for the kernel's exact arrays, including the results it leaves in scratch. */
   #wideResults: WindowOwner<Array<bigint[] | null>> | null = null;
@@ -1407,6 +1414,7 @@ class Evaluator implements Operator {
   }
 
   *#finishJob(): SlicedJob<void> {
+    this.#forget();
     yield* this.#flushPartition();
     yield* this.#pushPacked();
   }
@@ -1614,29 +1622,68 @@ class Evaluator implements Operator {
     return true;
   }
 
-  /** Materialize `#held`'s rows into `#args` and direct-shift `#sources` before spilling `#held`. */
+  /**
+   * Copies the held rows' lazy arguments and direct-shift sources before the rows go to the run.
+   * Where the copy does not fit beside the rows, they go first and it is read back from the run.
+   * False: the partition streams.
+   */
   *#materializeArgs(): SlicedJob<boolean> {
     if (this.#argsMaterialized) return true;
     const held = this.#held;
-    for (let k = 0; k < held.chunkCount; k++) {
-      const rows = Math.min(held.chunkRows, held.rows - k * held.chunkRows);
-      if (rows <= 0) continue;
-      if (this.#argColumns.length > 0) {
-        const argVectors = this.#argColumns.map((c) => held.chunk(c, k));
-        if (!(yield* this.#appendAll(this.#args, argVectors, 0, rows, true))) return false;
-      }
-      for (let f = 0; f < this.#sources.length; f++) {
-        if (!this.#directShift[f]) continue;
-        const source = this.#sources[f];
-        const call = this.spec.functions[f];
-        if (source === null || source === undefined || call?.arg === null || call === undefined)
-          continue;
-        if (!(yield* this.#appendAll(source, [held.chunk(call.arg, k)], 0, rows, true)))
-          return false;
+    const rowsOf = (k: number) => Math.min(held.chunkRows, held.rows - k * held.chunkRows);
+    let copied = true;
+    for (let k = 0; copied && k < held.chunkCount && rowsOf(k) > 0; k++) {
+      const columns = this.spec.types.map((_, c) => held.chunk(c, k));
+      copied = yield* this.#appendArgs(columns, rowsOf(k), false);
+    }
+    if (!copied) {
+      if (this.#canStream) return false;
+      this.#args.truncate(0);
+      for (const [f, source] of this.#sources.entries())
+        if (this.#directShift[f]) source?.truncate(0);
+      yield this.#spillHeld();
+      const run = this.#spilledRun();
+      for (let p = 0, at = 0; p < run.pages.length; p++) {
+        const page = yield* this.#readPage(run, p, at);
+        try {
+          yield* this.#appendArgs(page.columns, page.rows, true);
+          at += page.rows;
+        } finally {
+          this.#emitPage = null;
+          page.release();
+        }
       }
     }
     this.#argsMaterialized = true;
     return true;
+  }
+
+  /** Appends the lazy arguments and direct-shift sources of `count` rows; false when refused. */
+  *#appendArgs(columns: readonly Vector[], count: number, borrow: boolean): SlicedJob<boolean> {
+    if (this.#argColumns.length > 0) {
+      const args = this.#argColumns.map((c) => columnOf(columns, c));
+      if (!(yield* this.#appendAll(this.#args, args, 0, count, false, borrow))) return false;
+    }
+    for (let f = 0; f < this.#sources.length; f++) {
+      if (!this.#directShift[f]) continue;
+      const source = this.#sources[f];
+      const arg = this.spec.functions[f]?.arg ?? null;
+      if (source === null || source === undefined || arg === null) continue;
+      if (!(yield* this.#appendAll(source, [columnOf(columns, arg)], 0, count, false, borrow)))
+        return false;
+    }
+    return true;
+  }
+
+  /** Page `p` of the partition's run, its first row `at`: owned by `#emitPage` until released. */
+  *#readPage(run: SpilledRun, p: number, at: number): SlicedJob<WindowPage> {
+    yield WindowPage.read(this.io, run, p, at, this.spec.types).then((page) => {
+      if (this.#closed) page.release();
+      else this.#emitPage = page;
+    });
+    const page = this.#emitPage;
+    if (page === null) throw new RangeError("A window page was not read");
+    return page;
   }
 
   /**
@@ -1651,6 +1698,7 @@ class Evaluator implements Operator {
       yield* this.#stageFrom(store, ids, at, count);
       return;
     }
+    if (this.#rows + count > BATCH_ROWS) yield* this.#releasePacked();
     const before = this.#held.rows;
     let spilled = false;
     let materializedAt: number | null = null;
@@ -1658,6 +1706,7 @@ class Evaluator implements Operator {
     while (done < count) {
       done += this.#held.appendFrom(store, this.#heldColumns, ids, at + done, count - done);
       if (done >= count) break;
+      if (yield* this.#releasePacked()) continue;
       spilled = true;
       if (!this.#argsMaterialized) {
         if (!(yield* this.#materializeArgs())) {
@@ -1739,9 +1788,10 @@ class Evaluator implements Operator {
     while (done < count) {
       done += target.appendFrom(source, columns, ids, at + done, count - done);
       if (done >= count) return true;
+      if (yield* this.#releasePacked()) continue;
       if (this.#canStream) return false;
-      if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
       const need = target.appendFromNeed(source, columns, ids[at + done] ?? 0) + 64 * 1024;
+      if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
     return true;
@@ -1820,6 +1870,7 @@ class Evaluator implements Operator {
       partChanged[0] = keysEqual(types, this.#partKeys, prev, 0, columns, 0) ? 0 : 1;
       peerChanged[0] = keysEqual(types, this.spec.orderBy, prev, 0, columns, 0) ? 0 : 1;
     }
+    this.#forget();
     let from = 0;
     for (let r = 0; r < count; r++) {
       if (this.#rows + (r - from) === 0) {
@@ -1838,7 +1889,7 @@ class Evaluator implements Operator {
       if ((r & 1023) === 1023 && this.slice.due()) yield;
     }
     yield* this.#gather(columns, from, count - from);
-    if (count > 0) this.#remember(columns, count - 1);
+    if (count > 0) yield* this.#remember(columns, count - 1);
   }
 
   /** Marks partition row `i` as starting a peer group (1) or not (0), growing the flags. */
@@ -1851,7 +1902,7 @@ class Evaluator implements Operator {
       // Charged in full while the old flags are copied (governor rule 4), then the old freed.
       const charge =
         size === 4096 && !this.pool.owes && this.pool.room >= size ? this.pool : this.charge;
-      if (!charge.allocate(size)) throw new RangeError("Window peer flags could not be allocated");
+      if (!charge.allocate(size)) throw noRoom("window", size, "a partition's peer flags");
       const grown = new Uint8Array(size);
       if (this.#newGroup?.value != null) grown.set(this.#newGroup.value);
       this.#newGroup?.release();
@@ -1861,21 +1912,28 @@ class Evaluator implements Operator {
     if (flags != null) flags[i] = value;
   }
 
+  /** The kept key row is compared: room borrowed for it goes back before the next step borrows. */
+  #forget(): void {
+    if (!this.pool.owes) return;
+    this.#lastVectors = [];
+    this.io.reset(this.#last);
+  }
+
   /** Keeps the key columns of the last row taken (the next batch's first row compares to it). */
-  #remember(columns: readonly Vector[], row: number): void {
+  *#remember(columns: readonly Vector[], row: number): SlicedJob<void> {
     // No partition or order keys: every row is in one partition and a peer of every other.
     if (this.#keyColumns.length === 0) return;
     const last = this.#last;
-    last.reset();
-    if (
-      last.append(
-        this.#keyColumns.map((c) => columnOf(columns, c)),
-        null,
-        row,
-        1,
-      ) !== 1
-    )
-      throw new RangeError("A window key row could not be held");
+    this.#lastVectors = [];
+    this.io.reset(last);
+    const keys = this.#keyColumns.map((c) => columnOf(columns, c));
+    for (let asked = false; last.append(keys, null, row, 1) !== 1;) {
+      if (yield* this.#releasePacked()) continue;
+      const need = last.appendNeed(keys, row);
+      if (asked) throw noRoom("window", need, "a row's keys");
+      asked = true;
+      yield this.io.need(need);
+    }
     // Indexed like the input (keysEqual reads key columns only).
     const held = last.vectors();
     const vectors: Vector[] = [];
@@ -1894,6 +1952,7 @@ class Evaluator implements Operator {
       yield* this.#stage(columns, from, count);
       return;
     }
+    if (this.#rows + count > BATCH_ROWS) yield* this.#releasePacked();
     // Held rows: a partition past the grant spills them, in order.
     let materializedAt: number | null = null;
     let done = 0;
@@ -1901,6 +1960,7 @@ class Evaluator implements Operator {
       const taken = this.#held.append(columns, null, from + done, count - done);
       done += taken;
       if (done >= count) break;
+      if (yield* this.#releasePacked()) continue;
       if (!this.#argsMaterialized) {
         if (!(yield* this.#materializeArgs())) {
           // `#held` already holds `done` rows of this batch; count them before `#startStream()` spills.
@@ -1954,7 +2014,8 @@ class Evaluator implements Operator {
 
   /**
    * Appends every row to an argument or source store: true when done. `streamable`: on a
-   * refusal, false (the caller streams the partition instead); else one progress loan.
+   * refusal, false (the caller streams the partition instead); else one progress loan, or false
+   * without `borrow`.
    */
   *#appendAll(
     store: ColumnStore,
@@ -1962,15 +2023,17 @@ class Evaluator implements Operator {
     from: number,
     count: number,
     streamable = false,
+    borrow = true,
   ): SlicedJob<boolean> {
     let done = 0;
     while (done < count) {
       done += store.append(vectors, null, from + done, count - done);
       if (done >= count) return true;
-      if (streamable && this.#canStream) return false;
-      if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
+      if (yield* this.#releasePacked()) continue;
+      if (!borrow || (streamable && this.#canStream)) return false;
       // One bounded step (rule 5): the next row (its chunk, if it opens one) and headroom.
       const need = store.appendNeed(vectors, from + done) + 64 * 1024;
+      if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
     return true;
@@ -2053,7 +2116,7 @@ class Evaluator implements Operator {
       yield* this.#evaluatePartition(groupedBreaks);
     } catch (error) {
       // The rows before the failing partition come first: a LIMIT may need no more than those.
-      if (this.#pushing || (this.#packed?.rows ?? 0) === 0) throw error;
+      if (this.#pushing) throw error;
       yield* this.#pushPacked();
       if (this.context.stopped?.() !== true) throw error;
       yield* this.#reset();
@@ -2093,7 +2156,9 @@ class Evaluator implements Operator {
     // Exact arguments and potentially unsafe sums keep charged bigint arrays before they exist.
     const bytes = yield* this.#bigReservation(n);
     if (bytes > 0) {
-      if (!this.charge.allocate(bytes)) {
+      let held = this.charge.allocate(bytes);
+      if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
+      if (!held) {
         if (this.#canStream) {
           // Drop the local owner before streamResident releases the resident scratch.
           // eslint-disable-next-line no-useless-assignment
@@ -2101,11 +2166,10 @@ class Evaluator implements Operator {
           yield* this.#streamResident();
           return;
         }
-        if (this.#loan !== null)
-          throw new RangeError("A window partition's exact values do not fit");
-        yield* this.#borrow(bytes);
+        if (this.#loan === null) yield* this.#borrow(bytes);
+        else yield* this.#spillRows();
         if (!this.charge.allocate(bytes))
-          throw new RangeError("A window partition's exact values could not be held");
+          throw noRoom("window", bytes, "a partition's exact values");
       }
       this.#wideResults = new WindowOwner(scratch.big, this.charge, bytes);
     }
@@ -2113,11 +2177,12 @@ class Evaluator implements Operator {
     let fit: boolean;
     try {
       fit = yield* this.#compute(scratch, args, n);
+      while (!fit && (yield* this.#makeRoom(n))) fit = yield* this.#compute(scratch, args, n);
     } finally {
       args.length = 0;
     }
     if (!fit) {
-      if (!this.#canStream) throw new RangeError("A window partition's numeric results do not fit");
+      if (!this.#canStream) throw noRoom("window", 8 * n, "a partition's numeric results");
       // The suspended generator must not retain buffers refunded by streamResident.
       // eslint-disable-next-line no-useless-assignment
       scratch = null;
@@ -2221,10 +2286,48 @@ class Evaluator implements Operator {
     packed.reset();
   }
 
-  /** One progress loan, after the gathered output went down and gave its memory back. */
-  *#borrow(bytes: number): SlicedJob<void> {
+  /**
+   * Sends the gathered output down and gives its memory back: when a partition grows past one
+   * batch, and whenever one is refused memory. Partitions between the two sizes keep it, since
+   * building it again for each of them costs more. False when there was none to give.
+   */
+  *#releasePacked(): SlicedJob<boolean> {
+    if (this.#packed === null) return false;
     yield* this.#pushPacked();
     this.#closePacked();
+    return true;
+  }
+
+  /**
+   * The partition's numeric results were refused: gives back the next thing it can work without,
+   * for `#compute` to start again. The gathered output goes first, then the rows themselves (to the
+   * run); last comes the one progress loan. False when nothing is left, or when it can stream.
+   */
+  *#makeRoom(n: number): SlicedJob<boolean> {
+    const had = this.#decimalResults?.byteLength ?? 0;
+    this.#dropDecimalResults();
+    if (yield* this.#releasePacked()) return true;
+    if (this.#canStream) return false;
+    if (this.#held.rows > 0) {
+      yield* this.#spillRows();
+      return true;
+    }
+    if (this.#loan !== null) return false;
+    const results = this.spec.functions.filter((call) => this.#exactResults(call)).length;
+    const need = results * (n * (8 + this.#widestResult) + 32 * BATCH_ROWS) + 64 * 1024;
+    yield* this.#borrow(Math.max(64 * 1024, need - had));
+    return true;
+  }
+
+  /** Sends the held rows of a partition that cannot stream to its run, their arguments kept. */
+  *#spillRows(): SlicedJob<void> {
+    if (this.#held.rows > 0) yield* this.#materializeArgs();
+    if (this.#held.rows > 0) yield this.#spillHeld();
+  }
+
+  /** One progress loan, after the gathered output went down and gave its memory back. */
+  *#borrow(bytes: number): SlicedJob<void> {
+    yield* this.#releasePacked();
     yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
       this.#loan = loan;
       this.profile.loans++;
@@ -2247,12 +2350,13 @@ class Evaluator implements Operator {
     const bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
     // the old one's charge goes (review B7-p2d-1 #5).
-    if (!this.charge.allocate(bytes)) {
+    let held = this.charge.allocate(bytes);
+    if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
+    if (!held) {
       if (this.#canStream) return null;
-      if (this.#loan !== null) throw new RangeError("A window partition's scratch does not fit");
-      yield* this.#borrow(bytes);
-      if (!this.charge.allocate(bytes))
-        throw new RangeError("A window partition's scratch could not be held");
+      if (this.#loan === null) yield* this.#borrow(bytes);
+      else yield* this.#spillRows();
+      if (!this.charge.allocate(bytes)) throw noRoom("window", bytes, "a partition's rows");
     }
     const scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
     this.#scratch = new WindowOwner(scratch, this.charge, bytes);
@@ -2504,6 +2608,17 @@ class Evaluator implements Operator {
     return type !== undefined && (integral(type) || this.#scaleOf(call.arg) !== null);
   }
 
+  /** Whether the call's results are numeric values of their own, one object a row. */
+  #exactResults(
+    call: WindowFunctionSpec,
+  ): call is WindowFunctionSpec & { arg: number; fn: DecimalWindowKind } {
+    return (
+      call.arg !== null &&
+      isDecimalWindow(call.fn, this.spec.types[call.arg]?.kind) &&
+      this.#scaleOf(call.arg) === null
+    );
+  }
+
   *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<boolean> {
     const spec = this.spec;
     const peers = scratch.peers;
@@ -2571,11 +2686,7 @@ class Evaluator implements Operator {
       }
       const arg = call.arg === null ? null : this.#argOf(args, call.arg);
       const type = call.arg === null ? null : spec.types[call.arg];
-      if (
-        call.arg !== null &&
-        isDecimalWindow(call.fn, type?.kind) &&
-        this.#scaleOf(call.arg) === null
-      ) {
+      if (this.#exactResults(call)) {
         out.errors?.fill(0);
         scratch.hasErrors = true;
         const initial = 8 * n + 32 * Math.min(n, BATCH_ROWS);
@@ -2618,6 +2729,7 @@ class Evaluator implements Operator {
             try {
               const value = yield* frame.evaluate(ranges, k);
               const bytes = value === null ? 0 : 64 + bigintBytes(value.coefficient);
+              this.#widestResult = Math.max(this.#widestResult, bytes);
               if (bytes > 0 && !this.charge.allocate(bytes)) return false;
               heldResults.addCharge(bytes);
               results[i] = value;
@@ -2677,12 +2789,7 @@ class Evaluator implements Operator {
     const run = this.#run;
     if (run !== null) {
       for (let p = 0; p < run.pages.length && !this.context.stopped?.(); p++) {
-        yield WindowPage.read(this.io, run, p, at, this.spec.types).then((page) => {
-          if (this.#closed) page.release();
-          else this.#emitPage = page;
-        });
-        const page = this.#emitPage;
-        if (page === null) throw new RangeError("A window page was not read");
+        const page = yield* this.#readPage(run, p, at);
         try {
           // A page holds at most one staging chunk (512 rows): one batch.
           yield* this.#push(page.columns, scratch, at, page.rows, n);

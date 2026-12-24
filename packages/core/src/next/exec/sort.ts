@@ -91,6 +91,7 @@ import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
 import { Charge, Pool, SpillIo, StagingCharge } from "./spill-pool.js";
+import { noRoom } from "./errors.js";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -1792,7 +1793,8 @@ class Sorter {
       (type) => type.kind !== "decimal" || (type.precision !== null && type.precision <= 38),
     );
     if (!this.decodes && boundedCoefficients && payload <= 64 * 1024) {
-      if (this.#rowStep !== null) throw new RangeError("A prepaid sort row could not be stored");
+      if (this.#rowStep !== null)
+        throw noRoom("sort", this.store.appendNeed(columns, row), "a row");
       this.#releaseCompaction();
       const options = this.#stagingOptions();
       const staging = new ColumnStore(this.storeTypes, this.pool, options);
@@ -2164,7 +2166,7 @@ class Sorter {
       this.profile.loans++;
       ids = await this.sliced(this.sortJob());
     }
-    if (ids === null) throw new RangeError("Sort scratch could not be allocated");
+    if (ids === null) throw noRoom("sort", store.rows * SCRATCH_PER_ROW, "the order of a run");
     const run = new SpilledRun();
     const charge = new StagingCharge(this.pool, this.pages, store.types.length);
     const staging = new ColumnStore(store.types, charge, this.#stagingOptions());
@@ -2444,7 +2446,7 @@ class Sorter {
         this.#useSemanticStep();
         return true;
       }
-      if (retried) throw new RangeError("A spill page's sort operands could not be decoded");
+      if (retried) throw noRoom("sort", needed, "a page's sort keys");
       retried = true;
       const step = held.charged + needed;
       this.#releaseCursor(cursor);
@@ -2925,7 +2927,7 @@ class HeldRow {
       )
         return;
       this.#drop();
-      if (attempt > 0) throw new RangeError("A held sort row could not be allocated");
+      if (attempt > 0) throw noRoom("sort", this.store.appendNeed(columns, row), "a held row");
       const operands = decodes ? operandBytes(types, keys, columns, row, row + 1) : 0;
       await sorter.io.need(this.store.appendNeed(columns, row) + operands);
     }

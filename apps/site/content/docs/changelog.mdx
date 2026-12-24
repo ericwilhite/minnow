@@ -476,6 +476,12 @@ for the semver and stored-format compatibility policy.
   small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
   `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
   read or write less at a time and finish.
+- **Untyped errors when memory is tight (`@minnowdb/core`).** Joins, `GROUP BY`, `ORDER BY`, set
+  operations, and window functions over very wide values, or beside statements that held most of the
+  memory, could fail with a plain `RangeError` such as "Join keys could not be encoded". Most of these
+  statements now finish. The others fail with `MemoryAdmissionError` (`53200`). A window function over
+  one large partition after many small ones now finishes in less memory. `= ANY (SELECT ...)` and
+  `FULL JOIN` over wide text no longer repeat one step without end.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.

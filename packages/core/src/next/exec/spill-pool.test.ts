@@ -14,7 +14,9 @@ import { afterAll, expect, it } from "vitest";
 import { createReach, SPILL_POOL_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
-import { Charge, Pool } from "./spill-pool.js";
+import { StepLoans } from "../memory/step-loans.js";
+import { ReservedGrant } from "./admission.js";
+import { Charge, KeptCharge, Pool } from "./spill-pool.js";
 
 const reach = createReach("spill pool steps", SPILL_POOL_REACH);
 afterAll(() => {
@@ -65,6 +67,61 @@ it.each(seedsFor("spill-pool-steps", [1, 2, 3, 4, 5, 6, 7, 8]))(
     pool.close();
     grant.close();
     others.close();
+    expect(governor.usedBytes).toBe(0);
+  },
+);
+
+// A window keeps room for its next step and shares its grant with the sort that feeds it. A loan
+// goes back whole at the end of its step, whoever allocated or freed while it was out.
+it.each(seedsFor("next-spill-pool-shared", [0x6d1, 0x6d2, 0x6d3]))(
+  "repays a loan beside kept room and another holder of the grant (seed %i)",
+  async (seed) => {
+    const random = mulberry32(seed);
+    const pick = (n: number) => Math.floor(random() * n);
+    const minimum = 64 * KB;
+    const governor = new Governor(8 * KB * KB);
+    const admit = (label: string, minimumBytes: number) =>
+      governor.admit({ label, minimumBytes, spillable: true });
+    const fixed = await admit("fixed", 2 * minimum);
+    const extra = await admit("growth", 0);
+    const others = await admit("others", 0);
+    others.allocate(governor.capBytes - governor.reserveBytes - governor.usedBytes);
+    const grant = new ReservedGrant(fixed, extra, minimum, new StepLoans(fixed, minimum, "lane"));
+    const charge = new KeptCharge(grant);
+    const sort = new Charge(grant);
+    const pool = new Pool(charge, 8 * KB, true);
+    expect(charge.keep(32 * KB)).toBe(true);
+    const held: Array<[Charge, number]> = [];
+    let took = 0;
+    const step = () => {
+      const old = pick(2) === 0 ? held.splice(pick(held.length), 1)[0] : undefined;
+      old?.[0].free(old[1]);
+      const owner = pick(2) === 0 ? charge : sort;
+      const bytes = 1 + pick(20 * KB);
+      if (!owner.allocate(bytes)) return;
+      held.push([owner, bytes]);
+      if (owner === sort) took++;
+    };
+    for (let n = 0; n < 400; n++) {
+      step();
+      const bytes = 1 + pick(60 * KB);
+      await pool.need(bytes, grant);
+      expect(pool.allocate(bytes), "the step's own room").toBe(true);
+      const { loaned } = pool;
+      took = 0;
+      for (let k = pick(4); k > 0; k--) step();
+      pool.free(bytes);
+      expect(pool.loaned, `a loan outlived step ${String(n)}`).toBe(false);
+      if (!loaned || took === 0) continue;
+      reach.beginHistory();
+      reach.reach("another holder took bytes during a loan");
+    }
+    for (const [owner, bytes] of held) owner.free(bytes);
+    charge.keep(0);
+    pool.close();
+    expect(grant.allocated).toBe(0);
+    grant.close();
+    for (const one of [fixed, extra, others]) one.close();
     expect(governor.usedBytes).toBe(0);
   },
 );
