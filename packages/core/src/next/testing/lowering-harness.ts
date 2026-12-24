@@ -75,6 +75,8 @@ export class LoweredDatabase {
   execute(sql: string, params: readonly unknown[] = []): ResultRow[] {
     const lowered = this.lower(sql);
     if (lowered.kind === "ddl") {
+      if (lowered.added !== undefined)
+        throw new Error("This harness does not compute an added column's default");
       if (lowered.change !== null) {
         const created = this.catalog.apply(lowered.change);
         if (lowered.change.kind === "createTable" && created.id !== null)

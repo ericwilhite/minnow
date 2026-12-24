@@ -3,12 +3,13 @@ import type { Catalog as SchemaCatalog, CatalogColumn } from "../../engine/catal
 import type { ColumnDefault } from "../../storage/types.js";
 import { compileNativeDefaultExpression, compileWithDeclaredTypes } from "../../engine/query.js";
 import type { CatalogView, ColumnDef } from "../access/catalog.js";
+import { isSqlAddedValue } from "../access/added-value.js";
 import { readDefaultLiteral } from "../access/catalog-default-source.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { int64At } from "../vector/int64.js";
 import { decodeUtf8 } from "../vector/varlen.js";
-import { formatDate, PG_EPOCH_UNIX_MICROS } from "../temporal.js";
-import { formatSqlInterval } from "../temporal-text.js";
+import { formatDate, formatTimestamp, PG_EPOCH_UNIX_MICROS } from "../temporal.js";
+import { formatSqlInterval, formatSqlTime } from "../temporal-text.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "../vector/vector.js";
 
 export function decimalBackfillText(data: DecimalData): string {
@@ -64,12 +65,20 @@ function backfill(column: ColumnDef): {
           ),
         };
       }
+      // An array's stored bytes are not text, and no schema declares an array backfill.
+      if (column.type.kind === "array") return {};
       return { backfill: decodeUtf8(data, 0) };
     case "int64": {
       const n = int64At(data.values, 0);
       if (column.type.kind === "timestamp") {
-        return { backfill: new Date(Number((n + PG_EPOCH_UNIX_MICROS) / 1000n)) };
+        const micros = n + PG_EPOCH_UNIX_MICROS;
+        const date = new Date(Number(micros / 1000n));
+        // A Date holds milliseconds within its own range: any other instant is its text.
+        return Number.isFinite(date.getTime()) && micros % 1000n === 0n
+          ? { backfill: date }
+          : { backfill: formatTimestamp(n, column.type.zoned) };
       }
+      if (column.type.kind === "time") return { backfill: formatSqlTime(n) };
       if (
         column.type.kind === "int64" &&
         column.declared.declaredTypeName?.toLowerCase() === "bigint"
@@ -90,7 +99,10 @@ function backfill(column: ColumnDef): {
       };
     case "fixed16":
       return {
-        backfill: [...data.bytes].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
+        backfill: [...data.bytes]
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("")
+          .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, "$1-$2-$3-$4-$5"),
       };
   }
 }
@@ -145,6 +157,7 @@ export function inspectCatalog(catalog: CatalogView): SchemaCatalog {
       isAutoIncrementing: def.identitySequence !== null,
       ...defaults,
       ...missing,
+      ...(isSqlAddedValue(def) ? { backfillFromSql: true as const } : {}),
       ...(def.allowedValues === undefined ? {} : { enumValues: def.allowedValues }),
       ...(def.generatedSql === null
         ? {}

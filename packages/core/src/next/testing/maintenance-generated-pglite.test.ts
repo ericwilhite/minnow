@@ -15,10 +15,9 @@
  * export and import, and power loss at storage steps.
  *
  * Limits: one owner; the OPFS files and IndexedDB are simulated; when automatic maintenance runs
- * depends on the clock, so a replayed seed repeats the statements but not every interleaving. A
- * column default that ADD COLUMN does not take yet ("Not supported yet", "Backfill does not fit")
- * is left out on both sides. After a power loss the tables of random columns and the integrity
- * check are compared, not the search, BYTEA and foreign-key tables.
+ * depends on the clock, so a replayed seed repeats the statements but not every interleaving. After
+ * a power loss the tables of random columns and the integrity check are compared, not the search,
+ * BYTEA and foreign-key tables.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
@@ -44,7 +43,7 @@ import { StorageCore } from "./storage-core.js";
 vi.stubGlobal("IDBKeyRange", IDBKeyRange);
 vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 
-const SEEDS = seedsFor("next-maintenance-generated", [46, 52, 54, 64, 75, 172, 206]);
+const SEEDS = seedsFor("next-maintenance-generated", [2, 18, 52, 65, 111, 143, 164]);
 const STEPS = 24;
 const reach = createReach("next-maintenance-generated", MAINTENANCE_GENERATED_REACH);
 
@@ -56,18 +55,18 @@ interface Kind {
   readonly order: 0 | 1 | 2 | 3;
   readonly sum?: true;
   readonly index?: false;
-  /** A default ADD COLUMN takes (a constant), if any. */
-  readonly fill?: string;
+  /** Defaults for ADD COLUMN: one a catalog may hold as a literal, then a computed one. */
+  readonly fill: readonly string[];
 }
 const TYPES: readonly Kind[] = [
-  { type: "BOOLEAN", value: "n % 2 = 0", order: 2, fill: "true" },
+  { type: "BOOLEAN", value: "n % 2 = 0", order: 2, fill: ["true", "1 < 2"] },
   {
     type: "SMALLINT",
     value: "(n % 30000)::smallint",
     special: ["(-32768)::smallint"],
     order: 3,
     sum: true,
-    fill: "7",
+    fill: ["7", "3 + 4"],
   },
   {
     type: "INTEGER",
@@ -75,30 +74,30 @@ const TYPES: readonly Kind[] = [
     special: ["-2147483648", "2147483647"],
     order: 3,
     sum: true,
-    fill: "-5",
+    fill: ["-5", "length('abcd')"],
   },
-  { type: "INTEGER", value: "n % 5", order: 3, sum: true, fill: "3" },
+  { type: "INTEGER", value: "n % 5", order: 3, sum: true, fill: ["3", "2147483647 - 1"] },
   {
     type: "BIGINT",
     value: "n::bigint * 4000000000",
     special: ["9223372036854775807", "-9223372036854775807"],
     order: 3,
     sum: true,
-    fill: "9007199254740993",
+    fill: ["9007199254740993", "-9223372036854775808"],
   },
   {
     type: "REAL",
     value: "(n::real / 4)::real",
     special: ["'NaN'::real", "'-Infinity'::real"],
     order: 3,
-    fill: "1.5",
+    fill: ["1.5", "'NaN'"],
   },
   {
     type: "DOUBLE PRECISION",
     value: "n::double precision / 3",
     special: ["'NaN'::float8", "'Infinity'::float8", "1e-300::float8", "1e308::float8"],
     order: 3,
-    fill: "2.25",
+    fill: ["2.25", "sqrt(2)"],
   },
   {
     type: "NUMERIC",
@@ -111,7 +110,7 @@ const TYPES: readonly Kind[] = [
     ],
     order: 3,
     sum: true,
-    fill: "'NaN'",
+    fill: ["'NaN'", "1.50 * 3"],
   },
   {
     type: "NUMERIC(12,3)",
@@ -119,7 +118,7 @@ const TYPES: readonly Kind[] = [
     special: ["(-999999999.999)::numeric(12,3)", "'NaN'::numeric(12,3)"],
     order: 3,
     sum: true,
-    fill: "1.250",
+    fill: ["1.250", "10 / 3.0"],
   },
   {
     type: "NUMERIC(30,2)",
@@ -127,7 +126,7 @@ const TYPES: readonly Kind[] = [
     special: ["1::numeric"],
     order: 3,
     sum: true,
-    fill: "9999999999999999999999.25",
+    fill: ["9999999999999999999999.25"],
   },
   {
     type: "NUMERIC(38,0)",
@@ -135,21 +134,21 @@ const TYPES: readonly Kind[] = [
     special: ["99999999999999999999999999999999999999::numeric(38,0)"],
     order: 3,
     sum: true,
-    fill: "-99999999999999999999999999999999999999",
+    fill: ["-99999999999999999999999999999999999999"],
   },
   {
     type: "TEXT",
     value: "'t' || md5(n::text)",
     special: ["''", "repeat('é', 40)"],
     order: 3,
-    fill: "'filled'",
+    fill: ["'filled'", "upper('x') || repeat('é', 30)"],
   },
   {
     type: "TEXT",
     value: "'low' || (n % 4)::text",
     special: ["repeat('w', 3000)"],
     order: 3,
-    fill: `'${"long default ".repeat(30)}'`,
+    fill: [`'${"long default ".repeat(30)}'`, "repeat('w', 3000)"],
   },
   {
     type: "TEXT",
@@ -157,35 +156,48 @@ const TYPES: readonly Kind[] = [
     special: ["repeat('Z', 70000)", "repeat('Q', 65537)"],
     order: 3,
     index: false,
+    fill: ["repeat('Z', 70000)"],
   },
-  { type: "VARCHAR", value: "'v' || n::text", order: 3, fill: "''" },
-  { type: "VARCHAR(40)", value: "md5(n::text)", special: ["''"], order: 3, fill: "'forty'" },
-  { type: "VARCHAR(3)", value: "'é' || (n % 100)::text", order: 3 },
+  { type: "VARCHAR", value: "'v' || n::text", order: 3, fill: ["''", "5"] },
+  {
+    type: "VARCHAR(40)",
+    value: "md5(n::text)",
+    special: ["''"],
+    order: 3,
+    fill: ["'forty'", "md5('x')"],
+  },
+  {
+    type: "VARCHAR(3)",
+    value: "'é' || (n % 100)::text",
+    order: 3,
+    fill: ["'é1'", "left('abcdef', 3)"],
+  },
   {
     type: "DATE",
     value: "DATE '2020-01-01' + n % 3000",
     special: ["DATE '0001-01-01'", "DATE '9999-12-31'"],
     order: 3,
-    fill: "'2021-02-03'",
+    fill: ["'2021-02-03'", "DATE '2020-01-31' + 1"],
   },
   {
     type: "TIME",
     value: "TIME '00:00:01' + (n % 80000) * INTERVAL '1 second'",
     special: ["TIME '23:59:59.999999'"],
     order: 3,
-    fill: "'12:34:56'",
+    fill: ["'12:34:56'", "TIME '23:00:00' + INTERVAL '30 minutes'"],
   },
   {
     type: "TIMESTAMP",
     value: "TIMESTAMP '2020-01-01 00:00:00.5' + n * INTERVAL '1 minute'",
     special: ["TIMESTAMP '1900-01-01 00:00:00.000001'"],
     order: 3,
-    fill: "'2020-01-01 01:02:03'",
+    fill: ["'2020-01-01 01:02:03'", "TIMESTAMP '2020-01-31 00:00:00' + INTERVAL '1 month'"],
   },
   {
     type: "TIMESTAMPTZ",
     value: "TIMESTAMPTZ '2020-01-01 00:00:00.25+00' + n * INTERVAL '1 minute'",
     order: 3,
+    fill: ["'2020-01-01 00:00:00+02'", "TIMESTAMPTZ '2020-01-31 12:00:00+00' + INTERVAL '1 day'"],
   },
   {
     type: "INTERVAL",
@@ -193,12 +205,13 @@ const TYPES: readonly Kind[] = [
     special: ["INTERVAL '-3 months 2 days'"],
     order: 2,
     index: false,
+    fill: ["'1 day'", "INTERVAL '1 month' * 2"],
   },
   {
     type: "UUID",
     value: "md5(n::text)::uuid",
     order: 2,
-    fill: "'00000000-0000-0000-0000-0000000000ff'",
+    fill: ["'00000000-0000-0000-0000-0000000000ff'", "md5('x')::uuid"],
   },
   {
     type: "JSON",
@@ -206,6 +219,7 @@ const TYPES: readonly Kind[] = [
     special: ["'null'::json", "'[1,  2]'::json"],
     order: 0,
     index: false,
+    fill: ["'[1,  2]'"],
   },
   {
     type: "JSONB",
@@ -213,12 +227,13 @@ const TYPES: readonly Kind[] = [
     special: ["'null'::jsonb", "'\"s\"'::jsonb"],
     order: 0,
     index: false,
+    fill: ["'{\"b\": 1}'", "'{\"b\": 1}'::jsonb || '{\"a\": 2}'::jsonb"],
   },
   {
     type: "gen_mood",
     value: "(CASE n % 3 WHEN 0 THEN 'sad' WHEN 1 THEN 'ok' ELSE 'happy' END)::gen_mood",
-    order: 0,
-    fill: "'ok'",
+    order: 3,
+    fill: ["'ok'", "'happy'::gen_mood"],
   },
   {
     type: "INTEGER[]",
@@ -226,6 +241,7 @@ const TYPES: readonly Kind[] = [
     special: ["'{}'::integer[]"],
     order: 0,
     index: false,
+    fill: ["'{4,5}'", "ARRAY[1, NULL, 3]"],
   },
   {
     type: "TEXT[]",
@@ -233,8 +249,15 @@ const TYPES: readonly Kind[] = [
     special: ["ARRAY['', 'a,b', '\"']"],
     order: 0,
     index: false,
+    fill: ["ARRAY['', 'a,b', NULL]"],
   },
-  { type: "NUMERIC[]", value: "ARRAY[n::numeric / 2]", order: 0, index: false },
+  {
+    type: "NUMERIC[]",
+    value: "ARRAY[n::numeric / 2]",
+    order: 0,
+    index: false,
+    fill: ["ARRAY[1.50, NULL]"],
+  },
 ];
 /** Their defaults are past int64, which a stored default holds in another form. */
 const LARGE_DEFAULTS = TYPES.filter(({ type }) => type.startsWith("NUMERIC(3"));
@@ -243,9 +266,15 @@ const OVERFLOWING: Kind = {
   type: "DOUBLE PRECISION",
   value: "(CASE n % 2 WHEN 0 THEN 1e308 ELSE 2.5 END)::float8",
   order: 3,
+  fill: ["1e308"],
 };
 /** A different wide value in each row: the groups of a GROUP BY need room. */
-const DISTINCT_WIDE: Kind = { type: "TEXT", value: "repeat(md5(n::text), 12)", order: 3 };
+const DISTINCT_WIDE: Kind = {
+  type: "TEXT",
+  value: "repeat(md5(n::text), 12)",
+  order: 3,
+  fill: ["'wide'"],
+};
 
 interface Column {
   readonly name: string;
@@ -309,7 +338,7 @@ for (const seed of SEEDS)
       merges: {
         mode: chance(0.75) ? "auto" : "manual",
         ...(chance(0.4) ? { fanIn: 2 } : {}),
-        ...(chance(0.3) ? { splitEntries: pick([3, 20]) } : {}),
+        ...(chance(0.3) && !big ? { splitEntries: pick([3, 20]) } : {}),
       },
       compaction: {
         ...(chance(0.6) ? { minSparseGroupRows: 8 } : {}),
@@ -558,7 +587,7 @@ for (const seed of SEEDS)
           if (kind.order === 0) continue;
           const value = row?.[c.name];
           if (typeof value !== "string" || value.length > 5_000) continue;
-          const v = kind.type === "gen_mood" ? lit(value) : `${lit(value)}::${kind.type}`;
+          const v = `${lit(value)}::${kind.type}`;
           const select = `SELECT ${key === "" ? "" : `${t.key.map((name) => `${name}::text AS ${name}`).join(", ")}, `}${c.name}::text AS v FROM ${t.name}`;
           await agree(reader, `${select} WHERE ${c.name} = ${v}`);
           if (t.indexes.some((ix) => ix.includes(`(${c.name}`)))
@@ -766,10 +795,6 @@ for (const seed of SEEDS)
         trace.push(`-- refused: ${String(failure).slice(0, 200)}`);
         return false;
       }
-      if (failure !== null && /Not supported yet|Backfill does not fit/u.test(String(failure))) {
-        trace.push(`-- not supported: ${String(failure).slice(0, 120)}`);
-        return false;
-      }
       try {
         await pg.exec(sql);
       } catch (error) {
@@ -907,7 +932,7 @@ for (const seed of SEEDS)
             : `(${first.name})`;
       const unique = chance(0.2) ? "UNIQUE " : "";
       if (await both(`CREATE ${unique}INDEX ${name} ON ${t.name} ${list}`))
-        t.indexes.push(`${name} ${list}`);
+        t.indexes.push(`${name} ${list} ${unique}`);
     };
     // Now and then more rows than one group holds (65,536), and values past a megabyte.
     let large = big ? 1 : 0;
@@ -990,6 +1015,26 @@ for (const seed of SEEDS)
     };
 
     const maintenance = () => owner.core.harness.path.maintenance;
+    /** Where each stored row group is, and whether it has deleted rows. */
+    const groupPlaces = () => {
+      const view = owner.core.harness.path.pin({ label: "groups" });
+      try {
+        const places = new Map<string, { readonly at: number; readonly deleted: boolean }>();
+        for (const { id } of view.catalog.tables) {
+          const { groups } = view.internalTable(id).tableView;
+          for (let g = 0; g < groups.count; g++) {
+            const { groupId, root, deletions } = groups.get(g);
+            places.set(`${String(id)}/${String(groupId)}`, {
+              at: root.extent.offset + root.offset,
+              deleted: deletions !== null,
+            });
+          }
+        }
+        return places;
+      } finally {
+        view.release();
+      }
+    };
     const compact = async (whole = false) => {
       const images: PreCrashSnapshot[] = [];
       const p = pick([0.02, 0.1, 0.3]);
@@ -1003,6 +1048,7 @@ for (const seed of SEEDS)
         setTimeout(() => abort.abort(), ms);
       }
       const only = !whole && chance(0.15) && tables.length > 0 ? pick(tables).name : null;
+      const before = groupPlaces();
       try {
         const report = await db.compact({
           ...(only === null ? {} : { tableName: only }),
@@ -1011,6 +1057,9 @@ for (const seed of SEEDS)
         trace.push(`-- compact(${only ?? ""}) ${JSON.stringify(report)}`);
         if (report.groupsRewritten > 0) reach.reach("row groups rewritten");
         if (report.groupsRelocated > 0) reach.reach("row groups moved lower");
+        for (const [id, { at: place, deleted }] of groupPlaces())
+          if (deleted && before.has(id) && before.get(id)?.at !== place)
+            reach.reach("row group with deleted rows moved");
         if (report.groupsDropped > 0) reach.reach("empty row groups dropped");
         if (report.indexRunsMerged > 0) reach.reach("index runs merged");
       } catch (error) {
@@ -1115,7 +1164,8 @@ for (const seed of SEEDS)
           `DELETE FROM ${u.name} WHERE ${predicate()}`,
           insertSql(u, next + rows, 5),
           ...(savepoint ? [pick(["ROLLBACK TO SAVEPOINT s", "RELEASE SAVEPOINT s"])] : []),
-          `UPDATE ${t.name} SET n0 = n0 + 1 WHERE ${predicate()}`,
+          // (PostgreSQL checks a unique index after each row, Minnow at the end of the statement.)
+          `UPDATE ${t.name} SET n0 = ${t.indexes.some((ix) => /\bn0\b.*UNIQUE/u.test(ix)) ? "n0" : "n0 + 1"} WHERE ${predicate()}`,
         ];
         next += rows + 5;
         const stop = new Error("undone");
@@ -1140,7 +1190,8 @@ for (const seed of SEEDS)
         const t = pick(tables);
         const kind = pick(chance(0.3) ? LARGE_DEFAULTS : TYPES);
         const c = newColumn(`a${String(++made)}`, kind);
-        const fill = kind.fill !== undefined && chance(0.7) ? ` DEFAULT ${kind.fill}` : "";
+        const value = pick(kind.fill);
+        const fill = chance(0.7) ? ` DEFAULT ${value}` : "";
         c.notNull = fill !== "" && c.notNull;
         if (
           await write(
@@ -1150,6 +1201,8 @@ for (const seed of SEEDS)
           t.columns.push(c);
           expected = await pgDump();
           if (fill !== "") reach.reach("column added with a default");
+          if (fill !== "" && value !== kind.fill[0])
+            reach.reach("column added with a computed default");
           // The rows stored without the column take its default when a compaction rewrites them.
           if (fill !== "" && chance(0.5)) {
             await write(`DELETE FROM ${t.name} WHERE ${predicate()}`);
@@ -1344,8 +1397,7 @@ for (const seed of SEEDS)
           });
       },
       async note() {
-        const ids = Array.from({ length: 1 + int(40) }, () => 1 + int(200));
-        if (chance(0.5)) {
+        const upsert = async (ids: Iterable<number>) => {
           for (const id of new Set(ids)) {
             const body = Array.from({ length: 1 + int(4) }, () => pick(WORDS)).join(" ");
             await db.execute(
@@ -1354,12 +1406,27 @@ for (const seed of SEEDS)
             );
             notes.set(id, body);
           }
-        } else {
-          const below = int(200);
+          trace.push("-- notes");
+        };
+        const some = () => Array.from({ length: 1 + int(40) }, () => 1 + int(200));
+        const deleteBelow = async (below: number) => {
           await db.execute("DELETE FROM notes WHERE id < $1", [below]);
           for (const id of [...notes.keys()]) if (id < below) notes.delete(id);
-        }
-        trace.push("-- notes");
+          trace.push(`-- notes below ${String(below)} deleted`);
+        };
+        if (chance(0.5)) return upsert(some());
+        if (tight || chance(0.5)) return deleteBelow(int(200));
+        // A group of a table with a full-text index keeps its deleted rows when it moves: into the
+        // space of a table stored before it, and dropped since.
+        await db.execute("CREATE TABLE low(id INTEGER PRIMARY KEY, v TEXT)");
+        const filler = Array.from({ length: 25_000 }, () => (1e8 + int(9e8)).toString(16));
+        await db.execute("INSERT INTO low VALUES (1, $1)", [filler.join("")]);
+        await compact(true);
+        await upsert([...some(), ...some()]);
+        await compact(true);
+        await deleteBelow(40 + int(120));
+        await db.execute("DROP TABLE low");
+        await compact(true);
       },
     };
     /** How often each step is drawn. */

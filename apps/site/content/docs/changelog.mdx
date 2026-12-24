@@ -344,6 +344,30 @@ for the semver and stored-format compatibility policy.
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
   `OutcomeUnknownError`. All tabs now wait up to `unresponsiveAfterMs` (10 seconds) more from the
   moment the worker is ended, so their waiting calls finish on the new worker.
+- **`ADD COLUMN` with a computed default (`@minnowdb/core`).** `ALTER TABLE ... ADD COLUMN` left the
+  rows already in the table `NULL`, without an error, when the default was more than a plain value:
+  `INTEGER[] DEFAULT ARRAY[1, 2]`, `TEXT DEFAULT upper('x')`, `INTEGER DEFAULT 1 + 2`, or
+  `TIMESTAMPTZ DEFAULT now()`. With `NOT NULL` it failed. Existing rows now read the default, as in
+  PostgreSQL. A default that differs for each row (`random()`, `gen_random_uuid()`,
+  `clock_timestamp()`, `nextval()`) is now refused with `0A000` when the table has rows. Rows that an
+  earlier version left `NULL` stay `NULL`: fill them with `UPDATE t SET c = DEFAULT WHERE c IS NULL`.
+- **`migrate()` after `ADD COLUMN ... DEFAULT` (`@minnowdb/core`).** When SQL's `ADD COLUMN` gave the
+  existing rows a value, `migrate()` could take that value for a backfill of the schema and fail with
+  "Backfills cannot be removed" or "Backfills cannot change". A plain default such as `DEFAULT 5` did
+  this when the schema had another default or none. The error could also come only on the app's next
+  start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
+  whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
+  removed or changed.
+- **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain
+  defaults, such as `TIMESTAMPTZ DEFAULT '2020-01-01 00:00:00+00'`, `DATE DEFAULT DATE '2020-01-01'`,
+  `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
+  `DOUBLE PRECISION DEFAULT 'NaN'`. `ADD COLUMN` also refused every `DATE`, `TIME`, `REAL`, `UUID`,
+  `INTERVAL`, `JSONB`, and `VARCHAR(n)` default. They now work.
+- **Definitions that are too large (`@minnowdb/core`).** A table definition larger than 4 MiB, for
+  example `ADD COLUMN notes TEXT DEFAULT` with a text of 5 MB, failed with `StoreCorruptionError`,
+  although nothing in the database was damaged. It now fails with SQLSTATE `54000`, and the message
+  names the definition, its size, and the limit. The change is not made, and the database works as
+  before.
 - **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
   `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
   the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
@@ -361,13 +385,40 @@ for the semver and stored-format compatibility policy.
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
   the table's newest rows were still in memory. It now returns the rows.
+- **Sorting a value cast from an enum or JSON column (`@minnowdb/core`).** For rows already written to
+  storage, `ORDER BY status::text` with a `LIMIT`, in a window, or in an aggregate sorted by the
+  enum's own order, not by the text, and could return the wrong rows. `ORDER BY data::text` on a
+  `JSON` column failed, and `name::status` could report a value as invalid that was in a row the query
+  does not read.
+- **Comparing enum values (`@minnowdb/core`).** `WHERE status = 'shipped'` on a column of a
+  `CREATE TYPE ... AS ENUM` type failed with `0A000`, and so did `<>`, `<`, `>`, `BETWEEN`,
+  `IS DISTINCT FROM`, joins on two enum columns, and `MIN` and `MAX`. They now work and follow the
+  order in which the type lists its values, as in PostgreSQL. `column.sqlEnum()` columns are of such a
+  type too. In `name::status < 'shipped'`, a `name` that is not one of the type's values fails with
+  `22P02`, and only when the query reads that row.
+- **`checkIntegrity()` beside steady writes (`@minnowdb/core`).** The storage part of the check started
+  over each time the database wrote new pages, so in an app that writes all the time it might never
+  end, and never report damage. It now checks the state it began with, once, and writes go on beside it.
+  With a `memoryLimitBytes` of about 32 MB or less, a full check beside steady writes often still fails with
+  `53200`, because both do not fit: check at a quiet time, or pass `{ verifyIndexes: false }`.
+  A custom store's `StoreSession.audit()` now gets a second, optional argument, `turn`: run each step of
+  a long check in it.
+- **Writes beside a long `checkIntegrity()` (`@minnowdb/core`).** After about 190 more requests from the
+  same tab, every write and query waited until the check had ended, which on a large database can take
+  half a minute. The same happened beside `compact()`, `reindex()`, and `migrate()`. They no longer
+  wait. When memory is short, the check gives way to a write that has waited for about a second.
+- **Writes beside a long read (`@minnowdb/core`).** While a long query, an open cursor, or
+  `checkIntegrity()` ran, the database kept the index entries of every row written after it began in
+  memory, about 400 bytes for a row with three indexes. In the end, writes waited until the read was
+  over. This memory is now freed as usual.
 - **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
   same pages again and again when an index does not fit in memory. It finds the same problems as before.
   To check a large index it may write temporary data, but not when the store is nearly full. When other
   queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
   slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
   now fails with that error instead of reporting damage. `db.close()` now ends running and queued
-  checks at once, where it used to wait for all of them.
+  checks at once, where it used to wait for all of them. A check that is refused memory always fails
+  with `MemoryAdmissionError`, never with an internal `ParseBudgetError`.
   A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not

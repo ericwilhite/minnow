@@ -38,6 +38,7 @@ import {
   type GroupAggregateRecord,
 } from "../../page/group-aggregate.js";
 import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
+import { enumRank, enumRankOrNone } from "../../keys/key-encoding.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
@@ -51,6 +52,7 @@ import {
 import { CardinalityError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
 import type { VarianceFn } from "../../ir/ir.js";
 import { integerAverages, numericDivide } from "../kernels/decimal-div.js";
+import { notALabel } from "../kernels/enum.js";
 import {
   SCRATCH,
   addTo,
@@ -3274,6 +3276,21 @@ function compareWords(ah: number, al: number, bh: number, bl: number): number {
 
 const TWO32 = 4294967296;
 
+/** The order MIN/MAX compare byte values in: an enum's labels as declared, anything else by byte. */
+function orderBytes(
+  type: PhysicalType,
+  a: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  b: Uint8Array,
+  bStart: number,
+  bEnd: number,
+): number {
+  return type.kind === "enum"
+    ? Math.sign(enumRank(type, a, aStart, aEnd) - enumRank(type, b, bStart, bEnd))
+    : compareBytes(a, aStart, aEnd, b, bStart, bEnd);
+}
+
 /**
  * −1, 0, 1 for stored entry g against slot `slot` of `flat` (same type). NaN is greatest. int64
  * compares 32-bit words and NUMERIC aligns scales in 128-bit limbs: no BigInt per row, except for
@@ -3335,7 +3352,8 @@ function compareToStored(values: GroupValues, g: number, flat: FlatVector, slot:
       return a < b ? -1 : a > b ? 1 : 0;
     }
     case "varlen":
-      return compareBytes(
+      return orderBytes(
+        flat.type,
         values.byteArena,
         values.start(g),
         values.end(g),
@@ -3373,8 +3391,8 @@ function entryBytes(flat: FlatVector): Uint8Array {
 }
 
 /**
- * A dictionary's entries ranked by value (`compareBytes`, the order MIN/MAX compare text, bytea
- * and uuid in): `rank[code]`, equal entries sharing a rank, and `byRank[r]` one code of each.
+ * A dictionary's entries ranked by value (`orderBytes`, the order MIN/MAX compare text, bytea,
+ * uuid and enums in): `rank[code]`, equal entries sharing a rank, and `byRank[r]` one code of each.
  * Codes are first-seen order (page/dictionary.ts), never value order, so they are only ranked.
  */
 interface Ranking {
@@ -3385,9 +3403,11 @@ interface Ranking {
    * current batch's own entries).
    */
   readonly flat: WeakRef<FlatVector>;
+  /** −1: an enum's dictionary holds text that is no label, in rows a filter left out. */
   readonly rank: Int32Array;
   readonly byRank: Int32Array;
   readonly ranks: number;
+  readonly unlabelled: boolean;
 }
 
 /**
@@ -3395,7 +3415,7 @@ interface Ranking {
  * the stored one per row (`compareToStored`). Ties take the new value, as PostgreSQL's
  * float8smaller / numeric_larger… do (MIN(1.5, 1.50) is 1.50; MIN(0, −0) is −0).
  *
- * Text, bytea and uuid batches whose dictionary is small for the batch (at most a quarter of its
+ * Text, bytea, uuid and enum batches whose dictionary is small for the batch (at most a quarter of its
  * rows) compare ranks instead of bytes: the dictionary is ranked by value once (`Ranking`), each
  * row compares its entry's rank with its group's best, and only a better row stores its bytes.
  * A group's best from another dictionary or a plain batch gets its position among this
@@ -3471,12 +3491,7 @@ class MinMaxAccumulator implements Accumulator {
     charge: ByteCharge,
     readonly batchDictionary = false,
   ) {
-    if (
-      type.kind === "enum" ||
-      type.kind === "json" ||
-      type.kind === "array" ||
-      type.kind === "interval"
-    )
+    if (type.kind === "json" || type.kind === "array" || type.kind === "interval")
       throw new UnsupportedPlanError(`MIN/MAX over ${type.kind}`, { construct: "aggregate" });
     this.#values = new GroupValues(type, charge);
     this.#memory = new Charged(charge);
@@ -3551,6 +3566,7 @@ class MinMaxAccumulator implements Accumulator {
       4 * vector.dictionary.length <= count
     ) {
       const ranking = this.#rankingOf(vector);
+      if (ranking.unlabelled) this.#refuseUnlabelled(vector, ranking, rows, count);
       if (this.batchDictionary) this.#updateBatchRanked(vector, ranking, gids, rows, count, scalar);
       else this.#updateRanked(vector, ranking, gids, rows, count, scalar);
       return;
@@ -3703,15 +3719,23 @@ class MinMaxAccumulator implements Accumulator {
     const known = this.#ranking;
     if (
       known !== null &&
-      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary)
+      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary) &&
+      // It may have grown under the same id.
+      known.rank.length === vector.dictionary.length
     )
       return known;
     const flat = vector.dictionary;
     const size = flat.length;
     const bytes = entryBytes(flat);
-    const order = Array.from({ length: size }, (_, code) => code);
+    const { type } = this;
+    const order = Array.from({ length: size }, (_, code) => code).filter(
+      (code) =>
+        type.kind !== "enum" ||
+        enumRankOrNone(type, bytes, entryStart(flat, code), entryEnd(flat, code)) >= 0,
+    );
     const compare = (a: number, b: number): number =>
-      compareBytes(
+      orderBytes(
+        this.type,
         bytes,
         entryStart(flat, a),
         entryEnd(flat, a),
@@ -3724,8 +3748,10 @@ class MinMaxAccumulator implements Accumulator {
     const charged = 8 * size;
     const rank = this.#memory.make(Int32Array, size);
     const byRank = this.#memory.make(Int32Array, size);
+    const unlabelled = order.length < size;
+    if (unlabelled) rank.fill(-1);
     let ranks = 0;
-    for (let k = 0; k < size; k++) {
+    for (let k = 0; k < order.length; k++) {
       const code = order[k] ?? 0;
       if (k === 0 || compare(order[k - 1] ?? 0, code) !== 0) byRank[ranks++] = code;
       rank[code] = ranks - 1;
@@ -3739,8 +3765,25 @@ class MinMaxAccumulator implements Accumulator {
       rank,
       byRank,
       ranks,
+      unlabelled,
     };
     return this.#ranking;
+  }
+
+  /** Text that is no label of the enum is an error for a row that is read. */
+  #refuseUnlabelled(
+    { codes, validity, dictionary }: Vector & { form: "dictionary" },
+    { rank }: Ranking,
+    rows: Uint16Array,
+    count: number,
+  ): void {
+    if (this.type.kind !== "enum") return;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const entry = codes[row] ?? 0;
+      if ((rank[entry] ?? 0) < 0) throw notALabel(this.type, dictionary, entry);
+    }
   }
 
   /**
@@ -3759,7 +3802,8 @@ class MinMaxAccumulator implements Accumulator {
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       const code = ranking.byRank[mid] ?? 0;
-      const c = compareBytes(
+      const c = orderBytes(
+        this.type,
         bytes,
         entryStart(flat, code),
         entryEnd(flat, code),
@@ -3772,7 +3816,8 @@ class MinMaxAccumulator implements Accumulator {
     }
     if (lo < ranking.ranks) {
       const code = ranking.byRank[lo] ?? 0;
-      const c = compareBytes(
+      const c = orderBytes(
+        this.type,
         bytes,
         entryStart(flat, code),
         entryEnd(flat, code),

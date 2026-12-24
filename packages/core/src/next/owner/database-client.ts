@@ -816,13 +816,17 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     this.check();
     options.signal?.throwIfAborted();
     const args = options.verifyIndexes === undefined ? [] : [options.verifyIndexes];
+    const signal =
+      options.signal === undefined
+        ? this.#checkAbort.signal
+        : sharedSignal([this.#checkAbort.signal, options.signal]);
+    // The request takes the signal too: one that waits for its place in the window has no
+    // sequence to cancel yet.
     const task = await this.track(
       callTask(
         this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args }),
-        options.signal === undefined
-          ? this.#checkAbort.signal
-          : sharedSignal([this.#checkAbort.signal, options.signal]),
+        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args }, { signal }),
+        signal,
       ),
     );
     return task.value as IntegrityReport;

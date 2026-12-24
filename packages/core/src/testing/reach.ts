@@ -71,6 +71,7 @@ export const MAINTENANCE_GENERATED_REACH = [
   "store indexeddb",
   "row groups rewritten",
   "row groups moved lower",
+  "row group with deleted rows moved",
   "empty row groups dropped",
   "index runs merged",
   "power loss",
@@ -83,9 +84,155 @@ export const MAINTENANCE_GENERATED_REACH = [
   "exported and imported",
   "transaction undone",
   "column added with a default",
+  "column added with a computed default",
   "column dropped",
   "full-text index",
   "filter on an indexed column",
+] as const;
+
+/** next/exec/kernels/retyped-dictionaries.test.ts: what happened to a dictionary between casts. */
+export const RETYPED_REACH = [
+  "entries added in place",
+  "entries added in a new object",
+  "entries replaced",
+  "an object used again for other entries",
+  "a cast that changes nothing",
+  "the same dictionary again",
+] as const;
+
+/** next/testing/administration-window.test.ts: what happened beside a command that still ran. */
+export const ADMINISTRATION_WINDOW_REACH = [
+  "one after another",
+  "many at once",
+  "a command among many at once",
+  "a transaction beside a command",
+  "more requests than the window",
+  "cancelled behind the window",
+  "cancelled after a reconnect",
+  "writes in flight at a reconnect",
+  "a read asked for again",
+  "a read asked for again, few requests",
+  "a change not run again",
+] as const;
+
+/** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
+export const OLDER_READER_REACH = [
+  "a reader older than a memtable that was flushed",
+  "a reader of a memtable that was flushed",
+  "two readers of different ages",
+  "a newer reader closed first",
+  "read by the index after the flush",
+  "rows deleted after the reader opened",
+  "TRUNCATE behind a reader",
+  "a rolled back write behind a reader",
+  "indexes merged behind a reader",
+] as const;
+
+/** next/testing/integrity-memory-refusal.test.ts: how a check refused memory ended, and on what. */
+export const INTEGRITY_REFUSAL_REACH = [
+  "refused some in a row",
+  "refused from a request on",
+  "went on without the memory",
+  "deleted rows",
+  "rows still in memory",
+] as const;
+
+/** next/testing/catalog-size-limit.test.ts: what passed the limit of a definition, and what did not. */
+export const CATALOG_SIZE_REACH = [
+  "large default accepted",
+  "computed default refused",
+  "literal default refused",
+  "refused with the columns before it",
+  "CREATE TABLE refused",
+  "CREATE VIEW refused",
+  "SET DEFAULT refused",
+  "an index or a check of an almost full table refused",
+  "refused in a transaction",
+  "reopened",
+] as const;
+
+/** `next-cast-order`: values cast between an enum, TEXT and JSON, sorted against PostgreSQL. */
+export const CAST_ORDER_REACH = [
+  "m::text",
+  "s::mood",
+  "j::text",
+  "LIMIT",
+  "window",
+  "GROUP BY",
+  "DISTINCT ON",
+  "ordered aggregate",
+  "MIN and MAX",
+  "stored",
+  "one column as two types",
+  "unlabelled text beside a comparison",
+  "unlabelled text beside MIN and MAX",
+  "unlabelled text beside a join",
+  "a row that is read is no label",
+] as const;
+
+/** `next-integrity-under-writes`: checkIntegrity() beside a writer that never pauses. */
+export const INTEGRITY_UNDER_WRITES_REACH = [
+  "transactions committed during the check",
+  "roots published during the check",
+  "damage reported",
+] as const;
+
+/** `next-enum-comparison`: enum comparisons against PostgreSQL. */
+export const ENUM_COMPARISON_REACH = [
+  "parameter",
+  "two columns",
+  "equality",
+  "order",
+  "BETWEEN",
+  "IN",
+  "IS DISTINCT FROM",
+  "CASE and NULLIF",
+  "join",
+  "aggregates",
+  "subquery",
+  "rows found",
+  "no such label",
+  "another type",
+  "indexed",
+  "UPDATE and DELETE",
+  "compacted and reopened",
+] as const;
+
+/** next/testing/added-column-defaults-pglite.test.ts: the defaults, and the rows they met. */
+export const ADDED_DEFAULT_REACH = [
+  "literal default",
+  "computed default",
+  "default of the statement's time",
+  "volatile default on rows",
+  "volatile default without rows",
+  "NULL default refused by NOT NULL",
+  "refused as PostgreSQL refuses it",
+  "NOT NULL filled",
+  "an array with NULL",
+  "no rows",
+  "rows in memory",
+  "rows stored",
+  "rows of the same transaction",
+  "ADD COLUMN undone",
+  "reopened",
+  "compacted",
+  "the default of CREATE TABLE",
+] as const;
+
+/** next/testing/added-column-migrate.test.ts: what happened to a column SQL added, then migrate(). */
+export const ADDED_MIGRATE_REACH = [
+  "a table of a schema",
+  "literal default",
+  "computed default",
+  "SET DEFAULT",
+  "DROP DEFAULT",
+  "RENAME",
+  "renamed by the schema",
+  "reopened",
+  "exported and imported",
+  "a migration that changed a default",
+  "a schema that names SQL's value",
+  "a declared backfill stays",
 ] as const;
 
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */

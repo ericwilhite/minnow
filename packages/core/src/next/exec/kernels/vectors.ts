@@ -19,11 +19,12 @@
  *   int64/int128 decimal tiers do not (limbs.ts). SQL temporal text also uses bounded transient
  *   strings with precharged scratch and reusable ASCII output buffers.
  */
-import type { PhysicalType } from "../../types.js";
-import { BATCH_ROWS, dataBytes, allocateData } from "../../vector/vector.js";
+import { samePhysicalType, type PhysicalType } from "../../types.js";
+import { BATCH_ROWS, dataBytes, allocateData, newDictionaryId } from "../../vector/vector.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type {
   Batch,
+  DictionaryVector,
   FlatVector,
   Selection,
   Validity,
@@ -222,6 +223,67 @@ export function flatOf(vector: Vector): FlatVector {
     : vector.form === "constant"
       ? vector.value
       : vector.dictionary;
+}
+
+/** One dictionary's entries as values of another type: the same buffers, and an id of its own. */
+interface DictionaryView {
+  readonly sourceId: number;
+  readonly dictionary: FlatVector;
+  readonly dictionaryId: number;
+}
+
+/**
+ * The views made of a dictionary, one per type. Operators keep what they worked out for a
+ * dictionary under its object or its id, so a column cast in every batch must show them the same
+ * two each time. The id is not the source's: an enum and its text are ordered differently, so
+ * nothing kept for one may be found for the other.
+ */
+const dictionaryViews = new WeakMap<FlatVector, DictionaryView[]>();
+
+function dictionaryView(
+  { dictionary, dictionaryId }: DictionaryVector,
+  type: PhysicalType,
+): DictionaryView {
+  let views = dictionaryViews.get(dictionary);
+  if (views === undefined) dictionaryViews.set(dictionary, (views = []));
+  const at = views.findIndex(({ dictionary: made }) => samePhysicalType(made.type, type));
+  const known = views[at];
+  const same = known?.sourceId === dictionaryId;
+  if (
+    same &&
+    known.dictionary.length === dictionary.length &&
+    known.dictionary.data === dictionary.data &&
+    known.dictionary.validity === dictionary.validity
+  )
+    return known;
+  // Entries added under the same id leave the earlier ones as they were (vector/vector.ts).
+  const view: DictionaryView = {
+    sourceId: dictionaryId,
+    dictionary: { ...dictionary, type },
+    dictionaryId: same ? known.dictionaryId : newDictionaryId(),
+  };
+  if (known === undefined) views.push(view);
+  else views[at] = view;
+  return view;
+}
+
+/**
+ * `vector` as a value of `type`, without a copy of its bytes. What holds the values takes the type
+ * too: a sort key, for one, is written from the dictionary's entries by the dictionary's type.
+ */
+export function retyped(vector: Vector, type: PhysicalType): Vector {
+  if (samePhysicalType(vector.type, type) && samePhysicalType(flatOf(vector).type, type))
+    return vector;
+  switch (vector.form) {
+    case "flat":
+      return { ...vector, type };
+    case "constant":
+      return { ...vector, type, value: { ...vector.value, type } };
+    case "dictionary": {
+      const { dictionary, dictionaryId } = dictionaryView(vector, type);
+      return { ...vector, type, dictionary, dictionaryId };
+    }
+  }
 }
 
 /** The slot of `flatOf(vector)` holding row `row` (no allocation, unlike `slotOf`). */
