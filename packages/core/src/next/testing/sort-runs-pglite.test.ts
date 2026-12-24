@@ -50,6 +50,7 @@ import {
   PREFIX_WORDS,
   RadixScratch,
   TUPLE_WORDS,
+  mergeSortJob,
   msdSort,
   msdSort4,
   type SortColumn,
@@ -1681,6 +1682,434 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
     },
     180_000,
   );
+
+  it.each(seedsFor("sort-runs-output-batches", [9301, 9403]))(
+    "spilled sorts emit full-sized output batches across types and widths, recount mid-stage pageHeld, and finish wide WITH TIES (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const rng = mulberry32(seed);
+      const int = (bound: number) => Math.floor(rng() * bound);
+      const BYTES_TYPE: PhysicalType = { kind: "bytes" };
+
+      // 1. Output batch-count law over TEXT (40 B..4 KB), BYTES, INT, mixed, and wide NUMERIC:
+      //    Emitter must never degrade to 1-row output batches once a varlen arena grows past
+      //    64 KiB, and live wide-decimal tracking must reset on flush so wide NUMERIC batches too.
+      interface OutShape {
+        readonly label: string;
+        readonly types: readonly PhysicalType[];
+        readonly rowsN: number;
+        readonly maxBatches: number;
+        readonly minBatches?: number;
+        readonly freeMb: number;
+        readonly textWidth?: number;
+        readonly wideDigits?: number;
+      }
+      const outShapes: readonly OutShape[] = [
+        {
+          label: "text-40B",
+          types: [INT, INT, TEXT],
+          rowsN: 6_000,
+          maxBatches: 16,
+          freeMb: 2,
+          textWidth: 40,
+        },
+        {
+          label: "text-512B",
+          types: [INT, INT, TEXT],
+          rowsN: 3_000,
+          maxBatches: 16,
+          freeMb: 2,
+          textWidth: 512,
+        },
+        {
+          label: "text-4KB",
+          types: [INT, INT, TEXT],
+          rowsN: 800,
+          maxBatches: 16,
+          freeMb: 2,
+          textWidth: 4_000,
+        },
+        {
+          label: "bytes-256B",
+          types: [INT, INT, BYTES_TYPE],
+          rowsN: 3_000,
+          maxBatches: 16,
+          freeMb: 2,
+          textWidth: 256,
+        },
+        {
+          label: "mixed-text-num",
+          types: [INT, INT, TEXT, DBL, ANYNUM, TEXT],
+          rowsN: 4_000,
+          maxBatches: 16,
+          freeMb: 2,
+          textWidth: 32,
+        },
+        {
+          label: "wide-numeric-200d",
+          types: [INT, ANYNUM],
+          rowsN: 3_000,
+          minBatches: 4,
+          maxBatches: 40,
+          freeMb: 2,
+          wideDigits: 200,
+        },
+      ];
+      for (const shape of outShapes) {
+        const min = sortMinimumBytes(shape.types);
+        const slack = shape.freeMb << 20;
+        const cap = sortGovernorCap(min, slack);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: shape.label,
+          minimumBytes: min,
+          spillable: true,
+        });
+        const rest = governor.capBytes - governor.reserveBytes - governor.usedBytes - slack;
+        const other =
+          rest > 0
+            ? governor.tryAdmit({ label: "other", minimumBytes: rest, spillable: false })
+            : null;
+        const spill = new MemorySpillService();
+        let rowsOut = 0;
+        let batchesOut = 0;
+        let prevKey: number | bigint | null = null;
+        const op = new SortOperator(
+          { types: shape.types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 570 },
+          {
+            push(b) {
+              batchesOut++;
+              rowsOut += b.length;
+              const kCol = b.columns[1];
+              if (kCol?.form === "flat" && kCol.data.layout === "i32") {
+                for (let i = 0; i < b.length; i++) {
+                  const v = kCol.data.values[i] ?? 0;
+                  if (prevKey !== null && v < (prevKey as number)) throw new Error("out of order");
+                  prevKey = v;
+                }
+              } else if (
+                kCol?.form === "flat" &&
+                kCol.data.layout === "decimal" &&
+                kCol.data.coefficients.repr === "wide"
+              ) {
+                for (let i = 0; i < b.length; i++) {
+                  const v = kCol.data.coefficients.values[i] ?? 0n;
+                  if (prevKey !== null && v < (prevKey as bigint)) throw new Error("out of order");
+                  prevKey = v;
+                }
+              }
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        const baseWide =
+          shape.wideDigits !== undefined
+            ? BigInt("9".repeat(shape.wideDigits - 8)) * 100_000_000n
+            : 0n;
+        try {
+          for (let at = 0; at < shape.rowsN; at += 512) {
+            const len = Math.min(512, shape.rowsN - at);
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: shape.types.map((t, c): Vector => {
+                if (c === 0)
+                  return vectorOf(
+                    INT,
+                    Array.from({ length: len }, (_, i) => at + i),
+                  );
+                if (t.kind === "int32")
+                  return vectorOf(
+                    INT,
+                    Array.from({ length: len }, () => int(1_000_000)),
+                  );
+                if (t.kind === "float64")
+                  return vectorOf(
+                    DBL,
+                    Array.from({ length: len }, () => rng()),
+                  );
+                if (t.kind === "decimal") {
+                  if (shape.wideDigits !== undefined) {
+                    return {
+                      form: "flat",
+                      type: t,
+                      length: len,
+                      validity: null,
+                      data: {
+                        layout: "decimal",
+                        scale: null,
+                        scales: new Uint16Array(len),
+                        coefficients: {
+                          repr: "wide",
+                          values: Array.from(
+                            { length: len },
+                            () => baseWide + BigInt(int(99_999_999)),
+                          ),
+                        },
+                        specials: null,
+                      },
+                    };
+                  }
+                  return vectorOf(
+                    ANYNUM,
+                    Array.from({ length: len }, () => BigInt(int(1_000_000))),
+                  );
+                }
+                const w = shape.textWidth ?? 32;
+                const fill = "a".repeat(Math.max(0, w - 8));
+                return vectorOf(
+                  t,
+                  Array.from(
+                    { length: len },
+                    () => `${String(int(99_999_999)).padStart(8, "0")}${fill}`,
+                  ),
+                );
+              }),
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            // Force multi-run spill so Emitter always runs its external-merge output path.
+            if (at === 512 || at === 1536) await op.reclaim();
+          }
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(shape.rowsN);
+          expect(op.profile.runs).toBeGreaterThanOrEqual(2);
+          expect(batchesOut, `${shape.label} output batches`).toBeLessThanOrEqual(shape.maxBatches);
+          if (shape.minBatches !== undefined) {
+            expect(batchesOut, `${shape.label} wide-decimal min batches`).toBeGreaterThanOrEqual(
+              shape.minBatches,
+            );
+          }
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other?.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("spilled output batches stay full-sized across types and widths");
+
+      // 2. Deterministic test for `mergeNarrowBatch` mid-stage `pageHeld` recount (kills X7):
+      //    Within each contiguous 6-row group: rows 0..2 have 24 KB TEXT + 16 KB wide NUMERIC
+      //    (3 * 40 KB = 120 KB <= 128 KB pageBudget, but 3 * 24 KB = 72 KB > 64 KiB targetBytes,
+      //    so `io.stage` flushes rows 0..1 and leaves row 2 staged); rows 3..5 have 100 B TEXT +
+      //    36 KB wide NUMERIC. Without recounting row 2's 40 KB into `pageHeld`, rows 3..5 all fit
+      //    under 128 KB and pack 4 rows = ~148 KB into one page, violating `SPILL_PAGE_HELD_BUDGET`.
+      {
+        const types: PhysicalType[] = [INT, TEXT, ANYNUM];
+        const min = sortMinimumBytes(types);
+        const cap = sortGovernorCap(min, 0);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: "mid-stage-recount",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const rest = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const other =
+          rest > 0
+            ? governor.tryAdmit({ label: "other", minimumBytes: rest, spillable: false })
+            : null;
+        const spill = new MemorySpillService();
+        let maxMultiRowPageHeld = 0;
+        let sawMultiRowMerged = false;
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with receiver
+        const origEncode = PageWriter.prototype.encode;
+        const encodeSpy = vi.spyOn(PageWriter.prototype, "encode").mockImplementation(function (
+          this: PageWriter,
+          header,
+          columns,
+          rows,
+        ) {
+          const page = origEncode.call(this, header, columns, rows);
+          if (page !== null && rows > 1) {
+            const held = page.length + this.lastWideBytes;
+            if (held > maxMultiRowPageHeld) maxMultiRowPageHeld = held;
+            if (header.run >= 30) sawMultiRowMerged = true;
+          }
+          return page;
+        });
+        const big16k = 1n << 65_000n; // ~8 KB encoded + ~8 KB decoded = ~16 KB held
+        const big36k = 1n << 147_000n; // ~18 KB encoded + ~18 KB decoded = ~36 KB held
+        const txt24k = "t".repeat(24_000);
+        const txt100 = "s".repeat(100);
+        const runsToMake = 36;
+        const rowsN = runsToMake * 6;
+        let rowsOut = 0;
+        const op = new SortOperator(
+          { types, keys: [asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 571 },
+          {
+            push(b) {
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        try {
+          for (let runIdx = 0; runIdx < runsToMake; runIdx++) {
+            const base = (runsToMake - 1 - runIdx) * 6;
+            const batch: Batch = {
+              length: 6,
+              selection: null,
+              columns: [
+                vectorOf(
+                  INT,
+                  Array.from({ length: 6 }, (_, j) => base + j),
+                ),
+                vectorOf(
+                  TEXT,
+                  Array.from({ length: 6 }, (_, j) => (j < 3 ? txt24k : txt100)),
+                ),
+                {
+                  form: "flat",
+                  type: ANYNUM,
+                  length: 6,
+                  validity: null,
+                  data: {
+                    layout: "decimal",
+                    scale: null,
+                    scales: new Uint16Array(6),
+                    coefficients: {
+                      repr: "wide",
+                      values: Array.from({ length: 6 }, (_, j) =>
+                        j < 3 ? big16k + BigInt(base + j) : big36k + BigInt(base + j),
+                      ),
+                    },
+                    specials: null,
+                  },
+                },
+              ],
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            await op.reclaim();
+          }
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(rowsN);
+          expect(op.profile.mergePasses).toBeGreaterThanOrEqual(2);
+          expect(sawMultiRowMerged).toBe(true);
+          expect(maxMultiRowPageHeld).toBeLessThanOrEqual(128 * 1024 + 4096);
+        } finally {
+          encodeSpy.mockRestore();
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other?.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("mergeNarrowBatch recounts pageHeld after mid-stage flush");
+
+      // 3. `WITH TIES` wide text + NUMERIC with 0 free memory (`seed 830114` class): omitting the
+      //    redundant normalized BYTES spill key keeps workspace well inside the 1 MiB loan.
+      {
+        const types: PhysicalType[] = [INT, TEXT, ANYNUM, ANYNUM, ANYNUM, ANYNUM];
+        const min = sortMinimumBytes(types);
+        const cap = sortGovernorCap(min, 0);
+        const governor = new Governor(cap);
+        const grant = await governor.admit({
+          label: "ties-wide-text",
+          minimumBytes: min,
+          spillable: true,
+        });
+        const rest = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+        const other =
+          rest > 0
+            ? governor.tryAdmit({ label: "other", minimumBytes: rest, spillable: false })
+            : null;
+        const spill = new MemorySpillService();
+        const widePad = "w".repeat(250_000);
+        const rowsN = 120;
+        const limit = 25;
+        let rowsOut = 0;
+        let prevKey: string | null = null;
+        const op = new SortOperator(
+          {
+            types,
+            keys: [{ column: 1, direction: "desc", nulls: "last", collation: null }],
+            limit,
+            offset: 0,
+            withTies: true,
+          },
+          { grant, spill, queryId: 572 },
+          {
+            push(b) {
+              const col = b.columns[1];
+              if (col?.form === "flat" && col.data.layout === "varlen") {
+                const dec = new TextDecoder();
+                for (let i = 0; i < b.length; i++) {
+                  const s = dec.decode(
+                    col.data.bytes.subarray(col.data.offsets[i] ?? 0, col.data.offsets[i + 1] ?? 0),
+                  );
+                  if (prevKey !== null && s > prevKey) throw new Error("desc out of order");
+                  prevKey = s;
+                }
+              }
+              rowsOut += b.length;
+              return "ready";
+            },
+            ready: () => Promise.resolve(),
+            finish: () => undefined,
+            abort: () => undefined,
+          },
+        );
+        try {
+          // 12 distinct keys, 10 rows each -> limit 25 with ties MUST emit exactly 30 rows!
+          for (let at = 0; at < rowsN; at += 20) {
+            const len = Math.min(20, rowsN - at);
+            const batch: Batch = {
+              length: len,
+              selection: null,
+              columns: [
+                vectorOf(
+                  INT,
+                  Array.from({ length: len }, (_, i) => at + i),
+                ),
+                vectorOf(
+                  TEXT,
+                  Array.from({ length: len }, (_, i) => {
+                    const g = (at + i) % 12;
+                    return g === 11 ? `k11_${widePad}` : `k${String(g).padStart(2, "0")}_short`;
+                  }),
+                ),
+                ...Array.from({ length: 4 }, () =>
+                  vectorOf(
+                    ANYNUM,
+                    Array.from({ length: len }, () => BigInt(int(1_000_000))),
+                  ),
+                ),
+              ],
+            };
+            if (op.push(batch) === "blocked") await op.ready();
+            await op.reclaim();
+          }
+          await op.finish();
+          await op.closed;
+          expect(rowsOut).toBe(30);
+        } finally {
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other?.close();
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+      }
+      reach.reach("with-ties wide text sort omits spill key and finishes");
+    },
+    180_000,
+  );
 });
 
 describe("window 1-row batching, charged reconstruction, GroupValues compaction, slices, and 53200/cancel", () => {
@@ -2365,9 +2794,14 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
         prefixClampKeys.push(`shared_prefix_A_${String(i).padStart(2, "0")}`);
       }
       prefixClampKeys.push("shared_prefix_", "A_", "shared_prefix", "_A_");
+      // Keep bucket 's' under 75% at depth 0 so radix enters depth 1 without poorSplit fallback.
+      for (let i = 0; i < 16; i++) {
+        prefixClampKeys.push(`z_other_${String(i).padStart(2, "0")}`);
+      }
       verifyTextOrder(prefixClampKeys, 1);
 
-      // (b) Extending prefix chains (`repeat('a', g)`, leading spaces, nested `node/node/...`):
+      // (b) Extending prefix chains (`repeat('a', g)`, leading spaces, nested `node/node/...`,
+      //     and `repeat('a', g % 1500) || 'b' || g`):
       //     With immediate merge-sort fallback, `repeat('a', g)` yields ~600 times on `Slice(0)`;
       //     without `poorSplit` fallback, radix scatters ~1,468 levels (>1,500 yields).
       const chainKeys = Array.from({ length: 1_500 }, (_, i) => "a".repeat((i * 7919) % 1_500));
@@ -2382,6 +2816,11 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
         (_, i) => `${"node/".repeat((i * 37) % 80)}leaf_${String(i)}`,
       );
       verifyTextOrder(pathKeys, 10);
+      const skewedBKeys = Array.from(
+        { length: 2_000 },
+        (_, i) => `${"a".repeat(i % 500)}b${String((i * 7919) % 2_000)}`,
+      );
+      verifyTextOrder(skewedBKeys, 10, 1_200);
       reach.reach("text partition radix fallback on extending prefix chains");
 
       // (c) 40 keys (> 32 so radix enters the prefix scan, < 2,048 rows) sharing a 100 KB prefix
@@ -2394,6 +2833,104 @@ describe("window 1-row batching, charged reconstruction, GroupValues compaction,
       );
       verifyTextOrder(longPrefixKeys, 12);
       reach.reach("text partition long shared prefix yields by bytes");
+
+      // (d) Small group (<= 32) sharing a 100 KB prefix: skipping the shared prefix BEFORE
+      //     insertion sort scans 30 * 100 KB = 3 MB once (~12 yields on `Slice(0)`), whereas
+      //     insertion-sorting before prefix skip compares 100 KB O(len^2) times (~100+ yields).
+      const leafLongPrefixKeys = Array.from(
+        { length: 30 },
+        (_, i) => `${longPrefix}${String((i * 7) % 30).padStart(2, "0")}`,
+      );
+      verifyTextOrder(leafLongPrefixKeys, 8, 24);
+      // 2-element group with 300 KB shared prefix (ascending, descending, and strict prefix):
+      const hugePrefix = "q".repeat(300_000);
+      verifyTextOrder([`${hugePrefix}b`, `${hugePrefix}a`], 1, 6);
+      verifyTextOrder([`${hugePrefix}a`, hugePrefix], 1, 6);
+      reach.reach("text partition small group skips shared prefix before insertion sort");
+    }
+
+    // 7. `mergeSortJob` fast paths (sorted, reverse-sorted with duplicates, all-equal, nearly
+    //    sorted, piecewise reversed, random with duplicates): 100% stable, bounded comparisons,
+    //    and sliced yields on `Slice(0)`.
+    {
+      const runMergeCheck = (
+        keys: readonly number[],
+        opts: { maxCmps: number; minYields: number },
+      ) => {
+        const n = keys.length;
+        const ids = new Int32Array(n);
+        const temp = new Int32Array(n);
+        for (let i = 0; i < n; i++) ids[i] = i;
+        let cmps = 0;
+        let yields = 0;
+        const gen = mergeSortJob(
+          ids,
+          temp,
+          (a, b) => {
+            cmps++;
+            return (keys[a] ?? 0) - (keys[b] ?? 0);
+          },
+          new Slice(0),
+        );
+        while (!gen.next().done) yields++;
+        // Verify exact ascending key order AND strict stability (original index increases on ties).
+        for (let i = 1; i < n; i++) {
+          const prev = ids[i - 1] ?? 0;
+          const cur = ids[i] ?? 0;
+          const kp = keys[prev] ?? 0;
+          const kc = keys[cur] ?? 0;
+          expect(kp).toBeLessThanOrEqual(kc);
+          if (kp === kc) expect(prev).toBeLessThan(cur);
+        }
+        expect(cmps).toBeLessThanOrEqual(opts.maxCmps);
+        expect(yields).toBeGreaterThanOrEqual(opts.minYields);
+      };
+
+      const m = 4_096;
+      // Already sorted (distinct and with duplicates): O(N) comparisons via `from[mid - 1] <= from[mid]`.
+      runMergeCheck(
+        Array.from({ length: m }, (_, i) => i),
+        { maxCmps: m + 4, minYields: 60 },
+      );
+      runMergeCheck(
+        Array.from({ length: m }, (_, i) => i >> 3),
+        { maxCmps: m + 16, minYields: 60 },
+      );
+      // All-equal keys: O(N) comparisons, 100% stable.
+      runMergeCheck(
+        Array.from({ length: m }, () => 7),
+        { maxCmps: 2 * m, minYields: 60 },
+      );
+      // Strictly reverse-sorted: O(N) single pass + in-place reverse.
+      runMergeCheck(
+        Array.from({ length: m }, (_, i) => m - i),
+        { maxCmps: m - 1, minYields: 60 },
+      );
+      // Reverse-sorted WITH duplicate runs: O(N) + equal-run stability restoration.
+      runMergeCheck(
+        Array.from({ length: m }, (_, i) => Math.floor((m - 1 - i) / 7)),
+        { maxCmps: 2 * m, minYields: 60 },
+      );
+      // Nearly sorted (two sorted halves with 1 inversion at boundary, plus 16-block sorted):
+      const nearlySorted = Array.from({ length: m }, (_, i) => i);
+      nearlySorted[0] = 1;
+      nearlySorted[1] = 0;
+      runMergeCheck(nearlySorted, { maxCmps: m * 3, minYields: 40 });
+      // Piecewise reverse blocks WITH boundary tie (kills changing `< 0` to `<= 0` on reverse skip):
+      const revTie = Array.from({ length: 64 }, (_, i) =>
+        i < 32 ? (i < 16 ? 10 : 20) : i < 48 ? 0 : 10,
+      );
+      runMergeCheck(revTie, { maxCmps: 64 * 10, minYields: 1 });
+      // Strictly reversed sorted blocks (triggers `from[hi - 1] < from[lo]` shortcut):
+      const revBlocks = Array.from({ length: m }, (_, i) => (i < m / 2 ? m + i : i - m / 2));
+      runMergeCheck(revBlocks, { maxCmps: m * 3, minYields: 40 });
+      // Random with heavy duplicates (stability under full merge):
+      const rng = mulberry32(4242);
+      runMergeCheck(
+        Array.from({ length: 2_048 }, () => Math.floor(rng() * 32)),
+        { maxCmps: 2_048 * 14, minYields: 40 },
+      );
+      reach.reach("mergeSortJob fast paths preserve stability and slice yields");
     }
   }, 60_000);
 
