@@ -6356,7 +6356,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const lowMetadataHeadroom =
       tx !== null &&
       this.#grant.allocated >= this.#eagerStageBytes() &&
-      this.governorFree() < metadataDeficit + 1024 * 1024;
+      this.governorFree() < metadataDeficit + 1024 * 1024 &&
+      (metadataDeficit > 0 ||
+        [...this.#tables.values()].some(
+          (state) =>
+            (tx.catalog.table(state.tableId)?.indexes.length ?? 0) > 1 ||
+            tx.catalog.table(state.tableId)?.columns.some((c) => layoutOf(c.type) === "varlen") ===
+              true,
+        ));
     if (tx !== null && (refusedNow !== tx.seenRefusedGrowths || lowMetadataHeadroom)) {
       tx.seenRefusedGrowths = refusedNow;
       if (this.#freezeOversizedLive()) {
@@ -6398,12 +6405,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#relieve(bytes, growth, signal, step).finally(noteRefused);
   }
 
+  #tryGrowRows(bytes: number): boolean {
+    const before = this.#governor.refusedGrowths ?? 0;
+    const grew = this.#grant.tryGrow(bytes);
+    if (!grew && this.#holder !== null) {
+      const delta = (this.#governor.refusedGrowths ?? 0) - before;
+      if (delta > 0) this.#holder.seenRefusedGrowths += delta;
+    }
+    return grew;
+  }
+
   #headroom(bytes: number): boolean {
     const free = this.#grant.held - this.#grant.allocated;
-    if (free >= bytes || this.#grant.tryGrow(bytes - free)) return true;
+    if (free >= bytes || this.#tryGrowRows(bytes - free)) return true;
     this.#arenaPool.clear();
     const reclaimed = this.#grant.held - this.#grant.allocated;
-    if (reclaimed >= bytes || this.#grant.tryGrow(bytes - reclaimed)) return true;
+    if (reclaimed >= bytes || this.#tryGrowRows(bytes - reclaimed)) return true;
     // No free memory left: the owner's own idle commit and merge forecasts fund its rows
     // (as `WriteCredits.growTo` does before a wait) rather than refusing beside them.
     return this.#credits.fundFromIdle(this.#grant, this.#grant.allocated + bytes);
@@ -6693,16 +6710,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Every round changes state or ends the wait, and yields a task (review B3-p2b-3 C1): a
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
-      // At very tight caps (<= 24 MiB) where fixed writer floors leave little headroom above
-      // resident committed memtables, freeze & flush those committed memtables before the next
-      // statement's SELECT/expression phase runs (only when no external holder holds memory).
-      const tightCommittedMemtables = () => {
+      // At tight caps (<= 24 MiB), when a table with variable-length columns holds committed
+      // memtables >= `#eagerStageBytes()` and governor headroom is tight (< 5 MiB, with no
+      // external holder holding memory), freeze and flush them before the next statement's
+      // SELECT/expression phase runs so wide writes do not starve OutputArena.
+      const hasVarlenCommittedMemtables = () => {
         if (
           this.#governorCap > 24 * 1024 * 1024 ||
           this.#memtableBytes() < this.#eagerStageBytes() ||
           this.governorFree() >= 5 * 1024 * 1024
         )
           return false;
+        let hasVarlen = false;
+        for (const state of this.#tables.values()) {
+          if (
+            state.view.memtables.length > 0 &&
+            this.#catalog.table(state.tableId)?.columns.some((c) => layoutOf(c.type) === "varlen")
+          ) {
+            hasVarlen = true;
+            break;
+          }
+        }
+        if (!hasVarlen) return false;
         const writerHeld =
           this.#credits.rows.held +
           this.#credits.metadata.held +
@@ -6713,13 +6742,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#space.stats.cache.residentBytes;
         return this.#governor.usedBytes <= writerHeld + 512 * 1024;
       };
-      while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES || tightCommittedMemtables()) {
+      while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES || hasVarlenCommittedMemtables()) {
         if (this.#nextFlushReady() === null) {
           // A freeze's state pin waits for its metadata (#freezeBlockingTails / #freezeBuilds).
           const froze = this.#metadataRetry(
             () => {
               if (this.#freezeBlockingTails() || this.#freezeBuilds()) return true;
-              if (!tightCommittedMemtables()) return false;
+              if (!hasVarlenCommittedMemtables()) return false;
               let frozeLive = false;
               for (const state of this.#tables.values()) {
                 if (this.#liveContent(state) === null) continue;
