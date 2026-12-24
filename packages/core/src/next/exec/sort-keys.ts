@@ -280,10 +280,12 @@ function insertionRunSync(
 }
 
 /**
- * Sorts `ids` by `compare` (stably) in slices: insertion sort of runs of 8, then bottom-up
- * merges through `temp` (at least `ids.length`, the caller's charged scratch). Comparisons are
- * checked in batches of `MERGE_SLICE_CMPS`, since a comparison's cost is unbounded (wide keys,
- * decoded values); copies are checked every `SLICE_ROWS` elements.
+ * Sorts `ids` by `compare` (stably) in slices: O(N) pre-scan for already-sorted or reverse-sorted
+ * inputs (reversing equal-key runs back for stability), then insertion sort of runs of 8 and
+ * bottom-up merges through `temp` (at least `ids.length`, the caller's charged scratch) that skip
+ * already-ordered and strictly-reversed adjacent runs. Comparisons are checked in batches of
+ * `MERGE_SLICE_CMPS`, since a comparison's cost is unbounded (wide keys, decoded values); copies
+ * and reversals are checked every `SLICE_ROWS` elements.
  */
 export function* mergeSortJob(
   ids: Int32Array,
@@ -292,6 +294,72 @@ export function* mergeSortJob(
   slice: Slice,
 ): Generator<void, void, void> {
   const n = ids.length;
+  if (n <= 1) return;
+  // O(N) descending pre-scan: exits at the first increasing pair on ascending or unsorted input
+  // (already-sorted input is handled inside the merge loop via `from[mid - 1] <= from[mid]`,
+  // preserving tail-copy slice checks without extra comparisons).
+  let isDesc = true;
+  let sawStrictDesc = false;
+  let sawEq = false;
+  for (let i = 1; i < n;) {
+    const end = Math.min(n, i + MERGE_SLICE_CMPS);
+    for (; i < end; i++) {
+      const cmp = compare(ids[i - 1] ?? 0, ids[i] ?? 0);
+      if (cmp < 0) {
+        isDesc = false;
+        break;
+      }
+      if (cmp > 0) sawStrictDesc = true;
+      else sawEq = true;
+    }
+    if (!isDesc) break;
+    if (slice.due()) yield;
+  }
+  if (isDesc && sawStrictDesc) {
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const steps = Math.min(SLICE_ROWS, (hi - lo + 1) >>> 1);
+      for (let s = 0; s < steps; s++, lo++, hi--) {
+        const t = ids[lo] ?? 0;
+        ids[lo] = ids[hi] ?? 0;
+        ids[hi] = t;
+      }
+      if (lo < hi && slice.due()) yield;
+    }
+    if (sawEq) {
+      // Restore original relative order within each maximal equal-key run for stability.
+      let runStart = 0;
+      let cmps = MERGE_SLICE_CMPS;
+      for (let i = 1; i <= n; i++) {
+        let same = false;
+        if (i < n) {
+          same = compare(ids[runStart] ?? 0, ids[i] ?? 0) === 0;
+          if (--cmps === 0) {
+            cmps = MERGE_SLICE_CMPS;
+            if (slice.due()) yield;
+          }
+        }
+        if (!same) {
+          if (i - runStart > 1) {
+            let rLo = runStart;
+            let rHi = i - 1;
+            while (rLo < rHi) {
+              const steps = Math.min(SLICE_ROWS, (rHi - rLo + 1) >>> 1);
+              for (let s = 0; s < steps; s++, rLo++, rHi--) {
+                const t = ids[rLo] ?? 0;
+                ids[rLo] = ids[rHi] ?? 0;
+                ids[rHi] = t;
+              }
+              if (rLo < rHi && slice.due()) yield;
+            }
+          }
+          runStart = i;
+        }
+      }
+    }
+    return;
+  }
   const run = 8;
   for (let lo = 0; lo < n; lo += run) {
     insertionRunSync(ids, lo, Math.min(n, lo + run), compare);
@@ -307,6 +375,38 @@ export function* mergeSortJob(
       let i = lo;
       let j = mid;
       let k = lo;
+      if (mid < hi) {
+        if (compare(from[mid - 1] ?? 0, from[mid] ?? 0) <= 0) {
+          if (slice.due()) yield;
+          while (i < hi) {
+            const end = Math.min(hi, i + SLICE_ROWS);
+            to.set(from.subarray(i, end), k);
+            k += end - i;
+            i = end;
+            if (i < hi && slice.due()) yield;
+          }
+          continue;
+        }
+        if (compare(from[hi - 1] ?? 0, from[lo] ?? 0) < 0) {
+          if (slice.due()) yield;
+          while (j < hi) {
+            const end = Math.min(hi, j + SLICE_ROWS);
+            to.set(from.subarray(j, end), k);
+            k += end - j;
+            j = end;
+            if (j < hi && slice.due()) yield;
+          }
+          while (i < mid) {
+            const end = Math.min(mid, i + SLICE_ROWS);
+            to.set(from.subarray(i, end), k);
+            k += end - i;
+            i = end;
+            if (i < mid && slice.due()) yield;
+          }
+          continue;
+        }
+        if (slice.due()) yield;
+      }
       while (i < mid && j < hi) {
         let cmps = MERGE_SLICE_CMPS;
         while (cmps-- > 0 && i < mid && j < hi) {

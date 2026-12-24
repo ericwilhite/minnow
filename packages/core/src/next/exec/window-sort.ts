@@ -435,8 +435,9 @@ class PartitionMap {
   /**
    * Sliced introspective MSD byte-radix sort of `count` non-null `ByteSet` partition ids in
    * `order[0..count]` using `temp` as scatter scratch (zero per-partition heap allocations,
-   * byte-counted slice yields, and immediate fallback to `mergeSortJob` when a level hardly
-   * splits or the radix work budget is spent so adversarial prefix chains stay O(N log N)).
+   * byte-counted slice yields, shared-prefix skipping before leaf insertion sort, and fallback to
+   * `mergeSortJob` whenever a level hardly splits so every bucket shrinks by at least 25% every
+   * two levels and adversarial prefix chains stay O(N log N)).
    */
   *#radixSortTextGroups(
     order: Int32Array,
@@ -462,7 +463,6 @@ class PartitionMap {
     const counts = new Int32Array(257);
     const offsets = new Int32Array(257);
     const stack: number[] = [0, count, 0];
-    let radixBudget = count * Math.max(8, Math.ceil(Math.log2(count + 1)) * 2);
     let workBytes = 0;
     while (stack.length > 0) {
       const rawDepth = stack.pop() ?? 0;
@@ -472,34 +472,42 @@ class PartitionMap {
       const depth = stalled ? ~rawDepth : rawDepth;
       const len = hi - lo;
       if (len <= 1) continue;
-      if (len <= 32) {
-        for (let i = lo + 1; i < hi; i++) {
-          const gKey = order[i] ?? 0;
-          const idKey = values[gKey] as number;
-          const ks = (bStarts[idKey] ?? 0) + depth;
-          const ke = bEnds[idKey] ?? 0;
-          let j = i - 1;
-          while (j >= lo) {
-            const gCur = order[j] ?? 0;
-            const idCur = values[gCur] as number;
-            const cs = (bStarts[idCur] ?? 0) + depth;
-            const ce = bEnds[idCur] ?? 0;
-            const cmp = compareRanges(arena, cs, ce, arena, ks, ke);
-            workBytes += Math.min(ce - cs, ke - ks) + 32;
-            if (workBytes >= SLICE_BYTES) {
-              workBytes = 0;
-              if (slice.due()) yield;
-            }
-            if (cmp <= 0) break;
-            order[j + 1] = gCur;
-            j--;
+      if (len === 2) {
+        const g0 = order[lo] ?? 0;
+        const g1 = order[lo + 1] ?? 0;
+        const id0 = values[g0] as number;
+        const id1 = values[g1] as number;
+        const s0 = (bStarts[id0] ?? 0) + depth;
+        const e0 = bEnds[id0] ?? 0;
+        const s1 = (bStarts[id1] ?? 0) + depth;
+        const e1 = bEnds[id1] ?? 0;
+        const l0 = e0 - s0;
+        const l1 = e1 - s1;
+        const common = l0 < l1 ? l0 : l1;
+        let k = 0;
+        while (k < common) {
+          const chunkEnd = Math.min(common, k + SLICE_BYTES);
+          while (k < chunkEnd && arena[s0 + k] === arena[s1 + k]) k++;
+          if (k < chunkEnd) break;
+          if (k < common) {
+            workBytes = 0;
+            if (slice.due()) yield;
           }
-          order[j + 1] = gKey;
+        }
+        workBytes += k + 32;
+        if (workBytes >= SLICE_BYTES) {
+          workBytes = 0;
+          if (slice.due()) yield;
+        }
+        if (k < common ? (arena[s0 + k] ?? 0) > (arena[s1 + k] ?? 0) : l0 > l1) {
+          order[lo] = g1;
+          order[lo + 1] = g0;
         }
         continue;
       }
-      // Skip any shared prefix starting at `depth` in one pass, counting compared bytes so long
-      // shared prefixes yield within the 8 ms slice budget.
+      // Skip any shared prefix starting at `depth` in one pass (counting compared bytes so long
+      // shared prefixes yield within the 8 ms slice budget) before small-group insertion sort so
+      // groups of <= 32 sharing a long prefix never re-scan it O(len^2) times.
       const id0 = values[order[lo] ?? 0] as number;
       const s0 = (bStarts[id0] ?? 0) + depth;
       let common = (bEnds[id0] ?? 0) - s0;
@@ -526,14 +534,30 @@ class PartitionMap {
         }
       }
       const d = depth + common;
-      radixBudget -= len;
-      if (radixBudget <= 0) {
-        yield* mergeSortJob(
-          order.subarray(lo, hi),
-          temp.subarray(lo, hi),
-          compareFromDepth(d),
-          slice,
-        );
+      if (len <= 32) {
+        for (let i = lo + 1; i < hi; i++) {
+          const gKey = order[i] ?? 0;
+          const idKey = values[gKey] as number;
+          const ks = (bStarts[idKey] ?? 0) + d;
+          const ke = bEnds[idKey] ?? 0;
+          let j = i - 1;
+          while (j >= lo) {
+            const gCur = order[j] ?? 0;
+            const idCur = values[gCur] as number;
+            const cs = (bStarts[idCur] ?? 0) + d;
+            const ce = bEnds[idCur] ?? 0;
+            const cmp = compareRanges(arena, cs, ce, arena, ks, ke);
+            workBytes += Math.min(ce - cs, ke - ks) + 32;
+            if (workBytes >= SLICE_BYTES) {
+              workBytes = 0;
+              if (slice.due()) yield;
+            }
+            if (cmp <= 0) break;
+            order[j + 1] = gCur;
+            j--;
+          }
+          order[j + 1] = gKey;
+        }
         continue;
       }
       counts.fill(0);
@@ -550,12 +574,12 @@ class PartitionMap {
         if (c > maxBucket) maxBucket = c;
       }
       // Fall back to O(N log N) merge sort before scattering when one non-ending bucket holds
-      // >= 75% of the range and either some strings ended here (extending chain `repeat('a', g)`)
-      // or the previous level already failed to split (leading spaces / `node/node/...`). Allowing
-      // a single unbalanced split when `counts[0] === 0` keeps skewed first-digit keys (`k0..`/`k1..`)
-      // on the fast radix path.
+      // >= 75% of the range and either >= 93.75% land in one bucket (leading spaces /
+      // `repeat('a', g % 1500) || 'b'` / `node/node/...`), some strings ended here (extending
+      // chain `repeat('a', g)`), or the previous level already stalled. Because every bucket
+      // shrinks by >= 25% every at most two levels, radix depth is bounded by 2 log_{4/3}(N).
       const poorSplit = maxBucket * 4 >= len * 3;
-      if (poorSplit && (stalled || (counts[0] ?? 0) > 0)) {
+      if (poorSplit && (stalled || (counts[0] ?? 0) > 0 || maxBucket * 16 >= len * 15)) {
         yield* mergeSortJob(
           order.subarray(lo, hi),
           temp.subarray(lo, hi),
