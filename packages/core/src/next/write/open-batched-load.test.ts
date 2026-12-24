@@ -6,9 +6,15 @@
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { BATCHED_LOAD_REACH, createReach } from "../../testing/reach.js";
+import {
+  decodeCatalogPage,
+  decodeCatalogRoot,
+  encodeCatalogPage,
+} from "../format/catalog-pages.js";
 import { ManifestCorruptionError } from "../format/manifest-codec.js";
 import { ReadDeniedError } from "../storage/extents.js";
-import { need } from "./bytes.js";
+import { need, UNCHARGED } from "./bytes.js";
+import { decodeCatalogStream, encodeCatalogStream } from "./catalog-stream.js";
 import {
   autocommit,
   batch,
@@ -190,6 +196,78 @@ describe("batched multi-table metadata load on open", () => {
       harness.onSpace = null;
     }
     // After removing the fault, reopening still succeeds cleanly with zero leaked lock/charges.
+    const clean = await harness.open();
+    await clean.quiesce();
+    await harness.close();
+  }, 30_000);
+
+  it("refuses a table whose checkpoint schemaVersion disagrees with the catalog during batched open", async () => {
+    reach.beginHistory();
+    const harness = new Harness("relaxed", "sim", 8);
+    const path = await harness.open();
+    await autocommit(path, async (s) => {
+      for (let i = 0; i < 4; i++) {
+        const id = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(`sv_${String(i)}`, [column("id", INT, false), column("v", INT)]),
+            })
+          ).id,
+        );
+        await s.table(id).insert(batch(ints([1]), ints([i])), null);
+      }
+    });
+    await path.compact();
+    await path.quiesce();
+    const root = path.state().root;
+    // Locate the first catalog leaf page from the durable catalog root.
+    const rootLease = await harness.space.read([root.catalog], { budget: UNCHARGED });
+    let catalogPageRef;
+    try {
+      const catRoot = decodeCatalogRoot(need(rootLease.bytes[0]), UNCHARGED).value;
+      expect(catRoot.depth).toBe(0);
+      catalogPageRef = need(catRoot.children[0]).ref;
+    } finally {
+      rootLease.release();
+    }
+
+    // Mutate table #2's schemaVersion in the catalog leaf page payload on reopen so batched open
+    // sees a mismatch against TableRoot.schemaVersion.
+    harness.onSpace = (space) => {
+      const origRead = space.read.bind(space);
+      space.read = async (refs, options) => {
+        const lease = await origRead(refs, options);
+        const hit = refs.findIndex(
+          (r) =>
+            r.extent.offset === catalogPageRef.extent.offset &&
+            r.offset === catalogPageRef.offset &&
+            r.length === catalogPageRef.length,
+        );
+        if (hit >= 0) {
+          const page = decodeCatalogPage(need(lease.bytes[hit]), UNCHARGED).value;
+          const decoded = decodeCatalogStream(page.data);
+          const mutatedData = encodeCatalogStream({
+            ...decoded,
+            tables: decoded.tables.map((tb, idx) =>
+              idx === 2 ? { ...tb, schemaVersion: tb.schemaVersion + 1 } : tb,
+            ),
+          });
+          const bytes = [...lease.bytes];
+          bytes[hit] = encodeCatalogPage({ ...page, data: mutatedData });
+          return { bytes, release: () => lease.release() };
+        }
+        return lease;
+      };
+    };
+    try {
+      await expect(harness.reopen()).rejects.toThrow(
+        "Table replay schema disagrees with checkpoint catalog",
+      );
+      reach.reach("batched open refused table schemaVersion mismatch");
+    } finally {
+      harness.onSpace = null;
+    }
     const clean = await harness.open();
     await clean.quiesce();
     await harness.close();

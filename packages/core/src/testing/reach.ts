@@ -17553,6 +17553,7 @@ export const BATCHED_LOAD_REACH = [
   "multi-table open batched space reads",
   "batch ReadDeniedError fell back to single-blob reads",
   "corrupted statistics mid-chunk rolled back metadata charges",
+  "batched open refused table schemaVersion mismatch",
 ] as const;
 
 /** Recovery after refused large statements, failed commit relief, and flush-loop exit (`refusal-recovery.test.ts`). */
