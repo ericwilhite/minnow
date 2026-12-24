@@ -987,8 +987,7 @@ function lateralMayBeCorrelated(
   columnsOf: (name: string) => readonly string[] | undefined,
 ): boolean {
   if (blockReferencesOutside(derived)) return true;
-  const inner =
-    transparentProjectionSource(derived, { allowMintedRenames: true })?.inner ?? derived;
+  const inner = transparentProjectionSource(derived, { allowRenames: true })?.inner ?? derived;
   const unqualified: string[] = [];
   const collectUnqualified = (expr: Expression): boolean => {
     if (expr.kind === "column" && !expr.reference.includes(".")) {
@@ -1032,8 +1031,7 @@ function assertNoUnnamedParameterizedLateral(
       if (join.lateral !== true || join.derived === undefined) continue;
       if (!lateralMayBeCorrelated(join.derived, columnsOf)) continue;
       const inner =
-        transparentProjectionSource(join.derived, { allowMintedRenames: true })?.inner ??
-        join.derived;
+        transparentProjectionSource(join.derived, { allowRenames: true })?.inner ?? join.derived;
       if (inner.limitParameter === undefined && inner.offsetParameter === undefined) continue;
       if (
         block.select.some(isAnonymousExpressionItem) ||

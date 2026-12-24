@@ -38,7 +38,6 @@ import {
   forEachChildExpression,
   forEachNestedBlock,
   hasAggregate,
-  hasLateralColumnAliases,
   isAggregateCall,
   isAnonymousExpressionItem,
   clearCommaJoinBoundary,
@@ -380,6 +379,7 @@ function runJoinScopeAndCorrelation(
     readonly allKnown: boolean;
   }
   const blockOutputColumns = (block: CompiledQuery): readonly string[] | undefined => {
+    if (block.pendingOutputAliases !== undefined) return block.pendingOutputAliases.columns;
     const out: string[] = [];
     for (const item of block.select) {
       if (item.expression.kind !== "wildcard") {
@@ -1516,7 +1516,7 @@ function decorrelateLateralSources(
     // An ORDER BY over an unselected expression parses as a projection over the ordered block;
     // the correlation, grouping, and ranking live in that inner block, and the projection is
     // widened afterwards so the join can reach the key columns it adds.
-    const wrapper = transparentProjectionSource(derived, { allowMintedRenames: true });
+    const wrapper = transparentProjectionSource(derived, { allowRenames: true });
     const inner = wrapper?.inner ?? derived;
     const cross =
       (join.on?.kind === "condition" &&
@@ -1573,15 +1573,6 @@ function decorrelateLateralSources(
     if (ranked && declaredTypesActive() && blockHasVolatileOrSequenceCall(derived)) {
       throw new TypeError(
         "Volatile or sequence expressions are not supported in correlated LATERAL queries with LIMIT or OFFSET",
-      );
-    }
-    if (
-      ranked &&
-      declaredTypesActive() &&
-      (join.columnAliases !== undefined || hasLateralColumnAliases(derived))
-    ) {
-      throw new TypeError(
-        "Correlated LATERAL queries with LIMIT or OFFSET are not supported with derived column alias lists",
       );
     }
     if (

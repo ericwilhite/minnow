@@ -4015,7 +4015,6 @@ function copyMergedJoinColumns(source: object, target: object): void {
   }
 }
 
-const lateralColumnAliased = new WeakSet();
 const anonymousExpressionItems = new WeakSet();
 const resolvedOrderTargets = new WeakSet();
 const nonOutputOrderColumns = new WeakSet<Expression>();
@@ -4046,10 +4045,6 @@ export function syntheticProbeBlockKind(
   block: CompiledQuery | undefined,
 ): SyntheticProbeBlockKind | undefined {
   return block === undefined ? undefined : syntheticProbeBlockKinds.get(block);
-}
-
-export function hasLateralColumnAliases(block: CompiledQuery): boolean {
-  return lateralColumnAliased.has(block);
 }
 
 export function isAnonymousExpressionItem(item: SelectItem): boolean {
@@ -4091,7 +4086,6 @@ export function orderVisibleOriginalAlias(item: SelectItem): string | undefined 
 function copyLateralColumnAliases(source: object, target: object): void {
   const probeKind = syntheticProbeBlockKinds.get(source);
   if (probeKind !== undefined) syntheticProbeBlockKinds.set(target, probeKind);
-  if (lateralColumnAliased.has(source)) lateralColumnAliased.add(target);
   if (anonymousExpressionItems.has(source)) anonymousExpressionItems.add(target);
   if (resolvedOrderTargets.has(source)) resolvedOrderTargets.add(target);
   if (nonOutputOrderColumns.has(source as Expression)) {
@@ -15006,7 +15000,6 @@ class Parser {
       if (alias === undefined) throw new TypeError("A LATERAL derived table requires an alias");
       if (this.#punctuation("(")) {
         this.#applyColumnAliases(derived);
-        lateralColumnAliased.add(derived);
       }
       return { ...this.#derivedSource(derived, alias), lateral: true };
     }
@@ -19682,10 +19675,21 @@ export function expandRowLockCteViews(
 export function planHasSourceColumnAliases(plan: CompiledQuery): boolean {
   if ([plan.base, ...plan.joins].some((source) => source.columnAliases !== undefined)) return true;
   let nested = false;
-  forEachNestedBlock(plan, (inner) => {
+  const visit = (inner: CompiledQuery): void => {
     nested ||= planHasSourceColumnAliases(inner);
-  });
+  };
+  forEachNestedBlock(plan, visit);
+  if (recordDeclaredTypes) forEachSubqueryBlock(plan, visit);
   return nested;
+}
+
+/** The subqueries in the block's own expressions, not those inside them. */
+function forEachSubqueryBlock(block: CompiledQuery, visit: (inner: CompiledQuery) => void): void {
+  const search = (expression: Expression): void => {
+    if (expression.kind === "subquery" || expression.kind === "exists") visit(expression.block);
+    else childExpressions(expression).forEach(search);
+  };
+  forEachBlockExpression(block, search);
 }
 
 /**
@@ -19750,6 +19754,9 @@ function sourceWildcardColumns(
   source: TableSource,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
+  // A column list that waits for the select list of its query to be known.
+  const listed = source.derived?.pendingOutputAliases;
+  if (listed !== undefined) return listed.columns;
   if (
     source.derived?.base.union !== undefined &&
     source.derived.select[0]?.expression.kind === "wildcard"
@@ -19837,7 +19844,8 @@ function sourceRowOutputNames(
   source: TableSource,
   columnsOf: (table: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
-  if (source.columnAliases !== undefined) return source.columnAliases;
+  const listed = source.columnAliases ?? source.derived?.pendingOutputAliases?.columns;
+  if (listed !== undefined) return listed;
   const unionProjection =
     source.derived?.base.union !== undefined &&
     source.derived.select[0]?.expression.kind === "wildcard";
@@ -19869,7 +19877,7 @@ function rowWildcardItem(
   }
   const item = { expression, alias };
   if (recordDeclaredTypes) rememberRowOutputName(item, rowOutputName(expression) ?? alias);
-  if (source.columnAliases === undefined) {
+  if (source.columnAliases === undefined && source.derived?.pendingOutputAliases === undefined) {
     const srcSelect =
       source.union !== undefined
         ? setOutputSelect(source.union.blocks[0])
@@ -20245,6 +20253,8 @@ export function expandSourceColumnAliases(
     // a derived block, not a table name — so the rename wraps it rather than replacing it.
     const inner: TableSource = clonePlanTree(source);
     delete inner.columnAliases;
+    // The conditions of the joins beside `source` are recorded on it, and stay there.
+    recordedJoinScopesByOwner.delete(inner);
     const projection: CompiledQuery = {
       sql: "(column aliases)",
       base: inner,
@@ -20270,6 +20280,7 @@ export function expandSourceColumnAliases(
   };
   const renameBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, renameBlock);
+    if (recordDeclaredTypes) forEachSubqueryBlock(block, renameBlock);
     for (const source of [block.base, ...block.joins]) rename(source);
   };
   const expanded = clonePlanRoot(plan);
@@ -20873,7 +20884,7 @@ export function blockHasRowWindow(block: Omit<SelectTail, "orderBy">): boolean {
  */
 export function transparentProjectionSource(
   plan: CompiledQuery,
-  options?: { readonly allowMintedRenames?: boolean },
+  options?: { readonly allowRenames?: boolean },
 ): { inner: CompiledQuery; aliases: string[] } | undefined {
   if (
     plan.joins.length > 0 ||
@@ -20896,17 +20907,12 @@ export function transparentProjectionSource(
   }
   if (inner.select[0]?.expression.kind === "wildcard") return undefined;
   const innerAliases = new Set(inner.select.map((item) => item.alias));
-  const allowMintedRenames = options?.allowMintedRenames === true;
   const aliases: string[] = [];
   for (const item of plan.select) {
     if (item.expression.kind !== "column") return undefined;
     const reference = item.expression.reference;
-    const matchesSameName = reference === item.alias && innerAliases.has(item.alias);
-    const matchesMintedRename =
-      allowMintedRenames && isMinted(reference) && innerAliases.has(reference);
-    if (!matchesSameName && !matchesMintedRename) {
-      return undefined;
-    }
+    if (reference !== item.alias && options?.allowRenames !== true) return undefined;
+    if (!innerAliases.has(reference)) return undefined;
     aliases.push(item.alias);
   }
   if (aliases.length === 0) return undefined;

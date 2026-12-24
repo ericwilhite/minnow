@@ -151,11 +151,6 @@
   },
   {
     "file": "optimizer.ts",
-    "message": "Correlated LATERAL queries with LIMIT or OFFSET are not supported with derived column alias lists",
-    "state": "0A000"
-  },
-  {
-    "file": "optimizer.ts",
     "message": "Correlated LATERAL queries with LIMIT or OFFSET are not supported when an anonymous expression precedes an explicit expression alias",
     "state": "0A000"
   },

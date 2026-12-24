@@ -56,6 +56,7 @@ function sourceNames(source: TableSource, columnsOf: ColumnsOf): readonly string
 }
 
 function blockNames(block: CompiledQuery, columnsOf: ColumnsOf): readonly string[] | undefined {
+  if (block.pendingOutputAliases !== undefined) return block.pendingOutputAliases.columns;
   const names: string[] = [];
   for (const item of block.select) {
     const { expression, alias } = item;
