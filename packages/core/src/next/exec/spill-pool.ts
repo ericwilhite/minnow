@@ -469,13 +469,17 @@ export class RowStep {
  */
 export class StagingCharge implements ByteCharge {
   #held = 0;
+  readonly #reservePage: boolean;
   constructor(
     readonly pool: Pool,
     readonly pages: PageWriter,
     readonly columns: number,
-  ) {}
+    reservePage = false,
+  ) {
+    this.#reservePage = reservePage;
+  }
   allocate(bytes: number): boolean {
-    const page = this.pool.owes ? this.pageBytes(bytes) : 0;
+    const page = this.#reservePage || this.pool.owes ? this.pageBytes(bytes) : 0;
     if (!this.pool.allocate(bytes, page)) return false;
     this.#held += bytes;
     return true;
