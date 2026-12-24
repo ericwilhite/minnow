@@ -161,7 +161,12 @@ import {
 } from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { int64At } from "../vector/int64.js";
-import { HybridAggregateOperator, closeHybridPhase, type HybridPhase } from "./agg/hybrid.js";
+import {
+  HybridAggregateOperator,
+  chargeFixedPass,
+  closeHybridPhase,
+  type HybridPhase,
+} from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { acquirePhasePool } from "./phase-pool.js";
@@ -4017,6 +4022,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   (["sum", "avg"].includes(call.fn) &&
                     ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
             );
+          // Without a handoff nothing can fund a larger pass later: what the first row of any keys
+          // needs is part of the minimum.
+          const firstRow =
+            fixedHash && !phaseCapable.has(rel.id)
+              ? measureCompilerBuffers(
+                  compilation,
+                  input,
+                  BATCH_ROWS,
+                  (context, grant) =>
+                    chargeFixedPass(aggregate, context, grant, DISCARD, outputOptions),
+                  (pass) => pass.abort(undefined),
+                )
+              : 0;
+          const hashMinimum = Math.max(minimum + (512 << 10), firstRow);
           const restore: AggregateStrategy = {
             kind: "restore",
             minimum: minimum + restoredMinimum(aggregate, input),
@@ -4029,7 +4048,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             output: outputOptions,
             external,
             fixed: fixedHash,
-            hashMinimum: minimum + (512 << 10),
+            hashMinimum,
             restore,
             hybrid:
               !plan.volatile &&
@@ -4046,7 +4065,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     // Only this producer phase exists now. The sorted restore graph
                     // is atomically admitted after eviction retires these grants; reserving
                     // its dormant sort lanes here would inflate a memory-fitting hash minimum.
-                    minimum: minimum + (512 << 10) + hybridIo,
+                    minimum: hashMinimum + hybridIo,
                     loans: 2,
                   }
                 : null,
@@ -6541,6 +6560,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     .get(entry.rel.id)
                     ?.members.some((member) => remaining.has(member.owner)) !== false,
               );
+              // What the next reservation leaves out is admitted as it starts, for what it was sized
+              // to read, not for its buffers alone.
+              runtime.sizedMinimums(entries.filter((entry) => !next.includes(entry)));
               if (cut.kind === "json") {
                 const target = next.find((entry) => entry.rel.id === cut.rel),
                   base = jsonPlanners.get(cut.rel);

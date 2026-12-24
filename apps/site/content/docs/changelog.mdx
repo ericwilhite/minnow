@@ -378,6 +378,9 @@ for the semver and stored-format compatibility policy.
   refused, and rolled back, when the flush could not run beside the transaction's rows. That refusal,
   and the one of a statement that only has to let such a flush go first, now have `err.overCap`
   `false`: run the transaction or the statement again.
+- **`GROUP BY` and `DISTINCT` beside a recursive subquery when memory is short (`@minnowdb/core`).**
+  Several copies of such a query at once could fail with "Variable hash state requires a phase
+  handoff" and no SQLSTATE, even over very small tables. They now return their rows.
 - **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
   could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
   It now returns its rows.

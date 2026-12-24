@@ -2245,6 +2245,14 @@ export class QueryRuntime {
     return this.#repeating ? grant.lease() : grant;
   }
 
+  #sizedMinimums: Map<string, number> | null = null;
+  /** The sized minimums of operators that no reservation names: `admit` asks for no less. */
+  sizedMinimums(entries: Iterable<{ readonly rel: OperatorIdentity; readonly minimum: number }>) {
+    this.#sizedMinimums = new Map(
+      Array.from(entries, ({ rel, minimum }) => [`${rel.op}#${String(rel.id)}`, minimum]),
+    );
+  }
+
   admit(
     label: string,
     minimumBytes: number,
@@ -2264,7 +2272,7 @@ export class QueryRuntime {
     const governor = this.governor;
     const options = {
       label: `query#${String(this.request.queryId)}/${label}`,
-      minimumBytes,
+      minimumBytes: Math.max(minimumBytes, this.#sizedMinimums?.get(label) ?? 0),
       spillable,
     };
     const immediate = governor.tryAdmit(options);

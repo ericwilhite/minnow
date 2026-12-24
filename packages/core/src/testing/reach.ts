@@ -8070,6 +8070,39 @@ export const SPILL_REFUSAL_REACH = [
   "ended with 53200",
 ] as const;
 
+/** A fixed-width hash pass with nothing but its minimum (next/exec/agg/hybrid-fixed-minimum.test.ts). */
+export const HYBRID_FIXED_MINIMUM_REACH = [
+  "groups set aside",
+  "a large dictionary",
+  "refused below its minimum",
+  "a bool key",
+  "an int32 key",
+  "an int64 key",
+  "a float32 key",
+  "a float64 key",
+  "a date key",
+  "a time key",
+  "a timestamp key",
+  "a uuid key",
+] as const;
+
+/** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
+export const OPERATOR_MINIMUM_REACH = [
+  "GROUP BY",
+  "one group",
+  "DISTINCT",
+  "DISTINCT ON",
+  "join",
+  "semi join",
+  "window",
+  "ORDER BY",
+  "set operation",
+  "alone",
+  "once per row",
+  "beside another nested plan",
+  "a hash aggregate that cannot hand over",
+] as const;
+
 /** next/write/commit-beside-flush.test.ts: a commit while a flush's metadata growth waits. */
 export const COMMIT_BESIDE_FLUSH_REACH = [
   "together above the cap",
