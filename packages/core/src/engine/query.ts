@@ -22855,7 +22855,11 @@ function tokenize(sql: string): Token[] {
       default:
         break;
     }
-    throw new SqlCompileError(`Unsupported SQL character: ${sql[index] ?? ""}`, index, 1);
+    const character = sql[index] ?? "";
+    // PostgreSQL's scanner has no token with these; the others are its operators and names.
+    if (character < " " || "\\{}\u007f".includes(character))
+      throw new SqlCompileError(`syntax error at or near "${character}"`, index, 1);
+    throw new SqlCompileError(`Unsupported SQL character: ${character}`, index, 1);
   }
   tokens.push({ kind: "eof", text: "", start: len, end: len });
   return hasUnicodeStrings ? decodeUnicodeStrings(tokens) : tokens;
