@@ -1670,3 +1670,40 @@ it("follows SQL FROM scoping when shadowing an outer empty-group LATERAL and cov
     for (const name of ["b4_p", "b4_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
   }
 }, 60_000);
+
+it("infers expression types through shared LATERAL prefix CTEs without unknown-type refusal or fallback (B5)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b5_p(id INT PRIMARY KEY, a INT, d NUMERIC, f DOUBLE PRECISION)");
+  try {
+    await both("INSERT INTO b5_p VALUES (1,10,1.5,2.5),(2,20,2.50,3.5),(3,NULL,NULL,NULL)");
+    resetLateralRewriteFallbackCounts();
+    const sqls = [
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.a + 1 AS n) l, " +
+        "LATERAL (SELECT l.n * 2 AS y) l2, " +
+        "LATERAL (SELECT l2.y * 2 AS z) l3 ORDER BY 1",
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.d + 1 AS n) l, " +
+        "LATERAL (SELECT l.n * 2 AS y) l2, " +
+        "LATERAL (SELECT l2.y - 1 AS z) l3 ORDER BY 1",
+      "SELECT p.id, l2.y, l3.z FROM b5_p p, " +
+        "LATERAL (SELECT p.f + 1.0 AS n) l, " +
+        "LATERAL (SELECT l.n * 2.0 AS y) l2, " +
+        "LATERAL (SELECT l2.y + 0.5 AS z) l3 ORDER BY 1",
+    ];
+    for (const sql of sqls) {
+      const lowered = core.lowerer.lower(sql, core.context());
+      expect(lowered.kind).toBe("query");
+      if (lowered.kind === "query") {
+        expect(lowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      await matches(sql);
+    }
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS b5_p");
+  }
+}, 60_000);

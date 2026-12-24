@@ -10645,6 +10645,22 @@ function sourceMergedColumnType(
   depth = 0,
 ): MergedJoinType | undefined {
   if (depth > 16) return undefined;
+  if (source.cte !== undefined) {
+    const body = source.cte.body;
+    const direct =
+      source.columnAliases === undefined
+        ? body.select.find((s) => s.alias === columnName)
+        : body.select[source.columnAliases.indexOf(columnName)];
+    if (direct !== undefined) {
+      return inferMergedExpressionType(
+        direct.expression,
+        body,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+    }
+  }
   const cols = sourceEffectiveColumns(source, lookupCols);
   const colIndex =
     cols?.findIndex((c) => {
