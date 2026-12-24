@@ -17512,6 +17512,26 @@ export const LATERAL_UNQUALIFIED_REACH = [
   "fallible where guard",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: EXISTS beside chained LATERALs, empty-group aggregate chaining, alias-shadowing, nested refs, and quoted-alias sharing (P1-2, P1-4, P2-2, P3b). */
+export const LATERAL_EXISTS_AGG_REACH = [
+  "exists in select",
+  "exists in where",
+  "not exists in where",
+  "exists in or",
+  "exists in case",
+  "exists in order by",
+  "comma lateral with exists",
+  "empty count(*) chained",
+  "empty count(x) chained",
+  "empty count(distinct x) chained",
+  "empty coalesce(sum,0) chained",
+  "empty aggregate expr chained",
+  "empty aggregate 3-step chain",
+  "order by alias shadows column",
+  "nested subquery unqualified outer ref",
+  "3-step quoted alias window under 128MB",
+] as const;
+
 /** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
 export const KEYLESS_UNIQUE_REACH = [
   "nullable",

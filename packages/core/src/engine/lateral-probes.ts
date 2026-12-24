@@ -57,6 +57,7 @@ import {
   childExpressions,
   clonePlanTree,
   declaredTypesActive,
+  discardedExistsOf,
   expressionAliases,
   forEachBlockExpression,
   forEachNestedBlock,
@@ -69,7 +70,9 @@ import {
   markSyntheticProbeBlock,
   mergedJoinColumnsOf,
   mutationBaseExcludedJoinCount,
+  recordDiscardedExists,
   registerSharedCte,
+  replaceDiscardedExists,
   scopedAliasesOf,
 } from "./query.js";
 
@@ -779,104 +782,6 @@ function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): 
   );
 }
 
-/**
- * Checks that every unqualified column reference inside a nested block (subquery, EXISTS, or
- * derived join source) resolves locally inside that nested block. Any unresolved unqualified
- * reference might point at the enclosing block's prefix without `collectOutsideReferences` seeing
- * it, in which case `shareLateralPrefix` must decline sharing.
- */
-function nestedBlockRefsResolved(
-  nested: CompiledQuery,
-  enclosingLocalCols: ReadonlySet<string> = new Set(),
-): boolean {
-  const localSources = [nested.base, ...nested.joins];
-  const localCols = new Set(enclosingLocalCols);
-  let allLocalKnown = true;
-  for (const src of localSources) {
-    const cols = prefixSourceColumns(src);
-    if (cols === undefined) {
-      allLocalKnown = false;
-    } else {
-      for (const col of cols) localCols.add(col);
-    }
-  }
-  const nestedSelectAliases = new Set(nested.select.map((item) => item.alias));
-  const checkSource = (src: TableSource, cols: ReadonlySet<string>): boolean => {
-    if (src.derived !== undefined && !nestedBlockRefsResolved(src.derived, cols)) return false;
-    if (src.union !== undefined) {
-      for (const member of src.union.blocks) {
-        if (!nestedBlockRefsResolved(member, cols)) return false;
-      }
-    }
-    if (src.windowed !== undefined && !nestedBlockRefsResolved(src.windowed.block, cols))
-      return false;
-    if (src.recursive !== undefined) {
-      if (
-        !nestedBlockRefsResolved(src.recursive.base, cols) ||
-        !nestedBlockRefsResolved(src.recursive.step, cols)
-      )
-        return false;
-    }
-    return true;
-  };
-  if (!checkSource(nested.base, enclosingLocalCols)) return false;
-  for (const join of nested.joins) {
-    const srcCols = join.lateral === true ? localCols : enclosingLocalCols;
-    if (!checkSource(join, srcCols)) return false;
-  }
-  const checkNestedExpr = (expr: Expression, allowSelectAliasTop: boolean): boolean => {
-    if (expr.kind === "column") {
-      if (rowFieldSource(expr) !== undefined) return false;
-      if (isResolvedOrderTarget(expr)) return true;
-      const idSrc = identifierSource(expr);
-      let unqualified: string;
-      if (idSrc !== undefined) {
-        if (idSrc.parts.length === 1) unqualified = idSrc.parts[0] ?? expr.reference;
-        else return idSrc.parts.length === 2;
-      } else {
-        const dot = expr.reference.indexOf(".");
-        if (dot === -1) unqualified = expr.reference;
-        else return dot > 0 && !expr.reference.includes(".", dot + 1);
-      }
-      if (allowSelectAliasTop && nestedSelectAliases.has(unqualified)) return true;
-      return allLocalKnown && localCols.has(unqualified);
-    }
-    if (expr.kind === "subquery" || expr.kind === "exists") {
-      return nestedBlockRefsResolved(expr.block, localCols);
-    }
-    if (expr.kind === "window") {
-      for (const p of expr.partitionBy) if (!checkNestedExpr(p, false)) return false;
-      for (const o of expr.orderBy) if (!checkNestedExpr(o.expression, false)) return false;
-      if (expr.argument !== undefined && !checkNestedExpr(expr.argument, false)) return false;
-      return true;
-    }
-    for (const child of childExpressions(expr)) {
-      if (!checkNestedExpr(child, false)) return false;
-    }
-    return true;
-  };
-  for (const join of nested.joins) {
-    if (!checkNestedExpr(join.left, false) || !checkNestedExpr(join.right, false)) return false;
-    if (join.on !== undefined && !checkNestedExpr(join.on, false)) return false;
-  }
-  for (const item of nested.select) {
-    if (!checkNestedExpr(item.expression, false)) return false;
-  }
-  for (const pred of nested.predicates) {
-    if (!checkNestedExpr(pred.left, false) || !checkNestedExpr(pred.right, false)) return false;
-  }
-  for (const pred of nested.having) {
-    if (!checkNestedExpr(pred.left, false) || !checkNestedExpr(pred.right, false)) return false;
-  }
-  for (const g of nested.groupBy) {
-    if (!checkNestedExpr(g, true)) return false;
-  }
-  for (const o of nested.orderBy) {
-    if (!checkNestedExpr(o.expression, true)) return false;
-  }
-  return true;
-}
-
 interface PendingQualification {
   readonly expr: Extract<Expression, { kind: "column" }>;
   readonly owner: string;
@@ -898,10 +803,15 @@ function resolveBlockRefsForSharing(
 ): PendingQualification[] | null {
   const allSources: readonly TableSource[] = [prefixBase, ...prefixJoins, ...remainingJoins];
   const colsByAlias = new Map<string, ReadonlySet<string>>();
+  const colsListByAlias = new Map<string, readonly string[]>();
+  const uniqueColsByAlias = new Map<string, boolean>();
   for (const source of allSources) {
     const cols = prefixSourceColumns(source);
     if (cols === undefined) return null;
-    colsByAlias.set(source.alias, new Set(cols));
+    const set = new Set(cols);
+    colsByAlias.set(source.alias, set);
+    colsListByAlias.set(source.alias, cols);
+    uniqueColsByAlias.set(source.alias, set.size === cols.length);
   }
   const allAliases = new Set(colsByAlias.keys());
   const selectAliases = new Set(block.select.map((item) => item.alias));
@@ -923,7 +833,17 @@ function resolveBlockRefsForSharing(
   ): boolean => {
     if (expr.kind === "wildcard") return false;
     if (expr.kind === "column") {
-      if (rowFieldSource(expr) !== undefined) return false;
+      const field = rowFieldSource(expr);
+      if (field !== undefined) {
+        if (uniqueColsByAlias.get(field.qualifier) !== true) return false;
+        const colName = colsListByAlias.get(field.qualifier)?.[field.ordinal];
+        if (colName === undefined) return false;
+        if (!seenExprs.has(expr)) {
+          seenExprs.add(expr);
+          pending.push({ expr, owner: field.qualifier, name: colName });
+        }
+        return true;
+      }
       if (isResolvedOrderTarget(expr)) return true;
       const idSrc = identifierSource(expr);
       let unqualified: string | null = null;
@@ -972,7 +892,9 @@ function resolveBlockRefsForSharing(
       return true;
     }
     if (expr.kind === "subquery" || expr.kind === "exists") {
-      return nestedBlockRefsResolved(expr.block);
+      // `qualifyCorrelatedReferences` already qualified every outer reference inside nested blocks
+      // whenever outer source columns are known (checked above via `prefixSourceColumns`).
+      return true;
     }
     if (expr.kind === "window") {
       for (const p of expr.partitionBy) if (!checkExpr(p, false, visible)) return false;
@@ -989,19 +911,6 @@ function resolveBlockRefsForSharing(
   for (let i = 0; i < remainingJoins.length; i++) {
     const join = remainingJoins[i];
     if (join === undefined) continue;
-    if (join.derived !== undefined && !nestedBlockRefsResolved(join.derived)) return null;
-    if (join.union !== undefined) {
-      for (const member of join.union.blocks) {
-        if (!nestedBlockRefsResolved(member)) return null;
-      }
-    }
-    if (join.windowed !== undefined && !nestedBlockRefsResolved(join.windowed.block)) return null;
-    if (
-      join.recursive !== undefined &&
-      (!nestedBlockRefsResolved(join.recursive.base) ||
-        !nestedBlockRefsResolved(join.recursive.step))
-    )
-      return null;
     const stepVisible: readonly TableSource[] = [
       prefixBase,
       ...prefixJoins,
@@ -1108,11 +1017,8 @@ export function shareLateralPrefix(
   );
   if (pendingQualifications === null) return index;
   for (const { expr, owner, name } of pendingQualifications) {
-    const prevSource = identifierSource(expr);
     expr.reference = `${owner}.${name}`;
-    if (prevSource !== undefined || name.includes(".")) {
-      rememberIdentifierSource(expr, [owner, name], [false, prevSource?.quoted[0] ?? false]);
-    }
+    rememberIdentifierSource(expr, [owner, name], [true, true]);
   }
 
   const cteAlias = nextAlias();
@@ -1156,28 +1062,71 @@ export function shareLateralPrefix(
     }
   }
 
+  // Partition discarded EXISTS blocks before replacing the prefix: blocks referencing only
+  // `prefixAliases` move onto `cteBody` (validated in the original prefix scope without adding
+  // runtime CTE columns); blocks referencing remaining joins stay on `block` and have their
+  // prefix references exported and rewritten alongside the rest of `block`.
+  const movedDiscarded: CompiledQuery[] = [];
+  const keptDiscarded: CompiledQuery[] = [];
+  const keptDiscardedPrefixRefs: StructuredOuterRef[] = [];
+  for (const discarded of discardedExistsOf(block)) {
+    const dRefs: StructuredOuterRef[] = [];
+    collectOutsideReferences(discarded, new Set(), [], dRefs);
+    const hasPrefixRef = dRefs.some((ref) => prefixAliases.has(ref.reference.split(".")[0] ?? ""));
+    const hasNonPrefixRef = dRefs.some(
+      (ref) => !prefixAliases.has(ref.reference.split(".")[0] ?? ""),
+    );
+    if (hasPrefixRef && !hasNonPrefixRef) {
+      movedDiscarded.push(discarded);
+    } else {
+      keptDiscarded.push(discarded);
+      for (const ref of dRefs) {
+        if (prefixAliases.has(ref.reference.split(".")[0] ?? "")) keptDiscardedPrefixRefs.push(ref);
+      }
+    }
+  }
+  replaceDiscardedExists(block, keptDiscarded);
+
   // Temporarily replace the prefix with a placeholder so `collectOutsideReferences` discovers
   // every reference to `prefixAliases` in the rest of `block` while honoring nested shadowing.
   block.base = { table: cteAlias, alias: cteAlias };
   block.joins.splice(0, index);
   block.predicates = keptPredicates;
-  const remainingRefs: StructuredOuterRef[] = [];
+  const remainingRefs: StructuredOuterRef[] = [...keptDiscardedPrefixRefs];
   collectOutsideReferences(block, new Set(), [], remainingRefs);
+  const prefixRefParts = (ref: StructuredOuterRef): readonly [string, string] | null => {
+    if (ref.source?.parts.length === 2) {
+      const [a, c] = ref.source.parts;
+      if (a !== undefined && c !== undefined && prefixAliases.has(a)) return [a, c];
+    }
+    const dot = ref.reference.indexOf(".");
+    if (dot > 0) {
+      const a = ref.reference.slice(0, dot);
+      if (prefixAliases.has(a)) return [a, ref.reference.slice(dot + 1)];
+    }
+    for (const a of prefixAliases) {
+      if (ref.reference.startsWith(`${a}.`)) return [a, ref.reference.slice(a.length + 1)];
+    }
+    return null;
+  };
   const prefixRefs = [
     ...new Map(
-      remainingRefs
-        .filter((ref) => prefixAliases.has(ref.reference.split(".")[0] ?? ""))
-        .map((ref) => [ref.key, ref]),
+      remainingRefs.filter((ref) => prefixRefParts(ref) !== null).map((ref) => [ref.key, ref]),
     ).values(),
   ];
 
   const select: SelectItem[] =
     prefixRefs.length === 0
       ? [{ expression: { kind: "literal", value: 1 }, alias: "__lp_0" }]
-      : prefixRefs.map((ref, pos) => ({
-          expression: clonePlanTree(columnOf(ref)),
-          alias: `__lp_${String(pos)}`,
-        }));
+      : prefixRefs.map((ref, pos) => {
+          const parts = prefixRefParts(ref);
+          if (parts === null)
+            return { expression: clonePlanTree(columnOf(ref)), alias: `__lp_${String(pos)}` };
+          const [a, c] = parts;
+          const expr: Expression = { kind: "column", reference: `${a}.${c}` };
+          rememberIdentifierSource(expr, [a, c], [true, true]);
+          return { expression: expr, alias: `__lp_${String(pos)}` };
+        });
   const cteBody: CompiledQuery = markSyntheticProbeBlock(
     {
       sql: "(lateral prefix)",
@@ -1191,6 +1140,7 @@ export function shareLateralPrefix(
     },
     "lateral-prefix",
   );
+  for (const discarded of movedDiscarded) recordDiscardedExists(cteBody, discarded);
   // Push moved WHERE predicates into derived sources and prune unused derived expressions
   // (including fallible ones such as `100/at AS r` that the outer query never reads).
   optimizeDerivedAfterBinding(cteBody, false);

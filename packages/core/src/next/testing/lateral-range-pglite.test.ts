@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   createReach,
   LATERAL_CHAIN_REACH,
+  LATERAL_EXISTS_AGG_REACH,
   LATERAL_PREFIX_GUARD_REACH,
   LATERAL_RANGE_REACH,
   LATERAL_UNQUALIFIED_REACH,
@@ -1158,4 +1159,199 @@ it.each(seedsFor("next-lateral-unqualified", [0x7e11, 0x7e12]))(
     for (const name of ["lp_p", "lp_p2", "lp_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
   },
   60_000,
+);
+
+it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
+  "matches PostgreSQL for EXISTS beside chained LATERALs, empty-group aggregate chains, alias shadowing, nested unqualified outer refs, and quoted-alias 3-step memory (P1-2, P1-4, P2-2, P3b, seed %i)",
+  async (seed) => {
+    core = await new StorageCore().open();
+    const reach = createReach<string>("lateral exists and agg", LATERAL_EXISTS_AGG_REACH);
+    const execBoth = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    const orderedRows = (rows: ReadonlyArray<Record<string, unknown>>) =>
+      rows.map((row) =>
+        JSON.stringify(
+          Object.values(row).map((v) => (v === null ? null : String(v as number | string))),
+        ),
+      );
+    const matchesOrdered = async (sql: string, gov?: Governor) => {
+      const want = orderedRows((await pg.query<Record<string, unknown>>(sql)).rows);
+      const res = await core.execute(sql, [], undefined, gov);
+      if (!("batches" in res)) throw new Error("Expected rows");
+      expect(orderedRows(oracleRows(res)), sql).toEqual(want);
+    };
+    for (const name of ["le_p", "le_p2", "le_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    await execBoth(
+      'CREATE TABLE le_p (id INT PRIMARY KEY, a INT NOT NULL, k INT, "Mx" INT, "a.b" INT)',
+    );
+    await execBoth("CREATE TABLE le_p2 (id INT PRIMARY KEY, a INT, tag INT, x INT)");
+    await execBoth("CREATE TABLE le_e (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, y INT)");
+    await execBoth(
+      "INSERT INTO le_p VALUES (1,10,1,5,2),(2,20,2,6,3),(3,30,NULL,7,4),(4,40,2,8,5),(5,0,1,9,6),(6,50,3,NULL,7)",
+    );
+    await execBoth("INSERT INTO le_p2 VALUES (1,10,1,3),(2,25,2,NULL),(3,30,3,20),(7,70,7,1)");
+    await execBoth(
+      "INSERT INTO le_e VALUES (1,1,5,1),(2,2,15,NULL),(3,3,25,2),(4,1,35,3),(5,2,45,4),(6,3,20,1)",
+    );
+
+    // P1-2: EXISTS / NOT EXISTS in SELECT, WHERE, OR, CASE, ORDER BY beside both CROSS JOIN LATERAL
+    // and comma `, LATERAL` chains (including invalid column 42703 inside discarded EXISTS).
+    const existsGen = fc.record({
+      joinStyle: fc.constantFrom("cross", "comma"),
+      place: fc.constantFrom("select", "where", "not-where", "or", "case", "order"),
+    });
+    await fc.assert(
+      fc.asyncProperty(existsGen, async ({ joinStyle, place }) => {
+        reach.beginHistory();
+        const from =
+          joinStyle === "cross"
+            ? "FROM le_p p CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+              "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2"
+            : "FROM le_p p, LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l, " +
+              "LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2";
+        const ex = "EXISTS (SELECT 1 FROM le_e q WHERE q.k = p.k)";
+        const sql =
+          place === "select"
+            ? `SELECT p.id, ${ex} AS z ${from} ORDER BY 1`
+            : place === "where"
+              ? `SELECT p.id ${from} WHERE ${ex} ORDER BY 1`
+              : place === "not-where"
+                ? `SELECT p.id ${from} WHERE NOT ${ex} ORDER BY 1`
+                : place === "or"
+                  ? `SELECT p.id ${from} WHERE ${ex} OR p.id = 2 ORDER BY 1`
+                  : place === "case"
+                    ? `SELECT p.id, CASE WHEN ${ex} THEN 1 ELSE 0 END AS z ${from} ORDER BY 1`
+                    : `SELECT p.id ${from} ORDER BY ${ex}, p.id`;
+        await matchesOrdered(sql);
+        const placeState = {
+          select: "exists in select",
+          where: "exists in where",
+          "not-where": "not exists in where",
+          or: "exists in or",
+          case: "exists in case",
+          order: "exists in order by",
+        }[place];
+        reach.reach(placeState);
+        if (joinStyle === "comma") reach.reach("comma lateral with exists");
+      }),
+      { seed, numRuns: 24 },
+    );
+    // Discarded EXISTS with a nonexistent column must still raise 42703.
+    await matches(
+      "SELECT p.id FROM le_p p CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+        "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2 " +
+        "WHERE EXISTS (SELECT 1 FROM le_e q WHERE q.k = p.no_such_col) ORDER BY 1",
+    );
+
+    // P1-4: empty-group aggregates (count(*), count(x), count(distinct x), coalesce(sum(x), 0),
+    // and expressions over them) read by later LATERALs, SELECT, WHERE, and ORDER BY (1-3 steps).
+    const aggGen = fc.record({
+      aggKind: fc.constantFrom("count*", "countx", "countdist", "coalesce-sum", "expr"),
+      steps: fc.constantFrom(1, 2, 3),
+      joinStyle: fc.constantFrom("comma", "left"),
+      qualifyL1: fc.boolean(),
+      filterClause: fc.constantFrom("", "WHERE l.n >= 0", "WHERE l.n = 0"),
+    });
+    await fc.assert(
+      fc.asyncProperty(aggGen, async ({ aggKind, steps, joinStyle, qualifyL1, filterClause }) => {
+        reach.beginHistory();
+        const aggExpr = {
+          "count*": "count(*)",
+          countx: "count(b.y)",
+          countdist: "count(DISTINCT b.v)",
+          "coalesce-sum": "coalesce(sum(b.v), 0)",
+          expr: "count(*) * 2 + coalesce(sum(b.y), 0) + 1",
+        }[aggKind];
+        const l1Join =
+          joinStyle === "comma"
+            ? `, LATERAL (SELECT ${aggExpr} AS n FROM le_e b WHERE b.k = p.id) l`
+            : ` LEFT JOIN LATERAL (SELECT ${aggExpr} AS n FROM le_e b WHERE b.k = p.id) l ON true`;
+        const nRef = qualifyL1 ? "l.n" : "n";
+        const l2Join =
+          steps >= 2
+            ? joinStyle === "comma"
+              ? `, LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > ${nRef}) l2`
+              : ` LEFT JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > ${nRef}) l2 ON true`
+            : "";
+        const l3Join =
+          steps >= 3
+            ? ` LEFT JOIN LATERAL (SELECT count(*) + ${nRef} AS z FROM le_e d WHERE d.v <= l2.y) l3 ON true`
+            : "";
+        const cols =
+          steps === 1 ? "p.id, l.n" : steps === 2 ? "p.id, l.n, l2.y" : "p.id, l.n, l2.y, l3.z";
+        const sql = `SELECT ${cols} FROM le_p p${l1Join}${l2Join}${l3Join} ${filterClause} ORDER BY l.n, p.id`;
+        await matchesOrdered(sql);
+        reach.reach(
+          {
+            "count*": "empty count(*) chained",
+            countx: "empty count(x) chained",
+            countdist: "empty count(distinct x) chained",
+            "coalesce-sum": "empty coalesce(sum,0) chained",
+            expr: "empty aggregate expr chained",
+          }[aggKind],
+        );
+        if (steps === 3) reach.reach("empty aggregate 3-step chain");
+      }),
+      { seed: seed + 1, numRuns: 30 },
+    );
+    // Column alias list on an empty-group global-aggregate LATERAL read by a second LATERAL.
+    await matchesOrdered(
+      "SELECT p.id, l.n, l2.y FROM le_p p, " +
+        "LATERAL (SELECT count(*) FROM le_e b WHERE b.k = p.id) l(n), " +
+        "LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.n) l2 ORDER BY 1",
+    );
+
+    // P2-2 #6 (kills alias-shadow-ignored): ORDER BY output alias shadowing a table column
+    // (must assert exact row order, not sorted set equality!).
+    reach.beginHistory();
+    await matchesOrdered(
+      "SELECT 100 - p.id AS id, l2.y FROM le_p p " +
+        "CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+        "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2 ORDER BY id",
+    );
+    await matchesOrdered(
+      "SELECT p.id, -p.a AS x2, -l.x AS a, l2.y FROM le_p p " +
+        "CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+        "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2 ORDER BY a, p.id",
+    );
+    reach.reach("order by alias shadows column");
+
+    // P2-2 (kills nested-refs-not-checked): nested scalar subquery reading unqualified outer cols.
+    reach.beginHistory();
+    await matchesOrdered(
+      "SELECT p.id, (SELECT count(*) FROM le_e WHERE k = tag) AS z FROM le_p p " +
+        "JOIN le_p2 r ON p.id = r.id " +
+        "CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+        "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2 ORDER BY 1",
+    );
+    await matchesOrdered(
+      "SELECT p.id, (SELECT max(v) FROM le_e WHERE le_e.id = tag AND v > x) AS z FROM le_p p " +
+        "JOIN (SELECT id AS rid, tag FROM le_p2) r ON p.id = rid " +
+        "CROSS JOIN LATERAL (SELECT max(b.v) AS x FROM le_e b WHERE b.v < p.a) l " +
+        "CROSS JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v > l.x) l2 ORDER BY 1",
+    );
+    reach.reach("nested subquery unqualified outer ref");
+
+    // P3(b): 3-step LATERAL with quoted mixed-case alias, expanded `l.*`, and window functions
+    // shares its prefix and runs well under 128 MB (previously 265.9 MB fixed buffers).
+    reach.beginHistory();
+    const p3bSql =
+      'SELECT row_number() OVER (ORDER BY "Pq".id, "Mx") AS o2, l.*, row_number() OVER (ORDER BY "Pq".id, "Pq".a) AS o3 ' +
+      'FROM (SELECT id, a, k, "Mx", "a.b" FROM le_p WHERE id < 9) "Pq", ' +
+      'LATERAL (SELECT max(b.v) AS a FROM le_e b WHERE b.v < "Pq".id * 10) l ' +
+      "LEFT JOIN LATERAL (SELECT min(c.v) AS y FROM le_e c WHERE c.v >= l.a) l2 ON true " +
+      "LEFT JOIN LATERAL (SELECT count(*) AS k, max(d.v) AS mv FROM le_e d WHERE d.v < l2.y) l3 ON true " +
+      'WHERE "a.b" = "Pq".a AND y = l.a ORDER BY y DESC, "Pq".id';
+    const gov = new Governor(128 << 20);
+    await matchesOrdered(p3bSql, gov);
+    expect(gov.peakBytes).toBeLessThan(128 << 20);
+    expect(gov.usedBytes).toBe(0);
+    reach.reach("3-step quoted alias window under 128MB");
+
+    reach.assertReached();
+    for (const name of ["le_p", "le_p2", "le_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  },
+  90_000,
 );

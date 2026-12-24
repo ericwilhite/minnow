@@ -42,6 +42,7 @@ import {
   isAggregateCall,
   isAnonymousExpressionItem,
   clearCommaJoinBoundary,
+  discardedExistsOf,
   isCommaJoinBoundary,
   isResolvedOrderTarget,
   renamedOrderTargetsOf,
@@ -512,7 +513,7 @@ function runJoinScopeAndCorrelation(
         : (scopedAliasesSet(join) ??
           (join.on === undefined ? undefined : scopedAliasesSet(join.on)));
     const defaultSources =
-      commaWindowStart >= 0
+      commaWindowStart >= 0 && !(join !== undefined && isMinted(join.alias))
         ? block.joins.slice(commaWindowStart, index + 1)
         : excludeBase
           ? block.joins.slice(0, index + 1)
@@ -1505,6 +1506,9 @@ function decorrelateLateralSources(
         });
       }
     }
+    if (join.columnAliases !== undefined && keyAliases.length > 0) {
+      join.columnAliases = [...join.columnAliases, ...keyAliases];
+    }
     if (globalAggregate) {
       if (!cross) {
         throw new TypeError(
@@ -1518,9 +1522,11 @@ function decorrelateLateralSources(
       };
       const replacements = new Map<string, Expression>();
       const visibleOuter = new Map<string, string>();
-      for (const item of derived.select) {
+      for (let pos = 0; pos < derived.select.length; pos++) {
+        const item = derived.select[pos];
+        if (item === undefined) continue;
         const innerRef = item.expression.kind === "column" ? item.expression.reference : item.alias;
-        visibleOuter.set(innerRef, item.alias);
+        visibleOuter.set(innerRef, join.columnAliases?.[pos] ?? item.alias);
       }
       for (const item of inner.select) {
         const outerAlias = visibleOuter.get(item.alias);
@@ -1548,7 +1554,7 @@ function decorrelateLateralSources(
         });
       }
       if (replacements.size > 0) {
-        replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns);
+        replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns, index);
       }
     }
     setLateralConditions(
@@ -2185,7 +2191,24 @@ function replaceOuterReferences(
   alias: string,
   replacements: ReadonlyMap<string, Expression>,
   tableColumns?: ReadonlyMap<string, readonly string[]>,
+  fromJoinIndex?: number,
 ): void {
+  const shadowsAlias = (nested: CompiledQuery): boolean =>
+    nested.base.alias === alias || nested.joins.some((entry) => entry.alias === alias);
+  const visitNestedBlock = (nested: CompiledQuery): void => {
+    if (!shadowsAlias(nested)) replaceOuterReferences(nested, alias, replacements);
+  };
+  const visitNestedSource = (source: TableSource): void => {
+    if (source.derived !== undefined) visitNestedBlock(source.derived);
+    if (source.union !== undefined) {
+      for (const member of source.union.blocks) visitNestedBlock(member);
+    }
+    if (source.windowed !== undefined) visitNestedBlock(source.windowed.block);
+    if (source.recursive !== undefined) {
+      visitNestedBlock(source.recursive.base);
+      visitNestedBlock(source.recursive.step);
+    }
+  };
   const otherSources = [block.base, ...block.joins].filter((src) => src.alias !== alias);
   const otherSourceColumns = (src: TableSource): readonly string[] | undefined => {
     if (src.columnAliases !== undefined) return src.columnAliases;
@@ -2224,7 +2247,7 @@ function replaceOuterReferences(
       return expression;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      replaceOuterReferences(expression.block, alias, replacements);
+      visitNestedBlock(expression.block);
       return expression;
     }
     if (expression.kind === "window") {
@@ -2262,8 +2285,17 @@ function replaceOuterReferences(
     }
     order.expression = rewrite(order.expression);
   }
-  for (const join of block.joins) {
-    if (join.alias === alias) continue;
+  if (fromJoinIndex === undefined) {
+    visitNestedSource(block.base);
+  }
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined || join.alias === alias) continue;
+    if (fromJoinIndex === undefined || i > fromJoinIndex) {
+      visitNestedSource(join);
+    }
+    join.left = rewrite(join.left);
+    join.right = rewrite(join.right);
     if (join.on !== undefined) join.on = rewrite(join.on);
   }
 }
@@ -7703,9 +7735,11 @@ export function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): R
   const recorded = join === undefined ? undefined : scopedAliasesSet(join);
   if (recorded !== undefined) return recorded;
   let commaWindowStart = -1;
-  for (let i = 0; i <= index; i++) {
-    const entry = block.joins[i];
-    if (entry !== undefined && isCommaJoinBoundary(entry)) commaWindowStart = i;
+  if (!(join !== undefined && isMinted(join.alias))) {
+    for (let i = 0; i <= index; i++) {
+      const entry = block.joins[i];
+      if (entry !== undefined && isCommaJoinBoundary(entry)) commaWindowStart = i;
+    }
   }
   const aliases = new Set<string>();
   if (commaWindowStart < 0) aliases.add(block.base.alias);
@@ -7737,6 +7771,9 @@ export function replacePlanReferences(
     );
     for (const order of block.orderBy) {
       order.expression = replaceExpressionReferences(order.expression, scoped);
+    }
+    for (const discarded of discardedExistsOf(block)) {
+      replacePlanReferences(discarded, scoped);
     }
   }
   for (const predicate of block.predicates) {
