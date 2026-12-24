@@ -417,6 +417,20 @@ for the semver and stored-format compatibility policy.
 - **`NULLIF` with a random value (`@minnowdb/core`).** `NULLIF(a, b)` computed `a` twice, so with a
   volatile `a` it could return the very value it should turn into `NULL`: `NULLIF(floor(random() * 3), 0)`
   returned `0` for about one row in five. It now computes `a` once, as PostgreSQL does.
+- **Window functions near the memory limit (`@minnowdb/core`).** A window query over a table that
+  almost filled `memoryLimitBytes`, such as `SELECT id, row_number() OVER (ORDER BY name, id) FROM t`,
+  could fail with `53200`, or with a plain `RangeError`, for a few kilobytes. It now writes its rows to
+  storage and finishes. So do the calls that must keep part of a partition in memory, such as
+  `lag(id, n)` with `n` from a column: they failed as soon as their rows no longer fit. They can
+  still fail with `53200` when that part alone does not fit. See
+  [Automatic spilling](/docs/engine/memory#automatic-spilling-to-storage).
+- **Reads of recent rows near the memory limit (`@minnowdb/core`).** A query or an
+  upsert that read rows not yet written to their table could fail with a plain `RangeError`
+  ("Admitted memory output did not fit") when memory was short. Lookups by key and upserts now make
+  room and go on, and every other read fails with `53200`.
+- **Memory of tables with many stored groups (`@minnowdb/core`).** The small object that a query keeps
+  for each stored group of rows could take more than three times the memory it was counted as. An app
+  could then use more than `memoryLimitBytes`.
 - **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
   worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or

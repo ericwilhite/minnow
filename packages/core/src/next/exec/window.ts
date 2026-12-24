@@ -319,6 +319,8 @@ export interface WindowProfile {
   groupedFallbacks: number;
   /** Consecutive 1-row partitions emitted by the vectorized single-row batch path. */
   singleRowPartitions: number;
+  /** Times the peer flags of a partition being gathered were refused the room to grow. */
+  flagRefusals: number;
   sort: SortProfile;
 }
 
@@ -1494,6 +1496,13 @@ interface Output {
   readonly ids: Int32Array;
 }
 
+/** Rows `ids[at …]` of a store. */
+interface StoreRows {
+  store: ColumnStore;
+  ids: Int32Array;
+  at: number;
+}
+
 /**
  * The partition evaluator: the sort's downstream. Receives sorted rows, gathers one partition
  * at a time, computes its functions and pushes its rows with their results.
@@ -1572,6 +1581,8 @@ class Evaluator implements Operator {
   /** Held row ids of the grouped path's current block (its arguments copy from them). */
   readonly #identity = new Int32Array(BATCH_ROWS);
   #loan: Loan | null = null;
+  /** What `keepRoom` keeps for good. */
+  #room = 0;
   /** Every function can stream: a partition the grant cannot hold streams instead of borrowing. */
   readonly #canStream: boolean;
   readonly #canFastSingleRow: boolean;
@@ -1600,6 +1611,7 @@ class Evaluator implements Operator {
     groupedRows: 0,
     groupedFallbacks: 0,
     singleRowPartitions: 0,
+    flagRefusals: 0,
     sort: undefined as unknown as SortProfile,
   };
 
@@ -1754,6 +1766,7 @@ class Evaluator implements Operator {
     const { types, functions } = this.spec;
     const room = windowMinimumBytes(types, functions.length) - sortMinimumBytes(types);
     if (!this.charge.keep(room)) throw new RangeError("A window's minimum must be admitted");
+    this.#room = room;
   }
 
   checkAborted(): void {
@@ -2610,43 +2623,39 @@ class Evaluator implements Operator {
       );
       done++;
     }
-    let source = store;
-    let rowIds = ids;
-    let from = at;
+    const given: StoreRows = { store, ids, at };
+    let rows = given;
     if (!spilled) {
       // The block is the held rows before … before + count.
       const identity = this.#identity;
       for (let i = 0; i < count; i++) identity[i] = before + i;
-      source = this.#held;
-      rowIds = identity;
-      from = 0;
+      rows = { store: this.#held, ids: identity, at: 0 };
     }
     this.#rows += count;
     const matOffset = materializedAt ?? 0;
-    const matFrom = from + matOffset;
-    const matCount = count - matOffset;
     if (
       this.#argsMaterialized &&
       this.#argColumns.length > 0 &&
-      matCount > 0 &&
-      !(yield* this.#appendAllFrom(this.#args, source, this.#argColumns, rowIds, matFrom, matCount))
+      matOffset < count &&
+      !(yield* this.#appendAllFrom(this.#args, rows, given, this.#argColumns, matOffset, count))
     ) {
       // The partition streams: the held rows (this block's included) go to its run.
       yield* this.#startStream();
       return;
     }
+    // Taken now: a refusal below may copy the held rows' lazy arguments, these rows' included.
+    const lazy = !this.#argsMaterialized;
     for (let f = 0; f < this.#sources.length; f++) {
       const isDirect = this.#directShift[f] === true;
-      if (isDirect && !this.#argsMaterialized) continue;
+      if (isDirect && lazy) continue;
       const target = this.#sources[f];
       const call = this.spec.functions[f];
       if (target === null || target === undefined || call?.arg === null || call === undefined)
         continue;
-      const srcFrom = isDirect ? matFrom : from;
-      const srcCount = isDirect ? matCount : count;
+      const first = isDirect ? matOffset : 0;
       if (
-        srcCount > 0 &&
-        !(yield* this.#appendAllFrom(target, source, [call.arg], rowIds, srcFrom, srcCount))
+        first < count &&
+        !(yield* this.#appendAllFrom(target, rows, given, [call.arg], first, count))
       ) {
         yield* this.#startStream();
         return;
@@ -2654,22 +2663,37 @@ class Evaluator implements Operator {
     }
   }
 
-  /** `#appendAll` from a store by row ids (true when done; false: the partition streams). */
+  /**
+   * `#appendAll` of `rows` from `first` up to `count`, by row ids (true when done; false: the
+   * partition streams). The rows may be the held ones: once those leave memory, `rows` names the
+   * same rows where they were `given`.
+   */
   *#appendAllFrom(
     target: ColumnStore,
-    source: ColumnStore,
+    rows: StoreRows,
+    given: StoreRows,
     columns: readonly number[],
-    ids: Int32Array,
-    at: number,
+    first: number,
     count: number,
   ): SlicedJob<boolean> {
-    let done = 0;
+    let done = first;
+    let reclaimed = -1;
     while (done < count) {
-      done += target.appendFrom(source, columns, ids, at + done, count - done);
+      done += target.appendFrom(rows.store, columns, rows.ids, rows.at + done, count - done);
       if (done >= count) return true;
       if (yield* this.#releasePacked()) continue;
       if (this.#canStream) return false;
-      const need = target.appendFromNeed(source, columns, ids[at + done] ?? 0) + 64 * 1024;
+      if (this.#held.rows > 0) {
+        Object.assign(rows, given);
+        yield* this.#spillRows();
+        continue;
+      }
+      const id = rows.ids[rows.at + done] ?? 0;
+      const need = target.appendFromNeed(rows.store, columns, id) + 64 * 1024;
+      if (reclaimed !== done) {
+        reclaimed = done;
+        if (yield* this.#reclaim(need)) continue;
+      }
       if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
@@ -2731,8 +2755,10 @@ class Evaluator implements Operator {
     // Partition and peer boundaries for the whole batch, column by column (row 0 against the
     // last row taken).
     if (count > (this.#changes.value?.part.length ?? 0)) {
-      if (!this.charge.allocate(2 * count))
-        throw new RangeError("Window boundary flags could not be allocated");
+      // Only a batch past `BATCH_ROWS` grows them; the sort's output stores end at that.
+      let held = this.charge.allocate(2 * count);
+      if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(2 * count);
+      if (!held) throw noRoom("window", 2 * count, "a batch's boundary flags");
       const part = new Uint8Array(count);
       const peer = new Uint8Array(count);
       const grown = new WindowOwner({ part, peer }, this.charge, 2 * count);
@@ -2756,7 +2782,7 @@ class Evaluator implements Operator {
     let from = 0;
     for (let r = 0; r < count; r++) {
       if (this.#rows + (r - from) === 0) {
-        this.#flag(0, 1);
+        if (!this.#flag(0, 1)) yield* this.#roomForFlags(0, 1);
         continue;
       }
       if (partChanged[r] === 1) {
@@ -2764,27 +2790,35 @@ class Evaluator implements Operator {
         from = r;
         yield* this.#flushPartition();
         if (this.context.stopped?.()) return;
-        this.#flag(0, 1);
+        if (!this.#flag(0, 1)) yield* this.#roomForFlags(0, 1);
         continue;
       }
-      this.#flag(this.#rows + (r - from), peerChanged[r] ?? 1);
+      if (!this.#flag(this.#rows + (r - from), peerChanged[r] ?? 1)) {
+        // The rows before this one join the partition first: they may have to leave memory.
+        yield* this.#gather(columns, from, r - from);
+        from = r;
+        yield* this.#roomForFlags(this.#rows, peerChanged[r] ?? 1);
+      }
       if ((r & 1023) === 1023 && this.slice.due()) yield;
     }
     yield* this.#gather(columns, from, count - from);
     if (count > 0) yield* this.#remember(columns, count - 1);
   }
 
-  /** Marks partition row `i` as starting a peer group (1) or not (0), growing the flags. */
-  #flag(i: number, value: number): void {
-    // A streaming partition finds its peers again as it is read.
-    if (this.#streaming) return;
+  /**
+   * Marks partition row `i` as starting a peer group (1) or not (0), growing the flags. False,
+   * with nothing marked, when the grant refuses the growth (`#roomForFlags`).
+   */
+  #flag(i: number, value: number): boolean {
+    // No function reads them, or a streaming partition finds its peers again as it is read.
+    if (!this.#needsPeers || this.#streaming) return true;
     const length = this.#newGroup?.value?.length ?? 0;
     if (i >= length) {
       const size = Math.max(4096, length * 2, i + 1);
       // Charged in full while the old flags are copied (governor rule 4), then the old freed.
       const charge =
         size === 4096 && !this.pool.owes && this.pool.room >= size ? this.pool : this.charge;
-      if (!charge.allocate(size)) throw noRoom("window", size, "a partition's peer flags");
+      if (!charge.allocate(size)) return false;
       const grown = new Uint8Array(size);
       if (this.#newGroup?.value != null) grown.set(this.#newGroup.value);
       this.#newGroup?.release();
@@ -2792,6 +2826,30 @@ class Evaluator implements Operator {
     }
     const flags = this.#newGroup?.value;
     if (flags != null) flags[i] = value;
+    return true;
+  }
+
+  /**
+   * `#flag(i, value)` was refused memory: gives back what the partition can work without. The
+   * gathered output goes first; then the partition streams, which needs no flags, or, where a call
+   * has no streamed form, its rows go to the run. Then others' reclaimable memory is asked for,
+   * and last comes the one progress loan.
+   */
+  *#roomForFlags(i: number, value: number): SlicedJob<void> {
+    this.profile.flagRefusals++;
+    if ((yield* this.#releasePacked()) && this.#flag(i, value)) return;
+    if (this.#canStream) {
+      yield* this.#startStream();
+      return;
+    }
+    if (this.#held.rows > 0) {
+      yield* this.#spillRows();
+      if (this.#flag(i, value)) return;
+    }
+    const need = Math.max(4096, 2 * i);
+    if ((yield* this.#reclaim(need)) && this.#flag(i, value)) return;
+    if (this.#loan === null) yield* this.#borrow(need);
+    if (!this.#flag(i, value)) throw noRoom("window", need, "a partition's peer flags");
   }
 
   /** The kept key row is compared: room borrowed for it goes back before the next step borrows. */
@@ -2875,9 +2933,11 @@ class Evaluator implements Operator {
         return;
       }
     }
+    // Taken now: a refusal below may copy the held rows' lazy arguments, these rows' included.
+    const lazy = !this.#argsMaterialized;
     for (let f = 0; f < this.#sources.length; f++) {
       const isDirect = this.#directShift[f] === true;
-      if (isDirect && !this.#argsMaterialized) continue;
+      if (isDirect && lazy) continue;
       const source = this.#sources[f];
       const call = this.spec.functions[f];
       if (source === null || source === undefined || call?.arg === null || call === undefined)
@@ -2896,8 +2956,8 @@ class Evaluator implements Operator {
 
   /**
    * Appends every row to an argument or source store: true when done. `streamable`: on a
-   * refusal, false (the caller streams the partition instead); else one progress loan, or false
-   * without `borrow`.
+   * refusal, false (the caller streams the partition instead); else the held rows go to the run,
+   * others' memory is reclaimed and one progress loan is taken, or false without `borrow`.
    */
   *#appendAll(
     store: ColumnStore,
@@ -2908,13 +2968,22 @@ class Evaluator implements Operator {
     borrow = true,
   ): SlicedJob<boolean> {
     let done = 0;
+    let reclaimed = -1;
     while (done < count) {
       done += store.append(vectors, null, from + done, count - done);
       if (done >= count) return true;
       if (yield* this.#releasePacked()) continue;
       if (!borrow || (streamable && this.#canStream)) return false;
+      if (this.#held.rows > 0) {
+        yield* this.#spillRows();
+        continue;
+      }
       // One bounded step (rule 5): the next row (its chunk, if it opens one) and headroom.
       const need = store.appendNeed(vectors, from + done) + 64 * 1024;
+      if (reclaimed !== done) {
+        reclaimed = done;
+        if (yield* this.#reclaim(need)) continue;
+      }
       if (this.#loan !== null) throw noRoom("window", need, "a partition's arguments");
       yield* this.#borrow(need);
     }
@@ -3048,9 +3117,7 @@ class Evaluator implements Operator {
           yield* this.#streamResident();
           return;
         }
-        if (this.#loan === null) yield* this.#borrow(bytes);
-        else yield* this.#spillRows();
-        if (!this.charge.allocate(bytes))
+        if (!(yield* this.#allocateUnstreamed(bytes)))
           throw noRoom("window", bytes, "a partition's exact values");
       }
       this.#wideResults = new WindowOwner(scratch.big, this.charge, bytes);
@@ -3210,17 +3277,48 @@ class Evaluator implements Operator {
     return true;
   }
 
+  /**
+   * Charges `bytes` for a partition that cannot stream, after giving back what it can work
+   * without: its rows go to the run first. Then others' reclaimable memory is asked for (caches,
+   * rows that can be flushed), and last comes the one (small) progress loan.
+   */
+  *#allocateUnstreamed(bytes: number): SlicedJob<boolean> {
+    if (this.charge.allocate(bytes)) return true;
+    if (this.#held.rows > 0) {
+      yield* this.#spillRows();
+      if (this.charge.allocate(bytes)) return true;
+    }
+    if ((yield* this.#reclaim(bytes)) && this.charge.allocate(bytes)) return true;
+    if (this.#loan !== null) return false;
+    yield* this.#borrow(bytes);
+    return this.charge.allocate(bytes);
+  }
+
+  /** Asks for others' reclaimable memory: the statement fails without `bytes`. */
+  *#reclaim(bytes: number): SlicedJob<boolean> {
+    let room = false;
+    if (this.grant.reclaimRoom !== undefined)
+      yield this.grant.reclaimRoom(bytes, this.context.signal, true).then((made) => {
+        room = made;
+      });
+    return room;
+  }
+
   /** Sends the held rows of a partition that cannot stream to its run, their arguments kept. */
   *#spillRows(): SlicedJob<void> {
     if (this.#held.rows > 0) yield* this.#materializeArgs();
     if (this.#held.rows > 0) yield this.#spillHeld();
   }
 
-  /** One progress loan, after the gathered output went down and gave its memory back. */
+  /**
+   * One progress loan, after the gathered output went down and gave its memory back. Held whole
+   * until it is repaid: the sort shares the grant, and would take what is not in use yet.
+   */
   *#borrow(bytes: number): SlicedJob<void> {
     yield* this.#releasePacked();
     yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
       this.#loan = loan;
+      this.charge.holdMore(bytes);
       this.profile.loans++;
     });
   }
@@ -3237,17 +3335,21 @@ class Evaluator implements Operator {
     const current = this.#scratch;
     const previousCapacity = current?.value?.capacity ?? 0;
     if (previousCapacity >= n) return current?.value ?? null;
-    const capacity = Math.max(n, 2 * (previousCapacity || 1024));
-    const bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
+    let capacity = Math.max(n, 2 * (previousCapacity || 1024));
+    let bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
     // the old one's charge goes (review B7-p2d-1 #5).
     let held = this.charge.allocate(bytes);
     if (!held && (yield* this.#releasePacked())) held = this.charge.allocate(bytes);
     if (!held) {
       if (this.#canStream) return null;
-      if (this.#loan === null) yield* this.#borrow(bytes);
-      else yield* this.#spillRows();
-      if (!this.charge.allocate(bytes)) throw noRoom("window", bytes, "a partition's rows");
+      // The last partition's scratch goes first, and this one's is no larger than its rows.
+      current?.release();
+      this.#scratch = null;
+      capacity = n;
+      bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
+      if (!(yield* this.#allocateUnstreamed(bytes)))
+        throw noRoom("window", bytes, "a partition's rows");
     }
     const scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
     this.#scratch = new WindowOwner(scratch, this.charge, bytes);
@@ -4210,8 +4312,10 @@ class Evaluator implements Operator {
     if (run !== null) yield this.files.release(run);
     this.profile.peakHeldBytes = Math.max(this.profile.peakHeldBytes, this.charge.peak);
     if (this.#loan !== null) {
-      // The loan may back the scratch and the peer flags: they go first, then the loan.
+      // The loan may back the packed output, the scratch and the peer flags: they go first.
+      yield* this.#releasePacked();
       this.#dropScratch();
+      this.charge.keep(this.#room);
       this.#loan.repay();
       this.#loan = null;
     }
@@ -4275,14 +4379,15 @@ class Evaluator implements Operator {
     this.#dropWideResults();
     this.#dropScratch();
     this.#changes.release();
-    this.#loan?.repay();
-    this.#loan = null;
     if (this.#defaultBatch !== null) emptyWideChunks(this.#defaultBatch);
     this.#defaultBatch?.close();
     this.#defaultBatch = null;
     this.pages.close();
     this.pool.close();
     this.charge.keep(0);
+    // Last: the pool, or the room this window keeps, may be what the loan backs by now.
+    this.#loan?.repay();
+    this.#loan = null;
     this.profile.spilledBytes = this.files.written;
     this.#closing = this.files.closeAll().finally(() => {
       this.grant.close();
