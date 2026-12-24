@@ -421,6 +421,10 @@ for the semver and stored-format compatibility policy.
   `lag(id, n)` with `n` from a column: they failed as soon as their rows no longer fit. They can
   still fail with `53200` when that part alone does not fit. See
   [Automatic spilling](/docs/engine/memory#automatic-spilling-to-storage).
+- **Reads of recent rows near the memory limit (`@minnowdb/core`).** A query or an
+  upsert that read rows not yet written to their table could fail with a plain `RangeError`
+  ("Admitted memory output did not fit") when memory was short. Lookups by key and upserts now make
+  room and go on, and every other read fails with `53200`.
 - **Recovery from a frozen database worker in Safari (`@minnowdb/core`).** When the shared database
   worker hangs, the tab that runs it ends it and a new one takes over. Safari can need a few seconds
   to end a busy worker, and by then every tab had sometimes given up with `OwnerUnreachableError` or
