@@ -13159,6 +13159,8 @@ export const SCAN_ABORT_POINT_REACH = [
   "stored",
   "caller signal",
   "execution cancel",
+  "paced by its caller",
+  "ends by itself",
 ] as const;
 
 /** next/testing/owner-close-generated: close and replacement histories (#93). */

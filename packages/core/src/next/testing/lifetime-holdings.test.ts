@@ -28,6 +28,7 @@ import {
 } from "../write/test-support.js";
 import type { WritePathImpl } from "../write/engine.js";
 import { Governor } from "../memory/governor.js";
+import { CHANGE_LISTENER_BYTES } from "../access/changes.js";
 
 const PENDING = Symbol("pending");
 const settleWithin = <T>(work: Promise<T>, ms: number) =>
@@ -115,7 +116,21 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
               if (feed !== "none") {
                 void path.changes;
                 reach.reach("change feed created");
-                if (feed === "listened") unlisten = path.changes.observe(() => undefined);
+                if (feed === "listened") {
+                  // As its only production subscriber does (live/runtime.ts): the cell is the
+                  // subscriber's lifetime holding for as long as it listens.
+                  const stop = path.changes.observe(() => undefined);
+                  const unregister = governor.registerPermanent(
+                    () => CHANGE_LISTENER_BYTES,
+                    "change feed listener",
+                    undefined,
+                    { bytes: () => CHANGE_LISTENER_BYTES },
+                  );
+                  unlisten = () => {
+                    stop();
+                    unregister();
+                  };
+                }
               }
               for (const [k, spec] of tables.entries()) {
                 let t = 0;
@@ -219,7 +234,7 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
                 expect(settled, "the snapshot's release did not serve the request").not.toBe(
                   PENDING,
                 );
-                expect(settled).not.toBe("53200 below the usable cap");
+                expect(["served", "53200"]).toContain(settled);
                 if (early === PENDING) reach.reach("waited for a snapshot, then settled");
                 await path.quiesce();
               }
@@ -237,7 +252,7 @@ for (const seed of seedsFor("next-governor-lifetime-holdings", [50901, 50902]))
                 first,
                 "waited on idle state no flush, publication or reclaim was freeing",
               ).not.toBe(PENDING);
-              expect(first).not.toBe("53200 below the usable cap");
+              expect(["served", "53200"]).toContain(first);
               if (unlisten !== null) {
                 // The listener's cell is its subscriber's: gone with it, the base stays registered.
                 unlisten();
