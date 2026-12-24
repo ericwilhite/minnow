@@ -354,7 +354,9 @@ for the semver and stored-format compatibility policy.
   schema works on a full disk. A hidden mobile tab keeps relaxed commits that are not stored yet, and
   `close()` rejects with `StoreQuotaError` if it loses some. With relaxed durability, `migrate()` now
   resolves as other commits do, without waiting until it is stored. `importSnapshot()` is refused
-  before it starts, so it cannot lose such commits. `DELETE` still cannot free space on a full disk.
+  before it starts, so it cannot lose such commits. A read or an export that does not fit in memory
+  beside the rows storage could not take fails at once with `MemoryAdmissionError`. `DELETE` still
+  cannot free space on a full disk.
   The stored format does not change. See
   [When storage is full](/docs/storage#when-storage-is-full).
 - **Repeated sequence values (`@minnowdb/core`).** A storage error at one exact moment, while Minnow

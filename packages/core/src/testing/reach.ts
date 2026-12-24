@@ -17733,6 +17733,20 @@ export const FULL_STORAGE_REACH = [
   "failed open recovered",
 ] as const;
 
+/** Requests of two tabs at once while the disk fills and frees (`full-storage-load-generated`). */
+export const FULL_STORAGE_LOAD_REACH = [
+  "OPFS",
+  "IndexedDB",
+  "strict",
+  "relaxed",
+  "read while full",
+  "export while full",
+  "integrity while full",
+  "write refused",
+  "export refused as retryable",
+  "freed while requests ran",
+] as const;
+
 /** Ties and per-group cuts of text ordered by an ICU collation (`icu-ties-pglite`). */
 export const ICU_TIES_REACH = [
   "WITH TIES",

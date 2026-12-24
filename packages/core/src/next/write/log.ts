@@ -209,8 +209,12 @@ export class LogAppender {
     this.#onFailure = onFailure;
   }
 
-  /** Native prepaid WAL frames remain active through queueing and acknowledgement. */
+  /**
+   * Native prepaid WAL frames remain active through queueing and acknowledgement. Frames a refusal
+   * left in memory are not: nothing writes them until `recover` is asked to (`heldBytes`).
+   */
   get hasPendingWork(): boolean {
+    if (this.#refused !== null) return this.#streaming !== null || this.#settling !== null;
     return (
       this.#streaming !== null ||
       this.#queuedBytes > 0 ||
@@ -248,6 +252,19 @@ export class LogAppender {
   /** What `recover` has to write for them, at most. */
   get unsavedBytes(): number {
     return this.unsaved ? this.#inFlightBytes + this.#queuedCost + this.#deferredBytes : 0;
+  }
+
+  /** Buffer bytes of the frames a refusal left in memory: held until `recover` or `close`. */
+  get heldBytes(): number {
+    if (this.#refused === null) return 0;
+    let bytes = this.#inFlightBytes + this.#queuedCost;
+    for (const { body } of this.#deferred ?? []) bytes += body.length + COMMIT_BUFFER_OVERHEAD;
+    return bytes;
+  }
+
+  /** Buffer bytes `recover` takes beside `heldBytes`: it frames deferred bodies one by one. */
+  get recoverNeeds(): number {
+    return this.#switch === null ? 0 : this.#deferredBytes;
   }
 
   #check(): void {
@@ -837,6 +854,8 @@ export class LogAppender {
     await settling;
     this.#settling = null;
     this.#refuseWaiters(refused);
+    // Often no statement or step of the engine is running whose end would reclaim.
+    this.afterBuffersSettled?.();
   }
 
   async #writeHeader(ack: Boundary): Promise<void> {

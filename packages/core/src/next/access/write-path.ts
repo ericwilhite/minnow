@@ -129,6 +129,8 @@ import type { ChangeFeed } from "./changes.js";
  *   and the path fails as above (`WritePathFailedError`).
  * - Relaxed commits acknowledged before the refusal stay visible and are kept in memory until they
  *   can be stored (`probeStorage`, or a last try at close).
+ * - The path keeps only the memory that this and its readers need, and registers it with the
+ *   governor (`registerPermanent`), so nothing waits for memory it will not give back.
  * The path cannot be thawed: rows of refused commits are mixed into its memory. `probeStorage`
  * says when a reopen will be able to write again, and the owner reopens then.
  *

@@ -1450,12 +1450,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
               ? engine.#commitBuffers.grant.allocated + RECOVERY_COMMIT_BYTES
               : engine.#commitEncoding > 0
                 ? COMMIT_MINIMUM_BYTES
-                : // The window of a commit whose frames are not written yet, or the smaller room
-                  // that logged a sequence reservation (`#logSequence`): what is held stays, and
-                  // no growth asks for a whole window on its account.
-                  engine.#appender.hasPendingWork
-                  ? Math.min(COMMIT_MINIMUM_BYTES, engine.#commitBuffers.grant.held)
-                  : 0,
+                : // Full storage left its frames in memory: they stay, with what storing them takes.
+                  engine.#appender.refused !== null
+                  ? engine.#commitBuffers.grant.allocated + engine.#appender.recoverNeeds
+                  : // The window of a commit whose frames are not written yet, or the smaller room
+                    // that logged a sequence reservation (`#logSequence`): what is held stays, and
+                    // no growth asks for a whole window on its account.
+                    engine.#appender.hasPendingWork
+                    ? Math.min(COMMIT_MINIMUM_BYTES, engine.#commitBuffers.grant.held)
+                    : 0,
           },
     );
     const reclaimWriter = (requestedBytes?: number) => {
@@ -1693,7 +1696,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           () => ready.#lifetimeBytes(),
           "write path lifetime",
           undefined,
-          { grants: credits.grants(), bytes: () => ready.#lifetimeInGrants() },
+          {
+            grants: credits.grants(),
+            bytes: () => ready.#lifetimeInGrants(),
+            passing: () => ready.#fullHeldBytes(),
+          },
         ) ?? null;
       if (input.deferInitialMaintenance !== true) engine.startInitialMaintenance();
       return engine;
@@ -4225,6 +4232,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     queueMicrotask(() => {
       this.#reclaimWake = false;
       this.#retryDeferred();
+      if (this.#full !== null && !this.#closed && this.#canRetireIdleForecasts()) {
+        // Nothing is written again before a reopen: no forecast of a next write is worth keeping.
+        this.#arenaPool.clear();
+        this.#credits.reclaimIdleForecasts();
+      }
       if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
         // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
         // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
@@ -4618,8 +4630,31 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#metadataLifetimeBytes() +
       this.#rowsLifetimeBytes() +
       this.#marksLifetimeBytes() +
-      this.#commitsLifetimeBytes()
+      this.#commitsLifetimeBytes() +
+      this.#fullHeldBytes()
     );
+  }
+
+  /**
+   * What full storage (`#stopWriting`) keeps in memory until a reopen: rows
+   * no flush will take, acknowledged frames no log holds, and FTS records no publication will
+   * cover. Nothing running here gives them back, so a request that fits only without them is
+   * refused at once. It fits again once there is room (`grantHoldings.passing`).
+   */
+  #fullHeldBytes(): number {
+    if (this.#full === null || this.#closed) return 0;
+    return (
+      this.#fullHeldRowBytes() + (this.#ftsMutations?.keptBytes ?? 0) + this.#appender.heldBytes
+    );
+  }
+
+  #fullHeldRowBytes(): number {
+    let total = 0;
+    if (this.#full !== null && !this.#closed)
+      for (const state of this.#ownedStates())
+        for (const memtable of state.view.memtables)
+          total += memtable.bytes + memtable.deletions.bytes;
+    return total;
   }
 
   /**
@@ -6983,8 +7018,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // The marks are lifetime holdings on the row grant too: deducted with its controls (#70
           // round 12 review, P2: counted in the lifetime and again as retained row credit).
           return credits.retainedWhileOpen(
-            this.#rowsLifetimeBytes() + this.#marksLifetimeBytes(),
-            this.#stayingRowBytes(),
+            this.#rowsLifetimeBytes() + this.#marksLifetimeBytes() + this.#fullHeldRowBytes(),
+            Math.max(0, this.#stayingRowBytes() - this.#fullHeldRowBytes()),
             this.#ownWorkIdle(),
             this.#stayingMetadataBytes(),
           );
@@ -7081,7 +7116,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #stayingMetadataBytes(): number {
     const mutations = this.#ftsMutations;
-    const kept = mutations?.keptBytes ?? 0;
+    // Full storage counts them in the lifetime holding (`#fullHeldBytes`).
+    const kept = this.#full !== null ? 0 : (mutations?.keptBytes ?? 0);
     if (this.#unknownReleases()) return kept;
     const reclaimable =
       mutations === null ? 0 : Math.max(0, mutations.bytes - FTS_MUTATION_BASE_BYTES - kept);

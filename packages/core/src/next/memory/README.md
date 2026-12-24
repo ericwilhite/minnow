@@ -917,6 +917,11 @@ transient refusal whose known need exceeds what an ordinary request may ever be 
 lifetime holdings (`usableCapacity(false)`) is reported as deterministic, because no retry can fit
 it.
 
+A write path that full browser storage stopped keeps rows, log frames and FTS records until its
+owner reopens. It registers them as lifetime holdings, since nothing running here gives them back,
+and names them in `LifetimeInGrants.passing`. A request that fits only without them is refused at
+once, but as transient (`overCap` false): it fits again once there is room.
+
 ## Legacy isolated grants
 
 EXCEPT and hash joins preflight a compound transition before their first loan: key encoding,
