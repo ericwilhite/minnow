@@ -13,10 +13,10 @@ const SLOTS = 2 ** SLOT_BITS;
 /** Ties sorted by comparing whole keys: fewer than this cost less than another pass. */
 const SMALL_RUN = 16;
 
-/** Doubles sorted by one native call: about a millisecond, and more are merged in slices. */
-const NATIVE_SORT = 16 * 1024;
+/** Doubles sorted by one native call: under a millisecond, and more are merged in slices. */
+const NATIVE_SORT = 8 * 1024;
 /** Slots a loop below visits between two slice points. */
-const SLICE = 4096;
+const SLICE = 2048;
 
 /** What sorting `count` slots in slices needs beside `order`, in bytes (`keySortScratch`). */
 export function keySortBytes(count: number): number {

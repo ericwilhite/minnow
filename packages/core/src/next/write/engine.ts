@@ -10427,11 +10427,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** `#stageable`'s walk over the undo log. */
   #ownPutsOrOthers(tx: TransactionImpl, memtable: Memtable): boolean {
+    if (tx.nonUniformDeltaUndos === 0) return true;
     const first = memtable.firstRowId;
     const end = first + memtable.rowCount;
     const deltas = new Set(memtable.deltas.values());
     for (const entry of tx.undo) {
-      if (entry.kind !== "delta" || !deltas.has(entry.delta)) continue;
+      if (entry.kind !== "delta" || entry.uniformOwn === true || !deltas.has(entry.delta)) continue;
       const delta = entry.delta;
       const own = (at: number) =>
         !delta.isTombstone(at) && delta.rowId(at) >= first && delta.rowId(at) < end;
@@ -10944,6 +10945,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       let residualEntries = 0;
       let residualArena = 0;
       for (let slot = 0; slot < old.keyCount; slot++) {
+        if ((slot & 255) === 255 && taskClock.due()) {
+          await yieldTask();
+          this.#check();
+        }
         let kept = 0;
         for (let at = old.head(slot); at >= 0; at = old.nextEntry(at)) {
           const rowId = old.rowId(at);
@@ -10966,6 +10971,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (residualEntries > 0) {
         const arena = old.keyArena();
         for (let at = 0; at < old.entryCount; at++) {
+          if ((at & 255) === 255 && taskClock.due()) {
+            await yieldTask();
+            this.#check();
+          }
           const rowId = old.rowId(at);
           if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
           const slot = old.keyOf(at);

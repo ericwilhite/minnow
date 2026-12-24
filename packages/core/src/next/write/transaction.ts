@@ -303,6 +303,8 @@ export type Undo =
       readonly delta: KeyDelta;
       readonly entry: number;
       readonly count: number;
+      /** True when every entry in this undo range is proven homogeneous (`#ownPutsOrOthers`). */
+      readonly uniformOwn?: boolean;
     }
   | DeletedRows
   | {
@@ -417,6 +419,8 @@ export class TransactionImpl implements WriteTransaction {
   /** Moves whenever entries already in `undo` leave it or change (a rollback, a staging's remap):
    * while it stands, what was read off an older entry still holds. */
   undoRewrites = 0;
+  /** Count of `"delta"` undo entries lacking `uniformOwn: true` (`#ownPutsOrOthers` O(1) fast path). */
+  nonUniformDeltaUndos = 0;
   #ftsUndoBytes = 0;
   liveRekeyBytes = 0;
   /** Per table id: number of catalog undo entries in `undo` touching that table (O(1) staging epoch). */
@@ -550,6 +554,7 @@ export class TransactionImpl implements WriteTransaction {
       const map = replaced.get(entry.delta);
       if (map === undefined) continue;
       const first = map.entries[entry.entry] ?? -1;
+      if (first < 0 && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
       this.undo[k] =
         first < 0
           ? { kind: "staged", statement: entry.statement }
@@ -584,6 +589,7 @@ export class TransactionImpl implements WriteTransaction {
           this.hooks.shared.budget.free(effect.bytes);
           this.liveRekeyBytes -= effect.bytes;
         }
+      if (entry.kind === "delta" && entry.uniformOwn !== true) this.nonUniformDeltaUndos--;
       undoEntry(this, entry);
       if (entry.kind === "rows" && entry.ftsKeyed !== undefined) this.releaseFtsRowUndo();
     }
@@ -601,6 +607,7 @@ export class TransactionImpl implements WriteTransaction {
       // The engine consumed codecs, restamping and DDL iteration before releasing the slot.
       // Drop undo objects before refunding their embedded notification slots.
       this.undo.length = 0;
+      this.nonUniformDeltaUndos = 0;
       this.hooks.shared.budget.free(this.liveRekeyBytes);
       this.liveRekeyBytes = 0;
       this.hooks.shared.budget.free(this.#ftsUndoBytes);
@@ -2021,7 +2028,9 @@ export class StatementImpl implements Statement {
       if (def === undefined) return 0;
       return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
     };
-    for (const suspect of this.suspects)
+    let checked = 0;
+    for (const suspect of this.suspects) {
+      if ((++checked & 63) === 0 && taskClock.due()) await yieldTask();
       if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
         throw new UniqueViolationError(
           suspect.tableId,
@@ -2029,7 +2038,9 @@ export class StatementImpl implements Statement {
           suspect.key,
           uniqueViolationNames(this.catalog, suspect.tableId, suspect.indexId),
         );
-    for (const check of this.childChecks)
+    }
+    for (const check of this.childChecks) {
+      if ((++checked & 63) === 0 && taskClock.due()) await yieldTask();
       if (
         this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
         (await lookup(check.parentTableId, check.parentIndexId, check.key)) === 0
@@ -2041,6 +2052,7 @@ export class StatementImpl implements Statement {
           check.key,
           foreignKeyViolationNames(this.catalog, check.childTableId, check.fkId),
         );
+    }
     // `current` belongs to the statement (released with it).
   }
 
@@ -2950,6 +2962,8 @@ export class TableWriterImpl implements TableWriter {
         batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
+      const done = (): MaybePromise<number> =>
+        taskClock.due() ? yieldTask().then(() => count) : count;
       return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
         const pending = this.insertRows(batch.columns, rows, count);
         if (written !== null) {
@@ -2958,10 +2972,10 @@ export class TableWriterImpl implements TableWriter {
           written.count = count;
         }
         const { triggers } = this.statement;
-        if (triggers === undefined) return settle(pending, () => count);
+        if (triggers === undefined) return settle(pending, done);
         return this.statement.after(pending, () => {
           triggers.capture(this.tableId, "insert", null, batch.columns, rows, count);
-          return this.statement.after(this.statement.fireTriggers(), () => count);
+          return this.statement.after(this.statement.fireTriggers(), done);
         });
       });
     });
@@ -3095,6 +3109,7 @@ export class TableWriterImpl implements TableWriter {
             ),
           );
           if (pending instanceof Promise) return pending.then(next);
+          if (offset < count && taskClock.due()) return yieldTask().then(next);
         }
       });
     return next();
@@ -3230,6 +3245,8 @@ export class TableWriterImpl implements TableWriter {
         done += take;
         // The next take is written after the probe's read: only while the statement is open.
         if (put instanceof Promise) return put.then(() => this.statement.guard(next));
+        if (done < plan.count && taskClock.due())
+          return yieldTask().then(() => this.statement.guard(next));
       }
       if (rowIds !== null)
         this.#childChecks(
@@ -3502,6 +3519,7 @@ export class TableWriterImpl implements TableWriter {
       });
       if (delta === null || delta.entryCount === 0) return undefined;
       fill.adopt(memtable, index.id);
+      this.statement.tx.nonUniformDeltaUndos++;
       undo.push({ kind: "delta", statement, delta, entry: 0, count: delta.entryCount });
       // Brand-new unique index has no prior runs/memtables: duplicates exist iff entryCount > keyCount.
       return index.unique && delta.entryCount > delta.keyCount
@@ -3603,14 +3621,21 @@ export class TableWriterImpl implements TableWriter {
       } finally {
         // Record completed entries even if a later allocation throws.
         const added = delta.entryCount - first;
-        if (added > 0)
+        if (added > 0) {
+          const uniformOwn =
+            typeof rowIds === "number" &&
+            rowIds >= memtable.firstRowId &&
+            rowIds + count <= memtable.firstRowId + memtable.rowCount;
+          if (!uniformOwn) tx.nonUniformDeltaUndos++;
           tx.undo.push({
             kind: "delta",
             statement: this.statement.ordinal,
             delta,
             entry: first,
             count: added,
+            uniformOwn,
           });
+        }
       }
       const added = delta.entryCount - first;
       if (added === 0) continue;
@@ -3679,6 +3704,8 @@ export class TableWriterImpl implements TableWriter {
     reader.skipRunsOutside(lowKey, highKey);
     const run = (first: number): Promise<void> | undefined => {
       for (let entry = first; entry < to; entry++) {
+        if (entry > first && ((entry - first) & 255) === 0 && taskClock.due())
+          return yieldTask().then(() => this.statement.guard(() => run(entry)));
         const slot = delta.keyOf(entry);
         if (alone && delta.head(slot) === entry && delta.nextEntry(entry) < 0) continue;
         const found = reader.countRange(
@@ -3855,7 +3882,9 @@ export class TableWriterImpl implements TableWriter {
                 false,
               );
         return this.statement.after(this.#inSteps(rowIds.length, this.def.columns, update), () =>
-          this.statement.after(this.statement.fireTriggers(), () => rowIds.length),
+          this.statement.after(this.statement.fireTriggers(), () =>
+            taskClock.due() ? yieldTask().then(() => rowIds.length) : rowIds.length,
+          ),
         );
       });
     });
@@ -4192,7 +4221,10 @@ export class TableWriterImpl implements TableWriter {
           this.#delete(to - from === rowIds.length ? rowIds : rowIds.slice(from, to));
         return this.statement.after(
           this.#inSteps(rowIds.length, this.#deleteColumnDefs(), remove),
-          () => this.statement.after(this.statement.fireTriggers(), () => rowIds.length),
+          () =>
+            this.statement.after(this.statement.fireTriggers(), () =>
+              taskClock.due() ? yieldTask().then(() => rowIds.length) : rowIds.length,
+            ),
         );
       });
     });
@@ -4227,6 +4259,8 @@ export class TableWriterImpl implements TableWriter {
         const done = step(from, to);
         from = to;
         if (done instanceof Promise) return done.then(() => this.statement.guard(next));
+        if (from < count && taskClock.due())
+          return yieldTask().then(() => this.statement.guard(next));
       }
     };
     return next();
@@ -4583,6 +4617,7 @@ export class TableWriterImpl implements TableWriter {
             delta,
             entry: first,
             count: delta.entryCount - first,
+            uniformOwn: true,
           });
       }
     }
@@ -4695,7 +4730,9 @@ export class TableWriterImpl implements TableWriter {
             ),
         );
         return this.statement.after(encoded, () =>
-          this.#decideConflicts(batch, indexes, rows, keyed, out),
+          settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
+            taskClock.due() ? yieldTask() : undefined,
+          ),
         );
       });
     });
@@ -4768,6 +4805,8 @@ export class TableWriterImpl implements TableWriter {
           }
         }
         from = 0;
+        if ((k & 63) === 63 && k + 1 < rows.length && taskClock.due())
+          return yieldTask().then(() => this.statement.guard(() => decide(k + 1, 0, false)));
       }
       return undefined;
     };
