@@ -282,13 +282,12 @@ for the semver and stored-format compatibility policy.
     and again, and no longer read one side of the join once for every row of the other.
   - Joins of tables with many `NUMERIC` columns complete under the same conditions.
   - `UPDATE ... FROM` with several matches takes the first source row in that case too.
-  - Spilled `ORDER BY` queries write batched runs and merge them in balanced passes even near the
-    memory limit or over wide `NUMERIC` columns, instead of writing thousands of tiny runs or
-    failing early, and write fewer bytes per row.
+  - `ORDER BY` queries over large `NUMERIC` columns, wide tables, or tight memory limits stay fast
+    and finish instead of stalling or failing early, and write less temporary data per row.
   - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, stay within the memory limit over
     repeated text, `NUMERIC`, `JSON`, or array values, and run faster when memory is tight.
-  - Window queries with many small partitions run several times faster, and sorting many text
-    partitions yields between short slices so other work is not blocked.
+  - Window queries where most partitions have a single row run several times faster, and sorting
+    many text partitions pauses often enough that other queries keep moving.
   - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so
     more of these reads run at once and they no longer queue behind a waiting writer.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
