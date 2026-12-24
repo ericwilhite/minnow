@@ -5558,11 +5558,12 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
       }
       expect(directLikeCode).toBe("22025");
 
-      // Nested subqueries (DELETE/UPDATE/IN/NOT IN/EXISTS/derived), mixed correlation key types
-      // (float8 vs int8), non-trivial ON/WHERE predicates, outer LIMIT/GROUP BY/multi-join,
-      // volatile/arithmetic/complex inner blocks, and global aggregates with LIMIT/OFFSET must
-      // refuse cleanly with 0A000 and leave w, mix_u, and seq completely intact.
-      const unsupportedLateral: ReadonlyArray<
+      // Keys of two types compare as float8, a derived column list renames what LIMIT keeps, and
+      // `expression` is the column of that name beside an unnamed one.
+      await pg.exec(
+        "CREATE TABLE mix_t (id INTEGER PRIMARY KEY, k DOUBLE PRECISION); CREATE TABLE mix_u (id INTEGER PRIMARY KEY, k BIGINT); INSERT INTO mix_t VALUES (1, 9007199254740992); INSERT INTO mix_u VALUES (1, 9007199254740992), (2, 9007199254740993)",
+      );
+      const answeredLateral: ReadonlyArray<
         readonly [string, ReadonlyArray<number | string | boolean | null>]
       > = [
         [
@@ -5574,12 +5575,55 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [],
         ],
         [
-          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT $1) s) RETURNING id",
+          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT 1) s) RETURNING id",
+          [],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
           [1],
         ],
         [
-          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT 1) s) RETURNING id",
+          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id LIMIT 1) s",
           [],
+        ],
+        [
+          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT 1) s",
+          [],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
+          [1],
+        ],
+        [
+          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY 1 LIMIT 1) s(v, id) WHERE a.id = 1",
+          [],
+        ],
+      ];
+      for (const [sql, params] of answeredLateral) {
+        await db.execute("BEGIN");
+        await pg.exec("BEGIN");
+        const mine = await db.execute(sql, [...params]);
+        const theirs = await pg.query(sql, [...params], { rowMode: "array" });
+        expect(
+          Array.from({ length: mine.rowCount }, (_, row) =>
+            mine.columns.map((_column, col) => resultCell(mine, row, col)),
+          ),
+          sql,
+        ).toEqual(theirs.rows);
+        await db.execute("ROLLBACK");
+        await pg.exec("ROLLBACK");
+      }
+
+      // Nested subqueries (DELETE/UPDATE/IN/NOT IN/EXISTS/derived), mixed correlation key types
+      // (float8 vs int8), non-trivial ON/WHERE predicates, outer LIMIT/GROUP BY/multi-join,
+      // volatile/arithmetic/complex inner blocks, and global aggregates with LIMIT/OFFSET must
+      // refuse cleanly with 0A000 and leave w, mix_u, and seq completely intact.
+      const unsupportedLateral: ReadonlyArray<
+        readonly [string, ReadonlyArray<number | string | boolean | null>]
+      > = [
+        [
+          "DELETE FROM mix_u WHERE id IN (SELECT s.id FROM mix_t CROSS JOIN LATERAL (SELECT id FROM mix_u WHERE mix_u.k = mix_t.k ORDER BY id LIMIT $1) s) RETURNING id",
+          [1],
         ],
         [
           "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_seq b WHERE b.id = a.id LIMIT $1) s",
@@ -5592,10 +5636,6 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
         [
           "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT b.x FROM v_div b WHERE b.id = a.id LIMIT $1) s",
           [0],
-        ],
-        [
-          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.* FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
-          [1],
         ],
         [
           "SELECT a.id, s.id FROM t a CROSS JOIN LATERAL (SELECT b.id FROM t b WHERE b.id = a.id LIMIT $1) s ORDER BY id",
@@ -5626,24 +5666,8 @@ describe("UPDATE and DELETE with correlated subqueries (PGlite differential)", (
           [1],
         ],
         [
-          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id LIMIT 1) s",
-          [],
-        ],
-        [
-          "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT 42, b.v AS expression FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT 1) s",
-          [],
-        ],
-        [
           "SELECT s.expression FROM t a CROSS JOIN LATERAL (SELECT b.v AS expression, 42 FROM t b WHERE b.id = a.id LIMIT $1) s",
           [1],
-        ],
-        [
-          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY b.id LIMIT $1) s(v, id) WHERE a.id = 1",
-          [1],
-        ],
-        [
-          "SELECT s.v FROM t a CROSS JOIN LATERAL (SELECT b.id, b.v FROM t b WHERE b.id = a.id ORDER BY 1 LIMIT 1) s(v, id) WHERE a.id = 1",
-          [],
         ],
         [
           "SELECT s.x FROM t a CROSS JOIN LATERAL (SELECT $2 AS x FROM t b WHERE b.id = a.id AND b.id <> $2 LIMIT $1) s",
