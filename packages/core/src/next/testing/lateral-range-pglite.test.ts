@@ -682,16 +682,20 @@ it.each(seedsFor("next-lateral-chain", [0x7d01, 0x7d02]))(
   async (seed) => {
     const reach = createReach<string>("lateral prefix guards", LATERAL_PREFIX_GUARD_REACH);
     core = await new StorageCore().open();
-    for (const tbl of ["d", "tj", "q", "t"]) await both(`DROP TABLE IF EXISTS ${tbl}`);
+    for (const tbl of ["d", "ta", "tj", "q", "t"]) await both(`DROP TABLE IF EXISTS ${tbl}`);
     await both("CREATE TABLE t (id INT PRIMARY KEY, at INT)");
     await both("CREATE TABLE q (id INT PRIMARY KEY, at INT)");
     await both("CREATE TABLE d (id INT PRIMARY KEY, z INT)");
     await both("CREATE TABLE tj (id INT PRIMARY KEY, at INT, v JSONB)");
+    await both("CREATE TABLE ta (id INT PRIMARY KEY, at INT, v INT[])");
     await both("INSERT INTO t VALUES (1, 10), (2, 0), (3, 20)");
     await both("INSERT INTO q VALUES (1, 8), (2, 5), (3, 15), (4, 0)");
     await both("INSERT INTO d VALUES (1, 0), (2, 0), (3, 0)");
     await both(
       `INSERT INTO tj VALUES (1, 10, '{"a":1,"pad":"${"x".repeat(64)}"}'), (2, 0, NULL), (3, 20, '{"a":1.0,"pad":"${"y".repeat(64)}"}')`,
+    );
+    await both(
+      "INSERT INTO ta VALUES (1, 10, ARRAY[1, NULL, 3]), (2, 0, NULL), (3, 20, ARRAY[1, NULL, 3])",
     );
 
     const stepSql = (kind: "limit" | "agg", i: number, prev: string) =>
@@ -811,17 +815,36 @@ it.each(seedsFor("next-lateral-chain", [0x7d01, 0x7d02]))(
           );
         } else if (area === "jsonb_prefix") {
           reach.reach("JSONB column through shared prefix");
-          const jsonSql =
-            "SELECT o.id, m.w::text AS w FROM tj o " +
-            "LEFT JOIN LATERAL (SELECT z.v, z.at FROM tj z WHERE z.at < o.at ORDER BY z.at DESC LIMIT 1) x1 ON true " +
-            "LEFT JOIN LATERAL (SELECT x1.v AS w FROM tj z WHERE z.at < o.at ORDER BY z.at LIMIT 1) m ON true";
-          const expected = await inPostgres(jsonSql);
-          // Must fit comfortably inside a 64 MiB cap (previously exploded past 256 MiB with 53200).
-          const governor = new Governor(64 * 1024 * 1024);
-          const result = await core.execute(jsonSql, [], undefined, governor);
-          if (!("batches" in result)) throw new Error("Expected rows");
-          expect(texts(oracleRows(result)), jsonSql).toEqual(expected);
-          expect(governor.usedBytes).toBe(0);
+          for (const [sql, capMiB] of [
+            [
+              "SELECT o.id, m.w::text AS w FROM tj o " +
+                "LEFT JOIN LATERAL (SELECT z.v, z.at FROM tj z WHERE z.at < o.at ORDER BY z.at DESC LIMIT 1) x1 ON true " +
+                "LEFT JOIN LATERAL (SELECT x1.v AS w FROM tj z WHERE z.at < o.at ORDER BY z.at LIMIT 1) m ON true",
+              64,
+            ],
+            [
+              "SELECT o.id, o.v::text AS ov, x1.v::text AS x1v, x2.v::text AS x2v, a.w::text AS aw, a.c FROM tj o " +
+                "LEFT JOIN LATERAL (SELECT z.v, z.at, z.id FROM tj z WHERE z.at > o.at ORDER BY z.at, z.id DESC LIMIT 1) x1 ON true " +
+                "LEFT JOIN LATERAL (SELECT z.v FROM tj z WHERE z.at < x1.at ORDER BY z.at DESC, z.id LIMIT 1) x2 ON true " +
+                "LEFT JOIN LATERAL (SELECT x1.v AS w, count(*) AS c FROM q WHERE q.at < o.at) a ON true",
+              128,
+            ],
+            [
+              "SELECT o.id, o.v::text AS ov, x1.v::text AS x1v, x2.v::text AS x2v, a.w::text AS aw, a.c FROM ta o " +
+                "LEFT JOIN LATERAL (SELECT z.v, z.at, z.id FROM ta z WHERE z.at > o.at ORDER BY z.at, z.id DESC LIMIT 1) x1 ON true " +
+                "LEFT JOIN LATERAL (SELECT z.v FROM ta z WHERE z.at < x1.at ORDER BY z.at DESC, z.id LIMIT 1) x2 ON true " +
+                "LEFT JOIN LATERAL (SELECT x1.v AS w, count(*) AS c FROM q WHERE q.at < o.at) a ON true",
+              64,
+            ],
+          ] as const) {
+            const expected = await inPostgres(sql);
+            // Must fit well inside the cap (previously exploded to 329-783 MiB on JSONB and 513 MiB on INT[]).
+            const governor = new Governor(capMiB * 1024 * 1024);
+            const result = await core.execute(sql, [], undefined, governor);
+            if (!("batches" in result)) throw new Error("Expected rows");
+            expect(texts(oracleRows(result)), sql).toEqual(expected);
+            expect(governor.usedBytes).toBe(0);
+          }
         } else {
           reach.reach("single LATERAL keeps unshared plan");
           const singleSql = `SELECT o.id AS oid, x1.id AS xid FROM t o JOIN q u ON u.id = o.id LEFT JOIN ${k1} ON true`;

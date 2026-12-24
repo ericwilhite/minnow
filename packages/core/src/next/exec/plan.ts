@@ -43,6 +43,7 @@ import {
   expressionInputBytes,
   projectedInputBytes,
   sourceValueBytes,
+  type InputSizes,
 } from "./input-size-plan.js";
 import {
   chooseExpansion,
@@ -1611,6 +1612,45 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   });
   const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
   const ctePlanMap = new Map((plan.ctePlans ?? []).map((entry) => [entry.slot, entry.plan]));
+  type CteTableRel = Extract<Rel, { op: "scan" | "keyLookup" | "indexRange" | "fetch" }>;
+  const cteTableSources = new Map<number, CteTableRel>();
+  if (ctePlanMap.size > 0) {
+    const collectCteSources = (rel: Rel): void => {
+      if (
+        rel.op === "scan" ||
+        rel.op === "keyLookup" ||
+        rel.op === "indexRange" ||
+        rel.op === "fetch"
+      ) {
+        cteTableSources.set(rel.id, rel);
+      }
+      if ("input" in rel) collectCteSources(rel.input);
+      if ("left" in rel && "right" in rel) {
+        collectCteSources(rel.left);
+        collectCteSources(rel.right);
+      }
+      if ("inputs" in rel) for (const child of rel.inputs) collectCteSources(child);
+      if (rel.op === "recursive") {
+        collectCteSources(rel.base);
+        collectCteSources(rel.step);
+      }
+    };
+    for (const cteRel of ctePlanMap.values()) collectCteSources(cteRel);
+  }
+  const withCteSizes = (base: Omit<InputSizes, "cte">): InputSizes => {
+    if (ctePlanMap.size === 0) return base;
+    const wrap = (visited: ReadonlySet<number>): InputSizes => ({
+      ...base,
+      cte(slot, column, coefficient) {
+        const entry = ctePlanMap.get(slot);
+        if (entry === undefined || visited.has(slot)) return null;
+        const next = new Set(visited);
+        next.add(slot);
+        return columnInputBytes(entry, column, wrap(next), coefficient);
+      },
+    });
+    return wrap(new Set());
+  };
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -5638,16 +5678,20 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (keyColumns.length === 0) continue;
       semanticAggregates.set(id, { rel: planner.rel, input: planner.input, keyColumns });
       for (const key of keyColumns) {
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const planner of jsonGroups) {
@@ -5661,30 +5705,38 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           )
         )
           continue;
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const sort of structuralSorts.values())
       for (const key of sort.keys)
-        expressionInputBytes(key, sort.input, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        expressionInputBytes(
+          key,
+          sort.input,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
     for (const planner of jsonGroups) runtime.helperOnlyProgress(planner.rel.id);
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
@@ -5840,7 +5892,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // An unresolved width is a source's value, a literal's, or an expression's output.
       let fallback = Math.max(largest, jsonConstants, expansionDeliveredBytes(runtime));
       for (const bound of bounds.values()) fallback = Math.max(fallback, bound.progress / 4);
-      const sizes = {
+      const sizes = withCteSizes({
         parameter: (slot: number) => slots[slot] ?? largest,
         source: (source: number, column: number) =>
           jsonGroupColumnBytes.get(sourceOf(source))?.get(column) ??
@@ -5851,7 +5903,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ? cut.phase.prefix.columnBytes(column)
             : undefined;
         },
-      };
+      });
       if (needsSemanticAggSort) {
         // Restored/external DISTINCT & GROUP BY internal sorts decode JSONB/ARRAY keys in compare
         // mode; fund their two-page operand workspace on loanSlot 1.
@@ -5982,10 +6034,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const variable = planner.input.reduce((n, type, column) => {
           if (["text", "bytes", "json", "array", "enum", "decimal"].includes(type.kind)) {
             const width = json
-              ? columnInputBytes(planner.rel.input, column, {
-                  parameter: () => 0,
-                  source: () => 0,
-                })
+              ? columnInputBytes(
+                  planner.rel.input,
+                  column,
+                  withCteSizes({
+                    parameter: () => 0,
+                    source: () => 0,
+                  }),
+                )
               : null;
             return n + (json ? (width ?? jsonLiteralBytes) : literalBytes);
           }
@@ -7068,6 +7124,42 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             io = Math.max(io, bound.io);
             progress = Math.max(progress, bound.progress);
+          }
+          if (cteTableSources.size > 0) {
+            for (const [sourceId, cols] of jsonGroupSources) {
+              if (jsonGroupColumnBytes.has(sourceId)) continue;
+              const rel = cteTableSources.get(sourceId);
+              if (rel === undefined) continue;
+              for (const column of cols) {
+                const name = rel.columns[column];
+                const output = rel.op === "fetch" ? rel.input.output.length + column : column;
+                const type = rel.output[output]?.type;
+                if (name === undefined || type === undefined) continue;
+                const row = yield* readValue(
+                  sizeBound(
+                    runtime.sourceView(),
+                    {
+                      id: rel.id,
+                      tableId: rel.tableId,
+                      columns: [name],
+                      singleValueBound: true,
+                      types: [type],
+                      batchRows: 1,
+                      stagingBytes: 0,
+                      windowBytes: 0,
+                      rows: null,
+                    },
+                    runtime.governor,
+                    runtime.signal,
+                    1,
+                    1,
+                  ),
+                );
+                const columns = jsonGroupColumnBytes.get(sourceId) ?? new Map<number, number>();
+                columns.set(column, row.valueBytes ?? row.progress / 4);
+                jsonGroupColumnBytes.set(sourceId, columns);
+              }
+            }
           }
           if (resultCopies > 1 && resultLayout?.sourceBacked && !hasInputSizedJson) {
             let resultProgress = 0;
