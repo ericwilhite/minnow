@@ -1,18 +1,21 @@
 /**
- * Sort run batching, smallest-first balanced merges, window 1-row partition batching, and
- * aggregate ValueStore bulk growth under deterministic work-count and PGlite parity checks.
+ * Sort run batching, smallest-first balanced merges, exact wide-NUMERIC merge reserves, window
+ * 1-row partition batching, charged text-partition reconstruction, sliced text partition ordering,
+ * and aggregate GroupValues compaction under deterministic work-count and PGlite parity checks.
  *
  * Law:
- * - PostgreSQL ORDER BY / WINDOW semantics (exact row values and order, compared with PGlite).
+ * - PostgreSQL ORDER BY / WINDOW semantics (exact row values and order, compared with PGlite and
+ *   against `sortPath: "sort"`).
  * - External sort never degrades to 1 run per row for any column type (including unconstrained
  *   NUMERIC) or memory cap from operator minimum to minimum + 8 MiB; more memory never causes
  *   an order-of-magnitude work cliff.
- * - Multi-pass merging merges smallest runs first with the widest fan-in pool memory allows,
- *   keeping total spilled bytes O(N log_k(runs)) and collapsing narrow runs before wide 2-way
- *   merges.
+ * - Multi-pass merging merges smallest runs first with the widest exact fan-in pool memory allows,
+ *   keeping total spilled bytes O(N log_k(runs)), collapsing narrow runs before wide 2-way merges,
+ *   and reserving exact staging/output/decoded-wide-decimal headroom (or pinning one 2-way step)
+ *   so no sort that can finish is refused with a second progress loan.
  * - Every refusal is SQLSTATE 53200; close and abort return governor and spill balances to 0.
- * - Multi-key and equal-prefix sorts yield within bounded slices instead of running all radix
- *   leaves uninterrupted.
+ * - Multi-key/equal-prefix radix sorts, merge cursor opens, and 100k text-partition window sorts
+ *   yield within bounded slices.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -20,7 +23,7 @@ import { createReach, SORT_RUNS_SWEEP_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
-import { MemorySpillService } from "../spill/memory-spill.js";
+import { MemorySpillFile, MemorySpillService } from "../spill/memory-spill.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import {
   ANYNUM,
@@ -31,19 +34,23 @@ import {
   ArraySource,
   CollectSink,
   batchesOf,
+  vectorOf,
   type Row,
 } from "../exec/join-fixtures.js";
 import { GroupValues } from "../exec/agg/values.js";
-import { drive } from "../exec/pipeline.js";
+import { drive, TaskClock } from "../exec/pipeline.js";
 import { SortOperator, sortMinimumBytes } from "../exec/sort.js";
 import { Pool } from "../exec/spill-pool.js";
 import { WindowOperator, windowMinimumBytes, type WindowSpec } from "../exec/window.js";
+import { GroupedRows } from "../exec/window-sort.js";
 import type { PhysicalType } from "../types.js";
+import type { Batch, Vector } from "../vector/vector.js";
 import {
   PREFIX_WORDS,
   RadixScratch,
   TUPLE_WORDS,
   msdSort,
+  msdSort4,
   type SortColumn,
 } from "../exec/sort-keys.js";
 import { Slice } from "../exec/slices.js";
@@ -72,7 +79,35 @@ function sortGovernorCap(minimum: number, slack: number): number {
   return Math.max(minimum + slack + (1 << 20), Math.ceil(((minimum + slack) * 8) / 7));
 }
 
-describe("sort run batching and balanced merges across cap sweeps", () => {
+/** Verifies exact row multiset (by unique id at column 0) and non-decreasing key order. */
+function expectExactSortedOrder(
+  rows: readonly Row[],
+  expectedCount: number,
+  keyAt: (row: Row) => string | bigint | number,
+): void {
+  expect(rows).toHaveLength(expectedCount);
+  const seen = new Uint8Array(expectedCount);
+  let prevKey: string | bigint | number | null = null;
+  let prevId = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row === undefined) throw new Error(`Missing row ${String(i)}`);
+    const id = Number(row[0]);
+    expect(id).toBeGreaterThanOrEqual(0);
+    expect(id).toBeLessThan(expectedCount);
+    expect(seen[id], `duplicate id ${String(id)}`).toBe(0);
+    seen[id] = 1;
+    const key = keyAt(row);
+    if (prevKey !== null) {
+      const cmp = key < prevKey ? -1 : key > prevKey ? 1 : id - prevId;
+      expect(cmp, `out of order at index ${String(i)}`).toBeGreaterThanOrEqual(0);
+    }
+    prevKey = key;
+    prevId = id;
+  }
+}
+
+describe("sort run batching, exact reserves, and balanced merges across cap sweeps", () => {
   it.each(seedsFor("sort-runs-cap-sweep", [1041, 2083]))(
     "window fallback and standalone sorts sweep minimum..minimum+8MiB without a run cliff (seed %i)",
     async (seed) => {
@@ -109,7 +144,6 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
       const rows: Row[] = [];
       for (let i = 0; i < small + tail; i++) {
         const key = i < small ? i : 1_000_000;
-        // Unique order key per row so window output is completely deterministic across caps.
         const ord = ((i * 7919 + seed) % (small + tail)) * 2 + (i < small ? 0 : 1);
         const amt = i % 3;
         const num = BigInt((i * 37) % 100_000);
@@ -123,7 +157,6 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
       }
 
       const minimum = windowMinimumBytes(types, 2);
-      // Sweep from 0 KiB to 8 MiB above minimum in small steps across the fallback band.
       const slacksK = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 8192];
       let baselineRows: Row[] | null = null;
       const workByCap: Array<{ slackK: number; runs: number; spilled: number; passes: number }> =
@@ -149,7 +182,6 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           const spilled = sort.spilledBytes;
           const passes = sort.mergePasses;
           workByCap.push({ slackK, runs, spilled, passes });
-          // Never degrade to 1-row runs or multi-pass quadratic rewrites at any cap.
           expect(runs, `slack ${String(slackK)}K runs`).toBeLessThanOrEqual(48);
           expect(passes, `slack ${String(slackK)}K passes`).toBeLessThanOrEqual(4);
           expect(spilled, `slack ${String(slackK)}K spilledBytes`).toBeLessThan(8 << 20);
@@ -173,7 +205,6 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         expect(spill.bytesInUse).toBe(0);
       }
 
-      // Monotonicity guard: more memory never causes a >4x spill-byte explosion over the tightest cap.
       const tightSpill = Math.max(1 << 20, workByCap[0]?.spilled ?? 0);
       for (const entry of workByCap) {
         expect(
@@ -182,71 +213,32 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         ).toBeLessThanOrEqual(tightSpill * 3);
       }
 
-      // Compare a 600-row slice against PGlite to verify exact PostgreSQL window semantics.
-      // `batchesOf` assigns scale `(rowInBatch % 3)` to unconstrained `ANYNUM` values.
-      const batchRows = 128;
+      // Compare exact SQL results (including decimal sum strings to the last digit!) with PGlite.
       const sample = rows.slice(0, 300).concat(rows.slice(small, small + 300));
-      const formatScaled = (coeff: bigint, scale: number): string => {
-        const neg = coeff < 0n ? "-" : "";
-        const digits = (coeff < 0n ? -coeff : coeff).toString().padStart(scale + 1, "0");
-        return scale === 0
-          ? `${neg}${digits}`
-          : `${neg}${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
-      };
+      const ddl =
+        "CREATE TABLE w_sweep (id INT PRIMARY KEY, p INT, o INT, a INT, v NUMERIC, t0 TEXT, t1 TEXT, t2 TEXT, t3 TEXT, t4 TEXT, t5 TEXT)";
+      const tuples = sample.map((r, idx) => {
+        const scale = idx % 3;
+        const coeff = r[3] as bigint;
+        const digits = coeff.toString().padStart(scale + 1, "0");
+        const numLit = scale === 0 ? digits : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+        return `(${String(idx + 1)},${String(r[0])},${String(r[1])},${String(r[2])},${numLit},'${String(r[4])}','${String(r[5])}','${String(r[6])}','${String(r[7])}','${String(r[8])}','${String(r[9])}')`;
+      });
       await pg.exec(
-        "DROP TABLE IF EXISTS w_sweep; CREATE TABLE w_sweep (p INT, o INT, a INT, v NUMERIC, t0 TEXT, t1 TEXT, t2 TEXT, t3 TEXT, t4 TEXT, t5 TEXT)",
+        `DROP TABLE IF EXISTS w_sweep; ${ddl}; INSERT INTO w_sweep VALUES ${tuples.join(",")}`,
       );
-      for (let idx = 0; idx < sample.length; idx++) {
-        const r = sample[idx];
-        if (r === undefined) continue;
-        const scale = (idx % batchRows) % 3;
-        await pg.query("INSERT INTO w_sweep VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", [
-          r[0],
-          r[1],
-          r[2],
-          formatScaled(r[3] as bigint, scale),
-          r[4],
-          r[5],
-          r[6],
-          r[7],
-          r[8],
-          r[9],
-        ]);
-      }
-      const pgOut = (
-        await pg.query<{ p: number; o: number; l: number | null; s: string }>(
-          "SELECT p, o, lag(o, a) OVER (PARTITION BY p ORDER BY o) AS l, sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)::text AS s FROM w_sweep ORDER BY p, o",
-        )
-      ).rows;
-      const g2 = new Governor(sortGovernorCap(minimum, 1024 * 1024));
-      const gr2 = await g2.admit({ label: "w-pg", minimumBytes: minimum, spillable: true });
-      const sp2 = new MemorySpillService();
-      const sk2 = new CollectSink();
-      const op2 = new WindowOperator(spec, { grant: gr2, spill: sp2, queryId: 99 }, sk2);
-      await drive(new ArraySource(batchesOf(types, sample, { batchRows })), op2);
-      await op2.closed;
-      gr2.close();
-      expect(g2.usedBytes).toBe(0);
-      expect(sp2.bytesInUse).toBe(0);
-      // Compare numerically (CollectSink returns unscaled/raw decimal coefficient strings).
-      const minnowOut = sk2.rows
-        .map((r) => ({
-          p: Number(r[0]),
-          o: Number(r[1]),
-          l: r[10] === null ? null : Number(r[10]),
-          s: Number(r[11]),
-        }))
-        .sort((a, b) => a.p - b.p || a.o - b.o);
-      expect(minnowOut.map((r) => ({ p: r.p, o: r.o, l: r.l }))).toEqual(
-        pgOut.map((r) => ({ p: r.p, o: r.o, l: r.l })),
-      );
-      for (let i = 0; i < pgOut.length; i++) {
-        // Every window sum is computed over exact decimal coefficients; compare against PG's sum
-        // when scaled by 10^2 (the max scale in `batchesOf` is 2).
-        const pgVal = Number(pgOut[i]?.s ?? 0);
-        const pgScaled = Math.round(pgVal * 100);
-        const mnCoeff = minnowOut[i]?.s;
-        expect([pgScaled, Math.round(pgVal * 10), Math.round(pgVal)]).toContain(mnCoeff);
+      const be = new MemoryBackend();
+      const db = await MinnowDatabase.open({ backend: be, memoryLimitBytes: 24 << 20 });
+      try {
+        await db.execute(ddl);
+        await db.execute(`INSERT INTO w_sweep VALUES ${tuples.join(",")}`);
+        const sql =
+          "SELECT p, o, lag(o, a) OVER (PARTITION BY p ORDER BY o) AS l, sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)::text AS s FROM w_sweep ORDER BY p, o";
+        const pgOut = (await pg.query(sql)).rows;
+        const mnOut = (await db.query(sql)).rows();
+        expect(mnOut).toEqual(pgOut);
+      } finally {
+        await db.close();
       }
       reach.reach("pglite exact order and window results");
     },
@@ -254,12 +246,13 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
   );
 
   it.each(seedsFor("sort-runs-types-and-merge", [3011, 4099]))(
-    "unconstrained NUMERIC, partial-grant chunk shrinking, multi-pass balanced merge, and wide/narrow mix (seed %i)",
+    "unconstrained NUMERIC, chunk shrink/restore, balanced merge, wide/narrow mix, and pool grow (seed %i)",
     async (seed) => {
       reach.beginHistory();
       const rng = mulberry32(seed);
 
-      // 1. Standalone unconstrained NUMERIC sort with 0 free grant room (pinned) batches rows.
+      // 1. Standalone unconstrained NUMERIC sort with 0 free grant room and 48 KiB partial grant,
+      //    plus chunk-size restore once grant room recovers.
       {
         const numTypes: readonly PhysicalType[] = [INT, ANYNUM, TEXT, TEXT, TEXT, TEXT];
         const rows: Row[] = Array.from({ length: 2_400 }, (_, i) => [
@@ -271,6 +264,12 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           "c".repeat(32),
         ]);
         const minimum = sortMinimumBytes(numTypes);
+        const scaledHundredths = (row: Row): bigint => {
+          const id = Number(row[0]);
+          const scale = (id % 512) % 3;
+          const mult = scale === 0 ? 100n : scale === 1 ? 10n : 1n;
+          return BigInt(String(row[1])) * mult;
+        };
         for (const leaveFree of [48 * 1024, 0]) {
           const governor = new Governor(32 << 20);
           const grant = await governor.admit({
@@ -295,27 +294,10 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           try {
             await drive(new ArraySource(batchesOf(numTypes, rows, { batchRows: 512 })), op);
             await op.closed;
-            expect(sink.rows).toHaveLength(rows.length);
-            // Batched runs: far fewer than 2,400 1-row runs!
+            expectExactSortedOrder(sink.rows, rows.length, scaledHundredths);
             expect(op.profile.runs).toBeGreaterThan(0);
             expect(op.profile.runs).toBeLessThan(80);
             expect(op.profile.mergePasses).toBeLessThanOrEqual(4);
-            // Verify sorted order by actual scaled NUMERIC value (`batchesOf` uses scale (id % 512) % 3).
-            const scaledHundredths = (row: Row): bigint => {
-              const id = Number(row[0]);
-              const scale = (id % 512) % 3;
-              const mult = scale === 0 ? 100n : scale === 1 ? 10n : 1n;
-              return BigInt(String(row[1])) * mult;
-            };
-            for (let i = 1; i < sink.rows.length; i++) {
-              const prev = sink.rows[i - 1];
-              const curr = sink.rows[i];
-              if (prev === undefined || curr === undefined) continue;
-              const a = scaledHundredths(prev);
-              const b = scaledHundredths(curr);
-              const cmp = a < b ? -1 : a > b ? 1 : (prev[0] as number) - (curr[0] as number);
-              expect(cmp).toBeLessThanOrEqual(0);
-            }
             if (leaveFree > 0) {
               expect(op.profile.loans).toBe(0);
               reach.reach("shrunk store chunk batches under partial grant");
@@ -333,9 +315,143 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           expect(governor.loanedBytes).toBe(0);
           expect(spill.bytesInUse).toBe(0);
         }
+
+        // Chunk-size restore: start with governor pinned and grant pinned to 12 KiB free (forces
+        // chunk shrink on the first 32 rows), then free the grant pin and push 24,000 more rows ->
+        // `chunkRows` restores to `#defaultChunkRows` so remaining rows pack densely into fewer runs.
+        {
+          const extraRows: Row[] = Array.from({ length: 24_000 }, (_, i) => [
+            i,
+            BigInt(Math.floor(rng() * 1_000_000)),
+            `r${String(i).padStart(5, "0")}`,
+            "a",
+            "b",
+            "c",
+          ]);
+          const governor = new Governor(32 << 20);
+          const grant = await governor.admit({
+            label: "chunk-restore",
+            minimumBytes: minimum,
+            spillable: true,
+          });
+          const filler = await governor.admit({
+            label: "filler",
+            minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+            spillable: false,
+          });
+          const spill = new MemorySpillService();
+          const sink = new CollectSink();
+          const op = new SortOperator(
+            { types: numTypes, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+            { grant, spill, queryId: 206 },
+            sink,
+          );
+          let actualPin = Math.max(0, grant.held - grant.allocated - 12 * 1024);
+          if (actualPin > 0) expect(grant.allocate(actualPin)).toBe(true);
+          try {
+            const pinned = batchesOf(numTypes, extraRows.slice(0, 32), { batchRows: 32 });
+            for (const b of pinned) if (op.push(b) === "blocked") await op.ready();
+            if (actualPin > 0) {
+              grant.free(actualPin);
+              actualPin = 0;
+            }
+            const rest = batchesOf(numTypes, extraRows.slice(32), { batchRows: 512 });
+            for (const b of rest) if (op.push(b) === "blocked") await op.ready();
+            await op.finish();
+            await op.closed;
+            expect(sink.rows).toHaveLength(extraRows.length);
+            expect(op.profile.loans).toBe(0);
+            // With chunk restore, the remaining 23,968 rows restore to full chunks (7 runs);
+            // staying stuck at 16-row chunks wastes per-chunk overhead (9 runs).
+            expect(op.profile.runs).toBeLessThanOrEqual(7);
+            reach.reach("chunk size restored after grant recovers");
+          } finally {
+            if (actualPin > 0) grant.free(actualPin);
+            op.abort(new Error("cleanup"));
+            await op.closed;
+            grant.close();
+            filler.close();
+          }
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
+
+        // Wide (>64 KiB) decimal payload value: `decimalRowBytes` detects it in `#makeRoom` and
+        // writes it directly without taking an unnecessary narrow progress loan.
+        {
+          const wideTypes: readonly PhysicalType[] = [INT, ANYNUM];
+          const big = 1n << 600_000n;
+          const n = 200;
+          const wideBatch: Batch = {
+            length: n,
+            selection: null,
+            columns: [
+              vectorOf(
+                INT,
+                Array.from({ length: n }, (_, i) => n - i),
+              ),
+              {
+                form: "flat",
+                type: ANYNUM,
+                length: n,
+                validity: null,
+                data: {
+                  layout: "decimal",
+                  scale: null,
+                  scales: new Uint16Array(n),
+                  coefficients: {
+                    repr: "wide",
+                    values: Array.from({ length: n }, (_, i) => (i === 5 ? big : BigInt(i))),
+                  },
+                  specials: null,
+                },
+              },
+            ],
+          };
+          const wideMin = sortMinimumBytes(wideTypes);
+          const governor = new Governor(32 << 20);
+          const grant = await governor.admit({
+            label: "wide-dec-row",
+            minimumBytes: wideMin,
+            spillable: true,
+          });
+          const filler = await governor.admit({
+            label: "filler",
+            minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+            spillable: false,
+          });
+          const spill = new MemorySpillService();
+          const sink = new CollectSink();
+          const op = new SortOperator(
+            { types: wideTypes, keys: [asc(0)], limit: null, offset: 0, withTies: false },
+            { grant, spill, queryId: 207 },
+            sink,
+          );
+          let actualPin = Math.max(0, grant.held - grant.allocated - 40 * 1024);
+          if (actualPin > 0) expect(grant.allocate(actualPin)).toBe(true);
+          try {
+            if (op.push(wideBatch) === "blocked") await op.ready();
+            if (actualPin > 0) {
+              grant.free(actualPin);
+              actualPin = 0;
+            }
+            await op.finish();
+            await op.closed;
+            expect(sink.rows).toHaveLength(n);
+            expect(op.profile.loans).toBe(0);
+          } finally {
+            if (actualPin > 0) grant.free(actualPin);
+            op.abort(new Error("cleanup"));
+            await op.closed;
+            grant.close();
+            filler.close();
+          }
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+        }
       }
 
-      // 2. Multi-pass smallest-first balanced merge: ~40 runs must rewrite O(N log_k R), not O(N * R).
+      // 2. Multi-pass smallest-first balanced merge with exact sorted-order verification.
       {
         const types: readonly PhysicalType[] = [INT, TEXT, BIG, DBL];
         const count = 24_000;
@@ -368,11 +484,9 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         try {
           await drive(new ArraySource(batchesOf(types, rows, { batchRows: 256 })), op);
           await op.closed;
-          expect(sink.rows).toHaveLength(count);
+          expectExactSortedOrder(sink.rows, count, (r) => String(r[1]));
           expect(op.profile.runs).toBeGreaterThan(16);
           expect(op.profile.mergePasses).toBeGreaterThan(1);
-          // Total data is ~11 MB; balanced k-way merge (k >= 10) rewrites at most ~2.5x data
-          // (vs >10x for unbalanced 2-way serial merging).
           expect(op.profile.spilledBytes).toBeLessThan(35 << 20);
           reach.reach("multi-pass smallest-first balanced merge");
         } finally {
@@ -385,13 +499,14 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         expect(spill.bytesInUse).toBe(0);
       }
 
-      // 3. Narrow runs mixed with a wide (>64 KiB) row collapse narrow runs before 2-way wide merge.
+      // 3. Narrow runs mixed with 2 wide (450 KiB) rows: collapses narrow runs before 2-way wide
+      //    merge AND keeps wide runs out of narrow batch merges; exact order verified.
       {
         const types: readonly PhysicalType[] = [INT, TEXT];
         const rows: Row[] = Array.from({ length: 3_600 }, (_, i) => [
           i,
-          i === 17
-            ? `0000017-${"W".repeat(80 * 1024)}`
+          i === 17 || i === 3_550
+            ? `${String(i).padStart(7, "0")}-${"W".repeat(450 * 1024)}`
             : `${String(Math.floor(rng() * 1_000_000)).padStart(7, "0")}-${"n".repeat(700)}`,
         ]);
         const minimum = sortMinimumBytes(types);
@@ -416,10 +531,12 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         try {
           await drive(new ArraySource(batchesOf(types, rows, { batchRows: 256 })), op);
           await op.closed;
-          expect(sink.rows).toHaveLength(rows.length);
+          expectExactSortedOrder(sink.rows, rows.length, (r) => String(r[1]));
           expect(op.profile.runs).toBeGreaterThan(4);
-          // Raw data ~2.7 MB; collapsing narrow runs before 2-way wide merge keeps total spill < 8 MB.
-          expect(op.profile.spilledBytes).toBeLessThan(8 << 20);
+          // Narrow runs collapse without rewriting the 450 KiB wide runs: total spill ~9.4 MiB
+          // (without wide-run tracking: ~11.2 MiB; without narrow collapse: >15 MiB).
+          expect(op.profile.spilledBytes).toBeLessThan(10.5 * (1 << 20));
+          expect(op.profile.mergePasses).toBeLessThanOrEqual(7);
           reach.reach("narrow runs collapsed before wide merge");
         } finally {
           op.abort(new Error("cleanup"));
@@ -431,7 +548,7 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
         expect(spill.bytesInUse).toBe(0);
       }
 
-      // 4. Item B: prepareMerge recovers partial free grant room smaller than growInput.
+      // 4. Item B: prepareMerge recovers partial free grant room smaller than growInput; exact order verified.
       {
         const types: readonly PhysicalType[] = [INT, TEXT];
         const rows: Row[] = Array.from({ length: 24_000 }, (_, i) => [
@@ -439,7 +556,6 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           `${String(Math.floor(rng() * 1_000_000)).padStart(7, "0")}-${"p".repeat(600)}`,
         ]);
         const minimum = sortMinimumBytes(types);
-        // Pin governor so only ~32 KiB (< 1 spill page) remains free when prepareMerge grows pool.
         const governor = new Governor(32 << 20);
         const grant = await governor.admit({
           label: "partial-grow",
@@ -475,9 +591,7 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           for (const batch of batchesOf(types, rows, { batchRows: 256 })) {
             if (op.push(batch) === "blocked") await op.ready();
           }
-          // Flush resident rows so `prepareMerge()` does not free store bytes before growing pool.
           await op.reclaim();
-          // Pin both governor and grant leaving only 32 KiB (< growInput) before `finish()`.
           const govFree = governor.capBytes - governor.reserveBytes - governor.usedBytes;
           if (govFree > 32 * 1024) {
             filler2 = await governor.admit({
@@ -490,7 +604,7 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
           if (pin > 0) expect(grant.allocate(pin)).toBe(true);
           await op.finish();
           await op.closed;
-          expect(sink.rows).toHaveLength(rows.length);
+          expectExactSortedOrder(sink.rows, rows.length, (r) => String(r[1]));
           expect(op.profile.runs).toBeGreaterThan(16);
           expect(subPageGrowSucceeded).toBe(true);
           reach.reach("pool grow recovers partial grant room");
@@ -509,29 +623,417 @@ describe("sort run batching and balanced merges across cap sweeps", () => {
     },
     120_000,
   );
-});
 
-describe("window 1-row partition batching, ValueStore bulk growth, slice bounds, and 53200/cancel", () => {
-  it.each(seedsFor("sort-runs-window-single-row", [5107, 6211]))(
-    "matches PGlite on 1-row and mixed window partitions across ranking, offset, and aggregate functions (seed %i)",
+  it.each(seedsFor("sort-runs-wide-numeric-reserves", [7109, 8219]))(
+    "wide multi-column NUMERIC and fixed NUMERIC sorts merge cleanly without second-loan refusals or extra passes (seed %i)",
     async (seed) => {
       reach.beginHistory();
       const rng = mulberry32(seed);
+      const int = (k: number) => Math.floor(rng() * k);
+
+      // 1. T1 regression: 45-digit and 100-digit unconstrained NUMERIC across 5 and 8 columns
+      //    with the rest of the governor held elsewhere (never throws second-progress-loan 53200).
+      for (const [digits, cols, n] of [
+        [45, 8, 12_000],
+        [100, 8, 16_000],
+        [45, 5, 12_000],
+      ] as const) {
+        const types: PhysicalType[] = [INT, ...Array.from({ length: cols }, () => ANYNUM)];
+        const wide = (): bigint => {
+          let x = BigInt(1 + int(9));
+          while (String(x).length < digits) x = x * 1_000_000_000n + BigInt(int(1e9));
+          return x;
+        };
+        const batches: Batch[] = [];
+        for (let at = 0; at < n; at += 512) {
+          const len = Math.min(512, n - at);
+          batches.push({
+            length: len,
+            selection: null,
+            columns: types.map((t, c): Vector =>
+              c === 0
+                ? vectorOf(
+                    INT,
+                    Array.from({ length: len }, (_, i) => at + i),
+                  )
+                : {
+                    form: "flat",
+                    type: t,
+                    length: len,
+                    validity: null,
+                    data: {
+                      layout: "decimal",
+                      scale: null,
+                      scales: new Uint16Array(len),
+                      coefficients: { repr: "wide", values: Array.from({ length: len }, wide) },
+                      specials: null,
+                    },
+                  },
+            ),
+          });
+        }
+        const governor = new Governor(64 << 20);
+        const spill = new MemorySpillService();
+        const grant = await governor.admit({
+          label: "wide-num-sort",
+          minimumBytes: sortMinimumBytes(types),
+          spillable: true,
+        });
+        const other = await governor.admit({
+          label: "other-queries",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        const sink = new CollectSink();
+        const op = new SortOperator(
+          { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 500 + digits + cols },
+          sink,
+        );
+        let pinBeforeFinish = 0;
+        let filler2: { close(): void } | null = null;
+        try {
+          for (const batch of batches) {
+            if (op.push(batch) === "blocked") await op.ready();
+          }
+          if (digits === 100) {
+            // Pin both governor and grant after reclaim so `prepareMerge` runs strictly inside
+            // the 1 MiB pool (forcing accurate wide-decimal cursor accounting to avoid a second loan).
+            await op.reclaim();
+            const govFree = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+            if (govFree > 0) {
+              filler2 = await governor.admit({
+                label: "wide-num-pin",
+                minimumBytes: govFree,
+                spillable: false,
+              });
+            }
+            pinBeforeFinish = Math.max(0, grant.held - grant.allocated);
+            if (pinBeforeFinish > 0) expect(grant.allocate(pinBeforeFinish)).toBe(true);
+          }
+          await op.finish();
+          await op.closed;
+          expectExactSortedOrder(sink.rows, n, (r) => BigInt(String(r[1])));
+          expect(op.profile.runs).toBeGreaterThan(2);
+          // Bounded merge passes (T4): 45-digit merges in <= 2 passes; pinned 100-digit in <= 4.
+          expect(op.profile.mergePasses).toBeLessThanOrEqual(4);
+          reach.reach("wide numeric multi-column merge without second loan");
+        } finally {
+          if (pinBeforeFinish > 0) grant.free(pinBeforeFinish);
+          filler2?.close();
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other.close();
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(governor.loanedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+
+      // 2. T4 regression: fixed-precision NUMERIC(12,2) across 5 columns with memory held elsewhere
+      //    uses exact 1x cursor sizing (not 2x), keeping mergePasses <= 2.
+      {
+        const NUM12: PhysicalType = { kind: "decimal", precision: 12, scale: 2 };
+        const types: PhysicalType[] = [INT, NUM12, NUM12, NUM12, NUM12, NUM12];
+        const n = 60_000;
+        const batches: Batch[] = [];
+        for (let at = 0; at < n; at += 512) {
+          const len = Math.min(512, n - at);
+          batches.push({
+            length: len,
+            selection: null,
+            columns: types.map((t, c): Vector =>
+              c === 0
+                ? vectorOf(
+                    INT,
+                    Array.from({ length: len }, (_, i) => at + i),
+                  )
+                : {
+                    form: "flat",
+                    type: t,
+                    length: len,
+                    validity: null,
+                    data: {
+                      layout: "decimal",
+                      scale: 2,
+                      scales: null,
+                      coefficients: {
+                        repr: "safe",
+                        values: Float64Array.from({ length: len }, () => int(1_000_000_000)),
+                      },
+                      specials: null,
+                    },
+                  },
+            ),
+          });
+        }
+        const governor = new Governor(64 << 20);
+        const spill = new MemorySpillService();
+        const grant = await governor.admit({
+          label: "fixed-num-sort",
+          minimumBytes: sortMinimumBytes(types),
+          spillable: true,
+        });
+        const other = await governor.admit({
+          label: "other-queries",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        const sink = new CollectSink();
+        const op = new SortOperator(
+          { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+          { grant, spill, queryId: 599 },
+          sink,
+        );
+        let pinBeforeFinish = 0;
+        let filler2: { close(): void } | null = null;
+        try {
+          for (const batch of batches) {
+            if (op.push(batch) === "blocked") await op.ready();
+          }
+          await op.reclaim();
+          const govFree = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          if (govFree > 0) {
+            filler2 = await governor.admit({
+              label: "fixed-num-pin",
+              minimumBytes: govFree,
+              spillable: false,
+            });
+          }
+          pinBeforeFinish = Math.max(0, grant.held - grant.allocated);
+          if (pinBeforeFinish > 0) expect(grant.allocate(pinBeforeFinish)).toBe(true);
+          await op.finish();
+          await op.closed;
+          expectExactSortedOrder(sink.rows, n, (r) => BigInt(String(r[1])));
+          expect(op.profile.runs).toBeGreaterThan(10);
+          // Exact 1x non-wide decimal cursor sizing merges all ~15 runs in 1 pass inside the 1 MiB
+          // pool (pessimistic 2x sizing splits them across 2+ passes).
+          expect(op.profile.mergePasses).toBe(1);
+        } finally {
+          if (pinBeforeFinish > 0) grant.free(pinBeforeFinish);
+          filler2?.close();
+          op.abort(new Error("cleanup"));
+          await op.closed;
+          grant.close();
+          other.close();
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+
+      // 3. T1 SQL: two concurrent 45-digit 8-column NUMERIC sorts at 24 MB + lag window at 22 MB.
+      {
+        const be = new MemoryBackend();
+        const setup = await MinnowDatabase.open({ backend: be, memoryLimitBytes: 128 << 20 });
+        await setup.execute("CREATE TABLE wn (id INT PRIMARY KEY, x NUMERIC, y NUMERIC)");
+        await setup.execute(
+          "INSERT INTO wn SELECT g, (repeat('9', 24) || lpad((g % 10000)::text, 4, '0'))::numeric, (repeat('8', 20) || lpad(((g*7919) % 10000)::text, 4, '0'))::numeric FROM generate_series(1, 6000) t(g)",
+        );
+        await setup.close();
+
+        const db24 = await MinnowDatabase.open({ backend: be, memoryLimitBytes: 24 << 20 });
+        try {
+          const q =
+            "SELECT count(*)::int AS c FROM (SELECT id, x*y n1, (x+1)*y n2, (x+2)*y n3, (x+3)*y n4, (x+4)*y n5, (x+5)*y n6, (x+6)*y n7, (x+7)*y n8 FROM wn ORDER BY n1, id) q";
+          const [r1, r2] = await Promise.all([db24.query(q), db24.query(q)]);
+          expect(r1.rows()).toEqual([{ c: 6000 }]);
+          expect(r2.rows()).toEqual([{ c: 6000 }]);
+        } finally {
+          await db24.close();
+        }
+
+        const db22 = await MinnowDatabase.open({ backend: be, memoryLimitBytes: 22 << 20 });
+        try {
+          const r = await db22.query(
+            "SELECT count(*)::int AS c FROM (SELECT id, lag(x*y, 1) OVER (PARTITION BY (id % 50) ORDER BY (x+1)*y, id) l FROM wn) q",
+          );
+          expect(r.rows()).toEqual([{ c: 6000 }]);
+        } finally {
+          await db22.close();
+        }
+      }
+    },
+    120_000,
+  );
+});
+
+describe("window 1-row batching, charged reconstruction, GroupValues compaction, slices, and 53200/cancel", () => {
+  it.each(seedsFor("sort-runs-window-single-row", [5107, 6211]))(
+    "matches PGlite and sortPath=sort on >2048 text-partitioned 1-row runs, following-only frames, lag/lead 0, and BIGINT avg (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const rng = mulberry32(seed);
+
+      // 1. Direct WindowOperator comparison (`sortPath: "grouped"` vs `sortPath: "sort"`):
+      //    - Text partition column with 2,600 consecutive 1-row partitions AFTER 5 multi-row
+      //      partitions (so `p > 2048` and `p !== batchStart`), proving `singleRowPartitions >= 2600`
+      //      and exercising charged `reconstructColumn`.
+      //    - `lag(v, 0)` and `lead(v, 0)` on 1-row partitions (must return `v`, never NULL).
+      //    - Following-only frame (`ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING`) must NOT take the
+      //      single-row fast path (`singleRowPartitions === 0`) and must return NULL / 0.
+      {
+        const types: readonly PhysicalType[] = [INT, TEXT, INT, INT, BIG];
+        const rows: Row[] = [];
+        let id = 0;
+        // 5 multi-row partitions with lexicographically smallest text keys so they come first.
+        for (let g = 0; g < 5; g++) {
+          for (let j = 0; j < 3; j++) {
+            rows.push([
+              id++,
+              `a_multi_${String(g)}`,
+              j,
+              g * 10 + j,
+              9_007_199_254_740_993n + BigInt(g * 10 + j),
+            ]);
+          }
+        }
+        // 2,600 unique text-partitioned 1-row partitions (> BATCH_ROWS = 2,048).
+        for (let i = 0; i < 2_600; i++) {
+          const bigVal =
+            i % 3 === 0
+              ? 9_007_199_254_740_995n + BigInt(i)
+              : i % 3 === 1
+                ? -9_007_199_254_740_997n - BigInt(i)
+                : BigInt((i % 500) - 250);
+          rows.push([
+            id++,
+            `z_one_${String(i).padStart(5, "0")}`,
+            Math.floor(rng() * 10_000),
+            i % 7 === 0 ? null : ((i * 13) % 500) - 250,
+            i % 11 === 0 ? null : bigVal,
+          ]);
+        }
+        const runPair = async (
+          functions: WindowSpec["functions"],
+          expectSingleRow: boolean,
+        ): Promise<{ groupedRows: Row[]; sortRows: Row[]; singleRowPartitions: number }> => {
+          const runOne = async (sortPath: "grouped" | "sort") => {
+            const spec: WindowSpec = {
+              types,
+              partitionBy: [1],
+              orderBy: [asc(2)],
+              functions,
+              sortPath,
+            };
+            const governor = new Governor(64 << 20);
+            const grant = await governor.admit({
+              label: `w-${sortPath}`,
+              minimumBytes: windowMinimumBytes(types, functions.length),
+              spillable: true,
+            });
+            const spill = new MemorySpillService();
+            const sink = new CollectSink();
+            const op = new WindowOperator(spec, { grant, spill, queryId: 601 }, sink);
+            try {
+              await drive(new ArraySource(batchesOf(types, rows, { batchRows: 512 })), op);
+              await op.closed;
+              return { rows: sink.rows, singleRowPartitions: op.profile.singleRowPartitions };
+            } finally {
+              op.abort(new Error("cleanup"));
+              await op.closed;
+              grant.close();
+              expect(governor.usedBytes).toBe(0);
+              expect(spill.bytesInUse).toBe(0);
+            }
+          };
+          const g = await runOne("grouped");
+          const s = await runOne("sort");
+          expect(g.rows).toEqual(s.rows);
+          if (expectSingleRow) expect(g.singleRowPartitions).toBeGreaterThanOrEqual(2_600);
+          else expect(g.singleRowPartitions).toBe(0);
+          return {
+            groupedRows: g.rows,
+            sortRows: s.rows,
+            singleRowPartitions: g.singleRowPartitions,
+          };
+        };
+
+        // Case A: fast path active — text partition key past 2,048 rows, lag(0), lead(0), BIGINT avg.
+        const resFast = await runPair(
+          [
+            { fn: "row_number", arg: null, frame: null, type: BIG },
+            { fn: "lag", arg: 3, amount: 0, frame: null, type: INT },
+            { fn: "lead", arg: 3, amount: 0, frame: null, type: INT },
+            { fn: "avg", arg: 4, frame: null, type: ANYNUM },
+          ],
+          true,
+        );
+        // Verify row past 2,048 has the exact right reconstructed text partition key AND lag(0)/lead(0).
+        const lateRow = resFast.groupedRows[15 + 2_300];
+        expect(lateRow?.[1]).toBe(`z_one_${String(2_300).padStart(5, "0")}`);
+        expect(lateRow?.[6]).toBe(lateRow?.[3]);
+        expect(lateRow?.[7]).toBe(lateRow?.[3]);
+        reach.reach("single-row window partition batch");
+        reach.reach("single-row window text run past batch boundary");
+
+        // Case B: following-only frame MUST NOT take the fast path (`singleRowPartitions === 0`).
+        const resFollow = await runPair(
+          [
+            {
+              fn: "sum",
+              arg: 3,
+              frame: {
+                unit: "rows",
+                start: { kind: "following", offset: 1 },
+                end: { kind: "following", offset: 2 },
+                exclude: "no-others",
+              },
+              type: BIG,
+            },
+            {
+              fn: "count",
+              arg: 3,
+              frame: {
+                unit: "rows",
+                start: { kind: "following", offset: 1 },
+                end: { kind: "unbounded-following", offset: null },
+                exclude: "no-others",
+              },
+              type: BIG,
+            },
+          ],
+          false,
+        );
+        // Every 1-row partition has an empty following-only frame: sum = null, count = 0.
+        const followRow = resFollow.groupedRows[15 + 100];
+        expect(followRow?.[5]).toBeNull();
+        expect(followRow?.[6]).toBe(0n);
+        reach.reach("single-row window following-only frame and zero offset");
+      }
+
+      // 2. Full SQL parity with PGlite over >2,048 text-partitioned 1-row partitions, mixed
+      //    partitions, following-only frames, lag/lead(0), signed -0.0, and wide BIGINT avg.
       const be = new MemoryBackend();
       const db = await MinnowDatabase.open({ backend: be, memoryLimitBytes: 64 << 20 });
       try {
         const ddl =
-          "CREATE TABLE wmix (id INT PRIMARY KEY, p INT, o INT, v INT, f DOUBLE PRECISION, t TEXT)";
+          "CREATE TABLE wmix (id INT PRIMARY KEY, p TEXT, o INT, v INT, b BIGINT, f DOUBLE PRECISION, t TEXT)";
         await pg.exec("DROP TABLE IF EXISTS wmix; " + ddl);
         await db.execute(ddl);
 
-        // Mix a large contiguous run of 1-row partitions with multi-row partitions and NULLs.
         const tuples: string[] = [];
         let id = 1;
-        for (let i = 0; i < 2_500; i++) {
-          const p = i;
+        for (let g = 0; g < 10; g++) {
+          const p = `'a_m_${String(g)}'`;
+          for (let j = 0; j < 3; j++) {
+            const v = j === 1 ? "NULL" : String(g * 10 + j);
+            const b = String(9_007_199_254_740_993n + BigInt(g * 10 + j));
+            tuples.push(
+              `(${String(id++)},${p},${String(j)},${v},${b},${String(j * 1.5)},'m${String(g)}_${String(j)}')`,
+            );
+          }
+        }
+        for (let i = 0; i < 2_300; i++) {
+          const p = `'z_${String(i).padStart(5, "0")}'`;
           const o = Math.floor(rng() * 10_000);
           const v = i % 7 === 0 ? "NULL" : String(((i * 13) % 500) - 250);
+          const b =
+            i % 11 === 0
+              ? "NULL"
+              : i % 3 === 0
+                ? String(9_007_199_254_740_995n + BigInt(i))
+                : String(((i * 29) % 500) - 250);
           const f =
             i % 11 === 0
               ? "NULL"
@@ -539,23 +1041,14 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
                 ? "'-0'::double precision"
                 : String(((i * 17) % 100) / 4);
           const t = i % 9 === 0 ? "NULL" : `'s${String(i)}'`;
-          tuples.push(`(${String(id++)},${String(p)},${String(o)},${v},${f},${t})`);
-        }
-        for (let g = 0; g < 20; g++) {
-          const p = 10_000 + g;
-          for (let j = 0; j < 4; j++) {
-            const v = j === 1 ? "NULL" : String(g * 10 + j);
-            tuples.push(
-              `(${String(id++)},${String(p)},${String(j)},${v},${String(j * 1.5)},'m${String(g)}_${String(j)}')`,
-            );
-          }
+          tuples.push(`(${String(id++)},${p},${String(o)},${v},${b},${f},${t})`);
         }
         const ins = `INSERT INTO wmix VALUES ${tuples.join(",")}`;
         await pg.exec(ins);
         await db.execute(ins);
 
         const sql = `
-          SELECT id,
+          SELECT id, p,
             row_number() OVER (PARTITION BY p ORDER BY o) AS rn,
             rank() OVER (PARTITION BY p ORDER BY o) AS rk,
             dense_rank() OVER (PARTITION BY p ORDER BY o) AS drk,
@@ -563,11 +1056,15 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
             cume_dist() OVER (PARTITION BY p ORDER BY o) AS cd,
             ntile(3) OVER (PARTITION BY p ORDER BY o) AS nt,
             lag(v) OVER (PARTITION BY p ORDER BY o) AS lg,
+            lag(v, 0) OVER (PARTITION BY p ORDER BY o) AS lg0,
+            lead(v, 0) OVER (PARTITION BY p ORDER BY o) AS ld0,
             lead(v, 1, -999) OVER (PARTITION BY p ORDER BY o) AS ld,
             count(*) OVER (PARTITION BY p) AS cstar,
             count(v) OVER (PARTITION BY p) AS cv,
             sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS sv,
+            sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS sfol,
             avg(v) OVER (PARTITION BY p)::text AS av,
+            avg(b) OVER (PARTITION BY p)::text AS ab,
             avg(f) OVER (PARTITION BY p)::text AS af,
             sum(f) OVER (PARTITION BY p)::text AS sf,
             min(v) OVER (PARTITION BY p) AS mv,
@@ -584,6 +1081,7 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
           const a = mnRows[i] as Record<string, unknown>;
           const b = pgRows[i] as Record<string, unknown>;
           expect(Number(a.id)).toBe(Number(b.id));
+          expect(a.p).toBe(b.p);
           expect(Number(a.rn)).toBe(Number(b.rn));
           expect(Number(a.rk)).toBe(Number(b.rk));
           expect(Number(a.drk)).toBe(Number(b.drk));
@@ -591,11 +1089,17 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
           expect(Number(a.cd)).toBeCloseTo(Number(b.cd), 12);
           expect(Number(a.nt)).toBe(Number(b.nt));
           expect(a.lg === null ? null : Number(a.lg)).toBe(b.lg === null ? null : Number(b.lg));
+          expect(a.lg0 === null ? null : Number(a.lg0)).toBe(b.lg0 === null ? null : Number(b.lg0));
+          expect(a.ld0 === null ? null : Number(a.ld0)).toBe(b.ld0 === null ? null : Number(b.ld0));
           expect(a.ld === null ? null : Number(a.ld)).toBe(b.ld === null ? null : Number(b.ld));
           expect(Number(a.cstar)).toBe(Number(b.cstar));
           expect(Number(a.cv)).toBe(Number(b.cv));
           expect(a.sv === null ? null : Number(a.sv)).toBe(b.sv === null ? null : Number(b.sv));
+          expect(a.sfol === null ? null : Number(a.sfol)).toBe(
+            b.sfol === null ? null : Number(b.sfol),
+          );
           expect(a.av).toBe(b.av);
+          expect(a.ab).toBe(b.ab);
           expect(a.af).toBe(b.af);
           expect(a.sf).toBe(b.sf);
           expect(a.mv === null ? null : Number(a.mv)).toBe(b.mv === null ? null : Number(b.mv));
@@ -603,21 +1107,51 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
           expect(a.fv).toBe(b.fv);
           expect(a.nv2).toBe(b.nv2);
         }
-        reach.reach("single-row window partition batch");
         reach.reach("pglite exact order and window results");
       } finally {
         await db.close();
       }
     },
-    60_000,
+    90_000,
   );
 
-  it("GroupValues bulk-copies when <= 50% is dead and compacts when > 50% or tight", () => {
+  it("GroupedRows.prepareFallback frees non-skipped partition metadata immediately", () => {
     reach.beginHistory();
     let allocated = 0;
     const charge = {
       allocate(bytes: number) {
         allocated += bytes;
+        return true;
+      },
+      free(bytes: number) {
+        allocated -= bytes;
+      },
+    };
+    const types: readonly PhysicalType[] = [INT, INT, TEXT];
+    const grouped = new GroupedRows(types, [0], [asc(1)], charge, true);
+    const rows: Row[] = Array.from({ length: 4_000 }, (_, i) => [i, 4_000 - i, `v${String(i)}`]);
+    for (const batch of batchesOf(types, rows, { batchRows: 512 })) {
+      expect(grouped.add(batch)).toBe(true);
+    }
+    const before = allocated;
+    grouped.prepareFallback();
+    const after = allocated;
+    // Releasing `#parts` (4,000 * 64B = 256 KiB) + `#arrays` (~52 KiB) returns > 250 KiB before
+    // chunks move to SortOperator.
+    expect(before - after).toBeGreaterThan(250 * 1024);
+    grouped.close();
+    expect(allocated).toBe(0);
+    reach.reach("window fallback releases grouped metadata early");
+  });
+
+  it("GroupValues bulk-copies when <= 50% is dead and compacts when > 50% or tight", () => {
+    reach.beginHistory();
+    let allocated = 0;
+    let peak = 0;
+    const charge = {
+      allocate(bytes: number) {
+        allocated += bytes;
+        if (allocated > peak) peak = allocated;
         return true;
       },
       free(bytes: number) {
@@ -637,10 +1171,8 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
         data: { layout: "varlen" as const, bytes: b, offsets: Int32Array.of(0, b.length) },
       };
     };
-    // 1. Arena starts at 1024; append 500 bytes live + grow entry 0 from 400 -> 401 bytes
-    // (cannot overwrite in place, so dead=400 <= 901/2 = 450.5, used=901, live=501).
-    // Then append 1200 bytes: live+extra=1701 <= 2048=nextSize, while used+extra=2101 > 2048 ->
-    // MUST compact so the append fits inside `nextSize` without RangeError out-of-bounds.
+    // 1. OOB guard (`this.#used + extra > nextSize`): arena starts at 1024; dead=400 <= 901/2,
+    //    live+extra=1701 <= 2048=nextSize, used+extra=2101 > 2048 -> must compact.
     store.append(makeVec("x".repeat(400)), 0);
     store.append(makeVec("y".repeat(100)), 0);
     store.set(0, makeVec("z".repeat(401)), 0);
@@ -648,40 +1180,56 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
     expect(dec.decode(store.bytes(0))).toBe("z".repeat(401));
     expect(dec.decode(store.bytes(1))).toBe("y".repeat(100));
     expect(dec.decode(store.bytes(2))).toBe("w".repeat(1200));
+    reach.reach("value store bulk growth under minor dead bytes");
 
-    // 2. Minor dead ratio (< 50% dead) triggers bulk doubling copy; > 50% dead triggers compaction.
-    const v64 = makeVec("a".repeat(64));
-    for (let i = 0; i < 30; i++) store.append(v64, 0);
-    store.set(3, makeVec("b".repeat(64)), 0);
-    for (let i = 0; i < 30; i++) store.append(v64, 0);
-    expect(dec.decode(store.bytes(3))).toBe("b".repeat(64));
-    expect(dec.decode(store.bytes(30))).toBe("a".repeat(64));
-    const v60 = makeVec("c".repeat(60));
-    for (let round = 0; round < 5; round++) {
-      for (let i = 3; i < 43; i++) store.set(i, v60, 0);
-    }
-    expect(dec.decode(store.bytes(3))).toBe("c".repeat(60));
-    expect(dec.decode(store.bytes(42))).toBe("c".repeat(60));
+    // 2. Compaction when > 50% dead during a doubling growth (`live + extra > 1024` doubles to
+    //    2048, `used + extra = 1703 <= 2048`, `dead = 601 > 903 / 2`): compacting during the
+    //    doubling copy brings `used` down to 1102 so a subsequent 900B append fits inside 2048
+    //    without triggering another allocation/growth.
     store.close();
     expect(allocated).toBe(0);
-    reach.reach("value store bulk growth under minor dead bytes");
+    let allocCalls = 0;
+    const countCharge = {
+      allocate(bytes: number) {
+        allocated += bytes;
+        allocCalls++;
+        if (allocated > peak) peak = allocated;
+        return true;
+      },
+      free(bytes: number) {
+        allocated -= bytes;
+      },
+    };
+    peak = 0;
+    const compactStore = new GroupValues(TEXT, countCharge);
+    compactStore.append(makeVec("a".repeat(300)), 0);
+    compactStore.set(0, makeVec("b".repeat(301)), 0);
+    compactStore.set(0, makeVec("c".repeat(302)), 0);
+    // dead=601, used=903, live=302. Appending 800B doubles 1024->2048 and compacts to used=1102.
+    compactStore.append(makeVec("d".repeat(800)), 0);
+    const allocsAfterDouble = allocCalls;
+    // Appending 900B (1102 + 900 = 2002 <= 2048) must NOT allocate again!
+    // Without `this.#dead > this.#used / 2`, used would be 1703 and 1703+900=2603 > 2048 -> extra alloc.
+    compactStore.append(makeVec("e".repeat(900)), 0);
+    expect(allocCalls).toBe(allocsAfterDouble);
+    expect(dec.decode(compactStore.bytes(0))).toBe("c".repeat(302));
+    expect(dec.decode(compactStore.bytes(1))).toBe("d".repeat(800));
+    expect(dec.decode(compactStore.bytes(2))).toBe("e".repeat(900));
+    compactStore.close();
+    expect(allocated).toBe(0);
+    reach.reach("group values arena compacts when over half dead");
   });
 
-  it("multi-key and equal-prefix text sorts yield to pending timers during radix leaves", async () => {
+  it("radix sorts (msdSort, msdSort4, refineRuns), merge cursor opens, and text-partition windows yield deterministically", async () => {
     reach.beginHistory();
-    // Deterministic leaf-yield check: 70,000 tuples whose top 2 bytes fall into 2,500 buckets of
-    // 28 rows each, with byte 1 strictly in 0x30..0x39 (ASCII digits, so `(d & 63) === 63` is
-    // NEVER true). A 16-bit pass hits 2,500 leaves and must yield every SLICE_ROWS (~68 times)
-    // in addition to histogram/scatter yields (~138), NOT 0 leaf yields.
+    const n = 70_000;
+    const S = TUPLE_WORDS;
+
+    // 1. Deterministic msdSort leaf-yield check (byte 1 in 0x30..0x39 so `(d & 63) === 63` is never true).
     {
-      const n = 70_000;
-      const S = TUPLE_WORDS;
       const tuples = new Uint32Array(n * S);
       const scratch = new Uint32Array(n * S);
       for (let i = 0; i < n; i++) {
-        // Spread across 2,500 distinct (hiByte, loByte) pairs where loByte is strictly in 0x30..0x39
-        // (ASCII digits, so `(d & 63) === 63` is never true) and hiByte is in 0x00..0xf9
-        // (250 * 10 = 2,500 buckets of 28 rows <= LEAF_ROWS = 48).
         const bucket = i % 2500;
         const hiByte = Math.floor(bucket / 10);
         const loByte = 0x30 + (bucket % 10);
@@ -690,68 +1238,190 @@ describe("window 1-row partition batching, ValueStore bulk growth, slice bounds,
         tuples[base + PREFIX_WORDS] = i;
       }
       let yields = 0;
-      const slice = new Slice(0);
-      const gen = msdSort(tuples, scratch, n, null, slice, new RadixScratch());
+      const gen = msdSort(tuples, scratch, n, null, new Slice(0), new RadixScratch());
       while (!gen.next().done) yields++;
-      // Histogram + scatter = 2 * ceil(70000 / 8192) = 18 yields + 1 end-of-pass = 19.
-      // Leaf loop adds floor(70000 / 8192) = 8 yields -> 27 total yields (vs 19 without leaf yields).
+      // Histogram + scatter = 2 * ceil(70000 / 8192) = 18 + 1 end = 19; leaf loop adds 8 -> 27.
       expect(yields).toBeGreaterThanOrEqual(25);
     }
 
-    const types: readonly PhysicalType[] = [INT, TEXT, TEXT];
-    const rows: Row[] = Array.from({ length: 40_000 }, (_, i) => [
-      i,
-      `${"p".repeat(36)}${String((i * 7919) % 40_000).padStart(6, "0")}`,
-      `b${String((i * 104_729) % 40_000).padStart(6, "0")}`,
-    ]);
-    for (const keys of [[asc(1)], [asc(2), asc(1)]] as const) {
+    // 2. Deterministic msdSort4 leaf-yield check (same invariant on 4-word tuples).
+    {
+      const S4 = 4;
+      const tuples = new Uint32Array(n * S4);
+      const scratch = new Uint32Array(n * S4);
+      for (let i = 0; i < n; i++) {
+        const bucket = i % 2500;
+        const hiByte = Math.floor(bucket / 10);
+        const loByte = 0x30 + (bucket % 10);
+        const base = i * S4;
+        tuples[base] = ((hiByte << 24) | (loByte << 16) | ((n - i) & 0xffff)) >>> 0;
+        tuples[base + 3] = i;
+      }
+      let yields = 0;
+      const gen = msdSort4(tuples, scratch, n, null, new Slice(0), new RadixScratch());
+      while (!gen.next().done) yields++;
+      expect(yields).toBeGreaterThanOrEqual(25);
+    }
+
+    // 3. Deterministic refineRuns slice yields on 20,000 equal-prefix rows: verify scan/copy-in
+    //    yields BEFORE the first refine() call AND copy-out yields AFTER the last refine() call.
+    {
+      const m = 20_000;
+      const tuples = new Uint32Array(m * S);
+      const scratch = new Uint32Array(m * S);
+      for (let i = 0; i < m; i++) {
+        const base = i * S;
+        // Identical 20-byte prefix so msdSort hands the entire range directly to `refineRuns`.
+        tuples[base] = 0x41414141;
+        tuples[base + 1] = 0x41414141;
+        tuples[base + 2] = 0x41414141;
+        tuples[base + 3] = 0x41414141;
+        tuples[base + 4] = 0x41414141;
+        tuples[base + PREFIX_WORDS] = m - 1 - i;
+      }
+      let yields = 0;
+      let refineSeen = false;
+      let yieldsBeforeFirstRefine = 0;
+      let yieldsAtLastRefine = 0;
+      const gen = msdSort(
+        tuples,
+        scratch,
+        m,
+        (a, b) => {
+          if (!refineSeen) {
+            refineSeen = true;
+            yieldsBeforeFirstRefine = yields;
+          }
+          yieldsAtLastRefine = yields;
+          return a - b;
+        },
+        new Slice(0),
+        new RadixScratch(),
+      );
+      while (!gen.next().done) yields++;
+      // histogram (3) + firstDifference (3) + refineRuns scan (2) + copy-in (2) = 10 before refine;
+      // mergeSortJob tail (2) + refineRuns copy-out (2) + outer msdSort end (1) = 5 after refine.
+      expect(yieldsBeforeFirstRefine).toBeGreaterThanOrEqual(10);
+      expect(yields - yieldsAtLastRefine).toBeGreaterThanOrEqual(5);
+    }
+
+    // 4. Deterministic merge() cursor-open pacing: clock.due() is checked between consecutive
+    //    initial page reads when opening runs in `merge()`.
+    {
+      const types: readonly PhysicalType[] = [INT, TEXT];
+      const rows: Row[] = Array.from({ length: 8_000 }, (_, i) => [
+        i,
+        `${String((i * 7919) % 8_000).padStart(5, "0")}-${"q".repeat(300)}`,
+      ]);
       const minimum = sortMinimumBytes(types);
-      const governor = new Governor(32 << 20);
+      const governor = new Governor(sortGovernorCap(minimum, 0));
       const grant = await governor.admit({
-        label: "slice-sort",
+        label: "cursor-pace",
         minimumBytes: minimum,
         spillable: true,
       });
+      const filler = await governor.admit({
+        label: "filler",
+        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+        spillable: false,
+      });
+      let nowMs = 0;
+      const clock = new TaskClock(() => {
+        nowMs += 100;
+        return nowMs;
+      });
+      const dueSpy = vi.spyOn(clock, "due");
       const spill = new MemorySpillService();
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with receiver
+      const origRead = MemorySpillFile.prototype.read;
+      let dueCallsAtOpenStart = 0;
+      let dueCallsDuringRunOpens = 0;
+      let readsDuringOpen = 0;
+      const readSpy = vi
+        .spyOn(MemorySpillFile.prototype, "read")
+        .mockImplementation(async function (this: MemorySpillFile, ref) {
+          if (readsDuringOpen === 0) dueCallsAtOpenStart = dueSpy.mock.calls.length;
+          readsDuringOpen++;
+          const out = await origRead.call(this, ref);
+          if (readsDuringOpen <= 4) {
+            dueCallsDuringRunOpens = dueSpy.mock.calls.length - dueCallsAtOpenStart;
+          }
+          return out;
+        });
       const sink = new CollectSink();
       const op = new SortOperator(
-        { types, keys: [...keys], limit: null, offset: 0, withTies: false },
-        { grant, spill, queryId: 301 },
+        { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
+        { grant, spill, queryId: 302, clock },
         sink,
       );
-      let ticks = 0;
-      const timer = setInterval(() => {
-        ticks++;
-      }, 2);
       try {
-        await drive(new ArraySource(batchesOf(types, rows, { batchRows: 1024 })), op);
+        await drive(new ArraySource(batchesOf(types, rows, { batchRows: 256 })), op);
         await op.closed;
-        expect(sink.rows).toHaveLength(rows.length);
-        expect(ticks).toBeGreaterThan(0);
+        expectExactSortedOrder(sink.rows, rows.length, (r) => String(r[1]));
+        expect(op.profile.runs).toBeGreaterThan(4);
+        // Each run cursor open in `merge()` calls `this.pace()` -> `clock.due()` before reading
+        // page 0, so opening the first 4 runs makes >= 3 `clock.due()` checks between reads.
+        expect(dueCallsDuringRunOpens).toBeGreaterThanOrEqual(3);
       } finally {
-        clearInterval(timer);
+        readSpy.mockRestore();
+        dueSpy.mockRestore();
         op.abort(new Error("cleanup"));
         await op.closed;
         grant.close();
+        filler.close();
       }
       expect(governor.usedBytes).toBe(0);
       expect(spill.bytesInUse).toBe(0);
     }
     reach.reach("slice yield bound on multi-key and equal-prefix sort");
+
+    // 5. T8: GroupedRows.sortJob slices text-partition ordering (`sortOrderJob`) deterministically.
+    {
+      let allocated = 0;
+      const charge = {
+        allocate(bytes: number) {
+          allocated += bytes;
+          return true;
+        },
+        free(bytes: number) {
+          allocated -= bytes;
+        },
+      };
+      const types: readonly PhysicalType[] = [TEXT, INT];
+      const grouped = new GroupedRows(types, [0], [asc(1)], charge, false);
+      const rows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+        `p_${String((i * 7919) % 12_000).padStart(5, "0")}`,
+        i,
+      ]);
+      for (const batch of batchesOf(types, rows, { batchRows: 512 })) {
+        expect(grouped.add(batch)).toBe(true);
+      }
+      let yields = 0;
+      const job = grouped.sortJob(new Slice(0));
+      let step = job.next();
+      while (!step.done) {
+        yields++;
+        step = job.next();
+      }
+      expect(step.value).not.toBeNull();
+      // 12,000 text partitions sorted via sliced `mergeSortJob` yields hundreds of times on Slice(0).
+      expect(yields).toBeGreaterThan(100);
+      grouped.close();
+      expect(allocated).toBe(0);
+      reach.reach("window text partition order sliced");
+    }
   }, 60_000);
 
   it("refuses impossible caps with SQLSTATE 53200 and cleans up all balances on cancel", async () => {
     reach.beginHistory();
     const types: readonly PhysicalType[] = [INT, ANYNUM, TEXT];
     const minimum = sortMinimumBytes(types);
-    // 1. Impossible cap -> SQLSTATE 53200.
     const tiny = new Governor(Math.floor(minimum / 2));
     await expect(
       tiny.admit({ label: "too-small", minimumBytes: minimum, spillable: true }),
     ).rejects.toSatisfy((err: unknown) => err instanceof MemoryAdmissionError);
     expect(tiny.usedBytes).toBe(0);
 
-    // 2. Abort mid-merge -> zero governor and spill balances.
     const governor = new Governor(sortGovernorCap(minimum, 0));
     const grant = await governor.admit({
       label: "cancel-merge",
