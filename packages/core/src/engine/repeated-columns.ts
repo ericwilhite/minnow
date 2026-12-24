@@ -41,7 +41,10 @@ function shown(column: string): string {
 }
 
 /** The names `source` returns, one for each column, or undefined where the catalog decides. */
-function sourceNames(source: TableSource, columnsOf: ColumnsOf): readonly string[] | undefined {
+export function sourceNames(
+  source: TableSource,
+  columnsOf: ColumnsOf,
+): readonly string[] | undefined {
   if (source.columnAliases !== undefined) return source.columnAliases;
   if (source.derived !== undefined) return blockNames(source.derived, columnsOf);
   const [member] = source.union?.blocks ?? [];

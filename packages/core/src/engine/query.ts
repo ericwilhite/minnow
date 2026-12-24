@@ -209,7 +209,7 @@ import {
   rewriteBoundCalendarEqualities,
   type OptimizeOptions,
 } from "./optimizer.js";
-import { rejectRepeatedColumnReferences } from "./repeated-columns.js";
+import { rejectRepeatedColumnReferences, sourceNames } from "./repeated-columns.js";
 import {
   compareSqlValues as compareValues,
   compileLikePattern,
@@ -6987,10 +6987,16 @@ export function planMayHaveTimestampText(plan: CompiledQuery): boolean {
  * and one that does not is read as the unique catalog name that matches it case-insensitively.
  * Only plain tables and their columns are folded; derived sources expose their aliases as
  * written. Returns the same plan when nothing needed folding, so cached plans stay untouched.
+ *
+ * next/ reads a name in its folded case, so this is only its fallback, for a name that would else
+ * be an error. A name that this query or one around it has is not folded, nor is a quoted one, and
+ * only a table's own name is a qualifier in another case: an alias is a quoted name. `named` tells
+ * whether a query around `plan` has the name.
  */
 export function foldIdentifierCase(
   plan: CompiledQuery,
   tables: ReadonlyMap<string, readonly string[]>,
+  named: (reference: string) => boolean = () => false,
 ): CompiledQuery {
   // Exact names are overwhelmingly common. Build the catalog-wide fallback index only when a
   // source misses exact lookup; otherwise even `SELECT COUNT(*) FROM t` becomes O(table count).
@@ -7024,23 +7030,68 @@ export function foldIdentifierCase(
     return matches.length === 1 ? matches[0] : undefined;
   };
   const pass = { probing: true, needed: false };
+  /** A query's sources and those of the queries around it. */
+  interface Level {
+    readonly sources: readonly TableSource[];
+    readonly outer: Level | undefined;
+  }
+  const columnsOf = (name: string): readonly string[] | undefined =>
+    tables.get(name) ?? tables.get(foldTable(name) ?? name);
+  // A source's columns are asked for once its own query is folded, so they stay as they are.
+  const known = new Map<TableSource, readonly string[]>();
   const sourceColumns = (source: TableSource): readonly string[] => {
-    if (source.derived !== undefined) {
-      return source.columnAliases ?? source.derived.select.map((item) => item.alias);
+    let columns = known.get(source);
+    if (columns === undefined) {
+      columns = recordDeclaredTypes
+        ? (sourceNames(source, columnsOf) ?? [])
+        : (source.columnAliases ?? writtenColumns(source));
+      known.set(source, columns);
     }
-    if (source.union !== undefined) {
-      return source.columnAliases ?? source.union.blocks[0]?.select.map((item) => item.alias) ?? [];
-    }
-    if (source.windowed !== undefined) {
-      return source.columnAliases ?? source.windowed.block.select.map((item) => item.alias);
-    }
-    if (source.recursive !== undefined) return source.columnAliases ?? [];
-    return source.columnAliases ?? tables.get(source.table) ?? [];
+    return columns;
   };
-  const rewriteBlock = (block: CompiledQuery): void => {
+  const writtenColumns = (source: TableSource): readonly string[] => {
+    const aliases = (block: CompiledQuery | undefined): string[] =>
+      block?.select.map((item) => item.alias) ?? [];
+    if (source.derived !== undefined) return aliases(source.derived);
+    if (source.union !== undefined) return aliases(source.union.blocks[0]);
+    if (source.windowed !== undefined)
+      return [
+        ...aliases(source.windowed.block),
+        ...source.windowed.windows.map((window) => window.alias),
+      ];
+    if (source.recursive !== undefined) return [];
+    return tables.get(source.table) ?? [];
+  };
+  /** Whether a query around this one has the name, which then means that. */
+  const namedOutside = (reference: string, outer: Level | undefined): boolean => {
+    if (!recordDeclaredTypes) return false;
+    const separator = reference.indexOf(".");
+    for (let at = outer; at !== undefined; at = at.outer)
+      if (
+        separator === -1
+          ? at.sources.some((source) => sourceColumns(source).includes(reference))
+          : at.sources.some((source) => source.alias === reference.slice(0, separator))
+      )
+        return true;
+    return named(reference);
+  };
+  const foldsAsQualifier = (source: TableSource): boolean =>
+    !recordDeclaredTypes ||
+    (source.derived === undefined &&
+      source.cte === undefined &&
+      !hasExplicitSourceAlias(source) &&
+      identifierSource(source) === undefined);
+  const rewriteBlock = (block: CompiledQuery, outer?: Level): void => {
     if (pass.probing && pass.needed) return;
-    forEachNestedBlock(block, rewriteBlock);
     const sources = [block.base, ...block.joins];
+    for (const [index, source] of sources.entries())
+      visitNestedSourceBlocks(source, (nested) => {
+        rewriteBlock(
+          nested,
+          source.lateral === true ? { sources: sources.slice(0, index), outer } : outer,
+        );
+      });
+    const level: Level = { sources, outer };
     const aliasRenames = new Map<string, string>();
     for (const source of sources) {
       const plain =
@@ -7048,7 +7099,7 @@ export function foldIdentifierCase(
         source.union === undefined &&
         source.windowed === undefined &&
         source.recursive === undefined;
-      if (!plain) continue;
+      if (!plain || identifierSource(source) !== undefined) continue;
       const folded = foldTable(source.table);
       if (folded === undefined) continue;
       if (pass.probing) {
@@ -7071,8 +7122,10 @@ export function foldIdentifierCase(
         let foldedQualifier: string | undefined;
         if (source === undefined) {
           const lowered = qualifier.toLowerCase();
-          const matches = sources.filter((candidate) => candidate.alias.toLowerCase() === lowered);
-          if (matches.length !== 1) return undefined;
+          const matches = sources.filter(
+            (candidate) => foldsAsQualifier(candidate) && candidate.alias.toLowerCase() === lowered,
+          );
+          if (matches.length !== 1 || namedOutside(reference, outer)) return undefined;
           source = matches[0];
           foldedQualifier = source?.alias;
         }
@@ -7086,7 +7139,7 @@ export function foldIdentifierCase(
       const folded = sources
         .map((source) => foldColumn(sourceColumns(source), reference))
         .filter((name): name is string => name !== undefined);
-      return folded.length === 1 ? folded[0] : undefined;
+      return folded.length === 1 && !namedOutside(reference, outer) ? folded[0] : undefined;
     };
     // An ORDER BY name that is an output alias keeps that meaning, as it does in PostgreSQL:
     // `LOWER(name) AS NAME … ORDER BY NAME` orders by the alias, not the folded column.
@@ -7107,6 +7160,10 @@ export function foldIdentifierCase(
             (isResolvedOrderTarget(expression) || aliases.has(expression.reference)),
         ),
     );
+    // So does a GROUP BY name that no source has.
+    if (recordDeclaredTypes)
+      for (const group of block.groupBy)
+        if (group.kind === "column" && aliases.has(group.reference)) orderByAliases.add(group);
     // A bare column's written spelling, so an implicit output name can follow the fold.
     const writtenNames = block.select.map((item) =>
       item.expression.kind === "column"
@@ -7135,15 +7192,18 @@ export function foldIdentifierCase(
         if (expression.table === undefined) return;
         const exact = sources.some((source) => source.alias === expression.table);
         if (exact) return;
+        if (identifierSource(expression) !== undefined) return;
         const lowered = expression.table.toLowerCase();
-        const matches = sources.filter((source) => source.alias.toLowerCase() === lowered);
+        const matches = sources.filter(
+          (source) => foldsAsQualifier(source) && source.alias.toLowerCase() === lowered,
+        );
         if (matches.length !== 1) return;
         if (pass.probing) pass.needed = true;
         else expression.table = matches[0]?.alias ?? expression.table;
         return;
       }
       if (expression.kind === "subquery" || expression.kind === "exists") {
-        rewriteBlock(expression.block);
+        rewriteBlock(expression.block, level);
         return;
       }
       childExpressions(expression).forEach(rewrite);
@@ -7226,11 +7286,13 @@ export function foldIdentifierCase(
  * row as a JSON object in PostgreSQL. The reference is expanded here, once the catalog is
  * known, into JSON_OBJECT over the source's columns in declaration order, so the aggregate and
  * constructor paths see a scalar document. Only an alias of the same block that names no column
- * expands; a bare name that is also a column stays that column.
+ * expands; a bare name that is also a column stays that column. In next/ that is a column of any
+ * query around the block too, and `named` tells whether a query around `plan` has the name.
  */
 export function expandRowReferences(
   plan: CompiledQuery,
   tableColumns: (table: string) => readonly string[] | undefined,
+  named: (reference: string) => boolean = () => false,
 ): CompiledQuery {
   const pass = { probing: true, needed: false };
   const sourceColumns = (source: TableSource): readonly string[] => {
@@ -7238,7 +7300,9 @@ export function expandRowReferences(
     return sourceWildcardColumns(source, tableColumns) ?? [];
   };
   const columnsKnown = (source: TableSource): boolean =>
-    source.columnAliases !== undefined || sourceWildcardColumns(source, tableColumns) !== undefined;
+    source.columnAliases !== undefined ||
+    isNoFromSource(source) ||
+    sourceWildcardColumns(source, tableColumns) !== undefined;
   /** A query's sources and those of the queries around it: linked, so nesting copies no list. */
   interface Level {
     readonly sources: readonly TableSource[];
@@ -7249,9 +7313,14 @@ export function expandRowReferences(
     sources.some((candidate) => sourceColumns(candidate).includes(reference));
   const rewriteBlock = (block: CompiledQuery): void => {
     if (pass.probing && pass.needed) return;
-    forEachNestedBlock(block, rewriteBlock);
     const sources = [block.base, ...block.joins];
     const outer = enclosing;
+    for (const [index, source] of sources.entries()) {
+      if (recordDeclaredTypes && source.lateral === true)
+        enclosing = { sources: sources.slice(0, index), outer };
+      visitNestedSourceBlocks(source, rewriteBlock);
+      enclosing = outer;
+    }
     const level: Level = { sources, outer };
     const rewriteSubquery = (inner: CompiledQuery): void => {
       enclosing = level;
@@ -7271,13 +7340,17 @@ export function expandRowReferences(
             outputNames.has(expression.reference),
         ),
     );
+    // So is a GROUP BY name that no source has a column of.
+    if (recordDeclaredTypes)
+      for (const group of block.groupBy)
+        if (group.kind === "column" && outputNames.has(group.reference)) orderOutputs.add(group);
     const rowObject = (reference: string): Expression | undefined => {
       if (reference.includes(".")) return undefined;
-      const named = (candidate: TableSource): boolean => candidate.alias === reference;
-      const source = sources.find(named);
+      const aliased = (candidate: TableSource): boolean => candidate.alias === reference;
+      const source = sources.find(aliased);
       let scalarSource = source;
       for (let at = outer; at !== undefined && scalarSource === undefined; at = at.outer)
-        scalarSource = at.sources.find(named);
+        scalarSource = at.sources.find(aliased);
       if (scalarSource === undefined || names(sources, reference)) return undefined;
       const scalar = scalarRowsColumn(scalarSource);
       if (scalar !== undefined) {
@@ -7288,6 +7361,12 @@ export function expandRowReferences(
         return { kind: "column", reference: `${scalarSource.alias}.${scalar}` };
       }
       if (source === undefined) return undefined;
+      if (recordDeclaredTypes) {
+        // As above: a row whose columns a list gives is known before the tables beside it are.
+        for (let at: Level | undefined = level; at !== undefined; at = at.outer)
+          if (names(at.sources, reference) || !at.sources.every(columnsKnown)) return undefined;
+        if (named(reference)) return undefined;
+      }
       const columns = sourceColumns(source);
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;

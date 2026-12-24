@@ -364,6 +364,29 @@ interface PrepareOptions {
   readonly ctes?: StatementCtes | undefined;
 }
 
+/** What the queries around a nested block have names for. */
+export interface OuterNames {
+  column(reference: string): unknown;
+  knowsQualifier?(qualifier: string): boolean;
+}
+
+/** Whether a query around a block has `reference`: a column, or a source with that name before one. */
+type Named = (reference: string) => boolean;
+
+function namedBy(outer: OuterNames | undefined): Named {
+  return (reference) => {
+    if (outer === undefined) return false;
+    const separator = reference.indexOf(".");
+    if (separator !== -1) return outer.knowsQualifier?.(reference.slice(0, separator)) === true;
+    try {
+      return outer.column(reference) !== undefined;
+    } catch {
+      // Two of its sources have the column, or it is one that no subquery may read here.
+      return true;
+    }
+  };
+}
+
 /**
  * Prepares an unprepared nested subquery block (such as DML `VALUES`, `RETURNING`, or `MERGE`
  * action subqueries) without rejecting outer correlated references, then marks it prepared.
@@ -372,13 +395,14 @@ export function prepareNestedQuery(
   parsed: CompiledQuery,
   catalog: CatalogView,
   ctes?: StatementCtes,
+  outer?: OuterNames,
 ): CompiledQuery {
   return compileWithDeclaredTypes(() => {
     declareCtes(parsed, ctes);
     const front = statementCatalog(catalog, ctes);
     const columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
     const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
-    const prepared = prepareNestedBlock(parsed, front, columnsOf, viewBody);
+    const prepared = prepareNestedBlock(parsed, front, columnsOf, viewBody, namedBy(outer));
     markPreparedQuery(prepared);
     return prepared;
   });
@@ -768,11 +792,12 @@ function prepareNestedBlock(
   front: FrontEndCatalog,
   columnsOf: (name: string) => readonly string[] | undefined,
   viewBody: (name: string) => CompiledQuery | undefined,
+  named: Named,
   onPrepared?: (block: CompiledQuery) => void,
 ): CompiledQuery {
   bindQuotedIdentifiers(origBlock, columnsOf, [], true);
-  let b = foldIdentifierCase(origBlock, front.columns);
-  b = expandRowReferences(b, columnsOf);
+  let b = foldIdentifierCase(origBlock, front.columns, named);
+  b = expandRowReferences(b, columnsOf, named);
   const expandViewsDeep = (blk: CompiledQuery): CompiledQuery => {
     const expanded = expandViewSources(blk, viewBody);
     const visitSubExpr = (node: Expression): void => {
@@ -816,7 +841,7 @@ function prepareNestedBlock(
   const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   b = bindNativePendingSelectShapes(b, columnsOf, { nested: true }, typeOf);
-  b = expandRowReferences(b, columnsOf);
+  b = expandRowReferences(b, columnsOf, named);
   b = mergeJoinColumns(b, columnsOf, typeOf);
   b = expandSourceColumnAliases(b, columnsOf);
   b = expandNaturalJoins(b, columnsOf);
@@ -830,7 +855,7 @@ function prepareNestedBlock(
   const shaped = prepareColumnarShape(shell, columnsOf, typeOf);
   const result = shaped.base.derived ?? b;
   if (onPrepared !== undefined) onPrepared(result);
-  else prepareDecorrelatedOrigins(result, front, columnsOf, viewBody);
+  else prepareDecorrelatedOrigins(result, front, columnsOf, viewBody, named);
   return result;
 }
 
@@ -845,11 +870,26 @@ function prepareDecorrelatedOrigins(
   front: FrontEndCatalog,
   columnsOf: (name: string) => readonly string[] | undefined,
   viewBody: (name: string) => CompiledQuery | undefined,
+  namedOutside: Named = () => false,
 ): void {
   const prepared = new WeakSet<Expression>();
   const preparedDiscarded = new WeakSet<CompiledQuery>();
+  /** The queries around the expression being read, the nearest last. */
+  const around: CompiledQuery[] = [];
+  const named: Named = (reference) => {
+    const separator = reference.indexOf(".");
+    return (
+      around.some((block) =>
+        [block.base, ...block.joins].some((source) =>
+          separator === -1
+            ? sourceOutputColumns(source, columnsOf)?.includes(reference) === true
+            : source.alias === reference.slice(0, separator),
+        ),
+      ) || namedOutside(reference)
+    );
+  };
   const prepareBlock = (origBlock: CompiledQuery): CompiledQuery =>
-    prepareNestedBlock(origBlock, front, columnsOf, viewBody, visitBlock);
+    prepareNestedBlock(origBlock, front, columnsOf, viewBody, named, visitBlock);
   const prepareOrigin = (origin: Expression): Expression => {
     if (origin.kind === "subquery" || origin.kind === "exists") {
       const preparedOrigin: Expression = { ...origin, block: prepareBlock(origin.block) };
@@ -860,7 +900,7 @@ function prepareDecorrelatedOrigins(
       const leftShell = parseQuery("SELECT 1");
       leftShell.select = [{ expression: origin.left, alias: "x" }];
       const foldedLeft =
-        foldIdentifierCase(leftShell, front.columns).select[0]?.expression ?? origin.left;
+        foldIdentifierCase(leftShell, front.columns, named).select[0]?.expression ?? origin.left;
       const preparedOrigin: Expression = {
         ...origin,
         left: foldedLeft,
@@ -885,6 +925,7 @@ function prepareDecorrelatedOrigins(
     for (const child of childExpressions(expr)) visitExpr(child);
   };
   const visitBlock = (block: CompiledQuery): void => {
+    around.push(block);
     const discarded = discardedExistsOf(block);
     if (discarded.length > 0 && discarded.some((entry) => !preparedDiscarded.has(entry))) {
       const next = discarded.map((entry) => {
@@ -909,6 +950,7 @@ function prepareDecorrelatedOrigins(
       visitExpr(p.right);
     }
     for (const o of block.orderBy) visitExpr(o.expression);
+    around.pop();
     forEachNestedBlock(block, visitBlock);
   };
   visitBlock(root);

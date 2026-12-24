@@ -1,6 +1,6 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
 import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
-import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
+import { isPreparedQuery, prepareNestedQuery, type OuterNames } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
@@ -128,6 +128,15 @@ export type OuterResolver = ((reference: string) => Typed | undefined) & {
   /** Read-only structured identifier resolution without mutating `apply` bindings. */
   peekParts?: (parts: readonly string[]) => Typed | undefined;
 };
+
+/** The names `outer` resolves, for a block that is prepared inside its query. */
+export const outerNames = (outer: OuterResolver | undefined): OuterNames | undefined =>
+  outer === undefined
+    ? undefined
+    : {
+        column: outer.peek ?? outer,
+        ...(outer.knowsQualifier === undefined ? {} : { knowsQualifier: outer.knowsQualifier }),
+      };
 
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
 export type BlockLowerer = (
@@ -481,7 +490,9 @@ export function lowerFrom(
       const width = jsonRowsColumns(rows, false).length;
       const block = { ...rows.base, select: rows.base.select.slice(width) };
       const input = lowerInner(
-        isPreparedQuery(block) ? block : prepareNestedQuery(block, builder.catalog),
+        isPreparedQuery(block)
+          ? block
+          : prepareNestedQuery(block, builder.catalog, undefined, outerNames(options.outer)),
         builder,
         options.outer,
       );
@@ -772,7 +783,7 @@ export function lowerFrom(
     state.volatile = false;
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, activeScope);
     const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
@@ -1154,7 +1165,7 @@ export function lowerFrom(
   function rowMark(request: Extract<SubqueryRequest, { kind: "rows" }>): Typed {
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog);
+      : prepareNestedQuery(request.block, builder.catalog, undefined, scope);
     const test = rowTest(request, lowerInner(block, builder), builder);
     const id = builder.source();
     const mark: RelColumn = {

@@ -1043,7 +1043,7 @@ export function installSubqueries(builder: PlanBuilder): void {
       throw unsupported("correlatedSubquery", "a row IN / ANY / ALL over a subquery here");
     const block = isPreparedQuery(request.block)
       ? request.block
-      : prepareNestedQuery(request.block, builder.catalog, builder.ctes);
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, scope);
     const inner = lowerBlock(block, builder, uncorrelated);
     if (request.kind === "quantified") return arrayTest(request, inner, builder);
     const init =
