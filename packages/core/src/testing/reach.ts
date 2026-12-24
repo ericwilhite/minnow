@@ -17559,6 +17559,25 @@ export const SUBQUERY_FORMS_LIVE_REACH = [
   "changed by DELETE",
 ] as const;
 
+/** next/testing/name-scopes-pglite.test.ts: the names of statements that gave rows. */
+export const NAME_SCOPES_REACH = [
+  ...["query", "view", "create table as", "insert", "update", "delete"].map(
+    (place) => `place: ${place}`,
+  ),
+  ...["exists", "in", "scalar subquery", "lateral", "join", "with", "read a CTE"],
+  ...["set operation", "window", "aggregate", "group by", "group by an output name"],
+  ...["distinct", "distinct on", "limited", "order by an output name", "parameters"],
+  ...["an alias in upper case", "an alias with a dot", "an alias list"],
+  ...["outputs that differ by case", "an outer column", "an outer column without its source"],
+] as const;
+
+/** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
+export const NAME_SCOPES_LIVE_REACH = [
+  "changed by INSERT",
+  "changed by UPDATE",
+  "changed by DELETE",
+] as const;
+
 /** next/exec/cte-rows.test.ts: where the rows of a CTE are kept, and what its readers do. */
 export const CTE_ROWS_REACH = [
   "no rows",
