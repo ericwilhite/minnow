@@ -2011,7 +2011,8 @@ export async function runIndexAccess(
     };
     const fbPlan = fbIndex.planRange?.(range, "asc");
     if (fbPlan === undefined) return false;
-    const cap = Math.min(locators.length, Math.max(1, limitRows));
+    const maxRows = Math.max(1, limitRows);
+    const firstCap = Math.min(locators.length, maxRows);
     let cursor: IndexCursor;
     try {
       cursor = fbPlan.open({ budget: keyGrant, signal: runtime.signal });
@@ -2021,18 +2022,20 @@ export async function runIndexAccess(
     }
     activeCursor = cursor;
     let count = 0;
+    let hasMore = false;
     try {
-      while (count < cap) {
+      while (count < firstCap) {
         runtime.signal.throwIfAborted();
         if (stopped()) return true;
-        const n = await cursor.next(locators.subarray(count, cap));
+        const n = await cursor.next(locators.subarray(count, firstCap));
         if (n === 0) break;
         count += n;
       }
-      if (count === cap) {
-        // One more entry proves the fallback range also exceeds the bounded cap: fall through to scan.
-        const more = await cursor.skip(1);
-        if (more > 0) return false;
+      if (count === firstCap) {
+        const remaining = maxRows - count;
+        const skipped = await cursor.skip(remaining + 1);
+        if (skipped > remaining) return false;
+        hasMore = skipped > 0;
       }
     } finally {
       cursor.close();
@@ -2042,8 +2045,41 @@ export async function runIndexAccess(
     gathered = count;
     fetch.seen = null;
     await pushGathered(true);
+    if (!hasMore || stopped()) return true;
+    const streamPlan = fbIndex.planRange?.(range, "asc");
+    if (streamPlan === undefined) return false;
+    let stream: IndexCursor;
+    try {
+      stream = streamPlan.open({ budget: keyGrant, signal: runtime.signal });
+    } catch (error) {
+      if (error instanceof MemoryAdmissionError) return false;
+      throw error;
+    }
+    activeCursor = stream;
+    try {
+      await stream.skip(count);
+      while (!stopped()) {
+        runtime.signal.throwIfAborted();
+        let batch = 0;
+        while (batch < locators.length) {
+          const n = await stream.next(locators.subarray(batch));
+          if (n === 0) break;
+          batch += n;
+        }
+        if (batch === 0) break;
+        gathered = batch;
+        fetch.seen = null;
+        await pushGathered(true);
+      }
+    } finally {
+      stream.close();
+      activeCursor = null;
+    }
     return true;
   };
+  /** A single fallback range scan (one seek) stays cheaper than a table scan up to ~6% of rows. */
+  const fallbackRangeLimit = (liveRows: number, lookupRows: number): number =>
+    Math.max(lookupRows, Math.floor(liveRows / 16));
   const readPlans = async (
     plans: () => AsyncIterable<IndexRangePlan>,
     count: number,
@@ -2058,7 +2094,7 @@ export async function runIndexAccess(
         (many
           ? !(few && streamsKeys(count, liveRows))
           : count > 1 && preprobedOverflow !== undefined && wantedRows() > limits.rows) &&
-        ((await tryFallbackRange(limits.rows)) || (await scan()))
+        ((await tryFallbackRange(fallbackRangeLimit(liveRows, limits.rows))) || (await scan()))
       )
         return;
       // For up to a batch of rows of one key or range, memory was reserved for their segments only
@@ -2075,7 +2111,11 @@ export async function runIndexAccess(
       if (entries < 0) return;
       if (entries > scanRows) {
         gathered = 0;
-        if ((await tryFallbackRange(scanRows)) || (await scan?.()) === true) return;
+        if (
+          (await tryFallbackRange(fallbackRangeLimit(liveRows, scanRows))) ||
+          (await scan?.()) === true
+        )
+          return;
       }
       // Not that many, or no room for a scan: from the first key again. None of the rows went on.
       gathered = 0;
@@ -2142,28 +2182,32 @@ export async function runIndexAccess(
           prefixTuple === undefined || prefixTuple.length === 0 || prefix !== null;
         if (prefixMatches && evaluated.bytes === null && rel.nullArrayReadsAll === true) {
           const table = await runtime.table(rel.tableId, grant);
-          if (await tryFallbackRange(lookupLimits(table.liveRowCount).rows)) return;
-          const conjuncts = prefixConjuncts(rel, rel.keys[0] ?? [], index.def.columnIds);
-          const scanned =
-            conjuncts !== null &&
-            (await runArrayFallbackScan(
-              table,
-              conjunction(conjuncts),
-              BATCH_ROWS * 32 + 65_536,
-              false,
-            ));
-          if (!scanned) {
-            // No memory for a scan's filter workspace: the whole index range, through the fetch.
-            const range: KeyRange =
-              prefix === null
-                ? { lower: null, upper: null }
-                : {
-                    lower: { kind: "atLeast", key: prefix },
-                    upper: { kind: "through", key: prefix },
-                  };
-            const plan = index.planRange?.(range, "asc");
-            if (!plan) throw new TypeError("Native index has no range plan");
-            await run(plan, {});
+          const fellBack = await tryFallbackRange(
+            fallbackRangeLimit(table.liveRowCount, lookupLimits(table.liveRowCount).rows),
+          );
+          if (!fellBack) {
+            const conjuncts = prefixConjuncts(rel, rel.keys[0] ?? [], index.def.columnIds);
+            const scanned =
+              conjuncts !== null &&
+              (await runArrayFallbackScan(
+                table,
+                conjunction(conjuncts),
+                BATCH_ROWS * 32 + 65_536,
+                false,
+              ));
+            if (!scanned) {
+              // No memory for a scan's filter workspace: the whole index range, through the fetch.
+              const range: KeyRange =
+                prefix === null
+                  ? { lower: null, upper: null }
+                  : {
+                      lower: { kind: "atLeast", key: prefix },
+                      upper: { kind: "through", key: prefix },
+                    };
+              const plan = index.planRange?.(range, "asc");
+              if (!plan) throw new TypeError("Native index has no range plan");
+              await run(plan, {});
+            }
           }
         } else if (prefixMatches && evaluated.bytes !== null) {
           const arrayBytes = evaluated.bytes;

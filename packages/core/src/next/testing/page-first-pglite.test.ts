@@ -16,13 +16,14 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createReach, PAGE_FIRST_REACH } from "../../testing/reach.js";
+import { createReach, PAGE_FIRST_REACH, PAGE_FIRST_SKEW_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ParameterValue } from "../exec/executor.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
 import type { Rel } from "../ir/ir.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
 import { checkPlan } from "./ir-check.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -884,12 +885,17 @@ describe("the work of a page", () => {
       await same(pointSql);
 
       // Skewed distribution: user 1 owns most rows (exceeding lookupLimits.rows) while
-      // status = 'rare' is selective. Bounded fallbackRange reads only the ~30 rare rows
-      // instead of falling back to a full scan of all 10,000 rows.
+      // status = 'rare' (0.3%) and status = 'mid' (2%) are selective. Bounded fallbackRange
+      // reads only the matching status rows instead of falling back to a full scan of all rows.
       await execBoth("DELETE FROM pf_o");
       await execBoth(
-        "INSERT INTO pf_o SELECT g, CASE WHEN g <= 8000 THEN 1 ELSE (g % 2500) + 1 END, CASE WHEN g % 333 = 0 THEN 'rare' ELSE 'common' END, g, g % 100 FROM generate_series(1, 10000) AS s(g)",
+        `INSERT INTO pf_o SELECT g,
+           CASE WHEN g <= 16000 THEN 1 ELSE (g % 2500) + 1 END,
+           CASE WHEN g % 333 = 0 THEN 'rare' WHEN g % 50 = 0 THEN 'mid' ELSE 'common' END,
+           g, g % 100
+         FROM generate_series(1, 20000) AS s(g)`,
       );
+      await pg.exec("ANALYZE pf_u; ANALYZE pf_o");
       const skewRareSql =
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
       const planSkew = scanOps(skewRareSql);
@@ -901,11 +907,159 @@ describe("the work of a page", () => {
       await same(skewRareSql);
       const skewRowsRead =
         local.lastProfile?.operators.find((op) => op.relId === lookupSkew?.id)?.rowsOut ?? Infinity;
-      expect(skewRowsRead).toBeLessThanOrEqual(40);
-      // Both skewed user_id AND broad status='common' (> cap) falls through to table scan cleanly.
-      await same(
-        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'common' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
+      expect(skewRowsRead).toBeLessThanOrEqual(70);
+
+      // S7: middling 2% filter (400 rows on 20,000, exceeding lookupLimits.rows but within
+      // fallbackRangeLimit = liveRows / 16 = 1,250) stays on fallbackRange instead of a full scan.
+      const skewMidSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'mid' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const planMid = scanOps(skewMidSql);
+      const lookupMid = planMid.find(
+        (r) =>
+          r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
       );
+      expect(lookupMid, "expected fallbackRange on 2% mid filter").toBeDefined();
+      await same(skewMidSql);
+      const midRowsRead =
+        local.lastProfile?.operators.find((op) => op.relId === lookupMid?.id)?.rowsOut ?? Infinity;
+      expect(midRowsRead).toBeLessThanOrEqual(500);
+
+      // Inclusive upper bound in fallbackRange (kills q3-fallback-upper-exclusive): row 666 has
+      // status='rare' and created_at=666, so <= 666 must include it.
+      await same(
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at <= 666) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
+      );
+
+      // Parameterized fallbackRange inside a materialized CTE whose parameter slot is remapped
+      // from $2 -> sub-plan slot 0 (kills q3-fallback-params-not-remapped).
+      const cteParamSql = `WITH p AS MATERIALIZED (
+        SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = $2 AND o.created_at IS NOT NULL) AS n
+        FROM pf_u u ORDER BY u.id LIMIT 20
+      ) SELECT p.id, p.n FROM p WHERE p.id > $1 ORDER BY p.id`;
+      await same(cteParamSql, [0, "rare"]);
+
+      // Many-keys path (LIMIT 400 > lookupLimits.keys) uses fallbackRange before scanning all
+      // 20,000 rows (kills q3-many-keys-path-no-fallback).
+      const manyKeysSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'rare' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 400";
+      const planMany = scanOps(manyKeysSql);
+      const lookupMany = planMany.find(
+        (r) =>
+          r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+      );
+      expect(lookupMany, "expected fallbackRange on many-keys path").toBeDefined();
+      await same(manyKeysSql);
+      const manyRowsRead =
+        local.lastProfile?.operators.find((op) => op.relId === lookupMany?.id)?.rowsOut ?? Infinity;
+      expect(manyRowsRead).toBeLessThanOrEqual(70);
+
+      // Key-slot overflow path (wide keys under tight cap) uses fallbackRange before scanning all
+      // rows (kills q3-key-overflow-path-no-fallback).
+      await pg.exec("DROP TABLE IF EXISTS pf_wu; DROP TABLE IF EXISTS pf_wo");
+      await execBoth("CREATE TABLE pf_wu (id INT PRIMARY KEY, w TEXT NOT NULL)");
+      await execBoth(
+        "CREATE TABLE pf_wo (id INT PRIMARY KEY, w TEXT NOT NULL, status TEXT NOT NULL, created_at INT)",
+      );
+      await execBoth("CREATE INDEX pf_wo_w ON pf_wo (w)");
+      await execBoth("CREATE INDEX pf_wo_status ON pf_wo (status, created_at)");
+      await execBoth(
+        "INSERT INTO pf_wu SELECT g, repeat('w', 300) || g FROM generate_series(1, 300) AS s(g)",
+      );
+      await execBoth(
+        `INSERT INTO pf_wo SELECT g, repeat('w', 300) || ((g % 300) + 1),
+           CASE WHEN g % 333 = 0 THEN 'rare' ELSE 'common' END, g
+         FROM generate_series(1, 1500) AS s(g)`,
+      );
+      const wideOverflowSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_wo o WHERE o.w = u.w AND o.status = 'rare' AND o.created_at IS NOT NULL) AS n FROM pf_wu u ORDER BY u.id LIMIT 240";
+      const planWide = scanOps(wideOverflowSql);
+      const lookupWide = planWide.find(
+        (r) =>
+          r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+      );
+      expect(lookupWide, "expected fallbackRange on wide key overflow").toBeDefined();
+      const wideRes = await local.execute(wideOverflowSql, [], undefined, new Governor(TIGHT_CAP));
+      if (!("batches" in wideRes)) throw new Error("Expected rows");
+      expect(cells(oracleRows(wideRes))).toEqual(
+        cells((await pg.query<Record<string, unknown>>(wideOverflowSql)).rows),
+      );
+      const wideRowsRead =
+        local.lastProfile?.operators.find((op) => op.relId === lookupWide?.id)?.rowsOut ?? Infinity;
+      expect(wideRowsRead).toBeLessThanOrEqual(20);
+      await pg.exec("DROP TABLE IF EXISTS pf_wu; DROP TABLE IF EXISTS pf_wo");
+
+      // Both skewed user_id AND broad status='common' (> fallbackRangeLimit) must stop probing
+      // the fallback index at its cap and fall through to table scan (kills q3-fallback-cap-dropped).
+      {
+        const commonSql =
+          "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = 'common' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+        let fbNextCalls = 0;
+        let fbReadEntries = 0;
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+        const origPlanRange = ViewIndex.prototype.planRange;
+        const statusIdxId = local.harness.path.catalog
+          .tableByName("pf_o")
+          ?.indexes.find((ix) => ix.name === "pf_o_status")?.id;
+        const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+          this: ViewIndex,
+          range,
+          direction,
+        ) {
+          const plan = origPlanRange.call(this, range, direction);
+          if (this.def.id !== statusIdxId) return plan;
+          return {
+            minimumBytes: plan.minimumBytes,
+            open(options) {
+              const cursor = plan.open(options);
+              return {
+                async next(out) {
+                  fbNextCalls++;
+                  const n = await cursor.next(out);
+                  fbReadEntries += n;
+                  return n;
+                },
+                skip: (n) => cursor.skip(n),
+                close: () => cursor.close(),
+              };
+            },
+          };
+        });
+        try {
+          await same(commonSql);
+          expect(fbNextCalls).toBeGreaterThan(0);
+          // fallbackRangeLimit on 20,000 rows is 1,250; must NOT read all ~19,500 'common' rows.
+          expect(fbReadEntries).toBeLessThanOrEqual(2_500);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      // With known column statistics (stored row groups), a selective high-cardinality status
+      // indexRange must stay on the status index rather than being replaced by the user index
+      // (kills q3-stats-guard-dropped).
+      await pg.exec("DROP TABLE IF EXISTS pf_st");
+      await execBoth(
+        "CREATE TABLE pf_st (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, created_at INT)",
+      );
+      await execBoth("CREATE INDEX pf_st_user ON pf_st (user_id)");
+      await execBoth("CREATE INDEX pf_st_status ON pf_st (status, created_at)");
+      await execBoth(
+        "INSERT INTO pf_st SELECT g, (g % 50) + 1, 's' || (g % 500), g FROM generate_series(1, 5000) AS s(g)",
+      );
+      await local.harness.path.recycleLog();
+      const statsSql =
+        "SELECT u.id, (SELECT count(*) FROM pf_st o WHERE o.user_id = u.id AND o.status = 's1' AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20";
+      const statsPlan = scanOps(statsSql);
+      const stIdxId = local.harness.path.catalog
+        .tableByName("pf_st")
+        ?.indexes.find((ix) => ix.name === "pf_st_status")?.id;
+      expect(
+        statsPlan.some((r) => r.op === "indexRange" && r.indexId === stIdxId),
+        "known selective index stats must keep indexRange instead of blind page-key override",
+      ).toBe(true);
+      await same(statsSql);
+      await pg.exec("DROP TABLE IF EXISTS pf_st");
+
       // Skewed user_id with NULL status parameter returns 0 rows via fallbackRange.
       await same(
         "SELECT u.id, (SELECT count(*) FROM pf_o o WHERE o.user_id = u.id AND o.status = $1 AND o.created_at IS NOT NULL) AS n FROM pf_u u ORDER BY u.id LIMIT 20",
@@ -916,8 +1070,103 @@ describe("the work of a page", () => {
       await same(filteredSql);
     } finally {
       await local.close();
-      for (const table of ["pf_u", "pf_o", "pf_comp"])
+      for (const table of ["pf_u", "pf_o", "pf_comp", "pf_wu", "pf_wo", "pf_st"])
         await pg.exec(`DROP TABLE IF EXISTS ${table}`);
     }
   }, 60_000);
+
+  it.each(seedsFor("next-page-first-skew", [0x9ab1, 0x9ab2]))(
+    "matches PostgreSQL across generated skew, selectivity, limit, and stats combinations (seed %i)",
+    { timeout: 120_000 },
+    async (seed) => {
+      const reach = createReach<string>("page first skew", PAGE_FIRST_SKEW_REACH);
+      const local = await new StorageCore().open();
+      const tables = ["pfs_u", "pfs_even", "pfs_skew", "pfs_even_s", "pfs_skew_s"] as const;
+      try {
+        for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+        const execBoth = async (sql: string) => {
+          await pg.exec(sql);
+          await local.execute(sql);
+        };
+        await execBoth("CREATE TABLE pfs_u (id INT PRIMARY KEY, name TEXT NOT NULL)");
+        await execBoth(
+          "INSERT INTO pfs_u SELECT g, 'u' || g FROM generate_series(1, 500) AS s(g)",
+        );
+        const makeChild = async (name: string, skewed: boolean) => {
+          await execBoth(
+            `CREATE TABLE ${name} (id INT PRIMARY KEY, user_id INT NOT NULL, status TEXT NOT NULL, created_at INT)`,
+          );
+          await execBoth(`CREATE INDEX ${name}_user ON ${name} (user_id)`);
+          await execBoth(`CREATE INDEX ${name}_status ON ${name} (status, created_at)`);
+          const userExpr = skewed
+            ? "CASE WHEN g <= 3000 THEN 1 ELSE (g % 500) + 1 END"
+            : "(g % 500) + 1";
+          await execBoth(
+            `INSERT INTO ${name} SELECT g, ${userExpr},
+               CASE
+                 WHEN g % 333 = 0 THEN 'r03'
+                 WHEN g % 50 = 0 THEN 'r2'
+                 WHEN g % 10 = 0 THEN 'r10'
+                 WHEN g % 2 = 0 THEN 'r50'
+                 ELSE 'other'
+               END, g
+             FROM generate_series(1, 4000) AS s(g)`,
+          );
+        };
+        await makeChild("pfs_even_s", false);
+        await makeChild("pfs_skew_s", true);
+        await local.harness.path.recycleLog();
+        await makeChild("pfs_even", false);
+        await makeChild("pfs_skew", true);
+        await pg.exec("ANALYZE pfs_u; ANALYZE pfs_even; ANALYZE pfs_skew; ANALYZE pfs_even_s; ANALYZE pfs_skew_s");
+        local.useStoredStatistics();
+
+        const skewCase = fc.record({
+          skewed: fc.boolean(),
+          rate: fc.constantFrom("0.3%", "2%", "10%", "50%"),
+          limit: fc.constantFrom(5, 20, 260),
+          withStats: fc.boolean(),
+        });
+        await fc.assert(
+          fc.asyncProperty(skewCase, async ({ skewed, rate, limit, withStats }) => {
+            reach.beginHistory();
+            const table = `${skewed ? "pfs_skew" : "pfs_even"}${withStats ? "_s" : ""}`;
+            const status = { "0.3%": "r03", "2%": "r2", "10%": "r10", "50%": "r50" }[rate];
+            const sql = `SELECT u.id, (SELECT count(*) FROM ${table} o WHERE o.user_id = u.id AND o.status = '${status}' AND o.created_at IS NOT NULL) AS n FROM pfs_u u ORDER BY u.id LIMIT ${String(limit)}`;
+            const res = await local.execute(sql);
+            if (!("batches" in res)) throw new Error("Expected rows");
+            const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+            expect(cells(oracleRows(res)), sql).toEqual(cells(expected));
+            reach.reach(skewed ? "skewed keys" : "even keys");
+            reach.reach(`rate ${rate}`);
+            reach.reach(limit <= 20 ? "small limit" : "large limit");
+            reach.reach(withStats ? "with stats" : "without stats");
+            const plan = local.lowerer.lower(sql, local.context());
+            if (plan.kind === "query") {
+              const all = rels(plan.plan.root);
+              const lk = all.find(
+                (r) =>
+                  r.op === "keyLookup" &&
+                  r.nullArrayReadsAll === true &&
+                  r.fallbackRange !== undefined,
+              );
+              if (lk !== undefined) {
+                const rowsOut =
+                  local.lastProfile?.operators.find((op) => op.relId === lk.id)?.rowsOut ?? 0;
+                if (skewed && (rate === "0.3%" || rate === "2%") && rowsOut < 200)
+                  reach.reach("fallback range used");
+                if (skewed && rate === "50%" && rowsOut >= 1_500)
+                  reach.reach("fell through to scan");
+              }
+            }
+          }),
+          { seed, numRuns: 45 },
+        );
+        reach.assertReached();
+      } finally {
+        await local.close();
+        for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
+    },
+  );
 });
