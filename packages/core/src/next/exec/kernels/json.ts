@@ -74,8 +74,8 @@ export interface JsonHost {
   readonly volatileEpoch?: number;
   memory(node: SlicedEvalNode): JsonMemory;
   inputsConsumed?(node: SlicedEvalNode): void;
-  /** Returns this epoch's cached result for `(node, rows)` if already computed. */
-  cached?(node: SlicedEvalNode, rows: Selection | null): Vector | undefined;
+  /** True while `RowExpressionHost` is replaying a suspended expression in the same epoch. */
+  readonly replaying?: boolean;
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
 }
 const hosts = new WeakMap<OutputArena, JsonHost>();
@@ -93,7 +93,7 @@ const EVERY_WORD = -2;
 const CHECK_ROWS = 256;
 const WIDE_CHECK_ROWS = 64;
 const CHECK_BYTES = 32768;
-const WIDE_READ_CHECK_BYTES = 16384;
+const WIDE_READ_CHECK_BYTES = 32768;
 /** Offsets are int32. */
 const MAX_OUTPUT = 0x7fff_ffff;
 /** A kept constant beside its bytes: two objects and its offsets. */
@@ -284,9 +284,7 @@ export class JsonNode implements Compiled {
     return this.#output;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    const cached = this.host.cached?.(this, rows);
-    if (cached !== undefined) return cached;
-    if (this.#scratch !== null) {
+    if (!this.host.replaying && this.#scratch !== null) {
       const checkDue = (this.#fastChecks++ & 63) === 0 || this.#fastReadBytes >= CHECK_BYTES;
       if (checkDue) this.#fastReadBytes = 0;
       if (!checkDue || !this.host.slice.due()) {
@@ -297,7 +295,7 @@ export class JsonNode implements Compiled {
     if (this.#arena !== null) {
       const input = this.args[0]?.evaluate(batch, rows);
       if (input?.form === "constant") return this.#castConstant(input.value, batch, rows);
-      if (input !== undefined) {
+      if (input !== undefined && !this.host.replaying) {
         this.#preEvalFirst = input;
         this.#preEvalBatch = batch;
         try {
@@ -734,10 +732,6 @@ export class JsonNode implements Compiled {
             const slot = slotIndex(entry.vec, row);
             readBytes += (entry.offsets[slot + 1] ?? 0) - (entry.offsets[slot] ?? 0);
           }
-        }
-        if (readBytes - checkedRead >= WIDE_READ_CHECK_BYTES && this.host.slice.due()) {
-          checkedRead = readBytes;
-          yield;
         }
       }
       let next = writer.write(row, bytes, at);

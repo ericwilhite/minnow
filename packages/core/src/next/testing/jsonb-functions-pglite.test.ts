@@ -799,3 +799,115 @@ it("enforces PostgreSQL @> top-level vs nested array-scalar containment rules ac
   }
   await pair.run("DROP TABLE j_nested_scalar");
 }, 60_000);
+
+it("preserves full last validity word on 32-aligned non-null @> batches and matches PostgreSQL on single-scalar array containment (P2-2 #4, P3a)", async () => {
+  // Open with default `memtableRows` (not `16`, which caps every row-group batch at 16 rows and
+  // never hits `count % 32 === 0`). Both memtable and stored scans emit 2,048-row and 64-row
+  // `flat`, `validity === null` batches that exercise `rem === 0` at `json-inspect.ts:1782` & `:1870`.
+  const widePair = await PostgresPair.open();
+  try {
+    await widePair.run(
+      "CREATE TABLE j_word_align (id INT PRIMARY KEY, a JSONB NOT NULL, b JSONB NOT NULL)",
+    );
+    await widePair.run(`
+      INSERT INTO j_word_align
+      SELECT g,
+        ('{"k":' || (g % 4) || ',"v":' || g || '}')::jsonb,
+        ('{"k":' || (g % 4) || ',"v":' || g || '}')::jsonb
+      FROM generate_series(1, 2048) AS s(g)
+    `);
+    await widePair.run(
+      "CREATE TABLE j_word_64 (id INT PRIMARY KEY, a JSONB NOT NULL, b JSONB NOT NULL)",
+    );
+    await widePair.run(`
+      INSERT INTO j_word_64
+      SELECT g, ('{"k":1,"i":' || g || '}')::jsonb, ('{"k":1,"i":' || g || '}')::jsonb
+      FROM generate_series(1, 64) AS s(g)
+    `);
+    for (const stored of [false, true]) {
+      if (stored) await widePair.store();
+      // Dynamic flat non-null `a @> b` (`selection === null`, hits `:1870`)
+      expect(
+        await widePair.compare("SELECT count(*)::int AS c FROM j_word_align WHERE a @> b"),
+      ).toBeNull();
+      expect(
+        await widePair.compare(
+          "SELECT count(a @> b)::int AS non_null, sum(CASE WHEN a @> b THEN 1 ELSE 0 END)::int AS trues FROM j_word_align",
+        ),
+      ).toBeNull();
+      // Constant object flat non-null `a @> '{"k":1}'` (`selection === null`, hits `:1782`)
+      expect(
+        await widePair.compare(
+          `SELECT count(a @> '{"k":1}'::jsonb)::int AS non_null, sum(CASE WHEN a @> '{"k":1}'::jsonb THEN 1 ELSE 0 END)::int AS trues FROM j_word_align`,
+        ),
+      ).toBeNull();
+      // Filtered flat non-null `a ? 'k' AND a @> b` (`selection !== null` fast path)
+      expect(
+        await widePair.compare(
+          "SELECT count(*)::int AS c FROM j_word_align WHERE a ? 'k' AND a @> b",
+        ),
+      ).toBeNull();
+      // Exact 64-row table (two full 32-bit validity words)
+      expect(
+        await widePair.compare("SELECT count(*)::int AS c FROM j_word_64 WHERE a @> b"),
+      ).toBeNull();
+      expect(
+        await widePair.compare(
+          `SELECT count(*)::int AS c FROM j_word_64 WHERE a @> '{"k":1}'::jsonb`,
+        ),
+      ).toBeNull();
+    }
+  } finally {
+    await widePair.close();
+  }
+
+  // Single-scalar array containment (`arrayContainsScalarSync` + last-key shortcut in `containsCompiledValue`)
+  await pair.run("DROP TABLE IF EXISTS j_scalar_arr");
+  await pair.run("CREATE TABLE j_scalar_arr (id INT PRIMARY KEY, doc JSONB NOT NULL)");
+  const arr500 = `[${Array.from({ length: 500 }, (_, i) => String(1000 + i)).join(",")}]`;
+  await pair.run(`
+    INSERT INTO j_scalar_arr VALUES
+      (1, ('{"a":1,"k":${arr500},"z":9}')::jsonb),
+      (2, '{"k":[1, 1.50, -0.0, -42, "hi", "a\\"b", true, false, null, [1499], {"x":1499}],"z":9}'::jsonb),
+      (3, '{"k":1499,"z":9}'::jsonb),
+      (4, '{"k":[]}'::jsonb),
+      (5, ('${arr500}')::jsonb),
+      (6, '[1.00, -0, "a\\"b", false, null, [99]]'::jsonb)
+  `);
+  for (const rhs of [
+    `'{"k":[1000]}'::jsonb`,
+    `'{"k":[1499]}'::jsonb`,
+    `'{"k":[1499.00]}'::jsonb`,
+    `'{"k":[7]}'::jsonb`,
+    `'{"k":[1.5]}'::jsonb`,
+    `'{"k":[0]}'::jsonb`,
+    `'{"k":[-0.0]}'::jsonb`,
+    `'{"k":[-42]}'::jsonb`,
+    `'{"k":["hi"]}'::jsonb`,
+    `'{"k":["a\\"b"]}'::jsonb`,
+    `'{"k":[true]}'::jsonb`,
+    `'{"k":[false]}'::jsonb`,
+    `'{"k":[null]}'::jsonb`,
+    `'{"k":[99]}'::jsonb`,
+    `'{"k":[1499],"z":9}'::jsonb`,
+    `'{"k":[1499],"z":8}'::jsonb`,
+    `'[1499]'::jsonb`,
+    `'1499'::jsonb`,
+    `'1'::jsonb`,
+    `'[1]'::jsonb`,
+    `'0'::jsonb`,
+    `'[-0]'::jsonb`,
+    `'"a\\"b"'::jsonb`,
+    `'["a\\"b"]'::jsonb`,
+    `'false'::jsonb`,
+    `'null'::jsonb`,
+    `'99'::jsonb`,
+    `'[99]'::jsonb`,
+  ]) {
+    expect(
+      await pair.compare(`SELECT id, doc @> ${rhs} AS hit FROM j_scalar_arr ORDER BY id`),
+      rhs,
+    ).toBeNull();
+  }
+  await pair.run("DROP TABLE IF EXISTS j_scalar_arr");
+}, 60_000);

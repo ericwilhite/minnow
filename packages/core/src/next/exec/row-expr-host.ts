@@ -53,13 +53,6 @@ interface SelectionSnapshot {
 
 const ALL_ROWS_SNAPSHOT: SelectionSnapshot = { rows: null, count: -1 };
 
-function snapshotSelection(rows: Selection | null): SelectionSnapshot {
-  if (rows === null) return ALL_ROWS_SNAPSHOT;
-  const copy = new Uint16Array(rows.count);
-  copy.set(rows.rows.subarray(0, rows.count));
-  return { rows: copy, count: rows.count };
-}
-
 function cloneSelection(rows: Selection | null): Selection | null {
   if (rows === null) return null;
   const copy = new Uint16Array(rows.count);
@@ -365,14 +358,8 @@ export class RowExpressionHost implements JsonHost {
     dependencies.clear();
   }
 
-  cached(node: SlicedEvalNode, rows: Selection | null): Vector | undefined {
-    if (
-      this.#completed.get(node) === this.#epoch &&
-      sameSelection(this.#valueRows.get(node), rows)
-    ) {
-      return this.#values.get(node);
-    }
-    return undefined;
+  get replaying(): boolean {
+    return this.#asyncMode;
   }
 
   evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
@@ -427,7 +414,8 @@ export class RowExpressionHost implements JsonHost {
       if (this.#suspendable) {
         this.#completed.set(node, this.#epoch);
         this.#values.set(node, step.value);
-        this.#valueRows.set(node, snapshotSelection(evalRows));
+        // `evalRows` was already freshly cloned above (or is `null`), so keep it directly.
+        this.#valueRows.set(node, evalRows ?? ALL_ROWS_SNAPSHOT);
       }
       return step.value;
     } catch (error) {
@@ -495,7 +483,7 @@ export class RowExpressionHost implements JsonHost {
           const value = await runSliced(job, this.slice, () => this.check());
           this.#completed.set(suspended.node, this.#epoch);
           this.#values.set(suspended.node, value);
-          this.#valueRows.set(suspended.node, snapshotSelection(suspended.rows));
+          this.#valueRows.set(suspended.node, suspended.rows ?? ALL_ROWS_SNAPSHOT);
         } catch (error) {
           suspended.node.discard(job);
           suspended.node.reset();
@@ -550,7 +538,7 @@ export class RowExpressionHost implements JsonHost {
           }
           this.#completed.set(request.node, this.#epoch);
           this.#values.set(request.node, value);
-          this.#valueRows.set(request.node, snapshotSelection(request.rows));
+          this.#valueRows.set(request.node, request.rows ?? ALL_ROWS_SNAPSHOT);
           return;
         } catch (error) {
           if (!(error instanceof RowRequest)) throw error;

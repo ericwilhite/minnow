@@ -480,6 +480,146 @@ function compilePattern(
   return { kind: "array", items, scalars, containers, bytesLen: end - start, hasArray: true };
 }
 
+/**
+ * Fast synchronous check whether canonical JSONB array `a[aStart..aEnd)` (starting at `[`)
+ * contains the normalized scalar `wanted`, avoiding per-element recursion and `skipValueSync`
+ * calls on plain numbers, strings, booleans, and null. Stops at the array's closing `]`, so
+ * `aEnd` may safely be an enclosing container's end.
+ */
+function arrayContainsScalarSync(
+  a: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  wanted: Extract<CompiledPattern, { kind: "scalar" }>,
+): boolean {
+  const b = wanted.bytes;
+  const bStart = wanted.start;
+  const bEnd = wanted.end;
+  const bLen = bEnd - bStart;
+  const bFirst = wanted.first;
+  let at = aStart + 1;
+  if (bFirst === 45 || (bFirst >= 48 && bFirst <= 57)) {
+    while (at < aEnd) {
+      let c = a[at] ?? CLOSE_ARRAY;
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        at++;
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return false;
+      if (c === 45 || (c >= 48 && c <= 57)) {
+        let p = at + 1;
+        let hasDot = false;
+        while (p < aEnd) {
+          const ch = a[p] ?? 0;
+          if (ch === COMMA || ch === CLOSE_ARRAY || ch === 32 || ch === 9 || ch === 10 || ch === 13)
+            break;
+          if (ch === 46) hasDot = true;
+          p++;
+        }
+        if (!hasDot && !(c === 45 && p - at === 2 && a[at + 1] === 48)) {
+          if (c === bFirst && p - at === bLen && equalBytes(a, at + 1, b, bStart + 1, bLen - 1))
+            return true;
+        } else if (sameScalarRange(a, at, p, b, bStart, bEnd, true)) {
+          return true;
+        }
+        at = p;
+      } else if (c === QUOTE) {
+        at = skipStringSync(a, at, aEnd);
+        if (at < 0) throw new TypeError("Malformed stored JSON");
+      } else if (c === OPEN_OBJECT || c === OPEN_ARRAY) {
+        at = skipValueSync(a, at, aEnd);
+        if (at < 0) throw new TypeError("Malformed stored JSON");
+      } else {
+        at++;
+        while (at < aEnd) {
+          c = a[at] ?? 0;
+          if (c === COMMA || c === CLOSE_ARRAY || c === 32 || c === 9 || c === 10 || c === 13)
+            break;
+          at++;
+        }
+      }
+      if (a[at] === COMMA) {
+        at++;
+        if (a[at] === 32) at++;
+      } else {
+        while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+        if (a[at] === COMMA) at++;
+      }
+    }
+    return false;
+  }
+  if (bFirst === QUOTE) {
+    while (at < aEnd) {
+      let c = a[at] ?? CLOSE_ARRAY;
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        at++;
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return false;
+      if (c === QUOTE) {
+        const vEnd = skipStringSync(a, at, aEnd);
+        if (vEnd < 0) throw new TypeError("Malformed stored JSON");
+        if (vEnd - at === bLen && equalBytes(a, at + 1, b, bStart + 1, bLen - 2)) return true;
+        at = vEnd;
+      } else if (c === OPEN_OBJECT || c === OPEN_ARRAY) {
+        at = skipValueSync(a, at, aEnd);
+        if (at < 0) throw new TypeError("Malformed stored JSON");
+      } else {
+        at++;
+        while (at < aEnd) {
+          c = a[at] ?? 0;
+          if (c === COMMA || c === CLOSE_ARRAY || c === 32 || c === 9 || c === 10 || c === 13)
+            break;
+          at++;
+        }
+      }
+      if (a[at] === COMMA) {
+        at++;
+        if (a[at] === 32) at++;
+      } else {
+        while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+        if (a[at] === COMMA) at++;
+      }
+    }
+    return false;
+  }
+  while (at < aEnd) {
+    let c = a[at] ?? CLOSE_ARRAY;
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      at++;
+      continue;
+    }
+    if (c === CLOSE_ARRAY) return false;
+    if (c === bFirst) {
+      const vEnd = skipValueSync(a, at, aEnd);
+      if (vEnd < 0) throw new TypeError("Malformed stored JSON");
+      if (vEnd - at === bLen && equalBytes(a, at, b, bStart, bLen)) return true;
+      at = vEnd;
+    } else if (c === QUOTE) {
+      at = skipStringSync(a, at, aEnd);
+      if (at < 0) throw new TypeError("Malformed stored JSON");
+    } else if (c === OPEN_OBJECT || c === OPEN_ARRAY) {
+      at = skipValueSync(a, at, aEnd);
+      if (at < 0) throw new TypeError("Malformed stored JSON");
+    } else {
+      at++;
+      while (at < aEnd) {
+        c = a[at] ?? 0;
+        if (c === COMMA || c === CLOSE_ARRAY || c === 32 || c === 9 || c === 10 || c === 13) break;
+        at++;
+      }
+    }
+    if (a[at] === COMMA) {
+      at++;
+      if (a[at] === 32) at++;
+    } else {
+      while (at < aEnd && isSpace(a[at] ?? 0)) at++;
+      if (a[at] === COMMA) at++;
+    }
+  }
+  return false;
+}
+
 /** Zero-allocation containment check against a precompiled constant RHS (synchronous for small values). */
 function containsCompiledValue(
   a: Uint8Array,
@@ -491,27 +631,7 @@ function containsCompiledValue(
   if (aStart < aEnd && isSpace(a[aStart] ?? 0)) aStart = skipSpaceSync(a, aStart, aEnd);
   const aFirst = a[aStart] ?? 0;
   if (depth === 0 && aFirst === OPEN_ARRAY && pattern.kind === "scalar") {
-    let at = aStart + 1;
-    while (at < aEnd) {
-      const c = a[at] ?? CLOSE_ARRAY;
-      if (isSpace(c)) {
-        at++;
-        continue;
-      }
-      if (c === CLOSE_ARRAY) return false;
-      const vStart = at;
-      const vEnd = skipValueSync(a, at, aEnd);
-      if (vEnd < 0) throw new TypeError("Malformed stored JSON");
-      if (
-        !isContainer(c) &&
-        sameScalarRange(a, vStart, vEnd, pattern.bytes, pattern.start, pattern.end, true)
-      )
-        return true;
-      at = vEnd;
-      while (at < aEnd && isSpace(a[at] ?? 0)) at++;
-      if (a[at] === COMMA) at++;
-    }
-    return false;
+    return arrayContainsScalarSync(a, aStart, aEnd, pattern);
   }
   if (pattern.kind === "scalar") {
     if (isContainer(aFirst)) return false;
@@ -580,6 +700,17 @@ function containsCompiledValue(
         while (at < aEnd && isSpace(a[at] ?? 0)) at++;
       }
       const vStart = at;
+      if (cmp === 0 && ei + 1 === n) {
+        const val = entry.value;
+        if (
+          val.kind === "array" &&
+          val.scalars === null &&
+          val.items.length === 1 &&
+          val.items[0]?.kind === "scalar"
+        ) {
+          return a[vStart] === OPEN_ARRAY && arrayContainsScalarSync(a, vStart, aEnd, val.items[0]);
+        }
+      }
       const vEnd = skipValueSync(a, at, aEnd);
       if (vEnd < 0) throw new TypeError("Malformed stored JSON");
       if (cmp === 0) {
@@ -664,6 +795,10 @@ function containsCompiledValue(
     return true;
   }
   for (const wanted of pattern.items) {
+    if (wanted.kind === "scalar") {
+      if (!arrayContainsScalarSync(a, aStart, aEnd, wanted)) return false;
+      continue;
+    }
     let found = false;
     let at = aStart + 1;
     while (at < aEnd) {
@@ -1704,35 +1839,60 @@ class JsonInspect implements Compiled, SlicedEvalNode {
       first.form === "flat" &&
       first.validity === null &&
       second.form === "flat" &&
-      second.validity === null &&
-      selection === null
+      second.validity === null
     ) {
-      for (let row = 0; row < count; row++) {
-        const aStart = aOffsets[row] ?? 0;
-        const aEnd = aOffsets[row + 1] ?? 0;
-        const bStart = bOffsets[row] ?? 0;
-        const bEnd = bOffsets[row + 1] ?? 0;
-        const aLen = aEnd - aStart;
-        const bLen = bEnd - bStart;
-        values[row] =
-          aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
-            ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
-            : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
-        workBytes += aLen + bLen;
-        if (
-          slice !== null &&
-          ((row & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
-            workBytes >= INSPECT_CHECK_BYTES)
-        ) {
-          workBytes = 0;
-          if (slice.due()) yield;
+      if (selection === null) {
+        for (let row = 0; row < count; row++) {
+          const aStart = aOffsets[row] ?? 0;
+          const aEnd = aOffsets[row + 1] ?? 0;
+          const bStart = bOffsets[row] ?? 0;
+          const bEnd = bOffsets[row + 1] ?? 0;
+          const aLen = aEnd - aStart;
+          const bLen = bEnd - bStart;
+          values[row] =
+            aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
+              ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
+              : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
+          workBytes += aLen + bLen;
+          if (
+            slice !== null &&
+            ((row & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
+              workBytes >= INSPECT_CHECK_BYTES)
+          ) {
+            workBytes = 0;
+            if (slice.due()) yield;
+          }
         }
-      }
-      const words = (count + 31) >>> 5;
-      for (let w = 0; w < words - 1; w++) validity[w] = 0xffff_ffff;
-      if (words > 0) {
-        const rem = count & 31;
-        validity[words - 1] = rem === 0 ? 0xffff_ffff : (1 << rem) - 1;
+        const words = (count + 31) >>> 5;
+        for (let w = 0; w < words - 1; w++) validity[w] = 0xffff_ffff;
+        if (words > 0) {
+          const rem = count & 31;
+          validity[words - 1] = rem === 0 ? 0xffff_ffff : (1 << rem) - 1;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = rows[k] ?? 0;
+          const aStart = aOffsets[row] ?? 0;
+          const aEnd = aOffsets[row + 1] ?? 0;
+          const bStart = bOffsets[row] ?? 0;
+          const bEnd = bOffsets[row + 1] ?? 0;
+          const aLen = aEnd - aStart;
+          const bLen = bEnd - bStart;
+          values[row] =
+            aLen < INSPECT_CHECK_BYTES && bLen < INSPECT_CHECK_BYTES && aLen * bLen < 65_536
+              ? +containsRangeSync(aBytes, aStart, aEnd, bBytes, bStart, bEnd)
+              : +(yield* containsRangeJob(aBytes, aStart, aEnd, bBytes, bStart, bEnd, slice));
+          validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+          workBytes += aLen + bLen;
+          if (
+            slice !== null &&
+            ((k & (INSPECT_CHECK_ROWS - 1)) === INSPECT_CHECK_ROWS - 1 ||
+              workBytes >= INSPECT_CHECK_BYTES)
+          ) {
+            workBytes = 0;
+            if (slice.due()) yield;
+          }
+        }
       }
     } else {
       for (let k = 0; k < count; k++) {
