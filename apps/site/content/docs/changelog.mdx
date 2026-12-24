@@ -337,6 +337,14 @@ for the semver and stored-format compatibility policy.
   and names a number, date, or other fixed-size column twice, such as
   `SELECT id, id AS key FROM t ORDER BY id LIMIT 3`, failed with "Invalid memory read columns" while
   the table's newest rows were still in memory. It now returns the rows.
+- **Fast `checkIntegrity()` under a small memory cap (`@minnowdb/core`).** The check no longer reads the
+  same pages again and again when an index does not fit in memory. It finds the same problems as before.
+  To check a large index it may write temporary data, but not when the store is nearly full. When other
+  queries hold the memory it needs, it no longer reports a sound index as corrupt: it waits, checks more
+  slowly, or fails with `53200`. A check that cannot go on for another reason, such as a failed read,
+  now fails with that error instead of reporting damage. `db.close()` now ends running and queued
+  checks at once, where it used to wait for all of them.
+  A custom store may add the optional `StoreSession.estimateRoom()` to say how much it can still hold.
 - **Errors past a `LIMIT` (`@minnowdb/core`).** A query that already has the rows its `LIMIT` asks
   for no longer fails because of a later row, and `nextval()` no longer runs for rows it does not
   return. This happened above a window function, a sort, a join, or `UNION ALL`, as in

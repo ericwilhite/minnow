@@ -38,6 +38,21 @@ export const COMPACTION_UNDO_REACH = [
   "compacted with tables only able to flush together",
 ] as const;
 
+/** next/write/index-check.test.ts: the indexes compared with their rows, and how. */
+export const INDEX_CHECK_REACH = [
+  "a sound index",
+  "missing entries",
+  "orphan entries",
+  "entries of deleted rows",
+  "over 1,000 rows in flushed groups",
+  "rows in memtables",
+  "a null in a later key column",
+  "in order, nothing written",
+  "sorted in pieces",
+  "pieces merged",
+  "damage of both kinds, sorted in pieces",
+] as const;
+
 /** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
 export const COMPACTION_TYPES_REACH = [
   "rows rewritten",

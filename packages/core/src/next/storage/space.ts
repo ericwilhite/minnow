@@ -1820,11 +1820,10 @@ class Space implements ExtentSpace {
       try {
         await this.#auditNow(epoch, signal);
       } catch (error) {
-        if (signal?.aborted === true || !this.#sameEpoch(epoch)) {
-          if (signal?.aborted === true) throw error;
-          continue;
-        }
-        throw error;
+        // Beside a mutation, what it found may be that mutation half done.
+        signal?.throwIfAborted();
+        if (this.#sameEpoch(epoch)) throw error;
+        continue;
       }
       if (this.#sameEpoch(epoch)) return;
       const pause = pauseIfDue();
@@ -1939,7 +1938,9 @@ class Space implements ExtentSpace {
                 const offset = this.#map.runOffset(run),
                   length = this.#map.runLength(run++);
                 if (offset < first || offset + length > last)
-                  throw new Error("Extent audit: tracked free run overlaps owned space");
+                  throw new StoreCorruptionError(
+                    "Extent audit: tracked free run overlaps owned space",
+                  );
                 tracked += length;
               }
             };
@@ -1950,15 +1951,15 @@ class Space implements ExtentSpace {
                   if (pending !== undefined) await pending;
                 }
                 if (pairs.offset < cursor)
-                  throw new Error("Extent audit: space is accounted twice");
+                  throw new StoreCorruptionError("Extent audit: space is accounted twice");
                 if (pairs.offset > cursor) gap(cursor, pairs.offset);
                 cursor = pairs.offset + this.#map.sizeOf(pairs.length);
               }
               if (cursor > this.#map.end)
-                throw new Error("Extent audit: owned space is past allocator end");
+                throw new StoreCorruptionError("Extent audit: owned space is past allocator end");
               gap(cursor, this.#map.end);
               if (run !== this.#map.runCount || gapBytes - tracked !== this.#map.untrackedFreeBytes)
-                throw new Error(
+                throw new StoreCorruptionError(
                   "Extent audit: allocated but unaccounted space (a leak or incorrect untracked-free debt)",
                 );
             } finally {
@@ -2046,7 +2047,7 @@ class Space implements ExtentSpace {
           }
           const state = this.#map.allocationState(pairs.offset, pairs.length);
           if (state === "free" || state === "outside")
-            throw new Error(
+            throw new StoreCorruptionError(
               `Extent audit: the ${label} root's extent at ${String(pairs.offset)} is free`,
             );
         }
