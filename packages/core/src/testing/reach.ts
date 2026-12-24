@@ -12387,6 +12387,19 @@ export const MIXED_LOAD_PRESSURE_REACH = [
   "cursor finished beside the load",
 ] as const;
 
+/** Up to twenty statements at once at 22 and 32 MB (next/testing/mixed-crowd-pressure.test.ts). */
+export const MIXED_CROWD_REACH = [
+  "indexes replaced twice in one transaction",
+  "indexes replaced in two transactions",
+  "an index of the large table replaced",
+  "a large transaction committed",
+  "a large transaction rolled back",
+  "a cursor held its memory while others waited",
+  "a reindex finished",
+  "a compaction finished",
+  "a statement refused for memory",
+] as const;
+
 /** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.ts). */
 export const WRITE_FORM_PRESSURE_REACH = [
   "finished: update",
