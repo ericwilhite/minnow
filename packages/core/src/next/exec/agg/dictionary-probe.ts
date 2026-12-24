@@ -21,7 +21,7 @@ import { YIELD_INTERVAL_MS } from "../pipeline.js";
 import { TableScan } from "../table-scan.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { MemoryAdmissionError, batchTargetFor, type Grant } from "../../memory/governor.js";
-import { ParseBudgetError } from "../../format/manifest-codec.js";
+import { ParseBudgetError } from "../../page/group-aggregate.js";
 import { SnapshotReleasedError } from "../../access/snapshot.js";
 import { GROUP_PROBE_BYTES, GroupPartitionProbe, type PartitionBounds } from "./partition-probe.js";
 
