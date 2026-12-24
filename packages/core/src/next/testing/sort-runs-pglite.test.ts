@@ -1571,7 +1571,6 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
             abort: () => undefined,
           },
         );
-        const enc = new TextEncoder();
         const makeCol = (t: PhysicalType, at: number, len: number, colIdx: number): Vector => {
           if (colIdx === 0) {
             return vectorOf(
@@ -1610,9 +1609,7 @@ describe("sort run batching, exact reserves, and balanced merges across cap swee
           if (t.kind === "bytes") {
             const width = shape.textLen ?? 128;
             const vals = Array.from({ length: len }, () =>
-              rng() < shape.nullRate
-                ? null
-                : enc.encode(`b${String(int(1000))}${"z".repeat(width)}`),
+              rng() < shape.nullRate ? null : `b${String(int(1000))}${"z".repeat(width)}`,
             );
             return vectorOf(BYTES_TYPE, vals);
           }
