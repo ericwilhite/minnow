@@ -12840,6 +12840,17 @@ export const WAIT_CYCLES_REACH = [
   "refused with 53200",
 ] as const;
 
+/** A new index, then writes that visit it, in one transaction (next/testing/index-then-write.test.ts). */
+export const INDEX_THEN_WRITE_REACH = [
+  "a statement that matches no row",
+  "keys moved",
+  "a second statement after the first",
+  "child rows follow",
+  "rolled back",
+  "another client reads beside it",
+  "at the smallest cap",
+] as const;
+
 /** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.fixture.ts). */
 export const WRITE_FORM_PRESSURE_REACH = [
   "finished: update",
