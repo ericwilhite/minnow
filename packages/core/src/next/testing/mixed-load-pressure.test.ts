@@ -44,9 +44,14 @@ afterEach(() => {
  * Refusals for memory that do not yet carry SQLSTATE 53200, found with this load and reported with
  * it: a spilling GROUP BY's output (`HashHeadroomError`), and `checkIntegrity()`'s own metadata reads
  * (`ParseBudgetError`). They end the statement and change nothing, so they are not this suite's
- * law; remove each here when it is typed. Any other error fails the case.
+ * law; remove each here when it is typed. Any other error fails the case, and so does one of these
+ * from any other statement.
  */
-const UNTYPED_REFUSALS = new Set(["HashHeadroomError", "ParseBudgetError"]);
+const UNTYPED_REFUSALS: Readonly<Record<string, string>> = {
+  "GROUP BY k": "HashHeadroomError",
+  "GROUP BY n, k": "HashHeadroomError",
+  "checkIntegrity()": "ParseBudgetError",
+};
 
 const MIXES = ["check", "reindex", "compact", "group", "cursor"] as const;
 type Mix = (typeof MIXES)[number];
@@ -92,7 +97,7 @@ it.each(MIXES.flatMap((mix) => seeds.map((seed) => [mix, seed] as const)))(
         return true;
       } catch (error) {
         const { name: kind, sqlState } = error as Error & { sqlState?: string };
-        if (sqlState !== "53200" && !UNTYPED_REFUSALS.has(kind)) throw error;
+        if (sqlState !== "53200" && kind !== UNTYPED_REFUSALS[name]) throw error;
         return false;
       } finally {
         running.delete(session);
@@ -146,8 +151,13 @@ it.each(MIXES.flatMap((mix) => seeds.map((seed) => [mix, seed] as const)))(
         }
       },
     };
+    const statement: Partial<Record<Mix, string>> = {
+      check: "checkIntegrity()",
+      group: "GROUP BY n, k",
+    };
     const besideOnce = async () => {
-      if (await run(mix, mix, beside[mix])) reach.reach(`${mix} finished beside the load`);
+      if (await run(mix, statement[mix] ?? mix, beside[mix]))
+        reach.reach(`${mix} finished beside the load`);
     };
     const until = Date.now() + LOAD_MS;
     const loop = async (step: () => Promise<void>) => {
