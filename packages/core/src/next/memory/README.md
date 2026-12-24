@@ -904,16 +904,34 @@ recovery) leaves `statementWaits` unset, and waits for those events.
 that a figure leaves out counts as finite, and the wait for it would never end. So the governor also
 watches itself while anything waits (`watchQuiet`), whatever asked: a row read, the growth of a
 commit, or the buffers of a statement's own query. When nothing moves for three 100 ms ticks, and
-nothing that runs could free memory (`#stuckRequest`), the youngest waiting statement is refused
-(53200); the rest go on, or are judged again. Running work holds a grant while it runs, so a grant
-that nobody waiting keeps means "not stuck". The write path is the exception and registers itself
-(`QuietOwner`): `still` says whether it runs a flush, a merge or a commit of its own, `keeps` names
-what the statement with the writer's turn holds, `taken` whether anyone has the turn. All a
-statement keeps must be named there (`StatementImpl.keptWhileWaiting`): its query's grants
-(`QueryRuntime.keep` for one made beside the plan) and its native root's (`rootGrants`). One left out
-looks like running work, and the wait is never refused. A statement that does not hold the turn
-still waits for a parked cursor, a live query, or an open transaction between statements: those are
-their callers' to end.
+nothing that runs could free memory (`#stuckWait`), the youngest waiting statement is refused
+(53200); the rest go on, or are judged again.
+
+- **What runs.** Running work holds a grant while it runs, so a grant that nobody waiting keeps means
+  "not stuck". The write path's own work (a flush, a merge, a commit's encoding, maintenance, a log
+  append) holds none, so the write path registers itself (`QuietOwner`), and one rule covers all of
+  it: work runs while one of its storage operations is in flight (`still`,
+  `storage/operations.ts`), and it moves whenever an operation starts or settles, or long work
+  resumes after a yield (`moved`). Everything else such work can wait for is in this worker: memory,
+  a lock, or other such work. Nothing says that it runs because it has begun: a flush whose growth is
+  queued frees nothing. Resumed yields count for the whole worker, so a second database that computes
+  in the same worker puts a refusal off while it computes.
+- **What the writer's turn keeps.** `keeps` names what the statement with the turn holds, `taken`
+  says whether anyone has the turn. All a statement keeps must be named there
+  (`StatementImpl.keptWhileWaiting`): its query's grants (`QueryRuntime.keep` for one made beside the
+  plan) and its native root's (`rootGrants`). One left out looks like running work, and the wait is
+  never refused.
+- **Waits that ask for nothing.** A statement can wait for the writer's own flush, for a merge, or
+  for older readers to leave, and those may wait for memory. It registers that wait (`waitForWork`,
+  `#besideOwnWork`), which keeps the watch going with every queue empty. It is refused only when no
+  request can be: refusing a request may be all it waits for. A statement must never wait for what
+  its own query holds: nothing here can see that wait's end (a native write step waited for rows its
+  own source read had borrowed).
+- **What is left waiting.** A request without the turn waits for a parked cursor, a live query, or an
+  open transaction that runs no writing statement (`idleTransaction`): those are their callers' to
+  end. An app that awaits such a request inside its own transaction waits until the transaction's
+  idle timeout (30 s) ends it. While the statement with the turn runs or waits, the request is
+  refused like any other, transient (`overCap: false`): what that statement keeps comes back.
 
 Three waits of a statement never ask the governor themselves, and could still end up waiting for
 the statement's own memory:

@@ -364,9 +364,14 @@ for the semver and stored-format compatibility policy.
   running, and every other connection waited with it. One that fired a row trigger could first run
   for a minute. Such statements now need less memory and finish: at 32 MB, up to about 50,000 rows
   of a table with three indexes. A larger one is refused with `53200`, and the database stays
-  usable. The same holds for every other statement that waits for memory: when nothing that still
-  runs can free it, the statement is refused instead of waiting. A few statements that moved every
-  key also ended with a database that refused all later statements until it was opened again.
+  usable. The same holds for other statements that wait for memory, or for a background write that
+  waits for memory: when nothing that still runs can free it, a statement is refused instead of
+  waiting for good. Run it again when `err.overCap` is `false`; otherwise use smaller batches or a
+  higher `memoryLimitBytes`. One wait remains: a query can wait for the memory of another
+  connection's open transaction until that transaction ends, so do not wait for a large query on a
+  second connection inside a transaction (see [Memory](/docs/engine/memory)). A few statements that
+  moved every key also ended with a database that refused all later statements until it was opened
+  again.
 - **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
   could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
   It now returns its rows.

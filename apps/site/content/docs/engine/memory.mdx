@@ -65,6 +65,10 @@ Open live queries keep memory too: each one's SQL, parameters and bookkeeping st
 
 An open `cursor()` keeps memory while it waits for you to read its next frame: the frames it has ready, its working memory, and the older row versions its snapshot still needs (a cursor reads the table as it was when it opened, so rows rewritten since then stay in memory until it finishes). A statement that cannot fit beside that memory is refused at once with `err.overCap` `false` (`retryable`), and the cursor keeps working. This happens most often to a write issued inside a `for await` loop over a cursor: read further or finish the cursor (or `break` out of the loop), then retry. A statement that could not fit even with every cursor and live query closed is refused with `err.overCap` `true`.
 
+A statement that needs memory other work still uses waits for that work, and runs when the memory is free. When nothing that still runs can free it, Minnow refuses a waiting statement with `53200` after a short time, usually well under a second, instead of letting it wait. Look at `err.overCap`: when it is `false`, run the same statement again; when it is `true`, use smaller batches or raise `memoryLimitBytes`.
+
+One wait can last longer: a statement can wait for memory that **another connection's open transaction** keeps. Only that transaction's end frees it, and Minnow cannot know when your code will end it. So do not wait for a large query on a second connection from inside a transaction. When the cap is small and the transaction has changed many rows, the query waits for the transaction and your code waits for the query. This ends when the transaction has been idle for `transactionIdleTimeoutMs` (30 seconds by default): it is rolled back with `25P03`, and the query runs. Run the query on the transaction itself, or before or after it.
+
 If a value is larger than 64 MiB and also larger than the cap allows (a 65 MiB value at a 64 MiB cap), the memory check can refuse it with `53200` before the 64 MiB limit refuses it with `54000`.
 
 ## Deletion-mark accounting
