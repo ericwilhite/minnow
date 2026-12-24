@@ -3108,11 +3108,11 @@ describe("window: a streamed partition across ring slides", () => {
       true,
     );
     try {
-      // 1. Arriving group by group in descending key order (150 rows/group across 400 groups =
-      //    60,000 rows, k = 100): every row after the first 100 per group evicts one row, so
-      //    40,000 live rows and 20,000 evicted (>= 16,384, < liveRows). Amortized trigger stays false.
-      const rows: Row[] = Array.from({ length: 60_000 }, (_, i) => [
-        Math.floor(i / 150),
+      // 1. Arriving group by group in descending key order (145 rows/group across 400 groups =
+      //    58,000 rows, k = 100): 40,000 live rows and 18,000 evicted (>= 16,384, but
+      //    evicted * 2 < liveRows). Amortized trigger stays false.
+      const rows: Row[] = Array.from({ length: 58_000 }, (_, i) => [
+        Math.floor(i / 145),
         1_000_000 - i,
         i,
       ]);
@@ -3120,10 +3120,10 @@ describe("window: a streamed partition across ring slides", () => {
         expect(topK.add(batch)).toBe(true);
       }
       expect(topK.liveRows).toBe(40_000);
-      expect(topK.evicted).toBe(20_000);
+      expect(topK.evicted).toBe(18_000);
       expect(topK.needsCompaction()).toBe(false);
-      // Peer link arrays (12 bytes/row across capacity >= 60,000) are charged inside chargedBytes.
-      expect(topK.chargedBytes).toBeGreaterThanOrEqual(60_000 * (12 + 12 + 9));
+      // Peer link arrays (12 bytes/row across capacity >= 58,000) are charged inside chargedBytes.
+      expect(topK.chargedBytes).toBeGreaterThanOrEqual(58_000 * (12 + 12 + 9));
 
       // 2. Cooperative compactJob yields multiple times under a 0 ms slice budget and preserves
       //    exact live rows and ranks.

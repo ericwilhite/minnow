@@ -1142,7 +1142,7 @@ export class WindowOperator implements Operator {
             : this.#grant.held;
           const otherAllocated = Math.max(0, this.#grant.allocated - topK.chargedBytes);
           const room = Math.max(0, Math.min(cap, grantCap) - otherAllocated);
-          if (topK.needsCompaction(room)) {
+          if (topK.needsCompaction()) {
             this.#pending = this.#track(this.#compactTopK().then(() => undefined));
             return "blocked";
           }

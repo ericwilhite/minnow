@@ -2053,6 +2053,7 @@ export class GroupedTopK {
   compactions = 0;
   #storedRows = 0;
   #evicted = 0;
+  #compactFailed = false;
   #chargedBytes = 0;
   readonly charge: ByteCharge;
   #keyCap = 0;
@@ -2811,12 +2812,14 @@ export class GroupedTopK {
       this.#replaceKeys(nextKeys, nextPeerNext, nextPeerTail, nextPeerCount, cap);
       this.#storedRows = liveCount;
       this.#evicted = 0;
+      this.#compactFailed = false;
       this.compactions++;
       committed = true;
       return true;
     } finally {
       liveOwner.release();
       if (!committed) {
+        this.#compactFailed = true;
         nextStore?.close();
         nextKeysOwner?.release();
       }
