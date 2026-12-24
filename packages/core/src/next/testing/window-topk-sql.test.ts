@@ -601,6 +601,175 @@ it("keeps bounded top-K memory proportional to groups*k, returns from GroupedRow
         `${sql} must spill under 14 MB cap to exercise spilled cut`,
       ).toBeGreaterThan(0);
     }
+
+    // 5. P2-2 #1 (kills return-refused-chunk-lost):
+    //    When #switchGroupedToTopK() drains GroupedRows chunks back into GroupedTopK and
+    //    topK.add(raw) is refused mid-drain, the refused chunk `raw` must still reach `this.#sort`.
+    {
+      let groupedAdded = false;
+      let refusedChunk = false;
+      let topKAddsAfterGrouped = 0;
+      const origGroupedAdd = Object.getOwnPropertyDescriptor(GroupedRows.prototype, "add")
+        ?.value as GroupedRows["add"];
+      const origTopKAdd = Object.getOwnPropertyDescriptor(GroupedTopK.prototype, "add")
+        ?.value as GroupedTopK["add"];
+      const gSpy = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        groupedAdded = true;
+        return origGroupedAdd.call(this, batch);
+      });
+      const tkSpy = vi.spyOn(GroupedTopK.prototype, "add").mockImplementation(function (
+        this: GroupedTopK,
+        batch,
+      ) {
+        if (groupedAdded) {
+          topKAddsAfterGrouped++;
+          if (topKAddsAfterGrouped === 2) {
+            refusedChunk = true;
+            return false;
+          }
+        }
+        return origTopKAdd.call(this, batch);
+      });
+      const gov = new Governor(64 << 20);
+      try {
+        const sql =
+          "SELECT count(*)::int AS c, sum(id)::bigint AS sid, sum(r)::bigint AS sr FROM (SELECT id, p2k, v, row_number() OVER (PARTITION BY p2k ORDER BY v, id) AS r FROM wr3 WHERE id > 0) s WHERE r <= 16";
+        await same(sql, gov);
+        expect(refusedChunk, "must refuse a chunk inside #switchGroupedToTopK").toBe(true);
+      } finally {
+        gSpy.mockRestore();
+        tkSpy.mockRestore();
+      }
+    }
+
+    // 6. P2-2 #2 (kills batch-after-return-lost):
+    //    When GroupedRows.add(batch) is refused while #canReturnToTopK(grouped, true) is true
+    //    (groups * k * 4 <= grouped.rows * 3), #switchGroupedToTopK() succeeds and the triggering
+    //    `batch` must be added to `this.#groupedTopK` rather than dropped.
+    {
+      let refusedOnReturn = false;
+      const origGroupedAdd = Object.getOwnPropertyDescriptor(GroupedRows.prototype, "add")
+        ?.value as GroupedRows["add"];
+      const gSpy = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        if (!refusedOnReturn && this.rows >= 45_000) {
+          refusedOnReturn = true;
+          return false;
+        }
+        return origGroupedAdd.call(this, batch);
+      });
+      const gov = new Governor(64 << 20);
+      try {
+        const sql =
+          "SELECT count(*)::int AS c, sum(id)::bigint AS sid, sum(r)::bigint AS sr FROM (SELECT id, p2k, v, row_number() OVER (PARTITION BY p2k ORDER BY v, id) AS r FROM wr3 WHERE id > 0) s WHERE r <= 16";
+        await same(sql, gov);
+        expect(refusedOnReturn, "must refuse GroupedRows.add when #canReturnToTopK holds").toBe(
+          true,
+        );
+      } finally {
+        gSpy.mockRestore();
+      }
+    }
+
+    // 7. P2-2 #3 (kills spill-partition-ids-from-0):
+    //    A TEXT partition column (`pt`, skippedPartition = true) with >= 2 store chunks (> 2,048
+    //    live rows) when #fallbackTopK() drains near the end of input must reconstruct chunk 1's
+    //    partition strings from `gids` starting at `at = offsets[1] > 0`, not `0`.
+    {
+      let triggeredFallback = false;
+      const origTopKAdd = Object.getOwnPropertyDescriptor(GroupedTopK.prototype, "add")
+        ?.value as GroupedTopK["add"];
+      const tkSpy = vi.spyOn(GroupedTopK.prototype, "add").mockImplementation(function (
+        this: GroupedTopK,
+        batch,
+      ) {
+        if (
+          !triggeredFallback &&
+          this.skippedPartition &&
+          this.rowsIn >= 65_000 &&
+          this.store.chunkCount >= 2
+        ) {
+          triggeredFallback = true;
+          return false;
+        }
+        return origTopKAdd.call(this, batch);
+      });
+      const gov = new Governor(64 << 20);
+      try {
+        const sql =
+          "SELECT pt, count(*)::int AS c, sum(id)::bigint AS sid FROM (SELECT id, pt, v, row_number() OVER (PARTITION BY pt ORDER BY v, id) AS r FROM wr3) s WHERE r <= 4 GROUP BY pt ORDER BY pt NULLS LAST LIMIT 50";
+        await same(sql, gov);
+        expect(
+          triggeredFallback,
+          "must trigger #fallbackTopK with skippedPartition and >= 2 chunks",
+        ).toBe(true);
+      } finally {
+        tkSpy.mockRestore();
+      }
+    }
+
+    // 8. P2-1 (spilled per-group cut backoff + GroupedRows.releaseTracking keeps "keys" mode):
+    //    Capture the real `WindowProfile` (including `sort.thresholdBytes`, `sort.mode`,
+    //    `sort.spilledRuns`, and `groupedFallbacks`).
+    const captureWindowProfile = async (
+      sql: string,
+      gov: Governor,
+    ): Promise<WindowOperator["profile"]> => {
+      let lastProfile: WindowOperator["profile"] | undefined;
+      const desc = Object.getOwnPropertyDescriptor(WindowOperator.prototype, "profile") as
+        { get?: (this: WindowOperator) => WindowOperator["profile"] } | undefined;
+      const origGet = desc?.get;
+      if (origGet === undefined) throw new Error("Missing WindowOperator.profile getter");
+      const spy = vi.spyOn(WindowOperator.prototype, "profile", "get").mockImplementation(function (
+        this: WindowOperator,
+      ) {
+        const p = origGet.call(this);
+        lastProfile = p;
+        return p;
+      });
+      try {
+        await same(sql, gov);
+        if (lastProfile === undefined) throw new Error("WindowOperator.profile was not read");
+        return lastProfile;
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    //    (a) When spilled runs drop < 25% of rows (k = 4 on 5-row groups in run 0 of wspill:
+    //    20% dropped, yet every group reaches inGroup === 4), `#spillRun` must skip
+    //    `#setGroupThresholds` (thresholdBytes === 0) rather than charging thresholds per run.
+    {
+      const gov = new Governor(14 << 20);
+      const sql =
+        "SELECT count(*)::int AS c, sum(length(w))::bigint AS sw FROM (SELECT id, p, p2, v, w, row_number() OVER (PARTITION BY p, p2 ORDER BY v, id) AS r FROM wspill) s WHERE r <= 4";
+      const wp = await captureWindowProfile(sql, gov);
+      expect(wp.sort.runs, "must spill multiple runs under 14 MB cap").toBeGreaterThan(0);
+      expect(
+        wp.sort.thresholdBytes,
+        "low-savings spilled cut must not build per-group thresholds",
+      ).toBe(0);
+    }
+    //    (b) When GroupedRows overflows and falls back to GroupTopKOperator, releasing tracking
+    //    first keeps the sorter in fast `"keys"` mode instead of starving it into `"compare"` mode.
+    {
+      const releaseSpy = vi.spyOn(GroupedRows.prototype, "releaseTracking");
+      const gov = new Governor(14 << 20);
+      try {
+        const sql =
+          "SELECT count(*)::int AS c, sum(length(w))::bigint AS sw FROM (SELECT id, p, v, w, row_number() OVER (PARTITION BY p ORDER BY v, id) AS r FROM wspill WHERE id > 0) s WHERE r <= 2000";
+        const wp = await captureWindowProfile(sql, gov);
+        expect(wp.groupedFallbacks, "must fall back from GroupedRows").toBeGreaterThan(0);
+        expect(releaseSpy, "must release GroupedRows tracking before fallback").toHaveBeenCalled();
+        expect(wp.sort.mode, "fallback sort must stay in keys mode").toBe("keys");
+      } finally {
+        releaseSpy.mockRestore();
+      }
+    }
   } finally {
     await core.close();
     await pg.exec("DROP TABLE IF EXISTS wr3; DROP TABLE IF EXISTS wspill");

@@ -582,6 +582,10 @@ class Sorter {
   #partDictNull = -1;
   #partDictBytes = 0;
   #lastSurvivors = 0;
+  /** Spilled per-group cut backoff: skip cutting + threshold updates when cutting drops too little. */
+  #spillCutNext = 0;
+  #spillCutGap = 2;
+  #spillLastRejected = 0;
   /**
    * Top-N: bytes held for the next compaction's store, so a full grant can always compact
    * rather than spill: the chunks for `keep` rows (`fixedBytes`, initial arenas included), and
@@ -1465,6 +1469,21 @@ class Sorter {
         }
       return ids.subarray(0, n);
     }
+    if (keep >= 4) {
+      // Any contiguous partition of > keep rows must contain two indices `step = floor(keep / 2)`
+      // apart (`a` and `a + step` for some multiple `a` of `step`). When no such pair shares a
+      // partition, every partition already has <= keep rows and nothing can be cut.
+      const step = keep >>> 1;
+      let mayCut = false;
+      for (let i = 0; i + step < ids.length; i += step) {
+        if (this.samePartitionIds(ids[i] ?? 0, ids[i + step] ?? 0)) {
+          mayCut = true;
+          break;
+        }
+        if (slice.tick()) yield;
+      }
+      if (!mayCut) return ids;
+    }
     let m = 0,
       inGroup = 0,
       rank = 1,
@@ -2171,52 +2190,66 @@ class Sorter {
     }
     if (ids === null) throw new RangeError("Sort scratch could not be allocated");
     if (this.spec.keep !== null && this.mode === "keys") {
-      ids = await this.sliced(this.cutJob(ids, this.slice));
-      if (this.spec.partition === 0 && this.spec.keep > 0 && ids.length >= this.spec.keep) {
-        const id = ids[this.spec.keep - 1] ?? 0;
-        let shouldTighten = false;
-        if (this.direct) {
-          const prev = this.#thresholdWords;
-          if (prev === null) shouldTighten = true;
-          else {
-            const next = this.#wordsOf(id);
-            for (let w = 0; w < PREFIX_WORDS; w++) {
-              const a = next[w] ?? 0;
-              const b = prev[w] ?? 0;
-              if (a !== b) {
-                shouldTighten = a < b;
-                break;
+      if (this.spec.partition === 0) {
+        ids = await this.sliced(this.cutJob(ids, this.slice));
+        if (this.spec.keep > 0 && ids.length >= this.spec.keep) {
+          const id = ids[this.spec.keep - 1] ?? 0;
+          let shouldTighten = false;
+          if (this.direct) {
+            const prev = this.#thresholdWords;
+            if (prev === null) shouldTighten = true;
+            else {
+              const next = this.#wordsOf(id);
+              for (let w = 0; w < PREFIX_WORDS; w++) {
+                const a = next[w] ?? 0;
+                const b = prev[w] ?? 0;
+                if (a !== b) {
+                  shouldTighten = a < b;
+                  break;
+                }
               }
             }
+          } else if (this.#threshold === null) {
+            shouldTighten = true;
+          } else {
+            const [b, s, e] = keyOf(store, this.keyColumn, id);
+            shouldTighten = compareRanges(b, s, e, this.#threshold, 0, this.#threshold.length) < 0;
           }
-        } else if (this.#threshold === null) {
-          shouldTighten = true;
-        } else {
-          const [b, s, e] = keyOf(store, this.keyColumn, id);
-          shouldTighten = compareRanges(b, s, e, this.#threshold, 0, this.#threshold.length) < 0;
-        }
-        if (shouldTighten) {
-          const gate = this.#firstThreshold;
-          if (gate !== null)
-            gate.capture(
-              store.chunk(gate.key.column, id >>> store.chunkShift),
-              id & store.chunkMask,
-            );
-          if (this.direct) this.#thresholdWords = this.#wordsOf(id);
-          else {
-            const [bytes, start, end] = keyOf(store, this.keyColumn, id);
-            this.#threshold = bytes.slice(start, end);
-            const text = this.#textGate;
-            if (text !== null)
-              text.capture(
-                store.chunk(text.key.column, id >>> store.chunkShift),
+          if (shouldTighten) {
+            const gate = this.#firstThreshold;
+            if (gate !== null)
+              gate.capture(
+                store.chunk(gate.key.column, id >>> store.chunkShift),
                 id & store.chunkMask,
               );
+            if (this.direct) this.#thresholdWords = this.#wordsOf(id);
+            else {
+              const [bytes, start, end] = keyOf(store, this.keyColumn, id);
+              this.#threshold = bytes.slice(start, end);
+              const text = this.#textGate;
+              if (text !== null)
+                text.capture(
+                  store.chunk(text.key.column, id >>> store.chunkShift),
+                  id & store.chunkMask,
+                );
+            }
           }
         }
-      }
-      if (this.spec.partition > 0) {
-        await this.sliced(this.#setGroupThresholds(ids, this.spec.keep, this.slice));
+      } else if (this.runs.length >= this.#spillCutNext) {
+        const before = ids.length;
+        ids = await this.sliced(this.cutJob(ids, this.slice));
+        const dropped = before - ids.length;
+        const rejectedSince = this.profile.rejected - this.#spillLastRejected;
+        this.#spillLastRejected = this.profile.rejected;
+        const totalSeen = before + rejectedSince;
+        if ((dropped + rejectedSince) * 4 >= totalSeen) {
+          this.#spillCutGap = 2;
+          this.#spillCutNext = this.runs.length + 1;
+          await this.sliced(this.#setGroupThresholds(ids, this.spec.keep, this.slice));
+        } else {
+          this.#spillCutNext = this.runs.length + this.#spillCutGap;
+          this.#spillCutGap = Math.min(this.#spillCutGap * 2, 16);
+        }
       }
     }
     const run = new SpilledRun();

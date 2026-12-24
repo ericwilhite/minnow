@@ -353,6 +353,7 @@ export class WindowOperator implements Operator {
   /** Streaming per-partition top-K while it applies (null: GroupTopKOperator has the rows). */
   #groupedTopK: GroupedTopK | null = null;
   readonly #topKEligible: boolean;
+  readonly #groupedLikelyFits: boolean;
   readonly #topKRanking: "row_number" | "rank" | "dense_rank";
   /** True after returning from `GroupedRows` to `GroupedTopK`, preventing oscillation. */
   #lockedToTopK = false;
@@ -422,8 +423,29 @@ export class WindowOperator implements Operator {
       } catch {
         this.#groupedTopK = null;
       }
+    const groupedRowBytes =
+      spec.types.reduce(
+        (sum, type) =>
+          sum +
+          (type.kind === "bool"
+            ? 1
+            : type.kind === "int32" || type.kind === "float32" || type.kind === "date"
+              ? 4
+              : type.kind === "int64" || type.kind === "float64" || type.kind === "timestamp"
+                ? 8
+                : 16),
+        0,
+      ) +
+      44 +
+      16 * spec.orderBy.length;
+    const groupedLikelyFits =
+      !this.#boundedRanking ||
+      spec.estimatedRows === undefined ||
+      spec.estimatedRows * groupedRowBytes <= (spec.roomBytes ?? grant.held);
+    this.#groupedLikelyFits = groupedLikelyFits;
     if (
       this.#groupedTopK === null &&
+      groupedLikelyFits &&
       spec.sortPath !== "sort" &&
       groupedSortable(spec.types, spec.partitionBy, spec.orderBy)
     )
@@ -701,7 +723,10 @@ export class WindowOperator implements Operator {
   async #switchGroupedToTopK(): Promise<boolean> {
     const grouped = this.#grouped;
     if (grouped === null) return false;
-    let topK: GroupedTopK | null;
+    this.#grouped = null;
+    this.#lockedToTopK = true;
+    grouped.releaseTracking();
+    let topK: GroupedTopK | null = null;
     try {
       topK = new GroupedTopK(
         this.spec.types,
@@ -713,12 +738,10 @@ export class WindowOperator implements Operator {
         partitionRead(this.spec),
       );
     } catch {
-      return false;
+      // Allocation failed: drain `grouped` straight to `this.#sort` below.
     }
-    this.#grouped = null;
-    this.#lockedToTopK = true;
     const store = grouped.store;
-    let fellBack = false;
+    let fellBack = topK === null;
     try {
       this.#evaluator.checkAborted();
       for (let c = store.chunkCount - 1; c >= 0; c--) {
@@ -823,6 +846,7 @@ export class WindowOperator implements Operator {
     const grouped = this.#grouped;
     if (grouped === null) return;
     this.#grouped = null;
+    grouped.releaseTracking();
     this.#evaluator.profile.groupedFallbacks++;
     try {
       // Queued behind its fence: an abort may have landed before it started.
@@ -922,7 +946,9 @@ export class WindowOperator implements Operator {
             ) &&
             groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
           ) {
-            this.#pending = this.#track(this.#switchTopKToGrouped());
+            this.#pending = this.#track(
+              this.#groupedLikelyFits ? this.#switchTopKToGrouped() : this.#fallbackTopK(),
+            );
             return "blocked";
           }
           return "ready";

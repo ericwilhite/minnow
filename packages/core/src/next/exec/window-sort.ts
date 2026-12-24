@@ -788,6 +788,7 @@ export class GroupedRows {
   batchColumns(k: number): Vector[] {
     const store = this.store;
     const columns: Vector[] = this.types.map((_, c) => store.chunk(c, k));
+    if (!this.#parts.skipped) return columns;
     const part = this.#parts.part;
     const reconstructed = this.#parts.reconstructColumn(
       this.#heldArrays.gids,
@@ -796,6 +797,19 @@ export class GroupedRows {
     );
     if (reconstructed !== null && part !== null) columns[part] = reconstructed;
     return columns;
+  }
+
+  /**
+   * Frees partition map and key arrays while keeping `store` (when the partition column is stored
+   * inline), so fallback drains `store` with free grant room and keeps `SortOperator` in `"keys"`
+   * radix-sort mode rather than starving it into `"compare"` mode.
+   */
+  releaseTracking(): void {
+    if (this.#closed) return;
+    if (!this.#parts.skipped) {
+      this.#parts.close();
+      this.#arrays.release();
+    }
   }
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */
