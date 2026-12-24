@@ -38,7 +38,11 @@ import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Operator, PushResult, Transfer } from "./pipeline.js";
-import type { RowExpressionHost } from "./row-expr-host.js";
+import {
+  isRowSuspension,
+  rowExpressionHostOf,
+  type RowExpressionHost,
+} from "./row-expr-host.js";
 
 /** The conjuncts of `predicate` (nested ANDs flattened), in order. */
 export function conjuncts(predicate: ScalarExpr): ScalarExpr[] {
@@ -168,9 +172,91 @@ export class FilterOperator implements Operator {
     }
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     let selection: Selection;
+    const host = this.rowHost ?? rowExpressionHostOf(this.context.arena) ?? null;
     try {
-      selection = this.#predicate.select(batch);
+      selection =
+        host && host.nodeCount > 0
+          ? host.evalOrSuspend(() => this.#predicate.select(batch))
+          : this.#predicate.select(batch);
     } catch (error) {
+      if (isRowSuspension(error) && host) {
+        const resolve = this.context.resolveInitPlan;
+        this.#pending = (async () => {
+          try {
+            let sel: Selection;
+            try {
+              sel = await host.resumeAsync(error, () => this.#predicate.select(batch));
+            } catch (resumeError) {
+              if (
+                (resumeError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                resumeError instanceof PendingSequenceError
+              ) {
+                this.context.arena.retireVarlen();
+                let next: DeferredInitPlanError | PendingSequenceError = resumeError;
+                for (;;) {
+                  if (next instanceof DeferredInitPlanError) {
+                    if (resolve === undefined) throw next;
+                    await resolve(next.slot);
+                  } else {
+                    await next.wait;
+                  }
+                  if (this.#aborted) throw this.#reason;
+                  try {
+                    sel = await host.evalAsync(() => this.#predicate.select(batch));
+                    break;
+                  } catch (retryError) {
+                    if (
+                      (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                      retryError instanceof PendingSequenceError
+                    ) {
+                      this.context.arena.retireVarlen();
+                      next = retryError;
+                      continue;
+                    }
+                    throw retryError;
+                  }
+                }
+              } else {
+                throw resumeError;
+              }
+            }
+            if (this.#aborted) throw this.#reason;
+            const delivered = this.#deliver(batch, sel, transfer);
+            if (delivered === "blocked") await this.#hold.ready(this.downstream);
+          } catch (asyncError) {
+            if (asyncError instanceof ExpressionMemoryError) {
+              const denied = Math.max(asyncError.bytes, host.consumeDenied());
+              if (
+                this.progress?.grow !== undefined ||
+                (batch.selection?.count ?? batch.length) > 1
+              ) {
+                this.context.arena.retireVarlen();
+                try {
+                  await this.#precise(batch);
+                } finally {
+                  transfer?.release();
+                }
+                return;
+              }
+              transfer?.release();
+              throw new MemoryAdmissionError("filter expression", denied, 0);
+            }
+            if (dataError(asyncError)) {
+              this.context.arena.retireVarlen();
+              try {
+                await this.#precise(batch);
+              } finally {
+                transfer?.release();
+              }
+              return;
+            }
+            this.context.arena.retireVarlen();
+            transfer?.release();
+            throw asyncError;
+          }
+        })();
+        return "blocked";
+      }
       if (
         (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) ||
         error instanceof PendingSequenceError
@@ -459,9 +545,91 @@ export class ProjectOperator implements Operator {
       }
       return true;
     };
+    const host = this.progress?.host ?? rowExpressionHostOf(this.#context.arena) ?? null;
     try {
-      this.#evaluate(batch, 0);
+      if (host && host.nodeCount > 0) host.evalOrSuspend(() => this.#evaluate(batch, 0));
+      else this.#evaluate(batch, 0);
     } catch (error) {
+      if (isRowSuspension(error) && host) {
+        const suspendAt = this.#evalIndex;
+        const resolve = this.#context.resolveInitPlan;
+        this.#pending = (async () => {
+          try {
+            try {
+              await host.resumeAsync(error, () => this.#evaluate(batch, suspendAt));
+            } catch (resumeError) {
+              if (
+                (resumeError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                resumeError instanceof PendingSequenceError
+              ) {
+                this.#context.arena.retireVarlen();
+                let next: DeferredInitPlanError | PendingSequenceError = resumeError;
+                for (;;) {
+                  if (next instanceof DeferredInitPlanError) {
+                    if (resolve === undefined) throw next;
+                    await resolve(next.slot);
+                  } else {
+                    await next.wait;
+                  }
+                  this.#check();
+                  try {
+                    await host.evalAsync(() => this.#evaluate(batch, 0));
+                    break;
+                  } catch (retryError) {
+                    if (
+                      (retryError instanceof DeferredInitPlanError && resolve !== undefined) ||
+                      retryError instanceof PendingSequenceError
+                    ) {
+                      this.#context.arena.retireVarlen();
+                      next = retryError;
+                      continue;
+                    }
+                    throw retryError;
+                  }
+                }
+              } else {
+                throw resumeError;
+              }
+            }
+            this.#check();
+            const delivered = this.#deliver(batch, transfer);
+            if (delivered === "blocked") await this.#hold.ready(this.downstream);
+          } catch (asyncError) {
+            if (
+              asyncError instanceof ExpressionMemoryError &&
+              this.progress &&
+              (this.#step || this.progress.host || this.progress.grow)
+            ) {
+              this.progress.host?.consumeDenied();
+              this.#context.arena.retireVarlen();
+              try {
+                await this.#steps(batch);
+              } finally {
+                transfer?.release();
+              }
+              return;
+            }
+            if (asyncError instanceof ExpressionMemoryError) {
+              this.#context.arena.retireVarlen();
+              transfer?.release();
+              throw new MemoryAdmissionError("projection expression", asyncError.bytes, 0);
+            }
+            if (dataError(asyncError)) {
+              this.#context.arena.retireVarlen();
+              try {
+                await this.#precise(batch);
+              } finally {
+                transfer?.release();
+              }
+              return;
+            }
+            this.#context.arena.retireVarlen();
+            transfer?.release();
+            throw asyncError;
+          }
+        })();
+        return "blocked";
+      }
       if (
         (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
         error instanceof PendingSequenceError

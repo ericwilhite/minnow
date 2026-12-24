@@ -165,6 +165,12 @@ for the semver and stored-format compatibility policy.
 
 ### Changed
 
+- **Cooperative yielding on wide JSON and linear-time array `@>` (`@minnowdb/core`).**
+  `RowExpressionHost` now suspends and yields cooperatively on slice expiry inside `FilterOperator`
+  and `ProjectOperator` (fixing long synchronous stretches on 61 KB `text::json`, `json ->>`, and
+  `@>`), `jsonb_contains` adds an identical-span fast path and `O(n + m)` hash-indexed scalar
+  array containment preserving PostgreSQL's duplicate, numeric-equality, nesting, and top-level
+  scalar rules, and honors cancellation across yields.
 - **Bound zero-match overhead in `OrderedPage` walks (`@minnowdb/core`).** Filtered page walks now
   start with a small 8-row probe and cap wasted budget while zero rows match before falling back
   to a full scan, cutting zero-match overhead on JSON pages, JSON `min`/`max`, and windowed pages.

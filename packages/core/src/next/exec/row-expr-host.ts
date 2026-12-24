@@ -16,7 +16,12 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { ReservedGrant } from "./admission.js";
 import { DeferredGrant } from "./deferred-grant.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
-import { installJsonHost, type JsonHost, type JsonMemory, type JsonNode } from "./kernels/json.js";
+import {
+  installJsonHost,
+  type JsonHost,
+  type JsonMemory,
+  type SlicedEvalNode,
+} from "./kernels/json.js";
 import { ExpressionMemoryError, type OutputArena } from "./kernels/vectors.js";
 import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
@@ -31,13 +36,18 @@ export interface RowExpressionHostOptions {
   readonly onRefuse?: ((missing: number, available: number) => never) | undefined;
 }
 
-/** Internal suspension caught only by `RowExpressionHost.evalAsync`. Reused per node. */
-class RowRequest extends Error {
+/** Internal suspension caught only by `RowExpressionHost.evalAsync` / `resumeAsync`. Reused per node. */
+export class RowRequest extends Error {
   batch!: Batch;
   rows: Selection | null = null;
-  constructor(readonly node: JsonNode) {
+  job: SlicedJob<Vector> | null = null;
+  constructor(readonly node: SlicedEvalNode) {
     super("Internal row expression suspension");
   }
+}
+
+export function isRowSuspension(error: unknown): error is RowRequest {
+  return error instanceof RowRequest;
 }
 
 class RowMemory implements JsonMemory {
@@ -138,6 +148,11 @@ export function grantGrow(grant: Grant): (bytes: number) => boolean {
 
 const rowHosts = new WeakMap<OutputArena, RowExpressionHost>();
 
+/** Returns the `RowExpressionHost` installed on `arena`, if any. */
+export function rowExpressionHostOf(arena: OutputArena): RowExpressionHost | undefined {
+  return rowHosts.get(arena);
+}
+
 /** Returns the existing `RowExpressionHost` on `arena`, or installs a new one. */
 export function ensureRowExpressionHost(
   arena: OutputArena,
@@ -154,15 +169,16 @@ export class RowExpressionHost implements JsonHost {
   readonly slice = new Slice(YIELD_INTERVAL_MS);
   readonly #arena: OutputArena;
   readonly #options: RowExpressionHostOptions;
-  readonly #nodes: JsonNode[] = [];
-  readonly #dependencies = new Map<JsonNode, Set<JsonNode>>();
-  readonly #users = new Map<JsonNode, number>();
-  readonly #requests = new Map<JsonNode, RowRequest>();
-  readonly #completed = new Map<JsonNode, number>();
-  readonly #values = new Map<JsonNode, Vector>();
-  readonly #stack: JsonNode[] = [];
+  readonly #nodes: SlicedEvalNode[] = [];
+  readonly #dependencies = new Map<SlicedEvalNode, Set<SlicedEvalNode>>();
+  readonly #users = new Map<SlicedEvalNode, number>();
+  readonly #requests = new Map<SlicedEvalNode, RowRequest>();
+  readonly #completed = new Map<SlicedEvalNode, number>();
+  readonly #values = new Map<SlicedEvalNode, Vector>();
+  readonly #stack: SlicedEvalNode[] = [];
   #epoch = 0;
   #asyncMode = false;
+  #suspendable = false;
   #rowBytes = 0;
   #progressBytes = 0;
   #denied = 0;
@@ -259,7 +275,7 @@ export class RowExpressionHost implements JsonHost {
     return need;
   }
 
-  memory(node: JsonNode): JsonMemory {
+  memory(node: SlicedEvalNode): JsonMemory {
     this.#arena.take(256);
     this.#nodes.push(node);
     this.#dependencies.set(node, new Set());
@@ -268,7 +284,7 @@ export class RowExpressionHost implements JsonHost {
     return new RowMemory(this);
   }
 
-  inputsConsumed(node: JsonNode): void {
+  inputsConsumed(node: SlicedEvalNode): void {
     const dependencies = this.#dependencies.get(node);
     if (!dependencies || dependencies.size === 0) return;
     for (const child of dependencies) {
@@ -284,17 +300,18 @@ export class RowExpressionHost implements JsonHost {
     dependencies.clear();
   }
 
-  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector {
+  evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
+    if (this.#completed.get(node) === this.#epoch) {
+      const value = this.#values.get(node);
+      if (value === undefined) throw new Error("Missing row expression value");
+      return value;
+    }
     if (this.#asyncMode) {
-      if (this.#completed.get(node) === this.#epoch) {
-        const value = this.#values.get(node);
-        if (value === undefined) throw new Error("Missing row expression value");
-        return value;
-      }
       const request = this.#requests.get(node);
       if (request === undefined) throw new Error("Unregistered row expression kernel");
       request.batch = batch;
       request.rows = rows;
+      request.job = null;
       throw request;
     }
     this.check();
@@ -308,21 +325,99 @@ export class RowExpressionHost implements JsonHost {
     }
     this.#stack.push(node);
     const job = node.run(batch, rows);
+    let suspended = false;
     try {
-      let step: IteratorResult<void | Promise<void>, Vector>;
-      for (;;) {
-        step = job.next();
-        if (step.done) break;
+      let step: IteratorResult<void | Promise<void>, Vector> = job.next();
+      if (!step.done && this.#suspendable) {
+        const request = this.#requests.get(node);
+        if (request === undefined) throw new Error("Unregistered row expression kernel");
+        request.batch = batch;
+        request.rows = rows;
+        request.job = job;
+        suspended = true;
+        throw request;
+      }
+      while (!step.done) {
         this.check();
+        step = job.next();
+      }
+      if (this.#suspendable) {
+        this.#completed.set(node, this.#epoch);
+        this.#values.set(node, step.value);
       }
       return step.value;
     } catch (error) {
+      if (error instanceof RowRequest) {
+        if (!suspended) {
+          node.discard(job);
+          node.reset();
+        }
+        suspended = true;
+        throw error;
+      }
       node.discard(job);
       node.reset();
       throw error;
     } finally {
       this.#stack.pop();
-      this.inputsConsumed(node);
+      if (!suspended) this.inputsConsumed(node);
+    }
+  }
+
+  /**
+   * Runs `fn` synchronously until a variable expression yields on slice expiry, in which case
+   * throws the suspended `RowRequest` so the caller can continue asynchronously via `resumeAsync`
+   * without adding async overhead to fast batches.
+   */
+  evalOrSuspend<T>(fn: () => T): T {
+    this.check();
+    if (this.#nodes.length === 0) return fn();
+    this.#epoch++;
+    const previous = this.#suspendable;
+    this.#suspendable = true;
+    try {
+      return fn();
+    } finally {
+      this.#suspendable = previous;
+    }
+  }
+
+  /** Finishes a suspended `RowRequest` cooperatively and completes `fn` in async mode. */
+  async resumeAsync<T>(suspended: RowRequest, fn: () => T): Promise<T> {
+    const previous = this.#asyncMode;
+    this.#asyncMode = true;
+    try {
+      const job = suspended.job;
+      suspended.job = null;
+      if (job !== null) {
+        try {
+          await yieldTask();
+          afterYield(this.slice.clock);
+          this.check();
+          const value = await runSliced(job, this.slice, () => this.check());
+          this.#completed.set(suspended.node, this.#epoch);
+          this.#values.set(suspended.node, value);
+        } catch (error) {
+          suspended.node.discard(job);
+          suspended.node.reset();
+          throw error;
+        } finally {
+          this.inputsConsumed(suspended.node);
+        }
+      } else {
+        await this.#computeAsync(suspended);
+      }
+      for (;;) {
+        this.check();
+        try {
+          return fn();
+        } catch (error) {
+          if (!(error instanceof RowRequest)) throw error;
+          await this.#computeAsync(error);
+        }
+      }
+    } finally {
+      this.#asyncMode = previous;
     }
   }
 
@@ -393,6 +488,12 @@ export class RowExpressionHost implements JsonHost {
     this.#values.clear();
     for (const dependencies of this.#dependencies.values()) dependencies.clear();
     for (const node of this.#nodes) {
+      const request = this.#requests.get(node);
+      if (request?.job !== null && request?.job !== undefined) {
+        const job = request.job;
+        request.job = null;
+        node.discard(job);
+      }
       this.#users.set(node, 0);
       node.reset();
     }

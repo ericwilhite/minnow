@@ -9,7 +9,12 @@ import {
   PendingSequenceError,
   type CompileContext,
 } from "./kernels/compile.js";
-import { installJsonHost, type JsonHost, type JsonMemory, type JsonNode } from "./kernels/json.js";
+import {
+  installJsonHost,
+  type JsonHost,
+  type JsonMemory,
+  type SlicedEvalNode,
+} from "./kernels/json.js";
 import { OutputArena, type Compiled } from "./kernels/vectors.js";
 import {
   afterYield,
@@ -47,7 +52,7 @@ class JsonMemorySlice implements JsonMemory {
 class JsonRequest extends Error {
   batch!: Batch;
   rows: Selection | null = null;
-  constructor(readonly node: JsonNode) {
+  constructor(readonly node: SlicedEvalNode) {
     super("Internal JSON suspension");
   }
 }
@@ -116,13 +121,13 @@ export class JsonExpressions implements Operator, JsonHost {
   #variableArenaBytes = 0;
   readonly #inner: Operator;
   readonly #project: JsonProject | null;
-  readonly #nodes: JsonNode[] = [];
+  readonly #nodes: SlicedEvalNode[] = [];
   readonly #ftsNodes: FtsMatchNode[] = [];
-  readonly #dependencies = new Map<JsonNode, Set<JsonNode>>();
-  readonly #users = new Map<JsonNode, number>();
+  readonly #dependencies = new Map<SlicedEvalNode, Set<SlicedEvalNode>>();
+  readonly #users = new Map<SlicedEvalNode, number>();
   readonly #pinned = new Set<ArrayBufferLike>();
-  readonly #requests = new Map<JsonNode, JsonRequest>();
-  readonly #completed = new Map<JsonNode, number>();
+  readonly #requests = new Map<SlicedEvalNode, JsonRequest>();
+  readonly #completed = new Map<SlicedEvalNode, number>();
   readonly #one: Selection;
   readonly #batch: { length: number; columns: readonly Vector[]; selection: Selection };
   #epoch = 0;
@@ -182,7 +187,7 @@ export class JsonExpressions implements Operator, JsonHost {
   get workspaceCount(): number {
     return this.#nodes.length;
   }
-  memory(node: JsonNode): JsonMemory {
+  memory(node: SlicedEvalNode): JsonMemory {
     this.#arena.take(1024);
     this.#dependencies.set(node, new Set());
     this.#users.set(node, 0);
@@ -191,7 +196,7 @@ export class JsonExpressions implements Operator, JsonHost {
     this.#requests.set(node, new JsonRequest(node));
     return memory;
   }
-  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector {
+  evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector {
     if (this.#completed.get(node) === this.#epoch) {
       // The owner records the exact vector, whose byte borrow lasts to the end of this row.
       const value = this.#values.get(node);
@@ -204,7 +209,7 @@ export class JsonExpressions implements Operator, JsonHost {
     request.rows = rows;
     throw request;
   }
-  readonly #values = new Map<JsonNode, Vector>();
+  readonly #values = new Map<SlicedEvalNode, Vector>();
   #check(): void {
     this.shared.signal?.throwIfAborted();
     if (this.#aborted) throw this.#reason;
@@ -212,7 +217,7 @@ export class JsonExpressions implements Operator, JsonHost {
   /** Retire intermediate JSON values only after their consuming node has captured them.
    * Already projected columns keep a pin through downstream readiness. Sibling inputs of
    * an unfinished node retain references, so eviction cannot cause recomputation cycles. */
-  inputsConsumed(node: JsonNode): void {
+  inputsConsumed(node: SlicedEvalNode): void {
     const dependencies = this.#dependencies.get(node);
     if (!dependencies) return;
     for (const child of dependencies) {

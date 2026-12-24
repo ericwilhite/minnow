@@ -59,23 +59,31 @@ export type ByteBatchWriter = (
   rows: Uint16Array,
   count: number,
 ) => JsonRowWriter | null;
+export interface SlicedEvalNode {
+  run(batch: Batch, rows: Selection | null): SlicedJob<Vector>;
+  reset(): void;
+  discard(job: SlicedJob<Vector>): void;
+}
 export interface JsonHost {
   readonly slice: Slice;
-  memory(node: JsonNode): JsonMemory;
-  inputsConsumed?(node: JsonNode): void;
-  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector;
+  memory(node: SlicedEvalNode): JsonMemory;
+  inputsConsumed?(node: SlicedEvalNode): void;
+  evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
 }
 const hosts = new WeakMap<OutputArena, JsonHost>();
 export function installJsonHost(arena: OutputArena, host: JsonHost): void {
   hosts.set(arena, host);
 }
+export function jsonHostOf(arena: OutputArena): JsonHost | undefined {
+  return hosts.get(arena);
+}
 
 const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
 const EVERY_WORD = -2;
-/** Rows, and output bytes, a batch writer runs between deadline checks. */
+/** Rows, and output/input bytes, a batch writer runs between deadline checks. */
 const CHECK_ROWS = 64;
-const CHECK_BYTES = 32768;
+const CHECK_BYTES = 16384;
 /** Offsets are int32. */
 const MAX_OUTPUT = 0x7fff_ffff;
 /** A kept constant beside its bytes: two objects and its offsets. */
@@ -166,6 +174,7 @@ export class JsonNode implements Compiled {
     const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
     const docLen = docEnd - docStart;
     if (docLen > READ_BYTES) return null;
+    if (docLen >= CHECK_BYTES && this.host.slice.due()) return null;
     this.#fastReadBytes += docLen;
     const isBinary = first.type.kind === "json" && first.type.binary;
     // Never skip validation on raw json/text inputs; stored/cast jsonb values are already canonical.
@@ -688,6 +697,10 @@ export class JsonNode implements Compiled {
             readBytes += (flat.data.offsets[slot + 1] ?? 0) - (flat.data.offsets[slot] ?? 0);
           }
         }
+      }
+      if (readBytes - checkedRead >= CHECK_BYTES && this.host.slice.due()) {
+        checkedRead = readBytes;
+        yield;
       }
       let next = writer.write(row, bytes, at);
       while (next === NO_ROOM) {

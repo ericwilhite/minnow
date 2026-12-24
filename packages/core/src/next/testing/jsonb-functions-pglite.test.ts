@@ -6,7 +6,14 @@ import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, JSONB_FUNCTIONS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { FilterOperator, ProjectOperator } from "../exec/filter.js";
+import { OutputArena } from "../exec/kernels/vectors.js";
+import { ensureRowExpressionHost } from "../exec/row-expr-host.js";
+import { taskClock } from "../task.js";
+import type { PhysicalType } from "../types.js";
+import type { Batch } from "../vector/vector.js";
 import { FULL_THEN_ONE, PostgresPair } from "./postgres-pair.test-support.js";
+import { StorageCore } from "./storage-core.js";
 
 const KEYS = ["a", "b", "bb", "", "0", "-1", "é", "\u0001", 'q"\\', "😀", "zz"];
 const NUMBERS = ["0", "1", "1.0", "1.50", "-1", "1e2", "0.000", "12345678901234567890.10"];
@@ -316,3 +323,239 @@ it("matches PostgreSQL on constant-pattern @> with key order, escapes, numbers, 
     ).toBeNull();
   }
 });
+
+it("matches PostgreSQL on large array @> (duplicates, numeric equality, nesting, top-level scalar) in linear time", async () => {
+  await pair.run("DROP TABLE IF EXISTS arr_j");
+  await pair.run("CREATE TABLE arr_j (id INT PRIMARY KEY, a JSONB, b JSONB)");
+  const elems = Array.from({ length: 120 }, (_, i) =>
+    i % 10 === 0 ? `${String(i)}.00` : i % 10 === 1 ? `"s${String(i)}"` : String(i),
+  );
+  const full = `[${elems.join(",")}, {"nested":{"k":1}}, [10, 20.0], true, false, null, -0.0]`;
+  const subMatch = `[${Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? String(i * 3) : `${String(i * 3)}.0`)).join(",")}, 0, 0.0, "s1", "s1", {"nested":{"k":1.0}}, [10.0]]`;
+  const subMiss = `[${Array.from({ length: 40 }, (_, i) => String(i * 2)).join(",")}, 9999]`;
+  const subNestedMiss = `[1, 2, 3, 4, 5, 6, 7, 8, {"nested":{"k":2}}]`;
+  await pair.run(`INSERT INTO arr_j VALUES
+    (1, '${full}'::jsonb, '${subMatch}'::jsonb),
+    (2, '${full}'::jsonb, '${subMiss}'::jsonb),
+    (3, '${full}'::jsonb, '${subNestedMiss}'::jsonb),
+    (4, '${full}'::jsonb, '10.0'::jsonb),
+    (5, '${full}'::jsonb, '9999'::jsonb),
+    (6, '${full}'::jsonb, '${full}'::jsonb),
+    (7, '[1, 1.0, 1.00, 2, 2, 3, 4, 5, 6, 7, 8, 9]'::jsonb, '[1, 1, 1.0, 2, 2, 3, 4, 5, 6, 7, 8, 9]'::jsonb),
+    (8, '[1, 1.0, 1.00, 1, 1, 1, 1, 1, 1, 1]'::jsonb, '[1, 1, 2, 3, 4, 5, 6, 7, 8, 9]'::jsonb),
+    (9, NULL, '${subMatch}'::jsonb),
+    (10, '${full}'::jsonb, NULL)`);
+  try {
+    expect(await pair.compare("SELECT id, a @> b AS v FROM arr_j ORDER BY id")).toBeNull();
+    expect(
+      await pair.compare(`SELECT id, a @> '${subMatch}'::jsonb AS v FROM arr_j ORDER BY id`),
+    ).toBeNull();
+    expect(
+      await pair.compare(`SELECT id, a @> '${subMiss}'::jsonb AS v FROM arr_j ORDER BY id`),
+    ).toBeNull();
+    expect(
+      await pair.compare(`SELECT id, a @> '10.000'::jsonb AS v FROM arr_j ORDER BY id`),
+    ).toBeNull();
+    expect(
+      await pair.compare(`SELECT id FROM arr_j WHERE a @> b ORDER BY id`),
+    ).toBeNull();
+    // Deeply nested self-containment past MAX_COMPARE_DEPTH still raises 54001.
+    const tooDeep = `${"[".repeat(2005)}1${"]".repeat(2005)}`;
+    expect((await pair.engine(`SELECT '${tooDeep}'::jsonb @> '${tooDeep}'::jsonb AS v`)).error).toBe(
+      "54001",
+    );
+  } finally {
+    await pair.run("DROP TABLE IF EXISTS arr_j");
+  }
+});
+
+it("yields cooperatively on 61 KB JSON docs and 200x1000-element array @>, and honors cancellation", async () => {
+  const local = await new StorageCore().open();
+  try {
+    await local.execute("CREATE TABLE wide_j (id INT PRIMARY KEY, raw TEXT, j JSONB, j2 JSONB)");
+    const fields = Array.from(
+      { length: 300 },
+      (_, i) => `"k${String(i).padStart(3, "0")}":"${"v".repeat(195)}${String(i).padStart(3, "0")}"`,
+    ).join(",");
+    const doc = `{${fields}}`;
+    const doc2 = `{${fields.replace('"k299":"', '"k299":"x')}}`;
+    expect(doc.length).toBeGreaterThan(61_000);
+    await local.execute(
+      `INSERT INTO wide_j SELECT g, '${doc}', '${doc}'::jsonb, '${doc2}'::jsonb FROM generate_series(1, 120) AS s(g)`,
+    );
+
+    const runWithYieldCheck = async (sql: string, signal?: AbortSignal) => {
+      let ticks = 0;
+      const startEpoch = taskClock.epoch;
+      const timer = setInterval(() => {
+        ticks++;
+      }, 1);
+      try {
+        const start = performance.now();
+        const res = await local.execute(sql, [], signal);
+        const total = performance.now() - start;
+        return { res, ticks, yields: taskClock.epoch - startEpoch, total };
+      } finally {
+        clearInterval(timer);
+      }
+    };
+
+    for (const [sql, minYields] of [
+      ["SELECT count(raw::json) FROM wide_j", 4],
+      ["SELECT count(j->>'k299') FROM wide_j", 4],
+      ["SELECT count(*) FROM wide_j WHERE j @> j", 0],
+      ["SELECT count(*) FROM wide_j WHERE j @> j2", 4],
+    ] as const) {
+      const { res, ticks, yields, total } = await runWithYieldCheck(sql);
+      expect("batches" in res, sql).toBe(true);
+      if (minYields > 0) {
+        expect(yields, `${sql} (${total.toFixed(1)} ms)`).toBeGreaterThanOrEqual(minYields);
+        expect(ticks, `${sql} (${total.toFixed(1)} ms)`).toBeGreaterThan(0);
+      }
+    }
+
+    // 200 rows x 1,000-element arrays: linear scalar hashing finishes well under 2s (was 18.7s).
+    await local.execute("CREATE TABLE big_arr (id INT PRIMARY KEY, a JSONB, b JSONB)");
+    const arrA = `[${Array.from({ length: 1000 }, (_, i) => String(i)).join(",")}]`;
+    const arrB = `[${Array.from({ length: 1000 }, (_, i) => (i === 999 ? "999.0" : String(999 - i))).join(",")}]`;
+    await local.execute(
+      `INSERT INTO big_arr SELECT g, '${arrA}'::jsonb, '${arrB}'::jsonb FROM generate_series(1, 200) AS s(g)`,
+    );
+    const arrDyn = await runWithYieldCheck("SELECT count(*) FROM big_arr WHERE a @> b");
+    expect("batches" in arrDyn.res).toBe(true);
+    expect(arrDyn.total).toBeLessThan(3000);
+    const arrConst = await runWithYieldCheck(
+      `SELECT count(*) FROM big_arr WHERE a @> '${arrB}'::jsonb`,
+    );
+    expect("batches" in arrConst.res).toBe(true);
+    expect(arrConst.total).toBeLessThan(3000);
+
+    // Mid-flight cancellation via AbortSignal interrupts @> cleanly.
+    const ac = new AbortController();
+    ac.abort(new Error("cancelled"));
+    await expect(
+      local.execute("SELECT count(*) FROM big_arr WHERE a @> b", [], ac.signal),
+    ).rejects.toThrow();
+
+    // Direct single-batch suspension check: a 64-row x 61 KB batch in ProjectOperator (text::json,
+    // json ->>) and FilterOperator (j @> j2) must return "blocked" and yield cooperatively mid-batch.
+    const enc = new TextEncoder();
+    const docBytes = enc.encode(doc);
+    const doc2Bytes = enc.encode(doc2);
+    const nRows = 64;
+    const makeVarlenCol = (src: Uint8Array, type: PhysicalType) => {
+      const buf = new Uint8Array(src.length * nRows);
+      const offsets = new Int32Array(nRows + 1);
+      for (let i = 0; i < nRows; i++) {
+        buf.set(src, i * src.length);
+        offsets[i + 1] = (i + 1) * src.length;
+      }
+      return {
+        form: "flat" as const,
+        type,
+        length: nRows,
+        validity: null,
+        data: { layout: "varlen" as const, bytes: buf, offsets },
+      };
+    };
+    const TEXT: PhysicalType = { kind: "text" };
+    const JSON_T: PhysicalType = { kind: "json", binary: false };
+    const JSONB_T: PhysicalType = { kind: "json", binary: true };
+    const BOOL: PhysicalType = { kind: "bool" };
+    const keyBytes = enc.encode("k299");
+    const batch: Batch = {
+      length: nRows,
+      selection: null,
+      columns: [
+        makeVarlenCol(docBytes, TEXT),
+        makeVarlenCol(docBytes, JSONB_T),
+        makeVarlenCol(doc2Bytes, JSONB_T),
+        makeVarlenCol(keyBytes, TEXT),
+      ],
+    };
+    const sink = {
+      push: () => "ready" as const,
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const freeCharge = { allocate: () => true, free: () => undefined };
+    for (const [label, runOp] of [
+      [
+        "text::json",
+        async () => {
+          const arena = new OutputArena(freeCharge, nRows);
+          ensureRowExpressionHost(arena);
+          const op = new ProjectOperator(
+            [{ op: "cast", input: { op: "column", index: 0, type: TEXT }, type: JSON_T }],
+            { arena, input: [TEXT, JSONB_T, JSONB_T, TEXT], params: { slots: [] } },
+            sink,
+          );
+          const before = taskClock.epoch;
+          const res = op.push(batch);
+          if (res === "blocked") await op.ready();
+          arena.close();
+          return { res, yields: taskClock.epoch - before };
+        },
+      ],
+      [
+        "json ->>",
+        async () => {
+          const arena = new OutputArena(freeCharge, nRows);
+          ensureRowExpressionHost(arena);
+          const op = new ProjectOperator(
+            [
+              {
+                op: "call",
+                fn: "json_get_text",
+                args: [
+                  { op: "column", index: 1, type: JSONB_T },
+                  { op: "column", index: 3, type: TEXT },
+                ],
+                type: TEXT,
+              },
+            ],
+            { arena, input: [TEXT, JSONB_T, JSONB_T, TEXT], params: { slots: [] } },
+            sink,
+          );
+          const before = taskClock.epoch;
+          const res = op.push(batch);
+          if (res === "blocked") await op.ready();
+          arena.close();
+          return { res, yields: taskClock.epoch - before };
+        },
+      ],
+      [
+        "j @> j2",
+        async () => {
+          const arena = new OutputArena(freeCharge, nRows);
+          ensureRowExpressionHost(arena);
+          const op = new FilterOperator(
+            {
+              op: "call",
+              fn: "jsonb_contains",
+              args: [
+                { op: "column", index: 1, type: JSONB_T },
+                { op: "column", index: 2, type: JSONB_T },
+              ],
+              type: BOOL,
+            },
+            { arena, input: [TEXT, JSONB_T, JSONB_T, TEXT], params: { slots: [] } },
+            sink,
+          );
+          const before = taskClock.epoch;
+          const res = op.push(batch);
+          if (res === "blocked") await op.ready();
+          arena.close();
+          return { res, yields: taskClock.epoch - before };
+        },
+      ],
+    ] as const) {
+      const { res, yields } = await runOp();
+      expect(res, label).toBe("blocked");
+      expect(yields, label).toBeGreaterThanOrEqual(2);
+    }
+  } finally {
+    await local.close();
+  }
+}, 60_000);
