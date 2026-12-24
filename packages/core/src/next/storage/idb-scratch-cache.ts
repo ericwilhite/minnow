@@ -38,7 +38,7 @@ const SMALL_READ_THRESHOLD = 32 * 1024;
 /** Large-read forward read-ahead spans (covers 4x or 2x sequential 128 KiB sort-merge blocks). */
 const LARGE_READ_AHEAD_SPANS = [512 * 1024, 256 * 1024] as const;
 
-/** Dedicated IndexedDB scratch I/O batching floor for a governor cap (0 below 20 MiB). */
+/** Dedicated IndexedDB scratch I/O batching floor for a governor cap (0 below 64 MiB). */
 export function idbScratchIoFloorBytesFor(capBytes?: number): number {
   if (
     capBytes === undefined ||

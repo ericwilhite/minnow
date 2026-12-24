@@ -19,6 +19,7 @@ import {
   column,
   ints,
   locators,
+  rowsOf,
   rules,
   tableInput,
   texts,
@@ -126,10 +127,16 @@ describe("refusal recovery and loop wakeup", () => {
         fc.asyncProperty(
           fc.array(
             fc.record({
-              op: fc.constantFrom("deleteFail", "deleteSavepoint", "insertAndRead", "compact"),
+              op: fc.constantFrom(
+                "deleteFail",
+                "deleteSavepoint",
+                "idleEmpty",
+                "insertAndRead",
+                "compact",
+              ),
               count: fc.integer({ min: 8, max: 32 }),
             }),
-            { minLength: 3, maxLength: 6 },
+            { minLength: 4, maxLength: 8 },
           ),
           async (steps) => {
             reach.beginHistory();
@@ -160,12 +167,24 @@ describe("refusal recovery and loop wakeup", () => {
                 }),
               );
               let nextId = 1;
-              const liveIds: number[] = [];
+              const model = new Map<number, string>();
               const seedBatch = async (n: number) => {
                 const ids = Array.from({ length: n }, () => nextId++);
                 const ws = ids.map((id) => `w_${String(id).padStart(6, "0")}`);
                 await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), texts(ws)), null));
-                liveIds.push(...ids);
+                for (let i = 0; i < ids.length; i++) model.set(need(ids[i]), need(ws[i]));
+              };
+              const checkRows = async () => {
+                const snap = path.pin();
+                try {
+                  const got = (await rowsOf(snap, t))
+                    .map(([id, w]) => [Number(id), String(w)] as const)
+                    .sort((a, b) => a[0] - b[0]);
+                  const want = [...model.entries()].sort((a, b) => a[0] - b[0]);
+                  expect(got).toEqual(want);
+                } finally {
+                  snap.release();
+                }
               };
               await seedBatch(40);
               await path.compact();
@@ -175,6 +194,7 @@ describe("refusal recovery and loop wakeup", () => {
                   await path.compact();
                 } else if (step.op === "insertAndRead") {
                   await seedBatch(step.count);
+                  await checkRows();
                 } else if (step.op === "deleteFail") {
                   // Deleting on a flushed table creates a live memtable; rolling back must drop it.
                   await path.compact();
@@ -194,6 +214,33 @@ describe("refusal recovery and loop wakeup", () => {
                     tx.rollback();
                     expect(path.state().tables.get(t)?.memtables.length).toBe(0);
                     expect(path.stats().memtableBytes).toBe(0);
+                    reach.reach("refused delete rolled back created live memtable");
+                  }
+                } else if (step.op === "deleteSavepoint") {
+                  // Deleting inside a savepoint on a flushed table creates a live memtable;
+                  // rolling back to the savepoint must drop it and leave all rows intact.
+                  await path.compact();
+                  const view = need(path.state().tables.get(t));
+                  expect(view.memtables.length).toBe(0);
+                  if (view.groups.count > 0) {
+                    const tx = await path.begin();
+                    const sp = tx.savepoint();
+                    const stmt = tx.statement({ rules });
+                    const first = view.groups.firstRowId(0);
+                    const take = Math.min(step.count, view.groups.rowCount(0));
+                    const locs = Array.from({ length: take }, (_, i) =>
+                      rowLocator(view, first + i),
+                    );
+                    await stmt.table(t).delete(batch(locators(locs, t)), null);
+                    expect(path.state().tables.get(t)?.memtables.length).toBeGreaterThan(0);
+                    await stmt.end();
+                    tx.rollbackTo(sp);
+                    expect(path.state().tables.get(t)?.memtables.length).toBe(0);
+                    expect(path.stats().memtableBytes).toBe(0);
+                    await (
+                      await tx.commit(null)
+                    ).durable;
+                    await checkRows();
                     reach.reach("refused delete rolled back created live memtable");
                   }
                 } else {
@@ -464,7 +511,10 @@ describe("refusal recovery and loop wakeup", () => {
     reach.beginHistory();
     const prevStall = Governor.stallAfterMs;
     Governor.stallAfterMs = 15_000;
-    const origTake = OutputArena.prototype.take;
+    const origTake = Object.getOwnPropertyDescriptor(OutputArena.prototype, "take")?.value as (
+      this: OutputArena,
+      bytes: number,
+    ) => Uint8Array;
     let exprErrors = 0;
     let armed = false;
     OutputArena.prototype.take = function (bytes: number) {
@@ -523,7 +573,7 @@ describe("refusal recovery and loop wakeup", () => {
           [20_001, 40_000],
         ],
       ] as const) {
-        const existing = batches[batches.length - 1]![1];
+        const existing = batches[batches.length - 1]?.[1] ?? 0;
         const db = await MinnowDatabase.open({
           backend: new MemoryBackend(),
           memoryLimitBytes: 22 << 20,
