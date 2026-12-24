@@ -17726,6 +17726,18 @@ export const LATERAL_EXISTS_AGG_REACH = [
   "3-step quoted alias window under 128MB",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: rewrite-on vs rewrite-off parity, positional prefix sharing, and fallback recovery (A, B2). */
+export const LATERAL_REWRITE_FALLBACK_REACH = [
+  "rewrites on vs off lateral chain",
+  "rewrites on vs off exists",
+  "rewrites on vs off scalar subquery",
+  "rewrites on vs off error sqlstate",
+  "duplicate derived columns shared",
+  "ambiguous duplicate column rejected",
+  "fallback recovers from rewrite refusal",
+  "fast chain zero fallbacks",
+] as const;
+
 /** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
 export const JOIN_SPILL_PRESSURE_REACH = [
   "more than one spill level",

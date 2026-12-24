@@ -31,8 +31,8 @@ import type {
 } from "../plan/model.js";
 import { crossJoinPlan } from "../plan/model.js";
 import { identifierSource, rememberIdentifierSource } from "./identifier-sources.js";
-import { rememberRewrite, rowFieldSource } from "./json-call-sources.js";
-import { isMinted, mint } from "./minted-names.js";
+import { rememberRewrite, rememberRowField, rowFieldSource } from "./json-call-sources.js";
+import { isMinted, mint, NUL } from "./minted-names.js";
 import {
   blockHasOuterOnlyAggregate,
   blockHasVolatileOrSequenceCall,
@@ -43,11 +43,13 @@ import {
   correlationProbeAlias,
   expressionHasVolatileOrSequenceCall,
   isFallibleFreeExpression,
+  isLateralPrefixSharingEnabled,
   knownSourceColumns,
   optimizeDerivedAfterBinding,
   outerProbeBlockWithMeta,
   outsideReferenceKeys,
   rankLateralRows,
+  recordLateralPrefixShared,
   replacePlanReferences,
   structuredRefKey,
   type StructuredOuterRef,
@@ -664,6 +666,7 @@ function columnOf(ref: StructuredOuterRef): Expression {
   const value: Expression = { kind: "column", reference: ref.reference };
   if (ref.source !== undefined)
     rememberIdentifierSource(value, ref.source.parts, ref.source.quoted);
+  if (ref.field !== undefined) rememberRowField(value, ref.field.qualifier, ref.field.ordinal);
   return value;
 }
 
@@ -727,41 +730,6 @@ function expressionHasSubquery(expression: Expression): boolean {
   return false;
 }
 
-function expressionOnlyReadsAliases(expression: Expression, aliases: ReadonlySet<string>): boolean {
-  if (expression.kind === "column") {
-    const dot = expression.reference.indexOf(".");
-    if (dot <= 0) return false;
-    return aliases.has(expression.reference.slice(0, dot));
-  }
-  for (const child of childExpressions(expression)) {
-    if (!expressionOnlyReadsAliases(child, aliases)) return false;
-  }
-  return true;
-}
-
-function predicateCanMoveToPrefix(
-  predicate: Predicate,
-  prefixAliases: ReadonlySet<string>,
-  allowFallible: boolean,
-): boolean {
-  if (
-    expressionHasSubquery(predicate.left) ||
-    expressionHasSubquery(predicate.right) ||
-    expressionHasVolatileOrSequenceCall(predicate.left) ||
-    expressionHasVolatileOrSequenceCall(predicate.right)
-  ) {
-    return false;
-  }
-  if (
-    !expressionOnlyReadsAliases(predicate.left, prefixAliases) ||
-    !expressionOnlyReadsAliases(predicate.right, prefixAliases)
-  ) {
-    return false;
-  }
-  if (allowFallible) return true;
-  return isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right);
-}
-
 /** Output column names exposed by `source`, including synthetic `SharedCte` sources. */
 function prefixSourceColumns(source: TableSource): readonly string[] | undefined {
   if (source.cte !== undefined) {
@@ -782,167 +750,480 @@ function hasPrefixWildcard(block: CompiledQuery, aliases: ReadonlySet<string>): 
   );
 }
 
-interface PendingQualification {
+function displayColumnName(col: string): string {
+  const sep = col.indexOf(NUL);
+  return sep > 0 ? col.slice(0, sep) : col;
+}
+
+function findColumnOrdinals(cols: readonly string[] | undefined, target: string): number[] {
+  if (cols === undefined) return [];
+  if (target.includes(NUL)) {
+    const exact: number[] = [];
+    for (let i = 0; i < cols.length; i++) {
+      if (cols[i] === target) exact.push(i);
+    }
+    return exact;
+  }
+  const matched: number[] = [];
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i];
+    if (col !== undefined && displayColumnName(col) === target) matched.push(i);
+  }
+  return matched;
+}
+
+interface ResolvedColumnRef {
   readonly expr: Extract<Expression, { kind: "column" }>;
   readonly owner: string;
+  readonly ordinal: number;
   readonly name: string;
+  readonly needsQualify: boolean;
+}
+
+interface ShareRefPlan {
+  readonly colsListByAlias: ReadonlyMap<string, readonly string[]>;
+  readonly predicateRefs: ReadonlyMap<Predicate, readonly ResolvedColumnRef[]>;
+  readonly predicateTouchesNonPrefix: ReadonlySet<Predicate>;
+  readonly discardedRefs: ReadonlyMap<CompiledQuery, readonly ResolvedColumnRef[]>;
+  readonly discardedTouchesNonPrefix: ReadonlySet<CompiledQuery>;
+  readonly keptRefs: readonly ResolvedColumnRef[];
 }
 
 /**
- * Validates that every column reference in `block` outside its prefix (`base` and
- * `joins[0 .. index - 1]`) either is already qualified to a known alias of `block` or resolves
- * unambiguously to a single `FROM` source of `block` (or a pure `SELECT` output alias in
- * `GROUP BY` / `ORDER BY`). Returns the unqualified column nodes to qualify before sharing, or
- * `null` when any reference cannot be resolved safely (declining sharing without mutating `block`).
+ * Validates and resolves every column reference in `block` outside its prefix (`base` and
+ * `joins[0 .. index - 1]`) to its exact `(owner, ordinal)` position without mutating `block`.
+ * Returns `null` when any reference (including inside nested subqueries, LATERAL bodies, or
+ * discarded EXISTS blocks) cannot be resolved unambiguously.
  */
 function resolveBlockRefsForSharing(
   block: CompiledQuery,
   prefixBase: TableSource,
   prefixJoins: readonly JoinPlan[],
   remainingJoins: readonly JoinPlan[],
-): PendingQualification[] | null {
+  prefixAliases: ReadonlySet<string>,
+): ShareRefPlan | null {
   const allSources: readonly TableSource[] = [prefixBase, ...prefixJoins, ...remainingJoins];
-  const colsByAlias = new Map<string, ReadonlySet<string>>();
   const colsListByAlias = new Map<string, readonly string[]>();
-  const uniqueColsByAlias = new Map<string, boolean>();
   for (const source of allSources) {
     const cols = prefixSourceColumns(source);
     if (cols === undefined) return null;
-    const set = new Set(cols);
-    colsByAlias.set(source.alias, set);
     colsListByAlias.set(source.alias, cols);
-    uniqueColsByAlias.set(source.alias, set.size === cols.length);
   }
-  const allAliases = new Set(colsByAlias.keys());
+  const allAliases = new Set(colsListByAlias.keys());
   const selectAliases = new Set(block.select.map((item) => item.alias));
-  const pending: PendingQualification[] = [];
-  const seenExprs = new Set<Expression>();
 
-  const ownersOf = (name: string, visible: readonly TableSource[]): string[] => {
-    const owners: string[] = [];
+  const ownersOf = (
+    name: string,
+    visible: readonly TableSource[],
+  ): Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> => {
+    const matches: Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> =
+      [];
     for (const source of visible) {
-      if (colsByAlias.get(source.alias)?.has(name) === true) owners.push(source.alias);
+      const cols = colsListByAlias.get(source.alias);
+      for (const ordinal of findColumnOrdinals(cols, name)) {
+        const colName = cols?.[ordinal];
+        if (colName !== undefined) matches.push({ owner: source.alias, ordinal, name: colName });
+      }
     }
-    return owners;
+    return matches;
   };
 
-  const checkExpr = (
-    expr: Expression,
-    allowSelectAliasTop: boolean,
-    visible: readonly TableSource[],
-  ): boolean => {
-    if (expr.kind === "wildcard") return false;
-    if (expr.kind === "column") {
-      const field = rowFieldSource(expr);
-      if (field !== undefined) {
-        if (uniqueColsByAlias.get(field.qualifier) !== true) return false;
-        const colName = colsListByAlias.get(field.qualifier)?.[field.ordinal];
-        if (colName === undefined) return false;
-        if (!seenExprs.has(expr)) {
-          seenExprs.add(expr);
-          pending.push({ expr, owner: field.qualifier, name: colName });
-        }
-        return true;
+  interface NestedScope {
+    readonly aliases: ReadonlySet<string>;
+    readonly colsByAlias: ReadonlyMap<string, readonly string[] | undefined>;
+    readonly allKnown: boolean;
+    readonly parent: NestedScope | null;
+  }
+
+  const makeNestedScope = (
+    sources: readonly TableSource[],
+    parent: NestedScope | null,
+  ): NestedScope => {
+    const aliases = new Set<string>();
+    const colsByAlias = new Map<string, readonly string[] | undefined>();
+    let allKnown = true;
+    for (const src of sources) {
+      aliases.add(src.alias);
+      const cols = prefixSourceColumns(src);
+      colsByAlias.set(src.alias, cols);
+      if (cols === undefined) allKnown = false;
+    }
+    return { aliases, colsByAlias, allKnown, parent };
+  };
+
+  const nestedAliasInScope = (scope: NestedScope | null, alias: string): boolean => {
+    for (let s = scope; s !== null; s = s.parent) {
+      if (s.aliases.has(alias)) return true;
+    }
+    return false;
+  };
+
+  const nestedColumnState = (
+    scope: NestedScope | null,
+    name: string,
+  ): "local" | "unknown" | "absent" => {
+    for (let s = scope; s !== null; s = s.parent) {
+      for (const cols of s.colsByAlias.values()) {
+        if (cols === undefined) return "unknown";
+        if (findColumnOrdinals(cols, name).length > 0) return "local";
       }
-      if (isResolvedOrderTarget(expr)) return true;
-      const idSrc = identifierSource(expr);
-      let unqualified: string | null = null;
-      if (idSrc !== undefined) {
-        if (idSrc.parts.length === 2) {
-          return allAliases.has(idSrc.parts[0] ?? "");
-        }
-        if (idSrc.parts.length === 1) {
-          unqualified = idSrc.parts[0] ?? expr.reference;
-        } else {
-          return false;
-        }
-      } else {
-        const dot = expr.reference.indexOf(".");
-        if (dot > 0 && !expr.reference.includes(".", dot + 1)) {
-          return allAliases.has(expr.reference.slice(0, dot));
-        }
-        if (dot !== -1) return false;
-        unqualified = expr.reference;
+    }
+    return "absent";
+  };
+
+  const makeCollector = (
+    sink: ResolvedColumnRef[],
+    onNonPrefix?: () => void,
+  ): {
+    checkExpr: (
+      expr: Expression,
+      allowSelectAliasTop: boolean,
+      visible: readonly TableSource[],
+      nestedScope: NestedScope | null,
+      nestedSelectAliases: ReadonlySet<string> | null,
+    ) => boolean;
+    checkNestedBlock: (
+      nested: CompiledQuery,
+      visible: readonly TableSource[],
+      enclosingNested: NestedScope | null,
+    ) => boolean;
+  } => {
+    const seen = new Set<Expression>();
+    const record = (ref: ResolvedColumnRef): void => {
+      if (!prefixAliases.has(ref.owner)) onNonPrefix?.();
+      if (!seen.has(ref.expr)) {
+        seen.add(ref.expr);
+        sink.push(ref);
       }
-      const owners = ownersOf(unqualified, visible);
-      if (allowSelectAliasTop && selectAliases.has(unqualified)) {
-        if (owners.length === 0) return true;
-        // Ambiguous between a SELECT output alias and a FROM column: only safe when the matching
-        // SELECT item is that exact same single-owner column (otherwise decline sharing).
-        if (owners.length !== 1) return false;
-        const owner = owners[0];
-        if (owner === undefined) return false;
-        const matchingItems = block.select.filter((item) => item.alias === unqualified);
+    };
+
+    const checkNestedSource = (
+      source: TableSource,
+      visible: readonly TableSource[],
+      enclosingNested: NestedScope | null,
+    ): boolean => {
+      if (source.derived !== undefined && !checkNestedBlock(source.derived, visible, enclosingNested))
+        return false;
+      if (source.union !== undefined) {
+        for (const member of source.union.blocks) {
+          if (!checkNestedBlock(member, visible, enclosingNested)) return false;
+        }
+      }
+      if (
+        source.windowed !== undefined &&
+        !checkNestedBlock(source.windowed.block, visible, enclosingNested)
+      ) {
+        return false;
+      }
+      if (source.recursive !== undefined) {
         if (
-          matchingItems.length !== 1 ||
-          matchingItems[0]?.expression.kind !== "column" ||
-          (matchingItems[0].expression.reference !== unqualified &&
-            matchingItems[0].expression.reference !== `${owner}.${unqualified}`)
+          !checkNestedBlock(source.recursive.base, visible, enclosingNested) ||
+          !checkNestedBlock(source.recursive.step, visible, enclosingNested)
         ) {
           return false;
         }
       }
-      if (owners.length !== 1) return false;
-      const owner = owners[0];
-      if (owner === undefined) return false;
-      if (!seenExprs.has(expr)) {
-        seenExprs.add(expr);
-        pending.push({ expr, owner, name: unqualified });
+      return true;
+    };
+
+    const checkNestedBlock = (
+      nested: CompiledQuery,
+      visible: readonly TableSource[],
+      enclosingNested: NestedScope | null,
+    ): boolean => {
+      const nestedSources = [nested.base, ...nested.joins];
+      const blockNestedScope = makeNestedScope(nestedSources, enclosingNested);
+      const nestedSelectAliases = new Set(nested.select.map((item) => item.alias));
+      // SQL FROM scoping: base does not see sibling FROM items; non-lateral joins do not see
+      // earlier joins in this block; lateral joins see prior FROM items in this block.
+      if (!checkNestedSource(nested.base, visible, enclosingNested)) return false;
+      for (let j = 0; j < nested.joins.length; j++) {
+        const join = nested.joins[j];
+        if (join === undefined) continue;
+        const joinSourceScope =
+          join.lateral === true
+            ? makeNestedScope([nested.base, ...nested.joins.slice(0, j)], enclosingNested)
+            : enclosingNested;
+        if (!checkNestedSource(join, visible, joinSourceScope)) return false;
+        const joinOnScope = makeNestedScope(
+          [nested.base, ...nested.joins.slice(0, j + 1)],
+          enclosingNested,
+        );
+        if (
+          !checkExpr(join.left, false, visible, joinOnScope, null) ||
+          !checkExpr(join.right, false, visible, joinOnScope, null)
+        ) {
+          return false;
+        }
+        if (join.on !== undefined && !checkExpr(join.on, false, visible, joinOnScope, null)) {
+          return false;
+        }
+      }
+      for (const item of nested.select) {
+        if (item.expression.kind === "wildcard") continue;
+        if (!checkExpr(item.expression, false, visible, blockNestedScope, null)) return false;
+      }
+      for (const pred of nested.predicates) {
+        if (
+          !checkExpr(pred.left, false, visible, blockNestedScope, null) ||
+          !checkExpr(pred.right, false, visible, blockNestedScope, null)
+        ) {
+          return false;
+        }
+      }
+      for (const pred of nested.having) {
+        if (
+          !checkExpr(pred.left, false, visible, blockNestedScope, null) ||
+          !checkExpr(pred.right, false, visible, blockNestedScope, null)
+        ) {
+          return false;
+        }
+      }
+      for (const group of nested.groupBy) {
+        if (!checkExpr(group, true, visible, blockNestedScope, nestedSelectAliases)) return false;
+      }
+      for (const order of nested.orderBy) {
+        if (!checkExpr(order.expression, true, visible, blockNestedScope, nestedSelectAliases))
+          return false;
+      }
+      for (const discarded of discardedExistsOf(nested)) {
+        if (!checkNestedBlock(discarded, visible, blockNestedScope)) return false;
       }
       return true;
-    }
-    if (expr.kind === "subquery" || expr.kind === "exists") {
-      // `qualifyCorrelatedReferences` already qualified every outer reference inside nested blocks
-      // whenever outer source columns are known (checked above via `prefixSourceColumns`).
+    };
+
+    const checkExpr = (
+      expr: Expression,
+      allowSelectAliasTop: boolean,
+      visible: readonly TableSource[],
+      nestedScope: NestedScope | null,
+      nestedSelectAliases: ReadonlySet<string> | null,
+    ): boolean => {
+      if (expr.kind === "wildcard") return nestedScope !== null;
+      if (expr.kind === "column") {
+        const field = rowFieldSource(expr);
+        if (field !== undefined) {
+          if (nestedAliasInScope(nestedScope, field.qualifier)) return true;
+          const cols = colsListByAlias.get(field.qualifier);
+          const colName = cols?.[field.ordinal];
+          if (colName === undefined) return false;
+          record({
+            expr,
+            owner: field.qualifier,
+            ordinal: field.ordinal,
+            name: colName,
+            needsQualify: false,
+          });
+          return true;
+        }
+        if (isResolvedOrderTarget(expr)) return true;
+        const idSrc = identifierSource(expr);
+        let qualifier: string | null = null;
+        let colName: string | null = null;
+        if (idSrc !== undefined) {
+          if (idSrc.parts.length === 2) {
+            qualifier = idSrc.parts[0] ?? null;
+            colName = idSrc.parts[1] ?? null;
+          } else if (idSrc.parts.length === 1) {
+            colName = idSrc.parts[0] ?? expr.reference;
+          } else {
+            return false;
+          }
+        } else {
+          const dot = expr.reference.indexOf(".");
+          if (dot > 0 && !expr.reference.includes(".", dot + 1)) {
+            qualifier = expr.reference.slice(0, dot);
+            colName = expr.reference.slice(dot + 1);
+          } else if (dot !== -1) {
+            return false;
+          } else {
+            colName = expr.reference;
+          }
+        }
+        if (qualifier !== null && colName !== null) {
+          if (nestedAliasInScope(nestedScope, qualifier)) return true;
+          if (!allAliases.has(qualifier)) return false;
+          const cols = colsListByAlias.get(qualifier);
+          const ordinals = findColumnOrdinals(cols, colName);
+          if (ordinals.length !== 1) return false;
+          const ordinal = ordinals[0];
+          const resolvedName = ordinal === undefined ? undefined : cols?.[ordinal];
+          if (ordinal === undefined || resolvedName === undefined) return false;
+          record({ expr, owner: qualifier, ordinal, name: resolvedName, needsQualify: false });
+          return true;
+        }
+        if (colName === null) return false;
+        if (nestedScope !== null) {
+          if (allowSelectAliasTop && nestedSelectAliases?.has(colName) === true) return true;
+          const state = nestedColumnState(nestedScope, colName);
+          if (state === "local") return true;
+          if (state === "unknown") return false;
+          // Unqualified outer reference inside a nested block: resolve against visible outer
+          // sources not shadowed by the nested scope.
+          const unshadowed = visible.filter((src) => !nestedAliasInScope(nestedScope, src.alias));
+          const outerMatches = ownersOf(colName, unshadowed);
+          if (outerMatches.length !== 1) return false;
+          const match = outerMatches[0];
+          if (match === undefined) return false;
+          record({
+            expr,
+            owner: match.owner,
+            ordinal: match.ordinal,
+            name: match.name,
+            needsQualify: true,
+          });
+          return true;
+        }
+        const matches = ownersOf(colName, visible);
+        if (allowSelectAliasTop && selectAliases.has(colName)) {
+          if (matches.length === 0) return true;
+          if (matches.length !== 1) return false;
+          const match = matches[0];
+          if (match === undefined) return false;
+          const matchingItems = block.select.filter((item) => item.alias === colName);
+          if (
+            matchingItems.length !== 1 ||
+            matchingItems[0]?.expression.kind !== "column" ||
+            (matchingItems[0].expression.reference !== colName &&
+              matchingItems[0].expression.reference !== `${match.owner}.${colName}`)
+          ) {
+            return false;
+          }
+        }
+        if (matches.length !== 1) return false;
+        const match = matches[0];
+        if (match === undefined) return false;
+        record({
+          expr,
+          owner: match.owner,
+          ordinal: match.ordinal,
+          name: match.name,
+          needsQualify: true,
+        });
+        return true;
+      }
+      if (expr.kind === "subquery" || expr.kind === "exists") {
+        return checkNestedBlock(expr.block, visible, nestedScope);
+      }
+      if (expr.kind === "window") {
+        for (const p of expr.partitionBy) {
+          if (!checkExpr(p, false, visible, nestedScope, null)) return false;
+        }
+        for (const o of expr.orderBy) {
+          if (!checkExpr(o.expression, false, visible, nestedScope, null)) return false;
+        }
+        if (
+          expr.argument !== undefined &&
+          !checkExpr(expr.argument, false, visible, nestedScope, null)
+        ) {
+          return false;
+        }
+        return true;
+      }
+      for (const child of childExpressions(expr)) {
+        if (!checkExpr(child, false, visible, nestedScope, null)) return false;
+      }
       return true;
-    }
-    if (expr.kind === "window") {
-      for (const p of expr.partitionBy) if (!checkExpr(p, false, visible)) return false;
-      for (const o of expr.orderBy) if (!checkExpr(o.expression, false, visible)) return false;
-      if (expr.argument !== undefined && !checkExpr(expr.argument, false, visible)) return false;
-      return true;
-    }
-    for (const child of childExpressions(expr)) {
-      if (!checkExpr(child, false, visible)) return false;
-    }
-    return true;
+    };
+
+    return { checkExpr, checkNestedBlock };
   };
 
+  const keptRefs: ResolvedColumnRef[] = [];
+  const main = makeCollector(keptRefs);
   for (let i = 0; i < remainingJoins.length; i++) {
     const join = remainingJoins[i];
     if (join === undefined) continue;
-    const stepVisible: readonly TableSource[] = [
+    const priorVisible: readonly TableSource[] = [
       prefixBase,
       ...prefixJoins,
-      ...remainingJoins.slice(0, i + 1),
+      ...remainingJoins.slice(0, i),
     ];
-    if (!checkExpr(join.left, false, stepVisible) || !checkExpr(join.right, false, stepVisible))
+    const stepVisible: readonly TableSource[] = [...priorVisible, join];
+    if (join.derived !== undefined && !main.checkNestedBlock(join.derived, priorVisible, null))
       return null;
-    if (join.on !== undefined && !checkExpr(join.on, false, stepVisible)) return null;
+    if (join.union !== undefined) {
+      for (const member of join.union.blocks) {
+        if (!main.checkNestedBlock(member, priorVisible, null)) return null;
+      }
+    }
+    if (
+      join.windowed !== undefined &&
+      !main.checkNestedBlock(join.windowed.block, priorVisible, null)
+    ) {
+      return null;
+    }
+    if (join.recursive !== undefined) {
+      if (
+        !main.checkNestedBlock(join.recursive.base, priorVisible, null) ||
+        !main.checkNestedBlock(join.recursive.step, priorVisible, null)
+      ) {
+        return null;
+      }
+    }
+    if (
+      !main.checkExpr(join.left, false, stepVisible, null, null) ||
+      !main.checkExpr(join.right, false, stepVisible, null, null)
+    ) {
+      return null;
+    }
+    if (join.on !== undefined && !main.checkExpr(join.on, false, stepVisible, null, null))
+      return null;
   }
   for (const item of block.select) {
-    if (!checkExpr(item.expression, false, allSources)) return null;
+    if (!main.checkExpr(item.expression, false, allSources, null, null)) return null;
   }
+  for (const pred of block.having) {
+    if (
+      !main.checkExpr(pred.left, false, allSources, null, null) ||
+      !main.checkExpr(pred.right, false, allSources, null, null)
+    ) {
+      return null;
+    }
+  }
+  for (const group of block.groupBy) {
+    if (!main.checkExpr(group, true, allSources, null, null)) return null;
+  }
+  for (const order of block.orderBy) {
+    if (!main.checkExpr(order.expression, true, allSources, null, null)) return null;
+  }
+
+  const predicateRefs = new Map<Predicate, ResolvedColumnRef[]>();
+  const predicateTouchesNonPrefix = new Set<Predicate>();
   for (const pred of block.predicates) {
     const scoped = scopedAliasesOf(pred);
     const visible =
       scoped === undefined
         ? allSources
         : allSources.filter((source) => scoped.includes(source.alias));
-    if (!checkExpr(pred.left, false, visible) || !checkExpr(pred.right, false, visible))
+    const list: ResolvedColumnRef[] = [];
+    const col = makeCollector(list, () => predicateTouchesNonPrefix.add(pred));
+    if (
+      !col.checkExpr(pred.left, false, visible, null, null) ||
+      !col.checkExpr(pred.right, false, visible, null, null)
+    ) {
       return null;
+    }
+    predicateRefs.set(pred, list);
   }
-  for (const pred of block.having) {
-    if (!checkExpr(pred.left, false, allSources) || !checkExpr(pred.right, false, allSources))
-      return null;
+
+  const discardedRefs = new Map<CompiledQuery, ResolvedColumnRef[]>();
+  const discardedTouchesNonPrefix = new Set<CompiledQuery>();
+  for (const discarded of discardedExistsOf(block)) {
+    const list: ResolvedColumnRef[] = [];
+    const col = makeCollector(list, () => discardedTouchesNonPrefix.add(discarded));
+    if (!col.checkNestedBlock(discarded, allSources, null)) return null;
+    discardedRefs.set(discarded, list);
   }
-  for (const group of block.groupBy) {
-    if (!checkExpr(group, true, allSources)) return null;
-  }
-  for (const order of block.orderBy) {
-    if (!checkExpr(order.expression, true, allSources)) return null;
-  }
-  return pending;
+
+  return {
+    colsListByAlias,
+    predicateRefs,
+    predicateTouchesNonPrefix,
+    discardedRefs,
+    discardedTouchesNonPrefix,
+    keptRefs,
+  };
 }
 
 /**
@@ -950,8 +1231,8 @@ function resolveBlockRefsForSharing(
  * ONLY when the upcoming LATERAL rewrite at `index` would repeat an earlier rewritten LATERAL
  * (chain of two or more probes), in a plain SELECT block without volatile parts, recursive
  * work tables, outer references, prefix wildcards, remaining USING/NATURAL joins, or unresolved
- * column references. Unambiguously resolved unqualified references in `block` are qualified
- * before moving safe prefix-only WHERE conjuncts into the CTE.
+ * column references. References to prefix columns are resolved and rewritten by source alias and
+ * column ordinal rather than by re-looking up column names.
  *
  * Returns the updated index of the LATERAL join (`0` when materialized, `index` unchanged otherwise).
  */
@@ -963,7 +1244,7 @@ export function shareLateralPrefix(
   rewritten: Map<JoinPlan, RewrittenLateral>,
   nextAlias: () => string,
 ): number {
-  if (!declaredTypesActive()) return index;
+  if (!declaredTypesActive() || !isLateralPrefixSharingEnabled()) return index;
   // Never rewrite synthetic UPDATE ... FROM / DELETE ... USING blocks, whose `block.base` is
   // the mutation target and whose lowering keeps only `prepared.joins`.
   if (mutationBaseExcludedJoinCount(block) > 0) return index;
@@ -1007,19 +1288,16 @@ export function shareLateralPrefix(
   if (blockHasWorkTable(shell)) return index;
   if (blockReferencesOutside(shell)) return index;
 
-  // Validate and resolve all unqualified references BEFORE mutating `block`; decline sharing if
-  // any reference is ambiguous, unknown, or unresolved.
-  const pendingQualifications = resolveBlockRefsForSharing(
+  // Validate and resolve all column references to `(owner, ordinal)` BEFORE mutating `block`;
+  // decline sharing if any reference is ambiguous, unknown, or unresolved.
+  const refPlan = resolveBlockRefsForSharing(
     block,
     prefixBase,
     prefixJoins,
     remainingJoins,
+    prefixAliases,
   );
-  if (pendingQualifications === null) return index;
-  for (const { expr, owner, name } of pendingQualifications) {
-    expr.reference = `${owner}.${name}`;
-    rememberIdentifierSource(expr, [owner, name], [true, true]);
-  }
+  if (refPlan === null) return index;
 
   const cteAlias = nextAlias();
 
@@ -1034,13 +1312,15 @@ export function shareLateralPrefix(
   let skippedEarlierPredicate = false;
   if (!hasOuterPaddingRemainingJoin && block.predicates.length > 0) {
     for (const predicate of block.predicates) {
-      if (
-        predicateCanMoveToPrefix(
-          predicate,
-          prefixAliases,
-          !hasFilteringRemainingJoin && !skippedEarlierPredicate,
-        )
-      ) {
+      const canMove =
+        !refPlan.predicateTouchesNonPrefix.has(predicate) &&
+        !expressionHasSubquery(predicate.left) &&
+        !expressionHasSubquery(predicate.right) &&
+        !expressionHasVolatileOrSequenceCall(predicate.left) &&
+        !expressionHasVolatileOrSequenceCall(predicate.right) &&
+        ((!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
+          (isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right)));
+      if (canMove) {
         movedPredicates.push(predicate);
       } else {
         keptPredicates.push(predicate);
@@ -1049,6 +1329,24 @@ export function shareLateralPrefix(
     }
   } else {
     keptPredicates.push(...block.predicates);
+  }
+
+  const hasDuplicateDisplayName = (owner: string, name: string): boolean =>
+    findColumnOrdinals(refPlan.colsListByAlias.get(owner), displayColumnName(name)).length > 1;
+
+  // Qualify moved predicates inside `cteBody` so they stay valid in the prefix scope.
+  // Attach positional `rowFieldSource` only when the source exposes duplicate display names
+  // (attaching it unconditionally blocks `pruneDerivedProjections` on unused derived columns).
+  for (const pred of movedPredicates) {
+    for (const ref of refPlan.predicateRefs.get(pred) ?? []) {
+      if (ref.needsQualify) {
+        ref.expr.reference = `${ref.owner}.${ref.name}`;
+        rememberIdentifierSource(ref.expr, [ref.owner, ref.name], [true, true]);
+      }
+      if (hasDuplicateDisplayName(ref.owner, ref.name)) {
+        rememberRowField(ref.expr, ref.owner, ref.ordinal);
+      }
+    }
   }
 
   const scopedTargets: object[] = [...keptPredicates, ...remainingJoins];
@@ -1062,71 +1360,78 @@ export function shareLateralPrefix(
     }
   }
 
-  // Partition discarded EXISTS blocks before replacing the prefix: blocks referencing only
-  // `prefixAliases` move onto `cteBody` (validated in the original prefix scope without adding
-  // runtime CTE columns); blocks referencing remaining joins stay on `block` and have their
-  // prefix references exported and rewritten alongside the rest of `block`.
+  // Partition discarded EXISTS blocks before replacing the prefix: blocks touching only
+  // `prefixAliases` move onto `cteBody`; blocks touching remaining joins stay on `block` and
+  // have their prefix references exported and rewritten by `(owner, ordinal)`.
   const movedDiscarded: CompiledQuery[] = [];
   const keptDiscarded: CompiledQuery[] = [];
-  const keptDiscardedPrefixRefs: StructuredOuterRef[] = [];
   for (const discarded of discardedExistsOf(block)) {
-    const dRefs: StructuredOuterRef[] = [];
-    collectOutsideReferences(discarded, new Set(), [], dRefs);
-    const hasPrefixRef = dRefs.some((ref) => prefixAliases.has(ref.reference.split(".")[0] ?? ""));
-    const hasNonPrefixRef = dRefs.some(
-      (ref) => !prefixAliases.has(ref.reference.split(".")[0] ?? ""),
-    );
+    const dRefs = refPlan.discardedRefs.get(discarded) ?? [];
+    const hasPrefixRef = dRefs.some((ref) => prefixAliases.has(ref.owner));
+    const hasNonPrefixRef = refPlan.discardedTouchesNonPrefix.has(discarded);
     if (hasPrefixRef && !hasNonPrefixRef) {
       movedDiscarded.push(discarded);
+      for (const ref of dRefs) {
+        if (ref.needsQualify) {
+          ref.expr.reference = `${ref.owner}.${ref.name}`;
+          rememberIdentifierSource(ref.expr, [ref.owner, ref.name], [true, true]);
+        }
+        if (hasDuplicateDisplayName(ref.owner, ref.name)) {
+          rememberRowField(ref.expr, ref.owner, ref.ordinal);
+        }
+      }
     } else {
       keptDiscarded.push(discarded);
-      for (const ref of dRefs) {
-        if (prefixAliases.has(ref.reference.split(".")[0] ?? "")) keptDiscardedPrefixRefs.push(ref);
-      }
     }
   }
   replaceDiscardedExists(block, keptDiscarded);
 
-  // Temporarily replace the prefix with a placeholder so `collectOutsideReferences` discovers
-  // every reference to `prefixAliases` in the rest of `block` while honoring nested shadowing.
-  block.base = { table: cteAlias, alias: cteAlias };
-  block.joins.splice(0, index);
-  block.predicates = keptPredicates;
-  const remainingRefs: StructuredOuterRef[] = [...keptDiscardedPrefixRefs];
-  collectOutsideReferences(block, new Set(), [], remainingRefs);
-  const prefixRefParts = (ref: StructuredOuterRef): readonly [string, string] | null => {
-    if (ref.source?.parts.length === 2) {
-      const [a, c] = ref.source.parts;
-      if (a !== undefined && c !== undefined && prefixAliases.has(a)) return [a, c];
+  // Collect every reference in the kept part of `block` (select, kept predicates, having,
+  // groupBy, orderBy, remainingJoins + their nested blocks, and kept discarded EXISTS).
+  const allKeptRefs: ResolvedColumnRef[] = [...refPlan.keptRefs];
+  for (const pred of keptPredicates) {
+    for (const ref of refPlan.predicateRefs.get(pred) ?? []) allKeptRefs.push(ref);
+  }
+  for (const discarded of keptDiscarded) {
+    for (const ref of refPlan.discardedRefs.get(discarded) ?? []) allKeptRefs.push(ref);
+  }
+
+  // Assign one CTE column `__lp_<pos>` per unique `(owner, ordinal)` read from the prefix,
+  // and rewrite each resolved column node directly by position without re-looking up names.
+  const slotByPosKey = new Map<string, number>();
+  const exported: Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> =
+    [];
+  for (const ref of allKeptRefs) {
+    if (!prefixAliases.has(ref.owner)) {
+      if (ref.needsQualify) {
+        ref.expr.reference = `${ref.owner}.${ref.name}`;
+        rememberIdentifierSource(ref.expr, [ref.owner, ref.name], [true, true]);
+      }
+      continue;
     }
-    const dot = ref.reference.indexOf(".");
-    if (dot > 0) {
-      const a = ref.reference.slice(0, dot);
-      if (prefixAliases.has(a)) return [a, ref.reference.slice(dot + 1)];
+    const posKey = `${ref.owner}${NUL}${String(ref.ordinal)}`;
+    let slot = slotByPosKey.get(posKey);
+    if (slot === undefined) {
+      slot = exported.length;
+      slotByPosKey.set(posKey, slot);
+      exported.push({ owner: ref.owner, ordinal: ref.ordinal, name: ref.name });
     }
-    for (const a of prefixAliases) {
-      if (ref.reference.startsWith(`${a}.`)) return [a, ref.reference.slice(a.length + 1)];
-    }
-    return null;
-  };
-  const prefixRefs = [
-    ...new Map(
-      remainingRefs.filter((ref) => prefixRefParts(ref) !== null).map((ref) => [ref.key, ref]),
-    ).values(),
-  ];
+    const targetAlias = `__lp_${String(slot)}`;
+    ref.expr.reference = `${cteAlias}.${targetAlias}`;
+    rememberIdentifierSource(ref.expr, [cteAlias, targetAlias], [true, true]);
+    rememberRowField(ref.expr, cteAlias, slot);
+  }
 
   const select: SelectItem[] =
-    prefixRefs.length === 0
+    exported.length === 0
       ? [{ expression: { kind: "literal", value: 1 }, alias: "__lp_0" }]
-      : prefixRefs.map((ref, pos) => {
-          const parts = prefixRefParts(ref);
-          if (parts === null)
-            return { expression: clonePlanTree(columnOf(ref)), alias: `__lp_${String(pos)}` };
-          const [a, c] = parts;
-          const expr: Expression = { kind: "column", reference: `${a}.${c}` };
-          rememberIdentifierSource(expr, [a, c], [true, true]);
+      : exported.map(({ owner, ordinal, name }, pos) => {
+          const expr: Expression = { kind: "column", reference: `${owner}.${name}` };
+          rememberIdentifierSource(expr, [owner, name], [true, true]);
+          if (hasDuplicateDisplayName(owner, name)) rememberRowField(expr, owner, ordinal);
           return { expression: expr, alias: `__lp_${String(pos)}` };
         });
+
   const cteBody: CompiledQuery = markSyntheticProbeBlock(
     {
       sql: "(lateral prefix)",
@@ -1146,15 +1451,12 @@ export function shareLateralPrefix(
   optimizeDerivedAfterBinding(cteBody, false);
   const cte = registerSharedCte("lateral", cteBody);
   block.base = { table: cte.name, alias: cteAlias, cte };
-  if (prefixRefs.length > 0) {
-    replacePlanReferences(
-      block,
-      new Map(prefixRefs.map((ref, pos) => [ref.key, column(cteAlias, `__lp_${String(pos)}`)])),
-    );
-  }
+  block.joins.splice(0, index);
+  block.predicates = keptPredicates;
   available.clear();
   available.add(cteAlias);
   rewritten.clear();
+  recordLateralPrefixShared();
   return 0;
 }
 

@@ -13,6 +13,7 @@ import {
   type MergedJoinType,
 } from "../../engine/query.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
+import { rowFieldSource } from "../../engine/json-call-sources.js";
 import { NUL } from "../../engine/minted-names.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import type { PhysicalType } from "../types.js";
@@ -89,12 +90,18 @@ export function columnSpellings(
 ): (block: CompiledQuery, column: Expression) => Spelling | undefined {
   const ofExpression = (block: CompiledQuery, expression: Expression): Spelling | undefined => {
     switch (expression.kind) {
-      case "column":
+      case "column": {
+        const field = rowFieldSource(expression);
+        if (field !== undefined) {
+          const positional = ofSourceField(block, field.qualifier, field.ordinal);
+          if (positional !== undefined) return positional === "missing" ? undefined : positional;
+        }
         return ofColumn(
           block,
           expression.reference,
           identifierSource(expression)?.parts.length !== 1,
         );
+      }
       case "condition":
       case "logical":
       case "exists":
@@ -134,6 +141,50 @@ export function columnSpellings(
     if (qualified && reference.includes(".") && !reference.includes(NUL))
       throw new TypeError(`column ${reference} does not exist`);
     return undefined;
+  };
+  const ofSourceField = (
+    block: CompiledQuery,
+    qualifier: string,
+    ordinal: number,
+  ): Spelling | "missing" | undefined => {
+    const source = [block.base, ...block.joins].find(({ alias }) => alias === qualifier);
+    if (source === undefined || ordinal < 0) return undefined;
+    if (source.derived !== undefined) {
+      const item = source.derived.select[ordinal];
+      return item === undefined ? "missing" : ofExpression(source.derived, item.expression);
+    }
+    if (source.cte !== undefined) {
+      const item = source.cte.body.select[ordinal];
+      return item === undefined ? "missing" : ofExpression(source.cte.body, item.expression);
+    }
+    if (source.union !== undefined) {
+      return common(
+        source.union.blocks.map((member) => {
+          const item = member.select[ordinal];
+          return item === undefined ? undefined : ofExpression(member, item.expression);
+        }),
+      );
+    }
+    if (source.windowed !== undefined) {
+      const baseLen = source.windowed.block.select.length;
+      if (ordinal < baseLen) {
+        const item = source.windowed.block.select[ordinal];
+        return item === undefined
+          ? "missing"
+          : ofExpression(source.windowed.block, item.expression);
+      }
+      const win = source.windowed.windows[ordinal - baseLen];
+      if (win !== undefined) return INTEGER_WINDOWS.has(win.name) ? "one" : undefined;
+      return "missing";
+    }
+    if (source.recursive !== undefined) {
+      const item = source.recursive.base.select[ordinal];
+      return item === undefined ? "missing" : ofExpression(source.recursive.base, item.expression);
+    }
+    const columns = types.get(source.table);
+    if (columns === undefined) return undefined;
+    const entry = [...columns.values()][ordinal];
+    return entry === undefined ? "missing" : ofType(entry);
   };
   const ofSourceColumn = (
     block: CompiledQuery,

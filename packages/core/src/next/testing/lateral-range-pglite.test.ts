@@ -12,9 +12,15 @@ import {
   LATERAL_EXISTS_AGG_REACH,
   LATERAL_PREFIX_GUARD_REACH,
   LATERAL_RANGE_REACH,
+  LATERAL_REWRITE_FALLBACK_REACH,
   LATERAL_UNQUALIFIED_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { withLateralRewriteMode } from "../../engine/optimizer.js";
+import {
+  lateralRewriteFallbackCounts,
+  resetLateralRewriteFallbackCounts,
+} from "../lower/create.js";
 import { CteRows } from "../exec/cte-rows.js";
 import { observeRangeJoins } from "../exec/join-range.js";
 import type { Rel } from "../ir/ir.js";
@@ -1352,6 +1358,184 @@ it.each(seedsFor("next-lateral-exists-agg", [0x7e21, 0x7e22]))(
 
     reach.assertReached();
     for (const name of ["le_p", "le_p2", "le_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  },
+  90_000,
+);
+
+it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
+  "matches PostgreSQL with rewrites on vs off, shares duplicate derived columns by position, and falls back when a rewrite refuses (A, B2, seed %i)",
+  async (seed) => {
+    core = await new StorageCore().open();
+    const reach = createReach("lateral-rewrite-fallback", LATERAL_REWRITE_FALLBACK_REACH);
+    await both("CREATE TABLE rf_p(id INT PRIMARY KEY, a INT, k INT)");
+    await both("CREATE TABLE rf_p2(id INT PRIMARY KEY, a INT, tag TEXT)");
+    await both("CREATE TABLE rf_e(id INT PRIMARY KEY, k INT, v INT, y INT)");
+    try {
+      await both(
+        "INSERT INTO rf_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+      );
+      await both("INSERT INTO rf_p2 VALUES (1,100,'x'),(2,200,'y'),(3,300,'z'),(4,400,'w')");
+      await both("INSERT INTO rf_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4),(5,NULL,35,5)");
+
+      const inPostgresArray = (sql: string) =>
+        outcome(async () => {
+          const res = await pg.query<unknown[]>(sql, [], { rowMode: "array" });
+          return res.rows
+            .map((row) =>
+              JSON.stringify(row.map((v) => (v === null ? null : String(v as number | string)))),
+            )
+            .sort();
+        });
+      const compareOnAndOff = async (sql: string): Promise<string[] | string> => {
+        const expected = await inPostgresArray(sql);
+        const withOn = await inMinnow(sql);
+        const withoutShare = await withLateralRewriteMode(
+          { sharePrefix: false, forceLateralProbes: false },
+          () => inMinnow(sql),
+        );
+        const withProbes = await withLateralRewriteMode(
+          { sharePrefix: false, forceLateralProbes: true },
+          () => inMinnow(sql),
+        );
+        expect(withOn, `rewrites ON: ${sql}`).toEqual(expected);
+        expect(withoutShare, `sharePrefix OFF: ${sql}`).toEqual(expected);
+        expect(withProbes, `probes-only: ${sql}`).toEqual(expected);
+        return expected;
+      };
+
+      resetLateralRewriteFallbackCounts();
+      const shapeArb = fc.record({
+        kind: fc.constantFrom<"chain" | "exists" | "scalar" | "error">(
+          "chain",
+          "exists",
+          "scalar",
+          "error",
+        ),
+        joinKind: fc.constantFrom<"," | "CROSS JOIN" | "LEFT JOIN">(",", "CROSS JOIN", "LEFT JOIN"),
+        filterOn: fc.boolean(),
+        threshold: fc.constantFrom(0, 10, 25),
+      });
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ kind, joinKind, filterOn, threshold }) => {
+          reach.beginHistory();
+          const l1On = joinKind === "LEFT JOIN" ? " ON true" : "";
+          const l1 = `${joinKind} LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < p.a + ${String(threshold)}) l${l1On}`;
+          const l2 = `${joinKind} LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2${l1On}`;
+          const where = filterOn ? " WHERE p.id <= 5" : "";
+          if (kind === "chain") {
+            await compareOnAndOff(
+              `SELECT p.id, l.x, l2.y FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off lateral chain");
+          } else if (kind === "exists") {
+            await compareOnAndOff(
+              `SELECT p.id, EXISTS (SELECT 1 FROM rf_e q WHERE q.k = p.k AND q.v > ${String(threshold)}) AS z ` +
+                `FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            await compareOnAndOff(
+              `SELECT p.id, l2.y FROM rf_p p ${l1} ${l2} ` +
+                `WHERE EXISTS (SELECT 1 FROM rf_e q WHERE q.k = p.k AND q.v > ${String(threshold)}) ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off exists");
+          } else if (kind === "scalar") {
+            await compareOnAndOff(
+              `SELECT p.id, (SELECT max(q.v) FROM rf_e q WHERE q.k = p.k) AS s ` +
+                `FROM rf_p p ${l1} ${l2}${where} ORDER BY 1`,
+            );
+            await compareOnAndOff(
+              `SELECT p.id, l2.y FROM rf_p p ${l1} ${l2} ` +
+                `WHERE (SELECT max(q.v) FROM rf_e q WHERE q.k = p.k) >= ${String(threshold)} ORDER BY 1`,
+            );
+            reach.reach("rewrites on vs off scalar subquery");
+          } else {
+            const badSql =
+              threshold === 0
+                ? `SELECT p.no_such_col, l2.y FROM rf_p p ${l1} ${l2}`
+                : `SELECT l1.a FROM (SELECT p.id, p.a, q.a FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1 ${l1.replaceAll("p.", "l1.")} ${l2}`;
+            const res = await compareOnAndOff(badSql);
+            expect(typeof res).toBe("string");
+            reach.reach("rewrites on vs off error sqlstate");
+          }
+        }),
+        { seed, numRuns: 24 },
+      );
+      // Fast shapes must stay on the fast shared plan with zero fallbacks.
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.beginHistory();
+      const fastChainSql =
+        "SELECT p.id, l.x, l2.y FROM rf_p p, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < p.a) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2 ORDER BY 1";
+      const fastLowered = core.lowerer.lower(fastChainSql, core.context());
+      expect(fastLowered.kind).toBe("query");
+      if (fastLowered.kind === "query") {
+        expect(fastLowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.reach("fast chain zero fallbacks");
+
+      // B2: duplicate column names in a derived table with `SELECT *` share the prefix by position
+      // with zero fallback and match PostgreSQL's exact 4 rows.
+      reach.beginHistory();
+      const dupSql =
+        "SELECT * FROM (SELECT p.id, p.a, q.a, p.k FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < l1.id * 10) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2 ORDER BY l1.id";
+      const dupLowered = core.lowerer.lower(dupSql, core.context());
+      expect(dupLowered.kind).toBe("query");
+      if (dupLowered.kind === "query") {
+        expect(dupLowered.plan.ctePlans?.length ?? 0).toBeGreaterThanOrEqual(1);
+      }
+      await compareOnAndOff(dupSql);
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+      reach.reach("duplicate derived columns shared");
+
+      // Ambiguous reference to duplicate derived columns without positional binding must still be
+      // rejected with 42702 (kills removing the duplicate-column ambiguity guard).
+      reach.beginHistory();
+      const ambigSql =
+        "SELECT l1.a, l2.y FROM (SELECT p.id, p.a, q.a, p.k FROM rf_p p JOIN rf_p2 q ON q.id = p.id) l1, " +
+        "LATERAL (SELECT max(b.v) AS x FROM rf_e b WHERE b.v < l1.id * 10) l, " +
+        "LATERAL (SELECT min(c.v) AS y FROM rf_e c WHERE c.v > l.x) l2";
+      expect(await compareOnAndOff(ambigSql)).toBe("42702");
+      reach.reach("ambiguous duplicate column rejected");
+
+      // Structural fallback: mixed correlation key types (NUMERIC vs DOUBLE PRECISION) refuse in
+      // the equality-decorrelation shortcut (`0A000`), recover via probe decorrelation, increment
+      // the fallback counter, and match PostgreSQL's exact rows.
+      reach.beginHistory();
+      await both("CREATE TABLE rf_mix_p(id INT PRIMARY KEY, d NUMERIC)");
+      await both("CREATE TABLE rf_mix_e(id INT PRIMARY KEY, f DOUBLE PRECISION)");
+      await both("INSERT INTO rf_mix_p VALUES (1, 1.0), (2, 1.00), (3, 2.5), (4, NULL)");
+      await both("INSERT INTO rf_mix_e VALUES (1, 1.0), (2, 1.0), (3, 3.0)");
+      resetLateralRewriteFallbackCounts();
+      const fallbackSql =
+        "SELECT p.id, l.n FROM rf_mix_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM rf_mix_e e WHERE e.f = p.d) l ORDER BY p.id";
+      const expectedFallback = await inPostgres(fallbackSql);
+      const forcedShortcut = await withLateralRewriteMode(
+        { sharePrefix: true, forceLateralProbes: false },
+        () => inMinnow(fallbackSql),
+      );
+      expect(forcedShortcut).toBe("0A000");
+      expect(await inMinnow(fallbackSql)).toEqual(expectedFallback);
+      expect(lateralRewriteFallbackCounts().equalityDecorrelation).toBeGreaterThanOrEqual(1);
+      reach.reach("fallback recovers from rewrite refusal");
+
+      reach.assertReached();
+    } finally {
+      for (const name of ["rf_p", "rf_p2", "rf_e", "rf_mix_p", "rf_mix_e"])
+        await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+    }
   },
   90_000,
 );

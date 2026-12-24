@@ -2,7 +2,7 @@ import { installWindowInputs } from "./window-inputs.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
-import { rememberRowField } from "../../engine/json-call-sources.js";
+import { rememberRowField, rowFieldSource } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
@@ -461,7 +461,11 @@ function bindQuotedIdentifiers(
     }
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
-      if (isResolvedOrderTarget(expression) || renamedOrderTargetsOf(expression) !== undefined) {
+      if (
+        rowFieldSource(expression) !== undefined ||
+        isResolvedOrderTarget(expression) ||
+        renamedOrderTargetsOf(expression) !== undefined
+      ) {
         return;
       }
       const name = source.parts.at(-1) ?? "";

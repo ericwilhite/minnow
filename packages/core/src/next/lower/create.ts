@@ -27,7 +27,12 @@ import {
   samePhysicalType,
   type PhysicalType,
 } from "../types.js";
-import { withConstEvaluator } from "../../engine/optimizer.js";
+import {
+  isLateralRewriteModeForced,
+  withConstEvaluator,
+  withLateralRewriteContext,
+  type LateralRewriteTrace,
+} from "../../engine/optimizer.js";
 import {
   attachConstEval,
   createAstConstEvaluator,
@@ -42,6 +47,7 @@ import { narrowReads } from "./narrow-reads.js";
 import { pageFirst } from "./page-first.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput, tryLowerNativeDdl } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
+import { UnsupportedPlanError } from "../errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
 import { parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
@@ -864,6 +870,91 @@ export interface CreateLowererOptions {
   readonly evalConst?: ScalarConstEvaluator;
 }
 
+const lateralRewriteFallbacks = {
+  prefixSharing: 0,
+  equalityDecorrelation: 0,
+};
+
+/** Counts how often the lowerer fell back after an optional LATERAL rewrite failed. */
+export function lateralRewriteFallbackCounts(): {
+  readonly prefixSharing: number;
+  readonly equalityDecorrelation: number;
+} {
+  return { ...lateralRewriteFallbacks };
+}
+
+/** Resets the optional-rewrite fallback counters (for test suites). */
+export function resetLateralRewriteFallbackCounts(): void {
+  lateralRewriteFallbacks.prefixSharing = 0;
+  lateralRewriteFallbacks.equalityDecorrelation = 0;
+}
+
+function isRewriteFallbackError(error: unknown): boolean {
+  return (
+    error instanceof PlanningError ||
+    error instanceof UnsupportedPlanError ||
+    error instanceof TypeError
+  );
+}
+
+/**
+ * Lowers `text` once with optional LATERAL prefix-sharing and equality-decorrelation rewrites
+ * enabled. If a rewrite fired and planning/typing/lowering raises a planning or type error,
+ * retries without that rewrite so an optimization can never break a query the ordinary plan
+ * accepts. When both forms fail, throws the plain form's error.
+ */
+function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
+  if (isLateralRewriteModeForced()) {
+    return lowerStatement(text, context);
+  }
+  const trace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
+  try {
+    return withLateralRewriteContext(
+      { sharePrefix: true, forceLateralProbes: false },
+      trace,
+      () => lowerStatement(text, context),
+    );
+  } catch (error) {
+    if (!isRewriteFallbackError(error) || (!trace.sharedPrefix && !trace.equalityDecorrelated)) {
+      throw error;
+    }
+    let lastError: unknown = error;
+    let tryProbeFallback = trace.equalityDecorrelated;
+    if (trace.sharedPrefix) {
+      const retryTrace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
+      try {
+        const result = withLateralRewriteContext(
+          { sharePrefix: false, forceLateralProbes: false },
+          retryTrace,
+          () => lowerStatement(text, context),
+        );
+        lateralRewriteFallbacks.prefixSharing += 1;
+        return result;
+      } catch (retryError) {
+        lastError = retryError;
+        tryProbeFallback ||= retryTrace.equalityDecorrelated;
+        if (!tryProbeFallback || !isRewriteFallbackError(retryError)) {
+          throw retryError;
+        }
+      }
+    }
+    if (tryProbeFallback) {
+      try {
+        const result = withLateralRewriteContext(
+          { sharePrefix: false, forceLateralProbes: true },
+          null,
+          () => lowerStatement(text, context),
+        );
+        lateralRewriteFallbacks.equalityDecorrelation += 1;
+        return result;
+      } catch (plainError) {
+        throw plainError;
+      }
+    }
+    throw lastError;
+  }
+}
+
 export function createLowerer(options?: CreateLowererOptions): Lowerer {
   const lowerer: Lowerer = {
     lower(text: string, context: LoweringContext): LoweredStatement {
@@ -873,7 +964,7 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
         evalScalar === undefined ? undefined : createAstConstEvaluator(evalScalar, context.catalog);
       try {
         return withScalarConstEvaluator(evalScalar, () =>
-          withConstEvaluator(astEval, () => lowerStatement(text, context)),
+          withConstEvaluator(astEval, () => lowerStatementWithFallback(text, context)),
         );
       } catch (error) {
         throw frontEndError(error);
@@ -946,7 +1037,10 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
           ];
           let lowered: LoweredStatement;
           try {
-            lowered = lowerStatement(parameterized.text, { ...context, parameterTypes });
+            lowered = lowerStatementWithFallback(parameterized.text, {
+              ...context,
+              parameterTypes,
+            });
           } catch {
             // The original text lowers (or fails) on its own; the rewrite must not decide it.
             return refused;

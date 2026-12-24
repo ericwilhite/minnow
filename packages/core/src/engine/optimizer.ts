@@ -106,6 +106,83 @@ import {
 import { isNextFunction } from "./next-functions.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
+/** Controls optional LATERAL prefix-sharing and equality-decorrelation shortcut rewrites. */
+export interface LateralRewriteMode {
+  /** Allow `shareLateralPrefix` to materialize repeated LATERAL prefixes as a SharedCte. */
+  readonly sharePrefix: boolean;
+  /** Bypass the equality-correlation shortcut and use general probe decorrelation. */
+  readonly forceLateralProbes: boolean;
+}
+
+/** Records whether optional LATERAL rewrites fired during a planning pass. */
+export interface LateralRewriteTrace {
+  sharedPrefix: boolean;
+  equalityDecorrelated: boolean;
+}
+
+const DEFAULT_REWRITE_MODE: LateralRewriteMode = {
+  sharePrefix: true,
+  forceLateralProbes: false,
+};
+let activeRewriteMode: LateralRewriteMode = DEFAULT_REWRITE_MODE;
+let activeRewriteModeForced = false;
+let activeRewriteTrace: LateralRewriteTrace | null = null;
+
+/** Runs `run` with an explicit rewrite mode (disables automatic fallback while active). */
+export function withLateralRewriteMode<T>(mode: Partial<LateralRewriteMode>, run: () => T): T {
+  const previousMode = activeRewriteMode;
+  const previousForced = activeRewriteModeForced;
+  activeRewriteMode = {
+    sharePrefix: mode.sharePrefix ?? previousMode.sharePrefix,
+    forceLateralProbes: mode.forceLateralProbes ?? previousMode.forceLateralProbes,
+  };
+  activeRewriteModeForced = true;
+  try {
+    return run();
+  } finally {
+    activeRewriteMode = previousMode;
+    activeRewriteModeForced = previousForced;
+  }
+}
+
+/** Runs `run` with a rewrite mode and optional trace without marking the mode externally forced. */
+export function withLateralRewriteContext<T>(
+  mode: LateralRewriteMode,
+  trace: LateralRewriteTrace | null,
+  run: () => T,
+): T {
+  const previousMode = activeRewriteMode;
+  const previousTrace = activeRewriteTrace;
+  activeRewriteMode = mode;
+  activeRewriteTrace = trace;
+  try {
+    return run();
+  } finally {
+    activeRewriteMode = previousMode;
+    activeRewriteTrace = previousTrace;
+  }
+}
+
+export function isLateralRewriteModeForced(): boolean {
+  return activeRewriteModeForced;
+}
+
+export function isLateralPrefixSharingEnabled(): boolean {
+  return activeRewriteMode.sharePrefix;
+}
+
+export function isLateralProbesForced(): boolean {
+  return activeRewriteMode.forceLateralProbes;
+}
+
+export function recordLateralPrefixShared(): void {
+  if (activeRewriteTrace !== null) activeRewriteTrace.sharedPrefix = true;
+}
+
+export function recordLateralEqualityDecorrelated(): void {
+  if (activeRewriteTrace !== null) activeRewriteTrace.equalityDecorrelated = true;
+}
+
 /**
  * Deterministic plan-to-plan rewrites over the shared compiled representation. Every rule
  * preserves result semantics exactly; rules that cannot prove safety leave the plan unchanged.
@@ -1410,7 +1487,10 @@ function decorrelateLateralSources(
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
-    if (declaredTypesActive() && lateralNeedsProbes(inner, available, cross)) {
+    if (
+      declaredTypesActive() &&
+      (isLateralProbesForced() || lateralNeedsProbes(inner, available, cross))
+    ) {
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
       assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
@@ -1430,6 +1510,7 @@ function decorrelateLateralSources(
       );
       continue;
     }
+    recordLateralEqualityDecorrelated();
     const grouped = inner.groupBy.length > 0;
     const globalAggregate =
       !grouped &&
@@ -9782,6 +9863,7 @@ export interface StructuredOuterRef {
   readonly key: string;
   readonly reference: string;
   readonly source?: { readonly parts: readonly string[]; readonly quoted: readonly boolean[] };
+  readonly field?: { readonly qualifier: string; readonly ordinal: number };
 }
 
 export function structuredRefKey(expression: Extract<Expression, { kind: "column" }>): string {
@@ -9797,10 +9879,12 @@ export function structuredRefKey(expression: Extract<Expression, { kind: "column
 
 function structuredRefOf(expression: Extract<Expression, { kind: "column" }>): StructuredOuterRef {
   const src = identifierSource(expression);
+  const field = rowFieldSource(expression);
   return {
     key: structuredRefKey(expression),
     reference: expression.reference,
     ...(src !== undefined ? { source: src } : {}),
+    ...(field !== undefined ? { field } : {}),
   };
 }
 
@@ -10157,10 +10241,17 @@ function createOutsideRefContext(
     visitExpr: (expression: Expression): void => {
       if (expression.kind === "column") {
         if (ignored?.has(expression) === true) return;
+        const field = rowFieldSource(expression);
+        if (field !== undefined) {
+          if (!ctx.counts.has(field.qualifier)) {
+            ctx.refs.push(expression.reference);
+            ctx.structured?.push(structuredRefOf(expression));
+          }
+          return;
+        }
         const idSrc = identifierSource(expression);
         if (idSrc !== undefined) {
           if (idSrc.parts.length === 1) {
-            if (rowFieldSource(expression) !== undefined) return;
             const name = idSrc.parts[0] ?? expression.reference;
             if (name.includes(".") && isOutsideQuotedDotted(name, ctx)) {
               ctx.refs.push(expression.reference);
