@@ -8353,12 +8353,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (options.tableName !== undefined) {
         const table = catalog.tableByName(options.tableName);
         if (table === undefined)
-          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`, "42P01");
         if (options.indexName !== undefined) {
           const index = table.indexes.find((candidate) => candidate.name === options.indexName);
           if (index === undefined)
             throw new CatalogChangeError(
               `Index "${options.indexName}" does not exist on table "${table.name}"`,
+              "42P01",
             );
           if (!isRebuildable(table, index))
             throw new CatalogChangeError(
@@ -11749,7 +11750,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (options.tableName !== undefined) {
         const def = this.#catalog.tableByName(options.tableName);
         if (def === undefined)
-          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`, "42P01");
         targets.push(def.id);
       } else {
         for (const def of this.#catalog.tables) targets.push(def.id);

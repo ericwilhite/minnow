@@ -974,16 +974,17 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       };
     }
     case "create-index": {
-      if (relationExists(catalog, statement.index)) {
-        if (statement.ifNotExists === true) return NO_OP;
-        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
-      }
       const table = existingTable(catalog, statement.table);
       const columnIds = positionsOf(
         statement.columns.map((column) => column.name),
         table.columns,
         `index ${statement.index}`,
       ).map((position) => table.columns[position]?.id ?? -1);
+      // PostgreSQL looks at the table and its columns first, with IF NOT EXISTS too.
+      if (relationExists(catalog, statement.index)) {
+        if (statement.ifNotExists === true) return NO_OP;
+        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
+      }
       return {
         change: {
           kind: "createIndex",

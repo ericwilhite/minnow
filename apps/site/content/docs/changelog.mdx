@@ -353,6 +353,14 @@ for the semver and stored-format compatibility policy.
   start, after the first `migrate()` had changed the default. Such a value is no longer a backfill,
   whatever happens to the column's default. A `.backfill(...)` that a schema declared still cannot be
   removed or changed.
+- **Schema changes from two tabs at once (`@minnowdb/core`).** When two tabs changed one table at the
+  same time, for example each with its own `ALTER TABLE ... ADD COLUMN`, both statements could report
+  success while only one change was kept, and the other column was lost with its data. Other pairs failed
+  with an error that had no SQLSTATE. A statement that waited for another one now works with what that
+  one left, as in PostgreSQL: both columns are there, and a table or index that is gone by then gives
+  `42P01`, `42703`, or `42704`.
+- **`reindex()` and `compact()` of a missing table (`@minnowdb/core`).** They now fail with SQLSTATE
+  `42P01`, also when the table or index is dropped just before their turn.
 - **`checkIntegrity()` beside `DROP TABLE` (`@minnowdb/core`).** When a table was dropped while the check
   ran, the check could report damage ("Missing table state for catalog table") in a sound database.
 - **More default values (`@minnowdb/core`).** `CREATE TABLE` and `ADD COLUMN` refused many plain

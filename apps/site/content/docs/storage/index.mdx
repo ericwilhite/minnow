@@ -108,6 +108,7 @@ console.log(single.rebuilt, single.stillInvalid);
 
 - `reindex()` runs inside an atomic DDL transaction — concurrent readers stay online and the rebuilt index survives close and reopen.
 - Primary-key, unique-constraint, and foreign-key support indexes cannot be dropped/rebuilt via `reindex()` (calling it explicitly on one refuses cleanly with SQLSTATE `2BP01`).
+- A table or index that does not exist, or that was dropped before the rebuild's turn came, fails with SQLSTATE `42P01`. `compact()` does the same for a missing table.
 
 ## Automatic maintenance & compacting storage (`compact()`)
 

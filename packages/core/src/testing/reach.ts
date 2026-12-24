@@ -17854,3 +17854,19 @@ export const INTEGRITY_BESIDE_DDL_REACH = [
   "with the indexes",
   "without the indexes",
 ] as const;
+
+/** Statements of other tabs that wait for a transaction (`ddl-turns-pglite`). */
+export const DDL_TURNS_REACH = [
+  "DDL after another tab's DDL",
+  "an ALTER after another ALTER of its table",
+  "a write after another tab's DDL",
+  "refused by what it waited for",
+  "allowed by what it waited for",
+  "refused before its turn",
+  "DROP INDEX after reindex()",
+  "reindex() after DROP INDEX",
+  "DROP after compact()",
+  "compact() after DROP",
+  "checkIntegrity() beside DDL",
+  "after a rolled back transaction",
+] as const;
