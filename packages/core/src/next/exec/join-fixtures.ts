@@ -6,12 +6,13 @@
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
-import { encodeArrayValue, type ArrayValue } from "../vector/array-value.js";
+import { decodeArrayValue, encodeArrayValue, type ArrayValue } from "../vector/array-value.js";
 import { setInt128 } from "../vector/int128.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import {
   newDictionaryId,
   type Batch,
+  type DecimalData,
   type FlatVector,
   type Selection,
   type Vector,
@@ -99,7 +100,7 @@ export function vectorOf(
           layout: "decimal",
           scale,
           scales: null,
-          coefficients: { repr: "safe", values: Float64Array.from(values, (v) => Number(v ?? 0)) },
+          coefficients: exactCoefficients(values),
           specials: null,
         };
       else {
@@ -159,12 +160,43 @@ export function vectorOf(
   return { form: "flat", type, length: n, validity: nulls ? validity : null, data };
 }
 
+/** Scaled decimal values in the smallest representation that holds all of them exactly. */
+export function exactCoefficients(values: readonly Value[]): DecimalData["coefficients"] {
+  let largest = 0n;
+  for (const value of values) {
+    if (typeof value !== "bigint") continue;
+    const magnitude = value < 0n ? -value : value;
+    if (magnitude > largest) largest = magnitude;
+  }
+  if (largest <= BigInt(Number.MAX_SAFE_INTEGER))
+    return { repr: "safe", values: Float64Array.from(values, (v) => Number(v ?? 0)) };
+  const exact = values.map((v) => BigInt(v ?? 0));
+  if (largest < 1n << 63n) return { repr: "int64", values: BigInt64Array.from(exact) };
+  if (largest >= 1n << 127n) return { repr: "wide", values: exact };
+  const limbs = new Uint32Array(exact.length * 4);
+  exact.forEach((v, i) => {
+    setInt128(limbs, i, v);
+  });
+  return { repr: "int128", limbs };
+}
+
 /** A one-dimensional int array from JSON text ("[1,null,3]"). */
 function arrayFromJson(text: string): ArrayValue {
   const elements = JSON.parse(text) as Array<number | null>;
   return elements.length === 0
     ? { dimensions: [], lowerBounds: [], elements: [] }
     : { dimensions: [elements.length], lowerBounds: [1], elements };
+}
+
+/** The JSON text `vectorOf` made a one-dimensional array from. */
+function arrayToJson(
+  element: PhysicalType,
+  data: Extract<VectorData, { layout: "varlen" }>,
+  slot: number,
+): string {
+  const from = data.offsets[slot] ?? 0;
+  const bytes = data.bytes.subarray(from, data.offsets[slot + 1] ?? from);
+  return JSON.stringify(decodeArrayValue(element, bytes).elements);
 }
 
 /** Batches of `rows` (row-major) over `types`. */
@@ -271,7 +303,9 @@ export function valueAt(vector: Vector, row: number): Value {
         ? BigInt(data.values.values[slot] ?? 0)
         : (data.values.values[slot] ?? 0n);
     case "varlen":
-      return decodeUtf8(data, slot);
+      return flat.type.kind === "array"
+        ? arrayToJson(flat.type.element, data, slot)
+        : decodeUtf8(data, slot);
     case "decimal": {
       const c = data.coefficients;
       if (c.repr === "safe") return BigInt(c.values[slot] ?? 0);

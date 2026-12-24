@@ -1,6 +1,7 @@
 /** Fully prepaid numeric percentiles: hash keys once, scatter values per group, select ranks.
  * No transition state is combined or reassociated. Unknown/big workspaces use ordered-set.ts.
  */
+import { noRoom } from "../errors.js";
 import type { Rel } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
@@ -928,7 +929,7 @@ export class PercentileOperator implements Operator {
       let bytes = 0;
       for (let c = 0; c < this.rel.groupBy.length; c++)
         bytes += this.#groups?.keyBytes(c, 0, groups) ?? 0;
-      if (!this.charge.allocate(bytes)) throw new Error("Percentile certified output not admitted");
+      if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "a batch of results");
       this.#outputHeld = bytes;
       const columns: FlatVector[] = [];
       for (let c = 0; c < this.rel.groupBy.length; c++) {

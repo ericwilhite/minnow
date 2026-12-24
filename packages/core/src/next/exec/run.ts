@@ -1767,7 +1767,7 @@ export class QueryRuntime {
       grants: parts,
       includesProgress: atomic,
       signal: this.signal,
-      holdings: () => this.waitingHoldings(),
+      holdings: () => this.heldWhileWaiting(),
     });
     const install = (grants: readonly Grant[]): MaybePromise<void> => {
       if (this.#closed || this.signal.aborted) {
@@ -1932,7 +1932,7 @@ export class QueryRuntime {
       grants: [{ label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true }],
       includesProgress: true,
       signal: this.signal,
-      holdings: () => this.waitingHoldings(),
+      holdings: () => this.heldWhileWaiting(),
     });
     const install = (grants: readonly Grant[]): void => {
       if (this.#closed || this.isAborted) {
@@ -2056,7 +2056,7 @@ export class QueryRuntime {
       grants: grantsSpec,
       includesProgress: atomic,
       signal: this.signal,
-      holdings: () => this.waitingHoldings(),
+      holdings: () => this.heldWhileWaiting(),
     });
     const install = (grants: readonly Grant[]): void => {
       if (this.#closed || this.isAborted) {
@@ -2312,6 +2312,38 @@ export class QueryRuntime {
     this.#holdingsMemo = { writer, value };
     return value;
   }
+  /**
+   * What is kept while a request of this plan waits: `waitingHoldings` and, when plans run inside
+   * each other, what every one of the statement's running plans holds: each waits for the plan it
+   * needs. A request that could never be served beside those is refused, not left waiting for them.
+   */
+  heldWhileWaiting(): StatementHoldings {
+    const own = this.waitingHoldings();
+    if (this.#around === null && this.#inside === null) return own;
+    const grants = new Set(own.grants);
+    this.#outermost().#addHeld(grants);
+    return { ...own, grants: [...grants] };
+  }
+  #outermost(): QueryRuntime {
+    return this.#around === null ? this : this.#around.#outermost();
+  }
+  #addHeld(grants: Set<Grant>): void {
+    for (const grant of this.#grants) grants.add(grant);
+    if (this.#rowGrants !== null) for (const grant of this.#rowGrants()) grants.add(grant);
+    if (this.#inside !== null) for (const inner of this.#inside) inner.#addHeld(grants);
+  }
+  /**
+   * This plan runs inside `parent` until it closes (`heldWhileWaiting`); `rowGrants` are the grants
+   * that keep its rows.
+   */
+  runsWithin(parent: QueryRuntime, rowGrants: () => readonly Grant[]): void {
+    this.#around = parent;
+    this.#rowGrants = rowGrants;
+    (parent.#inside ??= new Set()).add(this);
+  }
+  #around: QueryRuntime | null = null;
+  #rowGrants: (() => readonly Grant[]) | null = null;
+  #inside: Set<QueryRuntime> | null = null;
   #holdingsMemo: {
     readonly writer: ReturnType<typeof writerOf>;
     readonly value: StatementHoldings;
@@ -2500,6 +2532,8 @@ export class QueryRuntime {
   close(): MaybePromise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    const around = this.#around;
+    if (around !== null) around.#inside?.delete(this);
     this.#fastReserveReq = null;
     this.#fastResultReserveBytes = null;
     if (this.#fastGrants !== null) {
@@ -3473,7 +3507,7 @@ export async function runInnerPlan(
 ): Promise<void> {
   const subRequest = initPlanRequest(parent, referencedSlots);
   const holdings = () => {
-    const outer = parent.waitingHoldings();
+    const outer = parent.heldWhileWaiting();
     return { ...outer, grants: [...outer.grants, ...rows.grants()] };
   };
   const makePreparation = () => {
@@ -3508,6 +3542,7 @@ export async function runInnerPlan(
       );
       const result = rows.result();
       runtime.inheritInitPlans(parent, referencedSlots);
+      runtime.runsWithin(parent, () => rows.grants());
       runtime.atomicResult(result, 0);
       runtime.resultGrant(result);
       runtime.resultAllocator(deferredResultAllocator(result, parent.signal));
@@ -3592,7 +3627,7 @@ export async function admitInner(
     label: options.label,
     includesProgress: true,
     signal: parent.signal,
-    holdings: () => parent.waitingHoldings(),
+    holdings: () => parent.heldWhileWaiting(),
     grants: [options],
   });
   if (grant === undefined) throw new TypeError("An admission without a grant");

@@ -1,6 +1,7 @@
 /** One external group's transition state. DISTINCT follows PostgreSQL's ordered
  * value transitions, including floating SUM/AVG; the input ordinal breaks equal-value ties.
  */
+import { noRoom } from "../errors.js";
 import type { CheckpointCall } from "./aggregate.js";
 import type { StateReader } from "./state-row.js";
 import type { AggregateCall } from "../../ir/ir.js";
@@ -144,7 +145,7 @@ export class ExternalCall {
       prefix && this.#previous !== null
         ? (() => {
             if (call.fn !== "count") throw new Error("Prefix DISTINCT restoration requires COUNT");
-            if (!this.#charge.allocate(520)) throw new Error("Prefix ordinal was not admitted");
+            if (!this.#charge.allocate(520)) throw noRoom("aggregate", 520, "a DISTINCT count");
             return {
               form: "constant" as const,
               type: ORDINAL,
@@ -400,7 +401,7 @@ export class ExternalCall {
           );
     await this.#room(externalCallStepBytes(externalCallMinimum(this.call), stepSize));
     if (this.#pool.withStep(() => previous.append(valueArr, null, last, 1)) !== 1)
-      throw new Error("External DISTINCT capture exceeded its admitted step");
+      throw noRoom("aggregate", stepSize, "a DISTINCT value");
     if (kept === 0) return;
     if (this.#ordinals) {
       if (
@@ -431,8 +432,7 @@ export class ExternalCall {
     }
     const bytes = this.#accumulator.outputBytes(0, 1);
     await this.#room(this.#used + bytes);
-    if (!this.#charge.allocate(bytes))
-      throw new Error("External aggregate output was not admitted");
+    if (!this.#charge.allocate(bytes)) throw noRoom("aggregate", bytes, "a group's result");
     this.#emitted = bytes;
     this.#output = this.#pool.withStep(() =>
       this.prefix && this.prefix.reads !== "own" && this.#accumulator.emitAs

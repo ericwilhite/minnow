@@ -1440,7 +1440,7 @@ function admitSizingGrant(
       label,
       includesProgress: true,
       signal: runtime.signal,
-      holdings: () => runtime.waitingHoldings(),
+      holdings: () => runtime.heldWhileWaiting(),
       grants: [{ label, minimumBytes, spillable: false }],
     });
   } catch (error) {

@@ -1396,6 +1396,137 @@ describe("window: partitions of mixed sizes against the oracle", () => {
       }
     }
   });
+
+  // The rows small partitions left gathered are the first memory a large one gets back, then its
+  // own rows, then the progress loan: however little there is, it completes. Its calls have no
+  // streamed form, so its per-row arrays and its exact results, an object a row, are all charged.
+  for (const seed of seedsFor("next-window-packing-memory", [0x9d1, 0x9d2, 0x9d3]))
+    it(`a large partition after small ones completes in a tight grant (seed ${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      const texts = Array.from({ length: 6 }, (_, c) => String(c).repeat(200));
+      // p, order and id, offset, amount, text.
+      const types = [INT, INT, INT, ANYNUM, ...texts.map(() => TEXT)];
+      // `batchesOf` gives a NUMERIC without a scale one by its place in the batch; a sum has the
+      // largest of its frame's, and the rows compare by coefficient.
+      const scaleAt = (i: number): number => (i % 2048) % 3;
+      for (let round = 0; round < 12; round++) {
+        // One row each, and enough text to fill a gathered batch: up to 256 KiB for each column.
+        const small = 1100 + Math.floor(random() * 300);
+        // On both sides of where the arrays alone need the loan; then of at most one batch, which
+        // gives the gathered rows up only when it is refused memory.
+        const large =
+          round < 6
+            ? 13_000 + Math.floor(((round + random()) * 10_000) / 6)
+            : 257 + Math.floor(random() * 1792);
+        const amounts = Array.from({ length: small + large }, () =>
+          BigInt(Math.floor(random() * 1e6)),
+        );
+        const rows = amounts.map((amount, i): Row => [
+          i < small ? i : small,
+          i,
+          i % 3,
+          amount,
+          ...(i < small ? texts : texts.map(() => "z")),
+        ]);
+        const back = 1 + Math.floor(random() * 4);
+        const spec: WindowSpec = {
+          types,
+          partitionBy: [0],
+          orderBy: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+          functions: [
+            { fn: "lag", arg: 1, amount: { column: 2 }, frame: null, type: INT },
+            {
+              fn: "sum",
+              arg: 3,
+              frame: {
+                unit: "rows",
+                start: { kind: "preceding", offset: back },
+                end: { kind: "current-row", offset: null },
+                exclude: random() < 0.5 ? "no-others" : "ties",
+              },
+              type: ANYNUM,
+            },
+          ],
+        };
+        expect(spec.functions.some((call) => streamable(spec, call) !== null)).toBe(true);
+        const expected = amounts.map((_, i) => {
+          const first = i < small ? i : small;
+          const frame: number[] = [];
+          for (let k = Math.max(first, i - back); k <= i; k++) frame.push(k);
+          const scale = Math.max(...frame.map(scaleAt));
+          const sum = frame.reduce(
+            (total, k) => total + (amounts[k] ?? 0n) * 10n ** BigInt(scale - scaleAt(k)),
+            0n,
+          );
+          return [i, i - (i % 3) >= first ? i - (i % 3) : null, String(sum)];
+        });
+        // From the minimum on, where the arrays or the results do not fit beside other rows.
+        for (const slack of [0, Math.floor(random() * 40 * large)]) {
+          const { rows: found, profile } = await runWindow(spec, rows, { slack });
+          expect(
+            found.map((row) => [row[1], row[types.length], String(row[types.length + 1])]),
+            `${String(small)} small partitions, ${String(large)} rows, slack ${String(slack)}`,
+          ).toEqual(expected);
+          if (profile.loans + profile.spilledBytes === 0) continue;
+          reach.beginHistory();
+          reach.reach("a large partition short of memory after small ones");
+        }
+      }
+    }, 120_000);
+
+  // The gathered output goes first when a partition's exact results are refused: what a partition
+  // can hold alone it can hold after small ones, with no loan and no spilled row. Twenty-four sums
+  // make the results the largest request, so there are widths of text at which the rows and the
+  // per-row arrays fit beside the gathered output and the results do not.
+  it("gathered rows make room for the results of the next partition", async () => {
+    const random = mulberry32(0x9e1);
+    const texts = Array.from({ length: 12 }, (_, c) => String(c).repeat(200));
+    const types = [INT, INT, ANYNUM, ...texts.map(() => TEXT)];
+    const small = 609;
+    const large = 1936;
+    const amounts = Array.from({ length: small + large }, () => BigInt(Math.floor(random() * 1e6)));
+    const spec: WindowSpec = {
+      types,
+      partitionBy: [0],
+      orderBy: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      functions: [
+        // Has no streamed form, so the partition cannot leave its results to a stream.
+        { fn: "lag", arg: 1, amount: { column: 1 }, frame: null, type: INT },
+        ...Array.from({ length: 24 }, (_, f) => ({
+          fn: "sum" as const,
+          arg: 2,
+          frame: {
+            unit: "rows" as const,
+            start: { kind: "preceding" as const, offset: 1 + f },
+            end: { kind: "current-row" as const, offset: null },
+            exclude: "no-others" as const,
+          },
+          type: ANYNUM,
+        })),
+      ],
+    };
+    expect(spec.functions.some((call) => streamable(spec, call) !== null)).toBe(true);
+    for (let width = 130; width <= 154; width += 4) {
+      const wide = "z".repeat(width);
+      const rows = amounts.map((amount, i): Row => [
+        Math.min(i, small),
+        i,
+        amount,
+        ...(i < small ? texts : texts.map(() => wide)),
+      ]);
+      const alone = await runWindow(spec, rows.slice(small), { slack: 0 });
+      expect([alone.profile.loans, alone.profile.spilledBytes]).toEqual([0, 0]);
+      const after = await runWindow(spec, rows, { slack: 0 });
+      const message = `text of ${String(width)} bytes`;
+      expect([after.profile.loans, after.profile.spilledBytes], message).toEqual([0, 0]);
+      expect(after.rows).toHaveLength(rows.length);
+      // `batchesOf` gives each amount a scale by its place in the batch, so the two runs compare
+      // by the columns that do not depend on it; the sums are checked against the oracle above.
+      const lagged = (found: readonly Row[]): Row[] =>
+        found.map((row) => [row[1] ?? null, row[types.length] ?? null]);
+      expect(lagged(after.rows.slice(small)), message).toEqual(lagged(alone.rows));
+    }
+  }, 60_000);
 });
 
 describe("window: exact int64, wide floats and long offsets against the oracle", () => {

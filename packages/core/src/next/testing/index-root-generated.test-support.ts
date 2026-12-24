@@ -10,21 +10,27 @@
  * nothing.
  *
  * Generated: how a table came to have no root or an empty one (made earlier or in the same
- * transaction, truncated before, with or after the index, all rows deleted, dropped and made
- * again under its name), the DDL that logs an index (CREATE INDEX, and the ALTER TABLE that
- * rebuilds a foreign key's support), indexes dropped again, rows enough for a transaction to
- * stage them before it commits, whether a build is written as sorted pieces, strict and relaxed
- * durability, and what follows the commit.
+ * transaction, by CREATE TABLE or CREATE TABLE AS, truncated before, with or after the index, all
+ * rows deleted, dropped and made again under its name), what its rows met before the index
+ * (deleted, their keys moved, moved and moved back, a change undone by a savepoint, a key too long
+ * for the index inserted and deleted), the DDL that logs an index (CREATE INDEX, unique or not,
+ * and the ALTER TABLE that rebuilds a foreign key's support), indexes dropped again, rows enough
+ * for a transaction to stage them before it commits, whether a build is written as sorted pieces,
+ * strict and relaxed durability, and what follows the commit.
  *
  * Limits: one writer and no older reader. Each kind of emptying is cut at ten steps spread
  * over its history from the index's log on, a random history at four
  * (`MINNOW_INDEX_ROOT_STEPS=all` cuts at every sync and one write in nine between). The memory cap is the
  * harness's own; the unmocked 32 MB case is index-root-cap.test.ts's.
+ *
+ * The cases and the random histories are split across index-root-generated-1..4.test.ts, so
+ * parallel runners can share them. Each file records what it reached (testing/reach-union.ts), and
+ * index-root-generated.reach.test.ts asserts the union.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
-import { createReach, INDEX_ROOT_REACH } from "../../testing/reach.js";
-import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import type { INDEX_ROOT_REACH, Reach } from "../../testing/reach.js";
+import { committedSeeds, mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { Durability } from "../access/write-path.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { SimDisk } from "../storage/sim-disk.js";
@@ -32,17 +38,22 @@ import { FastSimDisk, type PreCrashSnapshot } from "../storage/fast-sim-disk.tes
 import { need } from "../write/bytes.js";
 import { WritePathImpl } from "../write/engine.js";
 import { Harness, powerLossImage } from "../write/test-support.js";
+import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(300_000) });
-
+/** How many files the campaign is split across. */
+const PARTS = 4;
+/** The campaign's reach, as this file's part records it. */
+let reach: Reach<(typeof INDEX_ROOT_REACH)[number]>;
 /** `MINNOW_INDEX_ROOT_STEPS=all`: many more of the storage steps (a soak, not the suite's run). */
 const SOAK = process.env.MINNOW_INDEX_ROOT_STEPS === "all";
 const MEMTABLE_ROWS = 16;
 /** Values of `v`: the keys of `p`, which the tables with a foreign key reference. */
 const KEYS = 7;
 const NAMES = ["a", "b", "c", "d"];
+/** A key past what any index takes (write/index-limits.ts), so no index holds a row with it. */
+const LONG = "x".repeat(20_000);
 
 interface TableModel {
   readonly id: number;
@@ -93,6 +104,8 @@ type Store = Awaited<ReturnType<typeof open>>;
 
 /** Stages declined at their root since the test began (counted at the next one's start). */
 let declined = 0;
+/** Opens since the test began that replayed an index build the root's catalog had already. */
+let covered = 0;
 
 /** The user tables of an opened store, as a model, or why it is not one. */
 async function stored(store: Store): Promise<ReturnType<typeof content>> {
@@ -137,8 +150,11 @@ async function survives(
 ): Promise<void> {
   let store = await open(disk, durability);
   try {
-    const rebuilt = store.path.pendingIndexBuilds > 0;
-    if (rebuilt) reach.reach("index builds replayed");
+    if (store.path.pendingIndexBuilds > 0) reach.reach("index builds replayed");
+    if (store.path.maintenance.coveredBuilds > 0) {
+      covered += 1;
+      reach.reach("index build replayed under a root whose catalog has it");
+    }
     const found = await stored(store);
     expect(allowed, `${why}: rows and indexes`).toContainEqual(found);
     await agree(store, found, why);
@@ -178,12 +194,29 @@ function insert(on: Runner, store: Store, name: string, ids: number[], z?: boole
   );
 }
 
+/**
+ * What rows meet before an index: every second one deleted; the keys of every third moved; moved
+ * and moved back; a row deleted and one inserted under a savepoint rolled back; a row whose key no
+ * index takes, inserted and deleted.
+ */
+const CHANGES = ["some", "move", "back", "undone", "long"] as const;
+type Change = (typeof CHANGES)[number];
 type Step =
   | { readonly op: "insert"; readonly table: string; readonly rows: number }
   | { readonly op: "delete" | "truncate" | "drop" | "add" | "support"; readonly table: string }
+  | { readonly op: Change; readonly table: string }
   | { readonly op: "create"; readonly table: string; readonly keyed: boolean }
+  | { readonly op: "copy"; readonly table: string; readonly from: string }
   | { readonly op: "index"; readonly table: string; readonly on: string }
   | { readonly op: "unindex"; readonly table: string };
+/** The reach of an index logged after each change, on a table its transaction made or truncated. */
+const MET = {
+  some: "rows deleted before the index in the transaction that made their table",
+  move: "keys moved before the index in the transaction that made their table",
+  back: "keys moved and moved back before the index in the transaction that made their table",
+  undone: "rows changed under a savepoint rolled back before the index",
+  long: "a key too long for the index deleted before it",
+} as const satisfies Record<Change, (typeof INDEX_ROOT_REACH)[number]>;
 type After =
   "none" | "other flush" | "other root" | "compact" | "quiesce" | "reopen" | "power loss";
 interface Unit {
@@ -196,17 +229,6 @@ interface Unit {
   /** Its transaction must have staged rows before it committed. */
   readonly stages?: boolean;
 }
-
-const reach = createReach("index roots", INDEX_ROOT_REACH);
-afterAll(() => {
-  reach.assertReached();
-});
-beforeEach(() => {
-  declined = 0;
-});
-afterEach(() => {
-  vi.restoreAllMocks();
-});
 
 /**
  * Runs `units` and checks the store after each; then every image `sample` chose of a power loss
@@ -266,22 +288,29 @@ async function history(
     const table = to.get(name);
     const before = seen.get(name) ?? new Set<string>();
     seen.set(name, before);
-    if (op === "create") {
-      if (table !== undefined) return;
-      const keyed = unit.keyed;
+    if (op === "create" || op === "copy") {
+      const source = op === "copy" ? to.get(unit.from) : undefined;
+      if (table !== undefined || (op === "copy" && source === undefined)) return;
+      const keyed = op === "create" && unit.keyed;
       await on.execute(
-        `CREATE TABLE ${name} (id INT${keyed ? "" : " PRIMARY KEY"}, v INT${keyed ? " REFERENCES p (k)" : ""}, w INT${keyed ? ", z INT, PRIMARY KEY (v, id, z)" : ""})`,
+        op === "copy"
+          ? `CREATE TABLE ${name} AS SELECT id, v, w, s FROM ${unit.from}`
+          : `CREATE TABLE ${name} (id INT${keyed ? "" : " PRIMARY KEY"}, v INT${keyed ? " REFERENCES p (k)" : ""}, w INT, s TEXT${keyed ? ", z INT, PRIMARY KEY (v, id, z)" : ""})`,
       );
       to.set(name, {
         id: nextTable++,
-        rows: new Map(),
+        rows: new Map(source?.rows),
         keyed,
         z: keyed,
         added: 0,
         indexes: new Map(),
       });
-      if (before.has("drop")) before.add("recreate");
+      // What the transaction did to a table of this name before is not this one's history.
+      const again = before.has("drop");
+      before.clear();
+      if (again) before.add("recreate");
       before.add("create");
+      if (op === "copy") before.add("copy");
       return;
     }
     if (table === undefined) return;
@@ -292,8 +321,13 @@ async function history(
       if (before.has("recreate")) reach.reach("indexed under a dropped table's name");
       if (before.has("delete")) reach.reach("indexed after all its rows were deleted");
       if (before.has("index")) reach.reach("several indexes in one transaction");
+      if (before.has("create") || before.has("truncate"))
+        for (const change of CHANGES) if (before.has(change)) reach.reach(MET[change]);
+      if (before.has("copy"))
+        reach.reach("indexed in the CREATE TABLE AS transaction that made it");
       before.add("index");
     };
+    const { rows: held } = table;
     switch (op) {
       case "insert": {
         const ids = Array.from({ length: unit.rows }, () => nextId++);
@@ -305,10 +339,42 @@ async function history(
         await on.execute(`DELETE FROM ${name}`);
         table.rows.clear();
         break;
+      case "some":
+        await on.execute(`DELETE FROM ${name} WHERE id % 2 = 0`);
+        if (![...held.keys()].some((id) => id % 2 === 0)) return;
+        for (const id of [...held.keys()]) if (id % 2 === 0) held.delete(id);
+        break;
+      case "move":
+      case "back": {
+        const moved = [...held].filter(([id]) => id % 3 === 0);
+        await on.execute(`UPDATE ${name} SET v = (v + 3) % ${String(KEYS)} WHERE id % 3 = 0`);
+        if (op === "back")
+          await on.execute(`UPDATE ${name} SET v = (v + 4) % ${String(KEYS)} WHERE id % 3 = 0`);
+        else for (const [id, [v, w]] of moved) held.set(id, [(v + 3) % KEYS, w]);
+        if (moved.length === 0) return;
+        break;
+      }
+      case "undone":
+        await on.execute("SAVEPOINT s");
+        await on.execute(`DELETE FROM ${name} WHERE id % 2 = 1`);
+        await insert(on, store, name, [nextId++], table.z);
+        await on.execute("ROLLBACK TO SAVEPOINT s");
+        break;
+      case "long": {
+        // A valid index on `s` could not take the key: it would be marked invalid, by design.
+        if ([...table.indexes.values()].includes("s")) return;
+        const id = nextId++;
+        await on.execute(
+          `INSERT INTO ${name} (id, v, w, s${table.z ? ", z" : ""}) VALUES (${String(id)}, 0, 0, '${LONG}'${table.z ? ", 0" : ""})`,
+        );
+        await on.execute(`DELETE FROM ${name} WHERE id = ${String(id)}`);
+        break;
+      }
       case "truncate":
         await on.execute(`TRUNCATE ${name}`);
         table.rows.clear();
         if (before.has("index")) reach.reach("truncated after its index in one transaction");
+        for (const change of CHANGES) before.delete(change);
         break;
       case "drop":
         await on.execute(`DROP TABLE ${name}`);
@@ -327,7 +393,8 @@ async function history(
       case "index": {
         indexed();
         const index = `${name}_ix${String(nextName++)}`;
-        await on.execute(`CREATE INDEX ${index} ON ${name} (${unit.on})`);
+        const unique = unit.on === "id" ? "UNIQUE " : "";
+        await on.execute(`CREATE ${unique}INDEX ${index} ON ${name} (${unit.on})`);
         table.indexes.set(index, unit.on);
         break;
       }
@@ -433,6 +500,11 @@ async function history(
         await store.close();
         store = await open(disk, durability);
         if (store.path.pendingIndexBuilds > 0) reach.reach("index builds replayed");
+        if (store.path.maintenance.coveredBuilds > 0) {
+          covered += 1;
+          reach.reach("index build replayed after a close under a root whose catalog has it");
+          if (options.pieces) reach.reach("covered index build replayed as sorted pieces");
+        }
         if (options.pieces && store.path.pendingIndexBuilds > 1)
           reach.reach("several builds in sorted pieces replayed");
         const twice = NAMES.filter(
@@ -451,7 +523,10 @@ async function history(
           `${label}, power lost after unit ${String(at)}`,
         );
       }
-      expect(await stored(store), `${label}, after unit ${String(at)}`).toEqual(content(model));
+      const after = `${label}, after unit ${String(at)}`;
+      expect(await stored(store), after).toEqual(content(model));
+      // (Before a write or a merge can hide what the open left.)
+      if (unit.after === "reopen") await agree(store, content(model), after);
     }
     await store.db.compact();
     await agree(store, content(model), `${label}, at the end`);
@@ -481,7 +556,10 @@ const index = (table: string, on = "v"): Step => ({ op: "index", table, on });
 const rows = (table: string, count: number): Step => ({ op: "insert", table, rows: count });
 /** Statements enough that all but the last memtables stage before the commit. */
 const many = (table: string): Step[] => Array.from({ length: 4 }, () => rows(table, 20));
-const on = (op: "delete" | "truncate" | "drop" | "support" | "unindex", table: string): Step => ({
+const on = (
+  op: "delete" | "truncate" | "drop" | "support" | "unindex" | Change,
+  table: string,
+): Step => ({
   op,
   table,
 });
@@ -568,12 +646,176 @@ const EMPTIED: Record<string, readonly Unit[]> = {
   ],
 };
 
+/**
+ * A table made or emptied by the transaction that indexes it holds no root back, so the root `u`'s
+ * flush makes has the index in its catalog while the table's rows are only in the log: replay
+ * meets what the transaction did to them before the index under a catalog that has it.
+ */
+const FRESH: Unit = { steps: [on("drop", "a"), on("drop", "c")], after: "compact" };
+const make = (table: string, keyed = false): Step => ({ op: "create", table, keyed });
+const COVERED: Record<
+  string,
+  {
+    readonly units: readonly Unit[];
+    readonly pieces?: true;
+    /**
+     * The commit's own flushes make both roots, `u`'s and the table's, in either order: power is
+     * lost between them, but only some runs have the table's last.
+     */
+    readonly either?: true;
+  }
+> = {
+  "rows deleted": {
+    units: [
+      FRESH,
+      { steps: [make("a"), rows("a", 5), on("some", "a"), index("a")], after: "none" },
+    ],
+  },
+  "every row deleted": {
+    units: [
+      FRESH,
+      { steps: [make("a"), rows("a", 5), on("delete", "a"), index("a")], after: "none" },
+    ],
+  },
+  "keys moved": {
+    units: [
+      FRESH,
+      { steps: [make("a"), rows("a", 7), on("move", "a"), index("a", "w, v")], after: "none" },
+    ],
+  },
+  "keys moved and moved back, a unique index": {
+    units: [
+      FRESH,
+      {
+        steps: [make("a"), rows("a", 7), on("back", "a"), index("a", "id"), index("a")],
+        after: "none",
+      },
+    ],
+  },
+  "a savepoint rolled back": {
+    units: [
+      FRESH,
+      {
+        steps: [make("a"), rows("a", 5), on("undone", "a"), on("some", "a"), index("a")],
+        after: "none",
+      },
+    ],
+  },
+  "a key too long deleted": {
+    units: [
+      FRESH,
+      { steps: [make("a"), rows("a", 3), on("long", "a"), index("a", "s")], after: "none" },
+    ],
+  },
+  "truncated in its transaction": {
+    units: [
+      FRESH,
+      {
+        steps: [
+          make("a"),
+          rows("a", 3),
+          index("a", "w"),
+          on("truncate", "a"),
+          rows("a", 5),
+          on("some", "a"),
+          index("a"),
+        ],
+        after: "none",
+      },
+    ],
+  },
+  // Replayed under a root below it, whose own replay then holds no root back.
+  "truncated, opened again before its root": {
+    units: [
+      { steps: [rows("a", 5)], after: "compact" },
+      {
+        steps: [on("truncate", "a"), rows("a", 5), on("some", "a"), index("a")],
+        after: "reopen",
+      },
+    ],
+  },
+  "made by CREATE TABLE AS": {
+    units: [
+      { steps: [rows("b", 5), on("drop", "a")], after: "compact" },
+      {
+        steps: [{ op: "copy", table: "a", from: "b" }, on("some", "a"), index("a")],
+        after: "none",
+      },
+    ],
+  },
+  // The ALTER freezes the rows before it, so the commit's own flushes take them.
+  "its support index rebuilt": {
+    either: true,
+    units: [
+      FRESH,
+      {
+        steps: [
+          make("c", true),
+          rows("c", 5),
+          on("some", "c"),
+          on("support", "c"),
+          rows("u", 16),
+          rows("u", 1),
+        ],
+        after: "none",
+      },
+    ],
+  },
+  "indexed again between changes": {
+    units: [
+      FRESH,
+      {
+        steps: [
+          make("a"),
+          rows("a", 6),
+          on("some", "a"),
+          index("a"),
+          on("move", "a"),
+          index("a", "w"),
+          rows("a", 4),
+          on("unindex", "a"),
+          on("some", "a"),
+          index("a", "w, v"),
+        ],
+        after: "none",
+      },
+    ],
+  },
+  "a build in sorted pieces": {
+    pieces: true,
+    units: [
+      FRESH,
+      {
+        steps: [make("a"), rows("a", 15), on("some", "a"), index("a"), index("a", "w")],
+        after: "none",
+      },
+    ],
+  },
+  // Its rows and their DELETE are commits of their own, replayed under the root `b`'s build holds
+  // between the index and the DROP.
+  "a key too long deleted, its table dropped above the root": {
+    units: [
+      FRESH,
+      { steps: [make("a")], after: "none" },
+      { steps: [rows("a", 2), on("long", "a")], after: "none" },
+      { steps: [index("a", "s")], after: "none" },
+      HOLD,
+      { steps: [index("b")], after: "none" },
+      { steps: [on("drop", "a")], after: "none" },
+    ],
+  },
+};
+
 const logs = (unit: Unit): boolean => unit.steps.some(({ op }) => op === "index");
 
-describe("an index on a table with no root, or an empty one", () => {
+/** Every written case; each part runs every fourth of them. */
+const CASES: Array<{ readonly name: string; readonly run: () => Promise<void> }> = [];
+const test = (name: string, run: () => Promise<void>) => void CASES.push({ name, run });
+
+{
   for (const [name, units] of Object.entries(EMPTIED))
     for (const durability of ["strict", "relaxed"] as const)
-      it(`${name} (${durability}): power lost from its log to its roots`, async () => {
+      test(`an index on an empty table, ${name} (${durability}): power lost from its log to its roots`, async () => {
         reach.beginHistory();
         // The second replays the build at an open, before anything flushes past it.
         const cases = [
@@ -599,9 +841,73 @@ describe("an index on a table with no root, or an empty one", () => {
           expect(taken).toBeGreaterThanOrEqual(10);
         }
       });
-});
+}
 
-it("two indexes of one table, replayed as sorted pieces: power lost between their roots", async () => {
+for (const [name, { units, pieces, either }] of Object.entries(COVERED))
+  for (const durability of ["strict", "relaxed"] as const)
+    test(`${name} before the index of the transaction (${durability}): its root made, closed or power lost`, async () => {
+      reach.beginHistory();
+      const taken = await history(
+        [
+          ...units,
+          // The root of `u`'s flush claims the transaction, whose table no flush took.
+          { steps: [rows("d", 1)], after: "other root" },
+          { steps: [rows("d", 1)], after: "reopen" },
+          { steps: [rows("a", 2), rows("c", 2)], after: "other flush" },
+        ],
+        {
+          durability,
+          pieces: pieces === true,
+          sample: (step, unit, sync) =>
+            unit >= units.length - (either === true ? 1 : 0) && (sync || step % 31 === 0),
+          most: either === true ? 12 : 6,
+          label: name,
+        },
+      );
+      expect(taken).toBeGreaterThan(5);
+      if (either !== true)
+        expect(covered, "opens that replayed the build under its own catalog").toBeGreaterThan(0);
+    });
+
+// The rule the replay above must not loosen (testing/long-key-limits.test.ts): a row that is there
+// with a key its index cannot take has a logged invalidation. The writer's is suppressed here.
+for (const order of ["before", "after"] as const)
+  test(`refuses a log whose root has an index with no invalidation, its key too long made ${order} it`, async () => {
+    reach.beginHistory();
+    const disk = new FastSimDisk({ seed: 7 });
+    const store = await open(disk, "strict");
+    const fault = vi
+      .spyOn(StatementImpl.prototype, "invalidateIndexes")
+      .mockImplementation(() => undefined);
+    try {
+      await store.db.execute("CREATE TABLE u (id INT PRIMARY KEY)");
+      await store.db.transaction(async (tx) => {
+        await tx.execute("CREATE TABLE a (id INT PRIMARY KEY, s TEXT)");
+        const long = `INSERT INTO a VALUES (1, '${LONG}')`;
+        if (order === "before") await tx.execute(long);
+        await tx.execute("CREATE INDEX a_ix ON a (s)");
+        if (order === "after") await tx.execute(long);
+      });
+      for (const from of [1, 100])
+        await store.db.execute(
+          `INSERT INTO u SELECT g FROM generate_series(${String(from)}, ${String(from + MEMTABLE_ROWS)}) x(g)`,
+        );
+      await store.path.quiesce();
+      const { globalLsn, tables } = store.path.state().root;
+      const at = tables.find(({ tableId }) => store.path.catalog.table(tableId)?.name === "a");
+      expect(need(at).flushedThroughLsn, "the root has the index, not its rows").toBeLessThan(
+        globalLsn,
+      );
+    } finally {
+      fault.mockRestore();
+      await store.close();
+    }
+    await expect(open(disk, "strict")).rejects.toThrow(
+      "Oversized index key lacks a logged invalidation or build",
+    );
+  });
+
+test("two indexes of one table, replayed as sorted pieces: power lost between their roots", async () => {
   reach.beginHistory();
   reach.reach("builds in sorted pieces");
   const units: Unit[] = [
@@ -620,7 +926,7 @@ it("two indexes of one table, replayed as sorted pieces: power lost between thei
   expect(taken).toBe(SOAK ? taken : 15);
 });
 
-it("two tables with two indexes each, replayed as sorted pieces: power lost between their roots", async () => {
+test("two tables with two indexes each, replayed as sorted pieces: power lost between their roots", async () => {
   reach.beginHistory();
   const units: Unit[] = [
     { steps: [rows("a", 20), rows("b", 20)], after: "compact" },
@@ -654,7 +960,7 @@ const TEMPORARY: Record<string, readonly Step[]> = {
   ],
 };
 for (const [name, steps] of Object.entries(TEMPORARY))
-  it(`an index ${name} of the transaction that made it: power lost beside its stage`, async () => {
+  test(`an index ${name} of the transaction that made it: power lost beside its stage`, async () => {
     reach.beginHistory();
     const units: Unit[] = [{ steps: [...steps, index("d")], after: "none", stages: true }, HOLD];
     const taken = await history(units, {
@@ -714,7 +1020,7 @@ const STAGED: Record<string, readonly Unit[]> = {
 };
 for (const [name, units] of Object.entries(STAGED))
   for (const durability of ["strict", "relaxed"] as const)
-    it(`stages rows of a table ${name} (${durability}): power lost beside it`, async () => {
+    test(`stages rows of a table ${name} (${durability}): power lost beside it`, async () => {
       reach.beginHistory();
       const large: Unit = { steps: many("a"), after: "none", stages: true };
       const last: Unit = { steps: [rows("a", 2)], after: "other flush" };
@@ -728,7 +1034,8 @@ for (const [name, units] of Object.entries(STAGED))
       expect(taken).toBeGreaterThan(10);
     });
 
-for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a]))
+const SEEDS = [0x1007, 0x1008, 0x1009, 0x100a];
+const randomHistories = (seed: number) => {
   it(`keeps every index through random DDL and power loss (seed ${String(seed)})`, async () => {
     const random = mulberry32(seed);
     const pick = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length)] as T;
@@ -745,7 +1052,7 @@ for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a])
         for (let s = 0; s < count; s++) {
           const table = pick(NAMES);
           const at = random();
-          if (at < 0.06) steps.push(...many(table));
+          if (at < 0.06) for (const step of many(table)) steps.push(step);
           else if (at < 0.22) steps.push(rows(table, some()));
           else if (at < 0.38) steps.push(on("truncate", table));
           else if (at < 0.46) steps.push(on("delete", table));
@@ -754,12 +1061,24 @@ for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a])
           else if (at < 0.7) steps.push(on("unindex", table));
           else if (at < 0.74) steps.push({ op: "add", table });
           else if (at < 0.78) steps.push(on("support", table));
+          else if (at < 0.84) steps.push(on(pick(CHANGES), table));
           else steps.push(index(table, pick(["v", "w", "w, v"])));
           // Emptied, then indexed: what the campaign is about.
           const last = need(steps.at(-1));
           if (["truncate", "delete", "drop", "create"].includes(last.op) && random() < 0.6) {
-            if (last.op === "drop") steps.push({ op: "create", table, keyed: random() < 0.3 });
-            steps.push(index(table, pick(["v", "w"])));
+            if (last.op === "drop")
+              steps.push(
+                random() < 0.2
+                  ? { op: "copy", table, from: pick(NAMES) }
+                  : { op: "create", table, keyed: random() < 0.3 },
+              );
+            // Its rows, and what they meet before the index.
+            if (random() < 0.6) {
+              steps.push(rows(table, some()));
+              for (let more = random(); more < 0.7; more += 0.3)
+                steps.push(on(pick(CHANGES), table));
+            }
+            steps.push(index(table, pick(["v", "w", "id", "s"])));
           }
         }
         // A table with unflushed rows, indexed too: its build holds the root.
@@ -793,3 +1112,23 @@ for (const seed of seedsFor("next-index-root", [0x1007, 0x1008, 0x1009, 0x100a])
       vi.restoreAllMocks();
     }
   });
+};
+
+/** Part `part` of the campaign: its cases and its seeds, recorded in `recorded`. */
+export function indexRootPart(part: number, recorded: typeof reach): void {
+  reach = recorded;
+  vi.setConfig({ testTimeout: heavyTestTimeout(300_000) });
+  beforeEach(() => {
+    declined = 0;
+    covered = 0;
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const mine = (at: number) => at % PARTS === part - 1;
+  for (const [at, { name, run }] of CASES.entries()) if (mine(at)) it(name, run);
+  const committed = committedSeeds("next-index-root", SEEDS);
+  for (const seed of seedsFor("next-index-root", SEEDS))
+    // A seed that is not a committed one (a soak's) runs in the first part.
+    if (mine(Math.max(0, committed.indexOf(seed)))) randomHistories(seed);
+}

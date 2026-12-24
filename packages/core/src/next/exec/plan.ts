@@ -282,6 +282,8 @@ import {
 import { TableScan, EncodedTableScan, memoryScanBufferBytes } from "./table-scan.js";
 import {
   orderedSort,
+  distinctColumns,
+  repeatColumns,
   indexMinimums,
   indexReadTarget,
   admittedIndexMinimums,
@@ -641,6 +643,9 @@ class BoundedGrant implements Grant {
   }
   get loaned(): number {
     return this.#target.loaned;
+  }
+  get lendable(): number | undefined {
+    return this.#target.lendable;
   }
   allocate(bytes: number): boolean {
     return this.#target.allocated + bytes <= this.#minimum && this.#target.allocate(bytes);
@@ -7478,10 +7483,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const residentRows = runtime.residentSourceRows(scan.tableId);
       if (bounds.limit !== 1 && residentRows !== null && residentRows <= BATCH_ROWS)
         return genericProgram(runtime, sink);
+      const once = distinctColumns(ordered.columns);
+      const outputTypes = types(project);
       const shape: IndexShape = {
         tableId: scan.tableId,
-        columns: ordered.columns,
-        types: types(project),
+        columns: once?.columns ?? ordered.columns,
+        types: once
+          ? outputTypes.filter((_, at) => once.outputs.indexOf(once.outputs[at] ?? -1) === at)
+          : outputTypes,
         source: scan,
         fetch: project,
         restore: rel,
@@ -7515,7 +7524,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           then(
             runIndexOrder(
               runtime,
-              sink,
+              once ? repeatColumns(sink, once.outputs) : sink,
               shape,
               index.id,
               bounds.limit,

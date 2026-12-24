@@ -265,7 +265,8 @@ it.each(seeds)(
           async (fn, column, fraction, where, descending, grouped, over) => {
             reach.beginHistory();
             // With two faults, the one reported first is not part of the law.
-            const window = column === "i" && !where.includes("(") ? over : "";
+            // OVER is one fault here, and a FILTER of an integer another.
+            const window = column === "i" && !where.includes("(") && where !== "id" ? over : "";
             const sql = `${fn}(${fn === "mode" ? "" : fraction}) WITHIN GROUP (ORDER BY ${column}${descending ? " DESC" : ""}) FILTER (WHERE ${where})${window}`;
             const code = await pair.compare(
               grouped ? `SELECT g, ${sql} FROM a GROUP BY g ORDER BY g` : `SELECT ${sql} FROM a`,

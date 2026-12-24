@@ -7,6 +7,7 @@ import { SpillIo } from "./spill-pool.js";
 import { PageWriter, SpilledRun } from "./spill-pages.js";
 import { ColumnStore } from "./column-store.js";
 import { SORT_ROW_VIEW_BYTES, sortRowView } from "./sort-row.js";
+import { noRoom } from "./errors.js";
 
 const TAPE_FIXED_BYTES = 2048;
 const INDEX_TYPES = [
@@ -133,7 +134,7 @@ export class ExceptTape {
       if (store.append(columns, null, row, 1) === 0) {
         await this.io.need(2 * store.appendNeed(columns, row) + 64 * 1024);
         if (store.append(columns, null, row, 1) === 0)
-          throw new RangeError("EXCEPT tape row could not be staged");
+          throw noRoom("except", store.appendNeed(columns, row), "a row to spill");
       }
     }
     if (

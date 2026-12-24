@@ -62,6 +62,8 @@ export const TIER_SAFE = 0;
 export const TIER_INT64 = 1;
 export const TIER_INT128 = 2;
 export const TIER_WIDE = 3;
+/** An omitted column's slot in the wide tier: it reads as a valid zero, and is released as one. */
+const WIDE_ZERO_BYTES = bigintBytes(0n);
 
 // A cache, not scratch (R23.1): each view is fixed by its array, so sharing it is safe.
 const wordViews = new WeakMap<BigInt64Array, Int32Array>();
@@ -251,7 +253,7 @@ const FITTED_MIN_ROWS = 64;
 
 export class ColumnStore {
   readonly types: readonly PhysicalType[];
-  /** Rows per chunk. Fixed once the store holds a row (see `fitWidth`). */
+  /** Rows per chunk. Fixed while the store holds a row (see `fitWidth` and `release`). */
   chunkRows = 0;
   chunkShift = 0;
   chunkMask = 0;
@@ -266,6 +268,8 @@ export class ColumnStore {
   readonly #mostVarlenInitial: number;
   /** True while the first append still picks the rows per chunk. */
   #unfitted: boolean;
+  /** A column reached the wide tier. */
+  #hasWide = false;
   /** Wide decimal values held (charged per value). */
   #wideBytes = 0;
   #chunkCount = 0;
@@ -442,8 +446,8 @@ export class ColumnStore {
     return Math.ceil(rows / this.chunkRows) * perChunk;
   }
 
-  /** Bytes of one chunk of a column at its current tier. */
-  #chunkBytes(column: Column): number {
+  /** Bytes of one chunk of a column at `tier`. */
+  #chunkBytesAtTier(column: Column, tier: number): number {
     const rows = this.chunkRows;
     const bitmap = ((rows + 31) >>> 5) * 4;
     switch (column.layout) {
@@ -463,10 +467,68 @@ export class ColumnStore {
         return bitmap + (rows + 1) * 4 + this.#varlenInitial;
       case "decimal": {
         const scales = column.type.kind === "decimal" && column.type.scale === null ? rows * 2 : 0;
-        const width = column.tier === TIER_INT128 ? 16 : 8;
+        const width = tier === TIER_INT128 ? 16 : 8;
         return bitmap + rows * (width + 1) + scales;
       }
     }
+  }
+
+  /** Bytes of one chunk of a column at its current tier. */
+  #chunkBytes(column: Column): number {
+    return this.#chunkBytesAtTier(column, column.tier);
+  }
+
+  /** Exact storage tier of a flat vector (`0` safe/non-tiered, `1` int64, `2` int128, `3` wide). */
+  static vectorTier(vector: FlatVector): number {
+    const data = vector.data;
+    if (data.layout === "int64") return int64Tier(data.values);
+    if (data.layout === "interval") return int64Tier(data.micros);
+    if (data.layout === "decimal") return decimalTier(data);
+    return 0;
+  }
+
+  /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
+  stepBytesForTiers(tiers: Uint8Array | undefined, sourceCols: readonly number[]): number {
+    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
+    const totalChunks = Math.max(1, this.#chunkCount);
+    let net = 0;
+    let peak = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column === undefined || column.skipped) continue;
+      const src = sourceCols[c] ?? -1;
+      if (src < 0) continue;
+      const needTier = tiers?.[src] ?? 0;
+      if (needTier > column.tier) {
+        const before = this.#chunkBytes(column) * totalChunks;
+        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+        if (net + after > peak) peak = net + after;
+        net += after - before;
+      }
+    }
+    return bytes + peak;
+  }
+
+  /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
+  stepBytesFromStore(source: ColumnStore, sourceCols: readonly number[]): number {
+    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
+    const totalChunks = Math.max(1, this.#chunkCount);
+    let net = 0;
+    let peak = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column === undefined || column.skipped) continue;
+      const src = sourceCols[c] ?? -1;
+      if (src < 0) continue;
+      const needTier = source.#col(src).tier;
+      if (needTier > column.tier) {
+        const before = this.#chunkBytes(column) * totalChunks;
+        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+        if (net + after > peak) peak = net + after;
+        net += after - before;
+      }
+    }
+    return bytes + peak;
   }
 
   #newData(column: Column): VectorData {
@@ -554,7 +616,10 @@ export class ColumnStore {
     const after = this.#chunkBytes(column);
     column.tier = previous;
     const chunks = column.chunks.length;
-    if (!this.#allocate(after * chunks)) return false;
+    // The wide tier keeps each value as its own BigInt, those already in the column included.
+    const wide = tier === TIER_WIDE ? this.#wideColumnBytes(column) : 0;
+    if (!this.#allocate(after * chunks + wide)) return false;
+    this.#wideBytes += wide;
     for (let k = 0; k < chunks; k++) {
       const old = column.chunks[k];
       if (old === undefined) continue;
@@ -606,7 +671,8 @@ export class ColumnStore {
             for (let i = 0; i < usedRows; i++) writeLimbsFrom(limbs, i, source, i);
           } else if (coefficients.repr === "wide") {
             const vals = coefficients.values;
-            for (let i = 0; i < usedRows; i++) vals[i] = coefficientAt(source, i);
+            for (let i = 0; i < usedRows; i++)
+              if (valid(old.validity, i)) vals[i] = coefficientAt(source, i);
           }
         }
       }
@@ -620,25 +686,55 @@ export class ColumnStore {
     }
     this.#free(before * chunks);
     column.tier = tier;
+    if (tier === TIER_WIDE) this.#hasWide = true;
     column.arrays = [];
     for (let k = 0; k < column.chunks.length; k++) pushArray(column, k);
-    if (tier === TIER_WIDE) this.#chargeWideColumn(column);
     return true;
   }
 
-  /** On entering the wide tier, charges the BigInts already in the column. */
-  #chargeWideColumn(column: Column): void {
+  /** Bytes the values of a decimal column take as BigInts. A null slot holds none. */
+  #wideColumnBytes(column: Column): number {
     let bytes = 0;
-    for (let k = 0; k < column.chunks.length; k++) {
-      const data = column.chunks[k]?.data as Decimal | undefined;
-      if (data?.coefficients.repr !== "wide") continue;
-      const rows = Math.max(0, Math.min(this.chunkRows, this.rows - k * this.chunkRows));
-      for (let i = 0; i < rows; i++) bytes += bigintBytes(data.coefficients.values[i] ?? 0n);
+    for (const chunk of column.chunks) {
+      if (chunk?.data.layout !== "decimal") continue;
+      for (let i = 0; i < chunk.length; i++)
+        if (valid(chunk.validity, i)) bytes += bigintBytes(coefficientAt(chunk.data, i));
     }
-    // The BigInts already exist; charging is accounting, so a refusal cannot undo them.
-    this.#charge.allocate(bytes);
-    this.retainedBytes += bytes;
-    this.#wideBytes += bytes;
+    return bytes;
+  }
+
+  /** Gives back every BigInt. A reader may still hold a chunk, so its array lets go of them. */
+  #releaseAllWide(): void {
+    for (const column of this.#columns)
+      for (const chunk of column.chunks)
+        if (chunk?.data.layout === "decimal" && chunk.data.coefficients.repr === "wide")
+          chunk.data.coefficients.values.length = 0;
+    this.#free(this.#wideBytes);
+    this.#wideBytes = 0;
+  }
+
+  /** Gives back the BigInts of rows `from … to`, and drops them from their slots. */
+  #releaseWide(from: number, to: number): void {
+    if (this.#wideBytes === 0) return;
+    if (from === 0 && to === this.rows) {
+      this.#releaseAllWide();
+      return;
+    }
+    let bytes = 0;
+    for (const column of this.#columns) {
+      if (column.layout !== "decimal" || column.tier !== TIER_WIDE) continue;
+      for (let row = from; row < to; row++) {
+        const chunk = column.chunks[row >>> this.chunkShift];
+        const slot = row & this.chunkMask;
+        if (chunk === undefined || !valid(chunk.validity, slot)) continue;
+        const { coefficients } = chunk.data as Decimal;
+        if (coefficients.repr !== "wide") continue;
+        bytes += bigintBytes(coefficients.values[slot] ?? 0n);
+        coefficients.values[slot] = 0n;
+      }
+    }
+    this.#wideBytes -= bytes;
+    this.#free(bytes);
   }
 
   /**
@@ -738,7 +834,11 @@ export class ColumnStore {
         if (fits <= 0) return done;
         n = fits;
       }
-      if (!write(n, done)) return done;
+      // Refused a wider tier, or the rows' BigInts: fewer rows may need neither.
+      while (!write(n, done)) {
+        if (n === 1) return done;
+        n >>= 1;
+      }
       this.rows += n;
       done += n;
       for (const column of this.#columns) {
@@ -925,6 +1025,30 @@ export class ColumnStore {
           : this.#tierNeedVector(column, source, ids, from, n);
       if (need > column.tier && !this.#upgrade(column, need)) return false;
     }
+    return this.#chargeWide((c) => {
+      const source = sources[c];
+      if (source === undefined) return 0;
+      let bytes = 0;
+      for (let i = 0; i < n; i++) {
+        const row = c >= split ? denseFrom + i : ids === null ? from + i : (ids[from + i] ?? 0);
+        bytes += this.#wideRowBytesVector(source, row);
+      }
+      return bytes;
+    });
+  }
+
+  /** Charges the BigInts of the rows about to be written; false (nothing charged) when refused. */
+  #chargeWide(bytesOf: (c: number) => number): boolean {
+    if (!this.#hasWide) return true;
+    let bytes = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column?.layout !== "decimal" || column.tier !== TIER_WIDE || column.skipped) continue;
+      bytes += bytesOf(c);
+    }
+    if (bytes === 0) return true;
+    if (!this.#allocate(bytes)) return false;
+    this.#wideBytes += bytes;
     return true;
   }
 
@@ -958,14 +1082,20 @@ export class ColumnStore {
   }
 
   #prepareStore(source: ColumnStore, columns: readonly number[], rows: Rows): boolean {
-    void rows;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped || (columns[c] ?? 0) < 0) continue;
       const need = source.#col(columns[c] ?? 0).tier;
       if (need > column.tier && !this.#upgrade(column, need)) return false;
     }
-    return true;
+    return this.#chargeWide((c) => {
+      const from = columns[c] ?? 0;
+      if (from < 0) return rows.count * WIDE_ZERO_BYTES;
+      let bytes = 0;
+      for (let i = 0; i < rows.count; i++)
+        bytes += this.#wideRowBytesStore(source, from, rows.ids?.[rows.from + i] ?? -1);
+      return bytes;
+    });
   }
 
   #writeVectors(
@@ -1009,43 +1139,64 @@ export class ColumnStore {
         chunkRows,
       );
     }
-    if (this.#columns.some((column) => column.tier === TIER_WIDE))
-      this.#chargeWideRows(k, at, rows.count);
   }
 
-  #chargeWideRows(k: number, at: number, n: number): void {
-    let bytes = 0;
-    for (const column of this.#columns) {
-      if (column.layout !== "decimal") continue;
-      const data = column.chunks[k]?.data as Decimal | undefined;
-      if (data?.coefficients.repr !== "wide") continue;
-      for (let i = at; i < at + n; i++) bytes += bigintBytes(data.coefficients.values[i] ?? 0n);
-    }
-    this.#charge.allocate(bytes);
-    this.retainedBytes += bytes;
-    this.#wideBytes += bytes;
+  #wideRowBytesVector(source: Source, row: number): number {
+    const slot = slotOf(source, row);
+    if (slot < 0 || source.flat.data.layout !== "decimal") return 0;
+    return bigintBytes(coefficientAt(source.flat.data, slot));
+  }
+
+  #wideRowBytesStore(source: ColumnStore, col: number, id: number): number {
+    if (id < 0) return 0;
+    const srcCol = source.#col(col);
+    const chunk = srcCol.chunks[id >>> source.chunkShift];
+    if (chunk?.data.layout !== "decimal") return 0;
+    const at = id & source.chunkMask;
+    if (!valid(chunk.validity, at)) return 0;
+    return bigintBytes(coefficientAt(chunk.data, at));
   }
 
   /**
-   * An upper bound of the bytes appending row `row` of `vectors` would allocate (a new chunk, and
-   * varlen arenas growing by doubling): the size of a progress loan for one row.
+   * An upper bound of the bytes appending row `row` of `vectors` would allocate (a new chunk,
+   * varlen arenas growing by doubling, tier upgrades, and wide decimal BigInt charges): the size
+   * of a progress loan for one row.
    */
   appendNeed(vectors: readonly Vector[], row: number): number {
     const sources = vectors.map(resolve);
     if (this.#unfitted) this.#fit(1, (c) => this.#varlenNeedVector(sources[c], [row], 0, 1));
     let bytes = 0;
+    let upgradeNet = 0;
+    let upgradePeak = 0;
+    let wide = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
+    const totalChunks = this.chunkCount + (newChunk ? 1 : 0);
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
       const source = sources[c];
-      if (column.layout !== "varlen" || source === undefined) continue;
-      const length = this.#varlenNeedVector(source, [row], 0, 1);
-      bytes += this.#arenaGrowth(column, k, newChunk, length);
+      if (source === undefined) continue;
+      if (column.layout === "varlen") {
+        const length = this.#varlenNeedVector(source, [row], 0, 1);
+        bytes += this.#arenaGrowth(column, k, newChunk, length);
+      } else {
+        const needTier = this.#tierNeedVector(column, source, [row], 0, 1);
+        if (needTier > column.tier) {
+          const before = this.#chunkBytes(column) * totalChunks;
+          const after =
+            this.#chunkBytesAtTier(column, needTier) * totalChunks +
+            (needTier === TIER_WIDE ? this.#wideColumnBytes(column) : 0);
+          if (upgradeNet + after > upgradePeak) upgradePeak = upgradeNet + after;
+          upgradeNet += after - before;
+        }
+        if (column.layout === "decimal" && Math.max(column.tier, needTier) === TIER_WIDE) {
+          wide += this.#wideRowBytesVector(source, row);
+        }
+      }
     }
-    return bytes;
+    return bytes + Math.max(upgradePeak, upgradeNet + wide);
   }
 
   /** `appendNeed` for one row `id` of another store. */
@@ -1057,21 +1208,40 @@ export class ColumnStore {
           : this.#varlenNeedStore(source, columns[c] ?? 0, { ids: [id], from: 0, count: 1 }),
       );
     let bytes = 0;
+    let upgradeNet = 0;
+    let upgradePeak = 0;
+    let wide = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
+    const totalChunks = this.chunkCount + (newChunk ? 1 : 0);
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
-      if (column.layout !== "varlen") continue;
-      const length = this.#varlenNeedStore(source, columns[c] ?? 0, {
-        ids: [id],
-        from: 0,
-        count: 1,
-      });
-      bytes += this.#arenaGrowth(column, k, newChunk, length);
+      const src = columns[c] ?? 0;
+      if (src < 0) {
+        if (column.layout === "decimal" && column.tier === TIER_WIDE) wide += WIDE_ZERO_BYTES;
+        continue;
+      }
+      if (column.layout === "varlen") {
+        const length = this.#varlenNeedStore(source, src, { ids: [id], from: 0, count: 1 });
+        bytes += this.#arenaGrowth(column, k, newChunk, length);
+      } else {
+        const needTier = source.#col(src).tier;
+        if (needTier > column.tier) {
+          const before = this.#chunkBytes(column) * totalChunks;
+          const after =
+            this.#chunkBytesAtTier(column, needTier) * totalChunks +
+            (needTier === TIER_WIDE ? this.#wideColumnBytes(column) : 0);
+          if (upgradeNet + after > upgradePeak) upgradePeak = upgradeNet + after;
+          upgradeNet += after - before;
+        }
+        if (column.layout === "decimal" && Math.max(column.tier, needTier) === TIER_WIDE) {
+          wide += this.#wideRowBytesStore(source, src, id);
+        }
+      }
     }
-    return bytes;
+    return bytes + Math.max(upgradePeak, upgradeNet + wide);
   }
 
   /**
@@ -1131,6 +1301,7 @@ export class ColumnStore {
    */
   dropChunk(k: number): void {
     this.#draining = true;
+    this.#releaseWide(k * this.chunkRows, Math.min(this.rows, (k + 1) * this.chunkRows));
     let bytes = 0;
     for (const column of this.#columns) {
       const chunk = column.chunks[k];
@@ -1165,6 +1336,7 @@ export class ColumnStore {
   truncate(rows: number): void {
     if (this.#draining) throw new TypeError("Cannot truncate after a terminal chunk transfer");
     if (rows < 0 || rows > this.rows) throw new RangeError("Truncate outside the store");
+    this.#releaseWide(rows, this.rows);
     const keep = Math.ceil(rows / this.chunkRows);
     for (const column of this.#columns) {
       while (column.chunks.length > keep) {
@@ -1233,10 +1405,21 @@ export class ColumnStore {
         }
       }
     }
-    if (this.#wideBytes > 0) {
-      this.#free(this.#wideBytes);
-      this.#wideBytes = 0;
+    if (this.#wideBytes > 0) this.#releaseAllWide();
+  }
+
+  /**
+   * Gives back every buffer, wider tiers included; the store then takes rows as a new one does,
+   * at most `chunkRows` (a power of two) per chunk.
+   */
+  release(chunkRows = this.chunkRows): void {
+    this.truncate(0);
+    if (chunkRows < this.chunkRows) this.#setChunkRows(chunkRows);
+    for (const column of this.#columns) {
+      column.tier = TIER_SAFE;
+      column.hasNulls = false;
     }
+    this.#hasWide = false;
   }
 
   /** Returns everything to the charge. Idempotent; the store is empty and inert afterwards. */
@@ -1551,10 +1734,11 @@ function writeSlot(
   void column;
 }
 
-/** Finishes a null slot: a varlen null is an empty value; the bitmap carries the null. */
 /** Leaves `count` slots from `at` unwritten (a varlen column's values empty). */
 function skipRows(column: Column, k: number, at: number, count: number): void {
   const target = column.chunks[k];
+  if (target?.data.layout === "decimal" && target.data.coefficients.repr === "wide")
+    target.data.coefficients.values.fill(0n, at, at + count);
   if (target?.data.layout !== "varlen") return;
   const used = column.used[k] ?? 0;
   const offsets = target.data.offsets;
@@ -1562,6 +1746,7 @@ function skipRows(column: Column, k: number, at: number, count: number): void {
   for (let i = 1; i <= count; i++) offsets[at + i] = used;
 }
 
+/** Finishes a null slot: a varlen null is an empty value; the bitmap carries the null. */
 function writeNull(
   column: Column,
   k: number,

@@ -141,14 +141,20 @@ describe("keeping the rows takes nothing a statement needs", () => {
     async (_name, sql) => {
       let served = 0,
         refused = 0;
-      for (let cap = 96 * 1024 * 1024; cap > 1.4 * 1024 * 1024; cap /= 1.3) {
-        const at = Math.floor(cap),
-          alone = vi.spyOn(QueryRuntime.prototype, "sharedRows").mockReturnValue(null),
-          expected = await run(sql, at);
-        alone.mockRestore();
-        expect(await run(sql, at), `at ${String(at)} bytes`).toEqual(expected);
-        if (typeof expected === "string") refused++;
-        else served++;
+      // A wait that only its own statement could end fails at once, without an SQLSTATE.
+      Governor.stallAfterMs = 1250;
+      try {
+        for (let cap = 96 * 1024 * 1024; cap > 1.4 * 1024 * 1024; cap /= 1.3) {
+          const at = Math.floor(cap),
+            alone = vi.spyOn(QueryRuntime.prototype, "sharedRows").mockReturnValue(null),
+            expected = await run(sql, at);
+          alone.mockRestore();
+          expect(await run(sql, at), `at ${String(at)} bytes`).toEqual(expected);
+          if (typeof expected === "string") refused++;
+          else served++;
+        }
+      } finally {
+        Governor.stallAfterMs = null;
       }
       expect(served).toBeGreaterThan(3);
       expect(refused).toBeGreaterThan(0);
@@ -203,9 +209,11 @@ describe("keeping the rows takes nothing a statement needs", () => {
   it("serves other statements while a reader of kept rows waits for its client", async () => {
     const governor = new Governor(96 * 1024 * 1024);
     let ended = 0;
-    const sql =
-      "WITH w AS (SELECT id,cid,total,s,row_number() OVER (PARTITION BY cid ORDER BY id) r FROM o) SELECT * FROM w UNION ALL SELECT * FROM w UNION ALL SELECT * FROM w UNION ALL SELECT * FROM w";
-    const parked = Array.from({ length: 3 }, () =>
+    // 4.8 MB of text, more than a reader is sent before it returns a frame (RESULT_WINDOW_BYTES).
+    const use = "SELECT *,repeat(s,100) FROM w";
+    const sql = `WITH w AS (SELECT id,cid,total,s,row_number() OVER (PARTITION BY cid ORDER BY id) r FROM o) ${Array.from({ length: 4 }, () => use).join(" UNION ALL ")}`;
+    // Two: a third would fill the cap with what it needs itself, kept rows or not.
+    const parked = Array.from({ length: 2 }, () =>
       core.start(core.prepare(sql), [], undefined, governor),
     );
     try {

@@ -35,7 +35,13 @@
  * allocates nothing per row.
  */
 import { XxHash32Stream, xxHash32, xxHash32View } from "../hash/xxhash32.js";
-import { KeyBatch, encodeKeyBatch, type KeyColumn } from "../keys/key-encoding.js";
+import {
+  KeyBatch,
+  encodeKeyBatch,
+  equalityPartBound,
+  writeEqualityPart,
+  type KeyColumn,
+} from "../keys/key-encoding.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, Validity, Vector } from "../vector/vector.js";
@@ -213,8 +219,14 @@ export class KeyScratch {
   unmatchable = 0;
   /** When `extractKeys` stopped early: the bytes the encoder was refused (else 0). */
   requiredBytes = 0;
-  /** Bytes of one buffer for the `enc` keys of every row asked for, when the last call fell short. */
+  /**
+   * When `extractKeys` stopped early: room that is certain to hold the keys of every row asked for,
+   * and of the first row alone. A caller reserves one of them as one step and calls again.
+   */
   batchBytes = 0;
+  rowBytes = 0;
+  /** The last call fell short: the next one sizes its buffer first, for its step's room to hold. */
+  sized = false;
   count = 0;
 
   constructor(
@@ -405,6 +417,8 @@ function extractNullMasks(
   if (count > out.capacity) throw new RangeError("More key rows than the scratch holds");
   out.count = count;
   out.requiredBytes = 0;
+  out.batchBytes = 0;
+  out.rowBytes = 0;
   keyNulls(keys, ids, from, count, out.nulls);
   const strict = ~out.layout.nullSafeMask;
   let unmatchable = 0;
@@ -539,7 +553,7 @@ const UNBOUNDED = new Slice(Infinity);
  * The `enc` keys of rows `from … from + count` into `out.encoded` (the module comment's form):
  * the persisted encoding of the non-varlen columns, then each text, bytes or enum column
  * length-prefixed and copied in steps of key work, so an oversized value spans steps. Returns
- * the rows done: fewer when the grant refused bytes (`out.requiredBytes`).
+ * the rows done: fewer when the grant refused bytes (`out.rowBytes`, `out.batchBytes`).
  */
 function* encodeJob(
   keys: readonly Vector[],
@@ -560,6 +574,10 @@ function* encodeJob(
       if (vector === undefined) throw new RangeError("Join key column out of range");
       return { vector, direction: "asc", nulls: "first" };
     });
+  out.requiredBytes = 0;
+  out.batchBytes = 0;
+  out.rowBytes = 0;
+  if (out.sized) return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   if (layout.rawColumns.length === 0) {
     // No varlen column: the persisted encoding is the key.
     const result = encodeKeyBatch(
@@ -568,13 +586,10 @@ function* encodeJob(
       { length: Number.MAX_SAFE_INTEGER, selection },
       encoded,
     );
-    out.requiredBytes = result.done ? 0 : result.requiredBytes;
     if (work.spend(encoded.writer.length + 4 * result.encoded, slice)) yield;
-    return result.encoded;
+    if (result.done) return result.encoded;
+    return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   }
-  let n = count;
-  out.requiredBytes = 0;
-  out.batchBytes = 0;
   const parts = out.encodedParts;
   if (parts !== null) {
     const result = encodeKeyBatch(
@@ -583,95 +598,126 @@ function* encodeJob(
       { length: Number.MAX_SAFE_INTEGER, selection },
       parts,
     );
-    if (!result.done) {
-      n = result.encoded;
-      out.requiredBytes = result.requiredBytes;
-    }
-    if (work.spend(parts.writer.length + 4 * n, slice)) yield;
+    if (work.spend(parts.writer.length + 4 * result.encoded, slice)) yield;
+    if (!result.done) return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   }
   const writer = encoded.writer;
-  writer.reset();
-  writer.limit = Infinity;
-  encoded.count = 0;
-  if (!encoded.reserveOffsets(n + 1)) {
-    out.requiredBytes = 4 * (n + 1);
-    return 0;
-  }
-  encoded.offsets[0] = 0;
   const raw = layout.rawColumns;
   // Every part's encoded length is known before any copy (the persisted part, then per varlen
   // column a header, a 4-byte length and the bytes): the batch's keys get one buffer of their
   // exact size, charged before it exists, so no regrowth ever copies a written prefix (review
-  // B7-p2c-3 #4 / B7-p2c-4). When the grant refuses, as many leading rows as fit (at least one).
-  const ends = new Float64Array(n + 1);
-  for (let k = 0; k < n; k++) {
-    const row = selection.rows[k] ?? 0;
-    let size = parts === null ? 0 : (parts.offsets[k + 1] ?? 0) - (parts.offsets[k] ?? 0);
-    for (const c of raw) {
-      const vector = keys[c];
-      if (vector === undefined) continue;
-      const slot = sourceSlot(vector, row);
-      if (slot < 0) size += 1;
-      else {
-        const offsets = (flatOf(vector).data as { offsets: Int32Array }).offsets;
-        size += 5 + (offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0);
-      }
+  // B7-p2c-3 #4 / B7-p2c-4).
+  let total = 0;
+  for (let k = 0; k < count; k++) {
+    if (parts !== null) total += (parts.offsets[k + 1] ?? 0) - (parts.offsets[k] ?? 0);
+    for (const c of raw) total += rawPartBytes(keys[c], selection.rows[k] ?? 0);
+  }
+  if (work.spend(8 * count, slice)) yield;
+  if (!encoded.reserve(count + 1, total))
+    return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
+  for (let k = 0; k < count; k++) {
+    if (parts !== null) {
+      const start = parts.offsets[k] ?? 0;
+      writer.fixed(parts.writer.bytes, start, (parts.offsets[k + 1] ?? 0) - start);
     }
+    yield* writeRawParts(keys, raw, selection.rows[k] ?? 0, writer, work, slice);
+    encoded.offsets[k + 1] = writer.length;
+    encoded.count = k + 1;
+    if (work.spend(16, slice)) yield;
+  }
+  return count;
+}
+
+/** Bytes of a text, bytes or enum part: a header, then its length and bytes unless it is null. */
+function rawPartBytes(vector: Vector | undefined, row: number): number {
+  if (vector === undefined) return 0;
+  const slot = sourceSlot(vector, row);
+  if (slot < 0) return 1;
+  const { offsets } = flatOf(vector).data as { offsets: Int32Array };
+  return 5 + (offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0);
+}
+
+function* writeRawParts(
+  keys: readonly Vector[],
+  raw: readonly number[],
+  row: number,
+  writer: KeyBatch["writer"],
+  work: KeyWork,
+  slice: Slice,
+): SlicedJob<void> {
+  for (const c of raw) {
+    const vector = keys[c];
+    if (vector === undefined) continue;
+    const slot = sourceSlot(vector, row);
+    if (slot < 0) {
+      writer.byte(0);
+      continue;
+    }
+    const data = flatOf(vector).data as { bytes: Uint8Array; offsets: Int32Array };
+    const start = data.offsets[slot] ?? 0;
+    const end = data.offsets[slot + 1] ?? 0;
+    writer.byte(1);
+    writer.int32(end - start);
+    for (let at = start; at < end;) {
+      const piece = Math.min(end - at, Math.max(WORK_CHUNK, work.left));
+      writer.fixed(data.bytes, at, piece);
+      at += piece;
+      if (work.spend(piece, slice)) yield;
+    }
+  }
+}
+
+/**
+ * The same keys when memory is short: one buffer, of a size that is certain to hold them, for as
+ * many leading rows as fit. Returns those rows, 0 when not even one fits. Nothing grows here and
+ * no part is written twice, so `out.rowBytes` or `out.batchBytes` of room is always enough.
+ */
+function* encodeSizedJob(
+  keys: readonly Vector[],
+  rows: ArrayLike<number>,
+  count: number,
+  out: KeyScratch,
+  work: KeyWork,
+  slice: Slice,
+): SlicedJob<number> {
+  const encoded = out.encoded;
+  if (encoded === null) return count;
+  const { rawColumns, encodedColumns } = out.layout;
+  out.encodedParts?.writer.reset();
+  const writer = encoded.writer;
+  out.sized = true;
+  const ends = new Float64Array(count + 1);
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] ?? 0;
+    let size = 0;
+    for (const c of encodedColumns) {
+      const vector = keys[c];
+      if (vector !== undefined) size += equalityPartBound(vector, row);
+    }
+    for (const c of rawColumns) size += rawPartBytes(keys[c], row);
     ends[k + 1] = (ends[k] ?? 0) + size;
   }
-  if (work.spend(8 * n, slice)) yield;
-  for (;;) {
-    const total = ends[n] ?? 0;
-    if (total <= writer.bytes.length) break;
-    if (out.encodedCharge.allocate(total)) {
-      // The writer is empty (reset): nothing is copied into the new buffer.
-      out.encodedCharge.free(writer.bytes.length);
-      writer.bytes = new Uint8Array(total);
-      break;
-    }
-    out.batchBytes = Math.max(out.batchBytes, total);
-    if (n === 1) {
-      out.requiredBytes = total;
-      return 0;
-    }
-    n = Math.max(1, n >> 1);
-    out.requiredBytes = total;
+  if (work.spend(8 * count, slice)) yield;
+  // The offsets may have to grow too, beside the ones they replace.
+  const room = (n: number): number => (ends[n] ?? 0) + 4 * (n + 1);
+  out.batchBytes = room(count);
+  out.rowBytes = room(Math.min(1, count));
+  let n = count;
+  while (!encoded.reserve(n + 1, ends[n] ?? 0)) {
+    out.requiredBytes = room(n);
+    if (n <= 1) return 0;
+    n >>= 1;
   }
+  if (n === count) out.sized = false;
   for (let k = 0; k < n; k++) {
-    const row = selection.rows[k] ?? 0;
-    const keyStart = writer.length;
-    try {
-      if (parts !== null) {
-        const start = parts.offsets[k] ?? 0;
-        writer.fixed(parts.writer.bytes, start, (parts.offsets[k + 1] ?? 0) - start);
-      }
-      for (const c of raw) {
-        const vector = keys[c];
-        if (vector === undefined) continue;
-        const slot = sourceSlot(vector, row);
-        if (slot < 0) {
-          writer.byte(0);
-          continue;
-        }
-        const data = flatOf(vector).data as { bytes: Uint8Array; offsets: Int32Array };
-        const start = data.offsets[slot] ?? 0;
-        const end = data.offsets[slot + 1] ?? 0;
-        writer.byte(1);
-        writer.int32(end - start);
-        for (let at = start; at < end;) {
-          const piece = Math.min(end - at, Math.max(WORK_CHUNK, work.left));
-          writer.fixed(data.bytes, at, piece);
-          at += piece;
-          if (work.spend(piece, slice)) yield;
-        }
-      }
-    } catch (error) {
-      // The writer's refusal (its grant denied the growth): stop before this row.
-      if (!(error instanceof Error) || !("requiredBytes" in error)) throw error;
-      writer.length = keyStart;
-      out.requiredBytes = Number(error.requiredBytes);
-      return k;
+    const row = rows[k] ?? 0;
+    const start = writer.length;
+    for (const c of encodedColumns) {
+      const vector = keys[c];
+      if (vector !== undefined) writeEqualityPart(writer, vector, row);
     }
+    if (work.spend(writer.length - start, slice)) yield;
+    yield* writeRawParts(keys, rawColumns, row, writer, work, slice);
     encoded.offsets[k + 1] = writer.length;
     encoded.count = k + 1;
     if (work.spend(16, slice)) yield;

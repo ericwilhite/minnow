@@ -99,6 +99,8 @@ export function parseCharge(length: number): number {
 /** The parse-budget refusal: the caller borrows a loan of `bytes` and retries. */
 export class ParseBudgetError extends Error {
   readonly code = "MINNOW_PARSE_BUDGET";
+  /** PostgreSQL's out_of_memory, for the caller that had no loan left to retry with. */
+  readonly sqlState = "53200";
   constructor(readonly bytes: number) {
     super(`Parsing manifest metadata needs ${String(bytes)} bytes the budget does not have`);
     this.name = "ParseBudgetError";

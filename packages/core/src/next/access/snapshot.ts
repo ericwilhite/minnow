@@ -561,21 +561,19 @@ export const PUBLISHED_RECIPE_BYTES = 3120;
  * What a query's runtime keeps for each installed source recipe beside the recipe itself: its
  * grant, the grant's meter, the close wrapper and the runtime's map and set entries (#82 round 6
  * review, P2: 1,988 B installed for a two-column recipe charged 804 B). Measured with V8 over
- * 1,024 installed recipes: about 1,216 B at any column count, but a round may keep more (#82
- * round 9 review, P2: two columns charged 2,068 B kept up to 2,117 B on Node 22 and 2,159 B on
- * Node 26, over 32 rounds each). Charged so the whole two-column recipe is 2,180 B, above both;
- * its lowest highest round of eight was 2,003 B, which `whole-recipe-bytes.test.ts` holds within
- * 10%.
+ * 1,024 installed recipes: about 1,310 B at any column count, but a round may keep more. Over
+ * eight rounds each on Node 22 and 24 a whole two-column recipe kept 1,958-2,127 B, and is charged
+ * 2,148 B, above both; its lowest highest round was 1,988 B, which `whole-recipe-bytes.test.ts`
+ * holds within 10%. It grows with the grant (memory/governor.ts): the fields for idle memory and
+ * the reclaim wrapper every grant has took it past the 1,376 B charged before.
  */
-export const RECIPE_INSTALL_BYTES = 1376;
+export const RECIPE_INSTALL_BYTES = 1472;
 
 /**
  * What a query's runtime keeps beside `RECIPE_INSTALL_BYTES` for its first source recipe: the
- * first entries of its grant list, recipe map and grant set allocate their backing stores. #82
- * round 7 review (an earlier reviewer's probe): one whole recipe per runtime kept 2,195-2,322 B for
- * 2,036 B charged (published, 4,369-4,391 B for 4,352 B); `RECIPE_INSTALL_BYTES` was measured with
- * 1,024 recipes sharing one runtime. Round 8 review (P3): charged 2,324 B, one kept 2,209-2,325 B
- * over 8 rounds (median 2,211), so 64 B more covers the highest round with a margin. Measured:
- * `testing/whole-recipe-bytes.test.ts`.
+ * first entries of its grant list, recipe map and grant set allocate their backing stores, which
+ * 1,024 recipes sharing one runtime do not show. One whole two-column recipe per runtime kept
+ * 2,532-2,585 B over eight rounds each on Node 22 and 24, and is charged 2,596 B (published,
+ * 4,715-4,786 B for 5,040 B). Measured: `testing/whole-recipe-bytes.test.ts`.
  */
 export const RECIPE_RUNTIME_BYTES = 448;

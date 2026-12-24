@@ -8,6 +8,7 @@ import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, type PhysicalType } from ".
 import { setValid, allocateValidity } from "../vector/validity.js";
 import { setInt128 } from "../vector/int128.js";
 import { VarlenBuilder } from "../vector/varlen.js";
+import { encodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import { newDictionaryId, type FlatVector, type Vector } from "../vector/vector.js";
 import {
   KeyBatch,
@@ -15,7 +16,9 @@ import {
   UnindexableTypeError,
   encodeEqualityKey,
   encodeKeyBatch,
+  encodeOneKey,
   encodeSortKey,
+  equalityKeyRoom,
   indexKeyKind,
   type DecimalKey,
   type IntervalKey,
@@ -490,7 +493,92 @@ const batchCase = fc.array(columnArb, { minLength: 1, maxLength: 3 }).chain((col
   ),
 );
 
+/** Row `row`'s key made alone, in one buffer of the size asked for up front, is `key`. */
+function expectOneKey(vectors: readonly Vector[], row: number, key: Uint8Array): void {
+  let held = 0;
+  const charge = {
+    allocate: (bytes: number) => {
+      held += bytes;
+      return true;
+    },
+    free: (bytes: number) => {
+      held -= bytes;
+    },
+  };
+  const out = new KeyBatch(charge, 64, 1);
+  const before = held;
+  let taken = false;
+  charge.allocate = (bytes) => {
+    // The buffer is taken once: any growth after it would be a second step.
+    if (taken || bytes > equalityKeyRoom(vectors, row)) return false;
+    taken = true;
+    held += bytes;
+    return true;
+  };
+  expect(encodeOneKey(vectors, row, out)).toBe(true);
+  expect(hex(out.key(0))).toBe(hex(key));
+  expect(key.length).toBeLessThanOrEqual(equalityKeyRoom(vectors, row));
+  out.shrink();
+  expect(held).toBe(before);
+  out.close();
+  expect(held).toBe(0);
+}
+
 describe("batched key encoding", () => {
+  it.each(SEEDS)("one array's key fits the room asked for it (seed %i)", (seed) => {
+    const out = new KeyBatch(unlimited);
+    const elements: Record<"int32" | "float32" | "decimal" | "text", fc.Arbitrary<ArrayElement>> = {
+      int32: fc.integer(),
+      float32: fc.float({ noNaN: true }).map((value) => Math.fround(value)),
+      decimal: fc.record({
+        coefficient: fc.oneof(
+          fc.bigInt({ min: -99n, max: 99n }),
+          fc.bigInt({ min: -(10n ** 90n), max: 10n ** 90n }),
+        ),
+        scale: fc.integer({ min: 0, max: 40 }),
+      }),
+      text: smallBytes,
+    };
+    const arrays = fc
+      .constantFrom("int32" as const, "float32" as const, "decimal" as const, "text" as const)
+      .chain((kind) =>
+        fc.tuple(
+          fc.constant(kind),
+          fc.array(fc.array(fc.option(elements[kind], { freq: 6 }), { maxLength: 40 }), {
+            minLength: 1,
+            maxLength: 4,
+          }),
+        ),
+      );
+    fc.assert(
+      fc.property(arrays, ([kind, rows]) => {
+        const element = TYPES[kind];
+        const builder = new VarlenBuilder(rows.length, unlimited);
+        for (const values of rows)
+          builder.appendBytes(
+            encodeArrayValue(element, {
+              dimensions: values.length === 0 ? [] : [values.length],
+              lowerBounds: values.length === 0 ? [] : [1],
+              elements: values,
+            }),
+          );
+        const vector: FlatVector = {
+          form: "flat",
+          type: { kind: "array", element },
+          length: rows.length,
+          validity: null,
+          data: builder.data(),
+        };
+        const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
+        encodeKeyBatch("equality", columns, { length: rows.length, selection: null }, out);
+        rows.forEach((_, row) => {
+          expectOneKey([vector], row, out.key(row));
+        });
+      }),
+      { seed, numRuns: 500 },
+    );
+  });
+
   it.each(SEEDS)("encodes vectors exactly as the scalar reference (seed %i)", (seed) => {
     const out = new KeyBatch(unlimited);
     fc.assert(
@@ -537,6 +625,9 @@ describe("batched key encoding", () => {
         encodeKeyBatch("equality", keyColumns, { length, selection }, out);
         active.forEach((row, k) => {
           expect(hex(out.key(k))).toBe(hex(equalityKey(columns, effective(row))));
+        });
+        active.forEach((row, k) => {
+          expectOneKey(vectors, row, out.key(k));
         });
       }),
       { seed, numRuns: 1500 },

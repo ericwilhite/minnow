@@ -29,6 +29,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, VectorData } from "../vector/vector.js";
 import { TIER_INT128, TIER_INT64, TIER_SAFE, TIER_WIDE } from "./column-store.js";
 import { WindowOwner } from "./window-owner.js";
+import { noRoom } from "./errors.js";
 
 const HEADER_BYTES = 32;
 const COLUMN_BYTES = 16;
@@ -582,7 +583,7 @@ export class SpilledRun {
     const index = this.#rowIndex.value;
     if (index === null) throw new SpillClosedError();
     if (!this.rowIndexCharge?.allocate(16))
-      throw new RangeError("A spill row index does not fit the grant");
+      throw noRoom("window", 16, "a spilled page's row index");
     this.#rowIndex.addCharge(16);
     index.pages.push(ref);
     index.starts.push(this.rows);
