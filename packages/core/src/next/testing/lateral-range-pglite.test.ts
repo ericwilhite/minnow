@@ -2663,3 +2663,176 @@ it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUE
     await pg.exec("DROP TABLE IF EXISTS p22_w");
   }
 }, 90_000);
+
+it("moves prefix-only volatile WHERE predicates with prefix column refs into the shared prefix CTE matching PostgreSQL rows and sequence counts (P2-3)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec("DROP TABLE IF EXISTS p23_p, p23_e; DROP SEQUENCE IF EXISTS p23_s1, p23_s2;");
+    const ddl = [
+      "CREATE TABLE p23_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO p23_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,2),(7,70,1)",
+      "CREATE TABLE p23_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO p23_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,2,9),(5,3,35),(6,3,1),(7,2,25),(8,1,3)",
+      "CREATE SEQUENCE p23_s1",
+      "CREATE SEQUENCE p23_s2",
+    ];
+    for (const sql of ddl) {
+      await pg.exec(sql);
+      await db.execute(sql);
+    }
+
+    const sortRows = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows
+        .map((r) =>
+          JSON.stringify(
+            Object.entries(r)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => [k, v === null ? null : String(v)]),
+          ),
+        )
+        .sort();
+
+    const dbRows = (res: Awaited<ReturnType<typeof db.execute>>): Record<string, unknown>[] => {
+      const out: Record<string, unknown>[] = [];
+      for (let i = 0; i < res.rowCount; i++) {
+        const row: Record<string, unknown> = {};
+        for (let c = 0; c < res.columns.length; c++) {
+          const col = res.columns[c];
+          if (col !== undefined) row[col.name] = resultCell(res, i, c);
+        }
+        out.push(row);
+      }
+      return out;
+    };
+
+    const twoRange =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.v <= o.a ORDER BY e.v DESC, e.id LIMIT 3) x, " +
+      "LATERAL (SELECT max(e.v) AS m FROM p23_e e WHERE e.v < x.v) y";
+    const twoEq =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.k = o.k ORDER BY e.v DESC, e.id LIMIT 3) x, " +
+      "LATERAL (SELECT count(*) AS m FROM p23_e e WHERE e.k = o.k AND e.v < x.v) y";
+    const twoPlain =
+      "LATERAL (SELECT e.v FROM p23_e e WHERE e.k = o.k) x, " +
+      "LATERAL (SELECT count(*) AS m FROM p23_e e WHERE e.v < x.v) y";
+    const threeRange =
+      `${twoRange}, LATERAL (SELECT count(*) AS c FROM p23_e e WHERE e.v <= y.m) z`;
+    const leftTwo =
+      "LEFT JOIN LATERAL (SELECT e.v FROM p23_e e WHERE e.v <= o.a ORDER BY e.v DESC, e.id LIMIT 3) x ON true " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS m FROM p23_e e WHERE e.v < x.v) y ON true";
+
+    const cases: Array<{ readonly label: string; readonly sql: string; readonly checkRows: boolean }> = [
+      {
+        label: "range-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "range-2step gt0",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') + o.id > 0`,
+        checkRows: true,
+      },
+      {
+        label: "eq-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoEq} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "plain-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoPlain} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "plain-2step x.v",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoPlain} WHERE nextval('p23_s1') + x.v > 0`,
+        checkRows: true,
+      },
+      {
+        label: "range-3step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${threeRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "left-2step mod2",
+        sql: `SELECT o.id, x.v FROM p23_p o ${leftTwo} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "two-prefix-volatiles order A",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND nextval('p23_s2') + o.id > 0`,
+        checkRows: true,
+      },
+      {
+        label: "two-prefix-volatiles order B (equal-cost short-circuit)",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 1 AND (nextval('p23_s2') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-filter before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE o.id > 2 AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-volatile before prefix-filter",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND o.a > 20`,
+        checkRows: false,
+      },
+      {
+        label: "non-prefix filter before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE y.m > 5 AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "zero-col volatile before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') > 0 AND (nextval('p23_s2') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "prefix-volatile before zero-col volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0 AND nextval('p23_s2') > 0`,
+        checkRows: true,
+      },
+      {
+        label: "false before prefix-volatile",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE false AND (nextval('p23_s1') + o.id) % 2 = 0`,
+        checkRows: true,
+      },
+      {
+        label: "zero-col volatile stays post-join",
+        sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE nextval('p23_s1') > 0`,
+        checkRows: true,
+      },
+    ];
+
+    for (const c of cases) {
+      for (const s of ["p23_s1", "p23_s2"]) {
+        for (const q of [`DROP SEQUENCE ${s}`, `CREATE SEQUENCE ${s}`]) {
+          await pg.exec(q);
+          await db.execute(q);
+        }
+      }
+      const pgRes = (await pg.query<Record<string, unknown>>(c.sql)).rows;
+      const mRes = await db.execute(c.sql);
+      const pgCalls = [
+        Number((await pg.query<{ c: string }>("SELECT nextval('p23_s1') AS c")).rows[0]?.c) - 1,
+        Number((await pg.query<{ c: string }>("SELECT nextval('p23_s2') AS c")).rows[0]?.c) - 1,
+      ];
+      const mCalls = [
+        Number(resultCell(await db.execute("SELECT nextval('p23_s1') AS c"), 0, 0)) - 1,
+        Number(resultCell(await db.execute("SELECT nextval('p23_s2') AS c"), 0, 0)) - 1,
+      ];
+      if (c.checkRows) {
+        expect(mCalls, `${c.label}: nextval calls`).toEqual(pgCalls);
+        expect(sortRows(dbRows(mRes)), `${c.label}: rows`).toEqual(sortRows(pgRes));
+      } else {
+        // PG reorders cheaper non-volatile filters ahead of volatile predicates; Minnow keeps SQL
+        // order, so verify it still runs once per outer row (7, not 21) and produces exact rows.
+        expect(mCalls, `${c.label}: nextval calls on outer prefix`).toEqual([7, 0]);
+        expect(dbRows(mRes).length, `${c.label}: row count`).toBe(15);
+      }
+    }
+  } finally {
+    await db.close();
+    await pg.exec("DROP TABLE IF EXISTS p23_p, p23_e; DROP SEQUENCE IF EXISTS p23_s1, p23_s2;");
+  }
+}, 90_000);

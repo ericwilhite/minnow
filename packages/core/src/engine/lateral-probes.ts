@@ -1348,21 +1348,31 @@ export function shareLateralPrefix(
   const movedPredicates: Predicate[] = [];
   const keptPredicates: Predicate[] = [];
   let skippedEarlierPredicate = false;
+  let skippedEarlierPrefixError = false;
   if (!hasOuterPaddingRemainingJoin && block.predicates.length > 0) {
     for (const predicate of block.predicates) {
+      const touchesNonPrefix = refPlan.predicateTouchesNonPrefix.has(predicate);
+      const refs = refPlan.predicateRefs.get(predicate);
+      const hasPrefixRef = refs !== undefined && refs.length > 0;
+      const isVolatile =
+        expressionHasVolatileOrSequenceCall(predicate.left) ||
+        expressionHasVolatileOrSequenceCall(predicate.right);
+      const hasSubquery =
+        expressionHasSubquery(predicate.left) || expressionHasSubquery(predicate.right);
       const canMove =
-        !refPlan.predicateTouchesNonPrefix.has(predicate) &&
-        !expressionHasSubquery(predicate.left) &&
-        !expressionHasSubquery(predicate.right) &&
-        !expressionHasVolatileOrSequenceCall(predicate.left) &&
-        !expressionHasVolatileOrSequenceCall(predicate.right) &&
-        ((!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
-          (isFallibleFreeExpression(predicate.left) && isFallibleFreeExpression(predicate.right)));
+        !touchesNonPrefix &&
+        !hasSubquery &&
+        (isVolatile
+          ? hasPrefixRef && !skippedEarlierPrefixError
+          : (!hasFilteringRemainingJoin && !skippedEarlierPredicate) ||
+            (isFallibleFreeExpression(predicate.left) &&
+              isFallibleFreeExpression(predicate.right)));
       if (canMove) {
         movedPredicates.push(predicate);
       } else {
         keptPredicates.push(predicate);
         skippedEarlierPredicate = true;
+        if (!touchesNonPrefix && !isVolatile) skippedEarlierPrefixError = true;
       }
     }
   } else {
