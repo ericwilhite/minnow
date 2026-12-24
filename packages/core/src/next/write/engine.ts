@@ -4136,10 +4136,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           release();
         } finally {
           this.#releasesRunning--;
-          if (!this.#closed) {
-            this.#credits.reclaimRows();
-            this.#credits.notifyReclaimable();
-          }
+          if (!this.#closed) this.#credits.notifyReclaimable();
         }
       },
       bytes,
@@ -6711,14 +6708,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
       // At tight caps (<= 24 MiB), when a table with variable-length columns holds committed
-      // memtables >= `#eagerStageBytes()` and governor headroom is tight (< 5 MiB, with no
+      // memtables >= `#eagerStageBytes()` and governor headroom is tight (< 3 MiB, with no
       // external holder holding memory), freeze and flush them before the next statement's
       // SELECT/expression phase runs so wide writes do not starve OutputArena.
       const hasVarlenCommittedMemtables = () => {
         if (
           this.#governorCap > 24 * 1024 * 1024 ||
           this.#memtableBytes() < this.#eagerStageBytes() ||
-          this.governorFree() >= 5 * 1024 * 1024
+          this.governorFree() >= 3 * 1024 * 1024
         )
           return false;
         let hasVarlen = false;
