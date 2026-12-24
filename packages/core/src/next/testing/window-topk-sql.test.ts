@@ -316,7 +316,11 @@ it("uses GroupedRows partition slicing and batched GroupTopK emission past TOP_K
           fn === "row_number"
             ? `SELECT p, j::text, r FROM (SELECT p, j, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r`
             : `SELECT id, p, r FROM (SELECT id, p, ${fn}() OVER (PARTITION BY p ORDER BY j NULLS LAST) AS r FROM wlarge) s WHERE r <= ${String(bound)} ORDER BY p NULLS LAST, r, id`;
-        await same(sql);
+        const win = await same(sql);
+        if (fn === "row_number" && bound === 200) {
+          // Batched contiguous-run emission coalesces rows instead of emitting 1 row per batch.
+          expect(win?.batchesOut ?? Infinity, sql).toBeLessThan((win?.rowsOut ?? 0) / 4);
+        }
         if (bound === 30) await same(sql, [], new Governor(12 << 20));
       }
     }
@@ -328,5 +332,63 @@ it("uses GroupedRows partition slicing and batched GroupTopK emission past TOP_K
   } finally {
     await core.close();
     await pg.exec("DROP TABLE IF EXISTS wlarge");
+  }
+}, 60_000);
+
+it("adapts bounded top-K path to groups * k, cuts dense_rank, and ramps/stops grouped ranking under LIMIT", async () => {
+  const core = await new StorageCore().open();
+  try {
+    const both = async (sql: string) => {
+      await pg.exec(sql);
+      await core.execute(sql);
+    };
+    await both("DROP TABLE IF EXISTS ws1");
+    await both(
+      "CREATE TABLE ws1 (id INT PRIMARY KEY, p4 INT NOT NULL, p1k INT NOT NULL, v INT NOT NULL, w TEXT NOT NULL)",
+    );
+    await both(
+      "INSERT INTO ws1 SELECT i, i % 4, i % 1000, (i * 104729) % 1000003, 'payload-' || i::text FROM generate_series(1, 20000) AS s(i)",
+    );
+    const same = async (sql: string, governor?: Governor) => {
+      const expected = (await pg.query<Record<string, unknown>>(sql)).rows.map((r) =>
+        Object.values(r),
+      );
+      const actual = await core.execute(sql, [], undefined, governor);
+      if (!("batches" in actual)) throw new Error("Expected rows");
+      expect(canon(oracleRows(actual).map((r) => Object.values(r))), sql).toEqual(canon(expected));
+      return core.lastProfile?.operators.find((o) => o.op === "window");
+    };
+
+    // Few groups (4) x k=17 and k=100 stay in streaming GroupedTopK (zero spill, zero fallback, tight cap).
+    for (const k of [17, 64, 100]) {
+      const sql = `SELECT id, p4, r FROM (SELECT id, p4, v, w, row_number() OVER (PARTITION BY p4 ORDER BY v, id) AS r FROM ws1) s WHERE r <= ${String(k)} ORDER BY p4, r, id`;
+      const win = await same(sql, new Governor(16 << 20));
+      expect(win?.spilledBytes, sql).toBe(0);
+      expect(win?.rowsOut, sql).toBe(4 * k);
+    }
+
+    // Many groups (1,000) x k=64 (> TOP_K_GROUP_BUDGET) switches early to GroupedRows and still matches PGlite.
+    const manySql =
+      "SELECT count(*)::int AS c, sum(r)::bigint AS s FROM (SELECT id, p1k, v, row_number() OVER (PARTITION BY p1k ORDER BY v, id) AS r FROM ws1) s WHERE r <= 64";
+    const manyWin = await same(manySql);
+    expect(manyWin?.rowsOut, manySql).toBe(20_000);
+
+    // GroupedRows dense_rank cuts past k (k=1050 > TOP_K_FAST_MAX over 1 group of 2,500 distinct values).
+    const denseSql =
+      "SELECT count(*)::int AS c FROM (SELECT id, dense_rank() OVER (PARTITION BY p4 ORDER BY id) AS r FROM ws1) s WHERE r <= 1050";
+    const denseWin = await same(denseSql);
+    expect(denseWin?.rowsOut, denseSql).toBe(4 * 1050);
+
+    // GroupedRows ranking emission ramps from 1 and honors downstream LIMIT stop promptly.
+    const limitSql =
+      "SELECT id, r FROM (SELECT id, p1k, row_number() OVER (PARTITION BY p1k ORDER BY v, id) AS r FROM ws1) s WHERE r <= 64 LIMIT 1";
+    const limitRes = await core.execute(limitSql);
+    if (!("batches" in limitRes)) throw new Error("Expected rows");
+    expect(oracleRows(limitRes)).toHaveLength(1);
+    const limitWin = core.lastProfile?.operators.find((o) => o.op === "window");
+    expect(limitWin?.rowsOut ?? Infinity, limitSql).toBeLessThanOrEqual(4);
+  } finally {
+    await core.close();
+    await pg.exec("DROP TABLE IF EXISTS ws1");
   }
 }, 60_000);

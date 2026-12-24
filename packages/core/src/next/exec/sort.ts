@@ -1404,11 +1404,16 @@ class Sorter {
       const length = valueAt32(store, this.prefixColumn + PREFIX_WORDS, id);
       const group = groups.add(bytes, start, start + length);
       // Charged before the copy; the old one (overlapping it) goes back after.
-      if (group < 0 || !this.charge.allocate(end - start)) {
+      if (group < 0) {
         this.#dropGroupThresholds();
         return;
       }
       const old = this.#groupThresholds[group];
+      if (old !== undefined && compareRanges(bytes, start, end, old, 0, old.length) >= 0) continue;
+      if (!this.charge.allocate(end - start)) {
+        this.#dropGroupThresholds();
+        return;
+      }
       const first = this.spec.keys[this.spec.partition];
       if (first !== undefined && directWidth(this.spec.types, [first]) !== null) {
         let gate = this.#groupFirstThresholds[group];
@@ -2165,6 +2170,55 @@ class Sorter {
       ids = await this.sliced(this.sortJob());
     }
     if (ids === null) throw new RangeError("Sort scratch could not be allocated");
+    if (this.spec.keep !== null && this.mode === "keys") {
+      ids = await this.sliced(this.cutJob(ids, this.slice));
+      if (this.spec.partition === 0 && this.spec.keep > 0 && ids.length >= this.spec.keep) {
+        const id = ids[this.spec.keep - 1] ?? 0;
+        let shouldTighten = false;
+        if (this.direct) {
+          const prev = this.#thresholdWords;
+          if (prev === null) shouldTighten = true;
+          else {
+            const next = this.#wordsOf(id);
+            for (let w = 0; w < PREFIX_WORDS; w++) {
+              const a = next[w] ?? 0;
+              const b = prev[w] ?? 0;
+              if (a !== b) {
+                shouldTighten = a < b;
+                break;
+              }
+            }
+          }
+        } else if (this.#threshold === null) {
+          shouldTighten = true;
+        } else {
+          const [b, s, e] = keyOf(store, this.keyColumn, id);
+          shouldTighten = compareRanges(b, s, e, this.#threshold, 0, this.#threshold.length) < 0;
+        }
+        if (shouldTighten) {
+          const gate = this.#firstThreshold;
+          if (gate !== null)
+            gate.capture(
+              store.chunk(gate.key.column, id >>> store.chunkShift),
+              id & store.chunkMask,
+            );
+          if (this.direct) this.#thresholdWords = this.#wordsOf(id);
+          else {
+            const [bytes, start, end] = keyOf(store, this.keyColumn, id);
+            this.#threshold = bytes.slice(start, end);
+            const text = this.#textGate;
+            if (text !== null)
+              text.capture(
+                store.chunk(text.key.column, id >>> store.chunkShift),
+                id & store.chunkMask,
+              );
+          }
+        }
+      }
+      if (this.spec.partition > 0) {
+        await this.sliced(this.#setGroupThresholds(ids, this.spec.keep, this.slice));
+      }
+    }
     const run = new SpilledRun();
     const charge = new StagingCharge(this.pool, this.pages, store.types.length);
     const staging = new ColumnStore(store.types, charge, this.#stagingOptions());

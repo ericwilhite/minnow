@@ -578,6 +578,96 @@ export class WindowOperator implements Operator {
   }
 
   /**
+   * Hands off early from `GroupedTopK` to `GroupedRows` when `groups * k` is too large for
+   * per-partition lists to filter enough rows; falls back to `this.#sort` if `GroupedRows`
+   * does not fit in the grant.
+   */
+  async #switchTopKToGrouped(): Promise<void> {
+    const topK = this.#groupedTopK;
+    if (topK === null) return;
+    this.#groupedTopK = null;
+    let grouped: GroupedRows | null = null;
+    try {
+      grouped = new GroupedRows(
+        this.spec.types,
+        this.spec.partitionBy,
+        this.spec.orderBy,
+        new Charge(this.#context.grant),
+        partitionRead(this.spec),
+      );
+    } catch {
+      grouped = null;
+    }
+    if (grouped === null) {
+      this.#groupedTopK = topK;
+      await this.#fallbackTopK();
+      return;
+    }
+    const { ids, gids, count } = topK.liveRowIds();
+    this.#topKRowsIn += topK.rowsIn - count;
+    this.#topKRejected += topK.rejected;
+    this.#topKCompactions += topK.compactions + (topK.rowsIn > count ? 1 : 0);
+    const cols = this.spec.types.map((_, c) => c);
+    const partCol = this.spec.partitionBy[0] ?? -1;
+    const tmp = new ColumnStore(topK.store.types, this.#evaluator.pool, {
+      chunkRows: BATCH_ROWS,
+      targetBytes: Infinity,
+      varlenBytes: 4096,
+    });
+    let switched = false;
+    try {
+      this.#evaluator.checkAborted();
+      let at = 0;
+      let fellBack = false;
+      while (at < count) {
+        tmp.reset(true);
+        const take = Math.min(BATCH_ROWS, count - at);
+        let done = 0;
+        while (done < take) {
+          const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
+          if (added === 0) {
+            await this.#evaluator.io.need(
+              tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
+            );
+            this.#evaluator.checkAborted();
+            continue;
+          }
+          done += added;
+        }
+        const columns: Vector[] = this.spec.types.map((_, c) => tmp.chunk(c, 0));
+        if (topK.skippedPartition && partCol >= 0) {
+          const partVec = topK.partitionColumnFor(gids, at, take);
+          if (partVec !== null) columns[partCol] = partVec;
+        }
+        const batch: Batch = { length: take, columns, selection: null };
+        if (!fellBack && grouped !== null) {
+          if (!grouped.add(batch)) {
+            fellBack = true;
+            this.#grouped = grouped;
+            grouped = null;
+            await this.#fallback();
+            if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+          }
+        } else {
+          if (this.#sort.push(batch) === "blocked") await this.#sort.ready();
+        }
+        at += take;
+        await yieldTask();
+        this.#evaluator.checkAborted();
+      }
+      if (!fellBack) {
+        this.#grouped = grouped;
+        grouped = null;
+        switched = true;
+      }
+    } finally {
+      tmp.close();
+      topK.close();
+      if (!switched && grouped !== null) grouped.close();
+    }
+  }
+
+  /**
    * The grant refused `GroupedTopK` (or a checkpoint was requested): move its surviving
    * candidates to `GroupTopKOperator`, then release `GroupedTopK`.
    */
@@ -731,6 +821,13 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (topK.add(batch)) {
           transfer?.release();
+          if (
+            topK.shouldSwitchToGroupedRows() &&
+            groupedSortable(this.spec.types, this.spec.partitionBy, this.spec.orderBy)
+          ) {
+            this.#pending = this.#track(this.#switchTopKToGrouped());
+            return "blocked";
+          }
           return "ready";
         }
         return this.#pushAfterFallback(() => this.#fallbackTopK(), batch, start, transfer);

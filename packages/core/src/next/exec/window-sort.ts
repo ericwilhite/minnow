@@ -1211,7 +1211,9 @@ const RANK_DIRECT_MAX = 1 << RANK_BITS;
 const SORT_CHUNK_ROWS = SLICE_ROWS * 4;
 
 /** Maximum `topK` bound eligible for the streaming per-partition `GroupedTopK` fast path. */
-export const TOP_K_FAST_MAX = 16;
+export const TOP_K_FAST_MAX = 1024;
+/** Maximum estimated candidate count (`groups * k`) kept in `GroupedTopK` before switching to `GroupedRows`. */
+export const TOP_K_GROUP_BUDGET = 16_384;
 
 function fillIdentityIds(ids: Int32Array, from: number, to: number): void {
   for (let i = from; i < to; i++) ids[i] = i;
@@ -1918,6 +1920,18 @@ export class GroupedTopK {
     return this.#parts.skipped;
   }
 
+  /**
+   * Whether per-partition top-K tracking has too many groups for `k` to filter enough rows
+   * (e.g., 1,000 groups with k=64 or 100,000 groups with k=1..10): handing off early to
+   * `GroupedRows` avoids maintaining large per-partition JS arrays and threshold tables.
+   */
+  shouldSwitchToGroupedRows(): boolean {
+    if (this.rowsIn < 8192) return false;
+    const g = this.#parts.groups;
+    if (g >= 4096 && this.rejected * 4 < this.rowsIn) return true;
+    return g * this.k > TOP_K_GROUP_BUDGET && this.rejected * 2 < this.rowsIn;
+  }
+
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
   #reown(): WindowOwner<object> {
     const owner = new WindowOwner<object>(
@@ -2524,7 +2538,18 @@ export class GroupedTopK {
         return;
       }
       let pos = fullList ? kLimit - 1 : list.length;
-      while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
+      if (pos > 16) {
+        let lo = 0;
+        let hi = pos;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (before(list[mid] ?? 0)) lo = mid + 1;
+          else hi = mid;
+        }
+        pos = lo;
+      } else {
+        while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
+      }
       list.splice(pos, 0, newId);
       if (fullList) {
         if (!isRank) {
