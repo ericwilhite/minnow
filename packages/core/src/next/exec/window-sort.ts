@@ -37,7 +37,7 @@ import {
 } from "../vector/vector.js";
 import { ColumnStore, wordsOf } from "./column-store.js";
 import { compareDecimals } from "./semantic.js";
-import { SLICE_ROWS, Slice, type SlicedJob } from "./slices.js";
+import { runToEnd, SLICE_ROWS, Slice, type SlicedJob } from "./slices.js";
 import { compareRanges, isByteCollation, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import { ByteSet } from "./sort.js";
 import { WindowOwner } from "./window-owner.js";
@@ -2054,8 +2054,11 @@ interface TopKGroupState {
   threshScale: Int32Array;
 }
 
-/** Charged bytes of one `TopKGroupState` slot. */
-const GROUP_STATE_BYTES = 72;
+/**
+ * Charged bytes of one `TopKGroupState` slot: 30 bytes of typed arrays plus V8 per-group JS array
+ * (`#pRows[g]`) and partition-table overhead (~106 bytes) so 200k-group shapes stay accurately charged.
+ */
+const GROUP_STATE_BYTES = 136;
 /** Charged bytes of per-batch scratch (`gids`, `accept`, `keep`, `keepGids`, flat dense undo log). */
 const TOP_K_SCRATCH_BYTES = BATCH_ROWS * 34;
 
@@ -2325,16 +2328,16 @@ export class GroupedTopK {
   }
 
   /**
-   * Whether dead evicted rows have reached amortized compaction threshold (`evicted >= liveRows`
-   * and at least 16,384 dead rows), bounding total compaction work to O(N).
+   * Whether dead evicted rows have reached the amortized compaction floor (`>= 20,480` dead rows
+   * and `evicted * 2 >= liveRows`), bounding total compaction work to O(N) without thrashing on
+   * reversed small-k streams. For tiny live sets with harmonic O(k log N) evictions over > 65k
+   * rows, allows one initial compaction once dead rows reach `live * 2`.
    */
   needsCompaction(): boolean {
     if (this.#compactFailed || this.#evicted === 0) return false;
     const live = this.liveRows;
-    if (this.#evicted >= 16_384) return this.#evicted * 2 >= live;
-    // Also reclaim tiny live sets (e.g. harmonic O(k log N) evictions over > 65k rows)
-    // once dead rows outnumber live rows by >= 2x (cost is microseconds).
-    return this.rowsIn >= 65_536 && this.#evicted >= live * 2;
+    if (this.#evicted >= 20_480) return this.#evicted * 2 >= live;
+    return this.compactions === 0 && this.rowsIn >= 65_536 && this.#evicted >= live * 2;
   }
 
   /**
@@ -3618,62 +3621,97 @@ export class GroupedTopK {
     return true;
   }
 
-  /** Build sorted partition & candidate emission plan (charged); null when grant refuses. */
+  /** Synchronous emission-plan helper for unit tests; WindowOperator uses `planEmitJob(slice)`. */
   planEmit(): GroupedTopKPlan | null {
+    return runToEnd(this.planEmitJob(new Slice(Number.POSITIVE_INFINITY)));
+  }
+
+  /**
+   * Cooperatively build the sorted partition & candidate emission plan in bounded slices
+   * (charged; null when grant refuses). Releases temporary sort scratch and uncommitted plan
+   * buffers cleanly in `finally` on refusal or abort.
+   */
+  *planEmitJob(slice: Slice): SlicedJob<GroupedTopKPlan | null> {
     const groups = this.#parts.groups;
     const useDensePeers = this.#useDensePeers;
     const totalOut = this.liveRows;
-    const bytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
-    if (!this.charge.allocate(bytes)) return null;
+    const planBytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
+    const tempBytes = groups * 4;
+    if (!this.charge.allocate(planBytes)) return null;
     const ids = new Int32Array(totalOut);
     const ranks = new Float64Array(totalOut);
     const starts = new Int32Array(groups + 1);
     const groupOf = new Int32Array(groups);
-    this.#retire(this.#emitWork, this.#emitBytes);
-    this.#emitWork = [ids, ranks, starts, groupOf];
-    this.#emitBytes = bytes;
-    this.#reown();
+    const planViews: ArrayBufferView[] = [ids, ranks, starts, groupOf];
+    const planOwner = new WindowOwner<object>(planViews, this.charge, planBytes);
+    planOwner.ownAll(planViews);
+    let tempOwner: WindowOwner<object> | null = null;
+    let committed = false;
+    try {
+      let temp: Int32Array;
+      if (tempBytes > 0) {
+        if (!this.charge.allocate(tempBytes)) return null;
+        temp = new Int32Array(groups);
+        tempOwner = new WindowOwner<object>(temp, this.charge, tempBytes);
+      } else {
+        temp = new Int32Array(0);
+      }
+      yield* this.#parts.sortOrderJob(groupOf, temp, slice);
+      tempOwner?.release();
+      tempOwner = null;
 
-    const order = this.#parts.sortOrder();
-    const keys = this.#keys;
-    const isDenseRank = this.#isDenseRank;
-    const keepTies = this.#keepTies;
-    let pos = 0;
-    for (let r = 0; r < groups; r++) {
-      const g = order[r] ?? 0;
-      groupOf[r] = g;
-      starts[r] = pos;
-      if (useDensePeers) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        const peerNext = this.#peerNext;
-        for (let bIdx = 0; bIdx < list.length; bIdx++) {
-          const rank = bIdx + 1;
-          let cur = list[bIdx] ?? -1;
-          while (cur !== -1) {
-            ids[pos] = cur;
-            ranks[pos] = rank;
-            pos++;
-            cur = peerNext[cur] ?? -1;
+      const keys = this.#keys;
+      const isDenseRank = this.#isDenseRank;
+      const keepTies = this.#keepTies;
+      let pos = 0;
+      for (let r = 0; r < groups; r++) {
+        const g = groupOf[r] ?? 0;
+        starts[r] = pos;
+        if (useDensePeers) {
+          const list = this.#pRows[g];
+          if (list !== undefined) {
+            const peerNext = this.#peerNext;
+            for (let bIdx = 0; bIdx < list.length; bIdx++) {
+              const rank = bIdx + 1;
+              let cur = list[bIdx] ?? -1;
+              while (cur !== -1) {
+                ids[pos] = cur;
+                ranks[pos] = rank;
+                pos++;
+                cur = peerNext[cur] ?? -1;
+                if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+              }
+            }
+          }
+        } else {
+          const list = this.#pRows[g];
+          if (list !== undefined) {
+            let rank = 1;
+            for (let j = 0; j < list.length; j++) {
+              const id = list[j] ?? 0;
+              if (keepTies && j > 0 && this.#compareStored(keys, list[j - 1] ?? 0, id) !== 0) {
+                rank = isDenseRank ? rank + 1 : j + 1;
+              }
+              ids[pos] = id;
+              ranks[pos] = keepTies ? rank : j + 1;
+              pos++;
+              if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+            }
           }
         }
-        continue;
+        if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      let rank = 1;
-      for (let j = 0; j < list.length; j++) {
-        const id = list[j] ?? 0;
-        if (keepTies && j > 0 && this.#compareStored(keys, list[j - 1] ?? 0, id) !== 0) {
-          rank = isDenseRank ? rank + 1 : j + 1;
-        }
-        ids[pos] = id;
-        ranks[pos] = keepTies ? rank : j + 1;
-        pos++;
-      }
+      starts[groups] = pos;
+      this.#retire(this.#emitWork, this.#emitBytes);
+      this.#emitWork = [ids, ranks, starts, groupOf];
+      this.#emitBytes = planBytes;
+      this.#reown();
+      committed = true;
+      return { ids, ranks, starts, groupOf, totalOut };
+    } finally {
+      tempOwner?.release();
+      if (!committed) planOwner.release();
     }
-    starts[groups] = pos;
-    return { ids, ranks, starts, groupOf, totalOut };
   }
 
   /** Partition `gid`'s value as a one-row vector (same semantics as `GroupedRows.partitionValue`). */

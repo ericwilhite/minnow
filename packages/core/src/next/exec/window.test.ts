@@ -1,4 +1,4 @@
-import { Slice } from "./slices.js";
+import { runSliced, Slice } from "./slices.js";
 /**
  * The window operator against an oracle with PostgreSQL's window semantics: the reference
  * interpreter's `windowRows` (testing/ir-reference.ts on rebuild/lower-p2b, itself checked
@@ -3627,5 +3627,246 @@ describe("window: a streamed partition across ring slides", () => {
     checkWindow(baseSpec, rows, tightHandover.rows);
     expect(tightHandover.profile.groupedRows).toBe(0);
     expect(tightHandover.profile.sort.rowsIn).toBe(rows.length);
+  });
+
+  it("bounds small-k reversed compactions (L1), cleans up aborted compaction and planEmit slices (L2, M2), and charges per-group overhead (L3)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const orderBy: SortColumn[] = [{ column: 1, direction: "asc", nulls: "last", collation: null }];
+    const mkBatch = (
+      start: number,
+      count: number,
+      gFn: (i: number) => number,
+      vFn: (i: number) => number,
+    ): Batch => {
+      const g = new Int32Array(count);
+      const v = new Int32Array(count);
+      const id = new Int32Array(count);
+      for (let i = 0; i < count; i++) {
+        const idx = start + i;
+        g[i] = gFn(idx);
+        v[i] = vFn(idx);
+        id[i] = idx;
+      }
+      return {
+        length: count,
+        selection: null,
+        columns: [
+          {
+            form: "flat",
+            type: INT,
+            length: count,
+            validity: null,
+            data: { layout: "i32", values: g },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: count,
+            validity: null,
+            data: { layout: "i32", values: v },
+          },
+          {
+            form: "flat",
+            type: INT,
+            length: count,
+            validity: null,
+            data: { layout: "i32", values: id },
+          },
+        ],
+      };
+    };
+
+    // L1: reversed input with small k (k = 5, 1 group, 200k rows) must not compact on every batch.
+    {
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({ label: "l1", minimumBytes: 48 << 20, spillable: false });
+      const topK = new GroupedTopK(types, [0], orderBy, 5, "row_number", grant);
+      try {
+        for (let off = 0; off < 200_000; off += 2048) {
+          expect(
+            topK.add(
+              mkBatch(
+                off,
+                Math.min(2048, 200_000 - off),
+                () => 0,
+                (i) => 500_000 - i,
+              ),
+            ),
+          ).toBe(true);
+          if (topK.needsCompaction()) expect(topK.compact()).toBe(true);
+        }
+        // Floor is 20,480 evicted rows -> at most ~10 compactions over 200k rows (never ~70+).
+        expect(topK.compactions).toBeGreaterThanOrEqual(5);
+        expect(topK.compactions).toBeLessThanOrEqual(12);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+    }
+
+    // L3: per-group state charging covers JS array and partition-table overhead at high group counts.
+    {
+      const groups = 50_000;
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({ label: "l3", minimumBytes: 48 << 20, spillable: false });
+      const topK = new GroupedTopK(types, [0], orderBy, 4, "dense_rank", grant);
+      try {
+        for (let off = 0; off < 100_000; off += 2048) {
+          expect(
+            topK.add(
+              mkBatch(
+                off,
+                Math.min(2048, 100_000 - off),
+                (i) => i % groups,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        // 50,000 groups round groupCap to 65,536; at 136 B/group plus store + keys + PartitionMap
+        // total charged memory must reflect actual V8 heap (>= 14 MiB, not <= 11 MiB undercharge).
+        expect(topK.chargedBytes).toBeGreaterThanOrEqual(14 << 20);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+    }
+
+    // M2: planEmitJob yields cooperatively across partition sort and emission fill, produces
+    // identical output to sync planEmit, and frees temporary sort scratch + uncommitted plan
+    // arrays immediately when aborted mid-slice.
+    {
+      const groups = 25_000;
+      const gov = new Governor(64 << 20);
+      const grant = await gov.admit({ label: "m2", minimumBytes: 48 << 20, spillable: false });
+      const topK = new GroupedTopK(types, [0], orderBy, 4, "dense_rank", grant);
+      try {
+        for (let off = 0; off < 50_000; off += 2048) {
+          expect(
+            topK.add(
+              mkBatch(
+                off,
+                Math.min(2048, 50_000 - off),
+                (i) => i % groups,
+                (i) => (i * 48271) % 1_000_003,
+              ),
+            ),
+          ).toBe(true);
+        }
+        const beforePlan = topK.chargedBytes;
+        const gen = topK.planEmitJob(new Slice(0));
+        let yields = 0;
+        let plan = null;
+        for (;;) {
+          const step = gen.next();
+          if (step.done) {
+            plan = step.value;
+            break;
+          }
+          yields++;
+        }
+        expect(yields).toBeGreaterThanOrEqual(5);
+        expect(plan).not.toBeNull();
+        const afterPlan = topK.chargedBytes;
+        const slicedIds = Array.from(plan!.ids);
+        const slicedRanks = Array.from(plan!.ranks);
+        const slicedStarts = Array.from(plan!.starts);
+        const slicedGroups = Array.from(plan!.groupOf);
+        const syncPlan = topK.planEmit();
+        expect(syncPlan).not.toBeNull();
+        expect(slicedIds).toEqual(Array.from(syncPlan!.ids));
+        expect(slicedRanks).toEqual(Array.from(syncPlan!.ranks));
+        expect(slicedStarts).toEqual(Array.from(syncPlan!.starts));
+        expect(slicedGroups).toEqual(Array.from(syncPlan!.groupOf));
+
+        // Abort mid-way through runSliced(planEmitJob): generator finally must run and restore
+        // chargedBytes cleanly (no leaked temp sort buffer or uncommitted plan arrays).
+        let ticks = 0;
+        await expect(
+          runSliced(topK.planEmitJob(new Slice(0)), new Slice(0), () => {
+            if (++ticks === 2) throw new Error("aborted planEmit");
+          }),
+        ).rejects.toThrow("aborted planEmit");
+        expect(topK.chargedBytes).toBe(afterPlan);
+        expect(beforePlan).toBeLessThan(afterPlan);
+      } finally {
+        topK.close();
+        grant.close();
+      }
+    }
+
+    // L2: aborting WindowOperator mid-compaction must close compactJob via finally so zero
+    // compaction bytes remain charged on topK or the grant after op.closed.
+    {
+      const origCompactJob = GroupedTopK.prototype.compactJob;
+      let capturedTopK: GroupedTopK | null = null;
+      let step = 0;
+      const ac = new AbortController();
+      vi.spyOn(GroupedTopK.prototype, "compactJob").mockImplementation(function (
+        this: GroupedTopK,
+        slice: Slice,
+      ) {
+        capturedTopK = this;
+        const inner = origCompactJob.call(this, slice);
+        const origNext = inner.next.bind(inner);
+        inner.next = () => {
+          if (++step === 2) ac.abort(new Error("stop compact"));
+          return origNext();
+        };
+        return inner;
+      });
+      try {
+        const gov = new Governor(256 << 20);
+        const grant = await gov.admit({
+          label: "l2",
+          minimumBytes: windowMinimumBytes(types),
+          spillable: true,
+        });
+        const sink = {
+          push: () => "ready" as const,
+          ready: () => Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        };
+        const op = new WindowOperator(
+          {
+            topK: 300,
+            types,
+            partitionBy: [0],
+            orderBy,
+            functions: [{ fn: "dense_rank", arg: null, frame: null, type: BIG }],
+            roomBytes: 256 << 20,
+            estimatedRows: 3_000_000,
+          },
+          { grant, spill: new MemorySpillService(), queryId: 1, signal: ac.signal },
+          sink,
+        );
+        let caught: unknown = null;
+        try {
+          for (let off = 0; off < 600_000; off += 2048) {
+            const b = mkBatch(
+              off,
+              2048,
+              (i) => i % 400,
+              (i) => -((i / 3) | 0),
+            );
+            if (op.push(b) === "blocked") await op.ready();
+          }
+          await op.finish();
+        } catch (e) {
+          caught = e;
+          op.abort(e);
+        }
+        await op.closed.catch(() => undefined);
+        expect(caught).toBeTruthy();
+        expect(capturedTopK).not.toBeNull();
+        expect(grant.allocated).toBe(0);
+        expect((capturedTopK as GroupedTopK | null)?.chargedBytes).toBe(0);
+        grant.close();
+        expect(gov.usedBytes).toBe(0);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    }
   });
 });

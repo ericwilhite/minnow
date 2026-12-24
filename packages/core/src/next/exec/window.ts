@@ -939,11 +939,6 @@ export class WindowOperator implements Operator {
     }
   }
 
-  /**
-   * The grant refused `GroupedTopK` (or a checkpoint was requested): release tracking arrays,
-   * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
-   * `topK.store` after each chunk so memory passes cleanly without forcing premature spills.
-   */
   /** Cooperatively compacts dead evicted rows in `#groupedTopK` in bounded slices. */
   async #compactTopK(): Promise<boolean> {
     const topK = this.#groupedTopK;
@@ -983,6 +978,11 @@ export class WindowOperator implements Operator {
     return "blocked";
   }
 
+  /**
+   * The grant refused `GroupedTopK` (or a checkpoint was requested): release tracking arrays,
+   * then drain reverse chunks of surviving candidates to `GroupTopKOperator`, truncating
+   * `topK.store` after each chunk so memory passes cleanly without forcing premature spills.
+   */
   async #fallbackTopK(): Promise<void> {
     const topK = this.#groupedTopK;
     if (topK === null) return;
@@ -1945,7 +1945,7 @@ class Evaluator implements Operator {
   }
 
   *#groupedTopKJob(topK: GroupedTopK, onPlanned: () => void): SlicedJob<boolean> {
-    const plan = topK.planEmit();
+    const plan = yield* topK.planEmitJob(this.slice);
     if (plan === null) return false;
     onPlanned();
     const { ids, ranks, starts, groupOf, totalOut } = plan;
