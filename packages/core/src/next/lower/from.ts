@@ -3977,16 +3977,12 @@ function orderInner(
       (c.sources.size === 0 || unitsOf(c.sources) !== null),
   );
   let priorZeroBarrierOpen = false;
-  let priorZeroNonVolatileError = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       if (analysis.mayError || analysis.value !== true) {
         priorZeroBarrierOpen = true;
-        if (analysis.mayError && analysis.hasVolatile !== true) {
-          priorZeroNonVolatileError = true;
-        }
       }
       continue;
     }
@@ -4002,11 +3998,7 @@ function orderInner(
       // A fallible JOIN ON must not jump ahead of an unused non-volatile WHERE guard.
       const safeToJoin =
         (!analysis.mayError && !exprMayBeVolatile(expr)) ||
-        (conjunct.fromJoinOn &&
-          !exprMayBeVolatile(expr) &&
-          !hasProvenFalse &&
-          !priorZeroNonVolatileError &&
-          !hasUnusedNonVolatileGuard);
+        (conjunct.fromJoinOn && !exprMayBeVolatile(expr) && !hasUnusedNonVolatileGuard);
       if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);

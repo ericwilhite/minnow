@@ -19,8 +19,11 @@ import {
   LATERAL_VOLATILE_WHERE_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { rememberRowField } from "../../engine/json-call-sources.js";
 import { withLateralRewriteMode } from "../../engine/optimizer.js";
 import { planCloneStats } from "../../engine/query.js";
+import type { CompiledQuery, Expression } from "../../plan/model.js";
+import { columnSpellings } from "../lower/column-spelling.js";
 import {
   lateralRewriteFallbackCounts,
   resetLateralRewriteFallbackCounts,
@@ -29,6 +32,7 @@ import { CteRows } from "../exec/cte-rows.js";
 import { observeRangeJoins } from "../exec/join-range.js";
 import type { Rel } from "../ir/ir.js";
 import type { LoweringContext } from "../lower/lowerer.js";
+import { placeCtes } from "../lower/shared-ctes.js";
 import { mapInputs } from "../lower/tree.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
@@ -2276,27 +2280,28 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
       return `SELECT p.id, l${String(len)}.x ${parts.join(", ")} ${tail}`;
     };
 
-    // S-3a: 10-step chain with user column typo fails fast (< 1000 ms) with 42703 and 0 fallbacks.
+    // S-3a: 10-step chain with user column typo fails fast with 42703, linear clone work, and 0 fallbacks.
     resetLateralRewriteFallbackCounts();
-    const t0 = performance.now();
+    const typoClones0 = planCloneStats.clones;
+    const typoNodes0 = planCloneStats.nodes;
     let typoErr: unknown;
     try {
       core.lowerer.lower(rangeChain(10, "WHERE l10.zz = 1"), core.context());
     } catch (e) {
       typoErr = e;
     }
-    const typoMs = performance.now() - t0;
+    const typoClones = planCloneStats.clones - typoClones0;
+    const typoNodes = planCloneStats.nodes - typoNodes0;
     expect((typoErr as { sqlState?: string } | undefined)?.sqlState).toBe("42703");
-    expect(typoMs, `10-step typo must fail fast (took ${typoMs.toFixed(1)} ms)`).toBeLessThan(
-      1_000,
-    );
+    expect(typoClones, "10-step typo must stay linear in plan clones").toBeLessThan(200);
+    expect(typoNodes, "10-step typo must stay linear in cloned AST nodes").toBeLessThan(25_000);
     expect(lateralRewriteFallbackCounts()).toEqual({
       prefixSharing: 0,
       equalityDecorrelation: 0,
     });
 
-    // S-3b: unshared 10-step exponential plan hits the bounded clone cap cleanly (< 1000 ms) with SQLSTATE 54001.
-    const t1 = performance.now();
+    // S-3b: unshared 10-step exponential plan hits the bounded clone cap cleanly with SQLSTATE 54001.
+    const capNodes0 = planCloneStats.nodes;
     let capErr: unknown;
     try {
       withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
@@ -2305,12 +2310,12 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     } catch (e) {
       capErr = e;
     }
-    const capMs = performance.now() - t1;
+    const capNodes = planCloneStats.nodes - capNodes0;
     expect((capErr as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
     expect(
-      capMs,
-      `unshared 10-step must hit 54001 fast (took ${capMs.toFixed(1)} ms)`,
-    ).toBeLessThan(1_000);
+      capNodes,
+      "unshared 10-step must stop right at the rewrite clone cap",
+    ).toBeLessThanOrEqual(315_000);
 
     // Minor: 6-step UNION chain runs cleanly with prefix sharing (matches PGlite) and never throws
     // an untyped RangeError / Maximum call stack size exceeded even when unshared at length 8.
@@ -2331,7 +2336,7 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     if (!("batches" in mU6)) throw new Error("expected rows");
     expect(oracleRows(mU6).map((r) => Number(r.c))).toEqual(pgU6);
 
-    const t2 = performance.now();
+    const u8Nodes0 = planCloneStats.nodes;
     let u8Err: unknown;
     try {
       withLateralRewriteMode({ sharePrefix: false, forceLateralProbes: false }, () =>
@@ -2340,9 +2345,12 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     } catch (e) {
       u8Err = e;
     }
-    const u8Ms = performance.now() - t2;
+    const u8Nodes = planCloneStats.nodes - u8Nodes0;
     expect((u8Err as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
-    expect(u8Ms).toBeLessThan(1_000);
+    expect(
+      u8Nodes,
+      "unshared 8-step UNION must stop right at the rewrite clone cap",
+    ).toBeLessThanOrEqual(315_000);
   } finally {
     await pg.exec("DROP TABLE IF EXISTS s3_p, s3_e");
   }
@@ -2611,9 +2619,7 @@ it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTE
       ).join("") +
       " SELECT count(*) AS c FROM c130";
     await check(cte130);
-    await check(
-      `SELECT ${"jsonb_build_array(".repeat(127)}1${")".repeat(127)} IS NOT NULL AS ok`,
-    );
+    await check(`SELECT ${"jsonb_build_array(".repeat(127)}1${")".repeat(127)} IS NOT NULL AS ok`);
   } finally {
     await pg.exec("DROP VIEW IF EXISTS p21_v; DROP TABLE IF EXISTS p21_p, p21_w;");
   }
@@ -2644,7 +2650,9 @@ it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUE
     const mergeCastPg = await pg.exec(mergeCastSql);
     void mergeCastPg;
     await core.execute(mergeCastSql);
-    const pgAfter = (await pg.query<{ c: string; s: string }>("SELECT count(*) AS c, sum(a) AS s FROM p22_w")).rows[0];
+    const pgAfter = (
+      await pg.query<{ c: string; s: string }>("SELECT count(*) AS c, sum(a) AS s FROM p22_w")
+    ).rows[0];
     const mAfter = await core.execute("SELECT count(*) AS c, sum(a) AS s FROM p22_w");
     if (!("batches" in mAfter)) throw new Error("expected rows after MERGE");
     expect(String(oracleRows(mAfter)[0]?.c)).toBe(String(pgAfter?.c));
@@ -2716,13 +2724,16 @@ it("moves prefix-only volatile WHERE predicates with prefix column refs into the
     const twoPlain =
       "LATERAL (SELECT e.v FROM p23_e e WHERE e.k = o.k) x, " +
       "LATERAL (SELECT count(*) AS m FROM p23_e e WHERE e.v < x.v) y";
-    const threeRange =
-      `${twoRange}, LATERAL (SELECT count(*) AS c FROM p23_e e WHERE e.v <= y.m) z`;
+    const threeRange = `${twoRange}, LATERAL (SELECT count(*) AS c FROM p23_e e WHERE e.v <= y.m) z`;
     const leftTwo =
       "LEFT JOIN LATERAL (SELECT e.v FROM p23_e e WHERE e.v <= o.a ORDER BY e.v DESC, e.id LIMIT 3) x ON true " +
       "LEFT JOIN LATERAL (SELECT max(e.v) AS m FROM p23_e e WHERE e.v < x.v) y ON true";
 
-    const cases: Array<{ readonly label: string; readonly sql: string; readonly checkRows: boolean }> = [
+    const cases: Array<{
+      readonly label: string;
+      readonly sql: string;
+      readonly checkRows: boolean;
+    }> = [
       {
         label: "range-2step mod2",
         sql: `SELECT o.id, x.v FROM p23_p o, ${twoRange} WHERE (nextval('p23_s1') + o.id) % 2 = 0`,
@@ -2927,9 +2938,7 @@ it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work o
     const parts = ["FROM p25_p p"];
     let prev = "p.a";
     for (let i = 1; i <= len; i++) {
-      parts.push(
-        `LATERAL (SELECT max(e.v) AS x FROM p25_e e WHERE e.v < ${prev}) l${String(i)}`,
-      );
+      parts.push(`LATERAL (SELECT max(e.v) AS x FROM p25_e e WHERE e.v < ${prev}) l${String(i)}`);
       prev = `l${String(i)}.x`;
     }
     return `SELECT ${sel} ${parts.join(", ")} ${tail}`;
@@ -2968,5 +2977,136 @@ it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work o
         equalityDecorrelation: 0,
       });
     }
+  }
+}, 60_000);
+
+it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling, and S-4 volatile outer key mutants (P2-6..8)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p26_ord(id INT PRIMARY KEY, n NUMERIC, k INT)");
+  await both("CREATE TABLE p26_e(id INT PRIMARY KEY, k INT, v INT)");
+  try {
+    await both("INSERT INTO p26_ord VALUES (1, 1.0, 10), (2, 1.00, 10)");
+    await both("INSERT INTO p26_e VALUES (1, 10, 5), (2, 20, 15)");
+
+    // 1a. Kills `S1 off-by-one ordinal`: `SELECT * FROM p26_ord` expands via `rowWildcardItem`,
+    // attaching `rowFieldSource(p26_ord.n, "p26_ord", 1)` pointing directly to base table column 1
+    // (`n`, undeclared NUMERIC) next to column 2 (`k`, INT). Both rows have equal `(n, k)`
+    // numerically (`(1.0, 10)` vs `(1.00, 10)`): shifting ordinal by +1 mistakes `n` for INT and
+    // collapses `1.00` into `1.0`.
+    const ordBaseSql =
+      "SELECT o.id, l.s FROM (SELECT * FROM p26_ord) o " +
+      "CROSS JOIN LATERAL (SELECT o.n::text AS s FROM p26_e e WHERE e.v <= o.k ORDER BY e.v LIMIT 1) l " +
+      "ORDER BY o.id";
+    const pgOrdBase = (await pg.query<{ id: number; s: string }>(ordBaseSql)).rows;
+    resetLateralRewriteFallbackCounts();
+    const mOrdBase = await core.execute(ordBaseSql);
+    if (!("batches" in mOrdBase)) throw new Error("expected rows");
+    expect(oracleRows(mOrdBase).map((r) => ({ id: Number(r.id), s: String(r.s) }))).toEqual(
+      pgOrdBase,
+    );
+
+    // 1b. Kills `S1 wildcard field unknown`: a single-source `SELECT *` derived wrapper over
+    // a UNION whose duplicate alias `x` is INT at ordinal 0 and undeclared NUMERIC at ordinal 1
+    // MUST resolve ordinal 1 through `ofBlockField`'s single-source wildcard branch instead of
+    // falling back to name lookup (`ofSourceColumn`), which would return ordinal 0 ("one").
+    const spellingOf = columnSpellings(
+      new Map([
+        [
+          "t",
+          new Map([
+            ["k", { kind: "int32" }],
+            ["n", { kind: "decimal", precision: null, scale: null }],
+          ]),
+        ],
+      ]),
+      () => undefined,
+    );
+    const member: CompiledQuery = {
+      sql: "SELECT t.k AS x, t.n AS x FROM t",
+      base: { table: "t", alias: "t" },
+      joins: [],
+      select: [
+        { expression: { kind: "column", reference: "t.k" }, alias: "x" },
+        { expression: { kind: "column", reference: "t.n" }, alias: "x" },
+      ],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const unionWrap: CompiledQuery = {
+      sql: "SELECT * FROM (union) u",
+      base: { table: "__u", alias: "__u", union: { operator: "UNION ALL", blocks: [member] } },
+      joins: [],
+      select: [{ expression: { kind: "wildcard" }, alias: "*" }],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const outerBlock: CompiledQuery = {
+      sql: "SELECT o.x FROM (SELECT * FROM union) o",
+      base: { table: "__d", alias: "o", derived: unionWrap },
+      joins: [],
+      select: [],
+      predicates: [],
+      groupBy: [],
+      having: [],
+      orderBy: [],
+    };
+    const refExpr: Expression = { kind: "column", reference: "o.x" };
+    rememberRowField(refExpr, "o", 1);
+    const resolved = spellingOf(outerBlock, refExpr);
+    expect(typeof resolved).toBe("object");
+    expect(resolved).not.toBe("one");
+
+    const ordWildcardSql =
+      "WITH u AS (" +
+      "SELECT id, k AS x, n AS x FROM p26_ord " +
+      "UNION ALL " +
+      "SELECT id + 10, k AS x, n AS x FROM p26_ord" +
+      ") SELECT o.id, l.s FROM u AS o(id, k, n) " +
+      "CROSS JOIN LATERAL (SELECT o.n::text AS s FROM p26_e e WHERE e.v <= o.k ORDER BY e.v LIMIT 1) l " +
+      "ORDER BY o.id";
+    const pgOrdWild = (await pg.query<{ id: number; s: string }>(ordWildcardSql)).rows;
+    const mOrdWild = await core.execute(ordWildcardSql);
+    if (!("batches" in mOrdWild)) throw new Error("expected rows");
+    expect(oracleRows(mOrdWild).map((r) => ({ id: Number(r.id), s: String(r.s) }))).toEqual(
+      pgOrdWild,
+    );
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // 2. Kills `S4 volatile outer key allowed`: a volatile outer expression in a LATERAL equality
+    // predicate (`CASE WHEN random() >= 0 THEN o.k ELSE o.k END`) must NOT be decorrelated as a
+    // pure outer correlation key — it must be refused with 0A000.
+    const volKeySql =
+      "SELECT o.id, l.c FROM p26_ord o, " +
+      "LATERAL (SELECT count(*) AS c FROM p26_e e WHERE e.k = CASE WHEN random() >= 0 THEN o.k ELSE o.k END) l";
+    let volKeyErr: unknown;
+    try {
+      core.lowerer.lower(volKeySql, core.context());
+    } catch (e) {
+      volKeyErr = e;
+    }
+    expect((volKeyErr as { sqlState?: string } | undefined)?.sqlState).toBe("0A000");
+
+    // 3. Kills `B1 sharedPlans not counted` deterministically (no timing dependency):
+    // a CTE scanned once in `root` and once in `sharedPlans` has 2 readers and MUST be placed in
+    // `ctePlans` instead of duplicated in both plans.
+    const baseLowered = core.lowerer.lower("SELECT id FROM p26_ord", core.context());
+    if (baseLowered.kind !== "query") throw new Error("expected query");
+    const body = baseLowered.plan.root;
+    const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output: body.output });
+    const placed = placeCtes(scan(901), [], new Map([[-1, body]]), () => 7, [
+      { id: 1, plan: scan(902) },
+    ]);
+    expect(placed.ctePlans).toEqual([{ slot: 7, plan: body }]);
+    expect(placed.root).toMatchObject({ op: "cteScan", slot: 7 });
+    expect(placed.sharedPlans?.[0]?.plan).toMatchObject({ op: "cteScan", slot: 7 });
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS p26_ord, p26_e");
   }
 }, 60_000);
