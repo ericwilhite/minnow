@@ -64,8 +64,8 @@ export class DeferredGrant implements Grant {
   makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
     return this.#target?.makeRoom?.(bytes, signal) ?? Promise.resolve(false);
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
-    return this.#target?.reclaimRoom?.(bytes, signal) ?? Promise.resolve(false);
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
+    return this.#target?.reclaimRoom?.(bytes, signal, required) ?? Promise.resolve(false);
   }
   release(bytes: number): void {
     this.#target?.release(bytes);

@@ -38,7 +38,7 @@ import { ownedController } from "../signals.js";
 import { semanticStepBytes, type SemanticStep } from "./semantic-step.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
-import { stringBytes } from "../memory/governor.js";
+import { MemoryAdmissionError, stringBytes } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import {
@@ -90,7 +90,7 @@ import {
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
 import { loanGuardedSpillCharge } from "./spill-charge.js";
-import { Charge, Pool, SpillIo } from "./spill-pool.js";
+import { Charge, Pool, SpillIo, StagingCharge } from "./spill-pool.js";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -1869,8 +1869,17 @@ class Sorter {
     key = 0,
   ): Promise<void> {
     const metadata = SORT_ROW_VIEW_BYTES * (columns.length + tail.length);
-    if (!this.pool.allocate(metadata))
-      throw new RangeError("Sort row views exceeded their admitted minimum");
+    if (!this.pool.allocate(metadata)) {
+      // One step for the views and the row's page: a second could not borrow beside the first.
+      let values = 0;
+      for (const column of columns) values += Math.max(16, varlenBytes(column, row));
+      for (const column of tail) values += Math.max(16, varlenBytes(column, key));
+      const need = metadata + this.pages.growthBound(values, columns.length + tail.length);
+      await this.io.need(need);
+      this.checkAborted();
+      if (!this.pool.allocate(metadata))
+        throw new MemoryAdmissionError("sort", need, 0, "has no room for a row's spill page");
+    }
     const views: FlatVector[] = [];
     try {
       for (const column of columns) views.push(sortRowView(column, row));
@@ -2157,9 +2166,17 @@ class Sorter {
     }
     if (ids === null) throw new RangeError("Sort scratch could not be allocated");
     const run = new SpilledRun();
-    const staging = new ColumnStore(store.types, this.pool, this.#stagingOptions());
+    const charge = new StagingCharge(this.pool, this.pages, store.types.length);
+    const staging = new ColumnStore(store.types, charge, this.#stagingOptions());
     const columns = store.types.map((_, c) => c);
     const header = { run: this.runs.length, partition: 0 };
+    // Each page is one step. Buffers staged inside a step's room would hold the step, and its
+    // loan, until the run ends, and the next page's step could not borrow its own.
+    const flush = async () => {
+      await this.io.flush(staging, run, header);
+      if (this.pool.owes) staging.truncate(0);
+      this.pool.settle();
+    };
     try {
       let at = 0;
       while (at < ids.length) {
@@ -2170,7 +2187,7 @@ class Sorter {
         if (this.#rowPayloadBytes(store, row) > staging.targetBytes) {
           // A wide resident row is already owned: borrow it into the page writer rather than
           // acquiring staging credit and then requesting a second loan for its page.
-          await this.io.flush(staging, run, header);
+          await flush();
           staging.reset(true);
           const source = chunkColumns(store, row >>> store.chunkShift);
           this.#observeWide(source, row & store.chunkMask);
@@ -2180,15 +2197,19 @@ class Sorter {
         }
         at += staging.appendFrom(store, columns, ids, at, ids.length - at);
         if (at >= ids.length) break;
-        if (staging.rows > 0) await this.io.flush(staging, run, header);
-        else {
-          // One row larger than a page's room: room for it and its page, then it goes alone.
-          await this.io.need(2 * staging.appendFromNeed(store, columns, ids[at] ?? 0) + 64 * 1024);
-          at += staging.appendFrom(store, columns, ids, at, 1);
-          await this.io.flush(staging, run, header);
+        if (staging.rows === 0) {
+          // No room for one row: a step for it and its page, and as many more rows as fit there.
+          staging.truncate(0);
+          const need = staging.appendFromNeed(store, columns, ids[at] ?? 0);
+          await this.io.need(need + Math.max(need + 64 * 1024, charge.pageBytes(need)));
+          if (staging.appendFrom(store, columns, ids, at, 1) === 0)
+            throw new MemoryAdmissionError("sort", need, 0, "has no room for a row's spill page");
+          at++;
+          continue;
         }
+        await flush();
       }
-      await this.io.flush(staging, run, header);
+      await flush();
       await this.files.seal(run);
     } finally {
       staging.close();

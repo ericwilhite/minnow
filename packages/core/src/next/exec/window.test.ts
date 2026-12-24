@@ -9,13 +9,17 @@
  * (tight grants spill the sort and big partitions), with and without backpressure.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { createReach, WINDOW_RING_GROWTH_CASES } from "../../testing/reach.js";
+import {
+  createReach,
+  WINDOW_PACKING_REACH,
+  WINDOW_RING_GROWTH_CASES,
+} from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { bigintBytes } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch } from "../vector/vector.js";
+import type { Batch, Vector } from "../vector/vector.js";
 import {
   ANYNUM,
   ArraySource,
@@ -26,6 +30,7 @@ import {
   INT,
   TEXT,
   batchesOf,
+  rowsOf,
   vectorOf,
   type Row,
   type Value,
@@ -671,6 +676,7 @@ export async function runWindow(
     dictionary?: boolean;
     int64?: "safe" | "int64";
     allocations?: number[];
+    sink?: CollectSink;
   } = {},
 ) {
   const minimum = windowMinimumBytes(spec.types, spec.functions.length);
@@ -689,7 +695,7 @@ export async function runWindow(
   // allocations or restore over its observer (unlike a shared Charge.prototype spy).
   const ownedGrant = observeGrant(grant, options.allocations);
   const kept = observeKept(ownedGrant, options.allocations);
-  const sink = new CollectSink(options.blockEvery ?? 0);
+  const sink = options.sink ?? new CollectSink(options.blockEvery ?? 0);
   const op = new WindowOperator(spec, { grant: ownedGrant, spill, queryId: 6 }, sink);
   try {
     await drive(
@@ -709,7 +715,7 @@ export async function runWindow(
   expect(sink.finished).toBe(true);
   expect(governor.usedBytes).toBe(0);
   expect(spill.bytesInUse).toBe(0);
-  return { rows: sink.rows, profile: op.profile };
+  return { rows: sink.rows, profile: op.profile, pushes: sink.pushes };
 }
 
 /** Output ⊆ input once each, sorted by (partition, order), and every value the oracle's. */
@@ -806,6 +812,12 @@ function randomFrame(random: () => number, rangeOk: boolean): Frame | null {
     end: bound(b),
     exclude: excludes[Math.floor(random() * excludes.length)] ?? "no-others",
   };
+}
+
+function columnOfBatch(batch: Batch, column: number): Vector {
+  const vector = batch.columns[column];
+  if (vector === undefined) throw new RangeError("Missing column");
+  return vector;
 }
 
 const TEXT_FALLBACK = vectorOf(TEXT, ["dflt"]);
@@ -1194,6 +1206,142 @@ const EXACT_STATES = [
   "lag/lead looking ahead past the 4,096-row head",
   "grouped sort over int64 keys past 2^53",
 ] as const;
+
+describe("window: partitions of mixed sizes against the oracle", () => {
+  // Small partitions share output batches (`#packed`): the rows and their order stay the oracle's,
+  // and the batches a consumer takes follow the rows, not the partitions.
+  const reach = createReach("next-window-packing", WINDOW_PACKING_REACH);
+  afterAll(() => {
+    reach.assertReached();
+  });
+  /** Partition sizes around the batch and the gathering bounds, in partition order. */
+  const sizesOf = (random: () => number, large: boolean): number[] => {
+    const sizes: number[] = [];
+    const one = !large && random() < 0.4;
+    for (let left = 1500 + Math.floor(random() * 3500); left > 0;) {
+      const pick = random();
+      const size = one
+        ? 1
+        : large && pick < 0.02
+          ? 200 + Math.floor(random() * 2200)
+          : 1 + Math.floor(random() * (pick < 0.7 ? 3 : 40));
+      sizes.push(size);
+      left -= size;
+    }
+    if (large) sizes[Math.floor(random() * sizes.length)] = 257 + Math.floor(random() * 2000);
+    return sizes;
+  };
+  for (const seed of seedsFor("next-window-packing", [0x9c1, 0x9c2, 0x9c3]))
+    it(`seed ${String(seed)}`, async () => {
+      const random = mulberry32(seed);
+      for (let round = 0; round < 16; round++) {
+        const large = round % 2 === 1;
+        const tight = round % 4 === 2;
+        const sizes = sizesOf(random, large);
+        const values = generateRows(
+          random,
+          sizes.reduce((sum, size) => sum + size, 0),
+          1,
+        );
+        const rows: Row[] = [];
+        for (const [part, size] of sizes.entries())
+          for (let k = 0; k < size; k++) {
+            const row = [...(values[rows.length] ?? [])];
+            // The last partition's key is NULL.
+            row[P] = part === sizes.length - 1 ? null : part;
+            rows.push(row);
+          }
+        for (let i = rows.length - 1; i > 0; i--) {
+          const j = Math.floor(random() * (i + 1));
+          [rows[i], rows[j]] = [rows[j] ?? [], rows[i] ?? []];
+        }
+        const lazy = round % 8 === 7;
+        // A default that is only a column is gathered like any other value.
+        const plain = lazy && round % 16 === 7;
+        // Partitions past 256 rows stream in some rounds, between gathered small ones.
+        const streams = large && !lazy && random() < 0.5;
+        const drawn = { ...randomSpec(random), partitionBy: [P] };
+        const base: WindowSpec = streams
+          ? {
+              ...drawn,
+              functions: drawn.functions.filter((call) => streamable(drawn, call) === null),
+              streamRows: 256,
+            }
+          : drawn;
+        if (base.functions.length === 0) continue;
+        const blockEvery = random() < 0.4 ? 1 + Math.floor(random() * 3) : 0;
+        const sink = new CollectSink(blockEvery);
+        const defaults: Array<[Value | undefined, number]> = [];
+        const functions: readonly WindowFunctionSpec[] = lazy
+          ? [
+              ...base.functions,
+              {
+                fn: "lag",
+                arg: Y,
+                frame: null,
+                type: BIG,
+                // It may be volatile: evaluated once the rows before its own were delivered.
+                defaultValue: (batch) => {
+                  const own = rowsOf(batch)[0]?.[ID];
+                  defaults.push([own, sink.rows.length]);
+                  return columnOfBatch(batch, Y);
+                },
+                ...(plain ? { plainDefault: true as const } : {}),
+              },
+            ]
+          : base.functions;
+        const sorted = random() < 0.4;
+        const spec: WindowSpec = { ...base, functions, ...(sorted ? { sortPath: "sort" } : {}) };
+        const result = await runWindow(spec, rows, {
+          sink,
+          batchRows: 1 + Math.floor(random() * 2048),
+          dictionary: random() < 0.5,
+          ...(tight ? { slack: 0 } : {}),
+        });
+        // The oracle has no lazy default: a lag past the partition's start is the row's own value.
+        const width = spec.types.length;
+        const f = spec.functions.length - 1;
+        if (lazy) {
+          let previous: Row | undefined;
+          for (const row of result.rows) {
+            const first = previous === undefined || previous[P] !== row[P];
+            expect(row[width + f]).toBe(first ? row[Y] : previous?.[Y]);
+            previous = row;
+          }
+          checkWindow(
+            base,
+            rows,
+            result.rows.map((row) => row.slice(0, width + f)),
+          );
+          if (!plain) {
+            expect(defaults).toHaveLength(sizes.length);
+            for (const [id, delivered] of defaults) expect(result.rows[delivered]?.[ID]).toBe(id);
+          }
+        } else checkWindow(spec, rows, result.rows);
+
+        reach.beginHistory();
+        if (sizes.every((size) => size === 1)) reach.reach("one row per partition");
+        reach.reach(large ? "small and large partitions" : "small partitions only");
+        reach.reach(
+          result.profile.groupedRows > 0
+            ? "rows from the grouped sort"
+            : "rows from the sort operator",
+        );
+        if (tight) reach.reach("the grant at its minimum");
+        if (blockEvery > 0) reach.reach("a blocked consumer");
+        if (lazy) reach.reach(plain ? "a column default" : "a lazy default");
+        if (result.profile.streamedPartitions > 0) reach.reach("a streamed partition");
+        // A batch holds 2,048 rows, or fewer of wide text. A large partition goes down by itself,
+        // after the rows gathered before it.
+        const alone = sizes.filter((size) => size > 256).length;
+        if ((!lazy || plain) && !streams)
+          expect(
+            result.pushes,
+            `${String(rows.length)} rows in ${String(sizes.length)} partitions`,
+          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 1);
+      }
+    }, 120_000);
+});
 
 describe("window: exact int64, wide floats and long offsets against the oracle", () => {
   const reach = createReach(

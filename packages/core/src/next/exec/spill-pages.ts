@@ -293,6 +293,15 @@ export class PageWriter {
     return total > this.#charged ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
   }
 
+  /**
+   * The most `encode` can ask for rows held in `held` bytes of buffers over `columns` columns: the
+   * new page buffer, charged beside the old one. Zero while the buffer already holds such a page.
+   */
+  growthBound(held: number, columns: number): number {
+    const total = PageWriter.oneRowBound(held, columns);
+    return total > this.#charged ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
+  }
+
   /** Back to the initial buffer (when a progress step must give its bytes back). */
   shrinkIf(shrink: boolean): void {
     if (!shrink || this.#charged <= this.#initial) return;

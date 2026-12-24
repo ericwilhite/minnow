@@ -684,6 +684,8 @@ async function openScan(host: IndexCheckHost, input: IndexCheckInput): Promise<O
     ...(signal === undefined ? {} : { signal }),
   });
   const [cursorGrant, rows, sortGrant] = grants.map(need) as [Grant, Grant, Grant];
+  // A check ends by itself: no caller can keep it waiting, and a sort refused memory gives up.
+  sortGrant.takesIdle = true;
   let scan: IndexScan | null = null,
     keys: KeyBatch | null = null;
   const close = () => {

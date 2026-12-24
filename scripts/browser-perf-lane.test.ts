@@ -486,9 +486,9 @@ describe("browser lane datasets", () => {
       analyticsCells(analyticsDataset("T5K")).flatMap(({ id, budget }) => budget && id),
     ).toEqual(
       expect.arrayContaining([
-        "T5K/spill_text_group@32MiB",
-        "T5K/spill_text_distinct@32MiB",
-        "T5K/spill_text_sort@32MiB",
+        "T5K/spill_text_group@22MiB",
+        "T5K/spill_text_distinct@22MiB",
+        "T5K/spill_text_sort@22MiB",
       ]),
     );
   });

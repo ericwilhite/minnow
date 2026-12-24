@@ -26,7 +26,7 @@ const CITIES = ["Austin", "Berlin", "Cairo", "Dakar", "Kyoto", "Lima", "Oslo", "
 
 /**
  * People with names to join, a JSON document to read a key from, and about 1 KiB of text that no
- * two rows share: sorting or grouping by it does not fit the text cells' 32 MiB cap.
+ * two rows share: sorting or grouping by it does not fit the text cells' 22 MiB cap.
  */
 export const documents: EntityDefinition = {
   name: "documents",

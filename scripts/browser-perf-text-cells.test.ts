@@ -27,11 +27,17 @@ it.each(spills)("$id writes its texts to disk", { timeout: 60_000 }, async ({ sq
     await db.insert("documents", {
       columns: generateEntityBatch(documents, 0, rows, rows, rows) as Record<string, Param[]>,
     });
-    const append = vi.spyOn(MemorySpillFile.prototype, "append");
-    await db.query(sql);
-    const written = append.mock.calls.reduce((sum, [page]) => sum + page.byteLength, 0);
-    // The texts are 5 MB; a better plan may keep some of them in memory.
-    expect(written).toBeGreaterThan(1_000_000);
+    // Right after the load, and once the engine has settled and holds the least: the runs the lane
+    // measures come after a warmup.
+    for (const settle of [0, 1_000]) {
+      await new Promise((resolve) => setTimeout(resolve, settle));
+      const append = vi.spyOn(MemorySpillFile.prototype, "append");
+      await db.query(sql);
+      const written = append.mock.calls.reduce((sum, [page]) => sum + page.byteLength, 0);
+      append.mockRestore();
+      // The texts are 5 MB; a better plan may keep some of them in memory.
+      expect(written, `after ${String(settle)} ms`).toBeGreaterThan(1_000_000);
+    }
   } finally {
     await db.close();
   }

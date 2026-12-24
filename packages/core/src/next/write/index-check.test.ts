@@ -1146,12 +1146,14 @@ describe("an index check", () => {
         grant.allocate = (bytes) =>
           !refuse("allocate", grant.label, inHand(bytes)) && allocate(bytes);
         grant.tryGrow = (bytes) => !refuse("tryGrow", grant.label) && tryGrow(bytes);
-        for (const room of ["makeRoom", "reclaimRoom"] as const) {
-          const make = grant[room]?.bind(grant);
-          if (make !== undefined)
-            grant[room] = (...args) =>
-              refuse(room, grant.label) ? Promise.resolve(false) : make(...args);
-        }
+        const makeRoom = grant.makeRoom?.bind(grant),
+          reclaimRoom = grant.reclaimRoom?.bind(grant);
+        if (makeRoom !== undefined)
+          grant.makeRoom = (...args) =>
+            refuse("makeRoom", grant.label) ? Promise.resolve(false) : makeRoom(...args);
+        if (reclaimRoom !== undefined)
+          grant.reclaimRoom = (...args) =>
+            refuse("reclaimRoom", grant.label) ? Promise.resolve(false) : reclaimRoom(...args);
       };
       from(store.spaceGrant);
       watchGrants(governor, (grant) => {

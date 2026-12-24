@@ -8,7 +8,7 @@ Run data-modifying statements through `db.execute(sql, params)`. Every write is 
 <Callout title="Primary keys & batch writes">
   SQL `UPDATE` and `DELETE` work on both keyed and keyless tables. Batch `db.upsert()`,
   `db.update()`, and `db.delete()` require a `PRIMARY KEY` (scalar or composite) to address rows by
-  key.
+  key, or a `UNIQUE NOT NULL` column in a table without one.
 </Callout>
 
 ## Insert

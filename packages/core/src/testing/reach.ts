@@ -52,6 +52,16 @@ export const INDEX_CHECK_REACH = [
   "damage of both kinds, sorted in pieces",
 ] as const;
 
+/** next/testing/compaction-types-pglite.test.ts: what a compaction did to a table of every type. */
+export const COMPACTION_TYPES_REACH = [
+  "rows rewritten",
+  "a row group moved to a lower place",
+  "a column added after its rows",
+  "a dropped column",
+  "every type indexed",
+  "reopened after the rewrite",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",
@@ -71,6 +81,36 @@ export const BULK_WRITE_REACH = [
   "transaction rolled back",
   "wide rows",
   "reopened",
+] as const;
+
+/** next/testing/wide-text-scan-pglite.test.ts: what met a finished read the scan had no room for. */
+export const WIDE_TEXT_SCAN_REACH = [
+  "a finished read refused",
+  "refused over settled rows",
+  "refused over segments as written",
+  "refused beside deleted rows",
+  "refused under an aggregate",
+  "refused with the text projected",
+  "refused under a sort",
+  "refused under a LIMIT",
+  "one step refused with 53200",
+  "read values of a megabyte",
+] as const;
+
+/** next/exec/spill-pool.test.ts: what a step's loan met. */
+export const SPILL_POOL_REACH = [
+  "loan",
+  "loan beside granted room",
+  "granted room in use past its step",
+] as const;
+
+/** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
+export const SORT_RUN_STEP_REACH = [
+  "page written inside a step",
+  "page of several rows inside a step",
+  "page written on a loan",
+  "very wide rows among the others",
+  "several runs merged",
 ] as const;
 
 /** next/testing/index-build-pglite.test.ts: how an index of existing rows was built, and what met it. */
@@ -96,6 +136,37 @@ export const INDEX_BUILD_REACH = [
   "power lost before the build's flush",
   "rebuilt as sorted pieces at open",
   "reopened under a smaller cap",
+] as const;
+
+/** next/testing/index-root-generated.test.ts: what an index was logged on, and what roots it met. */
+export const INDEX_ROOT_REACH = [
+  "index logged",
+  "indexed after its TRUNCATE in one transaction",
+  "truncated after its index in one transaction",
+  "indexed after all its rows were deleted",
+  "indexed in the transaction that made it",
+  "indexed under a dropped table's name",
+  "several indexes in one transaction",
+  "index dropped in the transaction that made it",
+  "support index rebuilt by ALTER TABLE",
+  "truncated while a build is pending",
+  "index dropped while a build is pending",
+  "root published below a pending build",
+  "root published below the DROP of a table no root had",
+  "builds in sorted pieces",
+  "index builds replayed",
+  "several builds in sorted pieces replayed",
+  "several tables' builds in sorted pieces replayed",
+  "rows staged for an empty table whose root lacks its index",
+  "power lost after the commit",
+  "power lost at a storage step",
+] as const;
+
+/** next/testing/many-tables-maintenance.test.ts: publications past a writer's resident window. */
+export const MANY_TABLES_REACH = [
+  "tables' metadata moved together",
+  "tables flushed together",
+  "tables imported together",
 ] as const;
 
 /** next/testing/trigger-defaults-pglite.test.ts: where a generated value met a trigger. */
@@ -5777,6 +5848,38 @@ export const WINDOW_PARTITION_DEMAND_REACH = [
   "mismatching order",
   "full ordered result",
   "multiple partition keys",
+  "earlier partitions meet the limit",
+  "a later partition overflows",
+] as const;
+
+/** next/testing/window-partition-demand.test.ts: where an error or a sequence step waits past a LIMIT. */
+export const LIMIT_DEMAND_REACH = [
+  "an error in a filter",
+  "an error in a projection",
+  "a sequence step in a filter",
+  "a sequence step in a projection",
+  "the limit met before the error",
+  "the error met before the limit",
+  "rows of small partitions",
+  "rows of a sort",
+  "rows of a join",
+  "rows of UNION ALL",
+  "an error in a join key before the limit",
+  "an error in a join key after the limit",
+] as const;
+
+/** Window output gathered from partitions of mixed sizes (exec/window.ts `#packed`). */
+export const WINDOW_PACKING_REACH = [
+  "a streamed partition",
+  "one row per partition",
+  "small partitions only",
+  "small and large partitions",
+  "rows from the sort operator",
+  "rows from the grouped sort",
+  "the grant at its minimum",
+  "a blocked consumer",
+  "a lazy default",
+  "a column default",
 ] as const;
 
 /** Complete owner validation and private selective materialization are independently observed. */
@@ -6236,12 +6339,28 @@ export const JSON_BATCH_REACH = [
   "array without NULLs",
   "document cast",
   "JSON read",
+  "column selector",
   "escapes past the batch's bound",
   "wide coefficient",
   "selected rows",
   "row error",
   "spooled plan",
   "every slice due",
+  "a refused growth",
+] as const;
+
+/** Columns of number text cast to each number type (next/testing/text-casts-pglite.test.ts). */
+export const NUMBER_TEXT_REACH = [
+  "integers",
+  "floating point",
+  "numeric",
+  "a declared scale",
+  "plain digits",
+  "past 15 digits",
+  "negative zero",
+  "another spelling",
+  "refused 22P02",
+  "refused 22003",
 ] as const;
 
 /**
@@ -14846,6 +14965,7 @@ export const WRITER_DICTIONARY_FLIP_REACH = [
   "codebook entries exact",
   "abort inside plain windows",
   "one-row windows read each page once",
+  "recent rows probed in batches",
   "abort on codebook read",
 ] as const;
 
@@ -17329,4 +17449,23 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "a recycle gave its frames back",
   "rows staged",
   "refused beside a flush that waits for it",
+] as const;
+
+/** UNIQUE columns of tables with no PRIMARY KEY (`keyless-unique-pglite`). */
+export const KEYLESS_UNIQUE_REACH = [
+  "nullable",
+  "NOT NULL",
+  "column constraint",
+  "table constraint",
+  "two UNIQUE columns",
+  "composite UNIQUE",
+  "several NULLs stored",
+  "NULL refused by NOT NULL",
+  "duplicate refused",
+  "conflict updated",
+  "conflict skipped",
+  "set to NULL",
+  "set from NULL",
+  "NULL rows deleted",
+  "flushed and compacted",
 ] as const;

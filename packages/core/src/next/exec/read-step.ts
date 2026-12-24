@@ -210,7 +210,7 @@ export class ReadStep {
       check();
       // The caller owns the decoded input and its resident readers. Retained leases are
       // charged there before a downstream operator can request any memory.
-      if (!budget.move(options.budget)) throw new ReadStepBoundaryError();
+      if (!budget.move(options.budget)) throw new ReadStepBoundaryError(budget.allocated);
       return lease;
     } catch (error) {
       dropLease(lease);

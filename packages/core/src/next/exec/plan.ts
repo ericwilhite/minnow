@@ -256,7 +256,13 @@ import { rowsBudget, runSharedPlan } from "./shared-rows.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
-import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
+import {
+  REQUIRED_STEP_LOAN_BYTES,
+  runInitPlan,
+  type QueryRuntime,
+  type Program,
+  type OperatorIdentity,
+} from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
@@ -326,8 +332,11 @@ function throwExpressionAdmissionError(
       ? (grant.progress?.capacity ?? 0)
       : 0;
   // A single growth step can reach ordinaryUsable via reclaimRoom/growRequiredExtra, plus
-  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress.
-  const effectiveProgress = borrowBytes <= maxProgress ? maxProgress : 0;
+  // maxProgress via grant.borrow() only when the shortfall fits in maxProgress, or a small loan
+  // from the reserve (`borrowForRequiredStep`).
+  const lent = allowProgress && grant instanceof ReservedGrant ? REQUIRED_STEP_LOAN_BYTES : 0;
+  const effectiveProgress =
+    borrowBytes <= maxProgress ? maxProgress : borrowBytes <= lent ? lent : 0;
   const grantCap = Math.min(
     Math.max(0, runtime.governor.capBytes - permanent),
     ordinaryUsable + effectiveProgress,
@@ -380,6 +389,9 @@ function sourceTarget(
   return rows === null ? batchTargetFor(cap, 4) : indexReadTarget(input, cap, rows);
 }
 type Stop = () => boolean;
+/** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
+const untilStopped = (context: CompileContext, stops: readonly Stop[]): CompileContext =>
+  stops.length === 0 ? context : { ...context, stopped: () => stops.some((stop) => stop()) };
 type Recipe = (
   runtime: QueryRuntime,
   sink: Operator,
@@ -641,9 +653,9 @@ class BoundedGrant implements Grant {
     if (this.#target.makeRoom === undefined) return Promise.resolve(false);
     return this.#target.makeRoom(bytes, signal);
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
     if (this.#target.reclaimRoom === undefined) return Promise.resolve(false);
-    return this.#target.reclaimRoom(bytes, signal);
+    return this.#target.reclaimRoom(bytes, signal, required);
   }
   release(bytes: number): void {
     this.#target.release(bytes);
@@ -1166,7 +1178,10 @@ function setupWindow(
               : { amount: { column: at(keys.indexes, amountAt) } }),
         ...(lazyDefault === null
           ? {}
-          : { defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection) }),
+          : {
+              defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection),
+              ...(fallback?.op === "column" ? { plainDefault: true as const } : {}),
+            }),
         fallback:
           fallback === undefined || lazyDefault !== null
             ? null
@@ -3164,6 +3179,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
@@ -3493,6 +3510,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           grant?: Grant,
           stops: readonly Stop[] = [],
         ) => {
+          context = untilStopped(context, stops);
           const rowHost = hasJsonExpr
             ? ensureRowExpressionHost(context.arena, {
                 signal: runtime?.signal,
@@ -3538,6 +3556,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await grant.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throwExpressionAdmissionError(
                       runtime,
                       grant,
@@ -4622,6 +4642,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           grant: Grant | null,
           downstream: Operator,
           runtime?: QueryRuntime,
+          stops: readonly Stop[] = [],
         ) => {
           const actual = runtime ? starRel(runtime, rel) : rel;
           if (actual.op !== "join") throw new Error("Star join changed operator");
@@ -4777,6 +4798,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ) {
                       return await active.borrow(borrowBytes, runtime.signal);
                     }
+                    const loan = await runtime.borrowForRequiredStep(active, bytes, runtime.signal);
+                    if (loan !== null) return loan;
                     throw new MemoryAdmissionError(
                       "join key expression",
                       totalNeed,
@@ -4809,7 +4832,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const probe = new ProjectOperator(
             lk.exprs,
             {
-              ...context,
+              ...untilStopped(context, stops),
               arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
               input: lt,
             },
@@ -4861,7 +4884,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             lt,
             (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
             BATCH_ROWS,
-            (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
+            (context, grant) =>
+              make(context, grant, counted(runtime, rel, downstream), runtime, stops),
             ({ join, build, probe, gate, keyArena, setKeyGrant, hasVariableKey }) => {
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));

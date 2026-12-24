@@ -92,18 +92,14 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import {
-  ReadDeniedError,
-  type BlobRef,
-  type ByteBudget,
-  type SpaceReader,
-} from "../access/space.js";
+import type { BlobRef, ByteBudget, SpaceReader } from "../access/space.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { MemoryAdmissionError, type Loan } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { EncodedPageCheck } from "../page/consume.js";
+import { readRefused } from "../page/read-ahead.js";
 import { blobOf, DecodeFact } from "../page/reader.js";
 import { LOCATOR_POSITIONS } from "../vector/locator.js";
 import { allocateSelection } from "../vector/validity.js";
@@ -416,6 +412,12 @@ class OpenGroup {
   pendingFiltered: boolean;
   /** The pending positions are the whole selection of their range (nothing emitted yet). */
   fresh: boolean;
+  /**
+   * Its pages of several intervals were refused together. The scan is admitted for the pages of
+   * one interval (page/read-bounds.ts `spanRows`); more are optional, so from here on it holds
+   * and emits one at a time.
+   */
+  oneInterval = false;
 
   constructor(init: {
     owned: boolean;
@@ -560,7 +562,7 @@ class ScanMemory implements TargetMemory, ByteBudget {
   }
   take(bytes: number): void {
     if (!this.allocate(bytes))
-      throw new RangeError(`A ${String(bytes)}-byte scan buffer was refused by its grant`);
+      throw rowRefused(bytes, `A ${String(bytes)}-byte scan buffer was refused by its grant`);
   }
   give(bytes: number): void {
     this.free(bytes);
@@ -584,6 +586,23 @@ function hasLargeRegion(pages: ChunkPages): boolean {
   const [first, stop] = pages.pagesInRange(0, pages.rowCount);
   for (let p = first; p < stop; p++) if (pages.pageEntry(p).largeRegion !== undefined) return true;
   return false;
+}
+
+/**
+ * Whether memory was refused to a step of the scan, in whichever account the step reached: its
+ * reads', its own buffers', a fallback predicate's, or its progress lane.
+ */
+function stepRefused(error: unknown): boolean {
+  return (
+    readRefused(error) ||
+    error instanceof MemoryAdmissionError ||
+    error instanceof ExpressionMemoryError
+  );
+}
+
+/** The scan's smallest step does not fit its memory: SQLSTATE 53200, never an untyped error. */
+function rowRefused(bytes: number, why: string): MemoryAdmissionError {
+  return new MemoryAdmissionError("table scan", bytes, 0, `has no room for one step. ${why}`);
 }
 
 /** The scan's fixed scratch: position lists, selections and (with `emitLocator`) locators. */
@@ -1482,7 +1501,7 @@ export class TableScan implements BatchSource {
       this.stats.groupsRead += 1;
       return true;
     } catch (error) {
-      if (error instanceof ParseBudgetError || error instanceof ReadDeniedError) return false;
+      if (error instanceof ParseBudgetError || readRefused(error)) return false;
       throw error;
     } finally {
       batchLease?.release();
@@ -1887,7 +1906,7 @@ export class TableScan implements BatchSource {
         return null;
       }
       if (group.pendingCount > 0) {
-        const item = yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
+        const item = yield* this.#emitPending(group);
         if (item !== null) return item;
         // Rejected by the residual: its working set ends here (no borrow will end it).
         this.#endBorrow();
@@ -1901,48 +1920,15 @@ export class TableScan implements BatchSource {
         const startAt = group.pickedAt;
         const count = Math.min(BATCH_ROWS, wanted, picked.length - startAt);
         const from = picked[startAt] ?? 0;
-        let to = (picked[startAt + count - 1] ?? from) + 1;
         this.#pending.set(picked.subarray(startAt, startAt + count));
         group.pickedAt = startAt + count;
         group.pendingCount = count;
         group.pendingFrom = from;
-        group.pendingTo = to;
+        group.pendingTo = (picked[startAt + count - 1] ?? from) + 1;
         group.pendingAll = false;
         group.fresh = true;
-        this.#releaseBefore(group, from);
-        try {
-          const item = yield* this.#emitPositions(group, from, to);
-          if (item !== null) return item;
-        } catch (error) {
-          // Tight budget refused loading pages across multiple windows at once: release partial
-          // page loads and fall back to one interval starting at `from`.
-          if (
-            !(
-              error instanceof Error &&
-              "code" in error &&
-              (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
-            ) ||
-            to - from <= this.#intervalRows
-          )
-            throw error;
-          for (const column of group.columns) column.pages?.release();
-          group.releasedThrough.fill(0);
-          group.releaseAt.fill(-1);
-          const limit = from + this.#intervalRows;
-          let windowCount = 1;
-          while (windowCount < count && (picked[startAt + windowCount] ?? limit) < limit)
-            windowCount++;
-          to = (picked[startAt + windowCount - 1] ?? from) + 1;
-          this.#pending.set(picked.subarray(startAt, startAt + windowCount));
-          group.pickedAt = startAt + windowCount;
-          group.pendingCount = windowCount;
-          group.pendingFrom = from;
-          group.pendingTo = to;
-          group.pendingAll = false;
-          group.fresh = true;
-          const item = yield* this.#emitPositions(group, from, to);
-          if (item !== null) return item;
-        }
+        const item = yield* this.#emitPending(group);
+        if (item !== null) return item;
         this.#endBorrow();
         yield* this.#pace();
         continue;
@@ -2042,6 +2028,7 @@ export class TableScan implements BatchSource {
             group.deferred.length === 0 &&
             group.pushed.length > 0 &&
             !group.anyLarge &&
+            !group.oneInterval &&
             this.#locatorRun === undefined &&
             this.emitReserved === TableScan.prototype.emitReserved &&
             count <= 256 &&
@@ -2053,14 +2040,12 @@ export class TableScan implements BatchSource {
           }
           if (canCoalesce) {
             // Sparse pushed-predicate matches: coalesce consecutive windows inside the same group
-            // into one gather batch so selective scans avoid emitting many tiny batches, falling
-            // back to the first window if a tight budget refuses multi-window pages.
-            const firstTo = to;
-            const firstCount = count;
+            // into one gather batch so selective scans avoid emitting many tiny batches. The later
+            // windows' pages are optional: refused, the scan emits what it selected so far, one
+            // interval at a time (`#oneInterval`), and goes on from the refused window.
             this.#pending.set(positions.subarray(0, count));
             let totalCount = count;
             let coalescedTo = to;
-            let expanded = false;
             const cap = Math.min(BATCH_ROWS, this.#rowsNeeded());
             try {
               while (
@@ -2082,7 +2067,6 @@ export class TableScan implements BatchSource {
                   nextCount = nextTo - nextFrom;
                   nextAll = true;
                 }
-                expanded = true;
                 for (const pushed of group.pushed) {
                   if (nextCount === 0) break;
                   if (pushed === ALWAYS) continue;
@@ -2108,35 +2092,17 @@ export class TableScan implements BatchSource {
                 coalescedTo = nextTo;
                 group.from = coalescedTo;
               }
-              group.pendingAll = false;
-              group.pendingCount = totalCount;
-              group.pendingFrom = from;
-              group.pendingTo = coalescedTo;
-              group.fresh = true;
-              const item = yield* this.#emitPositions(group, from, coalescedTo);
-              if (item !== null) return item;
             } catch (error) {
-              if (
-                !(
-                  error instanceof Error &&
-                  "code" in error &&
-                  (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
-                ) ||
-                !expanded
-              )
-                throw error;
-              for (const column of group.columns) column.pages?.release();
-              group.releasedThrough.fill(0);
-              group.releaseAt.fill(-1);
-              group.from = firstTo;
-              group.pendingAll = false;
-              group.pendingCount = firstCount;
-              group.pendingFrom = from;
-              group.pendingTo = firstTo;
-              group.fresh = true;
-              const item = yield* this.#emitPositions(group, from, firstTo);
-              if (item !== null) return item;
+              if (!stepRefused(error)) throw error;
+              this.#oneInterval(group);
             }
+            group.pendingAll = false;
+            group.pendingCount = totalCount;
+            group.pendingFrom = from;
+            group.pendingTo = coalescedTo;
+            group.fresh = true;
+            const item = yield* this.#emitPending(group);
+            if (item !== null) return item;
             this.#endBorrow();
           } else {
             this.#pending.set(positions.subarray(0, count));
@@ -2183,15 +2149,8 @@ export class TableScan implements BatchSource {
       } catch (error) {
         // Prefetch is optional. A refused window gives back partial loads and shrinks; the
         // ordinary batch path remains the fallback. Corruption/IO/abort errors still propagate.
-        if (!(
-          error instanceof Error &&
-          "code" in error &&
-          (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
-        ))
-          throw error;
-        for (const column of group.columns) column.pages?.release();
-        group.releasedThrough.fill(0);
-        group.releaseAt.fill(-1);
+        if (!stepRefused(error)) throw error;
+        this.#dropPages(group);
         if (group.windowRows <= BATCH_ROWS) {
           group.windowRows = 0;
           return;
@@ -2202,6 +2161,54 @@ export class TableScan implements BatchSource {
         );
       }
     }
+  }
+
+  /** Gives back every page the group holds; what it reads next is loaded again. */
+  #dropPages(group: OpenGroup): void {
+    for (const column of group.columns) column.pages?.release();
+    group.releasedThrough.fill(0);
+    group.releaseAt.fill(-1);
+  }
+
+  /** Memory was refused beside other intervals' pages: they go, and none is held again. */
+  #oneInterval(group: OpenGroup): void {
+    this.#dropPages(group);
+    group.oneInterval = true;
+  }
+
+  /** How many of the first `count` pending positions lie in the read interval of the first. */
+  #inFirstInterval(count: number): number {
+    const positions = this.#pending;
+    const rows = this.#intervalRows;
+    const stop = (Math.floor((positions[0] ?? 0) / rows) + 1) * rows;
+    let k = 0;
+    while (k < count && (positions[k] ?? 0) < stop) k++;
+    return k;
+  }
+
+  /**
+   * Emits from the pending positions, which may span several read intervals: their pages are held
+   * together when they fit. When memory refuses any part of that (a page, a buffer, the row's
+   * progress lane), the pages go back and the positions leave one interval at a time.
+   */
+  *#emitPending(group: OpenGroup): Step<SourceItem | null> {
+    const count = group.pendingCount;
+    this.#releaseBefore(group, group.pendingAll ? group.pendingFrom : (this.#pending[0] ?? 0));
+    try {
+      return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
+    } catch (error) {
+      // Positions taken already cannot be taken again; one interval's have no smaller step.
+      if (
+        !stepRefused(error) ||
+        group.oneInterval ||
+        group.pendingAll ||
+        group.pendingCount !== count ||
+        this.#inFirstInterval(count) === count
+      )
+        throw error;
+    }
+    this.#oneInterval(group);
+    return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
   }
 
   /** Pages wholly before `from` are no longer needed. */
@@ -2411,7 +2418,7 @@ export class TableScan implements BatchSource {
       }
       if (rowsIn(spec) > 1) return false;
       if (!this.#options.borrowOutputOnRefusal)
-        throw new RangeError("The result grant refused a one-row dedicated output");
+        throw rowRefused(bytes, "The result grant refused a one-row dedicated output");
       return false;
     }
     return true;
@@ -2432,14 +2439,14 @@ export class TableScan implements BatchSource {
     if (rowsIn(spec) > 1) return false;
     const loans = this.#options.loans;
     if (loans === undefined)
-      throw new RangeError(`A ${String(need)}-byte row was refused by the scan's grant`);
+      throw rowRefused(need, `A ${String(need)}-byte row was refused by the scan's grant`);
     this.#repay();
     this.#loan = yield* this.#wait(loans.borrow(need), (late) => {
       late.repay();
     });
     this.stats.loans++;
     if (!this.#memory.prepay(need))
-      throw new RangeError(`A ${String(need)}-byte row was refused even after a loan`);
+      throw rowRefused(need, `A ${String(need)}-byte row was refused even after a loan`);
     return yield* this.#reserveOutput(output, spec);
   }
 
@@ -2950,7 +2957,7 @@ export class TableScan implements BatchSource {
     const wanted = this.#rowsNeeded();
     let dense =
       fresh &&
-      span <= BATCH_ROWS &&
+      span <= (group.oneInterval ? this.#intervalRows : BATCH_ROWS) &&
       group.pendingCount >= span * DENSE_SELECTION &&
       group.pendingCount <= wanted;
     if (
@@ -3041,6 +3048,7 @@ export class TableScan implements BatchSource {
     }
     this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
+    if (group.oneInterval) take = this.#inFirstInterval(take);
     // One contiguity walk per batch: every later prefix reuses the classification.
     let takeSpec = specForRows(positions, take);
     yield* this.#loadPages(group, takeSpec);
@@ -3127,7 +3135,7 @@ export class TableScan implements BatchSource {
     const wanted = this.#rowsNeeded();
     let dense =
       fresh &&
-      span <= BATCH_ROWS &&
+      span <= (group.oneInterval ? this.#intervalRows : BATCH_ROWS) &&
       group.pendingCount >= span * DENSE_SELECTION &&
       group.pendingCount <= wanted;
     if (
@@ -3244,6 +3252,7 @@ export class TableScan implements BatchSource {
     }
     this.#ensurePending(group);
     let take = !hasFilter ? Math.min(count, wanted) : count;
+    if (group.oneInterval) take = this.#inFirstInterval(take);
     // One contiguity walk per batch: every later prefix reuses the classification.
     let takeSpec = specForRows(positions, take);
     yield* this.#loadPages(group, takeSpec);
