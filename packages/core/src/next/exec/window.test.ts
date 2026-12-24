@@ -3088,7 +3088,7 @@ describe("window: a streamed partition across ring slides", () => {
     ).toEqual(expectedTop3);
   });
 
-  it("hands off early from GroupedTopK to spill sort when groups * k exceeds roomBytes (C6)", async () => {
+  it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {
     const types: PhysicalType[] = [INT, INT, INT];
     const governor = new Governor(64 << 20);
     const grant = governor.tryAdmit({
@@ -3110,32 +3110,46 @@ describe("window: a streamed partition across ring slides", () => {
       true,
     );
     try {
-      // 2,048 rows across 1,500 groups with k=1000 and estimatedRows=1,000,000 at 56 MiB room:
-      // maxKept (1.5M) and estimatedRows (1M) cannot fit in 56 MiB, so fall back immediately.
-      const sample: Row[] = Array.from({ length: 2048 }, (_, i) => [i % 1500, (i * 37) % 10000, i]);
-      for (const batch of batchesOf(types, sample, { batchRows: 1024 })) {
+      // Load 20,000 rows across 4,200 groups (k = 1000, ~1.2 MiB charged).
+      const sample: Row[] = Array.from({ length: 20_000 }, (_, i) => [
+        (i * 7919) % 4200,
+        (i * 48271) % 1_000_003,
+        i,
+      ]);
+      for (const batch of batchesOf(types, sample, { batchRows: 2048 })) {
         expect(topK.add(batch)).toBe(true);
       }
-      expect(topK.shouldFallbackToSpillSort(56 << 20, 1_000_000)).toBe(true);
-      // With ample room (256 MiB), stay resident.
-      expect(topK.shouldFallbackToSpillSort(256 << 20, 1_000_000)).toBe(false);
+      expect(topK.chargedBytes).toBeGreaterThan(500_000);
+
+      // 1. rowsIn === estimatedRows (last batch of a table that fits): must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 20_000)).toBe(false);
+      // 2. No estimate (e.g. WHERE filter below window) with input that fits: must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, undefined)).toBe(false);
+      // 3. Estimate too low (rowsIn > estimatedRows): must NOT hand over blindly.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 10_000)).toBe(false);
+      // 4. Estimate wildly too high on a small input with ample room (held < minEvidence): must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(56 << 20, 1_000_000)).toBe(false);
+      // 5. Real memory pressure: held >= 20% of tight 4 MiB room AND projected growth for 200k rows
+      //    clearly exceeds 4 MiB -> hands over early.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 200_000)).toBe(true);
+      // 6. Same rows with ample room (256 MiB): stays resident.
+      expect(topK.shouldFallbackToSpillSort(256 << 20, 200_000)).toBe(false);
     } finally {
       topK.close();
       grant.close();
     }
 
-    // End-to-end WindowOperator falls back to GroupTopKOperator after the first sample batch
-    // rather than filling memory with 12,000 rows in GroupedTopK first.
+    // End-to-end WindowOperator tests with 12,000 rows across 2,000 groups, k = 1000.
     const rows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
       i % 2000,
-      (i * 104729) % 1000003,
+      (i * 104729) % 1_000_003,
       1.0,
       1n,
-      "x",
+      "payload-row-" + i,
       1,
       i,
     ]);
-    const spec: WindowSpec = {
+    const baseSpec: WindowSpec = {
       types: TYPES,
       partitionBy: [P],
       orderBy: [
@@ -3144,16 +3158,49 @@ describe("window: a streamed partition across ring slides", () => {
       ],
       functions: [{ fn: "rank", arg: null, frame: null, type: BIG }],
       topK: 1000,
-      estimatedRows: 1_000_000,
       roomBytes: 56 << 20,
     };
-    const res = await runWindow(spec, rows, { batchRows: 2048 });
-    checkWindow(spec, rows, res.rows);
-    expect(res.profile.groupedRows).toBe(0);
-    expect(res.profile.sort.rowsIn).toBe(rows.length);
-    // With ample room, stays resident without touching GroupTopKOperator.
-    const resident = await runWindow({ ...spec, roomBytes: 256 << 20 }, rows, { batchRows: 2048 });
-    checkWindow(spec, rows, resident.rows);
-    expect(resident.profile.sort.rowsIn).toBe(0);
+
+    // Resident GroupedTopK/GroupedRows sets `profile.groupedRows === rows.length`; handing off
+    // to GroupTopKOperator/SortOperator leaves `profile.groupedRows === 0`.
+    // (a) rowsIn === estimatedRows on input that fits: stays resident.
+    const exactEst = await runWindow({ ...baseSpec, estimatedRows: rows.length }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, exactEst.rows);
+    expect(exactEst.profile.groupedRows).toBe(rows.length);
+
+    // (b) No estimate (WHERE below window) on input that fits: stays resident in GroupedTopK.
+    const noEst = await runWindow({ ...baseSpec, estimatedRows: undefined }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, noEst.rows);
+    expect(noEst.profile.groupedRows).toBe(rows.length);
+
+    // (c) Estimate too low (5,000 vs 12,000 actual) that still fits: stays resident.
+    const lowEst = await runWindow({ ...baseSpec, estimatedRows: 5_000 }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, lowEst.rows);
+    expect(lowEst.profile.groupedRows).toBe(rows.length);
+
+    // (d) Estimate too high (1,000,000 vs 12,000 actual) under 56 MiB room: held stays below
+    //     evidence threshold, so it stays resident instead of needlessly handing over.
+    const highEst = await runWindow({ ...baseSpec, estimatedRows: 1_000_000 }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, highEst.rows);
+    expect(highEst.profile.groupedRows).toBe(rows.length);
+
+    // (e) Tight room (4 MiB) where held reaches >= 20% and 1,000,000 projected rows clearly
+    //     exceed roomBytes: hands off early to GroupTopKOperator.
+    const tightHandover = await runWindow(
+      { ...baseSpec, estimatedRows: 1_000_000, roomBytes: 4 << 20 },
+      rows,
+      { batchRows: 2048 },
+    );
+    checkWindow(baseSpec, rows, tightHandover.rows);
+    expect(tightHandover.profile.groupedRows).toBe(0);
+    expect(tightHandover.profile.sort.rowsIn).toBe(rows.length);
   });
 });

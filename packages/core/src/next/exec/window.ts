@@ -1097,7 +1097,12 @@ export class WindowOperator implements Operator {
         this.#evaluator.checkAborted();
         if (topK.add(batch)) {
           transfer?.release();
-          const room = this.spec.roomBytes ?? this.#grant.held;
+          const cap = this.spec.roomBytes ?? this.#grant.held;
+          const grantCap = this.#grant.spillable
+            ? Math.max(cap, this.#grant.held)
+            : this.#grant.held;
+          const otherAllocated = Math.max(0, this.#grant.allocated - topK.chargedBytes);
+          const room = Math.max(0, Math.min(cap, grantCap) - otherAllocated);
           if (
             !this.#lockedToTopK &&
             topK.shouldSwitchToGroupedRows(room, this.spec.estimatedRows) &&

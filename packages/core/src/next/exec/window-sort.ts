@@ -2042,6 +2042,8 @@ export class GroupedTopK {
   compactions = 0;
   #storedRows = 0;
   #evicted = 0;
+  #chargedBytes = 0;
+  readonly charge: ByteCharge;
   #lastCompactAt = 0;
   #keyCap = 0;
   #keys: TopKKeyArrays[];
@@ -2099,9 +2101,21 @@ export class GroupedTopK {
     readonly orderBy: readonly SortColumn[],
     readonly k: number,
     readonly ranking: "rank" | "row_number" | "dense_rank",
-    readonly charge: ByteCharge,
+    rawCharge: ByteCharge,
     partitionRead = true,
   ) {
+    const charge: ByteCharge = {
+      allocate: (bytes: number): boolean => {
+        if (!rawCharge.allocate(bytes)) return false;
+        this.#chargedBytes += bytes;
+        return true;
+      },
+      free: (bytes: number): void => {
+        this.#chargedBytes = Math.max(0, this.#chargedBytes - bytes);
+        rawCharge.free(bytes);
+      },
+    };
+    this.charge = charge;
     this.#parts = new PartitionMap(types, partitionBy, charge, partitionRead);
     this.#storeCanGrowInChunk = this.#parts.storeTypes.some(
       (t) =>
@@ -2193,6 +2207,11 @@ export class GroupedTopK {
     return this.#storedRows - this.#evicted;
   }
 
+  /** Total bytes currently charged by this `GroupedTopK` instance on its grant. */
+  get chargedBytes(): number {
+    return this.#chargedBytes;
+  }
+
   /**
    * Whether per-partition top-K tracking is keeping nearly every input row AND buffering the
    * whole input in `GroupedRows` fits comfortably in `roomBytes` without spilling.
@@ -2226,28 +2245,37 @@ export class GroupedTopK {
   }
 
   /**
-   * Whether `groups * k` already exceeds `roomBytes` with < 25% of rows dropped, so resident
-   * `GroupedTopK` will inevitably spill and should hand off to `GroupTopKOperator` early instead
-   * of filling memory with per-row top-K insertions first.
+   * Whether actual memory usage and observed byte growth rate show that resident `GroupedTopK`
+   * will exceed `roomBytes` before input finishes, so handing off to the spill-capable sort early
+   * avoids filling memory first.
+   *
+   * Never hands over on a row-count guess alone: requires an unreached estimate
+   * (`estimatedRows > rowsIn`), meaningful charged memory already held, < 25% rows dropped, and
+   * projected charged bytes clearly above `roomBytes`. When there is no estimate, or `rowsIn` has
+   * reached/passed `estimatedRows`, stays resident unless an actual allocation is refused.
    */
   shouldFallbackToSpillSort(roomBytes: number, estimatedRows?: number): boolean {
-    const minSample = estimatedRows !== undefined ? 2_048 : 8_192;
-    if (this.rowsIn < minSample) return false;
+    if (roomBytes <= 0 || estimatedRows === undefined || estimatedRows <= this.rowsIn) return false;
+    if (this.rowsIn < 8_192) return false;
     const g = this.#parts.groups;
     const maxKept = g * this.k;
     if (maxKept <= TOP_K_GROUP_BUDGET) return false;
     const dropped = this.rowsIn - this.liveRows;
     if (dropped * 4 >= this.rowsIn) return false;
-    // Account for stored columns, pre-encoded sort keys, per-group heap/bucket arrays, and the
-    // sort reserve that shares `roomBytes`.
-    const rowBytes = Math.max(
-      64,
-      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + this.#keyRowBytes + 24,
-    );
-    if (estimatedRows !== undefined && estimatedRows > this.rowsIn) {
-      return Math.min(maxKept, estimatedRows) * rowBytes > roomBytes;
-    }
-    return maxKept * rowBytes > roomBytes * 2;
+    const held = this.#chargedBytes;
+    // Require real memory growth before trusting `estimatedRows`, so a small input with an
+    // overly high row estimate never hands over prematurely.
+    const minEvidence = Math.min(8 << 20, Math.floor(roomBytes * 0.2));
+    if (held < minEvidence) return false;
+    const netHeld = Math.max(0, held - TOP_K_SCRATCH_BYTES);
+    const bytesPerLive = netHeld / Math.max(1, this.liveRows);
+    // If keeping up to `groups * k` rows still fits inside `roomBytes`, stay resident.
+    if (TOP_K_SCRATCH_BYTES + maxKept * bytesPerLive <= roomBytes) return false;
+    const bytesPerIn = netHeld / this.rowsIn;
+    const remainingRows = estimatedRows - this.rowsIn;
+    const additionalRows = Math.min(Math.max(0, maxKept - this.liveRows), remainingRows);
+    const projectedTotal = held + additionalRows * bytesPerIn;
+    return projectedTotal > roomBytes * 1.15;
   }
 
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
