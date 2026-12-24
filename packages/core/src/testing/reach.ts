@@ -17847,3 +17847,10 @@ export const ICU_TIES_REACH = [
   "in memory",
   "spilled",
 ] as const;
+
+/** `checkIntegrity()` while DDL commits (`integrity-beside-ddl`). */
+export const INTEGRITY_BESIDE_DDL_REACH = [
+  "DROP TABLE during the check",
+  "with the indexes",
+  "without the indexes",
+] as const;

@@ -7956,6 +7956,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       if (!kept.allocate(CHECK_REPORT_BYTES)) throw new ReadDeniedError(CHECK_REPORT_BYTES);
       snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
+      // Only the snapshot is read from here on: a table dropped since is still whole in it.
       const dataError = await this.#verifyTableDataIntegrity(snapshot, dataGrant, issues, signal);
       dataGrant.close();
       if (dataError !== null) {
@@ -7965,7 +7966,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (!verifyIndexes || !storageOk) {
         for (const table of snapshot.catalog.tables) {
           checkedTables++;
-          if (!this.#tables.has(table.id))
+          if (!snapshot.state.tables.has(table.id))
             issues.push(
               `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
             );
@@ -8000,7 +8001,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const def of snapshot.catalog.tables) {
         signal.throwIfAborted();
         checkedTables++;
-        if (!this.#tables.has(def.id)) {
+        if (!snapshot.state.tables.has(def.id)) {
           issues.push(`Missing table state for catalog table "${def.name}" (id ${String(def.id)})`);
           for (const index of def.indexes) {
             checkedIndexes++;
@@ -8116,7 +8117,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       for (const def of snapshot.catalog.tables) {
         signal.throwIfAborted();
-        if (!this.#tables.has(def.id)) continue;
+        if (!snapshot.state.tables.has(def.id)) continue;
         const table = snapshot.internalTable(def.id);
         const groups = table.tableView.groups;
         for (let g = 0; g < groups.count; g++) {
