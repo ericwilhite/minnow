@@ -819,7 +819,13 @@ class IdbSession implements StoreSession {
     this.#pendingDataEnds.add(pending);
     const all = barrier === null ? writes : [...writes, barrier.write];
     const run = this.#committing.then(async () => {
-      if (barrier?.revives === true && this.#failure === this.#refused) this.#failure = null;
+      if (barrier?.revives === true && this.#refused !== null) {
+        // It must need no space (contract.ts "Refused space"), and writes queued before it do.
+        // Like the refused batch they are lost: nothing may count on them any more.
+        this.#lose(ranges);
+        all.splice(0, all.length, barrier.write);
+        if (this.#failure === this.#refused) this.#failure = null;
+      }
       if (this.#failure !== null) {
         this.#lose(ranges);
         throw this.#failure;
@@ -1313,7 +1319,6 @@ class IdbSession implements StoreSession {
       durability: this.#durability,
       spaces: [this.#log],
       extra: [],
-      roots: true,
       write: (tx, next) => {
         tx.store("meta").delete("header-0");
         tx.store("meta").delete("header-1");

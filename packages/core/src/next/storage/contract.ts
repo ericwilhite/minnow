@@ -388,8 +388,11 @@ export interface StoreSession {
    * have left bytes no root reaches, and log bytes appended since the last `flushLog` may or may
    * not be there. A session may refuse every later mutation with the same error, except that
    * `truncateLog(length)`, for a `length` no later than the last flushed end, still runs. It needs
-   * no space. Once it resolves nothing past `length` will ever be replayed, and the log and fresh
-   * data may be written again. No root may be published through that session afterwards.
+   * no space, so other writes still queued are dropped, not stored with it. (An IndexedDB record
+   * that a later batch had already extended is written again, shorter. If that is refused, the
+   * outcome is unknown, and the caller must say so.) Once it resolves
+   * nothing past `length` will ever be replayed, the log may be written or reset again, and fresh
+   * data written. No root may be published through that session afterwards.
    */
   truncateLog(length: number): Promise<void>;
   /** Empties the body and both header slots, durably. */

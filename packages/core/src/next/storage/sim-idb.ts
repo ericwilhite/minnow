@@ -19,7 +19,9 @@
  *   IndexedDB. After `disk.powerLoss()` the next user reloads it from the log (a new process).
  *
  * - **Refused commits.** A write the disk refuses (quota-disk.test-support.ts) aborts the whole
- *   transaction: nothing of it stays, in memory or in the log.
+ *   transaction: nothing of it stays, in memory or in the log. As in Chromium, whose check at commit
+ *   counts the bytes put (content/browser/indexed_db/instance/transaction.cc
+ *   `preliminary_size_estimate_`), a transaction that puts nothing is never refused.
  *
  * Not modelled: parallel readonly transactions, version changes, blocked opens.
  */
@@ -169,7 +171,7 @@ class SimDatabase {
   #chain = 0;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(disk: SimDisk) {
+  constructor(readonly disk: SimDisk) {
     this.#file = disk.open(WAL, false);
     this.#replay();
   }
@@ -235,7 +237,12 @@ class SimDatabase {
       record.set(body, HEADER);
       const checksum = xxHash32(record, 0, 0, HEADER + body.length);
       view.setUint32(HEADER + body.length, checksum, true);
-      this.#file.write(record, { at: this.#end });
+      this.disk.frees = !ops.some((op) => op.kind === "put");
+      try {
+        this.#file.write(record, { at: this.#end });
+      } finally {
+        this.disk.frees = false;
+      }
       this.#end += record.length;
       this.#sequence += 1;
       this.#chain = checksum;

@@ -3,6 +3,7 @@
  *
  * - **Charge.** A file is charged for the highest byte ever written to it (as Chromium charges
  *   OPFS), so writing over old bytes, truncating and flushing need no space.
+ * - **Freeing.** A write marked `frees` (an IndexedDB transaction of deletes) always fits.
  * - **Refusal.** A write that would exceed the quota fails. With `tear`, the bytes that still fit
  *   land first, as a refused write is allowed to leave them; otherwise nothing does.
  * - **Planned.** `refuseAt` makes the n-th growing write (from 0) meet a full disk: from then on
@@ -60,7 +61,11 @@ export class QuotaDisk extends SimDisk {
     if (operation?.kind === "write") {
       const charged = this.#charged.get(state) ?? 0;
       const end = operation.at + operation.bytes.length;
-      if (end > charged) {
+      if (end > charged && this.frees) {
+        this.quota += end - charged; // What is left for others stays the same.
+        this.used += end - charged;
+        this.#charged.set(state, end);
+      } else if (end > charged) {
         if (this.growths++ === this.#plan.refuseAt && this.#planned) this.fill();
         this.onGrow?.();
         const room = this.quota - this.used;

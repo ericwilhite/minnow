@@ -223,8 +223,9 @@ function settle<T>(check: () => T): PromiseSettledResult<T> {
 
 /**
  * A sync handle whose quota signals become `StoreQuotaError`: `QuotaExceededError` from a write
- * or a truncate, `InvalidStateError` from a write while the lease still holds (WebKit's
- * disk-full, bug 327929), and a write that reports anything but its whole length. After the
+ * a truncate or a flush (space for buffered writes can be refused as late as that),
+ * `InvalidStateError` from a write while the lease still holds (WebKit's disk-full, bug 327929),
+ * and a write that reports anything but its whole length. After the
  * lease is lost, `InvalidStateError` means a closed handle and passes through (the session's
  * guard reports `OwnershipLostError` first anyway).
  *
@@ -278,7 +279,13 @@ class QuotaMappedFile implements SyncFile {
   }
 
   flush(): void {
-    this.#handle.flush();
+    try {
+      this.#handle.flush();
+    } catch (error) {
+      if (errorName(error) === "QuotaExceededError")
+        throw new StoreQuotaError("OPFS refused to store what was written (QuotaExceededError)");
+      throw error;
+    }
   }
 
   close(): void {

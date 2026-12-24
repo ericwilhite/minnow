@@ -31,14 +31,18 @@ it.each([
   const lease = await backend.acquire();
   const session = await backend.open(lease);
   const block = (fill: number) => new Uint8Array(BLOCK).fill(fill);
-  const ref = (at: number, bytes: Uint8Array) => ({
+  const ref = (at: number, bytes: Uint8Array, offset = 0) => ({
     extent: { offset: at * BLOCK, length: BLOCK },
-    offset: 0,
-    length: BLOCK,
+    offset,
+    length: bytes.length,
     checksum: xxHash32(bytes),
   });
   await session.writeData(0, block(1));
-  await session.writeData(2 * BLOCK, block(3));
+  // Two blobs in one extent: each is found at its own place in it.
+  const second = new Uint8Array(BLOCK / 2).fill(4);
+  const shared = block(3);
+  shared.set(second, BLOCK / 2);
+  await session.writeData(2 * BLOCK, shared);
   await session.flushLog();
 
   disk.fill();
@@ -48,10 +52,14 @@ it.each([
   const pages = new PageCache(session);
   pages.attach({ charge: () => true, release: () => undefined });
   const budget = countingBudget(1 << 20);
-  const read = await pages.read([ref(0, block(1)), ref(2, block(3))], { budget, ...options });
-  expect(read.bytes.map((bytes) => [bytes.length, bytes[0], bytes[BLOCK - 1]])).toEqual([
+  const read = await pages.read(
+    [ref(0, block(1)), ref(2, block(3).subarray(0, BLOCK / 2)), ref(2, second, BLOCK / 2)],
+    { budget, ...options },
+  );
+  expect(read.bytes.map((bytes) => [bytes.length, bytes[0], bytes.at(-1)])).toEqual([
     [BLOCK, 1, 1],
-    [BLOCK, 3, 3],
+    [BLOCK / 2, 3, 3],
+    [BLOCK / 2, 4, 4],
   ]);
   read.release();
   // The refused bytes themselves: the refusal, never what the gap happens to hold.
