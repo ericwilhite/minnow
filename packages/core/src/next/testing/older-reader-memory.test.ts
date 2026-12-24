@@ -219,7 +219,7 @@ for (const { seed, crashes } of histories)
   });
 
 it.each(seedsFor("next-reader-registry", [1, 2, 3, 4, 5, 6, 7, 8]))(
-  "the registry runs a release once no reader it waits for is open: seed %i",
+  "the registry runs a release once no reader it waits for is open, in the order they came: seed %i",
   (seed) => {
     const random = mulberry32(seed),
       int = (n: number) => Math.floor(random() * n);
@@ -229,6 +229,10 @@ it.each(seedsFor("next-reader-registry", [1, 2, 3, 4, 5, 6, 7, 8]))(
     const open: number[] = [];
     const waiting: Array<{ readonly by: ReadonlySet<number>; readonly bytes: number }> = [];
     const ran = new Set<object>();
+    const due = (hold: { readonly by: ReadonlySet<number> }) => !open.some((id) => hold.by.has(id));
+    const closeOne = () => {
+      for (const id of open.splice(int(open.length + 1), 1)) registry.close(id);
+    };
     /** Where a thing was made: the reader to open next then. */
     const made = [0];
     for (let step = 0; step < 400; step++) {
@@ -237,21 +241,27 @@ it.each(seedsFor("next-reader-registry", [1, 2, 3, 4, 5, 6, 7, 8]))(
         const next = registry.next;
         expect(registry.open()).toBe(next);
         open.push(next);
-      } else if (kind === 1)
-        for (const id of open.splice(int(open.length + 1), 1)) registry.close(id);
+      } else if (kind === 1) closeOne();
       else if (kind === 2) made.push(registry.next);
       else {
         const since = made[int(made.length)] ?? 0;
         const hold = { by: new Set(open.filter((id) => id >= since)), bytes: 1 + int(1_000) };
         waiting.push(hold);
+        const closes = int(8) === 0;
         registry.holdUntilOlderClose(
-          () => ran.add(hold),
+          () => {
+            ran.add(hold);
+            const earlier = waiting.slice(0, waiting.indexOf(hold));
+            expect(earlier.filter((other) => due(other) && !ran.has(other))).toEqual([]);
+            // What it lets go of may end another read.
+            if (closes) closeOne();
+          },
           () => hold.bytes,
           random() < 0.5 ? "resident" : "live",
           since,
         );
       }
-      for (const hold of waiting) expect(ran.has(hold)).toBe(!open.some((id) => hold.by.has(id)));
+      for (const hold of waiting) expect(ran.has(hold)).toBe(due(hold));
       expect(registry.heldPins).toBe(waiting.length - ran.size);
       const some = open.filter(() => random() < 0.5);
       for (const ids of [some, open, [...some, ...some], [registry.next]])
