@@ -1543,7 +1543,7 @@ export function lowerFrom(
         if (kept.length === conditions.length) continue;
         const entry = entries.find((candidate) => candidate.source === source);
         if (entry?.kind !== "inner" || fullAt !== -1) return null;
-        taken.push(...conditions.filter((condition) => !kept.includes(condition)));
+        for (const condition of conditions) if (!kept.includes(condition)) taken.push(condition);
         joinConditions.set(source, kept);
       }
       return taken;
