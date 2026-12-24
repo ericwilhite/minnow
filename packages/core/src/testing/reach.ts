@@ -334,6 +334,8 @@ export const REFERENTIAL_BATCH_REACH = [
   "refused: a key still referenced",
   "refused: a default without its parent",
   "refused by a RESTRICT or a NO ACTION key of two parent indexes",
+  "refused by NOT NULL before a key still referenced",
+  "refused by a key still referenced before NOT NULL",
   "refused by NOT NULL",
   "refused by a CHECK",
   "refused by a unique key",

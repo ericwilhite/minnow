@@ -38,6 +38,7 @@ import {
   CheckViolationError,
   ConflictKind,
   ForeignKeyViolationError,
+  ConstraintError,
   NotNullViolationError,
   RestrictViolationError,
   ClosedSetViolationError,
@@ -965,6 +966,12 @@ interface ParentCheck {
     readonly row: number;
     readonly key: string | null;
   } | null;
+}
+
+/** A write's refusal of a row by a rule; anything else (memory, cancellation) is not one. */
+function refused(error: unknown): Error {
+  if (error instanceof ConstraintError) return error;
+  throw error;
 }
 
 /** A child foreign key of a parent key's index, with the index its children are found by. */
@@ -2294,7 +2301,13 @@ export class StatementImpl implements Statement {
           live ??= await this.#keyIsLive(check, this.current());
           if (live && fk.onDelete !== "restrict") continue;
           if (fk.onDelete === "restrict" || fk.onDelete === "noAction")
-            throw await this.#firstRefusal(checks, check, key);
+            throw await this.#firstRefusal(checks, check, key, null);
+          if (this.#leavesNull(key)) {
+            // A write that fails here is a refusal of this parent row, as RESTRICT is.
+            const error = await write(key, children).then(() => null, refused);
+            if (error !== null) throw await this.#firstRefusal(checks, check, key, error);
+            continue;
+          }
           if (!together) {
             await write(key, children);
             continue;
@@ -2312,14 +2325,26 @@ export class StatementImpl implements Statement {
   }
 
   /**
-   * What to report when `check` breaks `key`. The checks come index by index; PostgreSQL asks row
-   * by row, and of one row its foreign keys in the order they were made, so a key of another
-   * parent index may be the one it names.
+   * Whether the action of `key` writes a NULL where the column takes none (23502). (A statement
+   * with a SET DEFAULT key that fails here is run again row by row, by its triggers.)
+   */
+  #leavesNull({ child, fk }: ChildKey): boolean {
+    return (
+      fk.onDelete === "setNull" &&
+      child.columns.some(({ id, nullable }) => !nullable && fk.columnIds.includes(id))
+    );
+  }
+
+  /**
+   * What to report when `check` breaks `key` (`error`, when its action failed). The checks come
+   * index by index; PostgreSQL asks row by row, and of one row its foreign keys in the order they
+   * were made, so a key of another parent index may be the one it names.
    */
   async #firstRefusal(
     checks: readonly ParentCheck[],
     check: ParentCheck,
     key: ChildKey,
+    error: Error | null,
   ): Promise<Error> {
     const refusal = ({ fk }: ChildKey, { parentTableId, key: bytes }: ParentCheck): Error => {
       const names = foreignKeyViolationNames(this.catalog, parentTableId, fk.id);
@@ -2338,13 +2363,18 @@ export class StatementImpl implements Statement {
       if (row === undefined) rows.set(other.rowId, [other]);
       else row.push(other);
     }
-    if (indexes.size === 1) return refusal(key, check);
+    if (indexes.size === 1) return error ?? refusal(key, check);
     const order = this.tx.catalog.tables.flatMap((table) => table.foreignKeys);
     const keys = [...indexes]
       .flatMap((indexId) => this.#childKeys(indexId))
-      .filter(({ fk }) => fk.onDelete === "restrict" || fk.onDelete === "noAction")
+      .filter(
+        (candidate) =>
+          candidate.fk.onDelete === "restrict" ||
+          candidate.fk.onDelete === "noAction" ||
+          this.#leavesNull(candidate),
+      )
       .sort((a, b) => order.indexOf(a.fk) - order.indexOf(b.fk));
-    const view = this.current();
+    let view = this.current();
     for (const [, row] of [...rows].sort(([a], [b]) => a - b)) {
       const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
       if (pause !== undefined) await pause;
@@ -2357,11 +2387,20 @@ export class StatementImpl implements Statement {
         const { rows: children, release } = found;
         release();
         if (children.length === 0) continue;
-        if (fk.onDelete === "restrict" || !(await this.#keyIsLive(asked, view)))
+        if (fk.onDelete !== "restrict" && (await this.#keyIsLive(asked, view))) continue;
+        if (fk.onDelete === "restrict" || fk.onDelete === "noAction")
           return refusal(candidate, asked);
+        if (error !== null && asked === check && fk.id === key.fk.id) return error;
+        const values = need(this.#sameForEveryChild(child, fk, fk.onDelete, checks));
+        const failure = await new TableWriterImpl(this, child, { onRepeat: "first" })
+          .applyUpdate(children, fk.columnIds, values, true)
+          .then(() => null, refused);
+        if (failure !== null) return failure;
+        // A trigger of the child table gave the column a value.
+        view = this.current();
       }
     }
-    return refusal(key, check);
+    return error ?? refusal(key, check);
   }
 
   /**

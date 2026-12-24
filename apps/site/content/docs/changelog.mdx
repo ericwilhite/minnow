@@ -553,6 +553,8 @@ for the semver and stored-format compatibility policy.
   different collations, such as `a || b` where `a` is `COLLATE "C"` and `b` is `COLLATE "POSIX"`, now
   fail with `42P21`, as `ORDER BY` did. A column of a subquery that mixes them can be selected, and
   only sorting or comparing it fails, with `42P22`.
+- **Which rule a `DELETE` broke (`@minnowdb/core`).** When a `DELETE` breaks both a `SET NULL` key on a
+  `NOT NULL` column and a `NO ACTION` or `RESTRICT` key, the error is now the one PostgreSQL reports.
 - **SQL results (`@minnowdb/core`).**
   - `bool_and()`, `bool_or()`, and `every()` now ignore `NULL`s, and return `NULL` for a group with no
     other values, as PostgreSQL does.

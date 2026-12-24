@@ -103,6 +103,10 @@ const CHOSEN: Readonly<
       readonly logged?: boolean;
       /** The mode of a second table's key, of another parent index. */
       readonly second?: Mode;
+      /** The second key is of the later parent index, the first one of the earlier. */
+      readonly swapped?: boolean;
+      /** One parent of so many has children. */
+      readonly every?: number;
     }
   >
 > = {
@@ -123,6 +127,20 @@ const CHOSEN: Readonly<
   13: { mode: "SET DEFAULT", statement: "down", fallback: "leaves", logged: true },
   14: { mode: "NO ACTION", statement: "delete", second: "RESTRICT" },
   15: { mode: "RESTRICT", statement: "delete", second: "NO ACTION" },
+  // A NULL the column does not take, and a key that is still referenced: of the first parent row.
+  24: { mode: "SET NULL", rule: "not null", statement: "delete", second: "NO ACTION", every: 1 },
+  25: {
+    ...{ mode: "SET NULL", rule: "not null", statement: "delete", second: "NO ACTION", every: 4 },
+    swapped: true,
+  },
+  26: {
+    ...{ mode: "SET DEFAULT", rule: "not null", statement: "delete", second: "RESTRICT" },
+    ...{ fallback: "none", every: 1 },
+  },
+  27: {
+    ...{ mode: "SET DEFAULT", rule: "not null", statement: "delete", second: "RESTRICT" },
+    ...{ fallback: "none", every: 4, swapped: true },
+  },
 };
 
 for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03, 0xfa04]))
@@ -132,7 +150,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
     const chance = (p: number): boolean => random() < p;
     const one = <T>(values: readonly T[]): T => values[pick(values.length)] as T;
 
-    for (let history = 0; history < 24; history++) {
+    for (let history = 0; history < 28; history++) {
       reach.beginHistory();
       const label = `seed ${String(seed)} history ${String(history)}`;
       const chosen = CHOSEN[history];
@@ -150,7 +168,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
 
       const parents = chosen?.rows ?? (chosen?.childless === true ? 40 : one([12, 40]));
       const kind: KeyKind =
-        chosen?.rule === "check"
+        chosen?.rule === "check" || chosen?.swapped === true
           ? "int"
           : chosen?.second !== undefined
             ? "text"
@@ -179,7 +197,10 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const fired = chosen?.logged === true || chance(0.35);
       const second =
         chosen?.second !== undefined
-          ? { on: "int" as const, mode: chosen.second }
+          ? {
+              on: chosen.swapped === true ? ("text" as const) : ("int" as const),
+              mode: chosen.second,
+            }
           : free && chance(0.4)
             ? { on: one(["int", "text"] as const), mode: one(MODES) }
             : null;
@@ -191,6 +212,12 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         second.mode !== deleted &&
         refusing.includes(second.mode) &&
         refusing.includes(deleted) &&
+        KEYS[second.on].columns[0] !== key.columns[0];
+      const cleared =
+        second !== null &&
+        notNull &&
+        (deleted === "SET NULL" || (deleted === "SET DEFAULT" && fallback === "none")) &&
+        refusing.includes(second.mode) &&
         KEYS[second.on].columns[0] !== key.columns[0];
       const third = chain ? one(MODES) : null;
       const fk = key.columns.map((_, c) => `f${String(c)}`);
@@ -263,7 +290,9 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
           `INSERT INTO p SELECT n * 2, 'k' || (n * 2), n * 2, 'y', n FROM generate_series(0, ${String(parents)}) s(n)`,
         );
         // Few or many children for a parent; a child of none.
-        const every = chosen?.childless === true ? 3 : chosen?.logged === true ? 1 : one([1, 3]);
+        const every =
+          chosen?.every ??
+          (chosen?.childless === true ? 3 : chosen?.logged === true ? 1 : one([1, 3]));
         const times = chain ? 1 : chosen?.rows === undefined ? one([1, 2, 3]) : 2;
         const source = `FROM generate_series(1, ${String(times)}) t(m), generate_series(0, ${String(parents)}) s(n) WHERE n % ${String(every)} = 0 ORDER BY n, m`;
         await all(
@@ -347,6 +376,12 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         const states: State[] = [];
         if (mixed && deletes && "state" in native && ["23001", "23503"].includes(native.state))
           states.push("refused by a RESTRICT or a NO ACTION key of two parent indexes");
+        if (cleared && deletes && "state" in native)
+          states.push(
+            native.state === "23502"
+              ? "refused by NOT NULL before a key still referenced"
+              : "refused by a key still referenced before NOT NULL",
+          );
         if (work.fallbacks > 0 && done && chosen?.logged === true && first)
           states.push("children set to the default twice");
         if (together && done && native.count > 0) {
