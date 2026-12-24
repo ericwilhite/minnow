@@ -2549,7 +2549,7 @@ it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTE
           Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? String(v) : v]),
         ),
       );
-    const check = async (sql: string, params: unknown[] = []): Promise<void> => {
+    const check = async (sql: string, params: number[] = []): Promise<void> => {
       const pgRes = (
         params.length > 0
           ? await pg.query<Record<string, unknown>>(sql, params)
@@ -2697,18 +2697,31 @@ it("moves prefix-only volatile WHERE predicates with prefix column refs into the
           JSON.stringify(
             Object.entries(r)
               .sort(([a], [b]) => a.localeCompare(b))
-              .map(([k, v]) => [k, v === null ? null : String(v)]),
+              .map(([k, v]) => [
+                k,
+                v === null
+                  ? null
+                  : typeof v === "string" ||
+                      typeof v === "number" ||
+                      typeof v === "boolean" ||
+                      typeof v === "bigint"
+                    ? String(v)
+                    : JSON.stringify(v),
+              ]),
           ),
         )
         .sort();
 
-    const dbRows = (res: Awaited<ReturnType<typeof db.execute>>): Record<string, unknown>[] => {
-      const out: Record<string, unknown>[] = [];
+    const dbRows = (
+      res: Awaited<ReturnType<typeof db.execute>>,
+    ): Array<Record<string, unknown>> => {
+      const out: Array<Record<string, unknown>> = [];
       for (let i = 0; i < res.rowCount; i++) {
         const row: Record<string, unknown> = {};
         for (let c = 0; c < res.columns.length; c++) {
           const col = res.columns[c];
-          if (col !== undefined) row[col.name] = resultCell(res, i, c);
+          if (col !== undefined)
+            row[col.name] = resultCell(res as Parameters<typeof resultCell>[0], i, c);
         }
         out.push(row);
       }
@@ -3014,7 +3027,7 @@ it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling
         [
           "t",
           new Map([
-            ["k", { kind: "int32" }],
+            ["k", { kind: "int32", bits: 32 }],
             ["n", { kind: "decimal", precision: null, scale: null }],
           ]),
         ],
@@ -3036,7 +3049,7 @@ it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling
     };
     const unionWrap: CompiledQuery = {
       sql: "SELECT * FROM (union) u",
-      base: { table: "__u", alias: "__u", union: { operator: "UNION ALL", blocks: [member] } },
+      base: { table: "__u", alias: "__u", union: { blocks: [member], ops: [] } },
       joins: [],
       select: [{ expression: { kind: "wildcard" }, alias: "*" }],
       predicates: [],
@@ -3101,7 +3114,7 @@ it("deterministically kills B-1 sharedPlans count, S-1 ordinal/wildcard spelling
     const body = baseLowered.plan.root;
     const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output: body.output });
     const placed = placeCtes(scan(901), [], new Map([[-1, body]]), () => 7, [
-      { id: 1, plan: scan(902) },
+      { slot: 1, plan: scan(902), leastBytes: 0 },
     ]);
     expect(placed.ctePlans).toEqual([{ slot: 7, plan: body }]);
     expect(placed.root).toMatchObject({ op: "cteScan", slot: 7 });
