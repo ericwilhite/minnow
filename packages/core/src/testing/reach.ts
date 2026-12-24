@@ -12247,6 +12247,15 @@ export const FOLLOW_NESTED_AFTER_REACH = [
   "body expression reads immediate RI",
 ] as const;
 
+/** Every kind of work together at a 32 MB cap (next/testing/mixed-load-pressure.test.ts). */
+export const MIXED_LOAD_PRESSURE_REACH = [
+  "check finished beside the load",
+  "reindex finished beside the load",
+  "compact finished beside the load",
+  "group finished beside the load",
+  "cursor finished beside the load",
+] as const;
+
 /** Probes for faster plans under memory pressure (next/testing/optional-probe.test.ts). */
 export const OPTIONAL_PROBE_REACH = [
   "aggregate probe served",
