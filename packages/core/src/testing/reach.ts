@@ -17541,6 +17541,7 @@ export const SUBQUERY_FORMS_REACH = [
   ...[
     ...["where", "select list", "case", "having", "order by", "join on", "lateral"],
     ...["left join lateral", "aggregate argument", "update", "delete", "insert", "view"],
+    "two levels",
   ].map((place) => `place: ${place}`),
   "two in one condition",
   "correlated",

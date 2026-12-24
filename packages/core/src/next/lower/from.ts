@@ -404,6 +404,11 @@ export interface FromClause {
   columnsOf(
     position: number,
   ): Array<{ readonly index: number; readonly name: string; readonly typed: Typed }>;
+  /**
+   * Takes the ON conditions of inner joins that read a source outside this clause: they are
+   * conditions on its rows, as in WHERE. Null when one is under an outer join, and so is not.
+   */
+  takeOuterConditions(): Typed[] | null;
   /** Builds the tree under the WHERE conjuncts (typed in `scope`). */
   build(where: readonly Typed[]): Unit;
 }
@@ -1196,9 +1201,14 @@ export function lowerFrom(
       lowerBlock: lowerInner,
     });
     const state = builder.state;
-    const where = block.predicates.map((predicate) =>
-      asBool(lowerPredicate(predicate, inner.scope, state), state),
-    );
+    const conditions = inner.takeOuterConditions();
+    if (conditions === null) return null;
+    const where = [
+      ...conditions,
+      ...block.predicates.map((predicate) =>
+        asBool(lowerPredicate(predicate, inner.scope, state), state),
+      ),
+    ];
     const selected = block.select[0];
     if (selected === undefined) return null;
     const tested = settle(
@@ -1514,6 +1524,19 @@ export function lowerFrom(
             return expression;
           }),
         ),
+    takeOuterConditions: () => {
+      const own = new Set(sources);
+      const taken: Typed[] = [];
+      for (const [source, conditions] of joinConditions) {
+        const kept = conditions.filter(({ expr }) => subset(sourcesOf(expr), own));
+        if (kept.length === conditions.length) continue;
+        const entry = entries.find((candidate) => candidate.source === source);
+        if (entry?.kind !== "inner" || fullAt !== -1) return null;
+        taken.push(...conditions.filter((condition) => !kept.includes(condition)));
+        joinConditions.set(source, kept);
+      }
+      return taken;
+    },
     build: (where) => {
       const fullTextWhere = fullText.used ? where : [];
       if (fullText.used) where = [];
