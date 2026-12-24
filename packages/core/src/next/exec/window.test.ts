@@ -3022,32 +3022,32 @@ describe("window: a streamed partition across ring slides", () => {
       minimumBytes: 16 << 20,
       spillable: false,
     });
-    expect(grant).not.toBeNull();
+    if (grant === null) throw new Error("expected grant");
     const topK = new GroupedTopK(
       types,
       [],
       [{ column: 1, direction: "asc", nulls: "last", collation: null }],
       10,
       "dense_rank",
-      new KeptCharge(grant!),
+      new KeptCharge(grant),
       true,
     );
     try {
-      for (const batch of batchesOf(types, rows, 1024)) {
+      for (const batch of batchesOf(types, rows, { batchRows: 1024 })) {
         expect(topK.add(batch)).toBe(true);
       }
       // Binary search over <= k buckets: at most ceil(log2(5)) = 3 comparisons per row (vs O(N^2)).
       expect(topK.denseComparisons).toBeLessThanOrEqual(n * 4);
       const plan = topK.planEmit();
-      expect(plan).not.toBeNull();
-      expect(plan!.totalOut).toBe(n);
+      if (plan === null) throw new Error("expected plan");
+      expect(plan.totalOut).toBe(n);
       // Verify dense_rank values 1..5 in sorted order (4,000 rows per distinct key).
       for (let i = 0; i < n; i++) {
-        expect(plan!.ranks[i]).toBe(Math.floor(i / 4000) + 1);
+        expect(plan.ranks[i]).toBe(Math.floor(i / 4000) + 1);
       }
     } finally {
       topK.close();
-      grant!.close();
+      grant.close();
     }
 
     // Eviction + compaction + multi-partition parity against the window oracle (k = 3 over 8 values),
@@ -3066,17 +3066,26 @@ describe("window: a streamed partition across ring slides", () => {
       partitionBy: [P],
       orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
       functions: [{ fn: "dense_rank", arg: null, frame: null, type: BIG }],
-      topK: { fn: "dense_rank", k: 3, exact: false },
+      topK: 3,
     };
     const grouped = await runWindow({ ...spec, sortPath: "grouped" }, evictRows);
     const sorted = await runWindow({ ...spec, sortPath: "sort" }, evictRows);
     const tight = await runWindow({ ...spec, sortPath: "grouped" }, evictRows, {
-      capBytes: 1 << 20,
+      slack: 256 * 1024,
     });
-    expect(grouped.rows.length).toBe(sorted.rows.length);
+    // `topK: 3` cuts grouped rows to `dense_rank <= 3`; `sort` emits all rows (SQL filters <= 3).
     const keyOfRow = (r: Row) => `${String(r[0])}:${String(r[1])}:${String(r[6])}:${String(r[7])}`;
-    expect(grouped.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
-    expect(tight.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
+    const expectedTop3 = sorted.rows
+      .filter((r) => Number(r[7]) <= 3)
+      .map(keyOfRow)
+      .sort();
+    expect(grouped.rows.map(keyOfRow).sort()).toEqual(expectedTop3);
+    expect(
+      tight.rows
+        .filter((r) => Number(r[7]) <= 3)
+        .map(keyOfRow)
+        .sort(),
+    ).toEqual(expectedTop3);
   });
 
   it("hands off early from GroupedTopK to spill sort when groups * k exceeds roomBytes (C6)", async () => {
@@ -3087,7 +3096,7 @@ describe("window: a streamed partition across ring slides", () => {
       minimumBytes: 16 << 20,
       spillable: false,
     });
-    expect(grant).not.toBeNull();
+    if (grant === null) throw new Error("expected grant");
     const topK = new GroupedTopK(
       types,
       [0],
@@ -3097,14 +3106,14 @@ describe("window: a streamed partition across ring slides", () => {
       ],
       1000,
       "row_number",
-      new KeptCharge(grant!),
+      new KeptCharge(grant),
       true,
     );
     try {
       // 2,048 rows across 1,500 groups with k=1000 and estimatedRows=1,000,000 at 56 MiB room:
       // maxKept (1.5M) and estimatedRows (1M) cannot fit in 56 MiB, so fall back immediately.
       const sample: Row[] = Array.from({ length: 2048 }, (_, i) => [i % 1500, (i * 37) % 10000, i]);
-      for (const batch of batchesOf(types, sample, 1024)) {
+      for (const batch of batchesOf(types, sample, { batchRows: 1024 })) {
         expect(topK.add(batch)).toBe(true);
       }
       expect(topK.shouldFallbackToSpillSort(56 << 20, 1_000_000)).toBe(true);
@@ -3112,7 +3121,7 @@ describe("window: a streamed partition across ring slides", () => {
       expect(topK.shouldFallbackToSpillSort(256 << 20, 1_000_000)).toBe(false);
     } finally {
       topK.close();
-      grant!.close();
+      grant.close();
     }
 
     // End-to-end WindowOperator falls back to GroupTopKOperator after the first sample batch

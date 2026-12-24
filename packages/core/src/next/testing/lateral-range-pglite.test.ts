@@ -1375,7 +1375,9 @@ it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
         "INSERT INTO rf_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
       );
       await both("INSERT INTO rf_p2 VALUES (1,100,'x'),(2,200,'y'),(3,300,'z'),(4,400,'w')");
-      await both("INSERT INTO rf_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4),(5,NULL,35,5)");
+      await both(
+        "INSERT INTO rf_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4),(5,NULL,35,5)",
+      );
 
       const inPostgresArray = (sql: string) =>
         outcome(async () => {

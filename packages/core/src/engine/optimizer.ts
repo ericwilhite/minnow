@@ -1048,7 +1048,13 @@ function runJoinScopeAndCorrelation(
                 kind: "column",
                 reference: `${resolvedOuter.byColumn.get(col)?.[0] ?? ""}.${col}`,
               };
-              checkShadowedOuterAliases(col, replacement, currentScope, enclosingScopes, resolvedNode);
+              checkShadowedOuterAliases(
+                col,
+                replacement,
+                currentScope,
+                enclosingScopes,
+                resolvedNode,
+              );
               replaceColumnInPlace(node, resolvedOuter);
             }
             return;
@@ -1191,13 +1197,7 @@ function runJoinScopeAndCorrelation(
               if (replacement.kind === "column" && colName.includes(".") && ownerAlias !== "") {
                 rememberIdentifierSource(replacement, [ownerAlias, colName], [true, true]);
               }
-              checkShadowedOuterAliases(
-                colName,
-                replacement,
-                currentScope,
-                outerScopes,
-                outerNode,
-              );
+              checkShadowedOuterAliases(colName, replacement, currentScope, outerScopes, outerNode);
               changedReferences.push(colName);
               copyJsonCall(expression, replacement);
               return replacement;
@@ -2402,7 +2402,9 @@ function replaceOuterReferences(
       if (order.expression.kind === "column") {
         const idSrc = identifierSource(order.expression);
         const isUnqualified =
-          idSrc !== undefined ? idSrc.parts.length === 1 : !order.expression.reference.includes(".");
+          idSrc !== undefined
+            ? idSrc.parts.length === 1
+            : !order.expression.reference.includes(".");
         if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
       }
       order.expression = rewrite(order.expression);

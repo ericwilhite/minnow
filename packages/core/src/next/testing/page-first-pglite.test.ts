@@ -1450,9 +1450,7 @@ describe("the work of a page", () => {
           if (planBig.kind !== "query") throw new Error("Expected query");
           const lkBig = rels(planBig.plan.root).find(
             (r) =>
-              r.op === "keyLookup" &&
-              r.nullArrayReadsAll === true &&
-              r.fallbackRange !== undefined,
+              r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
           );
           expect(lkBig).toBeDefined();
           const outBig =

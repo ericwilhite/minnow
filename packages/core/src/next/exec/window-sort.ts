@@ -2857,13 +2857,15 @@ export class GroupedTopK {
       this.#keyIsDecimal.some(Boolean);
     const mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null =
       canFail && !this.#useDenseBuckets ? [] : null;
-    const seenMutated: Set<number> | null = canFail && !this.#useDenseBuckets ? new Set<number>() : null;
+    const seenMutated: Set<number> | null =
+      canFail && !this.#useDenseBuckets ? new Set<number>() : null;
     type DenseUndoEntry =
       | { readonly kind: "push"; readonly bucket: number[] }
       | { readonly kind: "insert"; readonly g: number; readonly idx: number }
       | { readonly kind: "pop"; readonly g: number; readonly evicted: number[] };
     const denseUndo: DenseUndoEntry[] | null = canFail && this.#useDenseBuckets ? [] : null;
-    const denseTouched: Set<number> | null = canFail && this.#useDenseBuckets ? new Set<number>() : null;
+    const denseTouched: Set<number> | null =
+      canFail && this.#useDenseBuckets ? new Set<number>() : null;
     const savedEvicted = this.#evicted;
 
     // Fast single-key i32 dense flat Stage 2 (e.g. win_rank: ORDER BY i06 DESC).
@@ -3289,8 +3291,8 @@ export class GroupedTopK {
           const bucket = buckets[bIdx];
           if (bucket === undefined) continue;
           const rank = bIdx + 1;
-          for (let j = 0; j < bucket.length; j++) {
-            ids[pos] = bucket[j] ?? 0;
+          for (const id of bucket) {
+            ids[pos] = id;
             ranks[pos] = rank;
             pos++;
           }

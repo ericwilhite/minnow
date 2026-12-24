@@ -679,7 +679,10 @@ describe("sort: ownership across statements and errors", () => {
     ]);
     for (const ranking of ["row_number", "rank"] as const) {
       const minimum = sortMinimumBytes(types);
-      const cap = Math.max(minimum + 192 * 1024 + (1 << 20), Math.ceil(((minimum + 192 * 1024) * 8) / 7));
+      const cap = Math.max(
+        minimum + 192 * 1024 + (1 << 20),
+        Math.ceil(((minimum + 192 * 1024) * 8) / 7),
+      );
       const governor = new Governor(cap);
       const spill = new MemorySpillService();
       const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
@@ -712,10 +715,13 @@ describe("sort: ownership across statements and errors", () => {
         let rn = 0,
           rk = 1;
         for (let i = 0; i < list.length; i++) {
-          if (i > 0 && list[i]![1] !== list[i - 1]![1]) rk = rn + 1;
+          const curRow = list[i];
+          const prevRow = i > 0 ? list[i - 1] : undefined;
+          if (curRow === undefined) continue;
+          if (prevRow !== undefined && curRow[1] !== prevRow[1]) rk = rn + 1;
           rn++;
           const v = ranking === "rank" ? rk : rn;
-          if (v <= 250) expected.push(`${String(list[i]![0])}:${String(list[i]![1])}:${String(v)}`);
+          if (v <= 250) expected.push(`${String(curRow[0])}:${String(curRow[1])}:${String(v)}`);
         }
       }
       const actual = sink.rows.map((r) => `${String(r[0])}:${String(r[1])}:${String(r[3])}`);
@@ -728,12 +734,12 @@ describe("sort: ownership across statements and errors", () => {
     // 4th-best is 4. Reclaiming spills run 1 and captures the threshold at `ids[keep - 1]` (1000).
     // Batch 2 delivers key 500 (strictly between 4 and 1000): mutating `keep - 1` to `keep - 2`
     // tightens the threshold to 4, falsely rejects 500, and outputs 1000 instead of 500.
-    const runCase = async <T extends number | string>(
+    const runCase = async (
       types: readonly PhysicalType[],
       keys: readonly SortColumn[],
       batch1: readonly Row[],
       batch2: readonly Row[],
-      expectedKeys: readonly T[],
+      expectedKeys: ReadonlyArray<number | string>,
     ) => {
       const minimum = sortMinimumBytes(types);
       const governor = new Governor(minimum + (8 << 20));
@@ -768,7 +774,7 @@ describe("sort: ownership across statements and errors", () => {
     };
 
     const pad = "w".repeat(180);
-    await runCase<number>(
+    await runCase(
       [INT, TEXT],
       [{ column: 0, direction: "asc", nulls: "last", collation: null }],
       [
@@ -778,13 +784,16 @@ describe("sort: ownership across statements and errors", () => {
         [4, pad],
         ...Array.from({ length: 50 }, (_, i): Row => [1000 + i, `${pad}${String(i)}`]),
       ],
-      [[500, `${pad}target`], [2000, `${pad}tail`]],
+      [
+        [500, `${pad}target`],
+        [2000, `${pad}tail`],
+      ],
       [1, 2, 3, 4, 500],
     );
 
     const longPrefix = "k".repeat(24);
     const fmt = (n: number) => `${longPrefix}${String(n).padStart(6, "0")}`;
-    await runCase<string>(
+    await runCase(
       [TEXT, TEXT],
       [{ column: 0, direction: "asc", nulls: "last", collation: null }],
       [
@@ -794,7 +803,10 @@ describe("sort: ownership across statements and errors", () => {
         [fmt(4), pad],
         ...Array.from({ length: 50 }, (_, i): Row => [fmt(1000 + i), `${pad}${String(i)}`]),
       ],
-      [[fmt(500), `${pad}target`], [fmt(2000), `${pad}tail`]],
+      [
+        [fmt(500), `${pad}target`],
+        [fmt(2000), `${pad}tail`],
+      ],
       [fmt(1), fmt(2), fmt(3), fmt(4), fmt(500)],
     );
   });

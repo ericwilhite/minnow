@@ -816,8 +816,11 @@ function resolveBlockRefsForSharing(
     name: string,
     visible: readonly TableSource[],
   ): Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> => {
-    const matches: Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> =
-      [];
+    const matches: Array<{
+      readonly owner: string;
+      readonly ordinal: number;
+      readonly name: string;
+    }> = [];
     for (const source of visible) {
       const cols = colsListByAlias.get(source.alias);
       for (const ordinal of findColumnOrdinals(cols, name)) {
@@ -902,7 +905,10 @@ function resolveBlockRefsForSharing(
       visible: readonly TableSource[],
       enclosingNested: NestedScope | null,
     ): boolean => {
-      if (source.derived !== undefined && !checkNestedBlock(source.derived, visible, enclosingNested))
+      if (
+        source.derived !== undefined &&
+        !checkNestedBlock(source.derived, visible, enclosingNested)
+      )
         return false;
       if (source.union !== undefined) {
         for (const member of source.union.blocks) {
@@ -1399,8 +1405,11 @@ export function shareLateralPrefix(
   // Assign one CTE column `__lp_<pos>` per unique `(owner, ordinal)` read from the prefix,
   // and rewrite each resolved column node directly by position without re-looking up names.
   const slotByPosKey = new Map<string, number>();
-  const exported: Array<{ readonly owner: string; readonly ordinal: number; readonly name: string }> =
-    [];
+  const exported: Array<{
+    readonly owner: string;
+    readonly ordinal: number;
+    readonly name: string;
+  }> = [];
   for (const ref of allKeptRefs) {
     if (!prefixAliases.has(ref.owner)) {
       if (ref.needsQualify) {

@@ -909,10 +909,8 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
   }
   const trace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
   try {
-    return withLateralRewriteContext(
-      { sharePrefix: true, forceLateralProbes: false },
-      trace,
-      () => lowerStatement(text, context),
+    return withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
+      lowerStatement(text, context),
     );
   } catch (error) {
     if (!isRewriteFallbackError(error) || (!trace.sharedPrefix && !trace.equalityDecorrelated)) {
@@ -939,17 +937,13 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
       }
     }
     if (tryProbeFallback) {
-      try {
-        const result = withLateralRewriteContext(
-          { sharePrefix: false, forceLateralProbes: true },
-          null,
-          () => lowerStatement(text, context),
-        );
-        lateralRewriteFallbacks.equalityDecorrelation += 1;
-        return result;
-      } catch (plainError) {
-        throw plainError;
-      }
+      const result = withLateralRewriteContext(
+        { sharePrefix: false, forceLateralProbes: true },
+        null,
+        () => lowerStatement(text, context),
+      );
+      lateralRewriteFallbacks.equalityDecorrelation += 1;
+      return result;
     }
     throw lastError;
   }
