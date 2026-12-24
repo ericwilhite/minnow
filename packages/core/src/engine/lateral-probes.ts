@@ -71,11 +71,9 @@ import {
   markScopedAliases,
   markSyntheticProbeBlock,
   mutationBaseExcludedJoinCount,
-  recordDiscardedExists,
   recordedJoinScopesOf,
   recordJoinScopes,
   registerSharedCte,
-  replaceDiscardedExists,
   scopedAliasesOf,
 } from "./query.js";
 
@@ -797,8 +795,6 @@ interface ShareRefPlan {
   readonly colsListByAlias: ReadonlyMap<string, readonly string[]>;
   readonly predicateRefs: ReadonlyMap<Predicate, readonly ResolvedColumnRef[]>;
   readonly predicateTouchesNonPrefix: ReadonlySet<Predicate>;
-  readonly discardedRefs: ReadonlyMap<CompiledQuery, readonly ResolvedColumnRef[]>;
-  readonly discardedTouchesNonPrefix: ReadonlySet<CompiledQuery>;
   readonly keptRefs: readonly ResolvedColumnRef[];
 }
 
@@ -1005,7 +1001,8 @@ function resolveBlockRefsForSharing(
         }
       }
       for (const group of nested.groupBy) {
-        if (!checkExpr(group, "group", visible, blockNestedScope, nestedSelectAliases)) return false;
+        if (!checkExpr(group, "group", visible, blockNestedScope, nestedSelectAliases))
+          return false;
       }
       for (const order of nested.orderBy) {
         if (!checkExpr(order.expression, "order", visible, blockNestedScope, nestedSelectAliases))
@@ -1251,21 +1248,14 @@ function resolveBlockRefsForSharing(
     predicateRefs.set(pred, list);
   }
 
-  const discardedRefs = new Map<CompiledQuery, ResolvedColumnRef[]>();
-  const discardedTouchesNonPrefix = new Set<CompiledQuery>();
   for (const discarded of discardedExistsOf(block)) {
-    const list: ResolvedColumnRef[] = [];
-    const col = makeCollector(list, () => discardedTouchesNonPrefix.add(discarded));
-    if (!col.checkNestedBlock(discarded, allSources, null)) return null;
-    discardedRefs.set(discarded, list);
+    if (!main.checkNestedBlock(discarded, allSources, null)) return null;
   }
 
   return {
     colsListByAlias,
     predicateRefs,
     predicateTouchesNonPrefix,
-    discardedRefs,
-    discardedTouchesNonPrefix,
     keptRefs,
   };
 }
@@ -1312,8 +1302,7 @@ export function shareLateralPrefix(
   if (hasPrefixWildcard(block, prefixAliases)) return index;
   // Unexpanded USING/NATURAL joins still need catalog expansion; expanded ones already hold
   // resolved ON conditions and merged column expressions.
-  if (remainingJoins.some((join) => join.natural === true))
-    return index;
+  if (remainingJoins.some((join) => join.natural === true)) return index;
 
   const shell: CompiledQuery = {
     sql: "(lateral prefix)",
@@ -1404,40 +1393,11 @@ export function shareLateralPrefix(
     }
   }
 
-  // Partition discarded EXISTS blocks before replacing the prefix: blocks touching only
-  // `prefixAliases` move onto `cteBody`; blocks touching remaining joins stay on `block` and
-  // have their prefix references exported and rewritten by `(owner, ordinal)`.
-  const movedDiscarded: CompiledQuery[] = [];
-  const keptDiscarded: CompiledQuery[] = [];
-  for (const discarded of discardedExistsOf(block)) {
-    const dRefs = refPlan.discardedRefs.get(discarded) ?? [];
-    const hasPrefixRef = dRefs.some((ref) => prefixAliases.has(ref.owner));
-    const hasNonPrefixRef = refPlan.discardedTouchesNonPrefix.has(discarded);
-    if (hasPrefixRef && !hasNonPrefixRef) {
-      movedDiscarded.push(discarded);
-      for (const ref of dRefs) {
-        if (ref.needsQualify) {
-          ref.expr.reference = `${ref.owner}.${ref.name}`;
-          rememberIdentifierSource(ref.expr, [ref.owner, ref.name], [true, true]);
-        }
-        if (hasDuplicateDisplayName(ref.owner, ref.name)) {
-          rememberRowField(ref.expr, ref.owner, ref.ordinal);
-        }
-      }
-    } else {
-      keptDiscarded.push(discarded);
-    }
-  }
-  replaceDiscardedExists(block, keptDiscarded);
-
   // Collect every reference in the kept part of `block` (select, kept predicates, having,
-  // groupBy, orderBy, remainingJoins + their nested blocks, and kept discarded EXISTS).
+  // groupBy, orderBy, remainingJoins + their nested blocks, and discarded EXISTS blocks).
   const allKeptRefs: ResolvedColumnRef[] = [...refPlan.keptRefs];
   for (const pred of keptPredicates) {
     for (const ref of refPlan.predicateRefs.get(pred) ?? []) allKeptRefs.push(ref);
-  }
-  for (const discarded of keptDiscarded) {
-    for (const ref of refPlan.discardedRefs.get(discarded) ?? []) allKeptRefs.push(ref);
   }
 
   // Assign one CTE column `__lp_<pos>` per unique `(owner, ordinal)` read from the prefix,
@@ -1492,7 +1452,6 @@ export function shareLateralPrefix(
     },
     "lateral-prefix",
   );
-  for (const discarded of movedDiscarded) recordDiscardedExists(cteBody, discarded);
   // Push moved WHERE predicates into derived sources and prune unused derived expressions
   // (including fallible ones such as `100/at AS r` that the outer query never reads).
   optimizeDerivedAfterBinding(cteBody, false);

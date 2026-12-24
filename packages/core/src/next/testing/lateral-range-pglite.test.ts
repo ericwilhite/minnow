@@ -1819,9 +1819,9 @@ it.each(seedsFor("next-lateral-page-first", [0x8b11, 0x8b12]))(
             expect(actual.length).toBe(Math.min(limit, allPg.size));
             for (const row of actual) expect(allPg.has(row)).toBe(true);
           } else {
-            const expected = (
-              await pg.query<{ id: unknown; n: unknown }>(sql, params)
-            ).rows.map((r) => JSON.stringify([r.id, r.n]));
+            const expected = (await pg.query<{ id: unknown; n: unknown }>(sql, params)).rows.map(
+              (r) => JSON.stringify([r.id, r.n]),
+            );
             expect(actual, sql).toEqual(expected);
           }
         }),
@@ -1930,7 +1930,9 @@ it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
 
           reach.reach(chain === "eq" ? "equality chain" : "range chain");
           reach.reach(secondAgg === "count" ? "count second lateral" : "max second lateral");
-          reach.reach(pred === "gt0" ? "always-true nextval predicate" : "selective nextval predicate");
+          reach.reach(
+            pred === "gt0" ? "always-true nextval predicate" : "selective nextval predicate",
+          );
           if (insertSelect) reach.reach("insert select");
 
           await pg.exec("DELETE FROM b2_dst; DROP SEQUENCE b2_s1; CREATE SEQUENCE b2_s1;");
@@ -1946,12 +1948,16 @@ it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
               Number(r.n),
             );
             const mRes = await db.execute("SELECT n FROM b2_dst");
-            const mRows = Array.from({ length: mRes.rowCount }, (_, i) => Number(resultCell(mRes, i, 0)));
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) =>
+              Number(resultCell(mRes, i, 0)),
+            );
             expect(mRows, insSql).toEqual(pgRows);
           } else {
             const pgRows = (await pg.query<{ n: unknown }>(selectSql)).rows.map((r) => Number(r.n));
             const mRes = await db.execute(selectSql);
-            const mRows = Array.from({ length: mRes.rowCount }, (_, i) => Number(resultCell(mRes, i, 0)));
+            const mRows = Array.from({ length: mRes.rowCount }, (_, i) =>
+              Number(resultCell(mRes, i, 0)),
+            );
             expect(mRows, selectSql).toEqual(pgRows);
           }
 
@@ -1998,7 +2004,11 @@ it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
           .map((row) =>
             JSON.stringify(
               Object.values(row).map((v) =>
-                v instanceof Array ? v.map((x) => (x === null ? null : String(x))) : v === null ? null : String(v),
+                v instanceof Array
+                  ? v.map((x) => (x === null ? null : String(x)))
+                  : v === null
+                    ? null
+                    : String(v),
               ),
             ),
           )
@@ -2010,7 +2020,12 @@ it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
         { key: "sum", expr: "sum(e.v)", orderSafe: true, numeric: true },
         { key: "max", expr: "max(e.v)", orderSafe: true, numeric: true },
         { key: "coalesce sum", expr: "coalesce(sum(e.v), 42)", orderSafe: true, numeric: true },
-        { key: "array_agg", expr: "array_agg(e.v ORDER BY e.id)", orderSafe: false, numeric: false },
+        {
+          key: "array_agg",
+          expr: "array_agg(e.v ORDER BY e.id)",
+          orderSafe: false,
+          numeric: false,
+        },
       ] as const;
 
       const shapeArb = fc.record({
@@ -2152,7 +2167,9 @@ it("keeps shared or compact plans with zero fallbacks across common LATERAL shap
       "WHERE s4_dst.id = p.id";
     expect(totalOps(updateSql).ctes, "UPDATE ... FROM must share prefix").toBeGreaterThanOrEqual(1);
     await both(updateSql);
-    const pgUpd = norm((await pg.query<Record<string, unknown>>("SELECT id, x FROM s4_dst ORDER BY id")).rows);
+    const pgUpd = norm(
+      (await pg.query<Record<string, unknown>>("SELECT id, x FROM s4_dst ORDER BY id")).rows,
+    );
     const mUpdRes = await core.execute("SELECT id, x FROM s4_dst ORDER BY id");
     if (!("batches" in mUpdRes)) throw new Error("no rows");
     expect(norm(oracleRows(mUpdRes)), "UPDATE ... FROM result").toEqual(pgUpd);
@@ -2187,7 +2204,9 @@ it("keeps shared or compact plans with zero fallbacks across common LATERAL shap
     const ops4 = totalOps(eqChain(4));
     const ops6 = totalOps(eqChain(6));
     const ops10 = totalOps(eqChain(10));
-    expect(ops4.ops, "chain-4 equality count(*) ops must not exceed base (22)").toBeLessThanOrEqual(24);
+    expect(ops4.ops, "chain-4 equality count(*) ops must not exceed base (22)").toBeLessThanOrEqual(
+      24,
+    );
     expect(ops6.ops, "chain-6 equality count(*) ops must grow linearly").toBeLessThanOrEqual(36);
     expect(ops10.ops, "chain-10 equality count(*) ops must grow linearly").toBeLessThanOrEqual(56);
 
@@ -2208,7 +2227,9 @@ it("keeps shared or compact plans with zero fallbacks across common LATERAL shap
       await smallDb.execute(
         "INSERT INTO s4_p VALUES (1,10,1,1.00),(2,20,2,2.00),(3,30,3,3.00),(4,40,4,1.00),(5,50,1,5.00),(6,60,NULL,NULL),(7,NULL,5,2.00)",
       );
-      await smallDb.execute("CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)");
+      await smallDb.execute(
+        "CREATE TABLE s4_e(id INT PRIMARY KEY, k INT, v INT, f DOUBLE PRECISION)",
+      );
       await smallDb.execute(
         "INSERT INTO s4_e VALUES (1,1,5,1.0),(2,1,15,2.0),(3,2,25,1.0),(4,0,99,5.0),(5,NULL,35,3.0),(6,3,NULL,1.0),(7,2,25,2.0)",
       );
@@ -2256,7 +2277,9 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     }
     const typoMs = performance.now() - t0;
     expect((typoErr as { sqlState?: string } | undefined)?.sqlState).toBe("42703");
-    expect(typoMs, `10-step typo must fail fast (took ${typoMs.toFixed(1)} ms)`).toBeLessThan(1_000);
+    expect(typoMs, `10-step typo must fail fast (took ${typoMs.toFixed(1)} ms)`).toBeLessThan(
+      1_000,
+    );
     expect(lateralRewriteFallbackCounts()).toEqual({
       prefixSharing: 0,
       equalityDecorrelation: 0,
@@ -2274,9 +2297,10 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     }
     const capMs = performance.now() - t1;
     expect((capErr as { sqlState?: string } | undefined)?.sqlState).toBe("54001");
-    expect(capMs, `unshared 10-step must hit 54001 fast (took ${capMs.toFixed(1)} ms)`).toBeLessThan(
-      1_000,
-    );
+    expect(
+      capMs,
+      `unshared 10-step must hit 54001 fast (took ${capMs.toFixed(1)} ms)`,
+    ).toBeLessThan(1_000);
 
     // Minor: 6-step UNION chain runs cleanly with prefix sharing (matches PGlite) and never throws
     // an untyped RangeError / Maximum call stack size exceeded even when unshared at length 8.
@@ -2313,3 +2337,171 @@ it("fails fast without retrying on statement-intrinsic typos and bounds unshared
     await pg.exec("DROP TABLE IF EXISTS s3_p, s3_e");
   }
 }, 60_000);
+
+it("kills volatile-prefix, work-table, mutation-base, volatile-predicate, unchecked-key, and discarded-EXISTS mutants with zero fallbacks (S-5)", async () => {
+  core = await new StorageCore().open();
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await pg.exec(
+      "DROP TABLE IF EXISTS s5_p, s5_e, s5_dst, s5_p_zero, s5_u, s5_mix_e; " +
+        "DROP SEQUENCE IF EXISTS s5_seq_1, s5_seq_2;",
+    );
+    const ddl = [
+      "CREATE TABLE s5_p(id INT PRIMARY KEY, a INT, k INT)",
+      "INSERT INTO s5_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4)",
+      "CREATE TABLE s5_e(id INT PRIMARY KEY, k INT, v INT)",
+      "INSERT INTO s5_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,3,35)",
+      "CREATE TABLE s5_dst(id INT PRIMARY KEY, at INT, x INT)",
+      "INSERT INTO s5_dst VALUES (1,20,0),(2,30,0),(3,40,0),(4,10,0)",
+      "CREATE TABLE s5_p_zero(id INT PRIMARY KEY, a INT)",
+      "INSERT INTO s5_p_zero VALUES (1,0),(2,20),(3,30)",
+      "CREATE TABLE s5_u(id INT PRIMARY KEY)",
+      "INSERT INTO s5_u VALUES (1)",
+      "CREATE TABLE s5_mix_e(id INT PRIMARY KEY, f DOUBLE PRECISION)",
+      "INSERT INTO s5_mix_e VALUES (1, 1.0), (2, 1.0), (3, 2.0)",
+    ];
+    for (const stmt of ddl) {
+      await both(stmt);
+      await db.execute(stmt);
+    }
+    await pg.exec("CREATE SEQUENCE s5_seq_1; CREATE SEQUENCE s5_seq_2;");
+    await db.execute("CREATE SEQUENCE s5_seq_1");
+    await db.execute("CREATE SEQUENCE s5_seq_2");
+
+    const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+      rows.map((r) => JSON.stringify(Object.values(r).map((v) => (v === null ? null : String(v)))));
+    const dbNorm = (res: { rowCount: number; columns: readonly unknown[] }): string[] => {
+      const out: string[] = [];
+      for (let r = 0; r < res.rowCount; r++) {
+        const vals: Array<string | null> = [];
+        for (let c = 0; c < res.columns.length; c++) {
+          const v = resultCell(res as Parameters<typeof resultCell>[0], r, c);
+          vals.push(v === null ? null : String(v));
+        }
+        out.push(JSON.stringify(vals));
+      }
+      return out;
+    };
+
+    resetLateralRewriteFallbackCounts();
+
+    // 1. Volatile-prefix guard: an inline volatile prefix join ON must NOT be wrapped into a
+    // SharedCte (which would hide it from outerProbeBlockWithMeta and execute nextval repeatedly);
+    // it must be refused cleanly with 0A000 and zero fallbacks, while a materialized CTE runs once.
+    const volPrefixSql =
+      "SELECT o.id, l2.v FROM s5_p o " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 ON nextval('s5_seq_1') > 0 " +
+      "LEFT JOIN LATERAL (SELECT min(e.v) AS v FROM s5_e e WHERE e.v > l1.x) l2 ON true ORDER BY o.id";
+    await expect(db.execute(volPrefixSql)).rejects.toMatchObject({ sqlState: "0A000" });
+
+    const volCteSql =
+      "WITH v AS (SELECT id, a, nextval('s5_seq_1') AS seq FROM s5_p ORDER BY id) " +
+      "SELECT o.id, o.seq, l2.v FROM v o " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 ON true " +
+      "LEFT JOIN LATERAL (SELECT min(e.v) AS v FROM s5_e e WHERE e.v > l1.x) l2 ON true ORDER BY o.id";
+    const pgVolP = norm((await pg.query<Record<string, unknown>>(volCteSql)).rows);
+    const pgVolPCount =
+      Number((await pg.query<{ c: unknown }>("SELECT nextval('s5_seq_1') AS c")).rows[0]?.c) - 1;
+    const mVolP = dbNorm(await db.execute(volCteSql));
+    const mVolPCount =
+      Number(resultCell(await db.execute("SELECT nextval('s5_seq_1') AS c"), 0, 0)) - 1;
+    expect(mVolP).toEqual(pgVolP);
+    expect(mVolPCount, "materialized volatile CTE nextval count").toBe(pgVolPCount);
+
+    // 2. Work-table guard: WITH RECURSIVE reading work table r across 2 LATERALs must not share r into a SharedCte.
+    const recSql =
+      "WITH RECURSIVE r AS (" +
+      "SELECT id, a AS at, 0 AS d FROM s5_p " +
+      "UNION ALL " +
+      "SELECT x2.id, x2.at, r.d + 1 FROM r " +
+      "CROSS JOIN LATERAL (SELECT e.id, e.v AS at FROM s5_e e WHERE e.v < r.at ORDER BY e.v DESC, e.id LIMIT 1) x1 " +
+      "CROSS JOIN LATERAL (SELECT e.id, e.v AS at FROM s5_e e WHERE e.v < x1.at ORDER BY e.v DESC, e.id LIMIT 1) x2 " +
+      "WHERE r.d < 2" +
+      ") SELECT id, at, d FROM r ORDER BY d, id";
+    const pgRec = norm((await pg.query<Record<string, unknown>>(recSql)).rows);
+    const mRecRes = await core.execute(recSql);
+    if (!("batches" in mRecRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mRecRes))).toEqual(pgRec);
+
+    // 3. Mutation-base guard: UPDATE ... FROM and DELETE ... USING with chained LATERALs must
+    // keep block.base as the mutation target (sharing only joins[0..index-1]) with zero fallbacks.
+    const mutSql =
+      "UPDATE s5_dst SET x = coalesce(l2.y, -1) FROM s5_p p, " +
+      "LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < p.a) l1, " +
+      "LATERAL (SELECT min(e.v) AS y FROM s5_e e WHERE e.v > l1.x) l2 WHERE s5_dst.id = p.id";
+    await both(mutSql);
+    const pgMut = norm(
+      (await pg.query<Record<string, unknown>>("SELECT id, x FROM s5_dst ORDER BY id")).rows,
+    );
+    const mMutRes = await core.execute("SELECT id, x FROM s5_dst ORDER BY id");
+    if (!("batches" in mMutRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mMutRes))).toEqual(pgMut);
+
+    // 4. Volatile WHERE predicate guard: l2 is a non-filtering LEFT JOIN LATERAL that multiplies
+    // rows (> 4), so WHERE nextval() must NOT move into the (p, l1) prefix CTE.
+    const volPredSql =
+      "SELECT p.id, l2.y FROM s5_p p " +
+      "LEFT JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < p.a) l1 ON true " +
+      "LEFT JOIN LATERAL (SELECT e.v AS y FROM s5_e e WHERE e.v < l1.x ORDER BY e.v LIMIT 10) l2 ON true " +
+      "WHERE nextval('s5_seq_2') > 0 ORDER BY p.id, l2.y";
+    const pgVolW = norm((await pg.query<Record<string, unknown>>(volPredSql)).rows);
+    const pgVolWCount =
+      Number((await pg.query<{ c: unknown }>("SELECT nextval('s5_seq_2') AS c")).rows[0]?.c) - 1;
+    const mVolW = dbNorm(await db.execute(volPredSql));
+    const mVolWCount =
+      Number(resultCell(await db.execute("SELECT nextval('s5_seq_2') AS c"), 0, 0)) - 1;
+    expect(mVolW).toEqual(pgVolW);
+    expect(pgVolWCount).toBeGreaterThan(4);
+    expect(mVolWCount, "volatile WHERE nextval count must reflect post-l2 row count").toBe(
+      pgVolWCount,
+    );
+
+    // 5. Discarded EXISTS beside chained LATERALs rewrites prefix refs cleanly with 0 fallbacks.
+    const discSql =
+      "SELECT o.id, EXISTS (SELECT 1 FROM s5_e q WHERE q.k = o.k) AS z, l2.y " +
+      "FROM s5_p o " +
+      "CROSS JOIN LATERAL (SELECT max(e.v) AS x FROM s5_e e WHERE e.v < o.a) l1 " +
+      "CROSS JOIN LATERAL (SELECT min(e.v) AS y FROM s5_e e WHERE e.v > l1.x) l2 ORDER BY o.id";
+    const pgDisc = norm((await pg.query<Record<string, unknown>>(discSql)).rows);
+    const mDiscRes = await core.execute(discSql);
+    if (!("batches" in mDiscRes)) throw new Error("expected rows");
+    expect(norm(oracleRows(mDiscRes))).toEqual(pgDisc);
+
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+
+    // 6. uncheckedLateralKeys propagation across intermediate joins: when orderInner joins a small
+    // unrelated table u with equality-decorrelated l before joining the larger outer p,
+    // l.uncheckedLateralKeys must survive joinUnits(u, l) and still refuse the mixed-type key.
+    await core.execute("CREATE TABLE s5_big_p(id INT PRIMARY KEY)");
+    await core.execute("INSERT INTO s5_big_p SELECT i FROM generate_series(1, 200) AS s(i)");
+    const uncheckedSql =
+      "SELECT p.id, u.id AS uid, l.n FROM (SELECT id, $1 AS d FROM s5_big_p) p, s5_u u, " +
+      "LATERAL (SELECT count(*) AS n FROM s5_mix_e e WHERE e.f = p.d) l " +
+      "WHERE u.id = 1";
+    const uncheckedCtx = {
+      ...core.context(),
+      parameterTypes: [{ kind: "decimal" as const, precision: null, scale: null }],
+    };
+    let uncheckedErr: unknown;
+    try {
+      withLateralRewriteMode({ sharePrefix: true, forceLateralProbes: false }, () =>
+        core.lowerer.lower(uncheckedSql, uncheckedCtx),
+      );
+    } catch (e) {
+      uncheckedErr = e;
+    }
+    expect(
+      (uncheckedErr as { sqlState?: string } | undefined)?.sqlState,
+      "mixed-type lateral key must still be refused after intermediate join with s5_u",
+    ).toBe("0A000");
+  } finally {
+    await db.close();
+    await pg.exec(
+      "DROP TABLE IF EXISTS s5_p, s5_e, s5_dst, s5_p_zero, s5_u, s5_mix_e; " +
+        "DROP SEQUENCE IF EXISTS s5_seq_1, s5_seq_2;",
+    );
+  }
+}, 90_000);
