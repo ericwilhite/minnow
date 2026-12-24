@@ -52,6 +52,18 @@ export const INDEX_CHECK_REACH = [
   "damage of both kinds, sorted in pieces",
 ] as const;
 
+/** next/testing/index-change-flush.test.ts: index changes that commit while a flush is writing. */
+export const INDEX_CHANGE_FLUSH_REACH = [
+  "stored index replaced in one commit behind a flush of older rows",
+  "two tables' indexes replaced in one commit behind a flush",
+  "index replaced several times behind one flush",
+  "index dropped behind a flush",
+  "index created behind a flush",
+  "rows written after the change, behind the same flush",
+  "a flush abandoned for the change",
+  "reopened",
+] as const;
+
 /** next/testing/bulk-write-pglite.test.ts: the bulk paths, what each met, and what it must not. */
 export const BULK_WRITE_REACH = [
   "table cleared at once",

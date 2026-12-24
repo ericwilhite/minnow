@@ -8789,8 +8789,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return true;
   }
 
-  /** Finds the flushable frozen prefix of `state`, or null when none can flush independently. */
-  #frozenFlushPrefix(state: TableState): {
+  /**
+   * The shortest frozen prefix of `state` that ends at a commit boundary at or past `from`; the
+   * longest one when none reaches it, and null when no frozen prefix ends at a boundary.
+   */
+  #frozenFlushPrefix(
+    state: TableState,
+    from = 0,
+  ): {
     readonly set: readonly Memtable[];
     readonly through: number;
     readonly complete: boolean;
@@ -8801,6 +8807,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const memtables = state.view.memtables;
     const set: Memtable[] = [];
     let through = 0;
+    let longest: { set: readonly Memtable[]; through: number; complete: boolean } | null = null;
     for (let k = 0; k < memtables.length; k++) {
       const memtable = need(memtables[k]);
       if (!awaitsFlush(memtable)) break;
@@ -8813,10 +8820,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       set.push(memtable);
       const next = memtables[k + 1];
       if (next === undefined || minSeq(next) > through) {
-        return { set, through, complete: next === undefined };
+        longest = { set: set.slice(), through, complete: next === undefined };
+        if (through >= from) return longest;
       }
     }
-    return null;
+    return longest;
   }
 
   /**
@@ -8839,9 +8847,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /**
-   * Builds a co-flush batch when two or more tables share a circular `#pendingIndexes` dependency
-   * (for example, `createIndex` on multiple tables in one `migrate()` commit) so none can publish
-   * a root alone.
+   * The flush that can publish `seed`, which cannot publish as it is. Either tables share a
+   * circular `#pendingIndexes` dependency (`createIndex` on several tables in one `migrate()`
+   * commit), so none publishes a root alone and they flush together; or the prefix ends before a
+   * commit that dropped a stored index and created another (a REINDEX that committed while the
+   * flush of that prefix was still writing): the root it would make names an index the table no
+   * longer has, so the prefix grows past that commit. Null when neither publishes it now.
    */
   #coFlushBatch(
     seed: FlushBatchEntry,
@@ -8853,12 +8864,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ]);
     for (;;) {
       const globalLsn = this.#rootLsn(changed);
-      if (entries.every((entry) => this.#flushable(entry.state, entry.through, globalLsn)))
-        return entries.length > 1 ? { entries } : null;
+      const held = entries.findIndex(
+        (entry) => !this.#flushable(entry.state, entry.through, globalLsn),
+      );
+      if (held < 0) return { entries };
       const blocking = this.#blockingBuild(changed, globalLsn);
-      if (blocking === null) return null;
+      if (blocking === null) {
+        const entry = need(entries[held]);
+        const longer = this.#frozenFlushPrefix(entry.state, entry.through + 1);
+        if (longer === null || longer.through <= entry.through) return null;
+        if (requireDurable && longer.through > this.durableLsn) {
+          const wait = this.#appender.durable(longer.through);
+          return wait === null ? null : { wait };
+        }
+        entries[held] = { state: entry.state, set: longer.set, through: longer.through };
+        changed.set(entry.state.tableId, { flushedThroughLsn: longer.through });
+        continue;
+      }
       const { state: blocker, lsn } = blocking;
-      const prefix = this.#frozenFlushPrefix(blocker);
+      const prefix = this.#frozenFlushPrefix(blocker, lsn);
       let targetThrough: number;
       if (prefix === null) {
         if (
