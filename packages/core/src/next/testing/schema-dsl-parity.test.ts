@@ -639,6 +639,8 @@ describe("1.0 Schema DSL full parity", () => {
       ["json"],
       ["jsonb"],
     ];
+    /** SQL refuses arrays of these (0A000); a schema may still name them. */
+    const NOT_IN_SQL = new Set(["char", "json", "jsonb"]);
     it("adopts an array that SQL made under any name of its element type, and no other type", async () => {
       const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
       try {
@@ -647,7 +649,8 @@ describe("1.0 Schema DSL full parity", () => {
             table(name, { id: column.integer().unique(), v: column.array(element).nullable() }),
           ]);
         for (const [at, family] of FAMILIES.entries()) {
-          for (const [nth, sql] of family.flatMap((name) => [name, name.toUpperCase()]).entries()) {
+          const inSql = family.filter((name) => !NOT_IN_SQL.has(name));
+          for (const [nth, sql] of inSql.flatMap((name) => [name, name.toUpperCase()]).entries()) {
             const name = `t${String(at)}_${String(nth)}`;
             await db.execute(`CREATE TABLE ${name}(id INTEGER PRIMARY KEY, v ${sql}[])`);
             for (const element of family.flatMap((other) => [other, other.toUpperCase()]))
