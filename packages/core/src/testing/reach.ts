@@ -115,6 +115,15 @@ export const ADMINISTRATION_WINDOW_REACH = [
   "a change not run again",
 ] as const;
 
+/** next/testing/administration-window.test.ts: what was on its way at a reconnect. */
+export const RECONNECT_ORDER_REACH = [
+  "an inspection behind a change",
+  "a change behind an inspection",
+  "nothing reached the old owner",
+  "an export begun again",
+  "an export lost with its connection",
+] as const;
+
 /** next/testing/older-reader-memory.test.ts: what readers of several ages read and kept. */
 export const OLDER_READER_REACH = [
   "a reader older than a memtable that was flushed",
@@ -126,6 +135,8 @@ export const OLDER_READER_REACH = [
   "TRUNCATE behind a reader",
   "a rolled back write behind a reader",
   "indexes merged behind a reader",
+  "a crash after a large commit",
+  "a reader of a replayed memtable that was flushed",
 ] as const;
 
 /** next/testing/integrity-memory-refusal.test.ts: how a check refused memory ended, and on what. */

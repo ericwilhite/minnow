@@ -13,7 +13,9 @@
  *
  * Generated: inserts, updates, deletes, rollbacks, TRUNCATE, flushes and index merges over
  * memtables of eight rows, with snapshots opened and closed in any order among them. Each is
- * compared with a copy of the rows made when it opened, by a scan and by the secondary index.
+ * compared with a copy of the rows made when it opened, by a scan and by the secondary index. Half
+ * the histories crash too, some just after a commit of many memtables, and read what the log's
+ * replay made before anything is flushed.
  *
  * Limits: one table; what a snapshot keeps beside memtables (its root, merged runs' readers, marks
  * of deleted rows) is held-release-ledger.test.ts' subject, not this one's.
@@ -53,16 +55,19 @@ function memtablesOf(snapshot: SnapshotImpl): Set<Memtable> {
   return out;
 }
 
-for (const seed of seedsFor(
-  "next-older-reader-memory",
-  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-))
-  it(`seed ${String(seed)}`, async () => {
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const histories = [
+  ...seedsFor("next-older-reader-memory", SEEDS).map((seed) => ({ seed, crashes: false })),
+  ...seedsFor("next-older-reader-memory-crash", SEEDS).map((seed) => ({ seed, crashes: true })),
+];
+
+for (const { seed, crashes } of histories)
+  it(`seed ${String(seed)}${crashes ? ", with crashes" : ""}`, async () => {
     reach.beginHistory();
     const random = mulberry32(seed),
       int = (n: number) => Math.floor(random() * n);
     const core = await new StorageCore(8, { merges: { mode: "manual", fanIn: 2 } }).open();
-    const path = core.harness.path;
+    let path = core.harness.path;
     const readers: Reader[] = [];
     try {
       await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)");
@@ -71,6 +76,8 @@ for (const seed of seedsFor(
       const rows = new Map<number, number>();
       /** Every memtable the table has had. */
       const seen = new Set<Memtable>();
+      /** Those that the replay of the log made. */
+      const replayed = new Set<Memtable>();
       let next = 1;
       const note = () => {
         const now = path.pin();
@@ -100,12 +107,41 @@ for (const seed of seedsFor(
           expect(memtable.deltasDropped, "freed exactly when no open snapshot holds it").toBe(
             holders.length === 0,
           );
+          if (holders.length > 0 && replayed.has(memtable))
+            reach.reach("a reader of a replayed memtable that was flushed");
           if (holders.length > 0) reach.reach("a reader of a memtable that was flushed");
           else if (readers.length > 0)
             reach.reach("a reader older than a memtable that was flushed");
         }
       };
+      const pin = () => {
+        const snapshot = path.pin();
+        const memtables = memtablesOf(snapshot);
+        readers.push({ snapshot, rows: new Map(rows), memtables, queries: plans() });
+        return memtables;
+      };
+      const crash = async () => {
+        for (const reader of readers.splice(0)) reader.snapshot.release();
+        if (int(3) > 0) {
+          const from = next;
+          next += 40 + int(400);
+          await core.execute(
+            `INSERT INTO t SELECT n, n % 5 FROM generate_series(${String(from)}, ${String(next - 1)}) x(n)`,
+          );
+          for (let id = from; id < next; id++) rows.set(id, id % 5);
+          reach.reach("a crash after a large commit");
+        }
+        seen.clear();
+        path = await core.harness.crash();
+        for (let count = 1 + int(3); count > 0; count--) {
+          for (const memtable of pin()) replayed.add(memtable);
+          if (int(2) === 0) continue;
+          await core.execute(`INSERT INTO t VALUES (${String(next)}, 3)`);
+          rows.set(next++, 3);
+        }
+      };
       for (let step = 0; step < 70; step++) {
+        if (crashes && int(12) === 0) await crash();
         const kind = int(20);
         if (kind < 7) {
           const values = Array.from({ length: 1 + int(6) }, () => [next++, int(5)] as const);
@@ -147,14 +183,7 @@ for (const seed of seedsFor(
         } else if (kind < 16) await path.recycleLog();
         else if (kind < 18) {
           if (readers.length >= 4) continue;
-          const snapshot = path.pin();
-          const memtables = memtablesOf(snapshot);
-          readers.push({
-            snapshot,
-            rows: new Map(rows),
-            memtables,
-            queries: plans(),
-          });
+          pin();
           if (readers.length > 1) reach.reach("two readers of different ages");
         } else if (readers.length > 0) {
           // In the order they opened.
@@ -185,7 +214,8 @@ for (const seed of seedsFor(
       for (const reader of readers) reader.snapshot.release();
       await core.close();
     }
-    expect(core.harness.governor.usedBytes).toBe(0);
+    // A crashed engine keeps what it held.
+    if (!crashes) expect(core.harness.governor.usedBytes).toBe(0);
   });
 
 it.each(seedsFor("next-reader-registry", [1, 2, 3, 4, 5, 6, 7, 8]))(
