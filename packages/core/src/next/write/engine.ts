@@ -1057,6 +1057,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     /** Pins a write step's freezes funded from its hold (`#stepPin`). */
     stepPins: 0,
     publishedReplays: 0,
+    /** Index builds replayed under a root whose catalog had them (`#replayCoveredBuild`). */
+    coveredBuilds: 0,
     /** Recovery identity work; physical mappings exclude decoded per-effect vectors. */
     replayMappingBuilds: 0,
     replayMappingHits: 0,
@@ -1363,6 +1365,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return await WritePathImpl.#open(input, claim);
     } catch (error) {
       claim.release();
+      // Nothing above an open can fund its metadata and try again: the cap is too small (53200).
+      if (error instanceof ParseBudgetError)
+        throw new MemoryAdmissionError(
+          "Opening the database",
+          error.bytes,
+          input.governor.capBytes - input.governor.usedBytes,
+          "has no memory for its metadata",
+        );
       throw error;
     }
   }
@@ -1958,6 +1968,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.replayMappingBytes = mappings.bytes;
     }
     Replayer.checkCoverage(checkpoint, summary.lastLsn);
+    for (const indexId of this.#coveredKeysOwed)
+      if (this.#catalog.index(indexId) !== undefined)
+        throw new LogCorruptionError("Oversized index key lacks a logged invalidation or build");
+    this.#coveredKeysOwed.clear();
     // Staging no frame claimed: its transaction never committed. The first root leaves it out
     // and retires its rows and runs together.
     for (const unclaimed of replayer.unclaimedStaging()) {
@@ -2022,6 +2036,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * invalidating it, and a dropped index looks the same whether or not it was invalidated.
    */
   #replayInvalidationsOwed = new Set<number>();
+  /**
+   * The same debt for a commit the root's catalog covers, whose rows replay under that later
+   * catalog: the index may be one a later effect builds (`#replayCoveredBuild`), when no row had
+   * the key any more. That build discharges it and owes what it meets itself; what is still owed
+   * for an index that exists once the log ends is corruption.
+   */
+  readonly #coveredKeysOwed = new Set<number>();
   async #replay(replayer: Replayer, lsn: number, body: CommitFrameBody): Promise<void> {
     this.#replayInvalidationsOwed.clear();
     const effects: Effect[] = body.effects.map((effect) => replayEffect(effect));
@@ -2131,8 +2152,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     let published: Set<number> | null = null;
     for (let k = 0; k < body.effects.length; k++) {
-      if (decisions[k] !== true) continue;
       const effect = need(body.effects[k]);
+      if (decisions[k] !== true) {
+        if (effect.kind === "catalog") await this.#replayCoveredBuild(effect, lsn);
+        continue;
+      }
       switch (effect.kind) {
         case "createTable":
         case "alterTable":
@@ -2281,6 +2305,33 @@ export class WritePathImpl implements WritePath, EngineHooks {
       await this.#replayStep(0, () => {
         this.#dropIndexBuild(change.indexId, lsn);
       });
+  }
+
+  /**
+   * A createIndex the root's catalog already has, on a table whose checkpoint is below it: a table
+   * made (or truncated) by the commit that indexes it starts at that commit's LSN less one, and
+   * holds no root back. All its rows replay, but under a catalog that has the index before its
+   * build. A row deleted before the build put an entry then, and its logged DELETE names no
+   * tombstone for an index that did not exist: the index would return the row (or a unique one
+   * refuse its key). So the index is built here, where the commit built it, from the rows there
+   * are now, and what replay put in it until now goes.
+   */
+  async #replayCoveredBuild(effect: BodyEffect, lsn: number): Promise<void> {
+    const change = decodeCatalogEffect(effect);
+    if (change?.op !== "createIndex") return;
+    const { id, tableId } = change.index;
+    const state = this.#tables.get(tableId);
+    if (
+      state === undefined ||
+      state.flushedThroughLsn >= lsn ||
+      this.#catalog.table(tableId)?.indexes.some((index) => index.id === id) !== true ||
+      (state.view.runs.get(id)?.length ?? 0) > 0
+    )
+      return;
+    for (const memtable of state.view.memtables) memtable.removeDelta(id);
+    this.#coveredKeysOwed.delete(id);
+    await this.#backfill(tableId, id, lsn);
+    this.maintenance.coveredBuilds += 1;
   }
 
   /**
@@ -3473,9 +3524,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const index of indexes) {
         if (index.invalid === true) continue;
         if (indexLimitViolation(index, def, vectors, null, from, to - from) !== null) {
-          if (index.unique)
+          if (seq <= this.#root.globalLsn) this.#coveredKeysOwed.add(index.id);
+          else if (index.unique)
             throw new LogCorruptionError("Logged unique key exceeds its catalog limit");
-          this.#replayInvalidationsOwed.add(index.id);
+          else this.#replayInvalidationsOwed.add(index.id);
           continue;
         }
         const delta = memtable.deltas.get(index.id);
@@ -4051,7 +4103,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /**
    * CREATE INDEX builds whose entries are still only in a memtable delta (ruling 1): a root's
    * global checkpoint stays below their LSN until their table's checkpoint covers them, so a
-   * reopen replays the build. DROP cancels the current index, not an older catalog's obligation:
+   * reopen replays the build. A build on a table its own commit made or truncated is not here:
+   * its frame replays the table whole (`#replayCoveredBuild`). DROP cancels the current index,
+   * not an older catalog's obligation:
    * retain the marker until publication either carries its build or checkpoints its DROP.
    */
   readonly #pendingIndexes = new Map<
@@ -7588,6 +7642,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               ?.indexes.some((index) => index.id === change.index.id)
           ) {
             const state = this.#tables.get(change.index.tableId);
+            // Made in this commit: its frame replays whole, this build too (`#replayCoveredBuild`).
             const newlyCreatedEmpty =
               state?.createdLsn === lsn && state.root === null && state.view.groups.count === 0;
             if (!newlyCreatedEmpty) this.#rememberIndex(change.index.tableId, change.index.id, lsn);

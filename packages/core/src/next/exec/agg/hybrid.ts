@@ -4,7 +4,7 @@
  */
 import { ownedController, ownedOrNone } from "../../signals.js";
 import type { MaybePromise } from "../../access/key-index.js";
-import type { Grant } from "../../memory/governor.js";
+import { MemoryAdmissionError, type Grant } from "../../memory/governor.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { Rel } from "../../ir/ir.js";
 import type { SpillService } from "../../spill/contract.js";
@@ -84,6 +84,8 @@ class WriteBuffers implements ByteCharge {
 }
 const PASS_SLOTS = 64;
 const PASS_METADATA_BYTES = PASS_SLOTS * 512;
+/** What the lookup and the partitions of a frozen pass take before their first row. */
+const FREEZE_BYTES = 32 << 10;
 
 interface Pass {
   readonly run: HashTape;
@@ -312,7 +314,14 @@ export class HybridAggregateOperator implements Operator {
         }
       });
     } catch (error) {
-      if (continuation.started || !(error instanceof HashHeadroomError)) throw error;
+      if (!(error instanceof HashHeadroomError)) throw error;
+      if (continuation.started)
+        throw new MemoryAdmissionError(
+          "Hash aggregate",
+          error.requested,
+          error.admitted,
+          "exceeded admitted workspace headroom",
+        );
       // Restoration has applied no continuation when an underestimated layout fails.
       // The immutable prefix can be re-read after retiring this incomplete workspace.
       if (this.#evicted) throw error;
@@ -376,15 +385,13 @@ export class HybridAggregateOperator implements Operator {
         const groups = this.#hash.groupCount;
         const state = this.#statePeak(batch, groups);
         if (this.#workspace.tryPrepareSync(state, this.#controller.signal)) {
-          this.#hash.pushPrepared(batch, ids, groups);
+          this.#pushPrepared(batch, ids, groups);
           this.#resident = groups;
           this.profile.residentRows += count;
           return "ready";
         }
-        const work = runSliced(
-          this.#finishState(batch, ids, groups, previous, state),
-          this.#slice,
-          () => this.#check(),
+        const work = runSliced(this.#finishState(batch, ids, groups, previous), this.#slice, () =>
+          this.#check(),
         );
         if (work instanceof Promise) {
           this.#pending = work;
@@ -400,6 +407,21 @@ export class HybridAggregateOperator implements Operator {
     }
     return "ready";
   }
+  #pushPrepared(batch: Batch, ids: Int32Array, groups: number): void {
+    try {
+      this.#hash.pushPrepared(batch, ids, groups);
+    } catch (error) {
+      if (error instanceof HashHeadroomError) {
+        throw new MemoryAdmissionError(
+          "Hash aggregate",
+          error.requested,
+          error.admitted,
+          "exceeded admitted workspace headroom",
+        );
+      }
+      throw error;
+    }
+  }
   *#recoverAssign(batch: Batch, previous: number, error: HashHeadroomError): SlicedJob<void> {
     if (previous === 0) {
       this.#resetEmpty();
@@ -408,16 +430,14 @@ export class HybridAggregateOperator implements Operator {
       yield* readValue(this.#evict(batch, error.requested));
     }
   }
-  *#finishState(
-    batch: Batch,
-    ids: Int32Array,
-    groups: number,
-    previous: number,
-    state: number,
-  ): SlicedJob<void> {
-    if (!(yield* readValue(this.#workspace.prepare(state, this.#controller.signal)))) {
+  *#finishState(batch: Batch, ids: Int32Array, groups: number, previous: number): SlicedJob<void> {
+    if (!(yield* readValue(this.#prepareState(batch, groups)))) {
       if (this.rel.groupBy.length === 0) {
-        yield* readValue(this.#evict(batch, state));
+        if ((batch.selection?.count ?? batch.length) > 1) {
+          yield* this.#split(batch);
+          return;
+        }
+        yield* readValue(this.#evict(batch, this.#statePeak(batch, groups, true)));
         return;
       }
       if (previous === 0) {
@@ -429,7 +449,7 @@ export class HybridAggregateOperator implements Operator {
       yield* readValue(this.#routeFrozen(batch));
       return;
     }
-    this.#hash.pushPrepared(batch, ids, groups);
+    this.#pushPrepared(batch, ids, groups);
     this.#resident = groups;
     this.profile.residentRows += batch.selection?.count ?? batch.length;
   }
@@ -453,6 +473,11 @@ export class HybridAggregateOperator implements Operator {
     if (!(yield* readValue(this.#prepareKeys(batch, keys)))) {
       if (previous === 0) {
         yield* this.#split(batch);
+        return;
+      }
+      // Without GROUP BY there is one group: no other groups' rows to set aside.
+      if (this.rel.groupBy.length === 0) {
+        yield* readValue(this.#evict(batch, keys));
         return;
       }
       yield* readValue(this.#freeze(previous));
@@ -481,10 +506,13 @@ export class HybridAggregateOperator implements Operator {
       return;
     }
     const groups = this.#hash.groupCount;
-    const state = this.#statePeak(batch, groups);
-    if (!(yield* readValue(this.#workspace.prepare(state, this.#controller.signal)))) {
+    if (!(yield* readValue(this.#prepareState(batch, groups)))) {
       if (this.rel.groupBy.length === 0) {
-        yield* readValue(this.#evict(batch, state));
+        if ((batch.selection?.count ?? batch.length) > 1) {
+          yield* this.#split(batch);
+          return;
+        }
+        yield* readValue(this.#evict(batch, this.#statePeak(batch, groups, true)));
         return;
       }
       if (previous === 0) {
@@ -496,17 +524,35 @@ export class HybridAggregateOperator implements Operator {
       yield* readValue(this.#routeFrozen(batch));
       return;
     }
-    this.#hash.pushPrepared(batch, ids, groups);
+    this.#pushPrepared(batch, ids, groups);
     this.#resident = groups;
     this.profile.residentRows += batch.selection?.count ?? batch.length;
   }
   /** The whole allocation once `batch`'s transitions ran, and a tight pass's room for its output. */
-  #statePeak(batch: Batch, groups: number): number {
+  #statePeak(batch: Batch, groups: number, tight = this.#tight): number {
     return (
       this.#workspace.used +
-      this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096) +
-      (this.#tight ? 2 * OUTPUT_TARGET_BYTES : 0)
+      this.#hash.stateGrowthBytes(batch, groups, this.shared.fixed ? 0 : 4096, tight) +
+      (tight ? 2 * OUTPUT_TARGET_BYTES : 0)
     );
+  }
+  /**
+   * Funds `batch`'s accumulator transitions. When doubling is refused, retries with exact-size
+   * compacting growth (`tight = true`) before freezing or evicting.
+   */
+  async #prepareState(batch: Batch, groups: number): Promise<boolean> {
+    if (!this.#tight) {
+      if (
+        await this.#workspace.prepare(
+          this.#statePeak(batch, groups, false),
+          this.#controller.signal,
+        )
+      )
+        return true;
+      if (this.shared.fixed) return false;
+      this.#tight = true;
+    }
+    return this.#workspace.prepare(this.#statePeak(batch, groups, true), this.#controller.signal);
   }
   /**
    * Funds `batch`'s keys. A geometric step asks up to eight times the bytes it adds, so a grant
@@ -514,7 +560,8 @@ export class HybridAggregateOperator implements Operator {
    * the size needed is asked, beside the room this pass's output batches take.
    */
   async #prepareKeys(batch: Batch, geometric: number): Promise<boolean> {
-    if (!this.#tight) {
+    // Without GROUP BY there is one group and no key; its state asks for its output's room.
+    if (!this.#tight || this.rel.groupBy.length === 0) {
       if (await this.#workspace.prepare(geometric, this.#controller.signal)) return true;
       if (this.shared.fixed || this.rel.groupBy.length === 0) return false;
       this.#tight = true;
@@ -567,6 +614,9 @@ export class HybridAggregateOperator implements Operator {
     if (!table) throw new Error("Variable scalar state needs eviction, not new-group spilling");
     // A freeze stops admission permanently for this pass, including key IDs assigned
     // in preparation but never transitioned. They are not resident groups.
+    // Keys read by now may have filled the pool past its size.
+    await this.#io.need(FREEZE_BYTES);
+    this.#check();
     this.#frozen = new FrozenGroups(this.#ioPool, groups);
     this.#frozen.build(table, () => this.#check());
     this.#hash.sealGroups(groups);
@@ -640,30 +690,56 @@ export class HybridAggregateOperator implements Operator {
       // IDs and row ordinals now own the result; no encoded lookup key survives
       // into partition-key resize or row staging on this same I/O account.
       frozen.releaseBorrow();
-      if (resident > 0) {
-        const selection: Selection = { rows: residentRows, count: resident },
-          selected = { ...batch, selection };
-        if (
-          !(await this.#workspace.prepare(
-            this.#workspace.used +
-              this.#hash.stateGrowthBytes(selected, this.#resident, this.shared.fixed ? 0 : 4096),
-            this.#controller.signal,
-          ))
-        ) {
-          await this.#evict(
-            batch,
-            this.#workspace.used +
-              this.#hash.stateGrowthBytes(selected, this.#resident, this.shared.fixed ? 0 : 4096),
-          );
-          return;
-        }
-        this.#hash.pushPrepared(selected, ids, this.#resident);
-        this.profile.residentRows += resident;
-      }
       if (spilled > 0) {
         await parts.write({ ...batch, selection: { rows: newRows, count: spilled } });
         this.profile.spilledRows += spilled;
         this.profile.spilledBytes = this.#files.written;
+      }
+      if (resident > 0) {
+        const scratch = this.shared.fixed ? 0 : 4096;
+        let at = 0;
+        let step = resident;
+        while (at < resident) {
+          const selection: Selection = { rows: residentRows.subarray(at, at + step), count: step };
+          const selected = { ...batch, selection };
+          let ok = false;
+          if (!this.#tight) {
+            ok = await this.#workspace.prepare(
+              this.#workspace.used +
+                this.#hash.stateGrowthBytes(selected, this.#resident, scratch, false),
+              this.#controller.signal,
+            );
+            if (!ok && !this.shared.fixed) this.#tight = true;
+          }
+          if (!ok && !this.shared.fixed) {
+            ok = await this.#workspace.prepare(
+              this.#workspace.used +
+                this.#hash.stateGrowthBytes(selected, this.#resident, scratch, true),
+              this.#controller.signal,
+            );
+          }
+          if (ok) {
+            this.#pushPrepared(selected, ids, this.#resident);
+            this.profile.residentRows += step;
+            at += step;
+            step = Math.min(step, resident - at);
+            continue;
+          }
+          if (step > 1) {
+            step = Math.max(1, step >> 1);
+            continue;
+          }
+          const remaining: Batch = {
+            ...batch,
+            selection: { rows: residentRows.subarray(at, resident), count: resident - at },
+          };
+          await this.#evict(
+            remaining,
+            this.#workspace.used +
+              this.#hash.stateGrowthBytes(selected, this.#resident, scratch, true),
+          );
+          return;
+        }
       }
     } finally {
       frozen.releaseBorrow();
@@ -753,11 +829,34 @@ export class HybridAggregateOperator implements Operator {
       for await (const batch of item.run.read(this.context.input)) {
         if (this.push(batch) === "blocked") await this.ready();
       }
+      await item.run.release();
+      // Sibling partitions on `#stack` have disjoint group keys and preserve each group's source
+      // order. Coalesce small sibling partitions into the same pass while they comfortably fit so
+      // a pass-0 fanout of 16 does not run 16 tiny passes when all spilled rows fit in 1-2 passes.
+      while (
+        !this.#hasEvicted() &&
+        this.#frozen === null &&
+        !this.#tight &&
+        this.#stack.length > 0
+      ) {
+        const next = this.#stack[this.#stack.length - 1];
+        if (next?.level !== item.level) break;
+        const capacity = this.#grants.stateCapacity(this.#hashGrant);
+        const estimatedNext = Math.max(64 * 1024, next.run.bytes * 2);
+        if (this.#workspace.used + estimatedNext + 2 * OUTPUT_TARGET_BYTES >= capacity * 0.75) {
+          break;
+        }
+        this.#stack.pop();
+        this.#passRows += next.run.rows;
+        for await (const batch of next.run.read(this.context.input)) {
+          if (this.push(batch) === "blocked") await this.ready();
+        }
+        await next.run.release();
+      }
       if (!this.#hasEvicted()) {
         const children = await this.#endPass();
         await this.#queue(children, item.level + 1);
       }
-      await item.run.release();
     }
     if (this.#evicted) {
       if (!this.#checkpoint || !this.#suffix || !this.shared.handoff)

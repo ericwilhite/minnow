@@ -232,10 +232,15 @@ export class KeyWriter {
 
   reset(): void {
     this.length = 0;
-    if (this.bytes.length > this.#warmBytes) {
-      this.#charge?.free(this.bytes.length - this.#initialBytes);
-      this.bytes = new Uint8Array(this.#initialBytes);
-    }
+    if (this.bytes.length > this.#warmBytes) this.shrink();
+  }
+
+  /** Empties the buffer and frees all that it grew by, a warm buffer's bytes too. */
+  shrink(): void {
+    this.length = 0;
+    if (this.bytes.length <= this.#initialBytes) return;
+    this.#charge?.free(this.bytes.length - this.#initialBytes);
+    this.bytes = new Uint8Array(this.#initialBytes);
   }
 
   /** Returns every byte to the charge. The writer is unusable afterwards. */
@@ -598,6 +603,9 @@ export function equalityKeyEnd(key: Uint8Array, types: readonly PhysicalType[]):
   return at;
 }
 
+/** Offsets a `KeyBatch` starts with. */
+const FIRST_OFFSETS = 65;
+
 export interface KeyColumn {
   readonly vector: Vector;
   readonly direction: "asc" | "desc";
@@ -622,12 +630,12 @@ export class KeyBatch {
     this.targetBytes = targetBytes;
     this.writer = new KeyWriter(initialBytes, charge);
     this.writer.target = targetBytes;
-    if (!charge.allocate(4 * 65)) {
+    if (!charge.allocate(4 * FIRST_OFFSETS)) {
       // Roll back the writer's buffer: a failed constructor must hold nothing.
       this.writer.close();
       throw new RangeError("A key batch's minimum must be admitted");
     }
-    this.offsets = new Int32Array(65);
+    this.offsets = new Int32Array(FIRST_OFFSETS);
   }
 
   /** Grows the offsets to `entries`, charged; false if the grant refuses. */
@@ -639,6 +647,41 @@ export class KeyBatch {
     this.#charge.free(4 * this.offsets.length);
     this.offsets = grown;
     return true;
+  }
+
+  /**
+   * Empties the batch and holds `entries` offsets and `bytes` of keys, charged in one step before
+   * what they replace is freed; false (nothing changed but the reset) when that was refused.
+   */
+  reserve(entries: number, bytes: number): boolean {
+    const writer = this.writer;
+    writer.reset();
+    writer.limit = Infinity;
+    this.count = 0;
+    const offsets = this.offsets.length < entries ? 4 * entries : 0;
+    const buffer = writer.bytes.length < bytes ? bytes : 0;
+    if (!this.#charge.allocate(offsets + buffer)) return false;
+    let freed = 0;
+    if (offsets > 0) {
+      freed += this.offsets.byteLength;
+      this.offsets = new Int32Array(entries);
+    }
+    if (buffer > 0) {
+      freed += writer.bytes.length;
+      writer.bytes = new Uint8Array(buffer);
+    }
+    this.offsets[0] = 0;
+    this.#charge.free(freed);
+    return true;
+  }
+
+  /** Back to the size it was made with: a step that borrowed its growth can give all of it back. */
+  shrink(): void {
+    this.writer.shrink();
+    this.count = 0;
+    if (this.offsets.length <= FIRST_OFFSETS) return;
+    this.#charge.free(this.offsets.byteLength - 4 * FIRST_OFFSETS);
+    this.offsets = new Int32Array(FIRST_OFFSETS);
   }
 
   /** Bytes kept between batches: the key writer stays warm up to `warmBytes` (shrinking oversized
@@ -746,6 +789,89 @@ function writeSlot(writer: KeyWriter, flat: FlatVector, index: number, sort: boo
     }
   }
   return true;
+}
+
+/** Slot `row` of a vector: the flat vector that holds it and its index there (-1 when null). */
+function slotAt(vector: Vector, row: number): { flat: FlatVector; index: number } {
+  if (vector.form === "flat") return { flat: vector, index: row };
+  if (vector.form === "constant") return { flat: vector.value, index: 0 };
+  const index = isValidAt(vector.validity, row) ? (vector.codes[row] ?? 0) : -1;
+  return { flat: vector.dictionary, index };
+}
+
+/** Appends one column of an equality key, as `encodeKeyBatch` writes it. */
+export function writeEqualityPart(writer: KeyWriter, vector: Vector, row: number): void {
+  const { flat, index } = slotAt(vector, row);
+  const header = writer.length;
+  writer.byte(0x01);
+  if (index >= 0 && writeSlot(writer, flat, index, false)) return;
+  writer.length = header;
+  writer.byte(0x00);
+}
+
+/**
+ * The most bytes `writeEqualityPart` appends, from the stored length alone: a buffer of that size
+ * never grows, so a caller short of memory can ask for one step that is certain to suffice.
+ */
+export function equalityPartBound(vector: Vector, row: number): number {
+  const { flat, index } = slotAt(vector, row);
+  if (index < 0 || !isValidAt(flat.validity, index)) return 1;
+  const { data, type } = flat;
+  switch (data.layout) {
+    case "bool":
+      return 2;
+    case "i32":
+      return 5;
+    case "f64":
+    case "f32":
+    case "int64":
+      return 9;
+    case "fixed16":
+    case "interval":
+      return 17;
+    case "decimal": {
+      const { coefficients } = data;
+      // Class, exponent and end, then a byte for each two digits: at most 16, 19 or 39 digits.
+      if (coefficients.repr === "safe" || coefficients.repr === "int64") return 7 + 10;
+      if (coefficients.repr === "int128") return 7 + 20;
+      // 0.1506 bytes a bit: half a decimal digit for each 3.32 bits.
+      return 7 + 2 + Math.ceil(bigintBits(coefficients.values[index] ?? 0n) * 0.151);
+    }
+    case "varlen": {
+      const length = (data.offsets[index + 1] ?? 0) - (data.offsets[index] ?? 0);
+      if (type.kind === "json") return 2 + length;
+      // A FLOAT4 element takes twice its bytes. A NUMERIC one takes 7 and n stored, and at most 7
+      // and 1.21 n here (2.41 decimal digits a byte, two digits to a byte). Others keep theirs.
+      if (type.kind === "array")
+        return 2 + length * (type.element.kind === "float32" ? 2 : 1) + (length >>> 2);
+      // Each 0x00 takes two bytes, and two end the value.
+      return 3 + 2 * length;
+    }
+  }
+}
+
+/** Room that is certain to hold row `row`'s equality key in a `KeyBatch` (`encodeOneKey`). */
+export function equalityKeyRoom(columns: readonly Vector[], row: number): number {
+  return columns.reduce((sum, vector) => sum + equalityPartBound(vector, row), 8);
+}
+
+/**
+ * The equality key of row `row` alone, for a caller whose memory was refused: `out` takes one
+ * buffer of the key's largest size and never grows it. False when `equalityKeyRoom` was refused.
+ */
+export function encodeOneKey(columns: readonly Vector[], row: number, out: KeyBatch): boolean {
+  let bytes = 0;
+  for (const vector of columns) bytes += equalityPartBound(vector, row);
+  if (!out.reserve(2, bytes)) return false;
+  for (const vector of columns) writeEqualityPart(out.writer, vector, row);
+  out.offsets[1] = out.writer.length;
+  out.count = 1;
+  return true;
+}
+
+/** No fewer than the bits of `value`'s magnitude. */
+function bigintBits(value: bigint): number {
+  return 4 * value.toString(16).length;
 }
 
 /**

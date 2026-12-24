@@ -94,8 +94,19 @@ async function runCases(
           build.splice(2);
         }
         if (shape === 7) {
-          probe.splice(0, probe.length, [0, text], [1, text], [2, null]);
-          build.splice(0, build.length, [0, text], [0, text], [1, text], [1, text], [2, null]);
+          // Keys 0 and 3 share a first partition that is not the whole build, so it is split again.
+          // A partition of one key hash, or of every row, is joined in chunks and forwards nothing.
+          probe.splice(0, probe.length, [0, text], [1, text], [3, text], [2, null]);
+          build.splice(
+            0,
+            build.length,
+            [0, text],
+            [0, text],
+            [1, text],
+            [1, text],
+            [3, text],
+            [2, null],
+          );
         }
         if (shape === 8) {
           for (const rows of [probe, build])

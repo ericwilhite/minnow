@@ -33,6 +33,7 @@ import { copy, fitsInt64, int64Words, setBigInt, setNumber, toBigInt } from "../
 import { scaleAt, specialAt } from "../kernels/numeric.js";
 import { slotOf } from "../kernels/vectors.js";
 import { arrayGrowth } from "./growth.js";
+import { noRoom } from "../errors.js";
 
 const TWO32 = 4294967296;
 /** A slot of a JS array of BigInts (its pointer). */
@@ -92,6 +93,8 @@ export class GroupValues {
   #ends = new Int32Array(0);
   #used = 0;
   #dead = 0;
+  /** Exact compacting arena target armed by `growthBytes(..., tight = true)`, else 0. */
+  #fit = 0;
 
   constructor(
     readonly type: PhysicalType,
@@ -100,18 +103,41 @@ export class GroupValues {
     this.layout = layoutOf(type);
   }
 
-  /** New buffers/arena copies before a batch; current buffers stay charged separately. */
-  growthBytes(groups: number, payload: number): number {
-    const slots = arrayGrowth(this.#capacity, Math.max(groups, 64), 64, true);
+  /**
+   * New buffers/arena copies before a batch; current buffers stay charged separately.
+   * When `tight` is true (after a doubling step was refused), arms one exact-size compacting
+   * buffer (`max(1024, live + payload)`) instead of geometric doubling.
+   */
+  growthBytes(groups: number, payload: number, tight = false): number {
+    const slotBytes =
+      this.layout === "bool"
+        ? 2
+        : this.layout === "i32" || this.layout === "f32"
+          ? 5
+          : this.layout === "interval"
+            ? 17
+            : this.layout === "decimal"
+              ? 48
+              : 9;
+    const slots = arrayGrowth(this.#capacity, Math.max(groups, 64), slotBytes, true);
     if (this.layout === "varlen" || this.layout === "fixed16") {
-      // Repeated replacements may compact and then resize. Bound both copies;
-      // input payload bounds every new byte written during the batch.
-      return (
-        slots +
-        (this.#used + payload > this.#bytes.length
-          ? 4 * Math.max(1024, this.#used + payload, 2 * this.#bytes.length)
-          : 0)
-      );
+      // `#bytesFor` either compacts in place (only when live+extra fits `#bytes`) or grows to
+      // `max(1024, live+extra, 2*S)` while `S < target = #used + payload`. Peak simultaneous
+      // bytes are at most `max(B + max(1024, 2*B), 3*target + 1024)`, so extra above `B` is
+      // bounded by `max(1024, 2*B, 3*target - B) + 1024`. In `tight` mode, one compacting
+      // allocation of `max(1024, live + payload)` absorbs the entire batch at peak `fit`.
+      const target = this.#used + payload;
+      if (target <= this.#bytes.length) {
+        this.#fit = 0;
+        return slots;
+      }
+      if (tight) {
+        const live = this.#used - this.#dead;
+        this.#fit = Math.max(1024, live + payload);
+        return slots + this.#fit;
+      }
+      this.#fit = 0;
+      return slots + Math.max(1024, 2 * this.#bytes.length, 3 * target - this.#bytes.length) + 1024;
     }
     // A decimal can first acquire its limb/BigInt tiers during this update.
     return (
@@ -124,10 +150,7 @@ export class GroupValues {
   }
 
   #take(bytes: number): void {
-    if (!this.charge.allocate(bytes))
-      throw new RangeError(
-        `A ${String(bytes)}-byte group value store growth was refused by its grant`,
-      );
+    if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "more group values");
     this.#charged += bytes;
   }
 
@@ -202,33 +225,37 @@ export class GroupValues {
     this.#capacity = next;
   }
 
-  /** Room for `extra` more arena bytes: compacts first when more than half is dead. */
+  /** Room for `extra` more arena bytes: compacts into the current capacity (or tight fit) when that fits, else grows directly. */
   #bytesFor(extra: number): void {
     if (this.#used + extra <= this.#bytes.length) return;
-    if (this.#dead > this.#used / 2) this.#compact();
-    if (this.#used + extra <= this.#bytes.length) return;
-    const next = this.#make(Uint8Array, Math.max(1024, this.#used + extra, 2 * this.#bytes.length));
-    next.set(this.#bytes.subarray(0, this.#used));
-    this.#give(this.#bytes.length);
-    this.#bytes = next;
-  }
-
-  /** Copies every live entry into a new arena of exactly the live size (at least 1 KiB). */
-  #compact(): void {
-    const next = this.#make(Uint8Array, Math.max(1024, this.#used - this.#dead));
-    let at = 0;
-    for (let e = 0; e < this.#length; e++) {
-      const start = this.#starts[e] ?? 0;
-      const end = this.#ends[e] ?? 0;
-      next.set(this.#bytes.subarray(start, end), at);
-      this.#starts[e] = at;
-      at += end - start;
-      this.#ends[e] = at;
+    const live = this.#used - this.#dead;
+    const fit = this.#fit;
+    this.#fit = 0;
+    const keepSize = this.#dead > this.#used / 2 && live + extra <= this.#bytes.length;
+    const nextSize =
+      fit > 0
+        ? Math.max(fit, live + extra)
+        : keepSize
+          ? this.#bytes.length
+          : Math.max(1024, live + extra, 2 * this.#bytes.length);
+    const next = this.#make(Uint8Array, nextSize);
+    if (this.#dead > 0) {
+      let at = 0;
+      for (let e = 0; e < this.#length; e++) {
+        const start = this.#starts[e] ?? 0;
+        const end = this.#ends[e] ?? 0;
+        next.set(this.#bytes.subarray(start, end), at);
+        this.#starts[e] = at;
+        at += end - start;
+        this.#ends[e] = at;
+      }
+      this.#used = at;
+      this.#dead = 0;
+    } else {
+      next.set(this.#bytes.subarray(0, this.#used));
     }
     this.#give(this.#bytes.length);
     this.#bytes = next;
-    this.#used = at;
-    this.#dead = 0;
   }
 
   /** Appends slot `row` of `vector` (null when that slot is invalid). Returns the new index. */
@@ -682,6 +709,9 @@ export class GroupValues {
     this.#bytes = new Uint8Array(0);
     this.#starts = new Int32Array(0);
     this.#ends = new Int32Array(0);
+    this.#used = 0;
+    this.#dead = 0;
+    this.#fit = 0;
   }
 }
 

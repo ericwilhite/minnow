@@ -209,6 +209,16 @@ for the semver and stored-format compatibility policy.
   limit could write to storage each time it ran. A `DISTINCT` or `GROUP BY` that runs while an open
   cursor holds most of the memory no longer reads recent rows one at a time, which took seconds for
   a few thousand rows.
+- **Steady spilling and point reads under tight memory (`@minnowdb/core`).** A query that
+  runs short of memory writes part of its rows to temporary storage. Several changes make this
+  faster, and make it finish where it could stall for seconds, run without end, or fail:
+  - Joins that run while other queries use most of the memory no longer split the same rows again
+    and again, and no longer read one side of the join once for every row of the other.
+  - Joins of tables with many `NUMERIC` columns complete under the same conditions.
+  - `UPDATE ... FROM` with several matches takes the first source row in that case too.
+  - `GROUP BY` and `count(DISTINCT ...)` write fewer rows out, and sorts write fewer bytes per row.
+  - Reading one row by an integer, `UUID`, date, or timestamp key sets aside much less memory, so more
+    of these reads run at once.
 - **Faster (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Text casts, `||`, text
   filters, `UNION`/`EXCEPT`/`INTERSECT`, joins, large sorts, point lookups, bulk writes, live queries,
   SQL parsing, database open, snapshot import, CSV export, and Kysely result decoding all do less
@@ -341,6 +351,15 @@ for the semver and stored-format compatibility policy.
   `BIGINT DEFAULT 9007199254740993`, `INTEGER DEFAULT '7'`, `TEXT DEFAULT 5`, and
   `DOUBLE PRECISION DEFAULT 'NaN'`. `ADD COLUMN` also refused every `DATE`, `TIME`, `REAL`, `UUID`,
   `INTERVAL`, `JSONB`, and `VARCHAR(n)` default. They now work.
+- **Ties of language-sorted text (`@minnowdb/core`).** `FETCH FIRST n ROWS WITH TIES` and a filter on
+  `rank()`, `dense_rank()`, or `row_number()` such as `WHERE r <= 3` failed with a `RangeError` when
+  the text was ordered or partitioned by an ICU collation such as `"und-x-icu"`. They now return the
+  rows PostgreSQL returns.
+- **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
+  `UNION`, `INTERSECT`, or `EXCEPT` over a `BIGINT`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` column did
+  not fit in memory, one group could come back as two or more, each with a part of its rows. Values
+  below zero and values past 2,147,483,647 were affected, so times in milliseconds were too. Each
+  value now has one group.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with
@@ -409,6 +428,14 @@ for the semver and stored-format compatibility policy.
   could fail with `53200`, on every try, when it wrote to a table that was emptied with `TRUNCATE`
   after an index was created on it, while the last changes to another table's new index were not
   saved yet. It now commits.
+- **Rows changed before an index in one transaction (`@minnowdb/core`).** When one transaction
+  created a table (or emptied it with `TRUNCATE`), added rows, deleted or updated some of them, and
+  then created an index, opening the database again could bring the old rows back into that index. A
+  query that used the index returned a deleted row, an `UPDATE` that used it could restore the row,
+  and a unique index could refuse a value that was free. If a deleted value was too long to index,
+  the database did not open at all. The app only had to close or stop before the new table was
+  saved. The index is now built correctly on open. An index that an earlier development build already
+  saved this way fails `checkIntegrity()`; `db.reindex()` repairs it.
 - **Several large indexes on one table (`@minnowdb/core`).** When one transaction created two or more
   indexes too large for memory and the app stopped twice before they were saved, one of them could
   come back empty, so queries that used it missed rows. All of them now come back complete.
@@ -568,6 +595,13 @@ for the semver and stored-format compatibility policy.
   small `memoryLimitBytes`, such as 32 MB, a filtered query could sometimes fail with
   `ReadStepBoundaryError`, and `ORDER BY` with "A join step needed a second progress loan". Both now
   read or write less at a time and finish.
+- **Untyped errors when memory is tight (`@minnowdb/core`).** Joins, `GROUP BY`, `ORDER BY`, set
+  operations, and window functions over very wide values, or beside statements that held most of the
+  memory, could fail with a plain `RangeError` such as "Join keys could not be encoded". Most of these
+  statements now finish. The others fail with `MemoryAdmissionError` (`53200`). A window function over
+  one large partition after many small ones now finishes in less memory. `= ANY (SELECT ...)` and
+  `FULL JOIN` over wide text no longer repeat one step without end. Opening a database whose metadata
+  does not fit in `memoryLimitBytes` now also fails with `MemoryAdmissionError`.
 - **React (`@minnowdb/react`).** `useSuspenseLiveQuery` no longer shows an error boundary when its
   parameters change while React is still revealing content, no longer refreshes a query during render,
   and suspends correctly when an error boundary resets during a retry.
@@ -582,6 +616,9 @@ for the semver and stored-format compatibility policy.
   instead of `0%`. Restoring a snapshot warns that it replaces the database, and says when a file was written
   by a newer Minnow. A failed query clears the old rows, `isOpen` is `false` after `destroy()`, and
   mounting twice in one container removes the first panel.
+- **Snapshot transfer right after a refused import (`@minnowdb/core`).** With the database in a
+  worker, calling `importSnapshot()` or `exportSnapshot()` as soon as an earlier import was refused
+  failed with `SnapshotHandleError`. It now runs.
 
 ## 1.0.0-beta.3 — December 18, 2026
 
