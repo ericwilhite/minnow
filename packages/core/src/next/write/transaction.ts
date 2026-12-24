@@ -4266,12 +4266,11 @@ export class TableWriterImpl implements TableWriter {
     const next = (): MaybePromise<void> => {
       while (from < count) {
         const bytes = this.#oldRowBytes;
-        const maxStepRows = this.def.indexes.length > 1 ? 256 : MEMORY_CHUNK_ROWS;
         const rows =
           bytes === 0
             ? SMALL_STEP_ROWS
             : Math.min(
-                maxStepRows,
+                MEMORY_CHUNK_ROWS,
                 Math.max(SMALL_STEP_ROWS, Math.floor(BATCH_TARGET_BYTES / bytes)),
               );
         const to = Math.min(count, from + rows);
