@@ -17635,6 +17635,7 @@ export const JOIN_REPLAY_PASS_REACH = [
   "anti spilled",
   "mark spilled",
   "more chunks than partitions",
+  "a replay found its step's room",
   "a replay borrowed for its step",
   "a partition split again",
   "text on the probe side only",

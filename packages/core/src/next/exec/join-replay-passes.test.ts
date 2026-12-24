@@ -4,8 +4,10 @@
  * Law (exec/join.ts, `replayKeep`): a partition that does not split joins in chunks, and each chunk
  * of build rows replays the whole probe side. So a chunk holds what half of the join's room holds,
  * whatever the rows on either side are, and never one row while there is room for more: the passes
- * grow with the bytes of the build side, not with its rows. The rows are those of the nested-loop
- * oracle.
+ * grow with the bytes of the build side, not with its rows. A replay whose step is at most half of
+ * the pool's lasting room has that room, and does not borrow; the output buffers that earlier pages
+ * grew are empty between pages and count as room (`yieldOutputs`). The rows are those of the
+ * nested-loop oracle.
  *
  * Every growth of the join is refused, so it has its admitted minimum and one progress loan.
  *
@@ -116,26 +118,44 @@ it.each(seedsFor("next-join-replay-passes", [0x7a51, 0x7a52, 0x7a53]))(
           );
           expect(governor.usedBytes).toBe(0);
           expect(governor.loanedBytes).toBe(0);
-          const { chunkPasses, spilledBytes, loans, maxLevel } = join.profile;
+          const {
+            chunkPasses,
+            spilledBytes,
+            maxLevel,
+            shortReplays = 0,
+            replayLoans = 0,
+            swappedPartitions = 0,
+          } = join.profile;
           // Half of the least room a join is admitted with holds more than 64 KiB of build rows.
           const buildBytes = buildRows * (buildWidth + 16);
           expect(chunkPasses, `replays: ${name}`).toBeLessThanOrEqual(
             16 + Math.ceil(buildBytes / (64 * 1024)),
           );
-          // Text on the build side comes with a pool of 1 MiB, and a step of such a replay fits in
-          // half of it: borrowing would take the loan that all queries share.
-          if (chunkPasses > 0 && buildWidth >= 200 && probeWidth <= 600)
-            expect(loans, `loans: ${name}`).toBe(0);
+          // The room for a replay's step stays free beside the rows when it is at most half of the
+          // pool's lasting room. If that holds for every store of the join, no replay borrows: a
+          // loan is the one step that all queries share.
+          if (shortReplays === 0) expect(replayLoans, `loans: ${name}`).toBe(0);
           if (spilledBytes === 0) return;
           reach.reach(`${kind} spilled`);
           if (chunkPasses > 16) reach.reach("more chunks than partitions");
-          if (loans > 0) reach.reach("a replay borrowed for its step");
+          if (shortReplays === 0 && replayLoans === 0 && chunkPasses + swappedPartitions > 0)
+            reach.reach("a replay found its step's room");
+          if (replayLoans > 0) reach.reach("a replay borrowed for its step");
           if ((maxLevel ?? 0) > 1) reach.reach("a partition split again");
           if (buildTexts === 0 && probeTexts > 0) reach.reach("text on the probe side only");
           if (hot && chunkPasses > 0) reach.reach("rows of one key in chunks");
         },
       ),
-      { seed, numRuns: 60, endOnFailure: true },
+      {
+        seed,
+        numRuns: 60,
+        endOnFailure: true,
+        // The output buffers one page grew left the next page no room: found by soak seeds.
+        examples: [
+          ["mark", 900, 200, 3, "few keys", true, -1733064728],
+          ["right", 200, 600, 5, "few keys", false, 479179598],
+        ],
+      },
     );
   },
 );

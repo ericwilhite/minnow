@@ -313,6 +313,10 @@ export interface HashJoinProfile {
   maxLevel?: number;
   /** Spilled partitions where the smaller probe side was built instead of the build side. */
   swappedPartitions?: number;
+  /** Stores of spilled rows that kept less than their replay's step (`replayKeep`): it may borrow. */
+  shortReplays?: number;
+  /** Loans taken while a spilled side was read against such a store (a chunk, a sub-join, a swap). */
+  replayLoans?: number;
 }
 
 const FANOUT_BITS = 4;
@@ -1074,8 +1078,29 @@ class Shared {
    * and only what no loan could cover stays free for it.
    */
   replayKeep(step: number, atLeast = 0): number {
+    const half = this.pool.lastingRoom >>> 1;
+    if (step > half) this.profile.shortReplays = (this.profile.shortReplays ?? 0) + 1;
     const lent = this.context.grant.lendable ?? Infinity;
-    return Math.min(step, Math.max(atLeast, step - lent, this.pool.lastingRoom >>> 1));
+    return Math.min(step, Math.max(atLeast, step - lent, half));
+  }
+
+  noteReplayLoans(before: number): void {
+    this.profile.replayLoans = (this.profile.replayLoans ?? 0) + this.pool.loans - before;
+  }
+
+  /**
+   * Before a page's step of `bytes`, while the output buffers are empty: the pages before it may
+   * have grown them into the room kept for this step, and they give that back before the step takes
+   * a loan (or a level writes out rows it staged).
+   */
+  yieldOutputs(bytes: number): void {
+    const missing = bytes - this.pool.room;
+    if (missing <= 0) return;
+    if (this.charge.allocate(missing)) {
+      this.charge.free(missing);
+      return;
+    }
+    for (const store of [this.probeOut, this.buildOut, this.buildPart]) store.reset(true);
   }
 
   /**
@@ -10889,6 +10914,7 @@ export class HashJoin {
     let swapMatched: Uint8Array | null = null;
     let swapMatchedBytes = 0;
     const step = new RowStep(shared.io, "join", "one pair of rows");
+    const loans = shared.pool.loans;
     try {
       for (let i = 0; i < probe.pages.length; i++) {
         const paced = shared.pace();
@@ -11020,10 +11046,9 @@ export class HashJoin {
             : shared.buildPart.stepBytesForTiers(buildTiers, shared.gatherColumns) +
               oneRowVarlenReserve(buildVarlens, ref.length, shared.buildPart.targetBytes));
         const keyPage = shared.keyPages.get(build) ?? 0;
-        await shared.needUpTo(
-          ref.length + keyPage + 64 * 1024,
-          ref.length + Math.max(2 * keyPage, rowPairReserve) + 64 * 1024,
-        );
+        const wanted = ref.length + Math.max(2 * keyPage, rowPairReserve) + 64 * 1024;
+        shared.yieldOutputs(wanted);
+        await shared.needUpTo(ref.length + keyPage + 64 * 1024, wanted);
         const unpin = shared.pool.pinStep();
         const page = await shared.readPage(build, i);
         try {
@@ -11131,6 +11156,7 @@ export class HashJoin {
         }
         if (n > 0) await flushUnmatchedProbe();
       }
+      shared.noteReplayLoans(loans);
       return true;
     } finally {
       step.end();
@@ -11268,6 +11294,7 @@ export class HashJoin {
   /** Streams a probe run's pages through `level`. */
   async #replay(probe: SpilledRun, level: Level, chunk: ChunkState | null): Promise<void> {
     const shared = this.#shared;
+    const loans = shared.pool.loans;
     let ordinal = 0;
     for (let i = 0; i < probe.pages.length; i++) {
       const paced = shared.pace();
@@ -11308,7 +11335,9 @@ export class HashJoin {
         (chunk === null && level.parts !== null ? Math.min(ref.length, STAGING_TARGET_BYTES) : 0) +
         keyBytes +
         64 * 1024;
-      await level.pageRoom("probe", pageStep, pageStep + (pinProbe ? keyBytes + pairReserve : 0));
+      const wanted = pageStep + (pinProbe ? keyBytes + pairReserve : 0);
+      shared.yieldOutputs(wanted);
+      await level.pageRoom("probe", pageStep, wanted);
       const unpin = pinProbe ? shared.pool.pinStep() : null;
       const page = await shared.readPage(probe, i);
       try {
@@ -11328,6 +11357,8 @@ export class HashJoin {
         unpin?.();
       }
     }
+    // A level that split again also borrows for the rows it stages, beside no store.
+    if (level.parts === null) shared.noteReplayLoans(loans);
   }
 
   /**
