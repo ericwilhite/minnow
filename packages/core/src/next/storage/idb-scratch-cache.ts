@@ -911,7 +911,7 @@ export class IdbScratchCache implements EvictableCacheLike {
           }
         }
         const filled = await this.#tryReadAhead(fillStart, readEnd, idbEnd, fillTarget);
-        const nowIdbEnd = this.#hasIdbData ? Math.max(idbEnd, this.#idbEnd) : idbEnd;
+        const nowIdbEnd = Math.max(idbEnd, this.#idbEnd);
         const freshReadEnd = Math.min(end, nowIdbEnd);
         if (filled) {
           if (readEnd < end) {

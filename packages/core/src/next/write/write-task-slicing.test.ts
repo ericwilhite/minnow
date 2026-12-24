@@ -18,7 +18,6 @@ import {
   texts,
 } from "./test-support.js";
 import { rowLocator } from "./view.js";
-import { TableWriterImpl } from "./transaction.js";
 
 const reach = createReach("write-task-slicing", WRITE_TASK_SLICING_REACH);
 
@@ -234,13 +233,7 @@ describe("write-path task slicing on the shared task clock", () => {
       );
       await autocommit(path, async (s) => {
         const ids = Array.from({ length: 16 }, (_, i) => i + 1);
-        await s.table(t).insert(
-          batch(
-            ints(ids),
-            ints(ids.map((id) => id * 10)),
-          ),
-          null,
-        );
+        await s.table(t).insert(batch(ints(ids), ints(ids.map((id) => id * 10))), null);
       });
       await path.compact();
       expect(path.state().tables.get(t)?.memtables.length ?? 0).toBe(0);
@@ -260,7 +253,7 @@ describe("write-path task slicing on the shared task clock", () => {
 
           const sp = tx.savepoint();
           const s2 = tx.statement({ rules });
-          const writer = s2.table(t) as TableWriterImpl;
+          const writer = s2.table(t);
           // One delta undo entry mixing foreign rowId (own=false) and own rowId (own=true)
           // inside targetMemtable at the same catalog epoch (0).
           await writer.putKeys(
@@ -464,18 +457,16 @@ describe("write-path task slicing on the shared task clock", () => {
         const view2 = need(path.state().tables.get(t), "view2");
         await autocommit(path, async (s) => {
           const rids = Array.from({ length: 10 }, (_, i) => base + i + 1);
-          await s
-            .table(t, { assigned: [vCol] })
-            .update(
-              batch(
-                locators(
-                  rids.map((r) => rowLocator(view2, r)),
-                  t,
-                ),
-                texts(rids.map((_, i) => `seg_${String(i + 1)}`)),
+          await s.table(t, { assigned: [vCol] }).update(
+            batch(
+              locators(
+                rids.map((r) => rowLocator(view2, r)),
+                t,
               ),
-              null,
-            );
+              texts(rids.map((_, i) => `seg_${String(i + 1)}`)),
+            ),
+            null,
+          );
         });
         const view3 = need(path.state().tables.get(t), "view3");
         const multiRids = [20, 21, 22, 23, 24, 25, 80, 81, 82, 83, 84, 85, 145, 146].map(

@@ -84,8 +84,7 @@ describe("forced-yield DML differential suite", () => {
           async (steps) => {
             reach.beginHistory();
             const harness = new Harness("strict", "memory", 32, undefined, {
-              mergeMode: "auto",
-              fanIn: 2,
+              merges: { mode: "auto", fanIn: 2 },
             });
             const core = new StorageCore(32, undefined, harness);
             await core.open();
@@ -151,7 +150,9 @@ describe("forced-yield DML differential suite", () => {
                         row.tag = `upd_${String(id)}`;
                       }
                     }
-                    reach.reach("forced-yield update and delete across flushed groups and memtables");
+                    reach.reach(
+                      "forced-yield update and delete across flushed groups and memtables",
+                    );
                   } else if (step.op === "deleteMod") {
                     const mod = 5 + (step.delta % 5);
                     const rem = step.base % mod;
@@ -161,7 +162,9 @@ describe("forced-yield DML differential suite", () => {
                     for (const id of [...model.keys()]) {
                       if (id % mod === rem && id > 100) model.delete(id);
                     }
-                    reach.reach("forced-yield update and delete across flushed groups and memtables");
+                    reach.reach(
+                      "forced-yield update and delete across flushed groups and memtables",
+                    );
                   } else if (step.op === "upsertMulti") {
                     const from = step.base;
                     const to = step.base + Math.min(step.span, 40);
@@ -208,10 +211,7 @@ describe("forced-yield DML differential suite", () => {
                     const bigTags = bigIds.map((id) => `ab_${String(id)}`);
                     const insertPromise = stmt
                       .table(need(harness.path.catalog.tableByName("t")?.id, "t"))
-                      .insert(
-                        batch(ints(bigIds), ints(bigUs), ints(bigVs), texts(bigTags)),
-                        null,
-                      );
+                      .insert(batch(ints(bigIds), ints(bigUs), ints(bigVs), texts(bigTags)), null);
                     setImmediate(() => {
                       ac.abort(new Error("aborted at yield"));
                     });
@@ -252,7 +252,7 @@ describe("forced-yield DML differential suite", () => {
                       tx.rollback();
                       throw error;
                     }
-                  } else if (step.op === "txRollback") {
+                  } else {
                     const tx = await harness.path.begin();
                     const tableId = need(harness.path.catalog.tableByName("t")?.id, "t");
                     const s = tx.statement({ rules });

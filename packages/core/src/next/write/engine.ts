@@ -930,7 +930,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #governorCap: number;
   readonly #governor: Pick<
     MemoryGovernor,
-    "admit" | "admitGroup" | "capBytes" | "reserveBytes" | "usedBytes"
+    "admit" | "admitGroup" | "capBytes" | "reserveBytes" | "usedBytes" | "refusedGrowths"
   >;
   readonly #memtableRows: number;
   /** `EngineInput.tuning.flushMetadataBytes`. */
@@ -6236,7 +6236,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#freezeOversizedLive();
         const candidates = this.#stageCandidates();
         if (candidates === null) throw error;
-        return this.#stage(candidates, wait?.signal, wait?.holdings).then(() => {
+        return this.#stage(candidates, wait?.signal).then(() => {
           this.#current(step);
           const retry = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings, true);
           return retry instanceof Promise
@@ -6291,12 +6291,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     for (const state of this.#tables.values()) {
       if (state.pendingTruncate !== null) continue;
       const last = state.view.memtables[state.view.memtables.length - 1];
-      if (
-        last?.state !== "live" ||
-        last.staged !== null ||
-        last.rowCount < 64 ||
-        last.bytes < cap
-      )
+      if (last?.state !== "live" || last.staged !== null || last.rowCount < 64 || last.bytes < cap)
         continue;
       const epoch = tx.memtableCatalogEpoch.get(last);
       if (epoch === undefined || epoch < 0) continue;

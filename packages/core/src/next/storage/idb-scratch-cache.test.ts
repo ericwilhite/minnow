@@ -514,9 +514,10 @@ function makeTrackedBacking() {
 
 describe("IdbScratchCache generated batching, read-ahead, and I/O floor laws", () => {
   const reach = createReach("idb scratch cache", IDB_SCRATCH_CACHE_REACH);
-  const SEEDS = seedsFor("next-idb-scratch-cache", [
-    1, 4, 5, 0x5c7a1, 0x5c7a2, 0x5c7a3, 0x5c7a4, 0x5c7a5, 0x5c7a6, 0x5c7a7,
-  ]);
+  const SEEDS = seedsFor(
+    "next-idb-scratch-cache",
+    [1, 4, 5, 0x5c7a1, 0x5c7a2, 0x5c7a3, 0x5c7a4, 0x5c7a5, 0x5c7a6, 0x5c7a7],
+  );
 
   afterAll(() => {
     reach.assertReached();

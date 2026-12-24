@@ -4469,8 +4469,7 @@ export class TableWriterImpl implements TableWriter {
               ),
           );
           if (pending instanceof Promise) return pending.then(next);
-          if (k < slices.length && taskClock.due(WRITE_SLICE_MS))
-            return yieldTask().then(next);
+          if (k < slices.length && taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(next);
         }
       });
     return next();

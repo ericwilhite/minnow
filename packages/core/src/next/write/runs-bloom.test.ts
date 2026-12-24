@@ -79,8 +79,7 @@ describe("encodeBloom", () => {
     };
     const deferred = new RunBuilder(false, false, budget, 1, null, true);
     let sawPending = false;
-    let deferredRun: ReturnType<RunBuilder["finish"]> = null;
-    await withAlwaysDueClock(async () => {
+    const deferredRun = await withAlwaysDueClock(async () => {
       const epochBefore = taskClock.epoch;
       for (let i = 0; i < keys.length; i++) {
         deferred.add(keys[i] ?? new Uint8Array(0), i + 1, false);
@@ -89,8 +88,9 @@ describe("encodeBloom", () => {
           await deferred.drainBloom();
         }
       }
-      deferredRun = await deferred.finishAsync();
+      const run = await deferred.finishAsync();
       expect(taskClock.epoch).toBeGreaterThan(epochBefore);
+      return run;
     });
     expect(sawPending).toBe(true);
     expect(deferredRun).not.toBeNull();
