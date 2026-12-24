@@ -1992,8 +1992,16 @@ export async function runIndexAccess(
     );
   /**
    * Probes the original `indexRange` replaced by `pageFirst` within a bounded entry cap
-   * (`<= locators.length`) when `arrayKeys` hit skewed page keys or overflowed its key slot.
+   * (`<= limitRows`) when `arrayKeys` hit skewed page keys or overflowed its key slot.
    * Returns true if the fallback range satisfied the read (including empty/NULL bounds).
+   *
+   * Safety invariants:
+   * - Never calls `plan.open(...)` unless the grant has at least `plan.minimumBytes` free
+   *   (admitting a short-lived grant for the fallback index when `keyGrant` was sized for a
+   *   smaller lookup index, or returning `false` cleanly before any row is emitted).
+   * - Opens and positions any multi-batch continuation cursor BEFORE the first `pushGathered(true)`.
+   *   Once the first row is emitted downstream, this function may only finish (`true`) or throw,
+   *   never return `false` for a fallback scan that would duplicate rows.
    */
   const tryFallbackRange = async (limitRows: number): Promise<boolean> => {
     if (rel.op !== "keyLookup" || rel.fallbackRange === undefined || pushed || stopped())
@@ -2011,71 +2019,103 @@ export async function runIndexAccess(
     };
     const fbPlan = fbIndex.planRange?.(range, "asc");
     if (fbPlan === undefined) return false;
-    const maxRows = Math.max(1, limitRows);
-    const firstCap = Math.min(locators.length, maxRows);
-    let cursor: IndexCursor;
-    try {
-      cursor = fbPlan.open({ budget: keyGrant, signal: runtime.signal });
-    } catch (error) {
-      if (error instanceof MemoryAdmissionError) return false;
-      throw error;
+    let fbExtraGrant: Grant | null = null;
+    let fbBudget: Grant = keyGrant;
+    if (keyGrant.held - keyGrant.allocated < fbPlan.minimumBytes) {
+      fbExtraGrant = runtime.governor.tryAdmit({
+        label: `query#${String(runtime.request.queryId)}/fallback-range`,
+        minimumBytes: fbPlan.minimumBytes,
+        spillable: false,
+      });
+      if (fbExtraGrant === null) return false;
+      fbBudget = fbExtraGrant;
     }
-    activeCursor = cursor;
-    let count = 0;
-    let hasMore = false;
     try {
-      while (count < firstCap) {
-        runtime.signal.throwIfAborted();
-        if (stopped()) return true;
-        const n = await cursor.next(locators.subarray(count, firstCap));
-        if (n === 0) break;
-        count += n;
+      const maxRows = Math.max(1, limitRows);
+      const firstCap = Math.min(locators.length, maxRows);
+      let cursor: IndexCursor;
+      try {
+        cursor = fbPlan.open({ budget: fbBudget, signal: runtime.signal });
+      } catch (error) {
+        if (error instanceof MemoryAdmissionError) return false;
+        throw error;
       }
-      if (count === firstCap) {
-        const remaining = maxRows - count;
-        const skipped = await cursor.skip(remaining + 1);
-        if (skipped > remaining) return false;
-        hasMore = skipped > 0;
-      }
-    } finally {
-      cursor.close();
-      activeCursor = null;
-    }
-    if (count === 0) return true;
-    gathered = count;
-    fetch.seen = null;
-    await pushGathered(true);
-    if (!hasMore || stopped()) return true;
-    const streamPlan = fbIndex.planRange?.(range, "asc");
-    if (streamPlan === undefined) return false;
-    let stream: IndexCursor;
-    try {
-      stream = streamPlan.open({ budget: keyGrant, signal: runtime.signal });
-    } catch (error) {
-      if (error instanceof MemoryAdmissionError) return false;
-      throw error;
-    }
-    activeCursor = stream;
-    try {
-      await stream.skip(count);
-      while (!stopped()) {
-        runtime.signal.throwIfAborted();
-        let batch = 0;
-        while (batch < locators.length) {
-          const n = await stream.next(locators.subarray(batch));
+      activeCursor = cursor;
+      let count = 0;
+      let hasMore = false;
+      try {
+        while (count < firstCap) {
+          runtime.signal.throwIfAborted();
+          if (stopped()) return true;
+          const n = await cursor.next(locators.subarray(count, firstCap));
           if (n === 0) break;
-          batch += n;
+          count += n;
         }
-        if (batch === 0) break;
-        gathered = batch;
+        if (count === firstCap) {
+          const remaining = maxRows - count;
+          const skipped = await cursor.skip(remaining + 1);
+          if (skipped > remaining) return false;
+          hasMore = skipped > 0;
+        }
+      } finally {
+        cursor.close();
+        activeCursor = null;
+      }
+      if (count === 0) return true;
+      // Open and position any continuation cursor BEFORE delivering the first batch so a refusal
+      // or undersized grant returns `false` while `pushed === false` and can never duplicate rows.
+      let stream: IndexCursor | null = null;
+      if (hasMore) {
+        const streamPlan = fbIndex.planRange?.(range, "asc");
+        if (
+          streamPlan === undefined ||
+          fbBudget.held - fbBudget.allocated < streamPlan.minimumBytes
+        )
+          return false;
+        try {
+          stream = streamPlan.open({ budget: fbBudget, signal: runtime.signal });
+        } catch (error) {
+          if (error instanceof MemoryAdmissionError) return false;
+          throw error;
+        }
+        activeCursor = stream;
+        try {
+          await stream.skip(count);
+        } catch (error) {
+          stream.close();
+          activeCursor = null;
+          throw error;
+        }
+      }
+      try {
+        // Point of no return: rows are emitted downstream below; only finish or throw from here.
+        gathered = count;
         fetch.seen = null;
         await pushGathered(true);
+        if (stream === null || stopped()) return true;
+        while (!stopped()) {
+          runtime.signal.throwIfAborted();
+          let batch = 0;
+          while (batch < locators.length) {
+            const n = await stream.next(locators.subarray(batch));
+            if (n === 0) break;
+            batch += n;
+          }
+          if (batch === 0) break;
+          gathered = batch;
+          fetch.seen = null;
+          await pushGathered(true);
+        }
+        return true;
+      } finally {
+        if (stream !== null) {
+          stream.close();
+          activeCursor = null;
+        }
       }
     } finally {
-      stream.close();
-      activeCursor = null;
+      fbExtraGrant?.close();
     }
-    return true;
   };
   /** A single fallback range scan (one seek) stays cheaper than a table scan up to ~6% of rows. */
   const fallbackRangeLimit = (liveRows: number, lookupRows: number): number =>

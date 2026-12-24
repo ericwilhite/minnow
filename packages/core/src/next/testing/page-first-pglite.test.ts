@@ -21,7 +21,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ParameterValue } from "../exec/executor.js";
 import { JsonPhaseOperator } from "../exec/json-phase.js";
 import type { Rel } from "../ir/ir.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -1215,4 +1215,132 @@ describe("the work of a page", () => {
       }
     },
   );
+
+  it("streams multi-batch fallbackRange safely without grant RangeError or duplicate rows (R1, R5)", async () => {
+    const local = await new StorageCore().open();
+    const tables = ["pfb_u", "pfb_o"];
+    try {
+      for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+      const execBoth = async (sql: string) => {
+        await pg.exec(sql);
+        await local.execute(sql);
+      };
+      await execBoth("CREATE TABLE pfb_u (id INT PRIMARY KEY, k INT NOT NULL)");
+      await execBoth(
+        "CREATE TABLE pfb_o (id INT PRIMARY KEY, uk INT NOT NULL, st TEXT NOT NULL, at INT)",
+      );
+      await execBoth("CREATE INDEX pfb_o_uk ON pfb_o (uk)");
+      await execBoth("CREATE INDEX pfb_o_st ON pfb_o (st, at)");
+      await execBoth("INSERT INTO pfb_u SELECT g, g % 500 FROM generate_series(1, 500) AS s(g)");
+      // 40,000 rows in 4 bulk batches (creates multiple index runs; fallbackRangeLimit = 40000/16 = 2500).
+      // st = 'm' matches 2,400 rows (> BATCH_ROWS = 2,048, <= 2,500), exercising multi-batch streaming
+      // AND stream.skip(count) AND mismatched index minimumBytes across pfb_o_uk vs pfb_o_st.
+      for (let b = 0; b < 4; b++) {
+        const lo = b * 10_000 + 1;
+        const hi = (b + 1) * 10_000;
+        await execBoth(
+          `INSERT INTO pfb_o SELECT g,
+             CASE WHEN g <= 30000 THEN 1 ELSE (g % 500) + 1 END,
+             CASE WHEN (g - 1) % 100 < 6 THEN 'm' ELSE 'c' END,
+             CASE WHEN g % 29 = 0 THEN NULL ELSE ((g * 7919) % 40000) END
+           FROM generate_series(${String(lo)}, ${String(hi)}) AS s(g)`,
+        );
+      }
+      const sql =
+        "SELECT u.id, (SELECT count(*) FROM pfb_o o WHERE o.uk = u.id AND o.st = 'm' AND o.at IS NOT NULL) AS n FROM pfb_u u ORDER BY u.id LIMIT 20";
+      const expected = cells((await pg.query<Record<string, unknown>>(sql)).rows);
+
+      // 1. Multi-batch fallbackRange (> 2,048 rows) must skip already-sent rows AND stream past
+      // the first batch (kills fallback-no-skip and fallback-stops-after-first-batch mutants).
+      for (let i = 0; i < 3; i++) {
+        const gov = new Governor(256 << 20);
+        const res = await local.execute(sql, [], undefined, gov);
+        if (!("batches" in res)) throw new Error("Expected rows");
+        expect(cells(oracleRows(res))).toEqual(expected);
+        expect(gov.usedBytes).toBe(0);
+      }
+      const plan = local.lowerer.lower(sql, local.context());
+      if (plan.kind !== "query") throw new Error("Expected query");
+      const lk = rels(plan.plan.root).find(
+        (r) =>
+          r.op === "keyLookup" && r.nullArrayReadsAll === true && r.fallbackRange !== undefined,
+      );
+      expect(lk, "expected fallbackRange on pfb_o_st").toBeDefined();
+      const rowsOut = local.lastProfile?.operators.find((op) => op.relId === lk?.id)?.rowsOut ?? 0;
+      expect(rowsOut).toBeGreaterThan(2048);
+      expect(rowsOut).toBeLessThanOrEqual(2500);
+
+      // 2. Fallback index with planned minimumBytes larger than keyGrant must admit extra room
+      // cleanly (never throw RangeError) and still fall back cleanly to scan when governor refuses.
+      const stIdxId = local.harness.path.catalog
+        .tableByName("pfb_o")
+        ?.indexes.find((ix) => ix.name === "pfb_o_st")?.id;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- spy preserves receiver
+      const origPlanRange = ViewIndex.prototype.planRange;
+      {
+        const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+          this: ViewIndex,
+          range,
+          direction,
+        ) {
+          const p = origPlanRange.call(this, range, direction);
+          if (this.def.id !== stIdxId) return p;
+          return {
+            minimumBytes: p.minimumBytes + 4 * 1024 * 1024,
+            open(options) {
+              if (options.budget.held - options.budget.allocated < p.minimumBytes + 4 * 1024 * 1024)
+                throw new RangeError("Index range grant is smaller than the planned minimum");
+              return p.open(options);
+            },
+          };
+        });
+        try {
+          const gov = new Governor(256 << 20);
+          const res = await local.execute(sql, [], undefined, gov);
+          if (!("batches" in res)) throw new Error("Expected rows");
+          expect(cells(oracleRows(res))).toEqual(expected);
+          expect(gov.usedBytes).toBe(0);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      // 3. Refused continuation-cursor open must occur BEFORE the first batch is delivered so
+      // falling back to scan never duplicates already-emitted rows (R1).
+      {
+        let stOpens = 0;
+        const spy = vi.spyOn(ViewIndex.prototype, "planRange").mockImplementation(function (
+          this: ViewIndex,
+          range,
+          direction,
+        ) {
+          const p = origPlanRange.call(this, range, direction);
+          if (this.def.id !== stIdxId) return p;
+          return {
+            minimumBytes: p.minimumBytes,
+            open(options) {
+              stOpens++;
+              if (stOpens === 2) {
+                throw new MemoryAdmissionError("fallback stream open refused", 1024, 0);
+              }
+              return p.open(options);
+            },
+          };
+        });
+        try {
+          const gov = new Governor(256 << 20);
+          const res = await local.execute(sql, [], undefined, gov);
+          if (!("batches" in res)) throw new Error("Expected rows");
+          expect(stOpens).toBe(2);
+          expect(cells(oracleRows(res))).toEqual(expected);
+          expect(gov.usedBytes).toBe(0);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    } finally {
+      await local.close();
+      for (const table of tables) await pg.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
+  }, 60_000);
 });
