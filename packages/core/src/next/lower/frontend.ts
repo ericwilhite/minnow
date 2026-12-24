@@ -2,7 +2,7 @@ import { installWindowInputs } from "./window-inputs.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
-import { rememberRowField } from "../../engine/json-call-sources.js";
+import { rememberRowField, rowFieldSource } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
@@ -19,7 +19,7 @@ import type { NativeStatement } from "./statements.js";
 import { expandedRowLock, strongestRowLock } from "../../engine/row-locking.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
-import { columnSpellings, type ColumnTypes } from "./column-spelling.js";
+import { columnSpellings, compatiblePartitionKeys, type ColumnTypes } from "./column-spelling.js";
 import { outsideColumns } from "../../engine/subquery-places.js";
 import {
   bindNativePendingSelectShapes,
@@ -461,7 +461,11 @@ function bindQuotedIdentifiers(
     }
     const source = identifierSource(expression);
     if (expression.kind === "column" && source !== undefined) {
-      if (isResolvedOrderTarget(expression) || renamedOrderTargetsOf(expression) !== undefined) {
+      if (
+        rowFieldSource(expression) !== undefined ||
+        isResolvedOrderTarget(expression) ||
+        renamedOrderTargetsOf(expression) !== undefined
+      ) {
         return;
       }
       const name = source.parts.at(-1) ?? "";
@@ -688,11 +692,13 @@ function prepareTypedQuery(
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   const spelling = columnSpellings(front.physicalTypes, typeOf);
+  const compatiblePartitionKey = compatiblePartitionKeys(front.physicalTypes, typeOf);
   if (blockHasSubqueries(plan)) {
     plan = optimizeNativePlan(qualifyCorrelatedReferences(plan, front.columns), {
       resolvedNames: true,
       tableColumns: front.columns,
       spelling,
+      compatiblePartitionKey,
       ...nestedOption,
     });
     if (ctes !== undefined && sharedCtesParsed()) {

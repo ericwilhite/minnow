@@ -37,7 +37,7 @@ import {
 } from "../vector/vector.js";
 import { ColumnStore, wordsOf } from "./column-store.js";
 import { compareDecimals } from "./semantic.js";
-import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
+import { runToEnd, SLICE_ROWS, Slice, type SlicedJob } from "./slices.js";
 import { compareRanges, isByteCollation, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import { ByteSet } from "./sort.js";
 import { WindowOwner } from "./window-owner.js";
@@ -1985,6 +1985,47 @@ interface TopKKeyArrays {
   readonly decExact: Map<number, ExactDecimal> | null;
 }
 
+const POW10_SAFE = [
+  1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+] as const;
+
+/**
+ * Exact comparison of two finite safe-integer decimals `(av * 10^-aScale)` vs `(bv * 10^-bScale)`
+ * without allocating `BigInt`s when scaling fits in `Number.MAX_SAFE_INTEGER`. Returns `null` if
+ * scaling would overflow 53 bits, letting callers fall back to `compareExactDecimals`.
+ */
+function compareSafeDecimals(
+  av: number,
+  aScale: number,
+  bv: number,
+  bScale: number,
+  desc: boolean,
+): number | null {
+  if (aScale === bScale) {
+    if (av === bv) return 0;
+    return desc ? (av > bv ? -1 : 1) : av < bv ? -1 : 1;
+  }
+  if ((av >= 0 && bv < 0) || (av < 0 && bv >= 0)) {
+    return desc ? (av > bv ? -1 : 1) : av < bv ? -1 : 1;
+  }
+  const diff = aScale - bScale;
+  if (diff > 0) {
+    if (diff >= POW10_SAFE.length) return null;
+    const pow = POW10_SAFE[diff] ?? 0;
+    const scaled = bv * pow;
+    if (Math.abs(scaled) > Number.MAX_SAFE_INTEGER) return null;
+    if (av === scaled) return 0;
+    return desc ? (av > scaled ? -1 : 1) : av < scaled ? -1 : 1;
+  }
+  const adiff = -diff;
+  if (adiff >= POW10_SAFE.length) return null;
+  const pow = POW10_SAFE[adiff] ?? 0;
+  const scaled = av * pow;
+  if (Math.abs(scaled) > Number.MAX_SAFE_INTEGER) return null;
+  if (scaled === bv) return 0;
+  return desc ? (scaled > bv ? -1 : 1) : scaled < bv ? -1 : 1;
+}
+
 function readDecimalKey(vector: Vector, row: number, nullHeader: number, out: TopKKeySlot): void {
   const flat =
     vector.form === "flat"
@@ -2012,7 +2053,7 @@ function readDecimalKey(vector: Vector, row: number, nullHeader: number, out: To
   const special = specialAt(data, slot);
   const scale = scaleAt(data, slot);
   out.hdr = 1;
-  if (special === 0 && data.coefficients.repr === "safe") {
+  if (special === 0 && scale >= 0 && data.coefficients.repr === "safe") {
     out.decScale = scale;
     out.decSafe = data.coefficients.values[slot] ?? 0;
     out.decSpecial = 0;
@@ -2041,6 +2082,10 @@ interface TopKGroupState {
   /** 0: not full; 1: full, non-fast threshold (NULL/special/non-safe); 2: full, fast threshold. */
   full: Uint8Array;
   distinct: Uint32Array;
+  /** Length of the already-sorted prefix in `#pRows[g]` (buffered mode, `k > 16`). */
+  sortedLen: Uint32Array;
+  /** Batch-stamp marking whether group `g` was already recorded in `undoTouched` this batch. */
+  touchGen: Uint32Array;
   threshHdr: Uint8Array;
   threshHi: Uint32Array;
   threshLo: Uint32Array;
@@ -2049,21 +2094,28 @@ interface TopKGroupState {
   threshScale: Int32Array;
 }
 
-/** Charged bytes of one `TopKGroupState` slot. */
-const GROUP_STATE_BYTES = 72;
-/** Charged bytes of the per-batch scratch (`gids`, `accept`, `keep`, `keepGids`). */
-const TOP_K_SCRATCH_BYTES = BATCH_ROWS * 12;
+/**
+ * Charged bytes of one `TopKGroupState` slot: 30-38 bytes of typed arrays plus V8 per-group JS
+ * array (`#pRows[g]`) and partition-table overhead (~98-106 bytes) so 200k-group shapes stay
+ * accurately charged.
+ */
+const GROUP_STATE_BYTES = 136;
+/** Charged bytes of per-batch scratch (`gids`, `accept`, `keep`, `keepGids`, flat dense undo log). */
+const TOP_K_SCRATCH_BYTES = BATCH_ROWS * 34;
 
-/** Key arrays for `cap` candidates, charged `cap * keyRowBytes`; null when the grant refuses. */
+/** Charged bytes per candidate slot in `#pRows` JS arrays (not duplicated during compaction). */
+const PROWS_SLOT_BYTES = 8;
+
+/** Key arrays for `cap` candidates, charged `chargeBytes`; null when the grant refuses. */
 function allocTopKKeys(
   orderBy: readonly SortColumn[],
   keyIsDecimal: readonly boolean[],
   cap: number,
   charge: ByteCharge,
-  keyRowBytes: number,
+  chargeBytes: number,
   copy?: (idx: number, dst: TopKKeyArrays) => void,
 ): TopKKeyArrays[] | null {
-  if (!charge.allocate(cap * keyRowBytes)) return null;
+  if (!charge.allocate(chargeBytes)) return null;
   return orderBy.map((o, idx) => {
     const isDecimal = keyIsDecimal[idx] === true;
     const dst: TopKKeyArrays = isDecimal
@@ -2116,6 +2168,17 @@ function readStoredDec(k: TopKKeyArrays, rowId: number, scale: number): [number,
  * payload columns or allocate key bytes. Everything is charged; on grant refusal `add()` returns
  * false and the window falls back cleanly to `GroupTopKOperator` or `SortOperator`.
  */
+/** Inserts `value` at `idx` in `list` without allocating a temporary array as `splice` does. */
+function insertAt(list: number[], idx: number, value: number): void {
+  let i = list.length;
+  list.push(value);
+  while (i > idx) {
+    list[i] = list[i - 1] ?? 0;
+    i--;
+  }
+  list[idx] = value;
+}
+
 export class GroupedTopK {
   store: ColumnStore;
   rowsIn = 0;
@@ -2123,19 +2186,47 @@ export class GroupedTopK {
   compactions = 0;
   #storedRows = 0;
   #evicted = 0;
-  #lastCompactAt = 0;
+  #evictedBeforeCompact = 0;
+  #compactFailed = false;
+  #chargedBytes = 0;
+  #partBytes = 0;
+  readonly charge: ByteCharge;
   #keyCap = 0;
   #keys: TopKKeyArrays[];
+  /** Flat charged intrusive peer links for `dense_rank` (zero per-value JS bucket arrays). */
+  #peerNext: Int32Array = new Int32Array(0);
+  #peerTail: Int32Array = new Int32Array(0);
+  #peerCount: Int32Array = new Int32Array(0);
   #decExactBytes = 0;
   #groupCap = 0;
   #groupState: TopKGroupState;
+  /** Per-partition candidate rowIds (for `dense_rank`, sorted distinct representatives `<= k`). */
   readonly #pRows: number[][] = [];
+  /**
+   * Buffered-merge mode (`k > 16`): accepted rows append in O(1) to `#pRows[g]` past `sortedLen[g]`
+   * and merge-trim every `#bufCap` rows in O(log k) amortized, avoiding O(k) front-insert shifts on
+   * reversed input.
+   */
+  readonly #useBuffered: boolean;
+  readonly #bufCap: number;
+  #dirtyCount = 0;
+  #batchGen = 1;
+  readonly #flushTail: number[] = [];
+  readonly #flushMerge: number[] = [];
+  /** Diagnostic counter of stored-key comparisons during `dense_rank` insertion (O(N log k)). */
+  denseComparisons = 0;
+  /** Whether the last `shouldSwitchToGroupedRows` decision was based on definitive evidence (known size, anti-sorted stream, or exact decimals) rather than an unknown-size retention guess. */
+  lockGroupedSwitch = false;
   readonly #parts: PartitionMap;
   readonly #batchScratch: {
     gids: Int32Array;
     accept: Uint16Array;
     keep: Uint16Array;
     keepGids: Int32Array;
+    undoKind: Uint8Array;
+    undoA: Int32Array;
+    undoB: Int32Array;
+    undoTouched: Int32Array;
   };
   /** `planEmit`'s arrays (`ranks` is lent to result batches) and their charge. */
   #emitWork: ArrayBufferView[] = [];
@@ -2151,12 +2242,16 @@ export class GroupedTopK {
   readonly #storeCanGrowInChunk: boolean;
   readonly #isRank: boolean;
   readonly #isDenseRank: boolean;
+  readonly #useDensePeers: boolean;
   readonly #keepTies: boolean;
   readonly #keyIsDecimal: readonly boolean[];
+  readonly #keyArrayBytes: number;
   readonly #keyRowBytes: number;
   readonly #key0Desc: boolean;
   readonly #key0NullHdr: number;
   readonly #key0Layout: "i32" | "f64" | "decimal" | "other";
+  readonly #hasDecimalKey: boolean;
+  readonly #fixedPerRow: number;
   readonly #tmpKey: TopKKeySlot = {
     hdr: 1,
     hi: 0,
@@ -2175,10 +2270,33 @@ export class GroupedTopK {
     readonly orderBy: readonly SortColumn[],
     readonly k: number,
     readonly ranking: "rank" | "row_number" | "dense_rank",
-    readonly charge: ByteCharge,
+    rawCharge: ByteCharge,
     partitionRead = true,
   ) {
-    this.#parts = new PartitionMap(types, partitionBy, charge, partitionRead);
+    const charge: ByteCharge = {
+      allocate: (bytes: number): boolean => {
+        if (!rawCharge.allocate(bytes)) return false;
+        this.#chargedBytes += bytes;
+        return true;
+      },
+      free: (bytes: number): void => {
+        this.#chargedBytes = Math.max(0, this.#chargedBytes - bytes);
+        rawCharge.free(bytes);
+      },
+    };
+    this.charge = charge;
+    const partCharge: ByteCharge = {
+      allocate: (bytes: number): boolean => {
+        if (!charge.allocate(bytes)) return false;
+        this.#partBytes += bytes;
+        return true;
+      },
+      free: (bytes: number): void => {
+        this.#partBytes = Math.max(0, this.#partBytes - bytes);
+        charge.free(bytes);
+      },
+    };
+    this.#parts = new PartitionMap(types, partitionBy, partCharge, partitionRead);
     this.#storeCanGrowInChunk = this.#parts.storeTypes.some(
       (t) =>
         t.kind !== "bool" &&
@@ -2190,11 +2308,30 @@ export class GroupedTopK {
     );
     this.#isRank = ranking === "rank";
     this.#isDenseRank = ranking === "dense_rank";
+    this.#useDensePeers = this.#isDenseRank && orderBy.length > 0;
+    this.#useBuffered = k > 16 && orderBy.length > 0;
+    this.#bufCap = Math.max(8, Math.min(256, k >>> 1));
     this.#keepTies = this.#isRank || this.#isDenseRank;
     this.#keyIsDecimal = orderBy.map((o) => types[o.column]?.kind === "decimal");
-    let keyRowBytes = 16;
-    for (const isDec of this.#keyIsDecimal) keyRowBytes += isDec ? 13 : 9;
-    this.#keyRowBytes = keyRowBytes;
+    this.#hasDecimalKey = this.#keyIsDecimal.some(Boolean);
+    this.#fixedPerRow = this.#parts.storeTypes.reduce(
+      (sum, t) =>
+        sum +
+        (t.kind === "bool"
+          ? 1
+          : t.kind === "int32" || t.kind === "float32" || t.kind === "date"
+            ? 4
+            : t.kind === "int64" || t.kind === "float64" || t.kind === "timestamp"
+              ? 8
+              : t.kind === "text" || t.kind === "bytes"
+                ? 4
+                : 16),
+      0,
+    );
+    let keyArrayBytes = this.#useDensePeers ? 12 : 0;
+    for (const isDec of this.#keyIsDecimal) keyArrayBytes += isDec ? 13 : 9;
+    this.#keyArrayBytes = keyArrayBytes;
+    this.#keyRowBytes = keyArrayBytes + PROWS_SLOT_BYTES;
     const k0 = orderBy[0];
     this.#key0Desc = k0?.direction === "desc";
     this.#key0NullHdr = k0?.nulls === "first" ? 0 : 2;
@@ -2224,6 +2361,10 @@ export class GroupedTopK {
       accept: new Uint16Array(BATCH_ROWS),
       keep: new Uint16Array(BATCH_ROWS),
       keepGids: new Int32Array(BATCH_ROWS),
+      undoKind: new Uint8Array(BATCH_ROWS * 2),
+      undoA: new Int32Array(BATCH_ROWS * 2),
+      undoB: new Int32Array(BATCH_ROWS * 2),
+      undoTouched: new Int32Array(BATCH_ROWS),
     };
 
     this.store = new ColumnStore(this.#parts.storeTypes, charge);
@@ -2240,6 +2381,8 @@ export class GroupedTopK {
     this.#groupState = {
       full: new Uint8Array(0),
       distinct: new Uint32Array(0),
+      sortedLen: new Uint32Array(0),
+      touchGen: new Uint32Array(0),
       threshHdr: new Uint8Array(0),
       threshHi: new Uint32Array(0),
       threshLo: new Uint32Array(0),
@@ -2267,36 +2410,233 @@ export class GroupedTopK {
     return this.#storedRows - this.#evicted;
   }
 
+  /** Total bytes currently charged by this `GroupedTopK` instance on its grant. */
+  get chargedBytes(): number {
+    return this.#chargedBytes;
+  }
+
+  /** Number of evicted (dead) rows currently occupying slots in `store` and `#keys`. */
+  get evicted(): number {
+    return this.#evicted;
+  }
+
+  /** Whether flushing pending buffered tails and/or compacting dead rows can free space. */
+  get canCompact(): boolean {
+    return this.#evicted > 0 || this.#dirtyCount > 0;
+  }
+
   /**
-   * Whether per-partition top-K tracking is keeping nearly every input row AND buffering the
-   * whole input in `GroupedRows` fits comfortably in `roomBytes` without spilling.
-   * Never switches when `groups * k` is small compared to total rows (whether known from
-   * `estimatedRows` or from rows dropped so far).
+   * Whether dead evicted rows have reached the amortized compaction floor (`>= 16,384` dead rows,
+   * aligned to one `ColumnStore` chunk so small-k streams never allocate a second chunk or grow
+   * key arrays to 32k before compacting, and `evicted * 2 >= liveRows`, or `evicted * 10 >= liveRows`
+   * once charged bytes approach half of `roomBytes` so copy-compaction runs while it still fits).
+   * For tiny live sets with harmonic O(k log N) evictions over > 65k rows, allows one initial
+   * compaction at `compactions === 0`.
+   */
+  needsCompaction(roomBytes = 0): boolean {
+    if (this.#compactFailed) return false;
+    if (this.#evicted === 0) {
+      return (
+        this.#dirtyCount >= 16_384 && roomBytes > 0 && this.#chargedBytes * 2 >= roomBytes * 0.75
+      );
+    }
+    const live = this.liveRows;
+    if (this.#evicted >= 16_384) {
+      if (this.#evicted * 2 >= live) return true;
+      return (
+        roomBytes > 0 && this.#chargedBytes * 2 >= roomBytes * 0.8 && this.#evicted * 10 >= live
+      );
+    }
+    return this.compactions === 0 && this.rowsIn >= 65_536 && this.#evicted >= live * 2;
+  }
+
+  /**
+   * Measured runtime cost estimate comparing resident `GroupedTopK`, flat `GroupedRows`, and
+   * spill-capable `GroupTopKOperator`. Separates fixed per-group overhead (`groupBytes`) from
+   * marginal per-row bytes (`store + keys + exact decimals`) so high-group-count shapes are not
+   * falsely projected as memory overflows.
+   */
+  #costEstimate(estimatedRows?: number): {
+    hasEst: boolean;
+    obsKeep: number;
+    projKeep: number;
+    maxKept: number;
+    finalLive: number;
+    projTopKBytes: number;
+    projGroupedBytes: number;
+  } {
+    const groups = this.#parts.groups;
+    const rowsIn = Math.max(1, this.rowsIn);
+    const live = this.liveRows;
+    const obsKeep = live / rowsIn;
+    const hasEst = estimatedRows !== undefined && estimatedRows > this.rowsIn;
+    const projTotal = hasEst ? estimatedRows : this.rowsIn * 4;
+    // When groups are still arriving rapidly (> 50% new groups per row), project group count
+    // gently so small-sample high-group shapes (e.g. 40k groups of 10) estimate `groups * k` accurately.
+    const estGroups =
+      hasEst && groups * 2 > this.rowsIn
+        ? Math.min(estimatedRows, Math.ceil(groups * Math.min(4, estimatedRows / rowsIn)))
+        : groups;
+    const maxKept = estGroups * this.k;
+    const projKeep = hasEst ? Math.min(obsKeep, Math.min(1, maxKept / estimatedRows)) : obsKeep;
+    const finalLive = Math.min(
+      projTotal,
+      Math.max(live, Math.min(maxKept, Math.ceil(projTotal * obsKeep))),
+    );
+    const groupBytes = this.#groupCap * GROUP_STATE_BYTES + this.#partBytes;
+    const perGroupMap = this.#parts.kind === "bytes" ? 80 : 64;
+    const projGroupBytes = Math.max(groupBytes, estGroups * (GROUP_STATE_BYTES + perGroupMap));
+    const fixedPerRow = this.#fixedPerRow;
+    const fixedChunksBytes = this.store.chunkCount * this.store.chunkRows * fixedPerRow;
+    const varlenPerRow =
+      Math.max(0, this.store.retainedBytes - fixedChunksBytes) / Math.max(1, this.#storedRows);
+    const storePeakPerLive = fixedPerRow + varlenPerRow * 1.5;
+    const exactPerLive = this.#decExactBytes / Math.max(1, live);
+    // `#reserveKeys` holds both old and newly grown typed key arrays transiently during copy
+    // (~2.25x keyArrayBytes peak at `finalLive`), plus 12 B/row for `planEmit` output arrays.
+    const keysPeakPerLive = this.#keyArrayBytes * 2.25 + PROWS_SLOT_BYTES;
+    const projTopKBytes =
+      TOP_K_SCRATCH_BYTES +
+      projGroupBytes +
+      finalLive * (storePeakPerLive + keysPeakPerLive + exactPerLive + 12) +
+      estGroups * 8;
+    // Varlen byte arenas in ColumnStore grow by doubling (~1.5x average over raw payload length);
+    // GroupedRows holds 28 B/row of flat partition/order/sort scratch plus 8 B per sort key.
+    const groupedRowBytes = fixedPerRow + varlenPerRow * 1.5 + 28 + 8 * this.orderBy.length;
+    const projGroupedBytes = projTotal * groupedRowBytes + estGroups * perGroupMap;
+    return {
+      hasEst,
+      obsKeep,
+      projKeep,
+      maxKept,
+      finalLive,
+      projTopKBytes,
+      projGroupedBytes,
+    };
+  }
+
+  /**
+   * Sample adjacent stored rows in unflushed groups to detect strictly improving (anti-sorted /
+   * reversed) arrival order before groups fill to `k`. On uniform random input ~50% of adjacent
+   * pairs improve, on sorted/tied input 0% improve, and on reversed streams ("latest N per group")
+   * ~100% improve. Runs only inside `shouldSwitchToGroupedRows` (zero per-row cost in `add()`).
+   */
+  #sampleAntiSorted(): boolean {
+    const groups = this.#parts.groups;
+    const sortedLen = this.#groupState.sortedLen;
+    const keys = this.#keys;
+    const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
+    const kHdr = keys[0]?.hdr;
+    const kLo = keys[0]?.lo;
+    let pairs = 0;
+    let improving = 0;
+    const maxPairs = 512;
+    for (let g = 0; g < groups && pairs < maxPairs; g++) {
+      const list = this.#pRows[g];
+      if (list === undefined) continue;
+      const start = sortedLen[g] ?? 0;
+      const len = list.length;
+      if (len - start < 2) continue;
+      for (let i = start + 1; i < len && pairs < maxPairs; i++) {
+        const a = list[i] ?? 0;
+        const b = list[i - 1] ?? 0;
+        let cmp: number;
+        if (fastI32 && kHdr !== undefined && kLo !== undefined) {
+          const ah = kHdr[a] ?? 0;
+          const bh = kHdr[b] ?? 0;
+          if (ah !== bh) cmp = ah < bh ? -1 : 1;
+          else {
+            const alo = kLo[a] ?? 0;
+            const blo = kLo[b] ?? 0;
+            cmp = alo < blo ? -1 : alo > blo ? 1 : 0;
+          }
+        } else {
+          cmp = this.#compareStored(keys, a, b);
+        }
+        pairs++;
+        if (cmp < 0) improving++;
+      }
+    }
+    return pairs >= 128 && improving * 10 >= pairs * 9;
+  }
+
+  /**
+   * Unified measured-cost check for switching `GroupedTopK -> GroupedRows` (only when
+   * `groupedSortable` holds). Compares measured `GroupedTopK` maintenance cost against a single
+   * flat `GroupedRows` radix sort (~1.0 * N) whenever `GroupedRows` fits comfortably in `roomBytes`:
+   * - Memory avoidance: `GroupedTopK` is projected to overflow/spill while `GroupedRows` fits.
+   * - Large `decExact` Map avoidance: wide/undeclared NUMERIC retaining many rows moves to flat
+   *   `GroupedRows` storage when resident.
+   * - Anti-sorted / reversed buffered input (`k > 16` with >= 90% improving arrival pairs or
+   *   evictions outnumbering rejections 8:1 after >= 2 post-full flushes): nearly every row is
+   *   admitted, merged, and evicted, so one flat sort beats repeated merges.
+   * - High retention (`0.15 + perRowWeight * admittedFrac >= 1.0` above `TOP_K_GROUP_BUDGET`):
+   *   bounded tracking keeps too many rows to beat a single flat radix sort.
    */
   shouldSwitchToGroupedRows(roomBytes: number, estimatedRows?: number): boolean {
-    const minSample = estimatedRows !== undefined ? 2_048 : 32_768;
+    this.lockGroupedSwitch = false;
+    if (roomBytes <= 0) return false;
+    const hasEst = estimatedRows !== undefined && estimatedRows > this.rowsIn;
+    const minSample = hasEst ? 4_096 : 32_768;
     if (this.rowsIn < minSample) return false;
-    const g = this.#parts.groups;
-    const maxKept = g * this.k;
-    // Small bounded sets stay in GroupedTopK: tiny memory (O(g * k)) and fast rejection.
-    if (maxKept <= TOP_K_GROUP_BUDGET) return false;
-    // If bounded tracking is already dropping at least 25% of rows (via threshold rejection or
-    // heap eviction), it is paying off regardless of arrival order.
-    const dropped = this.rowsIn - this.liveRows;
-    if (dropped * 4 >= this.rowsIn) return false;
-    // When table row count is known and `groups * k` is much smaller than the table, stay bounded
-    // so memory stays O(groups * k) instead of buffering all rows.
-    if (estimatedRows !== undefined && estimatedRows > this.rowsIn && maxKept * 3 < estimatedRows) {
-      return false;
+    const est = this.#costEstimate(estimatedRows);
+    if (est.projGroupedBytes > roomBytes * 0.78) return false;
+    // Memory avoidance: GroupedTopK would overflow/spill, while GroupedRows fits resident.
+    if (est.hasEst && est.obsKeep >= 0.7 && est.projTopKBytes > roomBytes * 0.9) {
+      this.lockGroupedSwitch = true;
+      return true;
     }
-    // Only switch when buffering the full input in GroupedRows fits well inside available room.
-    const rowBytes = Math.max(
-      32,
-      Math.ceil(this.store.retainedBytes / Math.max(1, this.#storedRows)) + 24,
-    );
-    const projectedRows =
-      estimatedRows !== undefined && estimatedRows > this.rowsIn ? estimatedRows : this.rowsIn * 4;
-    return projectedRows * rowBytes * 2 <= roomBytes;
+    // Large wide/undeclared NUMERIC decExact Maps: prefer resident flat GroupedRows when it fits.
+    if (this.#decExactBytes > 0 && est.projKeep >= 0.5 && est.finalLive >= 65_536) {
+      this.lockGroupedSwitch = true;
+      return true;
+    }
+    const totalEvicted = this.#evictedBeforeCompact + this.#evicted;
+    // After a group fills to `k`, the first post-full buffered flush uses the initial `max(first k)`
+    // threshold (`CDF = k/(k+1)`), so uniform random input evicts `~bufCap` rows with only
+    // `~bufCap/(k+1)` rejections. Requiring `totalEvicted >= liveRows` forces at least two post-full
+    // flushes per group (`bufCap < k`), where uniform random input has `totalEvicted / rejected <= 4`
+    // regardless of `k` or `groups`, while reversed / anti-sorted streams reject almost no rows.
+    const isAntiSorted =
+      (totalEvicted >= Math.max(8_192, this.liveRows) && totalEvicted >= this.rejected * 8) ||
+      (this.#useBuffered && this.rowsIn <= 32_768 && this.#sampleAntiSorted());
+    if (this.#useBuffered && isAntiSorted) {
+      this.lockGroupedSwitch = true;
+      return true;
+    }
+    if (est.maxKept <= TOP_K_GROUP_BUDGET) return false;
+    const obsAdmitted = Math.max(0, this.rowsIn - this.rejected) / Math.max(1, this.rowsIn);
+    const admittedFrac = isAntiSorted ? obsAdmitted : Math.min(obsAdmitted, est.projKeep);
+    const perRowWeight = this.#useBuffered ? 2.2 : 1.4;
+    if (0.15 + perRowWeight * admittedFrac >= 1.0) {
+      this.lockGroupedSwitch = est.hasEst || isAntiSorted;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Unified measured-cost check for handing off `GroupedTopK -> GroupTopKOperator`.
+   *
+   * Never hands over on a row-count guess alone: requires an unreached estimate
+   * (`estimatedRows > rowsIn`), low rejection (`obsKeep >= 0.70`), and either:
+   * - real charged memory evidence (`held >= min(4 MiB, 10% room)`) with separated
+   *   group + marginal-row projection clearly exceeding `roomBytes * 1.15`, OR
+   * - active `decExact` Map allocations (wide/undeclared NUMERIC) projected to retain `>= 65,536`
+   *   rows at high retention (`projKeep >= 0.65`), where spill-sort's flat decimal keys avoid
+   *   `Map<number, ExactDecimal>` heap overhead while small-k / selective queries stay in `GroupedTopK`.
+   */
+  shouldFallbackToSpillSort(roomBytes: number, estimatedRows?: number): boolean {
+    if (roomBytes <= 0 || estimatedRows === undefined || estimatedRows <= this.rowsIn) return false;
+    if (this.rowsIn < 8_192) return false;
+    const est = this.#costEstimate(estimatedRows);
+    if (est.maxKept <= TOP_K_GROUP_BUDGET) return false;
+    if (this.#decExactBytes > 0 && est.projKeep >= 0.65 && est.finalLive >= 65_536) return true;
+    if (est.obsKeep < 0.7) return false;
+    const held = this.#chargedBytes;
+    const minEvidence = Math.min(4 << 20, Math.floor(roomBytes * 0.1));
+    if (held < minEvidence) return false;
+    return est.projTopKBytes > roomBytes * 1.15;
   }
 
   /** Lists every current buffer, and the bytes charged for them, under a fresh owner. */
@@ -2312,6 +2652,7 @@ export class GroupedTopK {
     owner.ownAll(Object.values(this.#batchScratch));
     owner.ownAll(Object.values(this.#groupState));
     owner.ownAll(topKKeyViews(this.#keys));
+    if (this.#useDensePeers) owner.ownAll([this.#peerNext, this.#peerTail, this.#peerCount]);
     owner.ownAll(this.#emitWork);
     return (this.#owned = owner);
   }
@@ -2332,6 +2673,8 @@ export class GroupedTopK {
     const g = this.#parts.groups;
     const full = new Uint8Array(cap);
     const distinct = new Uint32Array(cap);
+    const sortedLen = this.#useBuffered ? new Uint32Array(cap) : new Uint32Array(0);
+    const touchGen = this.#useBuffered ? new Uint32Array(cap) : new Uint32Array(0);
     const threshHdr = new Uint8Array(cap);
     const threshHi = new Uint32Array(cap);
     const threshLo = new Uint32Array(cap);
@@ -2341,6 +2684,10 @@ export class GroupedTopK {
     if (g > 0) {
       full.set(old.full.subarray(0, g));
       distinct.set(old.distinct.subarray(0, g));
+      if (this.#useBuffered) {
+        sortedLen.set(old.sortedLen.subarray(0, g));
+        touchGen.set(old.touchGen.subarray(0, g));
+      }
       threshHdr.set(old.threshHdr.subarray(0, g));
       threshHi.set(old.threshHi.subarray(0, g));
       threshLo.set(old.threshLo.subarray(0, g));
@@ -2352,6 +2699,8 @@ export class GroupedTopK {
     this.#groupState = {
       full,
       distinct,
+      sortedLen,
+      touchGen,
       threshHdr,
       threshHi,
       threshLo,
@@ -2366,42 +2715,94 @@ export class GroupedTopK {
 
   #reserveKeys(needed: number): boolean {
     if (needed <= this.#keyCap) return true;
-    const cap = Math.max(needed, this.#keyCap * 2, 1024);
     const old = this.#keys;
     const stored = this.#storedRows;
-    const next = allocTopKKeys(
+    const copyOld = (idx: number, dst: TopKKeyArrays): void => {
+      const prev = old[idx];
+      if (prev === undefined) return;
+      if (dst.isDecimal) {
+        if (stored > 0) {
+          dst.hdr.set(prev.hdr.subarray(0, stored));
+          if (prev.decScale !== null) dst.decScale?.set(prev.decScale.subarray(0, stored));
+          if (prev.decSafe !== null) dst.decSafe?.set(prev.decSafe.subarray(0, stored));
+        }
+        if (prev.decExact !== null && dst.decExact !== null) {
+          for (const [k, v] of prev.decExact) dst.decExact.set(k, v);
+        }
+      } else if (stored > 0) {
+        dst.hi.set(prev.hi.subarray(0, stored));
+        dst.lo.set(prev.lo.subarray(0, stored));
+        dst.hdr.set(prev.hdr.subarray(0, stored));
+      }
+    };
+    const doubleCap = Math.max(needed, this.#keyCap * 2, 1024);
+    let cap = doubleCap;
+    let next = allocTopKKeys(
       this.orderBy,
       this.#keyIsDecimal,
       cap,
       this.charge,
-      this.#keyRowBytes,
-      (idx, dst) => {
-        const prev = old[idx];
-        if (prev === undefined) return;
-        if (dst.isDecimal) {
-          if (stored > 0) {
-            dst.hdr.set(prev.hdr.subarray(0, stored));
-            if (prev.decScale !== null) dst.decScale?.set(prev.decScale.subarray(0, stored));
-            if (prev.decSafe !== null) dst.decSafe?.set(prev.decSafe.subarray(0, stored));
-          }
-          if (prev.decExact !== null && dst.decExact !== null) {
-            for (const [k, v] of prev.decExact) dst.decExact.set(k, v);
-          }
-        } else if (stored > 0) {
-          dst.hi.set(prev.hi.subarray(0, stored));
-          dst.lo.set(prev.lo.subarray(0, stored));
-          dst.hdr.set(prev.hdr.subarray(0, stored));
-        }
-      },
+      cap * this.#keyRowBytes,
+      copyOld,
     );
+    if (next === null && this.#keyCap >= 16_384) {
+      const gentleCap = Math.max(needed, this.#keyCap + Math.max(16_384, this.#keyCap >>> 2));
+      if (gentleCap < doubleCap) {
+        cap = gentleCap;
+        next = allocTopKKeys(
+          this.orderBy,
+          this.#keyIsDecimal,
+          cap,
+          this.charge,
+          cap * this.#keyRowBytes,
+          copyOld,
+        );
+      }
+      if (next === null && needed < cap) {
+        cap = needed;
+        next = allocTopKKeys(
+          this.orderBy,
+          this.#keyIsDecimal,
+          cap,
+          this.charge,
+          cap * this.#keyRowBytes,
+          copyOld,
+        );
+      }
+    }
     if (next === null) return false;
-    this.#replaceKeys(next, cap);
+    let nextPeerNext = this.#peerNext;
+    let nextPeerTail = this.#peerTail;
+    let nextPeerCount = this.#peerCount;
+    if (this.#useDensePeers) {
+      nextPeerNext = new Int32Array(cap);
+      nextPeerTail = new Int32Array(cap);
+      nextPeerCount = new Int32Array(cap);
+      if (stored > 0) {
+        nextPeerNext.set(this.#peerNext.subarray(0, stored));
+        nextPeerTail.set(this.#peerTail.subarray(0, stored));
+        nextPeerCount.set(this.#peerCount.subarray(0, stored));
+      }
+    }
+    this.#replaceKeys(next, nextPeerNext, nextPeerTail, nextPeerCount, cap);
     return true;
   }
 
-  #replaceKeys(next: TopKKeyArrays[], cap: number): void {
-    this.#retire(topKKeyViews(this.#keys), this.#keyCap * this.#keyRowBytes);
+  #replaceKeys(
+    next: TopKKeyArrays[],
+    nextPeerNext: Int32Array,
+    nextPeerTail: Int32Array,
+    nextPeerCount: Int32Array,
+    cap: number,
+    retireBytes = this.#keyCap * this.#keyRowBytes,
+  ): void {
+    const oldViews = topKKeyViews(this.#keys);
+    if (this.#useDensePeers) oldViews.push(this.#peerNext, this.#peerTail, this.#peerCount);
+    this.#retire(oldViews, retireBytes);
     this.#keys = next;
+    this.#peerNext = nextPeerNext;
+    this.#peerTail = nextPeerTail;
+    this.#peerCount = nextPeerCount;
     this.#keyCap = cap;
     this.#reown();
   }
@@ -2436,11 +2837,18 @@ export class GroupedTopK {
         if (t.hdr !== 1) continue;
         const tScale = t.decScale;
         const sScale = k.decScale?.[rowId] ?? -1;
-        if (tScale >= 0 && tScale === sScale) {
-          const tv = t.decSafe;
-          const sv = k.decSafe?.[rowId] ?? 0;
-          if (tv !== sv) return k.desc ? (tv > sv ? -1 : 1) : tv < sv ? -1 : 1;
-          continue;
+        if (tScale >= 0 && sScale >= 0) {
+          const fast = compareSafeDecimals(
+            t.decSafe,
+            tScale,
+            k.decSafe?.[rowId] ?? 0,
+            sScale,
+            k.desc,
+          );
+          if (fast !== null) {
+            if (fast !== 0) return fast;
+            continue;
+          }
         }
         const [bSpecial, bCoeff, bScale] = readStoredDec(k, rowId, sScale);
         const c = compareExactDecimals(
@@ -2473,11 +2881,18 @@ export class GroupedTopK {
         if (ah !== 1) continue;
         const aScale = k.decScale?.[a] ?? -1;
         const bScale = k.decScale?.[b] ?? -1;
-        if (aScale >= 0 && aScale === bScale) {
-          const av = k.decSafe?.[a] ?? 0;
-          const bv = k.decSafe?.[b] ?? 0;
-          if (av !== bv) return k.desc ? (av > bv ? -1 : 1) : av < bv ? -1 : 1;
-          continue;
+        if (aScale >= 0 && bScale >= 0) {
+          const fast = compareSafeDecimals(
+            k.decSafe?.[a] ?? 0,
+            aScale,
+            k.decSafe?.[b] ?? 0,
+            bScale,
+            k.desc,
+          );
+          if (fast !== null) {
+            if (fast !== 0) return fast;
+            continue;
+          }
         }
         const [aSpecial, aCoeff, aSc] = readStoredDec(k, a, aScale);
         const [bSpecial, bCoeff, bSc] = readStoredDec(k, b, bScale);
@@ -2590,14 +3005,293 @@ export class GroupedTopK {
     }
   }
 
-  /** Compact dead evicted rows out of `this.store` and `#keys`; false when grant refuses. */
-  #compact(): boolean {
+  /**
+   * Inline median-of-3 quicksort with insertion sort for small runs (`<= 24`), zero allocations.
+   * Specializes single-key flat `i32` comparisons to avoid per-comparison closure calls.
+   */
+  #sortTailIds(arr: number[], count: number, fastI32: boolean): void {
+    const keys = this.#keys;
+    const kd0 = keys[0];
+    const kHdr = kd0?.hdr;
+    const kLo = kd0?.lo;
+    const isDense = this.#useDensePeers;
+    const cmp = (a: number, b: number): number => {
+      if (isDense) this.denseComparisons++;
+      if (fastI32 && kHdr !== undefined && kLo !== undefined) {
+        const ah = kHdr[a] ?? 0;
+        const bh = kHdr[b] ?? 0;
+        if (ah !== bh) return ah < bh ? -1 : 1;
+        const alo = kLo[a] ?? 0;
+        const blo = kLo[b] ?? 0;
+        return alo < blo ? -1 : alo > blo ? 1 : 0;
+      }
+      return this.#compareStored(keys, a, b);
+    };
+    const sortRange = (lo0: number, hi0: number): void => {
+      let lo = lo0;
+      let hi = hi0;
+      while (hi - lo > 24) {
+        const mid = (lo + hi) >>> 1;
+        const a = arr[lo] ?? 0;
+        const b = arr[mid] ?? 0;
+        const c = arr[hi] ?? 0;
+        if (cmp(b, a) < 0) {
+          arr[lo] = b;
+          arr[mid] = a;
+        }
+        const a2 = arr[lo] ?? 0;
+        if (cmp(c, a2) < 0) {
+          arr[lo] = c;
+          arr[hi] = a2;
+        }
+        const b3 = arr[mid] ?? 0;
+        const c3 = arr[hi] ?? 0;
+        if (cmp(c3, b3) < 0) {
+          arr[mid] = c3;
+          arr[hi] = b3;
+        }
+        const pivot = arr[mid] ?? 0;
+        let i = lo;
+        let j = hi;
+        for (;;) {
+          while (cmp(arr[i] ?? 0, pivot) < 0) i++;
+          while (cmp(arr[j] ?? 0, pivot) > 0) j--;
+          if (i >= j) break;
+          const tmp = arr[i] ?? 0;
+          arr[i] = arr[j] ?? 0;
+          arr[j] = tmp;
+          i++;
+          j--;
+        }
+        if (j - lo < hi - j) {
+          sortRange(lo, j);
+          lo = j + 1;
+        } else {
+          sortRange(j + 1, hi);
+          hi = j;
+        }
+      }
+      for (let i = lo + 1; i <= hi; i++) {
+        const v = arr[i] ?? 0;
+        let j = i - 1;
+        while (j >= lo && cmp(arr[j] ?? 0, v) > 0) {
+          arr[j + 1] = arr[j] ?? 0;
+          j--;
+        }
+        arr[j + 1] = v;
+      }
+    };
+    if (count > 1) sortRange(0, count - 1);
+  }
+
+  /**
+   * Merge pending unsorted tail `list[sortedLen[g] .. list.length - 1]` into the sorted prefix
+   * `list[0 .. sortedLen[g] - 1]`, deduplicating `dense_rank` peers, evicting rows beyond `k`,
+   * and tightening group `g`'s threshold. Uses reusable scratch arrays (zero allocations).
+   */
+  #flushGroup(g: number): void {
+    const list = this.#pRows[g];
+    if (list === undefined) return;
+    const gs = this.#groupState;
+    const sLen = gs.sortedLen[g] ?? 0;
+    const total = list.length;
+    if (total <= sLen) return;
+    const tLen = total - sLen;
+    this.#dirtyCount = Math.max(0, this.#dirtyCount - tLen);
+    const tail = this.#flushTail;
+    tail.length = tLen;
+    for (let i = 0; i < tLen; i++) tail[i] = list[sLen + i] ?? 0;
+
+    const keys = this.#keys;
+    const fastI32 = this.orderBy.length === 1 && this.#key0Layout === "i32";
+    const kLimit = this.k;
+    const kd0 = keys[0];
+    const kHdr = kd0?.hdr;
+    const kLo = kd0?.lo;
+    const isDense = this.#useDensePeers;
+    const cmp = (a: number, b: number): number => {
+      if (isDense) this.denseComparisons++;
+      if (fastI32 && kHdr !== undefined && kLo !== undefined) {
+        const ah = kHdr[a] ?? 0;
+        const bh = kHdr[b] ?? 0;
+        if (ah !== bh) return ah < bh ? -1 : 1;
+        const alo = kLo[a] ?? 0;
+        const blo = kLo[b] ?? 0;
+        return alo < blo ? -1 : alo > blo ? 1 : 0;
+      }
+      return this.#compareStored(keys, a, b);
+    };
+
+    // Fast O(tLen) path for `rank` before sorting: if every pending tail row ties the current
+    // k-th threshold, keep them directly in-place without sorting or copying `list[0..sLen-1]`.
+    if (!isDense && this.#isRank && sLen >= kLimit) {
+      const kthId = list[kLimit - 1] ?? 0;
+      let allTie = true;
+      for (let t = 0; t < tLen; t++) {
+        if (cmp(tail[t] ?? 0, kthId) !== 0) {
+          allTie = false;
+          break;
+        }
+      }
+      if (allTie) {
+        gs.sortedLen[g] = total;
+        return;
+      }
+    }
+
+    this.#sortTailIds(tail, tLen, fastI32);
+
+    const merge = this.#flushMerge;
+    merge.length = 0;
+    let outLen = 0;
+    let i = 0;
+    let j = 0;
+
+    if (isDense) {
+      const peerNext = this.#peerNext;
+      const peerTail = this.#peerTail;
+      const peerCount = this.#peerCount;
+      const emitDense = (id: number): void => {
+        if (outLen > 0) {
+          const prevRep = merge[outLen - 1] ?? 0;
+          if (cmp(id, prevRep) === 0) {
+            const pTail = peerTail[prevRep] ?? prevRep;
+            peerNext[pTail] = id;
+            peerTail[prevRep] = peerTail[id] ?? id;
+            peerCount[prevRep] = (peerCount[prevRep] ?? 1) + (peerCount[id] ?? 1);
+            return;
+          }
+        }
+        if (outLen < kLimit) {
+          merge[outLen++] = id;
+        } else {
+          this.#evicted += peerCount[id] ?? 1;
+        }
+      };
+      while (i < sLen && j < tLen) {
+        const a = list[i] ?? 0;
+        const b = tail[j] ?? 0;
+        if (cmp(a, b) <= 0) {
+          emitDense(a);
+          i++;
+        } else {
+          emitDense(b);
+          j++;
+        }
+      }
+      while (i < sLen) emitDense(list[i++] ?? 0);
+      while (j < tLen) emitDense(tail[j++] ?? 0);
+      list.length = outLen;
+      for (let m = 0; m < outLen; m++) list[m] = merge[m] ?? 0;
+      gs.sortedLen[g] = outLen;
+      gs.distinct[g] = outLen;
+      if (outLen === kLimit) {
+        const tailRep = list[kLimit - 1];
+        if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+      }
+      return;
+    }
+
+    // row_number / rank merge
+    const isRank = this.#isRank;
+    // Fast O(1) path for `rank` when all new tail rows tie with the current k-th threshold.
+    if (
+      isRank &&
+      sLen >= kLimit &&
+      cmp(tail[0] ?? 0, list[kLimit - 1] ?? 0) === 0 &&
+      cmp(tail[tLen - 1] ?? 0, list[kLimit - 1] ?? 0) === 0
+    ) {
+      gs.sortedLen[g] = total;
+      return;
+    }
+    const emitRow = (id: number): void => {
+      if (outLen < kLimit) {
+        merge[outLen++] = id;
+      } else if (isRank && cmp(id, merge[kLimit - 1] ?? 0) === 0) {
+        merge[outLen++] = id;
+      } else {
+        this.#evicted++;
+      }
+    };
+    while (i < sLen && j < tLen) {
+      const a = list[i] ?? 0;
+      const b = tail[j] ?? 0;
+      if (cmp(a, b) <= 0) {
+        emitRow(a);
+        i++;
+      } else {
+        emitRow(b);
+        j++;
+      }
+    }
+    while (i < sLen) emitRow(list[i++] ?? 0);
+    while (j < tLen) emitRow(tail[j++] ?? 0);
+    list.length = outLen;
+    for (let m = 0; m < outLen; m++) list[m] = merge[m] ?? 0;
+    gs.sortedLen[g] = outLen;
+    if (outLen >= kLimit) {
+      const kthId = list[kLimit - 1];
+      if (kthId !== undefined) this.#updateThreshold(g, kthId, gs, keys);
+    }
+  }
+
+  /** Flush all pending buffered tails synchronously (O(1) no-op when `#dirtyCount === 0`). */
+  #flushAllPending(): void {
+    if (!this.#useBuffered || this.#dirtyCount === 0) return;
     const groups = this.#parts.groups;
-    let liveCount = 0;
-    for (let g = 0; g < groups; g++) liveCount += this.#pRows[g]?.length ?? 0;
+    const sortedLen = this.#groupState.sortedLen;
+    for (let g = 0; g < groups; g++) {
+      const list = this.#pRows[g];
+      if (list !== undefined && list.length > (sortedLen[g] ?? 0)) {
+        this.#flushGroup(g);
+      }
+    }
+    this.#dirtyCount = 0;
+  }
+
+  /** Cooperatively flush all pending buffered tails in bounded slices. */
+  *#flushAllPendingJob(slice: Slice): SlicedJob<void> {
+    if (!this.#useBuffered || this.#dirtyCount === 0) return;
+    const groups = this.#parts.groups;
+    const sortedLen = this.#groupState.sortedLen;
+    let work = 0;
+    for (let g = 0; g < groups; g++) {
+      const list = this.#pRows[g];
+      if (list !== undefined && list.length > (sortedLen[g] ?? 0)) {
+        work += list.length;
+        this.#flushGroup(g);
+        if (work >= SLICE_ROWS) {
+          work = 0;
+          if (slice.due()) yield;
+        }
+      } else if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) {
+        yield;
+      }
+    }
+    this.#dirtyCount = 0;
+  }
+
+  /** Synchronous compaction helper for unit tests; WindowOperator uses `compactJob(slice)`. */
+  compact(): boolean {
+    const gen = this.compactJob(new Slice(Number.POSITIVE_INFINITY));
+    for (;;) {
+      const step = gen.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * Cooperatively compact dead evicted rows out of `this.store`, `#keys`, and `#peer*` in
+   * `SLICE_ROWS` chunks (<= 8 ms per slice). Leaves existing state intact on grant refusal or
+   * abort, releasing all temporary buffers cleanly in `finally`.
+   */
+  *compactJob(slice: Slice): SlicedJob<boolean> {
+    yield* this.#flushAllPendingJob(slice);
+    const groups = this.#parts.groups;
+    const useDensePeers = this.#useDensePeers;
+    const liveCount = this.liveRows;
     if (liveCount === this.#storedRows) {
       this.#evicted = 0;
-      this.#lastCompactAt = this.rowsIn;
       return true;
     }
     const cap = Math.max(liveCount, 64);
@@ -2605,79 +3299,176 @@ export class GroupedTopK {
     if (!this.charge.allocate(liveIdsBytes)) return false;
     const liveIds = new Int32Array(Math.max(liveCount, 1));
     const liveOwner = new WindowOwner(liveIds, this.charge, liveIdsBytes);
+    let nextKeysOwner: WindowOwner<object> | null = null;
+    let nextStore: ColumnStore | null = null;
+    let committed = false;
     try {
-      let pos = 0;
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (const id of list) liveIds[pos++] = id;
-      }
-      const oldKeys = this.#keys;
-      let nextExactBytes = 0;
+      // `#pRows` JS arrays are reused in place during compaction, so charge only the new typed
+      // key/peer arrays plus any net growth in `#pRows` slots (never double-charging `#pRows`).
+      const nextKeyBytes =
+        cap * this.#keyArrayBytes + Math.max(0, cap - this.#keyCap) * PROWS_SLOT_BYTES;
       const nextKeys = allocTopKKeys(
         this.orderBy,
         this.#keyIsDecimal,
         cap,
         this.charge,
-        this.#keyRowBytes,
-        (idx, dst) => {
-          const prev = oldKeys[idx];
-          if (prev === undefined) return;
-          for (let i = 0; i < liveCount; i++) {
-            const oldId = liveIds[i] ?? 0;
-            dst.hdr[i] = prev.hdr[oldId] ?? 0;
-            if (dst.isDecimal) {
-              const sc = prev.decScale?.[oldId] ?? -1;
-              if (dst.decScale !== null) dst.decScale[i] = sc;
-              if (dst.decSafe !== null) dst.decSafe[i] = prev.decSafe?.[oldId] ?? 0;
-              if (sc < 0 && prev.decExact !== null && dst.decExact !== null) {
-                const ex = prev.decExact.get(oldId);
+        nextKeyBytes,
+      );
+      if (nextKeys === null) return false;
+      const nextPeerNext = useDensePeers ? new Int32Array(cap) : this.#peerNext;
+      const nextPeerTail = useDensePeers ? new Int32Array(cap) : this.#peerTail;
+      const nextPeerCount = useDensePeers ? new Int32Array(cap) : this.#peerCount;
+      const keyViews = topKKeyViews(nextKeys);
+      if (useDensePeers) keyViews.push(nextPeerNext, nextPeerTail, nextPeerCount);
+      nextKeysOwner = new WindowOwner<object>(nextKeys, this.charge, nextKeyBytes);
+      nextKeysOwner.ownAll(keyViews);
+
+      // Phase 1 (sliced): collect live rowIds and prebuild contiguous peer chains for dense_rank.
+      let pos = 0;
+      if (useDensePeers) {
+        const oldPeerNext = this.#peerNext;
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (const rep of list) {
+            const newRep = pos;
+            let cur = rep;
+            let c = 0;
+            while (cur !== -1) {
+              if (pos >= liveCount) throw new RangeError("Circular dense_rank peer chain");
+              liveIds[pos] = cur;
+              const next = oldPeerNext[cur] ?? -1;
+              nextPeerNext[pos] = next !== -1 ? pos + 1 : -1;
+              pos++;
+              c++;
+              cur = next;
+              if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+            }
+            if (c > 0) {
+              nextPeerTail[newRep] = newRep + c - 1;
+              nextPeerCount[newRep] = c;
+            }
+          }
+          if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
+      } else {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (const id of list) {
+            liveIds[pos++] = id;
+            if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+          }
+          if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
+      }
+
+      // Phase 2 (sliced): gather live keys into `nextKeys`.
+      const oldKeys = this.#keys;
+      let nextExactBytes = 0;
+      for (let idx = 0; idx < nextKeys.length; idx++) {
+        const prev = oldKeys[idx];
+        const dst = nextKeys[idx];
+        if (prev === undefined || dst === undefined) continue;
+        for (let at = 0; at < liveCount; at += SLICE_ROWS) {
+          const end = Math.min(liveCount, at + SLICE_ROWS);
+          if (dst.isDecimal) {
+            const pHdr = prev.hdr;
+            const dHdr = dst.hdr;
+            const pScale = prev.decScale;
+            const dScale = dst.decScale;
+            const pSafe = prev.decSafe;
+            const dSafe = dst.decSafe;
+            const pEx = prev.decExact;
+            const dEx = dst.decExact;
+            for (let i = at; i < end; i++) {
+              const oldId = liveIds[i] ?? 0;
+              dHdr[i] = pHdr[oldId] ?? 0;
+              const sc = pScale?.[oldId] ?? -1;
+              if (dScale !== null) dScale[i] = sc;
+              if (dSafe !== null) dSafe[i] = pSafe?.[oldId] ?? 0;
+              if (sc < 0 && pEx !== null && dEx !== null) {
+                const ex = pEx.get(oldId);
                 if (ex !== undefined) {
-                  dst.decExact.set(i, ex);
+                  dEx.set(i, ex);
                   nextExactBytes += ex.bytes;
                 }
               }
-            } else {
-              dst.hi[i] = prev.hi[oldId] ?? 0;
-              dst.lo[i] = prev.lo[oldId] ?? 0;
+            }
+          } else {
+            const pHdr = prev.hdr;
+            const dHdr = dst.hdr;
+            const pHi = prev.hi;
+            const dHi = dst.hi;
+            const pLo = prev.lo;
+            const dLo = dst.lo;
+            for (let i = at; i < end; i++) {
+              const oldId = liveIds[i] ?? 0;
+              dHdr[i] = pHdr[oldId] ?? 0;
+              dHi[i] = pHi[oldId] ?? 0;
+              dLo[i] = pLo[oldId] ?? 0;
             }
           }
-        },
-      );
-      if (nextKeys === null) return false;
+          if (end < liveCount && slice.due()) yield;
+        }
+      }
 
+      // Phase 3 (sliced): copy live payload rows into `nextStore`.
       const storeTypes = this.#parts.storeTypes;
-      const nextStore = new ColumnStore(storeTypes, this.charge);
+      nextStore = new ColumnStore(storeTypes, this.charge);
       const cols = storeTypes.map((_, c) => c);
       let done = 0;
       while (done < liveCount) {
-        const taken = nextStore.appendFrom(this.store, cols, liveIds, done, liveCount - done);
-        if (taken === 0) {
-          nextStore.close();
-          this.charge.free(cap * this.#keyRowBytes);
-          return false;
-        }
+        const chunk = Math.min(SLICE_ROWS, liveCount - done);
+        const taken = nextStore.appendFrom(this.store, cols, liveIds, done, chunk);
+        if (taken === 0) return false;
         done += taken;
+        if (done < liveCount && slice.due()) yield;
       }
+
+      // Phase 4 (atomic commit, non-yielding): rewrite `#pRows` to compacted ids and swap stores.
       pos = 0;
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (let j = 0; j < list.length; j++) list[j] = pos++;
+      if (useDensePeers) {
+        const oldPeerCount = this.#peerCount;
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (let j = 0; j < list.length; j++) {
+            const oldRep = list[j] ?? 0;
+            const c = oldPeerCount[oldRep] ?? 1;
+            list[j] = pos;
+            pos += c;
+          }
+        }
+      } else {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (let j = 0; j < list.length; j++) list[j] = pos++;
+        }
       }
       const freedExact = this.#decExactBytes - nextExactBytes;
       if (freedExact > 0) this.charge.free(freedExact);
       this.#decExactBytes = nextExactBytes;
       this.store.close();
       this.store = nextStore;
-      this.#replaceKeys(nextKeys, cap);
+      const retireBytes =
+        this.#keyCap * this.#keyArrayBytes + Math.max(0, this.#keyCap - cap) * PROWS_SLOT_BYTES;
+      this.#replaceKeys(nextKeys, nextPeerNext, nextPeerTail, nextPeerCount, cap, retireBytes);
       this.#storedRows = liveCount;
+      this.#evictedBeforeCompact += this.#evicted;
       this.#evicted = 0;
-      this.#lastCompactAt = this.rowsIn;
+      this.#compactFailed = false;
       this.compactions++;
+      committed = true;
       return true;
     } finally {
       liveOwner.release();
+      if (!committed) {
+        this.#compactFailed = true;
+        nextStore?.close();
+        nextKeysOwner?.release();
+      }
     }
   }
 
@@ -2728,17 +3519,52 @@ export class GroupedTopK {
       if (denseFlat && this.#key0Layout === "i32" && k0Col.data.layout === "i32") {
         const vals = k0Col.data.values;
         const thresh = gs.threshI32;
-        for (let i = 0; i < count; i++) {
-          const g = gids[i] ?? 0;
-          if (full[g] === 2) {
-            if (sortsAfter(vals[i] ?? 0, thresh[g] ?? 0, desc, strictEq)) {
+        if (!desc) {
+          if (!strictEq) {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) > (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const g = gids[i] ?? 0;
+              if (full[g] === 2 && (vals[i] ?? 0) >= (thresh[g] ?? 0)) {
+                batchRejected++;
+                continue;
+              }
+              accept[accepted] = i;
+              keepGids[accepted] = g;
+              accepted++;
+            }
+          }
+        } else if (!strictEq) {
+          for (let i = 0; i < count; i++) {
+            const g = gids[i] ?? 0;
+            if (full[g] === 2 && (vals[i] ?? 0) < (thresh[g] ?? 0)) {
               batchRejected++;
               continue;
             }
+            accept[accepted] = i;
+            keepGids[accepted] = g;
+            accepted++;
           }
-          accept[accepted] = i;
-          keepGids[accepted] = g;
-          accepted++;
+        } else {
+          for (let i = 0; i < count; i++) {
+            const g = gids[i] ?? 0;
+            if (full[g] === 2 && (vals[i] ?? 0) <= (thresh[g] ?? 0)) {
+              batchRejected++;
+              continue;
+            }
+            accept[accepted] = i;
+            keepGids[accepted] = g;
+            accepted++;
+          }
         }
       } else if (denseFlat && this.#key0Layout === "f64" && k0Col.data.layout === "f64") {
         const vals = k0Col.data.values;
@@ -2781,6 +3607,44 @@ export class GroupedTopK {
           ) {
             batchRejected++;
             continue;
+          }
+          accept[accepted] = i;
+          keepGids[accepted] = g;
+          accepted++;
+        }
+      } else if (
+        denseFlat &&
+        this.#key0Layout === "decimal" &&
+        k0Col.data.layout === "decimal" &&
+        k0Col.data.coefficients.repr === "wide"
+      ) {
+        // Wide decimal (e.g. NUMERIC(18,4) or undeclared NUMERIC): any bigint with strict
+        // |Number(v)| < 2^53 - 1 converts losslessly to float64 and compares directly against a
+        // safe threshold of the same scale. Larger magnitudes or other scales pass to Stage 2.
+        const vals = k0Col.data.coefficients.values;
+        const data = k0Col.data;
+        const scale = data.scale ?? 0;
+        const scales = data.scale === null ? data.scales : null;
+        const specials = data.specials;
+        const thresh = gs.threshF64;
+        const threshScale = gs.threshScale;
+        const maxSafe = Number.MAX_SAFE_INTEGER;
+        for (let i = 0; i < count; i++) {
+          const g = gids[i] ?? 0;
+          if (
+            full[g] === 2 &&
+            threshScale[g] === (scales === null ? scale : (scales[i] ?? 0)) &&
+            (specials === null || specials[i] === 0)
+          ) {
+            const num = Number(vals[i] ?? 0n);
+            if (
+              num > -maxSafe &&
+              num < maxSafe &&
+              sortsAfter(num, thresh[g] ?? 0, desc, strictEq)
+            ) {
+              batchRejected++;
+              continue;
+            }
           }
           accept[accepted] = i;
           keepGids[accepted] = g;
@@ -2838,20 +3702,20 @@ export class GroupedTopK {
     if (accepted === 0) {
       this.rowsIn += count;
       this.rejected += batchRejected;
-      if (this.#evicted > 0 && this.rowsIn - this.#lastCompactAt >= 65536) this.#compact();
       return true;
     }
 
-    // Ensure key capacity for worst-case `accepted` rows before mutating candidate lists.
-    if (!this.#reserveKeys(this.#storedRows + accepted)) {
-      if (this.#evicted > 0 && this.#compact() && this.#reserveKeys(this.#storedRows + accepted)) {
-        // Compaction freed enough room to continue resident.
-      } else {
-        return false;
-      }
+    // Ensure key (and peer-link) capacity for worst-case `accepted` rows before mutating lists.
+    if (!this.#reserveKeys(this.#storedRows + accepted)) return false;
+
+    if (this.#useBuffered) {
+      return this.#addBufferedStage2(batch, count, accepted, batchRejected);
+    }
+    if (this.#useDensePeers) {
+      return this.#addDenseStage2(batch, count, accepted, batchRejected);
     }
 
-    // Stage 2: exact per-row admission against live partition lists (handles in-batch tightening).
+    // Stage 2 (non-dense k <= 16): exact per-row admission against live partition lists.
     const keys = this.#keys;
     const kLimit = this.k;
     const baseRow = this.#storedRows;
@@ -2866,19 +3730,18 @@ export class GroupedTopK {
       this.#storeCanGrowInChunk ||
       usedInChunk === 0 ||
       usedInChunk + accepted > this.store.chunkRows ||
-      this.#keyIsDecimal.some(Boolean);
-    const mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null = canFail
-      ? []
-      : null;
-    const seenMutated: Set<number> | null = canFail ? new Set<number>() : null;
+      this.#hasDecimalKey;
+
+    let mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null = null;
+    let seenMutated: Set<number> | null = null;
     const savedEvicted = this.#evicted;
 
-    // Fast single-key i32 dense flat Stage 2 (e.g. win_rank: ORDER BY i06 DESC).
+    // Fast single-key i32 dense flat Stage 2 (`row_number` / `rank`).
     const k0Vec = orderCols[0];
     const kd0 = keys[0];
     const fastI32Stage2 =
-      !isDenseRank &&
       singleKey &&
+      !isDenseRank &&
       kd0 !== undefined &&
       k0Vec?.form === "flat" &&
       k0Vec.validity === null &&
@@ -2886,7 +3749,12 @@ export class GroupedTopK {
       k0Vec.data.layout === "i32";
 
     const snapshotGroup = (g: number, list: number[], prevDistinct: number): void => {
-      if (seenMutated !== null && mutatedGroups !== null && !seenMutated.has(g)) {
+      if (!canFail) return;
+      if (seenMutated === null || mutatedGroups === null) {
+        seenMutated = new Set<number>();
+        mutatedGroups = [];
+      }
+      if (!seenMutated.has(g)) {
         seenMutated.add(g);
         mutatedGroups.push({ g, prev: list.slice(), prevDistinct });
       }
@@ -2917,7 +3785,7 @@ export class GroupedTopK {
       } else {
         while (pos > 0 && !before(list[pos - 1] ?? 0)) pos--;
       }
-      list.splice(pos, 0, newId);
+      insertAt(list, pos, newId);
       if (fullList) {
         if (!isRank) {
           list.pop();
@@ -2943,32 +3811,66 @@ export class GroupedTopK {
       const { hdr: kHdr, hi: kHi, lo: kLo } = kd0;
       const desc = this.#key0Desc;
       const hConst = desc ? 0xffff_ffff : 0;
+      const threshI32 = gs.threshI32;
+      const singleTop = kLimit === 1 && !isRank;
       for (let a = 0; a < accepted; a++) {
         const row = accept[a] ?? 0;
         const g = keepGids[a] ?? 0;
+        const rawVal = vals[row] ?? 0;
+        if (full[g] === 2 && sortsAfter(rawVal, threshI32[g] ?? 0, desc, !isRank)) {
+          batchRejected++;
+          continue;
+        }
         const list = this.#pRows[g];
         if (list === undefined) continue;
-        let loWord = ((vals[row] ?? 0) ^ 0x8000_0000) >>> 0;
+        let loWord = (rawVal ^ 0x8000_0000) >>> 0;
         if (desc) loWord = ~loWord >>> 0;
         const fullList = list.length >= kLimit;
         let cmp = -1;
         if (fullList) {
           const kthId = list[kLimit - 1] ?? 0;
           const sh = kHdr[kthId] ?? 0;
-          cmp =
-            sh !== 1
-              ? 1 < sh
-                ? -1
-                : 1
-              : loWord < (kLo[kthId] ?? 0)
-                ? -1
-                : loWord > (kLo[kthId] ?? 0)
-                  ? 1
-                  : 0;
+          const slo = kLo[kthId] ?? 0;
+          cmp = sh !== 1 ? (1 < sh ? -1 : 1) : loWord < slo ? -1 : loWord > slo ? 1 : 0;
           if (cmp > 0 || (cmp === 0 && !isRank)) {
             batchRejected++;
             continue;
           }
+        }
+        if (singleTop) {
+          snapshotGroup(g, list, distinct[g] ?? 0);
+          if (fullList) {
+            const prevId = list[0] ?? 0;
+            if (prevId >= baseRow) {
+              // Replace an unstored winner from this same batch in place (avoids store copy & eviction).
+              keep[prevId - baseRow] = row;
+              kHdr[prevId] = 1;
+              kHi[prevId] = hConst;
+              kLo[prevId] = loWord;
+              batchRejected++;
+            } else {
+              const newId = baseRow + kept;
+              keep[kept++] = row;
+              kHdr[newId] = 1;
+              kHi[newId] = hConst;
+              kLo[newId] = loWord;
+              list[0] = newId;
+              this.#evicted++;
+            }
+          } else {
+            const newId = baseRow + kept;
+            keep[kept++] = row;
+            kHdr[newId] = 1;
+            kHi[newId] = hConst;
+            kLo[newId] = loWord;
+            list.push(newId);
+          }
+          gs.full[g] = 2;
+          gs.threshHdr[g] = 1;
+          gs.threshHi[g] = hConst;
+          gs.threshLo[g] = loWord;
+          threshI32[g] = rawVal;
+          continue;
         }
         const newId = baseRow + kept;
         keep[kept++] = row;
@@ -2976,22 +3878,42 @@ export class GroupedTopK {
         kHi[newId] = hConst;
         kLo[newId] = loWord;
         snapshotGroup(g, list, distinct[g] ?? 0);
-        insertAndTrim(
-          g,
-          list,
-          newId,
-          fullList,
-          cmp,
-          (prevId) => {
-            const ph = kHdr[prevId] ?? 0;
-            return ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord);
-          },
-          (tailId, kthId) => {
-            const th = kHdr[tailId] ?? 0;
+        if (fullList && cmp === 0) {
+          list.push(newId);
+          continue;
+        }
+        let pos = fullList ? kLimit - 1 : list.length;
+        while (pos > 0) {
+          const prevId = list[pos - 1] ?? 0;
+          const ph = kHdr[prevId] ?? 0;
+          if (ph < 1 || (ph === 1 && (kLo[prevId] ?? 0) <= loWord)) break;
+          pos--;
+        }
+        insertAt(list, pos, newId);
+        if (fullList) {
+          if (!isRank) {
+            list.pop();
+            this.#evicted++;
+          } else {
+            const kthId = list[kLimit - 1] ?? 0;
             const nkh = kHdr[kthId] ?? 0;
-            return !(th < nkh || (th === nkh && (kLo[tailId] ?? 0) <= (kLo[kthId] ?? 0)));
-          },
-        );
+            const nklo = kLo[kthId] ?? 0;
+            let end = list.length;
+            while (end > kLimit) {
+              const tailId = list[end - 1] ?? 0;
+              const th = kHdr[tailId] ?? 0;
+              if (th < nkh || (th === nkh && (kLo[tailId] ?? 0) <= nklo)) break;
+              end--;
+            }
+            if (end < list.length) {
+              this.#evicted += list.length - end;
+              list.length = end;
+            }
+          }
+          this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+        } else if (list.length === kLimit) {
+          this.#updateThreshold(g, list[kLimit - 1] ?? 0, gs, keys);
+        }
       }
     } else {
       // The live key-0 check: a partition's threshold tightens inside a batch (Stage 1 only saw
@@ -3007,27 +3929,26 @@ export class GroupedTopK {
       const liveF64 =
         this.#key0Layout === "f64" && liveData?.layout === "f64" ? liveData.values : null;
       const liveDec =
-        this.#key0Layout === "decimal" &&
-        liveData?.layout === "decimal" &&
-        liveData.coefficients.repr === "safe"
-          ? liveData
-          : null;
+        this.#key0Layout === "decimal" && liveData?.layout === "decimal" ? liveData : null;
       const decVals = liveDec?.coefficients.repr === "safe" ? liveDec.coefficients.values : null;
+      const decWide = liveDec?.coefficients.repr === "wide" ? liveDec.coefficients.values : null;
       const decScale = liveDec?.scale ?? 0;
       const decScales = liveDec?.scale === null ? liveDec.scales : null;
       const decSpecials = liveDec?.specials ?? null;
-      const hasLive = liveI32 !== null || liveF64 !== null || decVals !== null;
+      const hasLive = liveI32 !== null || liveF64 !== null || decVals !== null || decWide !== null;
+      const maxSafe = Number.MAX_SAFE_INTEGER;
       const desc0 = this.#key0Desc;
       const strictEq = !keepTies && singleKey;
       const threshI32 = gs.threshI32;
       const threshF64 = gs.threshF64;
       const threshScale = gs.threshScale;
+      const inPlaceSingle = kLimit === 1 && !isRank && !this.#hasDecimalKey;
       for (let a = 0; a < accepted; a++) {
         const row = accept[a] ?? 0;
         const g = orderLen === 0 && keepTies ? (gids[a] ?? 0) : (keepGids[a] ?? 0);
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
         if (orderLen === 0) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
           if (!keepTies && list.length >= kLimit) {
             batchRejected++;
             continue;
@@ -3042,18 +3963,30 @@ export class GroupedTopK {
         if (
           hasLive &&
           full[g] === 2 &&
-          (liveValid === null || ((liveValid[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) &&
-          (liveI32 !== null
-            ? sortsAfter(liveI32[row] ?? 0, threshI32[g] ?? 0, desc0, strictEq)
-            : liveF64 !== null
-              ? floatSortsAfter(liveF64[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq)
-              : decVals !== null &&
-                threshScale[g] === (decScales === null ? decScale : (decScales[row] ?? 0)) &&
-                (decSpecials === null || decSpecials[row] === 0) &&
-                sortsAfter(decVals[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq))
+          (liveValid === null || ((liveValid[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0)
         ) {
-          batchRejected++;
-          continue;
+          let rejectLive = false;
+          if (liveI32 !== null) {
+            rejectLive = sortsAfter(liveI32[row] ?? 0, threshI32[g] ?? 0, desc0, strictEq);
+          } else if (liveF64 !== null) {
+            rejectLive = floatSortsAfter(liveF64[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq);
+          } else if (
+            threshScale[g] === (decScales === null ? decScale : (decScales[row] ?? 0)) &&
+            (decSpecials === null || decSpecials[row] === 0)
+          ) {
+            if (decVals !== null) {
+              rejectLive = sortsAfter(decVals[row] ?? 0, threshF64[g] ?? 0, desc0, strictEq);
+            } else if (decWide !== null) {
+              const num = Number(decWide[row] ?? 0n);
+              if (num > -maxSafe && num < maxSafe) {
+                rejectLive = sortsAfter(num, threshF64[g] ?? 0, desc0, strictEq);
+              }
+            }
+          }
+          if (rejectLive) {
+            batchRejected++;
+            continue;
+          }
         }
         for (let j = 0; j < orderLen; j++) {
           const o = orderBy[j];
@@ -3066,71 +3999,39 @@ export class GroupedTopK {
             normalizeOne(col, row, o.direction === "desc", o.nulls === "first" ? 0 : 2, outKey);
           }
         }
-        if (isDenseRank) {
-          const distNow = distinct[g] ?? 0;
-          const fullDist = distNow >= kLimit;
-          const cmp = fullDist ? this.#compareTmpToStored(keys, list[list.length - 1] ?? 0) : -1;
-          if (fullDist && cmp > 0) {
-            batchRejected++;
-            continue;
-          }
-          const newId = baseRow + kept;
-          if (!this.#storeTuple(keys, newId)) {
-            chargeFailed = true;
-            break;
-          }
-          keep[kept++] = row;
-          snapshotGroup(g, list, distNow);
-          if (fullDist && cmp === 0) {
-            list.push(newId);
-          } else {
-            let pos = fullDist ? list.length - 1 : list.length;
-            while (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) < 0) pos--;
-            const isPeer =
-              (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) === 0) ||
-              (pos < list.length && this.#compareStored(keys, newId, list[pos] ?? 0) === 0);
-            list.splice(pos, 0, newId);
-            if (!isPeer) {
-              if (fullDist) {
-                const oldLast = list[list.length - 1] ?? 0;
-                let end = list.length - 1;
-                while (end > 0 && this.#compareStored(keys, list[end - 1] ?? 0, oldLast) === 0)
-                  end--;
-                this.#evicted += list.length - end;
-                list.length = end;
-                this.#updateThreshold(g, list[list.length - 1] ?? 0, gs, keys);
-              } else {
-                const nextDist = distNow + 1;
-                distinct[g] = nextDist;
-                if (nextDist === kLimit)
-                  this.#updateThreshold(g, list[list.length - 1] ?? 0, gs, keys);
-              }
-            }
-          }
-        } else {
-          const fullList = list.length >= kLimit;
-          const cmp = fullList ? this.#compareTmpToStored(keys, list[kLimit - 1] ?? 0) : -1;
-          if (fullList && (cmp > 0 || (cmp === 0 && !isRank))) {
-            batchRejected++;
-            continue;
-          }
-          const newId = baseRow + kept;
-          if (!this.#storeTuple(keys, newId)) {
-            chargeFailed = true;
-            break;
-          }
-          keep[kept++] = row;
-          snapshotGroup(g, list, distinct[g] ?? 0);
-          insertAndTrim(
-            g,
-            list,
-            newId,
-            fullList,
-            cmp,
-            (prevId) => this.#compareStored(keys, newId, prevId) >= 0,
-            (tailId, kthId) => this.#compareStored(keys, tailId, kthId) > 0,
-          );
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        const fullList = list.length >= kLimit;
+        const cmp = fullList ? this.#compareTmpToStored(keys, list[kLimit - 1] ?? 0) : -1;
+        if (fullList && (cmp > 0 || (cmp === 0 && !isRank))) {
+          batchRejected++;
+          continue;
         }
+        if (inPlaceSingle && fullList && (list[0] ?? 0) >= baseRow) {
+          const prevId = list[0] ?? 0;
+          snapshotGroup(g, list, distinct[g] ?? 0);
+          keep[prevId - baseRow] = row;
+          this.#storeTuple(keys, prevId);
+          this.#updateThreshold(g, prevId, gs, keys);
+          batchRejected++;
+          continue;
+        }
+        const newId = baseRow + kept;
+        if (!this.#storeTuple(keys, newId)) {
+          chargeFailed = true;
+          break;
+        }
+        keep[kept++] = row;
+        snapshotGroup(g, list, distinct[g] ?? 0);
+        insertAndTrim(
+          g,
+          list,
+          newId,
+          fullList,
+          cmp,
+          (prevId) => this.#compareStored(keys, newId, prevId) >= 0,
+          (tailId, kthId) => this.#compareStored(keys, tailId, kthId) > 0,
+        );
       }
     }
 
@@ -3171,7 +4072,6 @@ export class GroupedTopK {
 
     if (chargeFailed) {
       rollbackBatch();
-      if (this.#evicted > 0 && this.#compact()) return this.add(batch);
       return false;
     }
 
@@ -3181,10 +4081,6 @@ export class GroupedTopK {
       if (taken < kept) {
         this.store.truncate(savedBase);
         rollbackBatch();
-        // Try compacting dead rows once before giving up and falling back.
-        if (this.#evicted > 0 && this.#compact()) {
-          return this.add(batch);
-        }
         return false;
       }
       this.#storedRows = savedBase + kept;
@@ -3192,55 +4088,671 @@ export class GroupedTopK {
 
     this.rowsIn += count;
     this.rejected += batchRejected;
-    if (
-      this.#evicted >= 16384 ||
-      (this.#evicted > 0 && this.rowsIn - this.#lastCompactAt >= 65536)
-    ) {
-      this.#compact();
-    }
     return true;
   }
 
-  /** Build sorted partition & candidate emission plan (charged); null when grant refuses. */
+  /**
+   * Inline `dense_rank` Stage 2 + flat undo rollback for `k <= 16` (`#useDensePeers === true`).
+   * Split from `add()` so both `row_number`/`rank` and `dense_rank` hot paths stay small for TurboFan.
+   */
+  #addDenseStage2(batch: Batch, count: number, accepted: number, batchRejected: number): boolean {
+    const { accept, keep, keepGids, undoKind, undoA, undoB, undoTouched } = this.#batchScratch;
+    const gs = this.#groupState;
+    const full = gs.full;
+    const distinct = gs.distinct;
+    const orderBy = this.orderBy;
+    const orderLen = orderBy.length;
+    const keys = this.#keys;
+    const kLimit = this.k;
+    const baseRow = this.#storedRows;
+    const savedBase = baseRow;
+    const savedEvicted = this.#evicted;
+    const orderCols = orderBy.map((o) => columnOf(batch.columns, o.column));
+    const tuple = this.#tmpTuple;
+    const usedInChunk = this.store.rows % this.store.chunkRows;
+    const trackDenseUndo =
+      this.#storeCanGrowInChunk ||
+      usedInChunk === 0 ||
+      usedInChunk + accepted > this.store.chunkRows ||
+      this.#hasDecimalKey;
+    const peerNext = this.#peerNext;
+    const peerTail = this.#peerTail;
+    const peerCount = this.#peerCount;
+    const k0Vec = orderCols[0];
+    const kd0 = keys[0];
+    const fastI32Dense =
+      orderLen === 1 &&
+      kd0 !== undefined &&
+      k0Vec?.form === "flat" &&
+      k0Vec.validity === null &&
+      this.#key0Layout === "i32" &&
+      k0Vec.data.layout === "i32";
+
+    let kept = 0;
+    let undoLen = 0;
+    let touchedLen = 0;
+    let chargeFailed = false;
+
+    if (fastI32Dense) {
+      const vals = (k0Vec.data as { layout: "i32"; values: Int32Array }).values;
+      const { hdr: kHdr, hi: kHi, lo: kLo } = kd0;
+      const desc = this.#key0Desc;
+      const hConst = desc ? 0xffff_ffff : 0;
+      const threshI32 = gs.threshI32;
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = keepGids[a] ?? 0;
+        if (full[g] === 2 && sortsAfter(vals[row] ?? 0, threshI32[g] ?? 0, desc, false)) {
+          batchRejected++;
+          continue;
+        }
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        let loWord = ((vals[row] ?? 0) ^ 0x8000_0000) >>> 0;
+        if (desc) loWord = ~loWord >>> 0;
+        const distNow = list.length;
+        const fullDist = distNow >= kLimit;
+        let cmp = -1;
+        let lastRep = -1;
+        if (fullDist) {
+          lastRep = list[distNow - 1] ?? 0;
+          const sh = kHdr[lastRep] ?? 0;
+          const slo = kLo[lastRep] ?? 0;
+          cmp = sh !== 1 ? (1 < sh ? -1 : 1) : loWord < slo ? -1 : loWord > slo ? 1 : 0;
+          if (cmp > 0) {
+            batchRejected++;
+            continue;
+          }
+        }
+        const newId = baseRow + kept;
+        keep[kept++] = row;
+        kHdr[newId] = 1;
+        kHi[newId] = hConst;
+        kLo[newId] = loWord;
+        peerNext[newId] = -1;
+        peerTail[newId] = newId;
+        peerCount[newId] = 1;
+        if (fullDist && cmp === 0) {
+          const prevTail = peerTail[lastRep] ?? lastRep;
+          peerNext[prevTail] = newId;
+          peerTail[lastRep] = newId;
+          peerCount[lastRep] = (peerCount[lastRep] ?? 1) + 1;
+          if (trackDenseUndo) {
+            undoKind[undoLen] = 0;
+            undoA[undoLen] = lastRep;
+            undoB[undoLen] = prevTail;
+            undoLen++;
+          }
+        } else {
+          let lo = 0;
+          let hi = fullDist ? distNow - 1 : distNow;
+          let matchedRep = -1;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const rep = list[mid] ?? 0;
+            this.denseComparisons++;
+            const sh = kHdr[rep] ?? 0;
+            const slo = kLo[rep] ?? 0;
+            const c = sh !== 1 ? (1 < sh ? -1 : 1) : loWord < slo ? -1 : loWord > slo ? 1 : 0;
+            if (c === 0) {
+              matchedRep = rep;
+              break;
+            }
+            if (c < 0) hi = mid;
+            else lo = mid + 1;
+          }
+          if (matchedRep !== -1) {
+            const prevTail = peerTail[matchedRep] ?? matchedRep;
+            peerNext[prevTail] = newId;
+            peerTail[matchedRep] = newId;
+            peerCount[matchedRep] = (peerCount[matchedRep] ?? 1) + 1;
+            if (trackDenseUndo) {
+              undoKind[undoLen] = 0;
+              undoA[undoLen] = matchedRep;
+              undoB[undoLen] = prevTail;
+              undoLen++;
+            }
+          } else {
+            insertAt(list, lo, newId);
+            if (trackDenseUndo) {
+              undoTouched[touchedLen++] = g;
+              undoKind[undoLen] = 1;
+              undoA[undoLen] = g;
+              undoB[undoLen] = lo;
+              undoLen++;
+            }
+            if (fullDist) {
+              const evictedRep = list.pop();
+              if (evictedRep !== undefined) {
+                this.#evicted += peerCount[evictedRep] ?? 1;
+                if (trackDenseUndo) {
+                  undoKind[undoLen] = 2;
+                  undoA[undoLen] = g;
+                  undoB[undoLen] = evictedRep;
+                  undoLen++;
+                }
+              }
+              const tailRep = list[list.length - 1];
+              if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+            } else {
+              const nextDist = list.length;
+              distinct[g] = nextDist;
+              if (nextDist === kLimit) {
+                const tailRep = list[kLimit - 1];
+                if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      const live = k0Vec?.form === "flat" ? k0Vec : null;
+      const liveData = live?.data;
+      const liveValid = live?.validity ?? null;
+      const liveI32 =
+        this.#key0Layout === "i32" && liveData?.layout === "i32" ? liveData.values : null;
+      const liveF64 =
+        this.#key0Layout === "f64" && liveData?.layout === "f64" ? liveData.values : null;
+      const liveDec =
+        this.#key0Layout === "decimal" && liveData?.layout === "decimal" ? liveData : null;
+      const decVals = liveDec?.coefficients.repr === "safe" ? liveDec.coefficients.values : null;
+      const decWide = liveDec?.coefficients.repr === "wide" ? liveDec.coefficients.values : null;
+      const decScale = liveDec?.scale ?? 0;
+      const decScales = liveDec?.scale === null ? liveDec.scales : null;
+      const decSpecials = liveDec?.specials ?? null;
+      const hasLive = liveI32 !== null || liveF64 !== null || decVals !== null || decWide !== null;
+      const maxSafe = Number.MAX_SAFE_INTEGER;
+      const desc0 = this.#key0Desc;
+      const threshI32 = gs.threshI32;
+      const threshF64 = gs.threshF64;
+      const threshScale = gs.threshScale;
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = keepGids[a] ?? 0;
+        if (
+          hasLive &&
+          full[g] === 2 &&
+          (liveValid === null || ((liveValid[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0)
+        ) {
+          let rejectLive = false;
+          if (liveI32 !== null) {
+            rejectLive = sortsAfter(liveI32[row] ?? 0, threshI32[g] ?? 0, desc0, false);
+          } else if (liveF64 !== null) {
+            rejectLive = floatSortsAfter(liveF64[row] ?? 0, threshF64[g] ?? 0, desc0, false);
+          } else if (
+            threshScale[g] === (decScales === null ? decScale : (decScales[row] ?? 0)) &&
+            (decSpecials === null || decSpecials[row] === 0)
+          ) {
+            if (decVals !== null) {
+              rejectLive = sortsAfter(decVals[row] ?? 0, threshF64[g] ?? 0, desc0, false);
+            } else if (decWide !== null) {
+              const num = Number(decWide[row] ?? 0n);
+              if (num > -maxSafe && num < maxSafe) {
+                rejectLive = sortsAfter(num, threshF64[g] ?? 0, desc0, false);
+              }
+            }
+          }
+          if (rejectLive) {
+            batchRejected++;
+            continue;
+          }
+        }
+        for (let j = 0; j < orderLen; j++) {
+          const o = orderBy[j];
+          const col = orderCols[j];
+          const outKey = tuple[j];
+          if (o === undefined || col === undefined || outKey === undefined) continue;
+          if (this.#keyIsDecimal[j]) {
+            readDecimalKey(col, row, o.nulls === "first" ? 0 : 2, outKey);
+          } else {
+            normalizeOne(col, row, o.direction === "desc", o.nulls === "first" ? 0 : 2, outKey);
+          }
+        }
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        const distNow = list.length;
+        const fullDist = distNow >= kLimit;
+        const lastRep = fullDist ? (list[distNow - 1] ?? -1) : -1;
+        const cmp = fullDist && lastRep !== -1 ? this.#compareTmpToStored(keys, lastRep) : -1;
+        if (fullDist && cmp > 0) {
+          batchRejected++;
+          continue;
+        }
+        const newId = baseRow + kept;
+        if (!this.#storeTuple(keys, newId)) {
+          chargeFailed = true;
+          break;
+        }
+        keep[kept++] = row;
+        peerNext[newId] = -1;
+        peerTail[newId] = newId;
+        peerCount[newId] = 1;
+        if (fullDist && cmp === 0 && lastRep !== -1) {
+          const prevTail = peerTail[lastRep] ?? lastRep;
+          peerNext[prevTail] = newId;
+          peerTail[lastRep] = newId;
+          peerCount[lastRep] = (peerCount[lastRep] ?? 1) + 1;
+          if (trackDenseUndo) {
+            undoKind[undoLen] = 0;
+            undoA[undoLen] = lastRep;
+            undoB[undoLen] = prevTail;
+            undoLen++;
+          }
+        } else {
+          let lo = 0;
+          let hi = fullDist ? distNow - 1 : distNow;
+          let matchedRep = -1;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const rep = list[mid] ?? 0;
+            this.denseComparisons++;
+            const c = this.#compareStored(keys, newId, rep);
+            if (c === 0) {
+              matchedRep = rep;
+              break;
+            }
+            if (c < 0) hi = mid;
+            else lo = mid + 1;
+          }
+          if (matchedRep !== -1) {
+            const prevTail = peerTail[matchedRep] ?? matchedRep;
+            peerNext[prevTail] = newId;
+            peerTail[matchedRep] = newId;
+            peerCount[matchedRep] = (peerCount[matchedRep] ?? 1) + 1;
+            if (trackDenseUndo) {
+              undoKind[undoLen] = 0;
+              undoA[undoLen] = matchedRep;
+              undoB[undoLen] = prevTail;
+              undoLen++;
+            }
+          } else {
+            insertAt(list, lo, newId);
+            if (trackDenseUndo) {
+              undoTouched[touchedLen++] = g;
+              undoKind[undoLen] = 1;
+              undoA[undoLen] = g;
+              undoB[undoLen] = lo;
+              undoLen++;
+            }
+            if (fullDist) {
+              const evictedRep = list.pop();
+              if (evictedRep !== undefined) {
+                this.#evicted += peerCount[evictedRep] ?? 1;
+                if (trackDenseUndo) {
+                  undoKind[undoLen] = 2;
+                  undoA[undoLen] = g;
+                  undoB[undoLen] = evictedRep;
+                  undoLen++;
+                }
+              }
+              const tailRep = list[list.length - 1];
+              if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+            } else {
+              const nextDist = list.length;
+              distinct[g] = nextDist;
+              if (nextDist === kLimit) {
+                const tailRep = list[kLimit - 1];
+                if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const rollbackDense = (): void => {
+      for (const kd of keys) {
+        if (kd.decExact === null || kd.decExact.size === 0) continue;
+        for (let id = savedBase; id < savedBase + kept; id++) {
+          const ex = kd.decExact.get(id);
+          if (ex !== undefined) {
+            kd.decExact.delete(id);
+            this.charge.free(ex.bytes);
+            this.#decExactBytes -= ex.bytes;
+          }
+        }
+      }
+      for (let i = undoLen - 1; i >= 0; i--) {
+        const kind = undoKind[i];
+        const a = undoA[i] ?? 0;
+        const b = undoB[i] ?? 0;
+        if (kind === 0) {
+          peerNext[b] = -1;
+          peerTail[a] = b;
+          peerCount[a] = (peerCount[a] ?? 1) - 1;
+        } else if (kind === 1) {
+          this.#pRows[a]?.splice(b, 1);
+        } else {
+          this.#pRows[a]?.push(b);
+        }
+      }
+      for (let t = 0; t < touchedLen; t++) {
+        const g = undoTouched[t] ?? 0;
+        const list = this.#pRows[g];
+        const distCount = list?.length ?? 0;
+        distinct[g] = distCount;
+        if (distCount >= kLimit && list !== undefined) {
+          const tailRep = list[kLimit - 1];
+          if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+        } else {
+          gs.full[g] = 0;
+          gs.threshScale[g] = -1;
+        }
+      }
+      this.#evicted = savedEvicted;
+    };
+
+    if (chargeFailed) {
+      rollbackDense();
+      return false;
+    }
+
+    if (kept > 0) {
+      const columns = this.#parts.maskColumns(batch.columns, batch.length);
+      const taken = this.store.append(columns, keep, 0, kept);
+      if (taken < kept) {
+        this.store.truncate(savedBase);
+        rollbackDense();
+        return false;
+      }
+      this.#storedRows = savedBase + kept;
+    }
+
+    this.rowsIn += count;
+    this.rejected += batchRejected;
+    return true;
+  }
+
+  /**
+   * Buffered Stage 2 + store append + post-flush for `k > 16` (`#useBuffered === true`).
+   * Split from `add()` so both the `k <= 16` inline path and the `k > 16` buffered path stay
+   * small enough for full TurboFan inlining.
+   */
+  #addBufferedStage2(
+    batch: Batch,
+    count: number,
+    accepted: number,
+    batchRejected: number,
+  ): boolean {
+    const { accept, keep, keepGids, undoA, undoTouched } = this.#batchScratch;
+    const gs = this.#groupState;
+    const full = gs.full;
+    const sortedLen = gs.sortedLen;
+    const touchGen = gs.touchGen;
+    const orderBy = this.orderBy;
+    const orderLen = orderBy.length;
+    const keys = this.#keys;
+    const kLimit = this.k;
+    const isRank = this.#isRank;
+    const keepTies = this.#keepTies;
+    const useDensePeers = this.#useDensePeers;
+    const peerNext = this.#peerNext;
+    const peerTail = this.#peerTail;
+    const peerCount = this.#peerCount;
+    const baseRow = this.#storedRows;
+    const savedBase = baseRow;
+    const orderCols = orderBy.map((o) => columnOf(batch.columns, o.column));
+    const tuple = this.#tmpTuple;
+    let batchGen = ++this.#batchGen >>> 0;
+    if (batchGen === 0) {
+      touchGen.fill(0);
+      this.#batchGen = 1;
+      batchGen = 1;
+    }
+    const k0Vec = orderCols[0];
+    const kd0 = keys[0];
+    const fastI32Single =
+      orderLen === 1 &&
+      kd0 !== undefined &&
+      k0Vec?.form === "flat" &&
+      k0Vec.validity === null &&
+      this.#key0Layout === "i32" &&
+      k0Vec.data.layout === "i32";
+
+    let kept = 0;
+    let dirtyAdded = 0;
+    let touchedLen = 0;
+    let chargeFailed = false;
+
+    if (fastI32Single) {
+      const vals = (k0Vec.data as { layout: "i32"; values: Int32Array }).values;
+      const { hdr: kHdr, hi: kHi, lo: kLo } = kd0;
+      const desc = this.#key0Desc;
+      const hConst = desc ? 0xffff_ffff : 0;
+      const threshI32 = gs.threshI32;
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = keepGids[a] ?? 0;
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        const rawVal = vals[row] ?? 0;
+        let loWord = (rawVal ^ 0x8000_0000) >>> 0;
+        if (desc) loWord = ~loWord >>> 0;
+        const newId = baseRow + kept;
+        keep[kept++] = row;
+        kHdr[newId] = 1;
+        kHi[newId] = hConst;
+        kLo[newId] = loWord;
+        if (useDensePeers) {
+          peerNext[newId] = -1;
+          peerTail[newId] = newId;
+          peerCount[newId] = 1;
+        }
+        if (touchGen[g] !== batchGen) {
+          touchGen[g] = batchGen;
+          undoTouched[touchedLen] = g;
+          undoA[touchedLen] = list.length;
+          touchedLen++;
+        }
+        const wasSorted = isRank && full[g] === 2 && list.length === (sortedLen[g] ?? 0);
+        list.push(newId);
+        if (wasSorted && rawVal === (threshI32[g] ?? 0)) {
+          sortedLen[g] = list.length;
+        } else {
+          dirtyAdded++;
+        }
+      }
+    } else {
+      for (let a = 0; a < accepted; a++) {
+        const row = accept[a] ?? 0;
+        const g = keepGids[a] ?? 0;
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (let j = 0; j < orderLen; j++) {
+          const o = orderBy[j];
+          const col = orderCols[j];
+          const outKey = tuple[j];
+          if (o === undefined || col === undefined || outKey === undefined) continue;
+          if (this.#keyIsDecimal[j]) {
+            readDecimalKey(col, row, o.nulls === "first" ? 0 : 2, outKey);
+          } else {
+            normalizeOne(col, row, o.direction === "desc", o.nulls === "first" ? 0 : 2, outKey);
+          }
+        }
+        const sLen = sortedLen[g] ?? 0;
+        if (full[g] !== 0 && sLen >= kLimit) {
+          const cmp = this.#compareTmpToStored(keys, list[kLimit - 1] ?? 0);
+          if (cmp > 0 || (cmp === 0 && !keepTies)) {
+            batchRejected++;
+            continue;
+          }
+        }
+        const newId = baseRow + kept;
+        if (!this.#storeTuple(keys, newId)) {
+          chargeFailed = true;
+          break;
+        }
+        keep[kept++] = row;
+        if (useDensePeers) {
+          peerNext[newId] = -1;
+          peerTail[newId] = newId;
+          peerCount[newId] = 1;
+        }
+        if (touchGen[g] !== batchGen) {
+          touchGen[g] = batchGen;
+          undoTouched[touchedLen] = g;
+          undoA[touchedLen] = list.length;
+          touchedLen++;
+        }
+        list.push(newId);
+        dirtyAdded++;
+      }
+    }
+
+    const rollbackBuffered = (): void => {
+      for (const kd of keys) {
+        if (kd.decExact === null || kd.decExact.size === 0) continue;
+        for (let id = savedBase; id < savedBase + kept; id++) {
+          const ex = kd.decExact.get(id);
+          if (ex !== undefined) {
+            kd.decExact.delete(id);
+            this.charge.free(ex.bytes);
+            this.#decExactBytes -= ex.bytes;
+          }
+        }
+      }
+      for (let t = 0; t < touchedLen; t++) {
+        const g = undoTouched[t] ?? 0;
+        const prevLen = undoA[t] ?? 0;
+        const list = this.#pRows[g];
+        if (list !== undefined) list.length = prevLen;
+        if ((sortedLen[g] ?? 0) > prevLen) sortedLen[g] = prevLen;
+      }
+    };
+
+    if (chargeFailed) {
+      rollbackBuffered();
+      return false;
+    }
+
+    if (kept > 0) {
+      const columns = this.#parts.maskColumns(batch.columns, batch.length);
+      const taken = this.store.append(columns, keep, 0, kept);
+      if (taken < kept) {
+        this.store.truncate(savedBase);
+        rollbackBuffered();
+        return false;
+      }
+      this.#storedRows = savedBase + kept;
+      this.#dirtyCount += dirtyAdded;
+      const effectiveBufCap = Math.max(
+        4,
+        Math.min(this.#bufCap, Math.floor(65_536 / Math.max(1, this.#parts.groups))),
+      );
+      for (let t = 0; t < touchedLen; t++) {
+        const g = undoTouched[t] ?? 0;
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        const sLen = sortedLen[g] ?? 0;
+        if (list.length <= sLen) continue;
+        const limit =
+          !useDensePeers && isRank && sLen > kLimit * 2
+            ? Math.max(effectiveBufCap, sLen >>> 2)
+            : effectiveBufCap;
+        if ((full[g] === 0 && list.length >= kLimit) || list.length - sLen >= limit) {
+          this.#flushGroup(g);
+        }
+      }
+    }
+
+    this.rowsIn += count;
+    this.rejected += batchRejected;
+    return true;
+  }
+
+  /** Synchronous emission-plan helper for unit tests; WindowOperator uses `planEmitJob(slice)`. */
   planEmit(): GroupedTopKPlan | null {
+    return runToEnd(this.planEmitJob(new Slice(Number.POSITIVE_INFINITY)));
+  }
+
+  /**
+   * Cooperatively build the sorted partition & candidate emission plan in bounded slices
+   * (charged; null when grant refuses). Releases temporary sort scratch and uncommitted plan
+   * buffers cleanly in `finally` on refusal or abort.
+   */
+  *planEmitJob(slice: Slice): SlicedJob<GroupedTopKPlan | null> {
+    yield* this.#flushAllPendingJob(slice);
     const groups = this.#parts.groups;
-    let totalOut = 0;
-    for (let g = 0; g < groups; g++) totalOut += this.#pRows[g]?.length ?? 0;
-    const bytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
-    if (!this.charge.allocate(bytes)) return null;
+    const useDensePeers = this.#useDensePeers;
+    const totalOut = this.liveRows;
+    const planBytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
+    const tempBytes = groups * 4;
+    if (!this.charge.allocate(planBytes)) return null;
     const ids = new Int32Array(totalOut);
     const ranks = new Float64Array(totalOut);
     const starts = new Int32Array(groups + 1);
     const groupOf = new Int32Array(groups);
-    this.#retire(this.#emitWork, this.#emitBytes);
-    this.#emitWork = [ids, ranks, starts, groupOf];
-    this.#emitBytes = bytes;
-    this.#reown();
-
-    const order = this.#parts.sortOrder();
-    const keys = this.#keys;
-    const isDenseRank = this.#isDenseRank;
-    const keepTies = this.#keepTies;
-    let pos = 0;
-    for (let r = 0; r < groups; r++) {
-      const g = order[r] ?? 0;
-      groupOf[r] = g;
-      starts[r] = pos;
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      let rank = 1;
-      for (let j = 0; j < list.length; j++) {
-        const id = list[j] ?? 0;
-        if (keepTies && j > 0 && this.#compareStored(keys, list[j - 1] ?? 0, id) !== 0) {
-          rank = isDenseRank ? rank + 1 : j + 1;
-        }
-        ids[pos] = id;
-        ranks[pos] = keepTies ? rank : j + 1;
-        pos++;
+    const planViews: ArrayBufferView[] = [ids, ranks, starts, groupOf];
+    const planOwner = new WindowOwner<object>(planViews, this.charge, planBytes);
+    planOwner.ownAll(planViews);
+    let tempOwner: WindowOwner<object> | null = null;
+    let committed = false;
+    try {
+      let temp: Int32Array;
+      if (tempBytes > 0) {
+        if (!this.charge.allocate(tempBytes)) return null;
+        temp = new Int32Array(groups);
+        tempOwner = new WindowOwner<object>(temp, this.charge, tempBytes);
+      } else {
+        temp = new Int32Array(0);
       }
+      yield* this.#parts.sortOrderJob(groupOf, temp, slice);
+      tempOwner?.release();
+      tempOwner = null;
+
+      const keys = this.#keys;
+      const isDenseRank = this.#isDenseRank;
+      const keepTies = this.#keepTies;
+      let pos = 0;
+      for (let r = 0; r < groups; r++) {
+        const g = groupOf[r] ?? 0;
+        starts[r] = pos;
+        if (useDensePeers) {
+          const list = this.#pRows[g];
+          if (list !== undefined) {
+            const peerNext = this.#peerNext;
+            for (let bIdx = 0; bIdx < list.length; bIdx++) {
+              const rank = bIdx + 1;
+              let cur = list[bIdx] ?? -1;
+              while (cur !== -1) {
+                if (pos >= totalOut) throw new RangeError("Circular dense_rank peer chain");
+                ids[pos] = cur;
+                ranks[pos] = rank;
+                pos++;
+                cur = peerNext[cur] ?? -1;
+                if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+              }
+            }
+          }
+        } else {
+          const list = this.#pRows[g];
+          if (list !== undefined) {
+            let rank = 1;
+            for (let j = 0; j < list.length; j++) {
+              const id = list[j] ?? 0;
+              if (keepTies && j > 0 && this.#compareStored(keys, list[j - 1] ?? 0, id) !== 0) {
+                rank = isDenseRank ? rank + 1 : j + 1;
+              }
+              ids[pos] = id;
+              ranks[pos] = keepTies ? rank : j + 1;
+              pos++;
+              if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+            }
+          }
+        }
+        if ((r & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+      }
+      starts[groups] = pos;
+      this.#retire(this.#emitWork, this.#emitBytes);
+      this.#emitWork = [ids, ranks, starts, groupOf];
+      this.#emitBytes = planBytes;
+      this.#reown();
+      committed = true;
+      return { ids, ranks, starts, groupOf, totalOut };
+    } finally {
+      tempOwner?.release();
+      if (!committed) planOwner.release();
     }
-    starts[groups] = pos;
-    return { ids, ranks, starts, groupOf, totalOut };
   }
 
   /** Partition `gid`'s value as a one-row vector (same semantics as `GroupedRows.partitionValue`). */
@@ -3264,33 +4776,71 @@ export class GroupedTopK {
     offsets: Int32Array;
     count: number;
   } {
+    this.#flushAllPending();
     const groups = this.#parts.groups;
     const chunks = this.store.chunkCount;
     const shift = this.store.chunkShift;
     const offsets = new Int32Array(chunks + 1);
+    const useDensePeers = this.#useDensePeers;
+    const peerNext = this.#peerNext;
     let total = 0;
-    for (let g = 0; g < groups; g++) {
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      total += list.length;
-      for (const id of list) {
-        const c = id >>> shift;
-        offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+    if (useDensePeers) {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (const rep of list) {
+          let cur = rep;
+          while (cur !== -1) {
+            if (total >= this.#storedRows) throw new RangeError("Circular dense_rank peer chain");
+            total++;
+            const c = cur >>> shift;
+            offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+            cur = peerNext[cur] ?? -1;
+          }
+        }
+      }
+    } else {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        total += list.length;
+        for (const id of list) {
+          const c = id >>> shift;
+          offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+        }
       }
     }
     for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
     const cursor = offsets.slice(0, chunks);
-    for (let g = 0; g < groups; g++) {
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      for (const id of list) {
-        const c = id >>> shift;
-        const pos = cursor[c] ?? 0;
-        cursor[c] = pos + 1;
-        ids[pos] = id;
-        gids[pos] = g;
+    if (useDensePeers) {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (const rep of list) {
+          let cur = rep;
+          while (cur !== -1) {
+            const c = cur >>> shift;
+            const pos = cursor[c] ?? 0;
+            cursor[c] = pos + 1;
+            ids[pos] = cur;
+            gids[pos] = g;
+            cur = peerNext[cur] ?? -1;
+          }
+        }
+      }
+    } else {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (const id of list) {
+          const c = id >>> shift;
+          const pos = cursor[c] ?? 0;
+          cursor[c] = pos + 1;
+          ids[pos] = id;
+          gids[pos] = g;
+        }
       }
     }
     return { ids, gids, offsets, count: total };

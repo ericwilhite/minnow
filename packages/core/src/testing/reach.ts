@@ -17897,6 +17897,18 @@ export const LATERAL_EXISTS_AGG_REACH = [
   "3-step quoted alias window under 128MB",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: rewrite-on vs rewrite-off parity, positional prefix sharing, and fallback recovery (A, B2). */
+export const LATERAL_REWRITE_FALLBACK_REACH = [
+  "rewrites on vs off lateral chain",
+  "rewrites on vs off exists",
+  "rewrites on vs off scalar subquery",
+  "rewrites on vs off error sqlstate",
+  "duplicate derived columns shared",
+  "ambiguous duplicate column rejected",
+  "fallback recovers from rewrite refusal",
+  "fast chain zero fallbacks",
+] as const;
+
 /** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
 export const JOIN_SPILL_PRESSURE_REACH = [
   "more than one spill level",
@@ -18061,4 +18073,41 @@ export const ICU_TIES_REACH = [
   "ICU-equal texts of different bytes",
   "in memory",
   "spilled",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs across table sizes & page-first attempts (B-1). */
+export const LATERAL_PAGE_FIRST_REACH = [
+  "small inner table",
+  "large inner table",
+  "page-first attempt with placed CTE",
+  "ordered limit",
+  "plain limit",
+  "bound limit parameter",
+  "limit with offset",
+  "extra where filter",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: volatile WHERE call counts on chained LATERALs (B-2). */
+export const LATERAL_VOLATILE_WHERE_REACH = [
+  "equality chain",
+  "range chain",
+  "count second lateral",
+  "max second lateral",
+  "always-true nextval predicate",
+  "selective nextval predicate",
+  "insert select",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: empty-group LATERAL aggregates under later outer joins (S-2). */
+export const LATERAL_OUTER_NULL_EXT_REACH = [
+  "count star",
+  "count col",
+  "sum",
+  "max",
+  "coalesce sum",
+  "array_agg",
+  "is null filter",
+  "chained lateral after full join",
+  "nested left before full join",
+  "derived right join",
 ] as const;

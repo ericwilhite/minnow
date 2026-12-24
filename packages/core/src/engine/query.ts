@@ -3763,15 +3763,71 @@ const MAX_CLONED_AST_NODES = 1_000_000;
 
 interface CloneBudget {
   remaining: number;
+  readonly limit?: number;
   position?: number;
   length?: number;
 }
 
+let activeCloneBudget: CloneBudget | null = null;
+let rewriteCloneBudget: CloneBudget | null = null;
+
+/** Runs `fn` under a cumulative AST-node clone budget across every `clonePlanTree` call. */
+export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = activeCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  const current = { remaining, limit: maxNodes };
+  activeCloneBudget = current;
+  try {
+    return fn();
+  } finally {
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    activeCloneBudget = previous;
+  }
+}
+
+/**
+ * Installs a statement-scoped AST-node clone budget that is only charged inside
+ * `chargeRewriteClones(...)` (LATERAL and subquery decorrelation rewrites). Ordinary parsing,
+ * CTE/view expansion, and bulk `VALUES`/`MERGE`/`INSERT` statements do not spend this budget.
+ */
+export function withRewriteCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = rewriteCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  const current = { remaining, limit: maxNodes };
+  rewriteCloneBudget = current;
+  try {
+    return fn();
+  } finally {
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    rewriteCloneBudget = previous;
+  }
+}
+
+/** Activates the enclosing `withRewriteCloneBudget` (if any) for `clonePlanTree` calls inside `fn`. */
+export function chargeRewriteClones<T>(fn: () => T): T {
+  if (rewriteCloneBudget === null || activeCloneBudget !== null) return fn();
+  const previous = activeCloneBudget;
+  activeCloneBudget = rewriteCloneBudget;
+  try {
+    return fn();
+  } finally {
+    activeCloneBudget = previous;
+  }
+}
+
 export function clonePlanTree<T>(value: T): T {
   planCloneStats.clones += 1;
-  return cloneTreeValue(value, new Map<object, unknown>(), {
-    remaining: MAX_CLONED_AST_NODES,
-  }) as T;
+  return cloneTreeValue(
+    value,
+    new Map<object, unknown>(),
+    activeCloneBudget ?? { remaining: MAX_CLONED_AST_NODES, limit: MAX_CLONED_AST_NODES },
+  ) as T;
 }
 
 function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
@@ -4131,8 +4187,8 @@ function copyLoweredStructured<T>(value: T): T {
   });
 }
 
-/** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
-export const planCloneStats = { clones: 0 };
+/** Test-only counts of whole-plan copies and cloned AST nodes. */
+export const planCloneStats = { clones: 0, nodes: 0 };
 
 function cloneTreeValue(
   value: unknown,
@@ -4142,9 +4198,10 @@ function cloneTreeValue(
   if (typeof value !== "object" || value === null) return value;
   const existing = memo.get(value);
   if (existing !== undefined) return existing;
+  planCloneStats.nodes += 1;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
-      `SQL plan exceeds maximum AST size (${String(MAX_CLONED_AST_NODES)} nodes)`,
+      `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
       budget.position ?? 0,
       budget.length ?? 0,
     );
@@ -10645,6 +10702,22 @@ function sourceMergedColumnType(
   depth = 0,
 ): MergedJoinType | undefined {
   if (depth > 16) return undefined;
+  if (source.cte !== undefined) {
+    const body = source.cte.body;
+    const direct =
+      source.columnAliases === undefined
+        ? body.select.find((s) => s.alias === columnName)
+        : body.select[source.columnAliases.indexOf(columnName)];
+    if (direct !== undefined) {
+      return inferMergedExpressionType(
+        direct.expression,
+        body,
+        lookupCols,
+        columnTypeOf,
+        depth + 1,
+      );
+    }
+  }
   const cols = sourceEffectiveColumns(source, lookupCols);
   const colIndex =
     cols?.findIndex((c) => {
@@ -15399,17 +15472,23 @@ class Parser {
         };
       const items = this.#expressionList();
       this.#expectPunctuation(")");
-      const membership = items
-        .map((item) => {
-          if (item.kind !== "list") throw new TypeError("A row IN list takes row constructors");
-          return this.#rowComparison("=", fields, item.items);
-        })
-        .reduce((accumulated, condition) => ({
-          kind: "logical" as const,
-          operator: "or" as const,
-          left: accumulated,
-          right: condition,
-        }));
+      const comparisons = items.map((item) => {
+        if (item.kind !== "list") throw new TypeError("A row IN list takes row constructors");
+        return this.#rowComparison("=", fields, item.items);
+      });
+      // Build a balanced OR tree (depth O(log n)) while preserving exact left-to-right order so
+      // long composite-key IN lists from ORMs never hit stack limits during cloning or lowering.
+      const buildBalancedOr = (start: number, end: number): Expression => {
+        if (end - start === 1) return comparisons[start] ?? { kind: "literal", value: false };
+        const mid = (start + end) >> 1;
+        return {
+          kind: "logical",
+          operator: "or",
+          left: buildBalancedOr(start, mid),
+          right: buildBalancedOr(mid, end),
+        };
+      };
+      const membership = buildBalancedOr(0, comparisons.length);
       return negated ? { kind: "not", operand: membership } : membership;
     }
     if (negated) throw new TypeError("Expected IN after NOT");
