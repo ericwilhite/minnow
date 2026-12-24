@@ -258,11 +258,11 @@ function samePartitionKeyPhysicalType(a: PhysicalType, b: PhysicalType): boolean
   return true;
 }
 
-function physicalTypeOfMerged(type: MergedJoinType | undefined): PhysicalType | undefined {
-  switch (type?.tag) {
-    case "bool":
-      return { kind: "bool" };
+function physicalTypeOfMerged(merged: MergedJoinType | undefined): PhysicalType | undefined {
+  if (merged === undefined) return undefined;
+  switch (merged.tag) {
     case "int2":
+      return { kind: "int32", bits: 16 };
     case "int4":
       return { kind: "int32", bits: 32 };
     case "int8":
@@ -275,31 +275,19 @@ function physicalTypeOfMerged(type: MergedJoinType | undefined): PhysicalType | 
       return { kind: "decimal", precision: null, scale: null };
     case "text":
       return { kind: "text" };
-    case "bpchar":
-      return { kind: "text", fixed: true };
     case "date":
       return { kind: "date" };
-    case "time":
-      return { kind: "time" };
     case "timestamp":
       return { kind: "timestamp", zoned: false };
     case "timestamptz":
       return { kind: "timestamp", zoned: true };
-    case "interval":
-      return { kind: "interval" };
-    case "uuid":
-      return { kind: "uuid" };
-    case "json":
-      return { kind: "json", binary: false };
-    case "jsonb":
-      return { kind: "json", binary: true };
     default:
       return undefined;
   }
 }
 
 function hasNonByteCollation(expr: Expression): boolean {
-  if (expr.kind === "call" && expr.name === "COLLATE") {
+  if (expr.kind === "call" && expr.name === "MINNOW_COLLATE") {
     const col = expr.arguments[1];
     if (col?.kind === "literal" && typeof col.value === "string") {
       const norm = col.value.trim().toLowerCase();
@@ -339,9 +327,9 @@ export function compatiblePartitionKeys(
         ...expr.branches.map((b) => ofExpr(block, b.then)),
         ...(expr.otherwise === undefined ? [] : [ofExpr(block, expr.otherwise)]),
       ].filter((t): t is PhysicalType => t !== undefined);
-      if (branchTypes.length > 0) {
-        const first = branchTypes[0]!;
-        if (branchTypes.every((t) => samePartitionKeyPhysicalType(first, t))) return first;
+      const first = branchTypes[0];
+      if (first !== undefined && branchTypes.every((t) => samePartitionKeyPhysicalType(first, t))) {
+        return first;
       }
     }
     if (expr.kind === "call" && expr.name === "COUNT") return { kind: "int64" };

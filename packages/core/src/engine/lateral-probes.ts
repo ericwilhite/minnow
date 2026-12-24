@@ -59,6 +59,7 @@ import {
   childExpressions,
   clonePlanTree,
   declaredTypesActive,
+  decorrelatedOriginOf,
   discardedExistsOf,
   expressionAliases,
   forEachBlockExpression,
@@ -895,7 +896,7 @@ function resolveBlockRefsForSharing(
   ): {
     checkExpr: (
       expr: Expression,
-      allowSelectAliasTop: boolean,
+      selectAliasMode: "none" | "order" | "group",
       visible: readonly TableSource[],
       nestedScope: NestedScope | null,
       nestedSelectAliases: ReadonlySet<string> | null,
@@ -1021,6 +1022,10 @@ function resolveBlockRefsForSharing(
       nestedScope: NestedScope | null,
       nestedSelectAliases: ReadonlySet<string> | null,
     ): boolean => {
+      const origin = decorrelatedOriginOf(expr);
+      if (origin !== undefined && !checkExpr(origin, "none", visible, nestedScope, null)) {
+        return false;
+      }
       if (expr.kind === "wildcard") return nestedScope !== null;
       if (
         expr.kind === "call" &&

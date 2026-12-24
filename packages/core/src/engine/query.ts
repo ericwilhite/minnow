@@ -3776,12 +3776,13 @@ let activeCloneBudget: CloneBudget | null = null;
 export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
   const previous = activeCloneBudget;
   const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
-  activeCloneBudget = { remaining, limit: maxNodes };
+  const current = { remaining, limit: maxNodes };
+  activeCloneBudget = current;
   try {
     return fn();
   } finally {
-    if (previous !== null && activeCloneBudget !== null) {
-      const spent = remaining - activeCloneBudget.remaining;
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
       previous.remaining -= Math.max(0, spent);
     }
     activeCloneBudget = previous;

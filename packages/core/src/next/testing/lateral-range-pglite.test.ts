@@ -2005,10 +2005,12 @@ it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
             JSON.stringify(
               Object.values(row).map((v) =>
                 v instanceof Array
-                  ? v.map((x) => (x === null ? null : String(x)))
+                  ? v.map((x) =>
+                      x === null ? null : String(x as string | number | bigint | boolean),
+                    )
                   : v === null
                     ? null
-                    : String(v),
+                    : String(v as string | number | bigint | boolean),
               ),
             ),
           )
@@ -2039,7 +2041,8 @@ it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
       await fc.assert(
         fc.asyncProperty(shapeArb, async ({ aggIdx, variant }) => {
           reach.beginHistory();
-          const spec = aggSpecs[aggIdx]!;
+          const spec = aggSpecs[aggIdx];
+          if (spec === undefined) throw new Error("missing aggSpec");
           reach.reach(spec.key);
           let sql: string;
           if (variant === "is_null") {
@@ -2117,7 +2120,13 @@ it("keeps shared or compact plans with zero fallbacks across common LATERAL shap
       return { ops, ctes: plan.ctePlans?.length ?? 0 };
     };
     const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
-      rows.map((r) => JSON.stringify(Object.values(r).map((v) => (v === null ? null : String(v)))));
+      rows.map((r) =>
+        JSON.stringify(
+          Object.values(r).map((v) =>
+            v === null ? null : String(v as string | number | bigint | boolean),
+          ),
+        ),
+      );
 
     resetLateralRewriteFallbackCounts();
 
@@ -2369,7 +2378,13 @@ it("kills volatile-prefix, work-table, mutation-base, volatile-predicate, unchec
     await db.execute("CREATE SEQUENCE s5_seq_2");
 
     const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
-      rows.map((r) => JSON.stringify(Object.values(r).map((v) => (v === null ? null : String(v)))));
+      rows.map((r) =>
+        JSON.stringify(
+          Object.values(r).map((v) =>
+            v === null ? null : String(v as string | number | bigint | boolean),
+          ),
+        ),
+      );
     const dbNorm = (res: { rowCount: number; columns: readonly unknown[] }): string[] => {
       const out: string[] = [];
       for (let r = 0; r < res.rowCount; r++) {

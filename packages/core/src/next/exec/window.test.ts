@@ -3135,8 +3135,7 @@ describe("window: a streamed partition across ring slides", () => {
         const c = id >>> topK.store.chunkShift;
         const r = id & topK.store.chunkMask;
         const idCol = topK.store.chunk(2, c);
-        const val =
-          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        const val = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
         beforePairs.push(`${String(val)}:${String(beforePlan.ranks[i])}`);
       }
 
@@ -3166,8 +3165,7 @@ describe("window: a streamed partition across ring slides", () => {
         const c = id >>> topK.store.chunkShift;
         const r = id & topK.store.chunkMask;
         const idCol = topK.store.chunk(2, c);
-        const val =
-          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        const val = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
         afterPairs.push(`${String(val)}:${String(afterPlan.ranks[i])}`);
       }
       expect(afterPairs).toEqual(beforePairs);
@@ -3200,7 +3198,7 @@ describe("window: a streamed partition across ring slides", () => {
     const denseModel = (
       rows: readonly Row[],
       k: number,
-      orderBy: readonly { column: number; direction: "asc" | "desc" }[],
+      orderBy: ReadonlyArray<{ column: number; direction: "asc" | "desc" }>,
     ) => {
       const byPart = new Map<number, Row[]>();
       for (const row of rows) {
@@ -3253,9 +3251,8 @@ describe("window: a streamed partition across ring slides", () => {
         const r = id & topK.store.chunkMask;
         const pCol = topK.store.chunk(0, c);
         const idCol = topK.store.chunk(3, c);
-        const p = pCol.form === "flat" && pCol.data.layout === "i32" ? pCol.data.values[r] : -1;
-        const rowId =
-          idCol.form === "flat" && idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        const p = pCol.data.layout === "i32" ? pCol.data.values[r] : -1;
+        const rowId = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
         out.push(`${String(p)}:${String(rowId)}:${String(plan.ranks[i])}`);
       }
       return out.sort();
@@ -3263,20 +3260,19 @@ describe("window: a streamed partition across ring slides", () => {
 
     const runScenario = (
       types: readonly PhysicalType[],
-      orderBy: readonly {
+      orderBy: ReadonlyArray<{
         column: number;
         direction: "asc" | "desc";
         nulls: "first" | "last";
         collation: null;
-      }[],
-      keyCols: readonly number[],
+      }>,
       k: number,
       seedRows: readonly Row[],
       failRows: readonly Row[],
       probeRows: readonly Row[],
     ): number => {
       // First pass: count how many allocations happen during `failRows`.
-      let allocsBefore = 0;
+      let allocsBefore: number;
       let allocsTotal = 0;
       {
         const charge = {
@@ -3397,7 +3393,7 @@ describe("window: a streamed partition across ring slides", () => {
 
     // Path 1: fastI32Dense (single flat non-null int32 key).
     expect(
-      runScenario(singleKeyTypes, singleOrder, [1], 3, seedRows, failRows, probeRows),
+      runScenario(singleKeyTypes, singleOrder, 3, seedRows, failRows, probeRows),
     ).toBeGreaterThanOrEqual(1);
 
     // Path 2: general useDensePeers (two-key ORDER BY).
@@ -3406,7 +3402,7 @@ describe("window: a streamed partition across ring slides", () => {
       { column: 3, direction: "desc" as const, nulls: "last" as const, collation: null },
     ];
     expect(
-      runScenario(singleKeyTypes, multiOrder, [1, 3], 3, seedRows, failRows, probeRows),
+      runScenario(singleKeyTypes, multiOrder, 3, seedRows, failRows, probeRows),
     ).toBeGreaterThanOrEqual(1);
 
     // Randomized fuzz scenarios driven by seedsFor (replays via MINNOW_SEED).
@@ -3433,7 +3429,7 @@ describe("window: a streamed partition across ring slides", () => {
       }
       for (let i = 0; i < 12; i++) rProbe.push([nextInt(groups), nextInt(12) * 5, smallText, id++]);
       expect(
-        runScenario(singleKeyTypes, singleOrder, [1], k, rSeed, rFail, rProbe),
+        runScenario(singleKeyTypes, singleOrder, k, rSeed, rFail, rProbe),
       ).toBeGreaterThanOrEqual(1);
     }
   });
@@ -3574,7 +3570,7 @@ describe("window: a streamed partition across ring slides", () => {
       (i * 104729) % 1_000_003,
       1.0,
       1n,
-      "payload-row-" + i,
+      "payload-row-" + String(i),
       1,
       i,
     ]);
@@ -3600,7 +3596,7 @@ describe("window: a streamed partition across ring slides", () => {
     expect(exactEst.profile.groupedRows).toBe(rows.length);
 
     // (b) No estimate (WHERE below window) on input that fits: stays resident in GroupedTopK.
-    const noEst = await runWindow({ ...baseSpec, estimatedRows: undefined }, rows, {
+    const noEst = await runWindow(baseSpec, rows, {
       batchRows: 2048,
     });
     checkWindow(baseSpec, rows, noEst.rows);

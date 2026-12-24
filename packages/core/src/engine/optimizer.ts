@@ -1538,9 +1538,7 @@ function decorrelateLateralSources(
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
-    const laterNullExtends = block.joins
-      .slice(index + 1)
-      .some((later) => later.full === true);
+    const laterNullExtends = block.joins.slice(index + 1).some((later) => later.full === true);
     if (
       declaredTypesActive() &&
       (isLateralProbesForced() ||
@@ -7978,14 +7976,21 @@ export function replacePlanReferences(
     const scopes = recordedJoinScopesOf(owner);
     if (scopes.length === 0) continue;
     let changed = false;
-    const updated = scopes.map((scope) => {
+    const updated = [];
+    for (const scope of scopes) {
       const scopeScoped = filterScopedReplacements(replacements, new Set(scope.visibleAliases));
-      if (scopeScoped.size === 0) return scope;
+      if (scopeScoped.size === 0) {
+        updated.push(scope);
+        continue;
+      }
       const nextExpr = replaceExpressionReferences(scope.expr, scopeScoped);
-      if (nextExpr === scope.expr) return scope;
+      if (nextExpr === scope.expr) {
+        updated.push(scope);
+        continue;
+      }
       changed = true;
-      return { ...scope, expr: nextExpr };
-    });
+      updated.push({ ...scope, expr: nextExpr });
+    }
     if (changed) recordJoinScopes(owner, updated);
   }
   const visitSource = (
@@ -10807,27 +10812,29 @@ function correlationComparison(
   const isPureOuterExpression = (expr: Expression): boolean => {
     if (expressionHasVolatileOrSequenceCall(expr)) return false;
     let sawOuter = false;
-    let ok = true;
-    const visit = (node: Expression): void => {
-      if (!ok) return;
+    const visit = (node: Expression): boolean => {
       if (node.kind === "column") {
-        if (sideOf(node) === "outer") sawOuter = true;
-        else ok = false;
-        return;
+        if (sideOf(node) === "outer") {
+          sawOuter = true;
+          return true;
+        }
+        return false;
       }
       if (node.kind === "subquery" || node.kind === "exists" || node.kind === "window") {
-        ok = false;
-        return;
+        return false;
       }
-      for (const child of childExpressions(node)) visit(child);
+      for (const child of childExpressions(node)) {
+        if (!visit(child)) return false;
+      }
+      return true;
     };
-    visit(expr);
-    return ok && sawOuter;
+    return visit(expr) && sawOuter;
   };
   if (left.kind === "column" && right.kind === "column") {
     const leftSide = sideOf(left);
     const rightSide = sideOf(right);
-    if (leftSide === "inner" && rightSide === "outer") return { inner: left, outer: right, operator };
+    if (leftSide === "inner" && rightSide === "outer")
+      return { inner: left, outer: right, operator };
     if (leftSide === "outer" && rightSide === "inner") {
       return { inner: right, outer: left, operator: reverseComparison(operator) };
     }

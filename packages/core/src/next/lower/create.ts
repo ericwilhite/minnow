@@ -201,13 +201,9 @@ function assertPlacedSubplans(plan: {
   readonly ctePlans?: PhysicalPlan["ctePlans"];
 }): void {
   const validCtes = new Set((plan.ctePlans ?? []).map((entry) => entry.slot));
-  const validShared = new Set((plan.sharedPlans ?? []).map((entry) => entry.slot));
   const verify = (rel: Rel): Rel => {
     if (rel.op === "cteScan" && (rel.slot < 0 || !validCtes.has(rel.slot))) {
       throw new Error(`Unplaced CTE scan slot ${String(rel.slot)} in physical plan`);
-    }
-    if (rel.op === "sharedScan" && (rel.slot < 0 || !validShared.has(rel.slot))) {
-      throw new Error(`Unplaced shared scan slot ${String(rel.slot)} in physical plan`);
     }
     mapInputs(rel, verify);
     return rel;
@@ -928,9 +924,7 @@ const MAX_FALLBACK_CLONE_NODES = 60_000;
 
 function mentionsRewriteArtifact(message: string): boolean {
   return (
-    message.includes("\0") ||
-    message.includes("(correlation alias ") ||
-    message.includes("__lp_")
+    message.includes("\0") || message.includes("(correlation alias ") || message.includes("__lp_")
   );
 }
 
@@ -998,10 +992,8 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
     }
     if (tryProbeFallback) {
       const result = withPlanCloneBudget(MAX_FALLBACK_CLONE_NODES, () =>
-        withLateralRewriteContext(
-          { sharePrefix: false, forceLateralProbes: true },
-          null,
-          () => lowerStatement(text, context),
+        withLateralRewriteContext({ sharePrefix: false, forceLateralProbes: true }, null, () =>
+          lowerStatement(text, context),
         ),
       );
       lateralRewriteFallbacks.equalityDecorrelation += 1;

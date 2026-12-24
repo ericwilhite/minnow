@@ -2064,9 +2064,9 @@ export class GroupedTopK {
   #keyCap = 0;
   #keys: TopKKeyArrays[];
   /** Flat charged intrusive peer links for `dense_rank` (zero per-value JS bucket arrays). */
-  #peerNext = new Int32Array(0);
-  #peerTail = new Int32Array(0);
-  #peerCount = new Int32Array(0);
+  #peerNext: Int32Array = new Int32Array(0);
+  #peerTail: Int32Array = new Int32Array(0);
+  #peerCount: Int32Array = new Int32Array(0);
   #decExactBytes = 0;
   #groupCap = 0;
   #groupState: TopKGroupState;
@@ -2247,14 +2247,13 @@ export class GroupedTopK {
    * Whether dead evicted rows have reached amortized compaction threshold (`evicted >= liveRows`
    * and at least 16,384 dead rows), bounding total compaction work to O(N).
    */
-  needsCompaction(roomBytes = 0): boolean {
-    if (this.#evicted < 16_384) return false;
-    if (this.#evicted >= this.liveRows) return true;
-    // When approaching half of `roomBytes`, compact at >= 25% dead so double-buffered
-    // compaction succeeds while headroom remains instead of failing at 100% full.
-    return (
-      roomBytes > 0 && this.#chargedBytes * 2 >= roomBytes && this.#evicted * 4 >= this.liveRows
-    );
+  needsCompaction(): boolean {
+    if (this.#compactFailed || this.#evicted === 0) return false;
+    const live = this.liveRows;
+    if (this.#evicted >= 16_384) return this.#evicted * 2 >= live;
+    // Also reclaim tiny live sets (e.g. harmonic O(k log N) evictions over > 65k rows)
+    // once dead rows outnumber live rows by >= 2x (cost is microseconds).
+    return this.rowsIn >= 65_536 && this.#evicted >= live * 2;
   }
 
   /**
@@ -2698,9 +2697,9 @@ export class GroupedTopK {
         for (let g = 0; g < groups; g++) {
           const list = this.#pRows[g];
           if (list === undefined) continue;
-          for (let j = 0; j < list.length; j++) {
+          for (const rep of list) {
             const newRep = pos;
-            let cur = list[j] ?? -1;
+            let cur = rep;
             let c = 0;
             while (cur !== -1) {
               liveIds[pos] = cur;
@@ -2722,8 +2721,8 @@ export class GroupedTopK {
         for (let g = 0; g < groups; g++) {
           const list = this.#pRows[g];
           if (list === undefined) continue;
-          for (let j = 0; j < list.length; j++) {
-            liveIds[pos++] = list[j] ?? 0;
+          for (const id of list) {
+            liveIds[pos++] = id;
             if ((pos & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
           }
           if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;

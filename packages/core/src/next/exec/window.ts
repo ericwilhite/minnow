@@ -968,7 +968,7 @@ export class WindowOperator implements Operator {
             await this.#fallbackTopK();
             this.#evaluator.checkAborted();
             if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-              return this.#sort.ready();
+              return await this.#sort.ready();
           } catch (error) {
             transfer?.release();
             throw error;
