@@ -61,9 +61,10 @@ async function setup() {
   const writer = await hold("writer", WRITER);
   const lent = { grants: [writer], retained: () => 0 };
   const chain = holderChain(governor, "writer");
-  const state = { still: true, taken: false, kept: [] as Grant[] };
+  const state = { still: true, moved: 0, taken: false, kept: [] as Grant[] };
   const owner: QuietOwner = {
     still: () => state.still,
+    moved: () => state.moved,
     taken: () => state.taken,
     keeps: () => ({ grants: state.kept, lent }),
   };
@@ -193,6 +194,17 @@ it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void
     ({ writer }) => {
       const timer = setInterval(() => {
         if (writer.allocate(1)) writer.free(1);
+      }, QUIET_TICK_MS / 4);
+      return Promise.resolve(() => {
+        clearInterval(timer);
+      });
+    },
+  ],
+  [
+    "the writer's work moves on",
+    ({ state }) => {
+      const timer = setInterval(() => {
+        state.moved++;
       }, QUIET_TICK_MS / 4);
       return Promise.resolve(() => {
         clearInterval(timer);

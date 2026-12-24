@@ -252,6 +252,7 @@ import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
 import { StoreCorruptionError, type StoreSession } from "../storage/contract.js";
 import { checkLogHeaderSlots } from "../storage/durable-header.js";
+import { countOperations, operationsOf } from "../storage/operations.js";
 import { ExtentListKeeper, type ExtentList } from "../storage/extent-list.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
 import { PageCorruptionError } from "../page/format.js";
@@ -1131,8 +1132,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
     );
+    this.#session = countOperations(input.session);
+    const operations = operationsOf(this.#session);
     this.#unwatchQuiet = input.governor.watchQuiet?.({
-      still: () => !this.#closed && this.#nothingRunning(),
+      still: () => !this.#closed && operations.inFlight === 0,
+      moved: () => operations.moved + taskClock.resumed,
       keeps: () => this.#keptWhileWaiting(),
       taken: () => this.#holder !== null || this.#claimed || this.#maintenanceHolds,
     });
@@ -1150,7 +1154,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#flushMetadataBytes = input.tuning?.flushMetadataBytes ?? null;
     this.#mergeCreditBytes = input.tuning?.mergeCreditBytes ?? null;
     this.#beforeDropPublish = input.tuning?.beforeDropPublish ?? null;
-    this.#session = input.session;
     this.#space = input.space;
     this.#grant = grant;
     // One insertion plan can survive admission at a time (EngineHooks.keys' single-writer
@@ -6133,14 +6136,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const governor = this.#credits.governor;
     const refused = ownedController();
     const linked = linkSignals(signal === undefined ? [refused.signal] : [signal, refused.signal]);
-    let stamp = governor.progressStamp,
+    const operations = operationsOf(this.#session);
+    // Storage at work is progress too; a flush that computes counts as running (`workRunning`).
+    const read = () => (governor.progressStamp ?? 0) + operations.moved;
+    let stamp = read(),
       quiet = 0;
     const timer = setInterval(() => {
       const last = stamp;
-      stamp = governor.progressStamp;
+      stamp = read();
       try {
         const error =
-          stamp === last && applies()
+          stamp === last && operations.inFlight === 0 && applies()
             ? governor.ownerWorkBlocked?.(this.#credits.holderChain, this.#keptWhileWaiting())
             : null;
         if (error == null) quiet = 0;
@@ -6921,22 +6927,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#spilling &&
       this.#idleRun === null &&
       this.#runReadersPending === 0
-    );
-  }
-
-  /**
-   * `#ownWorkIdle`, or all of its own work that has begun waits in the governor for growth: such
-   * work frees nothing until it is served, and may wait for what the statement holds.
-   */
-  #nothingRunning(): boolean {
-    return (
-      this.#ownWorkIdle() ||
-      (!this.#recovering &&
-        !this.#appender.hasPendingWork &&
-        !this.#spilling &&
-        this.#idleRun === null &&
-        this.#runReadersPending === 0 &&
-        this.#flushesWriting + (this.#merging ? 1 : 0) <= this.#credits.queuedBackground)
     );
   }
 

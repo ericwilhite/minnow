@@ -12548,6 +12548,19 @@ export const MIXED_CROWD_REACH = [
   "a statement refused for memory",
 ] as const;
 
+/** Statements under memory pressure while storage is slow (next/testing/slow-storage-pressure.test.ts). */
+export const SLOW_STORAGE_REACH = [
+  "a sort finished",
+  "a grouping finished",
+  "a join finished",
+  "a window finished",
+  "an update finished",
+  "an insert finished",
+  "a delete finished",
+  "waited out a slow publish",
+  "waited out a slow writeData",
+] as const;
+
 /** Each write statement form alone at 22 to 64 MB (next/testing/write-form-pressure.test.ts). */
 export const WRITE_FORM_PRESSURE_REACH = [
   "finished: update",

@@ -11,6 +11,7 @@ import {
  * ownership. Every ownership removal/transition is serialized through one mutation barrier.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
+import { countOperations } from "./operations.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   DATA_ALIGN,
@@ -213,8 +214,9 @@ async function refuseLogWithoutRoot(session: StoreSession): Promise<void> {
     );
 }
 
-export const openExtentSpace: OpenExtentSpace = async (session, options) => {
+export const openExtentSpace: OpenExtentSpace = async (source, options) => {
   options.signal?.throwIfAborted();
+  const session = countOperations(source);
   const cache = new PageCache(session);
   cache.attach(options.registerCache(cache), true);
   let roots: RootMemory | null = null,

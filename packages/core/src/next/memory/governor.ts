@@ -483,9 +483,12 @@ export interface MemoryGovernor {
 
 /** What the quiet watch asks of the write path (`MemoryGovernor.watchQuiet`). */
 export interface QuietOwner {
-  /** Whether it runs no work of its own that could free or move memory: idle, or all the work it
-   * has begun waits in the governor too. */
+  /** Whether none of its storage operations is in flight. Its work holds no grant while it runs;
+   * work that neither computes (`moved`) nor waits for storage waits for something here. */
   still(): boolean;
+  /** A number that changes while work goes on that the governor does not see: a storage operation
+   * started or settled, or long work resumed after a yield. */
+  moved(): number;
   /** What stays held while the statement that holds the writer's turn waits; the writer's own when
    * none does. */
   keeps(): WaitingHoldings;
@@ -2632,7 +2635,8 @@ export class Governor implements MemoryGovernor {
   /** Starts the watch with the first request that waits; the first tick that finds none ends it. */
   #watchQueues(): void {
     if (this.#quietTimer !== null || this.#quietOwner === null) return;
-    let stamp = this.progressStamp,
+    const read = (owner: QuietOwner | null) => this.progressStamp + (owner?.moved() ?? 0);
+    let stamp = read(this.#quietOwner),
       quiet = 0;
     const timer = setInterval(() => {
       const owner = this.#quietOwner;
@@ -2645,7 +2649,7 @@ export class Governor implements MemoryGovernor {
         return;
       }
       const last = stamp;
-      stamp = this.progressStamp;
+      stamp = read(owner);
       const stuck = stamp === last ? this.#stuckRequest(owner) : null;
       if (stuck === null) quiet = 0;
       else if (++quiet >= QUIET_TICKS) {

@@ -24,6 +24,9 @@ export class TaskClock {
   #start: number;
   /** Tasks begun on this clock (a job checks a yield by it: join-keys.ts `KeyWork`). */
   epoch = 0;
+  /** Yields that resumed work: long work moves on (`MemoryGovernor.watchQuiet`). Not a message's
+   * or a timer's task, which `epoch` counts too. */
+  resumed = 0;
   constructor(public now: () => number) {
     this.#start = now();
   }
@@ -132,6 +135,7 @@ export function createYieldTask(host: TaskHost): () => Promise<void> {
       // A task begins as the yield resolves (R23.5), before anything awaiting it resumes.
       const resolve = () => {
         taskClock.begin();
+        taskClock.resumed++;
         reportProgress();
         resolved();
       };
