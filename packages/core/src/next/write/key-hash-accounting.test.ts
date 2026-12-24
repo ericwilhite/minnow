@@ -130,13 +130,13 @@ it.each([0, 1, 5, 16, 17, 1_000])("holds the %i entries it was sized for exactly
   for (let k = 0; k < keys; k++) new DataView(bytes.buffer).setUint32(8 * k, k);
   const paid = ledger();
   const plain = new KeyDelta();
-  const sized = new KeyDelta(paid.charge, 0, { keys, keyBytes: bytes.length, entries });
+  const sized = new KeyDelta(paid.charge, 0, { keys, arena: bytes.length, entries });
   const held = paid.bytes;
   // Its order grows with its keys however it was sized: one with room to spare shows how much.
   const ordered = ledger();
   const roomy = new KeyDelta(ordered.charge, 0, {
     keys: 4 * keys + 4,
-    keyBytes: 4 * bytes.length + 8,
+    arena: 4 * bytes.length + 8,
     entries: 4 * entries + 4,
   });
   const start = ordered.bytes;

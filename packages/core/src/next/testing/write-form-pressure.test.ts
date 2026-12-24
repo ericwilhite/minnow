@@ -1,6 +1,7 @@
 /**
- * One write statement of each form on an otherwise idle database, at caps from 22 to 64 MB, with
- * tables narrow and wide (larger than the cap), and with a parked cursor or none.
+ * One write statement of each form, at caps from 22 to 64 MB, with tables narrow and wide (larger
+ * than the cap), with a parked cursor or none, beside no other connection, one or two, on the
+ * memory store and on IndexedDB.
  *
  * Law (memory/README.md, the memory guide): a statement finishes, or is refused with 53200 and
  * gives everything back. Nothing waits for memory that only it can free. A wait is told from slow
@@ -14,8 +15,14 @@ import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
 import { triggerBatchWork } from "../owner/trigger-batches.js";
 import { taskClock } from "../task.js";
-import { QUIET_TICK_MS, QUIET_TICKS } from "../write/quiet-wait.js";
+import { QUIET_TICK_MS, QUIET_TICKS } from "../memory/governor.js";
+import { createIndexedDbBackend } from "../storage/indexeddb.js";
+import { SimDisk, SimLocks } from "../storage/sim-disk.js";
+import { simIndexedDb } from "../storage/sim-idb.js";
+import { Harness } from "../write/test-support.js";
+import { ProtocolClient } from "../owner/client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: 600_000 });
 
@@ -25,7 +32,7 @@ const MIB = 1024 * 1024;
 /** A wide row's stored bytes, about. */
 const WIDE_BYTES = 1_100;
 /** Timer turns in a row without any movement after which nobody can move: many times what the
- * engine's own watch of a quiet wait takes (write/quiet-wait.ts), on the same event loop. */
+ * engine's own watch of a quiet wait takes (`MemoryGovernor.watchQuiet`), on the same event loop. */
 const STILL_TURNS = 10 * QUIET_TICKS;
 
 interface Row {
@@ -50,6 +57,8 @@ interface Form {
   readonly returns?: (model: Model) => number;
   /** How many times over it changes the rows of `t`, cascades counted; once unless given. */
   readonly changes?: number;
+  /** The SQLSTATE it ends with when the memory suffices; it changes nothing then. */
+  readonly fails?: string;
 }
 
 const maxOf = (values: Iterable<number>) => {
@@ -230,6 +239,28 @@ const FORMS = {
       increment(model);
     },
   },
+  "keys moved by one": {
+    // Without the child table: its actions would run row by row (a key leaves twice).
+    setup: ["DROP TABLE c", "CREATE TABLE c (id INT PRIMARY KEY, p INT)"],
+    run: () => "UPDATE t SET id = id + 1",
+    apply: (model) => {
+      model.t = new Map([...model.t].map(([id, row]) => [id + 1, row]));
+    },
+  },
+  "unique key broken by the last row": {
+    run: (model) =>
+      `UPDATE t SET u = CASE WHEN id = ${String(offsets(model).id)} THEN 2 ELSE u END, v = v + 1`,
+    apply: () => undefined,
+    fails: "23505",
+  },
+  "after an index in its transaction": {
+    changes: 3,
+    run: (model) => ["CREATE INDEX t_v ON t (v)", copy(model), "UPDATE t SET v = v + 1"],
+    apply: (model) => {
+      copied(model);
+      increment(model);
+    },
+  },
   "create table as": {
     run: () => "CREATE TABLE made AS SELECT id, v, pad FROM t",
     apply: () => undefined,
@@ -307,12 +338,52 @@ interface Shape {
   readonly rows: number;
   readonly wide: boolean;
   readonly cursor: boolean;
+  /** Other connections, each with a few statements of its own meanwhile; none unless given. */
+  readonly others?: number;
+}
+type Store = "memory" | "IndexedDB";
+
+/** What another connection runs beside the statement, over and over. */
+const BESIDE = [
+  "SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g ORDER BY c, g LIMIT 5",
+  "UPDATE side SET n = n + 1",
+  "SELECT id, v FROM t ORDER BY v, id LIMIT 10",
+  "SELECT n FROM side WHERE id = 17",
+];
+/** Statements each of them runs. They end, so that a statement left waiting is seen to be stuck. */
+const BESIDE_STATEMENTS = 8;
+const SIDE_ROWS = 100;
+
+function storageOf(store: Store): StorageCore {
+  const harness = new Harness("strict", "memory");
+  if (store === "IndexedDB")
+    Object.defineProperty(harness, "backend", {
+      value: createIndexedDbBackend({
+        database: () => simIndexedDb(new SimDisk()),
+        name: SUITE,
+        locks: new SimLocks(),
+      }),
+    });
+  return new StorageCore(undefined, undefined, harness);
 }
 
 /** One database at `cap` MB. */
-async function database(cap: number) {
-  const owner = await publicOwner({ capBytes: cap * MIB });
+async function database(cap: number, store: Store = "memory") {
+  const owner = await publicOwner({ capBytes: cap * MIB, core: storageOf(store) });
   const db = new DatabaseClient(owner.client, { ready: Promise.resolve() });
+  await db.execute("CREATE TABLE side (id INT PRIMARY KEY, n INT NOT NULL)");
+  await db.execute(
+    `INSERT INTO side SELECT i, 0 FROM generate_series(1, ${String(SIDE_ROWS)}) s(i)`,
+  );
+  let sideUpdates = 0;
+  const connections: MinnowDatabaseClient[] = [];
+  const connection = async (at: number): Promise<MinnowDatabaseClient> => {
+    const { port1, port2 } = new MessageChannel();
+    owner.server.accept(port2);
+    const client = new ProtocolClient();
+    await client.connect(port1);
+    return (connections[at] = new DatabaseClient(client, { ready: Promise.resolve() }));
+  };
   const { path, governor } = owner.core.harness;
   let isStuck = false;
 
@@ -344,15 +415,33 @@ async function database(cap: number) {
     }
   };
 
+  /** Another connection's statements beside `label`: each finishes, or is refused with 53200. */
+  const beside = async (at: number, label: string) => {
+    const other = connections[at] ?? (await connection(at));
+    for (let k = 0; k < BESIDE_STATEMENTS; k++) {
+      const sql = BESIDE[(at + k) % BESIDE.length] ?? "";
+      try {
+        await orStuck(`${sql} beside ${label}`, other.execute(sql));
+        if (sql.startsWith("UPDATE")) sideUpdates++;
+        reach.reach("another connection's statement finished");
+      } catch (error) {
+        if ((error as Refusal).sqlState !== "53200")
+          throw new Error(`${sql} beside ${label} failed`, { cause: error });
+      }
+    }
+  };
+
   return {
     db,
     /**
      * Runs one form on fresh tables of `rows` rows and checks every law but whether it had to
      * finish: the error it was refused with (53200, nothing changed), or null (every row right).
      */
-    async run(name: FormName, { rows, wide, cursor }: Shape): Promise<Refusal | null> {
+    async run(name: FormName, { rows, wide, cursor, others = 0 }: Shape): Promise<Refusal | null> {
       const form: Form = FORMS[name];
-      const label = `${name} at ${String(cap)} MB, ${String(rows)}${wide ? " wide" : ""} rows${cursor ? ", a cursor parked" : ""}`;
+      const label =
+        `${name} on ${store} at ${String(cap)} MB, ${String(rows)}${wide ? " wide" : ""} rows, ` +
+        `${cursor ? "a cursor parked" : "no cursor"}, ${String(others)} other connections`;
       const model = await orStuck(`filling for ${label}`, fill(db, rows, wide));
       for (const sql of form.setup ?? []) await orStuck(`setup of ${label}`, db.execute(sql));
       if (form.setup?.some((sql) => sql.startsWith("INSERT INTO c")) === true)
@@ -363,7 +452,10 @@ async function database(cap: number) {
       await parked?.next();
 
       const run = form.run(model);
-      let refused: Refusal | null = null;
+      const running = Promise.all(Array.from({ length: others }, (_, at) => beside(at, label)));
+      running.catch(() => undefined);
+      let refused: Refusal | null = null,
+        failed: string | undefined;
       try {
         if (typeof run === "string") {
           const result = await orStuck(label, db.execute(run));
@@ -377,19 +469,29 @@ async function database(cap: number) {
             }),
           );
       } catch (error) {
-        refused = error as Refusal;
-        if (refused.sqlState !== "53200") throw new Error(`${label} failed`, { cause: error });
+        const { sqlState } = error as Refusal;
+        if (sqlState === "53200") refused = error as Refusal;
+        else if (sqlState !== form.fails) throw new Error(`${label} failed`, { cause: error });
+        else failed = sqlState;
       }
+      if (refused === null) expect(failed, label).toBe(form.fails);
       if (refused === null) form.apply(model);
+      await running;
       await parked?.return?.();
       await orStuck(`the writer after ${label}`, path.quiesce());
       expect(
-        { failure: path.failure, waiting: governor.queueLengths, rows: await contents(db) },
+        {
+          failure: path.failure,
+          waiting: governor.queueLengths,
+          rows: await contents(db),
+          side: (await db.query("SELECT DISTINCT n FROM side")).rows(),
+        },
         `${label}: ${refused === null ? "finished" : `refused (${refused.message})`}`,
       ).toEqual({
         failure: null,
         waiting: { loans: 0, reads: 0, holders: 0, session: 0, admissions: 0 },
         rows: expected(model),
+        side: [{ n: sideUpdates }],
       });
       // Everything went back: only the idle writer and lifetime holdings hold memory.
       const lent = path.writerHoldings();
@@ -406,11 +508,13 @@ async function database(cap: number) {
   };
 }
 
-const seeds = seedsFor(SUITE, [2, 3, 5, 32]);
+const seeds = seedsFor(SUITE, [2, 3, 5, 28, 32]);
 it.each(seeds)("every write statement finishes or is refused (seed %i)", async (seed) => {
   reach.beginHistory();
   const random = mulberry32(seed * 6_151);
   const below = (n: number) => Math.floor(random() * n);
+  // Draws of their own: they leave the shapes of the committed seeds as they were.
+  const company = mulberry32(seed * 6_151 + 1);
   const order = [...NAMES];
   for (let k = order.length - 1; k > 0; k--) {
     const at = below(k + 1);
@@ -419,7 +523,8 @@ it.each(seeds)("every write statement finishes or is refused (seed %i)", async (
   // Each seed runs every form, a few on each of its databases.
   for (let from = 0; from < order.length; from += 6) {
     const cap = 22 + below(43);
-    const opened = await database(cap);
+    const store: Store = company() < 0.4 ? "IndexedDB" : "memory";
+    const opened = await database(cap, store);
     try {
       for (const name of order.slice(from, from + 6)) {
         const form: Form = FORMS[name];
@@ -431,11 +536,12 @@ it.each(seeds)("every write statement finishes or is refused (seed %i)", async (
             ? // Trigger bodies may run row by row beside a cursor, about a millisecond each.
               10_000
             : ([20_000, 40_000, 60_000][below(3)] ?? 20_000);
-        const refused = await opened.run(name, { rows, wide, cursor });
+        const others = Math.floor(company() * 3);
+        const refused = await opened.run(name, { rows, wide, cursor, others });
         if (refused !== null) {
           // Alone, with the memory its rows need, it must finish: up to about 100 bytes for each
           // changed row and index, until the transaction ends.
-          if (cap >= 48 && !cursor && rows * (form.changes ?? 1) <= 40_000)
+          if (cap >= 48 && !cursor && others === 0 && rows * (form.changes ?? 1) <= 40_000)
             throw new Error(`${name} over ${String(rows)} rows was refused at ${String(cap)} MB`, {
               cause: refused,
             });
@@ -446,6 +552,9 @@ it.each(seeds)("every write statement finishes or is refused (seed %i)", async (
         if (wide) reach.reach("finished on a table larger than the cap");
         if (cursor) reach.reach("finished beside a parked cursor");
         if (cap < 32) reach.reach("finished below 32 MB");
+        reach.reach(`finished on ${store}`);
+        if (others === 1) reach.reach("finished beside another connection");
+        if (others === 2) reach.reach("finished beside two other connections");
       }
       expect(await opened.db.checkIntegrity()).toMatchObject({ ok: true });
     } finally {

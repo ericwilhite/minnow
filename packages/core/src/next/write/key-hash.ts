@@ -116,11 +116,12 @@ export const KEY_DELTA_INITIAL_BYTES = INITIAL_BYTES;
 /** The keys, their bytes and the entries a delta will hold, when they are known before it is made. */
 export interface KeyDeltaSize {
   readonly keys: number;
-  readonly keyBytes: number;
+  /** The bytes of all keys. */
+  readonly arena: number;
   readonly entries: number;
 }
 /** A fresh delta's, when nothing says what it will hold. */
-const INITIAL_SIZE: KeyDeltaSize = { keys: 16, keyBytes: 256, entries: 16 };
+const INITIAL_SIZE: KeyDeltaSize = { keys: 16, arena: 256, entries: 16 };
 const ENTRY_BYTES = 25;
 /** A key slot's bytes: its two hashes, its bounds and its head. */
 const KEY_BYTES = 5 * 4;
@@ -232,7 +233,7 @@ export class KeyDelta implements OrderHost {
     this._charge = charge;
     const keys = Math.max(1, size.keys);
     const entries = Math.max(1, size.entries);
-    const arena = Math.max(1, size.keyBytes);
+    const arena = Math.max(1, size.arena);
     // A slot per key at most half used (`#insertKey`), and a power of two (`_mask`).
     let slots = 64;
     while (slots < 2 * keys) slots *= 2;

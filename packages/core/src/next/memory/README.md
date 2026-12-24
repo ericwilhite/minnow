@@ -874,7 +874,7 @@ and progress-loan waits) or it has ended with frames not yet returned, the execu
 The governor counts those holdings as staying, like `pinnedCacheBytes`: no engine progress frees
 them. `#bank`, `#allFit`, `#needsSession` and `#knotInputs` see the grants and the pin sets (pin
 sets join the per-space unions as pseudo-members, so older row versions a cursor's snapshot still
-pins are counted once). `quiescentBeside` ignores parked grants, so a write that waits beside a
+pins are counted once). The quiet watch ignores parked grants, so a write that waits beside a
 cursor is not kept alive by the cursor's quiet. A request that cannot fit beside them is refused
 at once (`overCap: false`, retryable: "open cursors keep until they are read") instead
 of waiting for the 30 s abandoned-stream sweep, or forever while the client holds liveness; the
@@ -901,15 +901,19 @@ pinned cache bytes): transient, like a member. Only the owner's background work 
 recovery) leaves `statementWaits` unset, and waits for those events.
 
 **The backstop.** The safety order is only as exact as every holder's figure: a byte kept for good
-that a figure leaves out counts as finite, and the statement waits for it while it holds the writer
-turn. So every wait of a statement on the write path is also watched (`write/quiet-wait.ts`): its row
-reads (`#admitBeside`) and all growth it awaits (`WriteCredits.#growTo`). It is refused (53200) after
-three quiet 100 ms ticks: the governor made no progress, `quiescentBeside` finds no other holder
-that runs, and the writer runs nothing (`#nothingRunning`: idle, or all it has begun waits in the
-governor too). `quiescentBeside` leaves out what the statement keeps, so all of it must be named
-(`StatementImpl.keptWhileWaiting`): its query's grants (`QueryRuntime.keep` for one made beside the
-plan) and its native root's (`rootGrants`). One left out looks like running work, and the wait is
-never refused.
+that a figure leaves out counts as finite, and the wait for it would never end. So the governor also
+watches itself while anything waits (`watchQuiet`), whatever asked: a row read, the growth of a
+commit, or the buffers of a statement's own query. When nothing moves for three 100 ms ticks, and
+nothing that runs could free memory (`#stuckRequest`), the youngest waiting statement is refused
+(53200); the rest go on, or are judged again. Running work holds a grant while it runs, so a grant
+that nobody waiting keeps means "not stuck". The write path is the exception and registers itself
+(`QuietOwner`): `still` says whether it runs a flush, a merge or a commit of its own, `keeps` names
+what the statement with the writer's turn holds, `taken` whether anyone has the turn. All a
+statement keeps must be named there (`StatementImpl.keptWhileWaiting`): its query's grants
+(`QueryRuntime.keep` for one made beside the plan) and its native root's (`rootGrants`). One left out
+looks like running work, and the wait is never refused. A statement that does not hold the turn
+still waits for a parked cursor, a live query, or an open transaction between statements: those are
+their callers' to end.
 
 Three waits of a statement never ask the governor themselves, and could still end up waiting for
 the statement's own memory:
@@ -925,11 +929,17 @@ the statement's own memory:
   owner's and is never refused. The step asks `ownerWorkBlocked(chain, holdings)`: when the safety
   order can never serve that growth beside what the statement keeps, the statement is refused
   (53200) after three quiet 100 ms ticks, and the flush runs once it has unwound (`#besideOwnWork`).
+  While a transaction is open the flush waits even when its minimum is above the cap beside what the
+  transaction keeps, because the transaction's end frees that; counted as held for good, it failed
+  the write path, and with it every later statement. It is decided again when the transaction ends
+  (`OwnWait.besideTransaction`, `write/growth-beside-transaction.test.ts`).
 
 `write/statement-own-memory.test.ts` holds these for each step beside each state of the writer;
 `testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.
-`memory/caller-wait.test.ts` holds the governor laws; `testing/cursor-caller-wait-memory.test.ts`
-the production repros.
+`memory/caller-wait.test.ts` and `memory/quiet-watch.test.ts` hold the governor laws;
+`testing/cursor-caller-wait-memory.test.ts` the production repros;
+`testing/write-form-pressure.test.ts` runs every write form at small caps, alone and beside other
+connections.
 
 Whether a refusal fits once the outside bytes leave is read from the safety order's own state
 without them (`#bank`'s `without`): the pinned cache bytes, the parked grants and the parked pins,

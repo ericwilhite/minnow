@@ -369,19 +369,15 @@ export interface MemoryGovernor {
     },
   ): () => void;
   /**
-   * Whether nothing this governor knows of could still free memory for the request queued with
-   * `holdings` (that very callback), or with `request` as its `onLeave`, beside what it keeps: no
-   * queued loan, no reclaim of its own or of the growth ahead of it still pending, no open grant
-   * outside what it keeps (its own and its lent owner's), what other waiting requests keep and
-   * the registered lifetime grants holds credit, and no cache has evictable bytes.
-   * Other waiting requests (read steps, admissions, other statements) do not count: they free
-   * nothing while they wait, and what they hold is a grant. Read only. What stays outside then is
-   * held by nothing running here (a cache an external client keeps, a snapshot an idle
-   * transaction keeps): only an event from outside the governor frees it. The caller decides what
-   * to do about it (a statement holding the writer turn: `WritePathImpl`'s no-progress backstop).
-   * Optional for wrapping governors.
+   * The no-progress backstop. The governor refuses a wait that no finite holder's release could
+   * ever serve (`#breakKnots`), which is only as exact as every holder's figure: a byte held for
+   * good that some figure leaves out counts as finite, and the wait would never end. So while
+   * requests wait, the governor also watches itself: when nothing moves for `QUIET_TICKS` ticks,
+   * and nothing that runs could free memory for a waiting statement, that statement is refused
+   * (53200). `owner` is the write path, the one holder whose work runs without a grant of its own.
+   * Returns the unregistration. Optional for wrapping governors.
    */
-  quiescentBeside?(holdings: () => WaitingHoldings, request?: () => void): boolean;
+  watchQuiet?(owner: QuietOwner): () => void;
   /**
    * Registers work parked on an outside caller: a streaming result whose window of frames is full
    * (or whose last frames are posted) waits for its client to take them, and nothing running here
@@ -481,6 +477,18 @@ export interface MemoryGovernor {
    * without side effects; the queued growth stays, and is served once the statement unwinds.
    */
   ownerWorkBlocked?(chain: HolderChain, holdings: WaitingHoldings): MemoryAdmissionError | null;
+}
+
+/** What the quiet watch asks of the write path (`MemoryGovernor.watchQuiet`). */
+export interface QuietOwner {
+  /** Whether it runs no work of its own that could free or move memory: idle, or all the work it
+   * has begun waits in the governor too. */
+  still(): boolean;
+  /** What stays held while the statement that holds the writer's turn waits; the writer's own when
+   * none does. */
+  keeps(): WaitingHoldings;
+  /** Whether a statement or an open transaction holds the writer's turn. */
+  taken(): boolean;
 }
 
 /** What a statement keeps held while one of its requests waits (`servableNow`). */
@@ -1656,6 +1664,12 @@ export class GovernorStallError extends Error {
   }
 }
 
+/** The quiet watch's tick (`MemoryGovernor.watchQuiet`). */
+export const QUIET_TICK_MS = 100;
+/** Ticks in a row without progress before a wait is refused. They give an outside release already
+ * under way (a live result's acknowledgement crossing the port) time to land. */
+export const QUIET_TICKS = 3;
+
 export class Governor implements MemoryGovernor {
   /**
    * Test builds only; null in production. When set, a queued request that sees no governor
@@ -2596,79 +2610,137 @@ export class Governor implements MemoryGovernor {
     return this.#progress + this.activity;
   }
 
+  #quietOwner: QuietOwner | null = null;
+  #quietTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** `MemoryGovernor.watchQuiet`. */
+  watchQuiet(owner: QuietOwner): () => void {
+    const outer = this.#quietOwner;
+    this.#quietOwner = owner;
+    return () => {
+      if (this.#quietOwner === owner) this.#quietOwner = outer;
+    };
+  }
+
+  /** Starts the watch with the first request that waits; the first tick that finds none ends it. */
+  #watchQueues(): void {
+    if (this.#quietTimer !== null || this.#quietOwner === null) return;
+    let stamp = this.progressStamp,
+      quiet = 0;
+    const timer = setInterval(() => {
+      const owner = this.#quietOwner;
+      if (
+        owner === null ||
+        this.#holders.length + this.#session.length + this.#admissions.length === 0
+      ) {
+        clearInterval(timer);
+        this.#quietTimer = null;
+        return;
+      }
+      const last = stamp;
+      stamp = this.progressStamp;
+      const stuck = stamp === last ? this.#stuckRequest(owner) : null;
+      if (stuck === null) quiet = 0;
+      else if (++quiet >= QUIET_TICKS) {
+        quiet = 0;
+        const queue = this.#queueOf(stuck.request);
+        if (queue !== null) this.#reject(queue, stuck.request, stuck.error());
+      }
+    }, QUIET_TICK_MS);
+    this.#quietTimer = timer;
+    (timer as { unref?: () => void }).unref?.();
+  }
+
   /**
-   * `MemoryGovernor.quiescentBeside`. Structural only: it never says how long things stay so.
-   * Running work (another statement, a flush, a merge, an export) holds a grant while it runs: that
-   * makes this false, as does a queued loan. A grant of another owner that keeps only idle credit
-   * counts as running too (a query between batches keeps its minimum): never refused beside it.
-   * Queued maintenance (holder growth) is not running once its reclaim was asked: it is served
-   * before the statements, and waits because nothing it can take is left.
+   * The youngest waiting request that nothing running could serve, or null while something could.
+   * Structural only: it never says how long things stay so.
    *
-   * Another waiting request does not: a queued read step, a sizing admission or another
-   * statement's wait frees nothing while it waits, and what it holds already is a grant this
-   * checks (Astra High P1: a second client's `SELECT count(*)`, queued behind a bulk UPDATE's wait
-   * beside a live query, turned this false, and both waited forever). Refusing the wait is what
-   * lets such a request be served.
+   * Only requests a statement waits for: background growth (a flush, a merge, recovery) waits, and
+   * is served once the statement it waits for is refused. Running work (another statement, a
+   * flush, a merge, an export) holds a grant while it runs, and nothing is refused beside it. A
+   * grant that keeps only idle credit counts as running too (a query between batches keeps its
+   * minimum). Three kinds of holder are not running:
+   * - the statement itself and the writer it holds: it waits (`QuietOwner.keeps`);
+   * - every other waiting request, and what it keeps: it frees nothing while it waits (Astra High
+   *   P1: a second client's `SELECT count(*)`, queued behind a bulk UPDATE's wait beside a live
+   *   query, counted as running, and both waited forever);
+   * - for the statement that holds the writer's turn, work parked on an outside caller, such as a
+   *   cursor whose client has not taken its frames (Astra High P1: an UPDATE inside a same-client
+   *   cursor loop waited until the abandoned-stream sweep, 45 s). A statement that holds nothing
+   *   others need goes on waiting for the caller, and for an open transaction's end.
    */
-  quiescentBeside(holdings: () => WaitingHoldings, named?: () => void): boolean {
-    if (this.#loans.length > 0) return false;
+  #stuckRequest(owner: QuietOwner): { request: Request; error: () => MemoryAdmissionError } | null {
+    if (this.#loans.length > 0) return null;
     // Growth is served in order: the head's reclaim was asked, and none is pending.
     const ahead = this.#holders[0];
-    if (ahead !== undefined && (ahead.pending.size > 0 || !ahead.reclaimTried)) return false;
-    let own: Request | null = null;
-    for (const queue of [this.#holders, this.#session, this.#admissions])
-      for (const request of queue) {
-        if (named === undefined ? request.holdings !== holdings : request.onLeave !== named)
-          continue;
-        if (own !== null) return false;
-        own = request;
-      }
-    // Its reclaim was asked, and none is pending: the drain asks it when it reaches the statement
-    // tier, which it never does while a read step waits ahead of it (`#drain` serves the reads
-    // first). Such a read waits for memory nothing here frees (the grants below), and the wait
-    // behind it for the read: only refusing the wait unties them.
-    if (
-      own === null ||
-      own.pending.size > 0 ||
-      (!own.reclaimTried && this.#reads.length === 0 && ahead === undefined)
-    )
-      return false;
-    let kept: WaitingHoldings;
-    let lent: readonly Grant[];
+    if (ahead !== undefined && (ahead.pending.size > 0 || !ahead.reclaimTried)) return null;
     try {
-      kept = holdings();
-      lent = kept.lent?.grants ?? [];
+      if (!owner.still()) return null;
+      for (const cache of this.#caches) if (cache.evictableBytes > 0) return null;
+      const writer = owner.keeps(),
+        taken = owner.taken();
+      const waiting = [...this.#holders, ...this.#session, ...this.#admissions];
+      const keeps = new Set<Grant>([...writer.grants, ...(writer.lent?.grants ?? [])]);
+      const holdsTurn = (request: Request) =>
+        request.statementWaits === true || request.holdings?.().lent !== undefined;
+      // An open transaction whose statement does not wait may go on: its caller's turn.
+      const turnWaits = waiting.some(holdsTurn);
+      for (const request of waiting) {
+        if (request.pending.size > 0) return null;
+        for (const grant of request.holdings?.().grants ?? []) keeps.add(grant);
+      }
+      const parked = this.#callerGrants();
+      let onlyParked = this.pinnedCacheBytes > 0;
+      for (const grant of this.#grants) {
+        if (grant.closed || grant.held === 0) continue;
+        if (keeps.has(grant) || this.#permanentGrants.has(grant)) continue;
+        if (!parked.has(grant)) return null;
+        onlyParked = true;
+      }
+      let youngest: Request | null = null;
+      for (const request of waiting) {
+        if (request.chain !== undefined && !request.statementWaits && request.holdings === null)
+          continue;
+        if (!holdsTurn(request) && (onlyParked || (taken && !turnWaits))) continue;
+        // The drain asks the reclaim when it reaches a statement, which it never does while a read
+        // step or growth waits ahead of it. Those wait for memory nothing frees, and the statement
+        // for them: only refusing it unties them.
+        if (!request.reclaimTried && this.#reads.length === 0 && ahead === undefined) continue;
+        if (youngest === null || request.seq > youngest.seq) youngest = request;
+      }
+      if (youngest === null) return null;
+      const request = youngest;
+      return {
+        request,
+        error: () =>
+          this.#quietRefusal(request, {
+            ...(request.holdings?.() ?? writer),
+            ...(writer.lent === undefined ? {} : { lent: writer.lent }),
+          }),
+      };
     } catch {
-      return false;
+      return null;
     }
-    const keeps = new Set<Grant>([...kept.grants, ...lent]);
-    // Another statement waiting too gives nothing back while it waits.
-    for (const queue of [this.#holders, this.#session, this.#admissions])
-      for (const request of queue) {
-        if (request === own || request.holdings === null || request.pending.size > 0) continue;
-        const theirs = this.#holdingsOf(request, false);
-        for (const grant of theirs?.grants ?? []) keeps.add(grant);
-      }
-    // Work parked on an outside caller (a cursor whose client has not taken its frames) is not
-    // running: nothing here makes it go on (Astra High P1: an UPDATE inside a same-client cursor
-    // loop waited beside the cursor's grants until the abandoned-stream sweep, 45 s).
-    const parked = this.#callerGrants();
-    for (const grant of this.#grants)
-      if (
-        !grant.closed &&
-        grant.held > 0 &&
-        !keeps.has(grant) &&
-        !this.#permanentGrants.has(grant) &&
-        !parked.has(grant)
-      )
-        return false;
-    for (const cache of this.#caches)
-      try {
-        if (cache.evictableBytes > 0) return false;
-      } catch {
-        return false;
-      }
-    return true;
+  }
+
+  /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
+   * deterministic (`overCap`) otherwise. */
+  #quietRefusal({ label, bytes }: Request, holdings: WaitingHoldings): MemoryAdmissionError {
+    const free = Math.max(0, this.capBytes - this.reserveBytes - this.usedBytes);
+    const otherWork = this.otherWorkHeldBytes(holdings);
+    return otherWork > 0 && free + otherWork >= bytes
+      ? new MemoryAdmissionError(
+          label,
+          bytes,
+          free,
+          "needs memory other active queries, live queries, or open cursors currently hold: retry once they finish or close",
+        )
+      : deterministicAdmissionError(
+          label,
+          bytes,
+          free,
+          "needs memory that nothing running beside it will free: plan smaller batches",
+        );
   }
 
   /**
@@ -4465,6 +4537,7 @@ export class Governor implements MemoryGovernor {
       ownedOrNone(signal)?.addEventListener("abort", cancel, { once: true });
       this.#watchStall(entry);
       this.#drain();
+      if (this.#queueOf(entry) !== null) this.#watchQueues();
     });
   }
 

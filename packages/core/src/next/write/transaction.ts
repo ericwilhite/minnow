@@ -1156,7 +1156,7 @@ export class StatementImpl implements Statement {
   }
 
   /** Everything it keeps while the writer waits for growth on its behalf (`waitingHoldings`), its
-   * native root's accounts included: none of it is running work (write/quiet-wait.ts). */
+   * native root's accounts included: none of it is running work (`MemoryGovernor.watchQuiet`). */
   keptWhileWaiting(): StatementHoldings {
     const holdings = this.waitingHoldings();
     return this.rootGrants === null

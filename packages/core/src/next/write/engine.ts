@@ -223,6 +223,8 @@ import {
   type Loan,
   type MemoryGovernor,
   type StatementHoldings,
+  QUIET_TICK_MS,
+  QUIET_TICKS,
   type WaitingHoldings,
 } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
@@ -243,7 +245,6 @@ import {
   MetadataPressure,
   releaseIdle,
 } from "./budget.js";
-import { QUIET_TICK_MS, QUIET_TICKS, watchQuietWait } from "./quiet-wait.js";
 import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
@@ -1123,9 +1124,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     credits.bindRunningWork(() =>
       Math.max(0, this.#flushesWriting + (this.#merging ? 1 : 0) - credits.queuedOwnWork),
     );
-    credits.bindStatementWait({
-      holdings: () => this.#keptWhileWaiting(),
+    this.#unwatchQuiet = input.governor.watchQuiet?.({
       still: () => !this.#closed && this.#nothingRunning(),
+      keeps: () => this.#keptWhileWaiting(),
+      taken: () => this.#holder !== null || this.#claimed || this.#maintenanceHolds,
     });
     this.#commitBuffers = commitBuffers;
     this.#columns = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);
@@ -1269,7 +1271,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       )),
       pinState: (state, label) => this.#pinState(state, label),
       blockedStateBytes: (states) => this.#blockedStateBytes(states),
-      runReader: (ref) => this.#runReader(ref),
+      runReader: (ref) => this.#runReader(ref, undefined, true),
       groupRoot: (ref, budget) => this.#metadata.groupRoot(ref, budget),
       bitmap: (ref, rowCount, budget) => this.#bitmap(ref, rowCount, budget),
     };
@@ -1665,6 +1667,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     } catch (error) {
       if (engine !== null) {
         engine.#closed = true;
+        engine.#unwatchQuiet?.();
         ownedOrNone(engine.#signal)?.removeEventListener("abort", engine.#abortCommit);
         await engine.#releaseOwned();
       }
@@ -4212,6 +4215,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal?: AbortSignal,
     statementWaits = false,
     holdings?: () => WaitingHoldings,
+    /** The growth may use the progress reserve (`WriteCredits.growTo`). */
+    includesProgress = false,
   ): MaybePromise<T> {
     return this.#metadataBudget.retry(
       work,
@@ -4232,7 +4237,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#metadataGrant,
               wanted,
               signal,
-              false,
+              includesProgress,
               statementWaits,
               holdings,
             );
@@ -4513,6 +4518,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #unregisterLifetime: (() => void) | null = null;
+  readonly #unwatchQuiet: (() => void) | undefined;
 
   /** Charged until close and never released on a reclaim request (GOVERNOR-WAIT-POLICY,
    * lifetime holdings): the page cache's fixed slabs, permanent storage, the current state's
@@ -5752,31 +5758,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * no finite holder's release could ever serve it (GOVERNOR-WAIT-POLICY point 5, `#breakKnots`),
    * cancelled with the statement.
    *
-   * The production no-progress backstop. The governor's refusal is only as exact as every
-   * holder's figure: a byte held for good that some figure leaves out is counted as finite, the
-   * row read clamps its ask to exactly what that says can come back, and waits for it forever,
-   * holding the writer turn, so every later statement queues behind it. Three such gaps were found
+   * The governor's refusal is only as exact as every holder's figure. Three gaps were found here
    * (60 rows of 5 MiB at the default cap, then `UPDATE t SET n = n + 1`): an earlier UPDATE's
    * rollback pin in the same transaction (now in `#stayingMetadataBytes`), the idle credit the
    * storage space's startup budget kept after `checkIntegrity` (now returned on a reclaim request,
    * native-boot.ts), and an open live query's per-subscription records, which nothing evicts (now
-   * counted as staying: `EvictableCache.pinnedBytes`). So the wait is also refused, 53200, once
-   * nothing could still free memory for it: the governor finds nothing running beside it
-   * (`quiescentBeside`: no other grant holding credit outside what it and its writer keep and the
-   * lifetime grants, no queued maintenance, no evictable cache; a request waiting beside it frees
-   * nothing and does not count), the writer runs no work of its own (`#ownWorkIdle`), and the
-   * governor makes no progress for `QUIET_TICKS` ticks in a row. What still holds memory then is
-   * held by nothing running here (an open subscription, a parked cursor, or an idle transaction's
-   * snapshot): only an outside event could free it. Transient (`overCap: false`) when
-   * `otherWorkHeldBytes` shows parked cursors or live queries hold enough memory to satisfy the
-   * ask once closed (`otherWork > 0 && free + otherWork >= bytes`), and deterministic (`overCap`)
-   * otherwise.
-   *
-   * Never beside running work: a statement, flush, merge or export holds a grant while it runs
-   * (a query between batches keeps its minimum), and its end wakes the queue, so the wait is
-   * served then or decided again. The ticks give an outside release already under way (a live
-   * result's acknowledgement crossing the port) time to land. Without `quiescentBeside` (a
-   * wrapping governor) it is the plain admission.
+   * counted as staying: `EvictableCache.pinnedBytes`). A wait that a gap would leave without end is
+   * refused by the governor's quiet watch (`MemoryGovernor.watchQuiet`).
    */
   async #admitBeside(
     label: string,
@@ -5784,39 +5772,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     holdings: () => WaitingHoldings,
     signal: AbortSignal | undefined,
   ): Promise<Grant | undefined> {
-    const governor = this.#credits.governor;
-    const options = {
+    const [grant] = await this.#credits.governor.admitGroup({
       label,
       grants: [{ label, minimumBytes: bytes, spillable: false }],
       holdings,
-    };
-    if (governor.quiescentBeside === undefined || governor.progressStamp === undefined)
-      return (
-        await governor.admitGroup({ ...options, ...(signal === undefined ? {} : { signal }) })
-      )[0];
-    signal?.throwIfAborted();
-    const stop = new AbortController();
-    const forward = () => {
-      stop.abort(signal?.reason);
-    };
-    signal?.addEventListener("abort", forward, { once: true });
-    const admitted = governor.admitGroup({ ...options, signal: stop.signal });
-    const unwatch = watchQuietWait({
-      governor,
-      label,
-      bytes,
-      holdings,
-      still: () => !this.#closed && this.#nothingRunning(),
-      refuse: (error) => {
-        stop.abort(error);
-      },
+      ...(signal === undefined ? {} : { signal }),
     });
-    try {
-      return (await admitted)[0];
-    } finally {
-      unwatch();
-      signal?.removeEventListener("abort", forward);
-    }
+    return grant;
   }
 
   /**
@@ -6062,7 +6024,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // write path when this command cancels; no command buffer/undo is abandoned.
           await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
         } else await this.#appender.flush();
-        await this.#awaitOwnWork(this.#flushes, signal);
+        await this.#awaitFlushes(signal);
       } finally {
         observe?.(need(step), null);
       }
@@ -6083,6 +6045,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** What stays held while a statement waits: all the open one keeps, or the writer's alone. */
   #keptWhileWaiting(): WaitingHoldings {
     return this.#holder?.keptWhileWaiting() ?? { grants: [], lent: this.writerHoldings() };
+  }
+
+  #awaitFlushes(signal: AbortSignal | undefined): Promise<void> {
+    return this.#awaitOwnWork(this.#flushes, signal);
   }
 
   /** `#besideOwnWork` for `work` of the writer's own: its flushes, its merges, a spill. */
@@ -6306,7 +6272,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         const before = this.#flushProgress();
         this.#scheduleFlush();
-        await this.#awaitOwnWork(this.#flushes, options.signal);
+        await this.#awaitFlushes(options.signal);
         await yieldTask();
         this.#checkNotClosing();
         this.#check();
@@ -6462,6 +6428,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#holder = null;
     this.#credits.holderChain.transactionOpen = false;
     this.#reclaimable();
+    // Background growth that waited beside it is decided again (`WriteCredits.growTo`).
+    if (this.#credits.queuedBackground > 0) this.#runningWorkEnded();
     this.#endTurn();
     // A frozen memtable may have waited for this writer's pending rows.
     if (this.#hasFrozen()) this.#scheduleFlush();
@@ -8376,6 +8344,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#closed = true;
     this.#unregisterLifetime?.();
     this.#unregisterLifetime = null;
+    this.#unwatchQuiet?.();
     this.#nativeSteps.cancel(new WritePathClosedError());
     this.#credits.cancel(new WritePathClosedError());
     this.#commitAbort.abort(new WritePathClosedError());
@@ -8569,8 +8538,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
     });
   }
 
-  /** `site` names the opener's reads (`READ_SITES`; diagnostics and tests). */
-  #runReader(ref: RunRef, site?: string): RunReader | Promise<RunReader> {
+  /**
+   * `site` names the opener's reads (`READ_SITES`; diagnostics and tests).
+   *
+   * `reading`: a statement's read opens it, while the statement keeps its own memory. Left waiting
+   * like the owner's work, two lookups waited for good for 104 bytes beside a parked cursor, for
+   * memory they held themselves. So the growth is part of their read step: it may use the progress
+   * reserve, and is refused (53200) rather than left waiting for an outside event.
+   */
+  #runReader(ref: RunRef, site?: string, reading = false): RunReader | Promise<RunReader> {
     const known = this.#runsByRef.get(ref);
     if (known !== undefined) return known;
     const key = blobKey(ref.entries);
@@ -8582,8 +8558,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Its resident parts are charged to the metadata grant before they are built (runs.ts), and
     // its reads too: a refusal is metadata pressure, which this retry waits out, never a
     // ReadDeniedError failing the merge (or flush) that opened it.
-    const opened = this.#metadataRetry(() =>
-      RunReader.open(this.#space, ref, this.#metadataBudget, this.#metadataBudget, site),
+    const opened = this.#metadataRetry(
+      () => RunReader.open(this.#space, ref, this.#metadataBudget, this.#metadataBudget, site),
+      undefined,
+      reading,
+      undefined,
+      reading,
     );
     if (opened instanceof Promise) {
       this.#runReadersPending++;
@@ -8614,6 +8594,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
     residentChanged();
     this.#rememberReader(ref, opened);
     return opened;
+  }
+
+  /** `#runReader` for the owner's own work. It may join an open that a read began: when that one is
+   * refused for memory, it opens its own, which waits. */
+  async #ownRunReader(ref: RunRef, site?: string): Promise<RunReader> {
+    for (;;) {
+      const joined = this.#runReaders.get(blobKey(ref.entries)) instanceof Promise;
+      try {
+        return await this.#runReader(ref, site);
+      } catch (error) {
+        if (!joined || !(error instanceof MemoryAdmissionError)) throw error;
+      }
+    }
   }
 
   #rememberReader(ref: RunRef, reader: RunReader): void {
@@ -10070,7 +10063,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (memtable.rowCount === 0 || memtable.rowCount >= memtable.storedRows) continue;
         for (const runs of need(memtable.staged).runs.values())
           for (const run of runs) {
-            await this.#runReader(run);
+            await this.#runReader(run, undefined, true);
             this.#check();
             if (taskClock.due()) await yieldTask();
           }
@@ -10481,13 +10474,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
         !old.isTombstone(at) && old.rowId(at) >= first && old.rowId(at) < end;
       // Each entry left is counted a key of its own: almost every one is an old row's tombstone.
       let left = 0;
-      let keyBytes = 0;
+      let arenaBytes = 0;
       for (let at = 0; at < old.entryCount; at++) {
         if (taken(at)) continue;
         left++;
-        keyBytes += old.keyEnd(old.keyOf(at)) - old.keyStart(old.keyOf(at));
+        arenaBytes += old.keyEnd(old.keyOf(at)) - old.keyStart(old.keyOf(at));
       }
-      const next = memtable.newDelta({ keys: left, keyBytes, entries: left });
+      const next = memtable.newDelta({ keys: left, arena: arenaBytes, entries: left });
       owned.deltas.push(next);
       for (let at = 0; at < old.entryCount; at++) {
         if (taken(at)) continue;
@@ -10568,7 +10561,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const run of list) {
         old.push(runExtent(run));
         if (run.continues !== true) continued = false;
-        const reader = await this.#runReader(run);
+        const reader = await this.#ownRunReader(run);
         this.#check();
         // No split: a filtered piece holds at most what the piece did, which fit.
         const builder = new RunBuilder(false, false, this.#metadataBudget, run.encoding ?? 1);
@@ -11380,7 +11373,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (!this.#runsByRef.has(ref)) missing += RunReader.residentBound(ref);
     if (missing > this.#mergeReaderBytes) return null;
     const readers: RunReader[] = [];
-    for (const ref of inputs) readers.push(await this.#runReader(ref, READ_SITES.mergeRun));
+    for (const ref of inputs) readers.push(await this.#ownRunReader(ref, READ_SITES.mergeRun));
     return readers;
   }
 

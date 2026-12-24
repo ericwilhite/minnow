@@ -12405,10 +12405,18 @@ export const WRITE_FORM_PRESSURE_REACH = [
   "finished: delete trigger",
   "finished: after changes in its transaction",
   "finished: twice in a transaction",
+  "finished: keys moved by one",
+  "finished: unique key broken by the last row",
+  "finished: after an index in its transaction",
   "finished: create table as",
   "finished on a table larger than the cap",
   "finished beside a parked cursor",
   "finished below 32 MB",
+  "finished on memory",
+  "finished on IndexedDB",
+  "finished beside another connection",
+  "finished beside two other connections",
+  "another connection's statement finished",
   "refused with 53200",
 ] as const;
 

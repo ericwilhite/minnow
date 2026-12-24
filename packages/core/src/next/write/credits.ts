@@ -13,7 +13,6 @@ import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
 import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
-import { watchQuietWait } from "./quiet-wait.js";
 import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
@@ -63,6 +62,8 @@ interface OwnWait {
   readonly includesProgress: boolean;
   /** Withdraws it from the governor's queue once the owner's own idle credit funds it. */
   readonly withdraw: AbortController;
+  /** Above what the cap admits beside an open transaction: decided again once that ends. */
+  readonly besideTransaction: boolean;
   left: boolean;
 }
 
@@ -368,14 +369,6 @@ export class WriteCredits {
     this.#runningWork = running;
   }
   #runningWork: () => number = () => 0;
-  /**
-   * What a statement's wait for growth keeps, and whether the owner runs no work of its own that
-   * could free or move credit beside it (quiet-wait.ts): the engine reports both.
-   */
-  bindStatementWait(wait: { holdings(): WaitingHoldings; still(): boolean }): void {
-    this.#statementWait = wait;
-  }
-  #statementWait: { holdings(): WaitingHoldings; still(): boolean } | null = null;
   /** The background work (no statement awaits it) whose growth waits in the governor now. */
   get queuedBackground(): number {
     let waiting = 0;
@@ -1027,7 +1020,7 @@ export class WriteCredits {
       // A merge a statement's growth waits beside is another matter: it runs without the statement
       // and returns its window, and one that cannot run is told by the wait's watch.
       const awaited = statementWaits || funding === "commit" || holdings !== undefined;
-      const beside = awaited && this.#statementWait !== null && this.workRunning;
+      const beside = awaited && this.workRunning;
       const complete =
         desired.reduce((sum, bytes) => sum + bytes, 0) +
         (beside ? 0 : (this.#mergeActive?.held ?? 0)) +
@@ -1045,14 +1038,22 @@ export class WriteCredits {
               capacity: Math.min(ordinary, this.governor.capBytes - loaned),
             },
       );
-      if (complete > this.governor.capBytes)
-        throw new MemoryAdmissionError(
-          `complete grow ${grant.label}`,
-          complete,
-          this.governor.capBytes,
-        );
-      if (!includesProgress && complete - loaned > ordinary)
+      const above =
+        complete > this.governor.capBytes || (!includesProgress && complete - loaned > ordinary);
+      // An open transaction's end frees what it keeps (its rows, a step's hold, its undo records):
+      // the owner's background work waits for that, and a statement that waits for the work is
+      // refused (`MemoryGovernor.watchQuiet`, `ownerWorkBlocked`). Refused here instead, the work
+      // failed the write path, and with it every later statement.
+      const besideTransaction = above && !awaited && this.holderChain.transactionOpen;
+      if (above && !besideTransaction) {
+        if (complete > this.governor.capBytes)
+          throw new MemoryAdmissionError(
+            `complete grow ${grant.label}`,
+            complete,
+            this.governor.capBytes,
+          );
         throw new MemoryAdmissionError(`complete grow ${grant.label}`, complete - loaned, ordinary);
+      }
       // Dormant row, WAL, metadata and merge forecasts are all revocable. Admit
       // the next phase together instead of waiting for a deficit while holding
       // another owner's progress hostage. A live step's prepaid buffers stay owned.
@@ -1087,6 +1088,7 @@ export class WriteCredits {
         ask: parts.reduce((sum, part) => sum + part.minimumBytes, 0),
         includesProgress,
         withdraw: ownedController(),
+        besideTransaction,
         left: false,
       };
       const leave = () => {
@@ -1094,12 +1096,8 @@ export class WriteCredits {
         own.left = true;
         if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
       };
-      // Never left waiting for memory only this statement could free (quiet-wait.ts).
-      const watched = awaited ? this.#statementWait : null;
-      const refused = watched === null ? null : ownedController();
       let credits: readonly Grant[];
       let linked: ReturnType<typeof linkSignals> | null = null;
-      let unwatch: (() => void) | null = null;
       // Listed inside the `try` whose `finally` unlists it: a throw before the wait (a listener,
       // the signals' join) leaves nothing listed and the grants' own `free` installed (#131 gate
       // P3-3).
@@ -1114,9 +1112,8 @@ export class WriteCredits {
         linked = linkSignals([
           signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
           own.withdraw.signal,
-          ...(refused === null ? [] : [refused.signal]),
         ]);
-        const admitted = this.governor.admitGroup({
+        credits = await this.governor.admitGroup({
           label: `complete grow ${grant.label}`,
           ...(includesProgress ? { includesProgress: true } : {}),
           // The writer holds its floors (and, inside a native step, the root its retained base)
@@ -1157,26 +1154,12 @@ export class WriteCredits {
             : {}),
           onLeave: leave,
         });
-        if (refused !== null && watched !== null && !own.left)
-          unwatch = watchQuietWait({
-            governor: this.governor,
-            label: `complete grow ${grant.label}`,
-            bytes: own.ask,
-            holdings: () => watched.holdings(),
-            request: leave,
-            still: () => watched.still(),
-            refuse: (error) => {
-              refused.abort(error);
-            },
-          });
-        credits = await admitted;
       } catch (error) {
         // Withdrawn for its own idle credit: the passes above now move it.
         if (own.withdraw.signal.aborted && error === own.withdraw.signal.reason) continue;
         throw error;
       } finally {
         leave();
-        unwatch?.();
         linked?.release();
       }
       try {
@@ -1209,7 +1192,8 @@ export class WriteCredits {
     const target = accounts.indexOf(grant);
     const working = this.#workingMinimum();
     const floors = [
-      Math.max(this.#rowsKept, working.rows ?? 0),
+      // A waiting step keeps the rows it holds; what it still lacks is its own request's.
+      Math.max(this.#rowFloor, Math.min(this.#rowWait, this.rows.held), working.rows ?? 0),
       Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
       this.#commitFloor(),
       Math.max(this.#mergeFloor, working.merge ?? 0),
@@ -1314,7 +1298,9 @@ export class WriteCredits {
         const shrunk =
           (wait.liveMetadata !== undefined && wait.liveMetadata() < wait.metadata) ||
           (wait.liveWanted !== undefined && wait.liveWanted() < wait.wanted);
-        if (shrunk || this.#fundable(wait))
+        if (wait.besideTransaction && !this.holderChain.transactionOpen)
+          wait.withdraw.abort(new Error("The transaction this growth waited beside ended"));
+        else if (shrunk || this.#fundable(wait))
           wait.withdraw.abort(new Error("The owner's own idle credit funds this growth"));
         else this.#surrender(wait);
       }
