@@ -1324,6 +1324,11 @@ export function sharedCtesParsed(): boolean {
   return sharedCtes > 0;
 }
 
+/** Creates a shared CTE programmatically (e.g. a materialized LATERAL prefix) and marks it active. */
+export function registerSharedCte(label: string, body: CompiledQuery): SharedCte {
+  return { name: mint("shared cte", ++sharedCtes, label), body };
+}
+
 /**
  * Whether the current compilation runs under `compileWithDeclaredTypes`. There the parser and
  * optimizer keep typed expressions instead of folding them with the current engine's number
@@ -4024,7 +4029,8 @@ export type SyntheticProbeBlockKind =
   | "correlation-probes"
   | "correlation-probes-filtered"
   | "correlation-probe-filter"
-  | "correlated-scalar-input-rows";
+  | "correlated-scalar-input-rows"
+  | "lateral-prefix";
 
 const syntheticProbeBlockKinds = new WeakMap<object, SyntheticProbeBlockKind>();
 

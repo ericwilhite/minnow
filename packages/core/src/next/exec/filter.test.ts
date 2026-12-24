@@ -3,11 +3,18 @@
  * conjunct narrowing (a later conjunct never sees a rejected row), null predicates rejected, empty
  * batches skipped, and incoming transfers held until downstream readiness.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ScalarExpr } from "../ir/ir.js";
+import type { PhysicalType } from "../types.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
 import { FilterOperator, ProjectOperator, conjuncts } from "./filter.js";
+import type { SlicedEvalNode } from "./kernels/json.js";
 import { OutputArena } from "./kernels/vectors.js";
+import {
+  ensureRowExpressionHost,
+  isRowSuspension,
+  setForcedRowYieldForTest,
+} from "./row-expr-host.js";
 import {
   BOOL,
   I32,
@@ -193,5 +200,98 @@ describe("filter and project", () => {
     params.slots = [numbers(I32, [0])];
     void drive(source([[1, 5]]), filter, undefined, FROZEN);
     expect(sink.rows).toEqual([[5], [1], [5]]);
+  });
+
+  it("discards a suspended row-expression generator on retire (kills q6-suspended-job-not-discarded)", () => {
+    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
+    const host = ensureRowExpressionHost(arena);
+    let discarded = false;
+    const node: SlicedEvalNode = {
+      *run() {
+        try {
+          yield;
+          return numbers(I32, [1]);
+        } finally {
+          discarded = true;
+        }
+      },
+      reset() {
+        // No state to reset in this stub node.
+      },
+      discard(job) {
+        job.return(numbers(I32, [1]));
+      },
+    };
+    host.memory(node);
+    let caught: unknown;
+    try {
+      host.evalOrSuspend(() =>
+        host.evaluate(node, { length: 1, selection: null, columns: [] }, null),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(isRowSuspension(caught)).toBe(true);
+    expect(discarded).toBe(false);
+    host.retire();
+    expect(discarded).toBe(true);
+    arena.close();
+  });
+
+  it("stops delivery if FilterOperator is aborted before resumeAsync resolves (kills q6-filter-resume-ignores-abort)", async () => {
+    const JSONB: PhysicalType = { kind: "json", binary: true };
+    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
+    const host = ensureRowExpressionHost(arena);
+    const enc = new TextEncoder();
+    const doc = enc.encode('{"a": 1}');
+    const colVec: FlatVector = {
+      form: "flat",
+      type: JSONB,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: doc, offsets: new Int32Array([0, doc.length]) },
+    };
+    const batch = { length: 1, selection: null, columns: [colVec, colVec] };
+    let pushed = 0;
+    const sink: Operator = {
+      push: () => {
+        pushed++;
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const filter = new FilterOperator(
+      {
+        op: "call",
+        fn: "jsonb_contains",
+        args: [
+          { op: "column", index: 0, type: JSONB },
+          { op: "column", index: 1, type: JSONB },
+        ],
+        type: BOOL,
+      },
+      { arena, input: [JSONB, JSONB], params: { slots: [] } },
+      sink,
+      host,
+    );
+    setForcedRowYieldForTest(1);
+    const origResume = host.resumeAsync.bind(host);
+    const lateAbort = new Error("late abort after resume");
+    vi.spyOn(host, "resumeAsync").mockImplementation(async (req, fn) => {
+      const out = await origResume(req, fn);
+      filter.abort(lateAbort);
+      return out;
+    });
+    try {
+      const res = filter.push(batch);
+      expect(res).toBe("blocked");
+      await expect(filter.ready()).rejects.toThrow("late abort after resume");
+      expect(pushed).toBe(0);
+    } finally {
+      setForcedRowYieldForTest(0);
+      arena.close();
+    }
   });
 });

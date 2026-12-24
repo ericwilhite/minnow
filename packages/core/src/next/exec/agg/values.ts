@@ -239,7 +239,10 @@ export class GroupValues {
           ? this.#bytes.length
           : Math.max(1024, live + extra, 2 * this.#bytes.length);
     const next = this.#make(Uint8Array, nextSize);
-    if (this.#dead > 0) {
+    if (
+      this.#dead > 0 &&
+      (fit > 0 || this.#dead > this.#used / 2 || this.#used + extra > nextSize)
+    ) {
       let at = 0;
       for (let e = 0; e < this.#length; e++) {
         const start = this.#starts[e] ?? 0;

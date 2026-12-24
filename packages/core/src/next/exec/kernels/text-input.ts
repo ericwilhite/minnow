@@ -627,11 +627,30 @@ class TextInputCast implements Compiled {
       case "float32":
       case "float64": {
         const out = (this.#out.data as { values: Float32Array | Float64Array }).values;
+        // Two exact doubles divide to RN_64(c / 10^s) (exact for float64, since |c| < 10^15 < 2^53
+        // and 10^s <= 10^14 < 2^53). For float32 (REAL), storing into Float32Array then rounds
+        // once more to RN_32; for any PlainNumber with scale s <= 12 this equals strtof (no double
+        // rounding):
+        //   1. Nonzero x = |c| / 10^s lies in [10^-12, 10^15), strictly inside normal binary32
+        //      range [2^-126, (2 - 2^-23)*2^127], so it never overflows or underflows; c = 0 gives
+        //      +0 (PlainNumber rejects -0), and IEEE round-to-nearest-even is sign-symmetric.
+        //   2. Double rounding occurs only if x != M yet RN_64(x) = M for some binary32 midpoint
+        //      M = (2m + 1) * 2^(e - 24) in (2^e, 2^(e + 1)) (2^23 <= m < 2^24), which requires
+        //      |x - M| <= 0.5 * ulp_64(M) = 2^(e - 53) (and x > 2^e, since M - 2^e >= 2^(e - 24)).
+        //      (If x = M, M has 25 significand bits <= 53, so RN_64(x) = M = x and RN_32 matches.)
+        //   3. If e + s >= 24: 10^s * (x - M) = c - (2m + 1) * 5^s * 2^(e + s - 24) is a nonzero
+        //      integer, so |x - M| >= 10^-s > (c / 2^53) * 10^-s = x * 2^-53 > 2^(e - 53).
+        //   4. If e + s < 24: with p = 24 - e - s >= 1, 5^s * 2^(24 - e) * (x - M) =
+        //      c * 2^p - (2m + 1) * 5^s is a nonzero integer, so |x - M| >= 5^-s * 2^(e - 24).
+        //      For s <= 12, 5^s <= 5^12 = 244,140,625 < 536,870,912 = 2^29, so
+        //      |x - M| > 2^-29 * 2^(e - 24) = 2^(e - 53).
+        // Thus RN_64(x) never hits a midpoint M != x for s <= 12, so RN_32(RN_64(x)) = RN_32(x).
+        // At s = 14 double rounding occurs (e.g. 1.00004643201828, 1.00001460313797).
+        const maxScale = type.kind === "float32" ? 12 : 15;
         for (let k = 0; k < count; k++) {
           const i = active[k] ?? 0;
           if (!isValidSlot(value, i)) continue;
-          // Two exact doubles divide to the double nearest the text. A REAL would be rounded twice.
-          if (type.kind === "float64" && isPlain(i)) {
+          if (isPlain(i) && plain.scale <= maxScale) {
             out[i] = plain.coefficient / (TENS[plain.scale] ?? 1);
             continue;
           }

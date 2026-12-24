@@ -1496,6 +1496,62 @@ export const REFUSED_BATCH_REACH = [
   "reopened without a flush",
 ] as const;
 
+/**
+ * Deterministic work-count bounds and PostgreSQL parity across sort cap sweeps, multi-pass
+ * balanced merges, 1-row window partition batching, and ValueStore bulk growth
+ * (next/testing/sort-runs-pglite.test.ts).
+ */
+export const DECIMAL_COMPARE_SCALE_REACH = [
+  "equal scale",
+  "near scale boundary (diff 64)",
+  "far scale exponent bound",
+  "far scale negative sign",
+  "far scale prefix digits",
+  "far scale trailing zeros equal",
+  "huge scale zero",
+] as const;
+
+export const SORT_RUNS_SWEEP_REACH = [
+  "unconstrained numeric batched under tight grant",
+  "window fallback batched across cap sweep",
+  "multi-pass smallest-first balanced merge",
+  "narrow runs collapsed before wide merge",
+  "shrunk store chunk batches under partial grant",
+  "chunk size restored after grant recovers",
+  "pool grow recovers partial grant room",
+  "wide numeric multi-column merge without second loan",
+  "wide numeric with nulls across 0..100%",
+  "narrow 32-column post-reclaim step shrink",
+  "unified page budget across types, column counts, and value sizes",
+  "spilled output batches stay full-sized across types and widths",
+  "multi-column text sort finishes under tight memory",
+  "HeldRow.hold pins its step across multi-column varlen growth",
+  "compare-mode operand loan repays before spill-page staging",
+  "mergeNarrowBatch recounts pageHeld after mid-stage flush",
+  "with-ties wide text sort omits spill key and finishes",
+  "one-row wide decimal page observed and merged",
+  "final merge output reserve prevents second loan",
+  "intermediate stage reserve prevents merge loans",
+  "two-way merge pin handles oversized wide-decimal runs",
+  "single-row window partition batch",
+  "single-row window text run past batch boundary",
+  "single-row window following-only frame and zero offset",
+  "single-row window null text partition reconstructed",
+  "window fallback releases grouped metadata early",
+  "window text partition order sliced",
+  "text partition radix fallback on extending prefix chains",
+  "text partition long shared prefix yields by bytes",
+  "text partition small group skips shared prefix before insertion sort",
+  "text partition radix peels outliers before skipping long shared prefix",
+  "mergeSortJob fast paths preserve stability and slice yields",
+  "mergeSortJob detects natural descending and ascending runs stably",
+  "value store bulk growth under minor dead bytes",
+  "group values arena compacts when over half dead",
+  "slice yield bound on multi-key and equal-prefix sort",
+  "53200 refusal and cancellation with zero balances",
+  "pglite exact order and window results",
+] as const;
+
 export function createReach<State extends string>(
   campaign: string,
   states: readonly State[],
@@ -5255,6 +5311,11 @@ export const WINDOW_TOPK_SQL_REACH = [
   "shared consumer",
   "reverse comparison",
   "strict bound",
+  "dense_rank",
+  "equality bound",
+  "reverse equality bound",
+  "parameterized equality bound",
+  "non-positive equality guard",
 ] as const;
 
 export const WINDOW_TOPK_LIFECYCLE_REACH = [
@@ -6156,6 +6217,7 @@ export const WINDOW_PACKING_REACH = [
   "a blocked consumer",
   "a lazy default",
   "a column default",
+  "small limit stops early",
   "a large partition short of memory after small ones",
 ] as const;
 
@@ -16984,6 +17046,24 @@ export const EITHER_JOIN_OPERATOR_REACH = [
   "a pair of several arms",
   "resumed group",
   "oldest rows first",
+  "oldest rows first with index",
+] as const;
+
+/**
+ * Either-or joins in UPDATE … FROM and DELETE … USING against PostgreSQL
+ * (next/testing/either-join-pglite.test.ts).
+ */
+export const EITHER_JOIN_MODIFY_REACH = [
+  "update from",
+  "delete using",
+  "index built",
+  "empty input",
+  "NULL operand",
+  "pair of several arms",
+  "wide values",
+  "small memory cap",
+  "error SQLSTATE",
+  "cancellation",
 ] as const;
 
 /**
@@ -17202,6 +17282,7 @@ export const ORDERED_PAGE_REACH = [
   "left join",
   "scalar",
   "extreme",
+  "both extremes",
   "counted",
   "parameters",
   "i",
@@ -17226,6 +17307,7 @@ export const ORDERED_PAGE_REACH = [
   "another condition: not null",
   "another condition: subquery",
   "another condition: text",
+  "another condition: json",
   "a condition with an operator of its own",
   "within one value of another column",
   "offset",
@@ -17746,6 +17828,75 @@ export const STATEMENT_OWN_MEMORY_REACH = [
   "refused beside a flush that waits for it",
 ] as const;
 
+/** next/testing/lateral-range-pglite.test.ts: chained LATERALs (1..6) of mixed kinds and join types. */
+export const LATERAL_CHAIN_REACH = [
+  "chain of 1",
+  "chain of 2",
+  "chain of 3",
+  "chain of 4",
+  "chain of 5",
+  "chain of 6",
+  "range limit step",
+  "eq limit step",
+  "eq agg step",
+  "range agg step",
+  "spelling step",
+  "LEFT JOIN",
+  "CROSS JOIN",
+  "LEFT JOIN with condition",
+  "outer filter",
+  "rows",
+  "empty chain result",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: DML, error-guarding WHERE, unused derived columns, recursion, and JSONB through shared LATERAL prefixes. */
+export const LATERAL_PREFIX_GUARD_REACH = [
+  "UPDATE FROM with LATERAL",
+  "DELETE USING with LATERAL",
+  "INSERT SELECT with LATERAL",
+  "WHERE guards failing join ON",
+  "unused failing derived column",
+  "WITH RECURSIVE with chained LATERAL",
+  "JSONB column through shared prefix",
+  "single LATERAL keeps unshared plan",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: unqualified, USING/NATURAL, wildcard, ordinal, alias, derived, FULL JOIN, and fallible WHERE forms on chained LATERALs (R2, R5). */
+export const LATERAL_UNQUALIFIED_REACH = [
+  "unqualified select",
+  "unqualified where",
+  "unqualified group by",
+  "unqualified in subquery",
+  "derived table wrapper",
+  "using join",
+  "natural join",
+  "wildcard",
+  "ordinal order by",
+  "output alias",
+  "full join guard",
+  "fallible where guard",
+] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: EXISTS beside chained LATERALs, empty-group aggregate chaining, alias-shadowing, nested refs, and quoted-alias sharing (P1-2, P1-4, P2-2, P3b). */
+export const LATERAL_EXISTS_AGG_REACH = [
+  "exists in select",
+  "exists in where",
+  "not exists in where",
+  "exists in or",
+  "exists in case",
+  "exists in order by",
+  "comma lateral with exists",
+  "empty count(*) chained",
+  "empty count(x) chained",
+  "empty count(distinct x) chained",
+  "empty coalesce(sum,0) chained",
+  "empty aggregate expr chained",
+  "empty aggregate 3-step chain",
+  "order by alias shadows column",
+  "nested subquery unqualified outer ref",
+  "3-step quoted alias window under 128MB",
+] as const;
+
 /** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */
 export const JOIN_SPILL_PRESSURE_REACH = [
   "more than one spill level",
@@ -17829,6 +17980,70 @@ export const KEYLESS_UNIQUE_REACH = [
   "set from NULL",
   "NULL rows deleted",
   "flushed and compacted",
+] as const;
+
+/** next/testing/json-suspend-pglite.test.ts: forced-yield row-expression suspension parity. */
+export const JSON_SUSPEND_REACH = [
+  "forced yield every 1",
+  "forced yield every 2",
+  "forced yield every 3",
+  "filter suspension with downstream data error",
+  "project suspension with downstream data error",
+  "INSERT SELECT aborted by downstream error under LIMIT",
+  "init-plan retry with downstream error",
+  "sequence retry with downstream error",
+  "LIMIT before error row succeeds",
+  "LIMIT past error row fails",
+  "volatile random in WHERE before JSON",
+  "volatile random in WHERE between JSONs",
+  "volatile random in CASE with two JSON branches",
+  "volatile gen_random_uuid with JSON",
+  "volatile nextval with JSON",
+  "concurrent suspending queries",
+  "aborted suspending query",
+] as const;
+
+/** next/testing/ordered-page-pglite.test.ts: residual match rates, gaps, and budget limits (S2/S10). */
+export const ORDERED_PAGE_RESIDUAL_REACH = [
+  "match rate 0%",
+  "match rate 1%",
+  "match rate 5%",
+  "match rate 10%",
+  "match rate 20%",
+  "match rate 50%",
+  "clustered gap before match",
+  "scattered matches",
+  "json residual",
+  "scalar residual",
+  "page succeeded",
+  "gave up early",
+] as const;
+
+/** next/testing/page-first-pglite.test.ts: skew, match rates, LIMIT, and fallback paths (S7/S10). */
+export const PAGE_FIRST_SKEW_REACH = [
+  "even keys",
+  "skewed keys",
+  "rate 0.3%",
+  "rate 2%",
+  "rate 10%",
+  "rate 50%",
+  "small limit",
+  "large limit",
+  "with stats",
+  "without stats",
+  "fallback range used",
+  "fell through to scan",
+] as const;
+
+/** next/testing/page-first-pglite.test.ts: grant refusals on prefixed & skewed fallbackRange (P1-1/P1-3). */
+export const PAGE_FIRST_REFUSAL_REACH = [
+  "prefixed array keyLookup",
+  "single-column array keyLookup",
+  "fallback-range grant refused",
+  "scan filter grant refused",
+  "both fallback and scan refused",
+  "tight memory hold",
+  "unbounded fallback after scan refusal",
 ] as const;
 
 /** Ties and per-group cuts of text ordered by an ICU collation (`icu-ties-pglite`). */

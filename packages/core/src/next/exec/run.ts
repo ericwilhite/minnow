@@ -892,6 +892,21 @@ export class QueryRuntime {
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
   }
+  /** Exact live row count when available synchronously from a retained or cached table view. */
+  knownSourceRows(tableId: number): number | null {
+    const retained = this.#sourceRecipes?.get(tableId)?.table.liveRowCount;
+    if (retained !== undefined) return retained;
+    try {
+      const table = this.view.table(tableId, { budget: DENY_ALL });
+      if (table instanceof Promise) {
+        void table.catch(() => undefined);
+        return null;
+      }
+      return table.liveRowCount;
+    } catch {
+      return null;
+    }
+  }
   /** Segment count of an explicitly retained source, or null if not retained. */
   residentSourceSegments(tableId: number): number | null {
     const table = this.#sourceRecipes?.get(tableId)?.table;

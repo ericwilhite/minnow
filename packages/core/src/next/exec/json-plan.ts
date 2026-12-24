@@ -41,13 +41,23 @@ export function jsonInputsBounded(
   expr: ScalarExpr,
   input: Rel,
   parameterSlots?: Set<number>,
+  ctePlans?: ReadonlyMap<number, Rel>,
 ): boolean {
+  const seenCtes = new Set<number>();
   const column = (rel: Rel, index: number): boolean => {
     switch (rel.op) {
       case "scan":
       case "keyLookup":
       case "indexRange":
         return true;
+      case "cteScan": {
+        const cte = ctePlans?.get(rel.slot);
+        if (cte === undefined || seenCtes.has(rel.slot)) return false;
+        seenCtes.add(rel.slot);
+        const bounded = column(cte, index);
+        seenCtes.delete(rel.slot);
+        return bounded;
+      }
       case "values":
         return rel.rows.every((row) => row[index] !== undefined && origin(row[index], rel));
       case "project":
@@ -114,7 +124,7 @@ export function jsonInputsBounded(
           "to_jsonb",
         ].includes(source.fn)
       )
-        return source.args.every((arg) => jsonInputsBounded(arg, rel, parameterSlots));
+        return source.args.every((arg) => jsonInputsBounded(arg, rel, parameterSlots, ctePlans));
       if (
         source.fn === "json_get" ||
         source.fn === "json_get_text" ||
@@ -131,7 +141,7 @@ export function jsonInputsBounded(
     return (
       expr.args[0] !== undefined &&
       origin(expr.args[0], input) &&
-      expr.args.every((arg) => jsonInputsBounded(arg, input, parameterSlots))
+      expr.args.every((arg) => jsonInputsBounded(arg, input, parameterSlots, ctePlans))
     );
   if (
     expr.op === "cast" &&
@@ -139,19 +149,23 @@ export function jsonInputsBounded(
     expr.input.type.kind === "json" &&
     expr.input.type.binary
   )
-    return origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots);
+    return (
+      origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots, ctePlans)
+    );
   if (expr.op === "cast" && expr.type.kind === "json" && expr.input.type.kind === "text")
-    return origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots);
+    return (
+      origin(expr.input, input) && jsonInputsBounded(expr.input, input, parameterSlots, ctePlans)
+    );
   for (const value of Object.values(expr)) {
     if (value === null || typeof value !== "object") continue;
     for (const item of Array.isArray(value) ? value : [value]) {
       if (item === null || typeof item !== "object") continue;
-      if ("op" in item && !jsonInputsBounded(item as ScalarExpr, input, parameterSlots))
+      if ("op" in item && !jsonInputsBounded(item as ScalarExpr, input, parameterSlots, ctePlans))
         return false;
       if (
         "then" in item &&
-        (!jsonInputsBounded((item as { then: ScalarExpr }).then, input, parameterSlots) ||
-          !jsonInputsBounded((item as { when: ScalarExpr }).when, input, parameterSlots))
+        (!jsonInputsBounded((item as { then: ScalarExpr }).then, input, parameterSlots, ctePlans) ||
+          !jsonInputsBounded((item as { when: ScalarExpr }).when, input, parameterSlots, ctePlans))
       )
         return false;
     }

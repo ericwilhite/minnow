@@ -112,15 +112,26 @@ function bytesToBigint(bytes: Uint8Array, start: number, end: number): bigint {
   return BigInt.asIntN((end - start) * 8, unsigned);
 }
 
+/**
+ * Charged decoded heap bytes for one wide-decimal slot whose two's-complement encoding is
+ * `byteLength` bytes (matches `memory/governor.ts` `bigintBytes`: header + 64-bit digits).
+ * Shared by `PageWriter` (measurement on encode) and `decodePage` (admission on decode) so
+ * encode-time reserves and decode-time charges can never drift apart.
+ */
+export function wideDecimalSlotBytes(byteLength: number): number {
+  return 16 + 8 * Math.max(1, Math.ceil(byteLength / 8));
+}
+
 /** The byte buffers of column `vector` (rows 0 … rows), in page order. */
 function buffersOf(
   vector: FlatVector,
   rows: number,
-): { flags: number; scale: number; buffers: Uint8Array[] } {
+): { flags: number; scale: number; buffers: Uint8Array[]; wideDecodeBytes: number } {
   const data = vector.data;
   const buffers: Uint8Array[] = [];
   let flags = 0;
   let scale = 0xffff_ffff;
+  let wideDecodeBytes = 0;
   const view = (array: ArrayBufferView, bytes: number) =>
     new Uint8Array(array.buffer, array.byteOffset, bytes);
   if (vector.validity !== null) {
@@ -177,7 +188,9 @@ function buffersOf(
         const offsets = new Int32Array(rows + 1);
         let total = 0;
         for (let i = 0; i < rows; i++) {
-          total += parts[i]?.length ?? 0;
+          const len = parts[i]?.length ?? 0;
+          total += len;
+          wideDecodeBytes += wideDecimalSlotBytes(len);
           offsets[i + 1] = total;
         }
         const bytes = new Uint8Array(total);
@@ -191,7 +204,7 @@ function buffersOf(
       break;
     }
   }
-  return { flags, scale, buffers };
+  return { flags, scale, buffers, wideDecodeBytes };
 }
 
 /** A reusable page buffer, grown under a charge. */
@@ -199,6 +212,7 @@ export class PageWriter {
   #bytes: Uint8Array | null = null;
   #view: DataView | null = null;
   #charged: number;
+  #lastWideBytes = 0;
   readonly #charge: ByteCharge;
   readonly #initial: number;
 
@@ -211,6 +225,11 @@ export class PageWriter {
 
   get retainedBytes(): number {
     return this.#charged;
+  }
+
+  /** Exact decoded wide-decimal bytes (`wideBytes`) of the page most recently produced by `encode`. */
+  get lastWideBytes(): number {
+    return this.#lastWideBytes;
   }
 
   /** At least `encodedBytes` of one row whose values total `valueBytes` over `columns`: each
@@ -236,8 +255,10 @@ export class PageWriter {
   encode(header: PageHeader, columns: readonly FlatVector[], rows: number): Uint8Array | null {
     const parts = columns.map((column) => buffersOf(column, rows));
     let total = HEADER_BYTES;
+    let wideTotal = 0;
     for (const part of parts) {
       total += COLUMN_BYTES;
+      wideTotal += part.wideDecodeBytes;
       for (const buffer of part.buffers) total += 8 + pad8(buffer.length);
     }
     if (total > this.#charged) {
@@ -252,6 +273,7 @@ export class PageWriter {
       this.#bytes = new Uint8Array(this.#charged);
       this.#view = new DataView(this.#bytes.buffer);
     }
+    this.#lastWideBytes = wideTotal;
     const view = this.#view;
     const bytes = this.#bytes;
     view.setUint32(0, SPILL_PAGE_MAGIC, true);
@@ -399,7 +421,7 @@ function wideBytes(page: Uint8Array, types: readonly PhysicalType[]): number {
   // A BigInt of N magnitude bytes: a header plus 64-bit digits (memory/governor.ts
   // `bigintBytes`), computed from N alone, so nothing value-sized exists before admission.
   decodeViews(page, types, (length) => {
-    total += 16 + 8 * Math.max(1, Math.ceil(length / 8));
+    total += wideDecimalSlotBytes(length);
   });
   return total;
 }

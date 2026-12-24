@@ -1105,11 +1105,12 @@ describe("review B7-p2b-1 resource probes", () => {
 
 describe("the merge sort checks its deadline inside run tails (review B7-p2b-2 #2)", () => {
   it("a long tail copy reads the clock without any comparison", () => {
-    // Sorted input: every merge exhausts its left run by comparisons, then copies the right
-    // run's tail with none. 2^19 ids take 16 merge levels (no copy back at the end), so the
-    // only clock readings without a comparison between them are the tails' checks.
+    // Two disjoint natural runs ([2^18..2^19-1] followed by [0..2^18-1]): the merge exhausts the
+    // right run against the left run's minimum, then copies the 2^18-element left tail with zero
+    // comparisons between slice checks.
     const n = 1 << 19;
-    const ids = Int32Array.from({ length: n }, (_, i) => i);
+    const half = n >>> 1;
+    const ids = Int32Array.from({ length: n }, (_, i) => (i < half ? i + half : i - half));
     let readings = 0;
     let stretch = 0;
     let longest = 0;

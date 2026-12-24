@@ -46,7 +46,7 @@ import { compileIntervalArithmetic } from "./interval-arithmetic.js";
 import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
-import { compileJson } from "./json.js";
+import { compileJson, jsonHostOf } from "./json.js";
 import { compileRegex } from "./regex.js";
 import { compileJsonEdit } from "./json-edit.js";
 import { compileJsonInspect } from "./json-inspect.js";
@@ -315,12 +315,41 @@ function fillRandomBytes(target: Uint8Array): void {
   }
 }
 
+function sameVolatileSelection(
+  cachedRows: Uint16Array | null,
+  cachedCount: number,
+  rows: Selection | null,
+): boolean {
+  if (rows === null) return cachedCount === -1;
+  if (cachedRows === null || cachedCount !== rows.count) return false;
+  const b = rows.rows;
+  for (let k = 0; k < cachedCount; k++) {
+    if (cachedRows[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Compiled {
   if (fn === "random") {
     const out = arena.flat({ kind: "float64" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        // Look up the host lazily: `random()` is often compiled before a sibling JSON node
+        // installs the `RowExpressionHost` on `arena`.
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const values = (out.vector.data as { values: Float64Array }).values;
         if (rows === null) {
           for (let i = 0; i < batch.length; i++) values[i] = Math.random();
@@ -332,15 +361,42 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
   }
   if (fn === "gen_random_uuid") {
     const out = arena.flat({ kind: "uuid" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const bytes = (out.vector.data as { bytes: Uint8Array }).bytes;
         if (rows === null) {
           if (batch.length > 0) {
@@ -361,6 +417,20 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
