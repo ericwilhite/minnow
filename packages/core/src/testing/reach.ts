@@ -17658,6 +17658,7 @@ export const REFUSAL_RECOVERY_REACH = [
   "idle reclaim dropped empty live memtable",
   "failed commit relief released writer turn",
   "flush loop error exit woke begin waiter",
+  "oversized live memtable froze and avoided expression fallback",
 ] as const;
 
 /** next/exec/join-pglite.test.ts: spilled join paths compared with PostgreSQL across caps and shapes. */

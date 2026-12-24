@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, REFUSAL_RECOVERY_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { OutputArena } from "../exec/kernels/vectors.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -388,4 +389,105 @@ describe("refusal recovery and loop wakeup", () => {
       await harness.close();
     }
   }, 30_000);
+
+  it("freezes oversized live memtables and reclaims row credit so wide 30k inserts avoid expression fallback at 22 MiB", async () => {
+    reach.beginHistory();
+    const prevStall = Governor.stallAfterMs;
+    Governor.stallAfterMs = 15_000;
+    const origTake = OutputArena.prototype.take;
+    let exprErrors = 0;
+    let armed = false;
+    OutputArena.prototype.take = function (bytes: number) {
+      try {
+        return origTake.call(this, bytes);
+      } catch (error) {
+        if (armed) exprErrors++;
+        throw error;
+      }
+    };
+    try {
+      // 1) 20,000 existing rows on a 3-index table, then 30,000 wide rows at 22 MiB:
+      // without #freezeOversizedLive(), the live memtable grows past ordinary capacity and
+      // forces >50,000 row-by-row ExpressionMemoryError retries.
+      for (const existing of [20_000, 40_000]) {
+        const db = await MinnowDatabase.open({
+          backend: new MemoryBackend(),
+          memoryLimitBytes: 22 << 20,
+        });
+        try {
+          await db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, g INT, u INT, pad TEXT)",
+          );
+          await db.execute("CREATE UNIQUE INDEX t_u ON t(u)");
+          await db.execute("CREATE INDEX t_g ON t(g, v)");
+          for (let a = 1; a <= existing; a += 20_000) {
+            await db.execute(
+              `INSERT INTO t SELECT i, i % 101, i % 997, i * 2, md5(i::text) FROM generate_series(${String(a)}, ${String(Math.min(existing, a + 19_999))}) g(i)`,
+            );
+          }
+          exprErrors = 0;
+          armed = true;
+          await db.execute(
+            `INSERT INTO t SELECT i, i % 101, i % 997, i * 2, repeat('y', 800) FROM generate_series(${String(existing + 1)}, ${String(existing + 30_000)}) g(i)`,
+          );
+          armed = false;
+          expect(
+            exprErrors,
+            `3-index wide 30k after ${String(existing)} rows must stay in vectorized batches`,
+          ).toBeLessThan(500);
+          const count = (await db.query("SELECT count(*) FROM t")).tuples()[0]?.[0];
+          expect(Number(count)).toBe(existing + 30_000);
+        } finally {
+          armed = false;
+          await db.close();
+        }
+      }
+
+      // 2) Single-column table with 40,000 existing rows (both 1x40k and 2x20k batches leaving
+      // frozen memtables and a populated live tail): scaled frozen backpressure + mixed live
+      // freeze + post-stage/flush row reclaim keep expression fallback near zero.
+      for (const batches of [
+        [[1, 40_000]],
+        [
+          [1, 20_000],
+          [20_001, 40_000],
+        ],
+      ] as const) {
+        const existing = batches[batches.length - 1]![1];
+        const db = await MinnowDatabase.open({
+          backend: new MemoryBackend(),
+          memoryLimitBytes: 22 << 20,
+        });
+        try {
+          await db.execute("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT)");
+          for (const [a, b] of batches) {
+            await db.execute(
+              `INSERT INTO t SELECT i, 'a' FROM generate_series(${String(a)}, ${String(b)}) g(i)`,
+            );
+          }
+          exprErrors = 0;
+          armed = true;
+          await db.execute(
+            `INSERT INTO t SELECT i, repeat('y', 800) FROM generate_series(${String(existing + 1)}, ${String(existing + 30_000)}) g(i)`,
+          );
+          armed = false;
+          expect(
+            exprErrors,
+            `1-col wide 30k after ${String(existing)} rows must stay in vectorized batches`,
+          ).toBeLessThan(500);
+          const count = (await db.query("SELECT count(*) FROM t")).tuples()[0]?.[0];
+          expect(Number(count)).toBe(existing + 30_000);
+        } finally {
+          armed = false;
+          await db.close();
+        }
+      }
+
+      reach.reach("oversized live memtable froze and avoided expression fallback");
+    } finally {
+      armed = false;
+      OutputArena.prototype.take = origTake;
+      Governor.stallAfterMs = prevStall;
+    }
+  }, 60_000);
 });

@@ -4119,7 +4119,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           release();
         } finally {
           this.#releasesRunning--;
-          if (!this.#closed) this.#credits.notifyReclaimable();
+          if (!this.#closed) {
+            this.#credits.reclaimRows();
+            this.#credits.notifyReclaimable();
+          }
         }
       },
       bytes,
@@ -4392,11 +4395,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#retryDeferred();
       if (!this.#closed && this.#holder === null && this.#canRetireIdleForecasts()) {
         // Release pooled arenas and dormant post-flush writer credit above the fixed floors once
-        // idle row holdings exceed the high-water threshold, returning multi-MiB bulk-load spikes
-        // promptly before `#room` evicts hot page caches without discarding live commit buffers
-        // while rows are still unflushed.
+        // idle holdings exceed their floors, returning multi-MiB bulk-load spikes promptly before
+        // `#room` evicts hot page caches or starves the next statement's expression grant.
         const highWaterRows = this.#credits.rowMinimum * 3;
-        if (this.#credits.rows.held - this.#credits.rows.allocated > highWaterRows) {
+        const mergeExcess =
+          this.#credits.merge.held >
+          Math.max(this.#credits.minimum.merge, this.#credits.activeMergeBytes);
+        if (mergeExcess || this.#credits.rows.held - this.#credits.rows.allocated > highWaterRows) {
           this.#arenaPool.clear();
           this.#credits.reclaimIdleAboveFloors(true);
         }
@@ -6240,18 +6245,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return false;
   }
 
-  /** Freezes a live memtable of the open transaction whose own uncommitted rows alone exceed
-   * `#eagerStageBytes()`, so a byte-heavy live memtable stages while metadata headroom remains. */
+  /** Frozen-memtable backpressure bound: `FROZEN_MEMTABLE_CAP_BYTES` (16 MiB) at normal caps,
+   * scaled down below 64 MiB so leftover frozen memtables flush before starving the next
+   * statement's expression grant at tight memory caps. */
+  #frozenBackpressureCap(): number {
+    return this.#governorCap >= 64 * 1024 * 1024
+      ? FROZEN_MEMTABLE_CAP_BYTES
+      : Math.min(FROZEN_MEMTABLE_CAP_BYTES, Math.floor(this.#governorCap / 32));
+  }
+
+  /** Freezes a live memtable of the open transaction whose bytes exceed `#eagerStageBytes()`,
+   * so byte-heavy uncommitted rows stage while metadata and expression headroom remains. */
   #freezeOversizedLive(): void {
     const tx = this.#holder;
-    if (tx === null || this.#recovering || this.#closed) return;
+    if (tx === null || tx.undo.length === 0 || this.#recovering || this.#closed) return;
     const cap = this.#eagerStageBytes();
+    if (this.#grant.allocated < cap) return;
     for (const state of this.#tables.values()) {
       if (state.pendingTruncate !== null) continue;
       const last = state.view.memtables[state.view.memtables.length - 1];
       if (last?.state !== "live" || last.staged !== null || last.rowCount === 0 || last.bytes < cap)
         continue;
-      if (last.visibleRows(MAX_LSN) > 0) continue;
+      if (last.visibleRows(MAX_LSN) === last.rowCount) continue;
       const committed = this.#catalog.table(state.tableId);
       const now = tx.catalog.table(state.tableId);
       if (
@@ -6603,7 +6618,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Every round changes state or ends the wait, and yields a task (review B3-p2b-3 C1): a
       // commit spanning memtables can only flush whole, so when the boundary is blocked by the
       // live memtable that commit continues into, that (committed) tail is frozen too.
-      while (this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES) {
+      const frozenCap = this.#frozenBackpressureCap();
+      while (this.#frozenBytes() > frozenCap) {
         if (this.#nextFlushReady() === null) {
           // A freeze's state pin waits for its metadata (#freezeBlockingTails / #freezeBuilds).
           const froze = this.#metadataRetry(
@@ -8139,7 +8155,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       pins: space.pinCount,
       oldestPin: space.oldestPin,
       backpressure:
-        this.#frozenBytes() > FROZEN_MEMTABLE_CAP_BYTES ||
+        this.#frozenBytes() > this.#frozenBackpressureCap() ||
         (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns),
       retainedBytes: space.retainedBytes,
       cacheResidentBytes: space.cache.residentBytes,
@@ -10789,6 +10805,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (const install of installs) install();
       installed = true; // the memtables own the pins and residual deltas now
       this.#publishState(funding.budget);
+      this.#credits.reclaimRows();
       for (const state of tables) {
         const staging = state.stagings.get(id);
         if (staging !== undefined) staging.rootSequence = root.sequence;
