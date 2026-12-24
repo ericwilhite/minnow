@@ -208,6 +208,8 @@ interface QueuedRequest {
    * holds its session inside the transaction instead of waiting for it (#endHolderForRollback).
    */
   readonly rollback: boolean;
+  /** The same request was already here, running or queued, when this one came. */
+  readonly repeats: boolean;
   cancelled: boolean;
   close: boolean;
   /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
@@ -741,8 +743,13 @@ class Connection {
       if (request.op === "snapshotImportOpen") {
         if (this.#snapshots?.active === true)
           throw new SnapshotHandleError("Close this connection's active snapshot first");
-        await (this.#server.options.snapshots ?? this.#server.engine.snapshots)?.importable?.();
-        abort.signal.throwIfAborted();
+        const asked = (
+          this.#server.options.snapshots ?? this.#server.engine.snapshots
+        )?.importable?.();
+        if (asked != null) {
+          await asked;
+          abort.signal.throwIfAborted();
+        }
         reserved = true;
         await this.#server.reserveReplacement(this, request.seq, abort.signal);
       }
@@ -1283,6 +1290,9 @@ class Connection {
       session: slot.id,
       ending,
       rollback,
+      repeats:
+        this.#queued.has(request.seq) ||
+        this.#server.inFlight.has(`${this.clientId}:${String(request.seq)}`),
       cancelled: false,
       close: false,
       refused: false,
@@ -1306,8 +1316,11 @@ class Connection {
       if (queued.cancelled) {
         this.#voidedSeqs.delete(request.seq);
         unblock();
-        if (request.retry || this.#peek(request).kind !== "none") {
-          if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
+        // So is one whose first copy has run meanwhile, even if that left no record.
+        const unrecorded = this.#peek(request).kind === "none";
+        if (request.retry || queued.repeats || !unrecorded) {
+          if (!this.#refuseReplaced(request))
+            void this.#refuseForReplacement(request, slot, queued.repeats && unrecorded);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }

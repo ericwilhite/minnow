@@ -477,15 +477,13 @@ async function openResources(
     wait();
   };
   /**
-   * Before the write path is closed for an import: every commit it acknowledged is stored, or this
-   * rejects and nothing changed. Relaxed commits may be in memory only, and a close drops those that
-   * storage refuses. Once storage is full an import has no room either: it waits for the reopen.
+   * Before the write path is closed for an import: every commit it acknowledged so far is stored
+   * (null if that is so already), or this rejects and nothing changed. Relaxed commits may be in
+   * memory only, and a close drops those that storage refuses. A strict commit is acknowledged once
+   * it is stored. Once storage is full an import has no room either: it waits for the reopen.
    */
-  const settleForImport = async (current: WritePathImpl) => {
-    try {
-      current.checkWritable();
-      while (current.durableLsn < current.appliedLsn) await current.durable(current.appliedLsn);
-    } catch (error) {
+  const settleForImport = (current: WritePathImpl): Promise<void> | null => {
+    const refused = (error: unknown) => {
       // Any other failure is the path's own, and an import may still replace what it cannot write.
       if (quotaRefusal(error) === null) return;
       throw new StoreQuotaError(
@@ -496,7 +494,15 @@ async function openResources(
             : "It holds commits that are not stored yet, which an import would lose. ") +
           "Free space, then import again once writes work.",
       );
+    };
+    try {
+      current.checkWritable();
+    } catch (error) {
+      refused(error);
+      return null;
     }
+    if (current.durability === "strict") return null;
+    return current.durable(current.appliedLsn)?.catch(refused) ?? null;
   };
   const watchFull = (opened: WritePathImpl) => {
     probesStopped = false;
@@ -711,9 +717,7 @@ async function openResources(
       fatal: false,
       exportMinimumBytes: 8 << 20,
       importGrants: snapshotSpoolGrants(SNAPSHOT_TRANSFER_BYTES),
-      importable: async () => {
-        if (path !== null) await settleForImport(path);
-      },
+      importable: () => (path === null ? null : settleForImport(path)),
       async export(sink, signal, grant) {
         if (path === null) throw new SnapshotScopeError("Native owner is not open");
         validateSnapshotScope(path.catalog);
