@@ -41,7 +41,7 @@ import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
 import { KeptCharge } from "./spill-pool.js";
 import { WindowOwner } from "./window-owner.js";
-import { GroupedRows } from "./window-sort.js";
+import { GroupedRows, GroupedTopK } from "./window-sort.js";
 import { SortOperator } from "./sort.js";
 import { streamable } from "./window-stream.js";
 import {
@@ -3010,5 +3010,72 @@ describe("window: a streamed partition across ring slides", () => {
       expect(grouped.rows).toEqual(sorted.rows);
       checkWindow(spec, rows, grouped.rows);
     }
+  });
+
+  it("keeps dense_rank <= k linear in comparisons with heavy ties, eviction, and compaction (C8)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const n = 20_000;
+    const rows: Row[] = Array.from({ length: n }, (_, i) => [1, i % 5, i]);
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "dense-rank-linear",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    expect(grant).not.toBeNull();
+    const topK = new GroupedTopK(
+      types,
+      [],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      10,
+      "dense_rank",
+      new KeptCharge(grant!),
+      true,
+    );
+    try {
+      for (const batch of batchesOf(types, rows, 1024)) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      // Binary search over <= k buckets: at most ceil(log2(5)) = 3 comparisons per row (vs O(N^2)).
+      expect(topK.denseComparisons).toBeLessThanOrEqual(n * 4);
+      const plan = topK.planEmit();
+      expect(plan).not.toBeNull();
+      expect(plan!.totalOut).toBe(n);
+      // Verify dense_rank values 1..5 in sorted order (4,000 rows per distinct key).
+      for (let i = 0; i < n; i++) {
+        expect(plan!.ranks[i]).toBe(Math.floor(i / 4000) + 1);
+      }
+    } finally {
+      topK.close();
+      grant!.close();
+    }
+
+    // Eviction + compaction + multi-partition parity against the window oracle (k = 3 over 8 values),
+    // both resident and under a tight grant that triggers denseUndo rollback + fallback.
+    const evictRows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+      i % 4,
+      (i * 37) % 8,
+      1.0,
+      1n,
+      "t",
+      1,
+      i,
+    ]);
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "dense_rank", arg: null, frame: null, type: BIG }],
+      topK: { fn: "dense_rank", k: 3, exact: false },
+    };
+    const grouped = await runWindow({ ...spec, sortPath: "grouped" }, evictRows);
+    const sorted = await runWindow({ ...spec, sortPath: "sort" }, evictRows);
+    const tight = await runWindow({ ...spec, sortPath: "grouped" }, evictRows, {
+      capBytes: 1 << 20,
+    });
+    expect(grouped.rows.length).toBe(sorted.rows.length);
+    const keyOfRow = (r: Row) => `${String(r[0])}:${String(r[1])}:${String(r[6])}:${String(r[7])}`;
+    expect(grouped.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
+    expect(tight.rows.map(keyOfRow).sort()).toEqual(sorted.rows.map(keyOfRow).sort());
   });
 });

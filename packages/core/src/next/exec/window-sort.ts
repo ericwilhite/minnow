@@ -2049,6 +2049,10 @@ export class GroupedTopK {
   #groupCap = 0;
   #groupState: TopKGroupState;
   readonly #pRows: number[][] = [];
+  /** Sorted peer-group buckets per partition when `dense_rank` has ORDER BY (`<= k` buckets). */
+  readonly #pBuckets: number[][][] = [];
+  /** Diagnostic counter of stored-key comparisons during `dense_rank` insertion (O(N log k)). */
+  denseComparisons = 0;
   readonly #parts: PartitionMap;
   readonly #batchScratch: {
     gids: Int32Array;
@@ -2070,6 +2074,7 @@ export class GroupedTopK {
   readonly #storeCanGrowInChunk: boolean;
   readonly #isRank: boolean;
   readonly #isDenseRank: boolean;
+  readonly #useDenseBuckets: boolean;
   readonly #keepTies: boolean;
   readonly #keyIsDecimal: readonly boolean[];
   readonly #keyRowBytes: number;
@@ -2109,6 +2114,7 @@ export class GroupedTopK {
     );
     this.#isRank = ranking === "rank";
     this.#isDenseRank = ranking === "dense_rank";
+    this.#useDenseBuckets = this.#isDenseRank && orderBy.length > 0;
     this.#keepTies = this.#isRank || this.#isDenseRank;
     this.#keyIsDecimal = orderBy.map((o) => types[o.column]?.kind === "decimal");
     let keyRowBytes = 16;
@@ -2173,7 +2179,8 @@ export class GroupedTopK {
         throw new RangeError("GroupedTopK initial group refused");
       }
       this.#parts.groups = 1;
-      this.#pRows.push([]);
+      if (this.#useDenseBuckets) this.#pBuckets.push([]);
+      else this.#pRows.push([]);
     }
   }
 
@@ -2335,10 +2342,18 @@ export class GroupedTopK {
     const ok = this.#parts.assignIds(columns, ids, count, gids, 0, (next) =>
       this.#reserveGroups(next),
     );
-    while (this.#pRows.length < this.#parts.groups) this.#pRows.push([]);
-    if (!ok) {
-      // Keep any groups already allocated consistent with `#pRows`.
-      while (this.#pRows.length < Math.max(before, this.#parts.groups)) this.#pRows.push([]);
+    if (this.#useDenseBuckets) {
+      while (this.#pBuckets.length < this.#parts.groups) this.#pBuckets.push([]);
+      if (!ok) {
+        while (this.#pBuckets.length < Math.max(before, this.#parts.groups))
+          this.#pBuckets.push([]);
+      }
+    } else {
+      while (this.#pRows.length < this.#parts.groups) this.#pRows.push([]);
+      if (!ok) {
+        // Keep any groups already allocated consistent with `#pRows`.
+        while (this.#pRows.length < Math.max(before, this.#parts.groups)) this.#pRows.push([]);
+      }
     }
     return ok;
   }
@@ -2512,8 +2527,17 @@ export class GroupedTopK {
   /** Compact dead evicted rows out of `this.store` and `#keys`; false when grant refuses. */
   #compact(): boolean {
     const groups = this.#parts.groups;
+    const useDenseBuckets = this.#useDenseBuckets;
     let liveCount = 0;
-    for (let g = 0; g < groups; g++) liveCount += this.#pRows[g]?.length ?? 0;
+    if (useDenseBuckets) {
+      for (let g = 0; g < groups; g++) {
+        const buckets = this.#pBuckets[g];
+        if (buckets === undefined) continue;
+        for (const bucket of buckets) liveCount += bucket.length;
+      }
+    } else {
+      for (let g = 0; g < groups; g++) liveCount += this.#pRows[g]?.length ?? 0;
+    }
     if (liveCount === this.#storedRows) {
       this.#evicted = 0;
       this.#lastCompactAt = this.rowsIn;
@@ -2526,10 +2550,20 @@ export class GroupedTopK {
     const liveOwner = new WindowOwner(liveIds, this.charge, liveIdsBytes);
     try {
       let pos = 0;
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (const id of list) liveIds[pos++] = id;
+      if (useDenseBuckets) {
+        for (let g = 0; g < groups; g++) {
+          const buckets = this.#pBuckets[g];
+          if (buckets === undefined) continue;
+          for (const bucket of buckets) {
+            for (const id of bucket) liveIds[pos++] = id;
+          }
+        }
+      } else {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (const id of list) liveIds[pos++] = id;
+        }
       }
       const oldKeys = this.#keys;
       let nextExactBytes = 0;
@@ -2579,10 +2613,20 @@ export class GroupedTopK {
         done += taken;
       }
       pos = 0;
-      for (let g = 0; g < groups; g++) {
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
-        for (let j = 0; j < list.length; j++) list[j] = pos++;
+      if (useDenseBuckets) {
+        for (let g = 0; g < groups; g++) {
+          const buckets = this.#pBuckets[g];
+          if (buckets === undefined) continue;
+          for (const bucket of buckets) {
+            for (let j = 0; j < bucket.length; j++) bucket[j] = pos++;
+          }
+        }
+      } else {
+        for (let g = 0; g < groups; g++) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
+          for (let j = 0; j < list.length; j++) list[j] = pos++;
+        }
       }
       const freedExact = this.#decExactBytes - nextExactBytes;
       if (freedExact > 0) this.charge.free(freedExact);
@@ -2786,10 +2830,15 @@ export class GroupedTopK {
       usedInChunk === 0 ||
       usedInChunk + accepted > this.store.chunkRows ||
       this.#keyIsDecimal.some(Boolean);
-    const mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null = canFail
-      ? []
-      : null;
-    const seenMutated: Set<number> | null = canFail ? new Set<number>() : null;
+    const mutatedGroups: Array<{ g: number; prev: number[]; prevDistinct: number }> | null =
+      canFail && !this.#useDenseBuckets ? [] : null;
+    const seenMutated: Set<number> | null = canFail && !this.#useDenseBuckets ? new Set<number>() : null;
+    type DenseUndoEntry =
+      | { readonly kind: "push"; readonly bucket: number[] }
+      | { readonly kind: "insert"; readonly g: number; readonly idx: number }
+      | { readonly kind: "pop"; readonly g: number; readonly evicted: number[] };
+    const denseUndo: DenseUndoEntry[] | null = canFail && this.#useDenseBuckets ? [] : null;
+    const denseTouched: Set<number> | null = canFail && this.#useDenseBuckets ? new Set<number>() : null;
     const savedEvicted = this.#evicted;
 
     // Fast single-key i32 dense flat Stage 2 (e.g. win_rank: ORDER BY i06 DESC).
@@ -2941,12 +2990,13 @@ export class GroupedTopK {
       const threshI32 = gs.threshI32;
       const threshF64 = gs.threshF64;
       const threshScale = gs.threshScale;
+      const useDenseBuckets = this.#useDenseBuckets;
       for (let a = 0; a < accepted; a++) {
         const row = accept[a] ?? 0;
         const g = orderLen === 0 && keepTies ? (gids[a] ?? 0) : (keepGids[a] ?? 0);
-        const list = this.#pRows[g];
-        if (list === undefined) continue;
         if (orderLen === 0) {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
           if (!keepTies && list.length >= kLimit) {
             batchRejected++;
             continue;
@@ -2985,10 +3035,16 @@ export class GroupedTopK {
             normalizeOne(col, row, o.direction === "desc", o.nulls === "first" ? 0 : 2, outKey);
           }
         }
-        if (isDenseRank) {
-          const distNow = distinct[g] ?? 0;
+        if (useDenseBuckets) {
+          const buckets = this.#pBuckets[g];
+          if (buckets === undefined) continue;
+          const distNow = buckets.length;
           const fullDist = distNow >= kLimit;
-          const cmp = fullDist ? this.#compareTmpToStored(keys, list[list.length - 1] ?? 0) : -1;
+          const lastBucket = fullDist ? buckets[distNow - 1] : undefined;
+          const cmp =
+            fullDist && lastBucket !== undefined
+              ? this.#compareTmpToStored(keys, lastBucket[0] ?? 0)
+              : -1;
           if (fullDist && cmp > 0) {
             batchRejected++;
             continue;
@@ -2999,34 +3055,55 @@ export class GroupedTopK {
             break;
           }
           keep[kept++] = row;
-          snapshotGroup(g, list, distNow);
-          if (fullDist && cmp === 0) {
-            list.push(newId);
+          if (fullDist && cmp === 0 && lastBucket !== undefined) {
+            lastBucket.push(newId);
+            if (denseUndo !== null) denseUndo.push({ kind: "push", bucket: lastBucket });
           } else {
-            let pos = fullDist ? list.length - 1 : list.length;
-            while (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) < 0) pos--;
-            const isPeer =
-              (pos > 0 && this.#compareStored(keys, newId, list[pos - 1] ?? 0) === 0) ||
-              (pos < list.length && this.#compareStored(keys, newId, list[pos] ?? 0) === 0);
-            list.splice(pos, 0, newId);
-            if (!isPeer) {
+            let lo = 0;
+            let hi = fullDist ? distNow - 1 : distNow;
+            let matched: number[] | null = null;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              const rep = buckets[mid]?.[0] ?? 0;
+              this.denseComparisons++;
+              const c = this.#compareStored(keys, newId, rep);
+              if (c === 0) {
+                matched = buckets[mid] ?? null;
+                break;
+              }
+              if (c < 0) hi = mid;
+              else lo = mid + 1;
+            }
+            if (matched !== null) {
+              matched.push(newId);
+              if (denseUndo !== null) denseUndo.push({ kind: "push", bucket: matched });
+            } else {
+              buckets.splice(lo, 0, [newId]);
+              if (denseUndo !== null && denseTouched !== null) {
+                denseTouched.add(g);
+                denseUndo.push({ kind: "insert", g, idx: lo });
+              }
               if (fullDist) {
-                const oldLast = list[list.length - 1] ?? 0;
-                let end = list.length - 1;
-                while (end > 0 && this.#compareStored(keys, list[end - 1] ?? 0, oldLast) === 0)
-                  end--;
-                this.#evicted += list.length - end;
-                list.length = end;
-                this.#updateThreshold(g, list[list.length - 1] ?? 0, gs, keys);
+                const evicted = buckets.pop();
+                if (evicted !== undefined) {
+                  this.#evicted += evicted.length;
+                  if (denseUndo !== null) denseUndo.push({ kind: "pop", g, evicted });
+                }
+                const tailRep = buckets[buckets.length - 1]?.[0];
+                if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
               } else {
-                const nextDist = distNow + 1;
+                const nextDist = buckets.length;
                 distinct[g] = nextDist;
-                if (nextDist === kLimit)
-                  this.#updateThreshold(g, list[list.length - 1] ?? 0, gs, keys);
+                if (nextDist === kLimit) {
+                  const tailRep = buckets[kLimit - 1]?.[0];
+                  if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+                }
               }
             }
           }
         } else {
+          const list = this.#pRows[g];
+          if (list === undefined) continue;
           const fullList = list.length >= kLimit;
           const cmp = fullList ? this.#compareTmpToStored(keys, list[kLimit - 1] ?? 0) : -1;
           if (fullList && (cmp > 0 || (cmp === 0 && !isRank))) {
@@ -3066,7 +3143,33 @@ export class GroupedTopK {
           }
         }
       }
-      if (mutatedGroups !== null) {
+      if (denseUndo !== null) {
+        for (let i = denseUndo.length - 1; i >= 0; i--) {
+          const entry = denseUndo[i];
+          if (entry === undefined) continue;
+          if (entry.kind === "push") {
+            entry.bucket.pop();
+          } else if (entry.kind === "insert") {
+            this.#pBuckets[entry.g]?.splice(entry.idx, 1);
+          } else {
+            this.#pBuckets[entry.g]?.push(entry.evicted);
+          }
+        }
+        if (denseTouched !== null) {
+          for (const g of denseTouched) {
+            const buckets = this.#pBuckets[g];
+            const distCount = buckets?.length ?? 0;
+            distinct[g] = distCount;
+            if (distCount >= kLimit && buckets !== undefined) {
+              const tailRep = buckets[kLimit - 1]?.[0];
+              if (tailRep !== undefined) this.#updateThreshold(g, tailRep, gs, keys);
+            } else {
+              gs.full[g] = 0;
+              gs.threshScale[g] = -1;
+            }
+          }
+        }
+      } else if (mutatedGroups !== null) {
         for (const { g, prev, prevDistinct } of mutatedGroups) {
           this.#pRows[g] = prev;
           distinct[g] = prevDistinct;
@@ -3123,8 +3226,17 @@ export class GroupedTopK {
   /** Build sorted partition & candidate emission plan (charged); null when grant refuses. */
   planEmit(): GroupedTopKPlan | null {
     const groups = this.#parts.groups;
+    const useDenseBuckets = this.#useDenseBuckets;
     let totalOut = 0;
-    for (let g = 0; g < groups; g++) totalOut += this.#pRows[g]?.length ?? 0;
+    if (useDenseBuckets) {
+      for (let g = 0; g < groups; g++) {
+        const buckets = this.#pBuckets[g];
+        if (buckets === undefined) continue;
+        for (const bucket of buckets) totalOut += bucket.length;
+      }
+    } else {
+      for (let g = 0; g < groups; g++) totalOut += this.#pRows[g]?.length ?? 0;
+    }
     const bytes = 4 * totalOut + 8 * totalOut + 4 * (groups + 1) + 4 * groups;
     if (!this.charge.allocate(bytes)) return null;
     const ids = new Int32Array(totalOut);
@@ -3145,6 +3257,21 @@ export class GroupedTopK {
       const g = order[r] ?? 0;
       groupOf[r] = g;
       starts[r] = pos;
+      if (useDenseBuckets) {
+        const buckets = this.#pBuckets[g];
+        if (buckets === undefined) continue;
+        for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
+          const bucket = buckets[bIdx];
+          if (bucket === undefined) continue;
+          const rank = bIdx + 1;
+          for (let j = 0; j < bucket.length; j++) {
+            ids[pos] = bucket[j] ?? 0;
+            ranks[pos] = rank;
+            pos++;
+          }
+        }
+        continue;
+      }
       const list = this.#pRows[g];
       if (list === undefined) continue;
       let rank = 1;
@@ -3187,29 +3314,60 @@ export class GroupedTopK {
     const chunks = this.store.chunkCount;
     const shift = this.store.chunkShift;
     const offsets = new Int32Array(chunks + 1);
+    const useDenseBuckets = this.#useDenseBuckets;
     let total = 0;
-    for (let g = 0; g < groups; g++) {
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      total += list.length;
-      for (const id of list) {
-        const c = id >>> shift;
-        offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+    if (useDenseBuckets) {
+      for (let g = 0; g < groups; g++) {
+        const buckets = this.#pBuckets[g];
+        if (buckets === undefined) continue;
+        for (const bucket of buckets) {
+          total += bucket.length;
+          for (const id of bucket) {
+            const c = id >>> shift;
+            offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+          }
+        }
+      }
+    } else {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        total += list.length;
+        for (const id of list) {
+          const c = id >>> shift;
+          offsets[c + 1] = (offsets[c + 1] ?? 0) + 1;
+        }
       }
     }
     for (let c = 0; c < chunks; c++) offsets[c + 1] = (offsets[c + 1] ?? 0) + (offsets[c] ?? 0);
     const ids = new Int32Array(total);
     const gids = new Int32Array(total);
     const cursor = offsets.slice(0, chunks);
-    for (let g = 0; g < groups; g++) {
-      const list = this.#pRows[g];
-      if (list === undefined) continue;
-      for (const id of list) {
-        const c = id >>> shift;
-        const pos = cursor[c] ?? 0;
-        cursor[c] = pos + 1;
-        ids[pos] = id;
-        gids[pos] = g;
+    if (useDenseBuckets) {
+      for (let g = 0; g < groups; g++) {
+        const buckets = this.#pBuckets[g];
+        if (buckets === undefined) continue;
+        for (const bucket of buckets) {
+          for (const id of bucket) {
+            const c = id >>> shift;
+            const pos = cursor[c] ?? 0;
+            cursor[c] = pos + 1;
+            ids[pos] = id;
+            gids[pos] = g;
+          }
+        }
+      }
+    } else {
+      for (let g = 0; g < groups; g++) {
+        const list = this.#pRows[g];
+        if (list === undefined) continue;
+        for (const id of list) {
+          const c = id >>> shift;
+          const pos = cursor[c] ?? 0;
+          cursor[c] = pos + 1;
+          ids[pos] = id;
+          gids[pos] = g;
+        }
       }
     }
     return { ids, gids, offsets, count: total };
@@ -3228,6 +3386,7 @@ export class GroupedTopK {
     }
     this.#owned.release();
     this.#pRows.length = 0;
+    this.#pBuckets.length = 0;
     if (!this.#parts.skipped) this.#parts.close();
   }
 
@@ -3256,6 +3415,7 @@ export class GroupedTopK {
     }
     this.#owned.release();
     this.#pRows.length = 0;
+    this.#pBuckets.length = 0;
   }
 }
 
