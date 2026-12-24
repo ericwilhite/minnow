@@ -28,6 +28,7 @@ import { crossJoinPlan, DUAL_TABLE } from "../plan/model.js";
 import {
   blockHasRowWindow,
   blockHasSubqueries,
+  chargeRewriteClones,
   childExpressions,
   clonePlanTree,
   clonePlanRoot,
@@ -1414,9 +1415,11 @@ function optimizeBlock(
   isTopLevel: boolean,
 ): void {
   if (!rewriteProjections) requireTypeAnalysis(block);
-  decorrelateLateralSources(block, isTopLevel, nextCorrelationAlias);
-  // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
-  if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
+  chargeRewriteClones(() => {
+    decorrelateLateralSources(block, isTopLevel, nextCorrelationAlias);
+    // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
+    if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
+  });
   const transparentChild = isTopLevel ? transparentProjectionSource(block)?.inner : undefined;
   // A LATERAL source kept for the pass with resolved names still reads this block's columns.
   const deferred = new Set(

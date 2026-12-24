@@ -3769,6 +3769,7 @@ interface CloneBudget {
 }
 
 let activeCloneBudget: CloneBudget | null = null;
+let rewriteCloneBudget: CloneBudget | null = null;
 
 /** Runs `fn` under a cumulative AST-node clone budget across every `clonePlanTree` call. */
 export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
@@ -3783,6 +3784,39 @@ export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
       const spent = remaining - current.remaining;
       previous.remaining -= Math.max(0, spent);
     }
+    activeCloneBudget = previous;
+  }
+}
+
+/**
+ * Installs a statement-scoped AST-node clone budget that is only charged inside
+ * `chargeRewriteClones(...)` (LATERAL and subquery decorrelation rewrites). Ordinary parsing,
+ * CTE/view expansion, and bulk `VALUES`/`MERGE`/`INSERT` statements do not spend this budget.
+ */
+export function withRewriteCloneBudget<T>(maxNodes: number, fn: () => T): T {
+  const previous = rewriteCloneBudget;
+  const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
+  const current = { remaining, limit: maxNodes };
+  rewriteCloneBudget = current;
+  try {
+    return fn();
+  } finally {
+    if (previous !== null) {
+      const spent = remaining - current.remaining;
+      previous.remaining -= Math.max(0, spent);
+    }
+    rewriteCloneBudget = previous;
+  }
+}
+
+/** Activates the enclosing `withRewriteCloneBudget` (if any) for `clonePlanTree` calls inside `fn`. */
+export function chargeRewriteClones<T>(fn: () => T): T {
+  if (rewriteCloneBudget === null || activeCloneBudget !== null) return fn();
+  const previous = activeCloneBudget;
+  activeCloneBudget = rewriteCloneBudget;
+  try {
+    return fn();
+  } finally {
     activeCloneBudget = previous;
   }
 }
@@ -4153,8 +4187,8 @@ function copyLoweredStructured<T>(value: T): T {
   });
 }
 
-/** Test-only count of whole-plan copies, which prepared executions are meant never to make. */
-export const planCloneStats = { clones: 0 };
+/** Test-only counts of whole-plan copies and cloned AST nodes. */
+export const planCloneStats = { clones: 0, nodes: 0 };
 
 function cloneTreeValue(
   value: unknown,
@@ -4164,6 +4198,7 @@ function cloneTreeValue(
   if (typeof value !== "object" || value === null) return value;
   const existing = memo.get(value);
   if (existing !== undefined) return existing;
+  planCloneStats.nodes += 1;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
       `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,

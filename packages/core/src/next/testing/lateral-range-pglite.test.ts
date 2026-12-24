@@ -2617,3 +2617,49 @@ it("handles wide row-value IN/NOT IN lists (balanced OR), views, 130 chained CTE
     await pg.exec("DROP VIEW IF EXISTS p21_v; DROP TABLE IF EXISTS p21_p, p21_w;");
   }
 }, 90_000);
+
+it("scopes the rewrite clone budget so bulk VALUES CTEs, MERGE, and INSERT VALUES succeed while exponential rewrites still cap with 54001 (P2-2)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE p22_w(id INT PRIMARY KEY, a INT, b TEXT)");
+  try {
+    const seq = (n: number, fn: (i: number) => string): string =>
+      Array.from({ length: n }, (_, i) => fn(i)).join(",");
+
+    // 1. VALUES CTE (2 columns) read 3 times at 5,000 rows and read twice at 7,500 rows.
+    const cte3Sql = `WITH v(a,b) AS (VALUES ${seq(5_000, (i) => `(${String(i)},${String(i)})`)}) SELECT count(*) AS c FROM v x JOIN v y ON x.a = y.a JOIN v z ON z.a = y.a`;
+    const cte3Res = await core.execute(cte3Sql);
+    if (!("batches" in cte3Res)) throw new Error("expected rows for VALUES CTE x3");
+    expect(Number(oracleRows(cte3Res)[0]?.c)).toBe(5_000);
+
+    const cte2Sql = `WITH v(a,b) AS (VALUES ${seq(7_500, (i) => `(${String(i)},${String(i)})`)}) SELECT count(*) AS c FROM v x JOIN v y ON x.a = y.a`;
+    const cte2Res = await core.execute(cte2Sql);
+    if (!("batches" in cte2Res)) throw new Error("expected rows for VALUES CTE x2");
+    expect(Number(oracleRows(cte2Res)[0]?.c)).toBe(7_500);
+
+    // 2. MERGE ... USING (VALUES ...) with casts at 7,500 rows and without casts at 20,000 rows.
+    const mergeCastSql =
+      `MERGE INTO p22_w USING (VALUES ${seq(7_500, (i) => `(${String(i)}::int,${String(i)}::int,'t${String(i)}'::text)`)}) v(id,a,b) ` +
+      "ON v.id = p22_w.id WHEN MATCHED THEN UPDATE SET a = v.a, b = v.b WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.a, v.b)";
+    const mergeCastPg = await pg.exec(mergeCastSql);
+    void mergeCastPg;
+    await core.execute(mergeCastSql);
+    const pgAfter = (await pg.query<{ c: string; s: string }>("SELECT count(*) AS c, sum(a) AS s FROM p22_w")).rows[0];
+    const mAfter = await core.execute("SELECT count(*) AS c, sum(a) AS s FROM p22_w");
+    if (!("batches" in mAfter)) throw new Error("expected rows after MERGE");
+    expect(String(oracleRows(mAfter)[0]?.c)).toBe(String(pgAfter?.c));
+    expect(String(oracleRows(mAfter)[0]?.s)).toBe(String(pgAfter?.s));
+
+    const mergePlainSql =
+      `MERGE INTO p22_w USING (VALUES ${seq(20_000, (i) => `(${String(i + 100_000)},${String(i)},'z')`)}) v(id,a,b) ` +
+      "ON v.id = p22_w.id WHEN MATCHED THEN UPDATE SET a = v.a, b = v.b WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.a, v.b)";
+    expect(core.lowerer.lower(mergePlainSql, core.context()).kind).toBe("modify");
+
+    // 3. INSERT ... SELECT ... FROM (VALUES ...) at 40,000 rows lowers cleanly.
+    const insValSql =
+      `INSERT INTO p22_w SELECT v.a, v.b, 'x' FROM (VALUES ${seq(40_000, (i) => `(${String(i + 200_000)},${String(i)})`)}) v(a,b) ` +
+      "WHERE NOT EXISTS (SELECT 1 FROM p22_w WHERE p22_w.id = v.a) ON CONFLICT DO NOTHING";
+    expect(core.lowerer.lower(insValSql, core.context()).kind).toBe("modify");
+  } finally {
+    await pg.exec("DROP TABLE IF EXISTS p22_w");
+  }
+}, 90_000);

@@ -15,6 +15,7 @@ import {
   namedPlaceholders,
   parsedNamedPlaceholders,
   withPlanCloneBudget,
+  withRewriteCloneBudget,
   type CompiledStatement,
   type TransactionMode,
 } from "../../engine/query.js";
@@ -954,12 +955,14 @@ function isRewriteFallbackError(error: unknown): boolean {
  * valid query and never blocks on an exponential retry.
  */
 function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
+  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 4);
+  const fallbackBudget = Math.max(MAX_FALLBACK_CLONE_NODES, text.length * 4);
   if (isLateralRewriteModeForced()) {
-    return withPlanCloneBudget(MAX_STATEMENT_CLONE_NODES, () => lowerStatement(text, context));
+    return withRewriteCloneBudget(rewriteBudget, () => lowerStatement(text, context));
   }
   const trace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
   try {
-    return withPlanCloneBudget(MAX_STATEMENT_CLONE_NODES, () =>
+    return withRewriteCloneBudget(rewriteBudget, () =>
       withLateralRewriteContext({ sharePrefix: true, forceLateralProbes: false }, trace, () =>
         lowerStatement(text, context),
       ),
@@ -973,7 +976,7 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
     if (trace.sharedPrefix) {
       const retryTrace: LateralRewriteTrace = { sharedPrefix: false, equalityDecorrelated: false };
       try {
-        const result = withPlanCloneBudget(MAX_FALLBACK_CLONE_NODES, () =>
+        const result = withPlanCloneBudget(fallbackBudget, () =>
           withLateralRewriteContext(
             { sharePrefix: false, forceLateralProbes: false },
             retryTrace,
@@ -991,7 +994,7 @@ function lowerStatementWithFallback(text: string, context: LoweringContext): Low
       }
     }
     if (tryProbeFallback) {
-      const result = withPlanCloneBudget(MAX_FALLBACK_CLONE_NODES, () =>
+      const result = withPlanCloneBudget(fallbackBudget, () =>
         withLateralRewriteContext({ sharePrefix: false, forceLateralProbes: true }, null, () =>
           lowerStatement(text, context),
         ),
