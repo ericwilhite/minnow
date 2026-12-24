@@ -42,6 +42,7 @@ import {
   isAggregateCall,
   isAnonymousExpressionItem,
   clearCommaJoinBoundary,
+  discardedExistsOf,
   isCommaJoinBoundary,
   isResolvedOrderTarget,
   renamedOrderTargetsOf,
@@ -55,6 +56,7 @@ import {
   parseQuantified,
   recordDiscardedExists,
   recordedJoinScopesOf,
+  recordJoinScopes,
   rememberDecorrelatedOrigin,
   scalarFunctionNames,
   scopedAliasesOf,
@@ -79,6 +81,7 @@ import {
   nameSetColumns,
   probeLateralSource,
   readsSpellings,
+  shareLateralPrefix,
   type RewrittenLateral,
 } from "./lateral-probes.js";
 import {
@@ -104,6 +107,83 @@ import {
 import { isNextFunction } from "./next-functions.js";
 import { foldBlockConstants } from "./optimizer-fold.js";
 
+/** Controls optional LATERAL prefix-sharing and equality-decorrelation shortcut rewrites. */
+export interface LateralRewriteMode {
+  /** Allow `shareLateralPrefix` to materialize repeated LATERAL prefixes as a SharedCte. */
+  readonly sharePrefix: boolean;
+  /** Bypass the equality-correlation shortcut and use general probe decorrelation. */
+  readonly forceLateralProbes: boolean;
+}
+
+/** Records whether optional LATERAL rewrites fired during a planning pass. */
+export interface LateralRewriteTrace {
+  sharedPrefix: boolean;
+  equalityDecorrelated: boolean;
+}
+
+const DEFAULT_REWRITE_MODE: LateralRewriteMode = {
+  sharePrefix: true,
+  forceLateralProbes: false,
+};
+let activeRewriteMode: LateralRewriteMode = DEFAULT_REWRITE_MODE;
+let activeRewriteModeForced = false;
+let activeRewriteTrace: LateralRewriteTrace | null = null;
+
+/** Runs `run` with an explicit rewrite mode (disables automatic fallback while active). */
+export function withLateralRewriteMode<T>(mode: Partial<LateralRewriteMode>, run: () => T): T {
+  const previousMode = activeRewriteMode;
+  const previousForced = activeRewriteModeForced;
+  activeRewriteMode = {
+    sharePrefix: mode.sharePrefix ?? previousMode.sharePrefix,
+    forceLateralProbes: mode.forceLateralProbes ?? previousMode.forceLateralProbes,
+  };
+  activeRewriteModeForced = true;
+  try {
+    return run();
+  } finally {
+    activeRewriteMode = previousMode;
+    activeRewriteModeForced = previousForced;
+  }
+}
+
+/** Runs `run` with a rewrite mode and optional trace without marking the mode externally forced. */
+export function withLateralRewriteContext<T>(
+  mode: LateralRewriteMode,
+  trace: LateralRewriteTrace | null,
+  run: () => T,
+): T {
+  const previousMode = activeRewriteMode;
+  const previousTrace = activeRewriteTrace;
+  activeRewriteMode = mode;
+  activeRewriteTrace = trace;
+  try {
+    return run();
+  } finally {
+    activeRewriteMode = previousMode;
+    activeRewriteTrace = previousTrace;
+  }
+}
+
+export function isLateralRewriteModeForced(): boolean {
+  return activeRewriteModeForced;
+}
+
+export function isLateralPrefixSharingEnabled(): boolean {
+  return activeRewriteMode.sharePrefix;
+}
+
+export function isLateralProbesForced(): boolean {
+  return activeRewriteMode.forceLateralProbes;
+}
+
+export function recordLateralPrefixShared(): void {
+  if (activeRewriteTrace !== null) activeRewriteTrace.sharedPrefix = true;
+}
+
+export function recordLateralEqualityDecorrelated(): void {
+  if (activeRewriteTrace !== null) activeRewriteTrace.equalityDecorrelated = true;
+}
+
 /**
  * Deterministic plan-to-plan rewrites over the shared compiled representation. Every rule
  * preserves result semantics exactly; rules that cannot prove safety leave the plan unchanged.
@@ -127,6 +207,7 @@ export function optimizeNativePlan(
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
 let activeSpelling: OptimizeOptions["spelling"];
+let activeCompatiblePartitionKey: OptimizeOptions["compatiblePartitionKey"];
 
 /** How the column `reference` of `block`'s sources is spelled (`OptimizeOptions.spelling`). */
 export function columnSpelling(block: CompiledQuery, reference: Expression): Spelling | undefined {
@@ -143,8 +224,10 @@ function runOptimizePlan(
   const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
   const prevTableColumns = activeTableColumns;
   const prevSpelling = activeSpelling;
+  const prevCompatiblePartitionKey = activeCompatiblePartitionKey;
   activeTableColumns = options.tableColumns;
   activeSpelling = options.spelling;
+  activeCompatiblePartitionKey = options.compatiblePartitionKey;
   try {
     optimizeBlock(
       optimized,
@@ -156,6 +239,7 @@ function runOptimizePlan(
   } finally {
     activeTableColumns = prevTableColumns;
     activeSpelling = prevSpelling;
+    activeCompatiblePartitionKey = prevCompatiblePartitionKey;
   }
   optimized.optimized = true;
   return optimized;
@@ -180,6 +264,13 @@ export interface OptimizeOptions {
   readonly tableColumns?: ReadonlyMap<string, readonly string[]>;
   /** The spelling of a column of `block`'s sources, or undefined when its type is not known. */
   readonly spelling?: (block: CompiledQuery, column: Expression) => Spelling | undefined;
+  /** Whether an outer and inner LATERAL equality correlation key pair share compatible partition types. */
+  readonly compatiblePartitionKey?: (
+    outerBlock: CompiledQuery,
+    outer: Expression,
+    innerBlock: CompiledQuery,
+    inner: Expression,
+  ) => boolean;
 }
 
 /**
@@ -436,6 +527,9 @@ function runJoinScopeAndCorrelation(
           kind: "column",
           reference: `${source.alias}.${column}`,
         };
+        if (column.includes(".")) {
+          rememberIdentifierSource(rightExpr, [source.alias, column], [true, true]);
+        }
         if (mergedSet.has(column)) {
           const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
           if (leftOwners.length > 1) {
@@ -511,7 +605,7 @@ function runJoinScopeAndCorrelation(
         : (scopedAliasesSet(join) ??
           (join.on === undefined ? undefined : scopedAliasesSet(join.on)));
     const defaultSources =
-      commaWindowStart >= 0
+      commaWindowStart >= 0 && !(join !== undefined && isMinted(join.alias))
         ? block.joins.slice(commaWindowStart, index + 1)
         : excludeBase
           ? block.joins.slice(0, index + 1)
@@ -562,10 +656,23 @@ function runJoinScopeAndCorrelation(
     const check = (expression: Expression): void => {
       if (expression.kind === "subquery" || expression.kind === "exists") return;
       if (expression.kind === "column") {
-        const dot = expression.reference.indexOf(".");
-        if (dot !== -1) {
-          const qualifier = expression.reference.slice(0, dot);
-          const col = expression.reference.slice(dot + 1);
+        const idSrc = identifierSource(expression);
+        const dot = idSrc === undefined ? expression.reference.indexOf(".") : -1;
+        const qualifier =
+          idSrc !== undefined
+            ? idSrc.parts.length >= 2
+              ? idSrc.parts[0]
+              : undefined
+            : dot !== -1
+              ? expression.reference.slice(0, dot)
+              : undefined;
+        const col =
+          idSrc !== undefined
+            ? (idSrc.parts.at(-1) ?? expression.reference)
+            : dot !== -1
+              ? expression.reference.slice(dot + 1)
+              : expression.reference;
+        if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
             if (allKnown) {
@@ -583,12 +690,12 @@ function runJoinScopeAndCorrelation(
           }
           return;
         }
-        const localOwners = innerInfo.byColumn.get(expression.reference) ?? [];
+        const localOwners = innerInfo.byColumn.get(col) ?? [];
         if (localOwners.length > 1) {
-          throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
+          throw new TypeError(`column reference "${col}" is ambiguous`);
         }
         if (localOwners.length === 0 && allKnown) {
-          throw new TypeError(`column "${expression.reference}" does not exist`);
+          throw new TypeError(`column "${col}" does not exist`);
         }
         return;
       }
@@ -671,15 +778,21 @@ function runJoinScopeAndCorrelation(
     node: Extract<Expression, { kind: "column" }>,
     scope: ScopeInfo,
   ): void => {
-    const replacement = scope.byColumnExpr.get(node.reference)?.[0];
+    const idSrc = identifierSource(node);
+    const colName = idSrc?.parts.length === 1 ? (idSrc.parts[0] ?? node.reference) : node.reference;
+    const replacement = scope.byColumnExpr.get(colName)?.[0];
     if (replacement !== undefined && replacement.kind !== "column") {
       delete (node as { reference?: string }).reference;
       Object.assign(node, columnValue(replacement));
     } else {
+      const owner = scope.byColumn.get(colName)?.[0] ?? "";
       node.reference =
-        replacement?.kind === "column"
-          ? replacement.reference
-          : `${scope.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`;
+        replacement?.kind === "column" ? replacement.reference : `${owner}.${colName}`;
+      if (replacement?.kind === "column") {
+        copyIdentifierSource(replacement, node);
+      } else if (colName.includes(".") && owner !== "") {
+        rememberIdentifierSource(node, [owner, colName], [true, true]);
+      }
     }
   };
   const validateBlockScope = (
@@ -886,10 +999,23 @@ function runJoinScopeAndCorrelation(
       if (skipExprs?.has(node) === true) return;
       recordExprs?.add(node);
       if (node.kind === "column") {
-        const dot = node.reference.indexOf(".");
-        if (dot !== -1) {
-          const qualifier = node.reference.slice(0, dot);
-          const col = node.reference.slice(dot + 1);
+        const idSrc = identifierSource(node);
+        const dot = idSrc === undefined ? node.reference.indexOf(".") : -1;
+        const qualifier =
+          idSrc !== undefined
+            ? idSrc.parts.length >= 2
+              ? idSrc.parts[0]
+              : undefined
+            : dot !== -1
+              ? node.reference.slice(0, dot)
+              : undefined;
+        const col =
+          idSrc !== undefined
+            ? (idSrc.parts.at(-1) ?? node.reference)
+            : dot !== -1
+              ? node.reference.slice(dot + 1)
+              : node.reference;
+        if (qualifier !== undefined) {
           const owner = findScopeByAlias(chain, qualifier);
           if (owner === undefined) {
             if (forbiddenAliases.has(qualifier) || allKnown) {
@@ -907,10 +1033,10 @@ function runJoinScopeAndCorrelation(
           }
           return;
         }
-        if (selectAliases?.has(node.reference) === true) return;
-        const localOwners = currentScope.byColumn.get(node.reference) ?? [];
+        if (selectAliases?.has(col) === true) return;
+        const localOwners = currentScope.byColumn.get(col) ?? [];
         if (localOwners.length > 1) {
-          throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+          throw new TypeError(`column reference "${col}" is ambiguous`);
         }
         if (localOwners.length === 1 && qualifyBareInPlace && currentScope.allKnown) {
           replaceColumnInPlace(node, currentScope);
@@ -919,10 +1045,10 @@ function runJoinScopeAndCorrelation(
         if (localOwners.length === 0) {
           let resolvedNode: ScopeChain | null = null;
           for (let entry = enclosingScopes; entry !== null; entry = entry.parent) {
-            const owners = entry.scope.byColumn.get(node.reference) ?? [];
+            const owners = entry.scope.byColumn.get(col) ?? [];
             if (owners.length === 0) continue;
             if (owners.length > 1) {
-              throw new TypeError(`column reference "${node.reference}" is ambiguous`);
+              throw new TypeError(`column reference "${col}" is ambiguous`);
             }
             resolvedNode = entry;
             break;
@@ -930,14 +1056,12 @@ function runJoinScopeAndCorrelation(
           if (resolvedNode !== null) {
             const resolvedOuter = resolvedNode.scope;
             if (qualifyOuterInPlace && resolvedOuter.allKnown) {
-              const replacement: Expression = resolvedOuter.byColumnExpr.get(
-                node.reference,
-              )?.[0] ?? {
+              const replacement: Expression = resolvedOuter.byColumnExpr.get(col)?.[0] ?? {
                 kind: "column",
-                reference: `${resolvedOuter.byColumn.get(node.reference)?.[0] ?? ""}.${node.reference}`,
+                reference: `${resolvedOuter.byColumn.get(col)?.[0] ?? ""}.${col}`,
               };
               checkShadowedOuterAliases(
-                node.reference,
+                col,
                 replacement,
                 currentScope,
                 enclosingScopes,
@@ -948,8 +1072,8 @@ function runJoinScopeAndCorrelation(
             return;
           }
           // The alias of a source in scope is its whole row (`expandRowReferences`).
-          if (allKnown && findScopeByAlias(chain, node.reference) === undefined) {
-            throw new TypeError(`column "${node.reference}" does not exist`);
+          if (allKnown && findScopeByAlias(chain, col) === undefined) {
+            throw new TypeError(`column "${col}" does not exist`);
           }
         }
         return;
@@ -1044,48 +1168,54 @@ function runJoinScopeAndCorrelation(
     const makeRewrite = (currentScope: ScopeInfo, qualifySingleOwner: boolean) => {
       const nextOuter = pushScope(currentScope, outerScopes);
       const rewrite = (expression: Expression): Expression => {
-        if (expression.kind === "column" && !expression.reference.includes(".")) {
-          const localOwners = currentScope.byColumn.get(expression.reference) ?? [];
-          if (localOwners.length > 0) {
-            if (qualifySingleOwner && localOwners.length === 1) {
-              changedReferences.push(expression.reference);
-              const expr = currentScope.byColumnExpr.get(expression.reference)?.[0];
+        if (expression.kind === "column") {
+          const idSrc = identifierSource(expression);
+          const isUnqualified =
+            idSrc !== undefined ? idSrc.parts.length === 1 : !expression.reference.includes(".");
+          if (isUnqualified) {
+            const colName =
+              idSrc !== undefined ? (idSrc.parts[0] ?? expression.reference) : expression.reference;
+            const localOwners = currentScope.byColumn.get(colName) ?? [];
+            if (localOwners.length > 0) {
+              if (qualifySingleOwner && localOwners.length === 1) {
+                changedReferences.push(colName);
+                const expr = currentScope.byColumnExpr.get(colName)?.[0];
+                const ownerAlias = localOwners[0] ?? "";
+                const replacement: Expression =
+                  expr !== undefined
+                    ? clonePlanTree(expr)
+                    : { kind: "column", reference: `${ownerAlias}.${colName}` };
+                if (replacement.kind === "column" && colName.includes(".") && ownerAlias !== "") {
+                  rememberIdentifierSource(replacement, [ownerAlias, colName], [true, true]);
+                }
+                copyJsonCall(expression, replacement);
+                return replacement;
+              }
+              return expression;
+            }
+            for (let outerNode = outerScopes; outerNode !== null; outerNode = outerNode.parent) {
+              const outer = outerNode.scope;
+              const aliases = outer.byColumn.get(colName) ?? [];
+              if (aliases.length === 0) continue;
+              if (aliases.length > 1) {
+                throw new TypeError(`column reference "${colName}" is ambiguous`);
+              }
+              const expr = outer.byColumnExpr.get(colName)?.[0];
+              const ownerAlias = aliases[0] ?? "";
               const replacement: Expression =
                 expr !== undefined
                   ? clonePlanTree(expr)
-                  : {
-                      kind: "column",
-                      reference: `${localOwners[0] ?? ""}.${expression.reference}`,
-                    };
+                  : { kind: "column", reference: `${ownerAlias}.${colName}` };
+              if (replacement.kind === "column" && colName.includes(".") && ownerAlias !== "") {
+                rememberIdentifierSource(replacement, [ownerAlias, colName], [true, true]);
+              }
+              checkShadowedOuterAliases(colName, replacement, currentScope, outerScopes, outerNode);
+              changedReferences.push(colName);
               copyJsonCall(expression, replacement);
               return replacement;
             }
             return expression;
           }
-          for (let outerNode = outerScopes; outerNode !== null; outerNode = outerNode.parent) {
-            const outer = outerNode.scope;
-            const aliases = outer.byColumn.get(expression.reference) ?? [];
-            if (aliases.length === 0) continue;
-            if (aliases.length > 1) {
-              throw new TypeError(`column reference "${expression.reference}" is ambiguous`);
-            }
-            const expr = outer.byColumnExpr.get(expression.reference)?.[0];
-            const replacement: Expression =
-              expr !== undefined
-                ? clonePlanTree(expr)
-                : { kind: "column", reference: `${aliases[0] ?? ""}.${expression.reference}` };
-            checkShadowedOuterAliases(
-              expression.reference,
-              replacement,
-              currentScope,
-              outerScopes,
-              outerNode,
-            );
-            changedReferences.push(expression.reference);
-            copyJsonCall(expression, replacement);
-            return replacement;
-          }
-          return expression;
         }
         if (expression.kind === "subquery" || expression.kind === "exists") {
           const innerInfo = resolveBlock(
@@ -1367,7 +1497,9 @@ function decorrelateLateralSources(
     nextAlias.resolvedNames &&
     block.joins.some((join) => join.lateral === true);
   let lateralSequence = 0;
-  for (const [index, join] of block.joins.entries()) {
+  for (let index = 0; index < block.joins.length; index++) {
+    const join = block.joins[index];
+    if (join === undefined) continue;
     // The join condition of a rewritten source reads sources before a comma as well. The scopes of
     // the query's own ON conditions are checked by now.
     if (joinsAcrossCommas) clearCommaJoinBoundary(join);
@@ -1406,10 +1538,16 @@ function decorrelateLateralSources(
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
-    if (declaredTypesActive() && lateralNeedsProbes(inner, available, cross)) {
+    const laterNullExtends = block.joins.slice(index + 1).some((later) => later.full === true);
+    if (
+      declaredTypesActive() &&
+      (isLateralProbesForced() ||
+        lateralNeedsProbes(block, join, derived, inner, available, cross, laterNullExtends))
+    ) {
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
       assertParameterizedLateralBounds(block, join, derived, inner, cross, isTopLevel);
+      index = shareLateralPrefix(block, index, inner, available, rewritten, nextAlias);
       const keys = probeLateralSource(block, index, inner, available, rewritten, nextAlias);
       available.add(join.alias);
       setLateralConditions(
@@ -1425,6 +1563,7 @@ function decorrelateLateralSources(
       );
       continue;
     }
+    recordLateralEqualityDecorrelated();
     const grouped = inner.groupBy.length > 0;
     const globalAggregate =
       !grouped &&
@@ -1501,6 +1640,9 @@ function decorrelateLateralSources(
         });
       }
     }
+    if (join.columnAliases !== undefined && keyAliases.length > 0) {
+      join.columnAliases = [...join.columnAliases, ...keyAliases];
+    }
     if (globalAggregate) {
       if (!cross) {
         throw new TypeError(
@@ -1514,9 +1656,11 @@ function decorrelateLateralSources(
       };
       const replacements = new Map<string, Expression>();
       const visibleOuter = new Map<string, string>();
-      for (const item of derived.select) {
+      for (let pos = 0; pos < derived.select.length; pos++) {
+        const item = derived.select[pos];
+        if (item === undefined) continue;
         const innerRef = item.expression.kind === "column" ? item.expression.reference : item.alias;
-        visibleOuter.set(innerRef, item.alias);
+        visibleOuter.set(innerRef, join.columnAliases?.[pos] ?? item.alias);
       }
       for (const item of inner.select) {
         const outerAlias = visibleOuter.get(item.alias);
@@ -1544,7 +1688,7 @@ function decorrelateLateralSources(
         });
       }
       if (replacements.size > 0) {
-        replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns);
+        replaceOuterReferences(block, join.alias, replacements, nextAlias.tableColumns, index);
       }
     }
     setLateralConditions(
@@ -1572,9 +1716,13 @@ function decorrelateLateralSources(
  * its rows are not the inner rows grouped, numbered or joined by equal keys.
  */
 function lateralNeedsProbes(
+  block: CompiledQuery,
+  join: JoinPlan,
+  derived: CompiledQuery,
   inner: CompiledQuery,
   available: ReadonlySet<string>,
   cross: boolean,
+  laterNullExtends = false,
 ): boolean {
   if (!canExtractCorrelation(inner, available, "LATERAL", true)) return true;
   const grouped = inner.groupBy.length > 0;
@@ -1584,9 +1732,26 @@ function lateralNeedsProbes(
     (inner.having.length > 0 ||
       inner.select.some((item) => containsAggregateCall(item.expression)));
   if (!grouped && !aggregate && !ranked) return false;
-  if (aggregate && (ranked || inner.having.length > 0 || !cross)) return true;
-  return extractCorrelation(clonePlanTree(inner), available, "LATERAL", true).some(
-    (key) => key.operator !== "=",
+  // A later FULL outer join can null-extend this LATERAL row; computing the empty-group value
+  // inside the probed derived subquery keeps outer-join NULLs distinct from empty groups.
+  if (aggregate && (ranked || inner.having.length > 0 || !cross || laterNullExtends)) return true;
+  // Ranked LATERALs with derived column alias lists or anonymous-expression alias shadowing are
+  // handled directly by probe decorrelation without failing the equality shortcut.
+  if (
+    ranked &&
+    (join.columnAliases !== undefined ||
+      hasLateralColumnAliases(derived) ||
+      hasAnonymousExpressionSteal(derived) ||
+      hasAnonymousExpressionSteal(inner))
+  ) {
+    return true;
+  }
+  const keys = extractCorrelation(clonePlanTree(inner), available, "LATERAL", true);
+  return keys.some(
+    (key) =>
+      key.operator !== "=" ||
+      (activeCompatiblePartitionKey !== undefined &&
+        !activeCompatiblePartitionKey(block, key.outer, inner, key.inner)),
   );
 }
 
@@ -2181,7 +2346,25 @@ function replaceOuterReferences(
   alias: string,
   replacements: ReadonlyMap<string, Expression>,
   tableColumns?: ReadonlyMap<string, readonly string[]>,
+  fromJoinIndex?: number,
 ): void {
+  const shadowsAlias = (nested: CompiledQuery): boolean =>
+    nested.base.alias === alias || nested.joins.some((entry) => entry.alias === alias);
+  const visitNestedBlock = (nested: CompiledQuery): void => {
+    replaceOuterReferences(nested, alias, replacements);
+  };
+  const visitNestedSource = (source: TableSource): void => {
+    if (source.derived !== undefined) visitNestedBlock(source.derived);
+    if (source.union !== undefined) {
+      for (const member of source.union.blocks) visitNestedBlock(member);
+    }
+    if (source.windowed !== undefined) visitNestedBlock(source.windowed.block);
+    if (source.recursive !== undefined) {
+      visitNestedBlock(source.recursive.base);
+      visitNestedBlock(source.recursive.step);
+    }
+  };
+  const shadowed = fromJoinIndex === undefined && shadowsAlias(block);
   const otherSources = [block.base, ...block.joins].filter((src) => src.alias !== alias);
   const otherSourceColumns = (src: TableSource): readonly string[] | undefined => {
     if (src.columnAliases !== undefined) return src.columnAliases;
@@ -2220,7 +2403,7 @@ function replaceOuterReferences(
       return expression;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      replaceOuterReferences(expression.block, alias, replacements);
+      visitNestedBlock(expression.block);
       return expression;
     }
     if (expression.kind === "window") {
@@ -2231,36 +2414,66 @@ function replaceOuterReferences(
     }
     return mapChildExpressions(expression, rewrite);
   };
-  for (const item of block.select) item.expression = rewrite(item.expression);
-  for (const predicate of [...block.predicates, ...block.having]) {
-    predicate.left = rewrite(predicate.left);
-    predicate.right = rewrite(predicate.right);
-  }
-  block.groupBy = block.groupBy.map(rewrite);
-  const outerOrderAliases = new Set<string>();
-  for (const item of block.select) {
-    if (isAnonymousExpressionItem(item)) continue;
-    const original = orderVisibleOriginalAlias(item);
-    if (original !== undefined) {
-      outerOrderAliases.add(original);
-      continue;
+  if (!shadowed) {
+    for (const item of block.select) item.expression = rewrite(item.expression);
+    for (const predicate of [...block.predicates, ...block.having]) {
+      predicate.left = rewrite(predicate.left);
+      predicate.right = rewrite(predicate.right);
     }
-    const sep = item.alias.indexOf(NUL);
-    outerOrderAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
-  }
-  for (const order of block.orderBy) {
-    if (isResolvedOrderTarget(order.expression)) continue;
-    if (order.expression.kind === "column") {
-      const idSrc = identifierSource(order.expression);
-      const isUnqualified =
-        idSrc !== undefined ? idSrc.parts.length === 1 : !order.expression.reference.includes(".");
-      if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
+    block.groupBy = block.groupBy.map(rewrite);
+    const outerOrderAliases = new Set<string>();
+    for (const item of block.select) {
+      if (isAnonymousExpressionItem(item)) continue;
+      const original = orderVisibleOriginalAlias(item);
+      if (original !== undefined) {
+        outerOrderAliases.add(original);
+        continue;
+      }
+      const sep = item.alias.indexOf(NUL);
+      outerOrderAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
     }
-    order.expression = rewrite(order.expression);
+    for (const order of block.orderBy) {
+      if (isResolvedOrderTarget(order.expression)) continue;
+      if (order.expression.kind === "column") {
+        const idSrc = identifierSource(order.expression);
+        const isUnqualified =
+          idSrc !== undefined
+            ? idSrc.parts.length === 1
+            : !order.expression.reference.includes(".");
+        if (isUnqualified && outerOrderAliases.has(order.expression.reference)) continue;
+      }
+      order.expression = rewrite(order.expression);
+    }
   }
-  for (const join of block.joins) {
-    if (join.alias === alias) continue;
-    if (join.on !== undefined) join.on = rewrite(join.on);
+  // Per SQL FROM scoping, `block.base`'s nested query never sees `block`'s own FROM aliases,
+  // so it still sees the outer `alias` even when `block.base.alias === alias`.
+  if (fromJoinIndex === undefined) {
+    visitNestedSource(block.base);
+  }
+  let priorShadows = fromJoinIndex === undefined && block.base.alias === alias;
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    if (join === undefined) continue;
+    const joinShadows = priorShadows || (fromJoinIndex === undefined && join.alias === alias);
+    if (fromJoinIndex !== undefined) {
+      if (join.alias !== alias) {
+        if (i > fromJoinIndex) visitNestedSource(join);
+        join.left = rewrite(join.left);
+        join.right = rewrite(join.right);
+        if (join.on !== undefined) join.on = rewrite(join.on);
+      }
+    } else {
+      // A non-lateral join source never sees sibling FROM aliases; a lateral join sees prior ones.
+      if (join.lateral !== true || !priorShadows) {
+        visitNestedSource(join);
+      }
+      if (!joinShadows) {
+        join.left = rewrite(join.left);
+        join.right = rewrite(join.right);
+        if (join.on !== undefined) join.on = rewrite(join.on);
+      }
+    }
+    priorShadows = joinShadows;
   }
 }
 
@@ -3099,7 +3312,7 @@ const EXTRA_VOLATILE_OR_SEQUENCE_NAMES: ReadonlySet<string> = new Set([
   "CLOCK_TIMESTAMP",
 ]);
 
-function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
+export function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
   if (
     expression.kind === "call" &&
     (volatileScalarFunctionNames.has(expression.name) ||
@@ -7699,9 +7912,11 @@ export function visibleAliasesAtJoinStep(block: CompiledQuery, index: number): R
   const recorded = join === undefined ? undefined : scopedAliasesSet(join);
   if (recorded !== undefined) return recorded;
   let commaWindowStart = -1;
-  for (let i = 0; i <= index; i++) {
-    const entry = block.joins[i];
-    if (entry !== undefined && isCommaJoinBoundary(entry)) commaWindowStart = i;
+  if (!(join !== undefined && isMinted(join.alias))) {
+    for (let i = 0; i <= index; i++) {
+      const entry = block.joins[i];
+      if (entry !== undefined && isCommaJoinBoundary(entry)) commaWindowStart = i;
+    }
   }
   const aliases = new Set<string>();
   if (commaWindowStart < 0) aliases.add(block.base.alias);
@@ -7734,6 +7949,9 @@ export function replacePlanReferences(
     for (const order of block.orderBy) {
       order.expression = replaceExpressionReferences(order.expression, scoped);
     }
+    for (const discarded of discardedExistsOf(block)) {
+      replacePlanReferences(discarded, scoped);
+    }
   }
   for (const predicate of block.predicates) {
     const predAliases = scopedAliasesSet(predicate);
@@ -7753,6 +7971,27 @@ export function replacePlanReferences(
     if (join.on !== undefined) {
       join.on = replaceExpressionReferences(join.on, joinScoped);
     }
+  }
+  for (const owner of [block, block.base]) {
+    const scopes = recordedJoinScopesOf(owner);
+    if (scopes.length === 0) continue;
+    let changed = false;
+    const updated = [];
+    for (const scope of scopes) {
+      const scopeScoped = filterScopedReplacements(replacements, new Set(scope.visibleAliases));
+      if (scopeScoped.size === 0) {
+        updated.push(scope);
+        continue;
+      }
+      const nextExpr = replaceExpressionReferences(scope.expr, scopeScoped);
+      if (nextExpr === scope.expr) {
+        updated.push(scope);
+        continue;
+      }
+      changed = true;
+      updated.push({ ...scope, expr: nextExpr });
+    }
+    if (changed) recordJoinScopes(owner, updated);
   }
   const visitSource = (
     source: TableSource,
@@ -9741,6 +9980,7 @@ export interface StructuredOuterRef {
   readonly key: string;
   readonly reference: string;
   readonly source?: { readonly parts: readonly string[]; readonly quoted: readonly boolean[] };
+  readonly field?: { readonly qualifier: string; readonly ordinal: number };
 }
 
 export function structuredRefKey(expression: Extract<Expression, { kind: "column" }>): string {
@@ -9756,14 +9996,16 @@ export function structuredRefKey(expression: Extract<Expression, { kind: "column
 
 function structuredRefOf(expression: Extract<Expression, { kind: "column" }>): StructuredOuterRef {
   const src = identifierSource(expression);
+  const field = rowFieldSource(expression);
   return {
     key: structuredRefKey(expression),
     reference: expression.reference,
     ...(src !== undefined ? { source: src } : {}),
+    ...(field !== undefined ? { field } : {}),
   };
 }
 
-function knownSourceColumns(source: TableSource): readonly string[] | undefined {
+export function knownSourceColumns(source: TableSource): readonly string[] | undefined {
   if (source.noFrom === true) return [];
   if (source.columnAliases !== undefined) return source.columnAliases;
   if (source.derived !== undefined) {
@@ -10116,10 +10358,17 @@ function createOutsideRefContext(
     visitExpr: (expression: Expression): void => {
       if (expression.kind === "column") {
         if (ignored?.has(expression) === true) return;
+        const field = rowFieldSource(expression);
+        if (field !== undefined) {
+          if (!ctx.counts.has(field.qualifier)) {
+            ctx.refs.push(expression.reference);
+            ctx.structured?.push(structuredRefOf(expression));
+          }
+          return;
+        }
         const idSrc = identifierSource(expression);
         if (idSrc !== undefined) {
           if (idSrc.parts.length === 1) {
-            if (rowFieldSource(expression) !== undefined) return;
             const name = idSrc.parts[0] ?? expression.reference;
             if (name.includes(".") && isOutsideQuotedDotted(name, ctx)) {
               ctx.refs.push(expression.reference);
@@ -10534,7 +10783,6 @@ function correlationComparison(
     return undefined;
   }
   const operator = predicate.operator as ComparisonOperator;
-  if (left.kind !== "column" || right.kind !== "column") return undefined;
   const sideOf = (expr: Extract<Expression, { kind: "column" }>): "inner" | "outer" | undefined => {
     const idSrc = identifierSource(expr);
     if (idSrc !== undefined) {
@@ -10561,11 +10809,46 @@ function correlationComparison(
     if (outerScope.has(alias)) return "outer";
     return undefined;
   };
-  const leftSide = sideOf(left);
-  const rightSide = sideOf(right);
-  if (leftSide === "inner" && rightSide === "outer") return { inner: left, outer: right, operator };
-  if (leftSide === "outer" && rightSide === "inner") {
-    return { inner: right, outer: left, operator: reverseComparison(operator) };
+  const isPureOuterExpression = (expr: Expression): boolean => {
+    if (expressionHasVolatileOrSequenceCall(expr)) return false;
+    let sawOuter = false;
+    const visit = (node: Expression): boolean => {
+      if (node.kind === "column") {
+        if (sideOf(node) === "outer") {
+          sawOuter = true;
+          return true;
+        }
+        return false;
+      }
+      if (node.kind === "subquery" || node.kind === "exists" || node.kind === "window") {
+        return false;
+      }
+      for (const child of childExpressions(node)) {
+        if (!visit(child)) return false;
+      }
+      return true;
+    };
+    return visit(expr) && sawOuter;
+  };
+  if (left.kind === "column" && right.kind === "column") {
+    const leftSide = sideOf(left);
+    const rightSide = sideOf(right);
+    if (leftSide === "inner" && rightSide === "outer")
+      return { inner: left, outer: right, operator };
+    if (leftSide === "outer" && rightSide === "inner") {
+      return { inner: right, outer: left, operator: reverseComparison(operator) };
+    }
+    return undefined;
+  }
+  // Allow non-volatile outer-only expressions (e.g. empty-group CASE from a prior equality
+  // LATERAL) to stay in equality decorrelation instead of escalating to probe subqueries.
+  if (comparisons && operator === "=") {
+    if (left.kind === "column" && sideOf(left) === "inner" && isPureOuterExpression(right)) {
+      return { inner: left, outer: right, operator };
+    }
+    if (right.kind === "column" && sideOf(right) === "inner" && isPureOuterExpression(left)) {
+      return { inner: right, outer: left, operator };
+    }
   }
   return undefined;
 }
@@ -11343,15 +11626,15 @@ function combineDerivedLimit(block: CompiledQuery): void {
  * sources and explicit select lists. Walks top-down so outer predicates, pruned projections,
  * and limits cascade through nested views and subqueries.
  */
-export function optimizeDerivedAfterBinding(block: CompiledQuery): void {
+export function optimizeDerivedAfterBinding(block: CompiledQuery, columnRefsOnly = true): void {
   propagateJoinKeyConstants(block);
   pushPredicatesIntoDerived(block);
-  pruneDerivedProjections(block, true);
+  pruneDerivedProjections(block, columnRefsOnly);
   combineDerivedLimit(block);
-  forEachNestedBlock(block, optimizeDerivedAfterBinding);
+  forEachNestedBlock(block, (nested) => optimizeDerivedAfterBinding(nested, columnRefsOnly));
   const visit = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      optimizeDerivedAfterBinding(expression.block);
+      optimizeDerivedAfterBinding(expression.block, columnRefsOnly);
       return;
     }
     forEachChildExpression(expression, visit);

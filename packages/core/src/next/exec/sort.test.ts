@@ -302,20 +302,22 @@ describe("sort", () => {
 
   it("merges in passes when there are more runs than one merge reads", async () => {
     const random = mulberry32(9);
-    const rows = generate(random, 120_000, 1_000_000);
+    // With zero-copy page views (`1 * page` per open merge cursor), a 1 MiB pool merges ~16 runs
+    // in one pass; 250,000 rows exceed one pass's fan-in so multi-pass merging is exercised.
+    const rows = generate(random, 250_000, 1_000_000);
     const keys: SortColumn[] = [
       { column: 3, direction: "asc", nulls: "first", collation: null },
       { column: 5, direction: "asc", nulls: "first", collation: null },
     ];
-    const result = await runSort(TYPES, keys, rows, { tight: 0, limit: 10, offset: 100_000 });
-    expect(result.profile.runs).toBeGreaterThan(8);
+    const result = await runSort(TYPES, keys, rows, { tight: 0, limit: 10, offset: 200_000 });
+    expect(result.profile.runs).toBeGreaterThan(16);
     expect(result.profile.mergePasses).toBeGreaterThan(1);
     checkOrder(
       TYPES,
       keys,
       rows,
       result.rows,
-      [...rows].sort(oracleCompare(TYPES, keys)).slice(100_000, 100_010),
+      [...rows].sort(oracleCompare(TYPES, keys)).slice(200_000, 200_010),
     );
   }, 120_000);
 
@@ -663,5 +665,149 @@ describe("sort: ownership across statements and errors", () => {
     checkOrder(types, keys, data, res.rows, [...data].sort(oracleCompare(types, keys)));
     // Raw text is ~700 KiB; omitting the duplicate normalized key keeps spilled bytes well below 2x raw.
     expect(res.profile.spilledBytes).toBeLessThan(1_150_000);
+  });
+
+  it("batches spilled GroupTopKOperator merged output across partitions and tied rank runs (C6)", async () => {
+    const types: PhysicalType[] = [INT, INT, TEXT];
+    const keys: SortColumn[] = [{ column: 1, direction: "asc", nulls: "last", collation: null }];
+    // Interleaved partitions and ties across multiple spilled runs force range boundaries inside
+    // tied peer runs and across partition boundaries.
+    const rows: Row[] = Array.from({ length: 6_000 }, (_, i) => [
+      (i * 37) % 12,
+      (i * 13) % 7,
+      `${"p".repeat(120)}${String(i)}`,
+    ]);
+    for (const ranking of ["row_number", "rank"] as const) {
+      const minimum = sortMinimumBytes(types);
+      const cap = Math.max(
+        minimum + 192 * 1024 + (1 << 20),
+        Math.ceil(((minimum + 192 * 1024) * 8) / 7),
+      );
+      const governor = new Governor(cap);
+      const spill = new MemorySpillService();
+      const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
+      const sink = new CollectSink(3);
+      const op = new GroupTopKOperator(
+        { types, partitionBy: [0], orderBy: keys, k: 250, ranking },
+        { grant, spill, queryId: 9 },
+        sink,
+      );
+      await drive(new ArraySource(batchesOf(types, rows, { batchRows: 512 })), op);
+      await op.closed;
+      expect(op.profile.runs).toBeGreaterThanOrEqual(2);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+
+      // Compute exact expected (partition, key, rank) multiset.
+      const byPart = new Map<number, Row[]>();
+      for (const r of rows) {
+        const p = r[0] as number;
+        let list = byPart.get(p);
+        if (!list) {
+          list = [];
+          byPart.set(p, list);
+        }
+        list.push(r);
+      }
+      const expected: string[] = [];
+      for (const list of byPart.values()) {
+        list.sort((a, b) => (a[1] as number) - (b[1] as number));
+        let rn = 0,
+          rk = 1;
+        for (let i = 0; i < list.length; i++) {
+          const curRow = list[i];
+          const prevRow = i > 0 ? list[i - 1] : undefined;
+          if (curRow === undefined) continue;
+          if (prevRow !== undefined && curRow[1] !== prevRow[1]) rk = rn + 1;
+          rn++;
+          const v = ranking === "rank" ? rk : rn;
+          if (v <= 250) expected.push(`${String(curRow[0])}:${String(curRow[1])}:${String(v)}`);
+        }
+      }
+      const actual = sink.rows.map((r) => `${String(r[0])}:${String(r[1])}:${String(r[3])}`);
+      expect(actual.sort()).toEqual(expected.sort());
+    }
+  });
+
+  it("sets spilled top-N threshold at the k-th row, not k-1 (kills D5 keep-2 mutant)", async () => {
+    // Batch 1 has 4 small keys (1..4) and the rest >= 1000, so the 5th-best key is 1000 while the
+    // 4th-best is 4. Reclaiming spills run 1 and captures the threshold at `ids[keep - 1]` (1000).
+    // Batch 2 delivers key 500 (strictly between 4 and 1000): mutating `keep - 1` to `keep - 2`
+    // tightens the threshold to 4, falsely rejects 500, and outputs 1000 instead of 500.
+    const runCase = async (
+      types: readonly PhysicalType[],
+      keys: readonly SortColumn[],
+      batch1: readonly Row[],
+      batch2: readonly Row[],
+      expectedKeys: ReadonlyArray<number | string>,
+    ) => {
+      const minimum = sortMinimumBytes(types);
+      const governor = new Governor(minimum + (8 << 20));
+      const spill = new MemorySpillService();
+      const grant = await governor.admit({ label: "sort", minimumBytes: minimum, spillable: true });
+      const sink = new CollectSink();
+      const op = new SortOperator(
+        { types, keys, limit: 5, offset: 0, withTies: false },
+        { grant, spill, queryId: 11 },
+        sink,
+      );
+      for (const batch of batchesOf(types, batch1, { batchRows: 512 })) {
+        if (op.push(batch) === "blocked") await op.ready();
+      }
+      // Force `#spillRun()` before batch 2 arrives so the spilled threshold gate governs batch 2.
+      const peer = await governor.admit({ label: "peer", minimumBytes: 1 << 20, spillable: true });
+      try {
+        if (peer.reclaimRoom === undefined) throw new TypeError("spillable grant can reclaim");
+        await peer.reclaimRoom(governor.capBytes - governor.usedBytes + (1 << 20));
+      } finally {
+        peer.close();
+      }
+      expect(op.profile.runs).toBeGreaterThanOrEqual(1);
+      for (const batch of batchesOf(types, batch2, { batchRows: 512 })) {
+        if (op.push(batch) === "blocked") await op.ready();
+      }
+      await op.finish();
+      await op.closed;
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+      expect(sink.rows.map((r) => r[0])).toEqual(expectedKeys);
+    };
+
+    const pad = "w".repeat(180);
+    await runCase(
+      [INT, TEXT],
+      [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      [
+        [1, pad],
+        [2, pad],
+        [3, pad],
+        [4, pad],
+        ...Array.from({ length: 50 }, (_, i): Row => [1000 + i, `${pad}${String(i)}`]),
+      ],
+      [
+        [500, `${pad}target`],
+        [2000, `${pad}tail`],
+      ],
+      [1, 2, 3, 4, 500],
+    );
+
+    const longPrefix = "k".repeat(24);
+    const fmt = (n: number) => `${longPrefix}${String(n).padStart(6, "0")}`;
+    await runCase(
+      [TEXT, TEXT],
+      [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      [
+        [fmt(1), pad],
+        [fmt(2), pad],
+        [fmt(3), pad],
+        [fmt(4), pad],
+        ...Array.from({ length: 50 }, (_, i): Row => [fmt(1000 + i), `${pad}${String(i)}`]),
+      ],
+      [
+        [fmt(500), `${pad}target`],
+        [fmt(2000), `${pad}tail`],
+      ],
+      [fmt(1), fmt(2), fmt(3), fmt(4), fmt(500)],
+    );
   });
 });

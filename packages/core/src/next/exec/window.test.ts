@@ -1,3 +1,4 @@
+import { Slice } from "./slices.js";
 /**
  * The window operator against an oracle with PostgreSQL's window semantics: the reference
  * interpreter's `windowRows` (testing/ir-reference.ts on rebuild/lower-p2b, itself checked
@@ -41,7 +42,7 @@ import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
 import { KeptCharge } from "./spill-pool.js";
 import { WindowOwner } from "./window-owner.js";
-import { GroupedRows } from "./window-sort.js";
+import { GroupedRows, GroupedTopK, groupedTopKSortable } from "./window-sort.js";
 import { SortOperator } from "./sort.js";
 import { streamable } from "./window-stream.js";
 import {
@@ -677,6 +678,7 @@ export async function runWindow(
     int64?: "safe" | "int64";
     allocations?: number[];
     sink?: CollectSink;
+    stopped?: () => boolean;
   } = {},
 ) {
   const minimum = windowMinimumBytes(spec.types, spec.functions.length);
@@ -696,7 +698,16 @@ export async function runWindow(
   const ownedGrant = observeGrant(grant, options.allocations);
   const kept = observeKept(ownedGrant, options.allocations);
   const sink = options.sink ?? new CollectSink(options.blockEvery ?? 0);
-  const op = new WindowOperator(spec, { grant: ownedGrant, spill, queryId: 6 }, sink);
+  const op = new WindowOperator(
+    spec,
+    {
+      grant: ownedGrant,
+      spill,
+      queryId: 6,
+      ...(options.stopped === undefined ? {} : { stopped: options.stopped }),
+    },
+    sink,
+  );
   try {
     await drive(
       new ArraySource(
@@ -1331,16 +1342,61 @@ describe("window: partitions of mixed sizes against the oracle", () => {
         if (blockEvery > 0) reach.reach("a blocked consumer");
         if (lazy) reach.reach(plain ? "a column default" : "a lazy default");
         if (result.profile.streamedPartitions > 0) reach.reach("a streamed partition");
-        // A batch holds 2,048 rows, or fewer of wide text. A large partition goes down by itself,
-        // after the rows gathered before it.
+        // A batch ramps 1 -> 4 -> 16 -> 64 -> 256 -> 1,024 -> 2,048 rows (at most 6 extra pushes),
+        // then holds 2,048 rows (or fewer of wide text). A large partition goes down by itself.
         const alone = sizes.filter((size) => size > 256).length;
         if ((!lazy || plain) && !streams)
           expect(
             result.pushes,
             `${String(rows.length)} rows in ${String(sizes.length)} partitions`,
-          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 1);
+          ).toBeLessThanOrEqual(2 * Math.ceil(rows.length / 2048) + 3 * alone + 7);
       }
     }, 120_000);
+
+  it("evaluates few partitions before a small LIMIT stops", async () => {
+    for (const [partSize, limit, maxPartitions] of [
+      [1, 5, 5],
+      [2, 5, 3],
+      [20, 5, 1],
+      [200, 5, 1],
+      [2, 100, 180],
+    ] as const) {
+      for (const sortPath of ["grouped", "sort"] as const) {
+        reach.beginHistory();
+        const total = 4096;
+        const rows: Row[] = Array.from({ length: total }, (_, id) => [
+          Math.floor(id / partSize),
+          id,
+          (id % 17) / 2,
+          BigInt(id % 11),
+          `s${String(id % 7)}`,
+          1,
+          id,
+        ]);
+        const spec: WindowSpec = {
+          types: TYPES,
+          partitionBy: [P],
+          orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+          functions: [
+            { fn: "sum", arg: X, frame: null, type: DBL },
+            { fn: "count", arg: X, frame: null, type: BIG },
+            { fn: "min", arg: Y, frame: null, type: BIG },
+            { fn: "max", arg: Y, frame: null, type: BIG },
+          ],
+          sortPath,
+        };
+        const sink = new CollectSink(0);
+        const stopped = () => sink.rows.length >= limit;
+        const result = await runWindow(spec, rows, { sink, stopped });
+        expect(sink.rows.length).toBeGreaterThanOrEqual(limit);
+        expect(
+          result.profile.partitions,
+          `partSize=${String(partSize)} limit=${String(limit)} path=${sortPath}`,
+        ).toBeLessThanOrEqual(maxPartitions);
+        reach.reach("small limit stops early");
+      }
+    }
+  });
 
   // The rows small partitions left gathered are the first memory a large one gets back, then its
   // own rows, then the progress loan: however little there is, it completes. Its calls have no
@@ -2842,6 +2898,33 @@ describe("window: R23 slices and the abort signal", () => {
       }
     },
   );
+
+  it("closes the evaluator grant when finish-time grouped ranking falls back to GroupTopKOperator (kills q2-fallback-keeps-evaluator-open)", async () => {
+    const sink = new CollectSink();
+    const topKSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [
+        { column: K, direction: "asc", nulls: "last", collation: null },
+        { column: ID, direction: "asc", nulls: "last", collation: null },
+      ],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+      topK: 1050,
+    };
+    const { op, governor } = await operator(topKSpec, sink);
+    // eslint-disable-next-line require-yield -- simulates grant refusal of sort arrays during finish()
+    const sorting = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* () {
+      return null;
+    });
+    try {
+      await pushAll(op, generateRows(mulberry32(17), 3000, 4));
+      await op.finish();
+      // Without external abort(), finish() itself must have closed the evaluator and released its grant.
+      expect(governor.usedBytes).toBe(0);
+    } finally {
+      sorting.mockRestore();
+    }
+  });
 });
 
 describe("window: a streamed partition across ring slides", () => {
@@ -2888,4 +2971,661 @@ describe("window: a streamed partition across ring slides", () => {
     expect(result.profile.streamedPartitions).toBe(1);
     checkWindow(spec, rows, result.rows);
   }, 120_000);
+
+  it("orders >64 int32 partitions identically to sort path across sign extremes, NULLs, and sorted/unsorted arrivals", async () => {
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+    };
+    const extremes: Array<number | null> = [
+      -2147483648,
+      -100000,
+      -257,
+      -256,
+      -1,
+      0,
+      1,
+      255,
+      256,
+      100000,
+      2147483647,
+      null,
+    ];
+    for (const mode of ["unsorted", "sorted"] as const) {
+      const rows: Row[] = [];
+      let id = 0;
+      const keys: Array<number | null> = [...extremes];
+      for (let i = 0; i < 120; i++)
+        keys.push(mode === "sorted" ? i * 7 - 400 : ((i * 7919) % 500) - 250);
+      if (mode === "sorted") {
+        keys.sort((a, b) => (a === null ? 1 : b === null ? -1 : a - b));
+      }
+      for (const p of keys) {
+        rows.push([p, (id * 17) % 13, 1.5, 1n, "a", 1, id++]);
+        rows.push([p, (id * 29) % 13, 2.5, 2n, "b", 1, id++]);
+      }
+      const grouped = await runWindow({ ...spec, sortPath: "grouped" }, rows);
+      const sorted = await runWindow({ ...spec, sortPath: "sort" }, rows);
+      expect(grouped.rows).toEqual(sorted.rows);
+      checkWindow(spec, rows, grouped.rows);
+    }
+  });
+
+  it("keeps dense_rank <= k linear in comparisons with heavy ties, eviction, and compaction (C8)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const n = 20_000;
+    const rows: Row[] = Array.from({ length: n }, (_, i) => [1, i % 5, i]);
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "dense-rank-linear",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    const topK = new GroupedTopK(
+      types,
+      [],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      10,
+      "dense_rank",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      for (const batch of batchesOf(types, rows, { batchRows: 1024 })) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      // Binary search over <= k buckets: at most ceil(log2(5)) = 3 comparisons per row (vs O(N^2)).
+      expect(topK.denseComparisons).toBeLessThanOrEqual(n * 4);
+      const plan = topK.planEmit();
+      if (plan === null) throw new Error("expected plan");
+      expect(plan.totalOut).toBe(n);
+      // Verify dense_rank values 1..5 in sorted order (4,000 rows per distinct key).
+      for (let i = 0; i < n; i++) {
+        expect(plan.ranks[i]).toBe(Math.floor(i / 4000) + 1);
+      }
+    } finally {
+      topK.close();
+      grant.close();
+    }
+
+    // Eviction + compaction + multi-partition parity against the window oracle (k = 3 over 8 values),
+    // both resident and under a tight grant that triggers denseUndo rollback + fallback.
+    const evictRows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+      i % 4,
+      (i * 37) % 8,
+      1.0,
+      1n,
+      "t",
+      1,
+      i,
+    ]);
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "dense_rank", arg: null, frame: null, type: BIG }],
+      topK: 3,
+    };
+    const grouped = await runWindow({ ...spec, sortPath: "grouped" }, evictRows);
+    const sorted = await runWindow({ ...spec, sortPath: "sort" }, evictRows);
+    const tight = await runWindow({ ...spec, sortPath: "grouped" }, evictRows, {
+      slack: 256 * 1024,
+    });
+    // `topK: 3` cuts grouped rows to `dense_rank <= 3`; `sort` emits all rows (SQL filters <= 3).
+    const keyOfRow = (r: Row) => `${String(r[0])}:${String(r[1])}:${String(r[6])}:${String(r[7])}`;
+    const expectedTop3 = sorted.rows
+      .filter((r) => Number(r[7]) <= 3)
+      .map(keyOfRow)
+      .sort();
+    expect(grouped.rows.map(keyOfRow).sort()).toEqual(expectedTop3);
+    expect(
+      tight.rows
+        .filter((r) => Number(r[7]) <= 3)
+        .map(keyOfRow)
+        .sort(),
+    ).toEqual(expectedTop3);
+  });
+
+  it("charges flat dense_rank peer links, amortizes compaction, and slices compactJob cooperatively (E-2)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "dense-flat-peers",
+      minimumBytes: 32 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    const topK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      100,
+      "dense_rank",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      // 1. Arriving group by group in descending key order (145 rows/group across 400 groups =
+      //    58,000 rows, k = 100): 40,000 live rows and 18,000 evicted (>= 16,384, but
+      //    evicted * 2 < liveRows). Amortized trigger stays false.
+      const rows: Row[] = Array.from({ length: 58_000 }, (_, i) => [
+        Math.floor(i / 145),
+        1_000_000 - i,
+        i,
+      ]);
+      for (const batch of batchesOf(types, rows, { batchRows: 2048 })) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      expect(topK.liveRows).toBe(40_000);
+      expect(topK.evicted).toBe(18_000);
+      expect(topK.needsCompaction()).toBe(false);
+      // Peer link arrays (12 bytes/row across capacity >= 58,000) are charged inside chargedBytes.
+      expect(topK.chargedBytes).toBeGreaterThanOrEqual(58_000 * (12 + 12 + 9));
+
+      // 2. Cooperative compactJob yields multiple times under a 0 ms slice budget and preserves
+      //    exact live rows and ranks.
+      const beforePlan = topK.planEmit();
+      if (beforePlan === null) throw new Error("expected beforePlan");
+      const beforePairs: string[] = [];
+      for (let i = 0; i < beforePlan.totalOut; i++) {
+        const id = beforePlan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const idCol = topK.store.chunk(2, c);
+        const val = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        beforePairs.push(`${String(val)}:${String(beforePlan.ranks[i])}`);
+      }
+
+      const gen = topK.compactJob(new Slice(0));
+      let yields = 0;
+      let compacted = false;
+      for (;;) {
+        const step = gen.next();
+        if (step.done) {
+          compacted = step.value;
+          break;
+        }
+        yields++;
+      }
+      expect(compacted).toBe(true);
+      expect(yields).toBeGreaterThanOrEqual(4);
+      expect(topK.evicted).toBe(0);
+      expect(topK.liveRows).toBe(40_000);
+      expect(topK.compactions).toBe(1);
+
+      const afterPlan = topK.planEmit();
+      if (afterPlan === null) throw new Error("expected afterPlan");
+      expect(afterPlan.totalOut).toBe(40_000);
+      const afterPairs: string[] = [];
+      for (let i = 0; i < afterPlan.totalOut; i++) {
+        const id = afterPlan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const idCol = topK.store.chunk(2, c);
+        const val = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        afterPairs.push(`${String(val)}:${String(afterPlan.ranks[i])}`);
+      }
+      expect(afterPairs).toEqual(beforePairs);
+    } finally {
+      topK.close();
+      expect(topK.chargedBytes).toBe(0);
+      grant.close();
+    }
+  });
+
+  it("excludes undeclared and wide NUMERIC sort keys from GroupedTopK while keeping fixed-scale safe NUMERIC (E-3)", async () => {
+    const order = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+    ];
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: 12, scale: 2 }], [0], order),
+    ).toBe(true);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: null }], [0], order),
+    ).toBe(false);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: null, scale: 2 }], [0], order),
+    ).toBe(false);
+    expect(
+      groupedTopKSortable([INT, { kind: "decimal", precision: 18, scale: 2 }], [0], order),
+    ).toBe(false);
+  });
+
+  it("rolls back dense_rank state cleanly at every allocation refusal point against a model (E-4)", () => {
+    const denseModel = (
+      rows: readonly Row[],
+      k: number,
+      orderBy: ReadonlyArray<{ column: number; direction: "asc" | "desc" }>,
+    ) => {
+      const byPart = new Map<number, Row[]>();
+      for (const row of rows) {
+        const p = Number(row[0]);
+        let list = byPart.get(p);
+        if (list === undefined) {
+          list = [];
+          byPart.set(p, list);
+        }
+        list.push(row);
+      }
+      const cmpRow = (a: Row, b: Row): number => {
+        for (const o of orderBy) {
+          const av = a[o.column];
+          const bv = b[o.column];
+          if (av === null || bv === null) {
+            if (av === bv) continue;
+            return av === null ? 1 : -1;
+          }
+          if (Number(av) !== Number(bv)) {
+            const cmp = Number(av) < Number(bv) ? -1 : 1;
+            return o.direction === "desc" ? -cmp : cmp;
+          }
+        }
+        return 0;
+      };
+      const out: string[] = [];
+      for (const p of [...byPart.keys()].sort((a, b) => a - b)) {
+        const list = byPart.get(p) ?? [];
+        list.sort((a, b) => cmpRow(a, b) || Number(a[3]) - Number(b[3]));
+        let rank = 0;
+        let prev: Row | null = null;
+        for (const row of list) {
+          if (prev === null || cmpRow(prev, row) !== 0) rank++;
+          if (rank > k) break;
+          out.push(`${String(p)}:${String(row[3])}:${String(rank)}`);
+          prev = row;
+        }
+      }
+      return out.sort();
+    };
+
+    const readTopK = (topK: GroupedTopK): string[] => {
+      const plan = topK.planEmit();
+      if (plan === null) throw new Error("expected planEmit after rollback");
+      const out: string[] = [];
+      for (let i = 0; i < plan.totalOut; i++) {
+        const id = plan.ids[i] ?? 0;
+        const c = id >>> topK.store.chunkShift;
+        const r = id & topK.store.chunkMask;
+        const pCol = topK.store.chunk(0, c);
+        const idCol = topK.store.chunk(3, c);
+        const p = pCol.data.layout === "i32" ? pCol.data.values[r] : -1;
+        const rowId = idCol.data.layout === "i32" ? idCol.data.values[r] : -1;
+        out.push(`${String(p)}:${String(rowId)}:${String(plan.ranks[i])}`);
+      }
+      return out.sort();
+    };
+
+    const runScenario = (
+      types: readonly PhysicalType[],
+      orderBy: ReadonlyArray<{
+        column: number;
+        direction: "asc" | "desc";
+        nulls: "first" | "last";
+        collation: null;
+      }>,
+      k: number,
+      seedRows: readonly Row[],
+      failRows: readonly Row[],
+      probeRows: readonly Row[],
+    ): number => {
+      // First pass: count how many allocations happen during `failRows`.
+      let allocsBefore: number;
+      let allocsTotal = 0;
+      {
+        const charge = {
+          allocate: () => {
+            allocsTotal++;
+            return true;
+          },
+          free: () => undefined,
+        };
+        const topK = new GroupedTopK(types, [0], orderBy, k, "dense_rank", charge, true);
+        try {
+          for (const b of batchesOf(types, seedRows, { batchRows: 64 }))
+            expect(topK.add(b)).toBe(true);
+          allocsBefore = allocsTotal;
+          for (const b of batchesOf(types, failRows, { batchRows: failRows.length })) {
+            expect(topK.add(b)).toBe(true);
+          }
+        } finally {
+          topK.close();
+        }
+      }
+      expect(allocsTotal).toBeGreaterThan(allocsBefore);
+
+      const expectedBefore = denseModel(seedRows, k, orderBy);
+      const expectedAfterProbe = denseModel([...seedRows, ...probeRows], k, orderBy);
+      let rollbacksVerified = 0;
+
+      // Refuse each allocation inside `failRows` one by one and verify full rollback parity.
+      for (let failAt = allocsBefore + 1; failAt <= allocsTotal; failAt++) {
+        let calls = 0;
+        let held = 0;
+        let armRefusal = true;
+        const charge = {
+          allocate: (bytes: number): boolean => {
+            calls++;
+            if (armRefusal && calls >= failAt) return false;
+            held += bytes;
+            return true;
+          },
+          free: (bytes: number): void => {
+            held -= bytes;
+          },
+        };
+        const topK = new GroupedTopK(types, [0], orderBy, k, "dense_rank", charge, true);
+        try {
+          for (const b of batchesOf(types, seedRows, { batchRows: 64 })) {
+            expect(topK.add(b)).toBe(true);
+          }
+          const evictedBefore = topK.evicted;
+          const liveBefore = topK.liveRows;
+          const [failBatch] = batchesOf(types, failRows, { batchRows: failRows.length });
+          if (failBatch === undefined) throw new Error("missing failBatch");
+          expect(topK.add(failBatch)).toBe(false);
+          armRefusal = false;
+          rollbacksVerified++;
+
+          // Immediate post-rollback invariants: evicted count, live rows, and planEmit match pre-batch model.
+          expect(topK.evicted).toBe(evictedBefore);
+          expect(topK.liveRows).toBe(liveBefore);
+          expect(readTopK(topK)).toEqual(expectedBefore);
+
+          // Follow-up probe batch tests threshold restoration (full[g] and threshI32/threshHi/Lo).
+          for (const b of batchesOf(types, probeRows, { batchRows: 64 })) {
+            expect(topK.add(b)).toBe(true);
+          }
+          expect(readTopK(topK)).toEqual(expectedAfterProbe);
+          // Compaction after rollback + probe must also preserve exact model output.
+          expect(topK.compact()).toBe(true);
+          expect(readTopK(topK)).toEqual(expectedAfterProbe);
+        } finally {
+          topK.close();
+          expect(held).toBe(0);
+          expect(topK.chargedBytes).toBe(0);
+        }
+      }
+      return rollbacksVerified;
+    };
+
+    const bigText = "x".repeat(70_000);
+    const smallText = "a";
+    const singleKeyTypes: PhysicalType[] = [INT, INT, TEXT, INT];
+    const singleOrder = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+    ];
+
+    // Deterministic stress scenario hitting all 3 undo kinds (tie, insert, evict) + forward-vs-reverse
+    // ordering + threshold restoration (both tightened full partition and newly filled partition).
+    const seedRows: Row[] = [
+      // Partition 0: full (k=3) with distinct values 20, 40, 60 (including a tie at 40 and 60).
+      [0, 60, smallText, 1],
+      [0, 40, smallText, 2],
+      [0, 20, smallText, 3],
+      [0, 40, smallText, 4],
+      [0, 60, smallText, 5],
+      // Partition 1: NOT full yet (only 2 distinct values: 30, 50).
+      [1, 50, smallText, 6],
+      [1, 30, smallText, 7],
+    ];
+    // failRows mutates both partitions heavily before store.append hits a new varlen chunk via bigText.
+    const failRows: Row[] = [
+      [0, 60, smallText, 10], // tie on tail (kind 0)
+      [0, 40, smallText, 11], // tie in middle (kind 0)
+      [0, 10, smallText, 12], // insert at 0 (kind 1) + evict 60 (kind 2)
+      [0, 5, smallText, 13], // insert at 0 (kind 1) + evict 40 (kind 2) -> kills forward undo!
+      [0, 10, smallText, 14], // tie on newly inserted 10 (kind 0)
+      [1, 10, smallText, 15], // fills partition 1 to k=3 (sets full[1]=2, thresh=50)
+      [1, 1, bigText, 16], // tightens partition 1 to thresh=30 + forces varlen chunk allocation!
+    ];
+    // probeRows tests values between rolled-back tighter thresholds and true pre-batch thresholds:
+    // - partition 0 true threshold is 60 (not 20): 50 MUST be accepted and evict 60!
+    // - partition 1 was NOT full (only 2 distinct): 90 MUST be accepted as 3rd distinct value!
+    const probeRows: Row[] = [
+      [0, 50, smallText, 20],
+      [0, 55, smallText, 21],
+      [1, 90, smallText, 22],
+      [1, 45, smallText, 23],
+    ];
+
+    // Path 1: fastI32Dense (single flat non-null int32 key).
+    expect(
+      runScenario(singleKeyTypes, singleOrder, 3, seedRows, failRows, probeRows),
+    ).toBeGreaterThanOrEqual(1);
+
+    // Path 2: general useDensePeers (two-key ORDER BY).
+    const multiOrder = [
+      { column: 1, direction: "asc" as const, nulls: "last" as const, collation: null },
+      { column: 3, direction: "desc" as const, nulls: "last" as const, collation: null },
+    ];
+    expect(
+      runScenario(singleKeyTypes, multiOrder, 3, seedRows, failRows, probeRows),
+    ).toBeGreaterThanOrEqual(1);
+
+    // Randomized fuzz scenarios driven by seedsFor (replays via MINNOW_SEED).
+    for (const seed of seedsFor("next-window-dense-undo-fuzz", [0xd401, 0xd402])) {
+      let state = seed >>> 0;
+      const nextInt = (max: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state % max;
+      };
+      const k = 2 + nextInt(3);
+      const groups = 2 + nextInt(3);
+      const rSeed: Row[] = [];
+      const rFail: Row[] = [];
+      const rProbe: Row[] = [];
+      let id = 1;
+      for (let i = 0; i < 24; i++) rSeed.push([nextInt(groups), nextInt(12) * 5, smallText, id++]);
+      for (let i = 0; i < 16; i++) {
+        rFail.push([
+          nextInt(groups),
+          i === 15 ? 0 : nextInt(12) * 5,
+          i === 15 ? bigText : smallText,
+          id++,
+        ]);
+      }
+      for (let i = 0; i < 12; i++) rProbe.push([nextInt(groups), nextInt(12) * 5, smallText, id++]);
+      expect(
+        runScenario(singleKeyTypes, singleOrder, k, rSeed, rFail, rProbe),
+      ).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it("keeps small-k partitions in GroupedTopK and switches narrow-row large-k accurately to GroupedRows (E-5)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "e5-switch-check",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    // 1. Small k (k = 2) with 10,000 groups (maxKept = 20,000 > TOP_K_GROUP_BUDGET): must stay in GroupedTopK.
+    const smallK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      2,
+      "row_number",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      const sample: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+        i % 10_000,
+        (i * 37) % 1000,
+        i,
+      ]);
+      for (const b of batchesOf(types, sample, { batchRows: 2048 }))
+        expect(smallK.add(b)).toBe(true);
+      expect(smallK.shouldSwitchToGroupedRows(64 << 20, 20_000)).toBe(false);
+    } finally {
+      smallK.close();
+    }
+
+    // 2. Narrow INT rows with large k (k = 1000), 4,200 groups, estimatedRows = 1_000_000, room = 64 MB:
+    //    exact GroupedRows footprint (~57 MB) fits inside 64 MB, so shouldSwitchToGroupedRows is true.
+    const largeK = new GroupedTopK(
+      types,
+      [0],
+      [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+      1000,
+      "row_number",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      const sample: Row[] = Array.from({ length: 4096 }, (_, i) => [
+        (i * 7919) % 4200,
+        (i * 48271) % 1_000_003,
+        i,
+      ]);
+      for (const b of batchesOf(types, sample, { batchRows: 2048 }))
+        expect(largeK.add(b)).toBe(true);
+      expect(largeK.shouldSwitchToGroupedRows(64_000_000, 1_000_000)).toBe(true);
+      // At a tight 32 MB room where 57 MB does not fit, must NOT switch to GroupedRows.
+      expect(largeK.shouldSwitchToGroupedRows(32_000_000, 1_000_000)).toBe(false);
+    } finally {
+      largeK.close();
+      grant.close();
+    }
+
+    // 3. Direct-push fast path in Evaluator matches oracle for many small 5-row partitions ordered by TEXT.
+    const txRows: Row[] = Array.from({ length: 2000 }, (_, i) => [
+      i % 400,
+      i,
+      1.0,
+      1n,
+      "key-" + String((i * 48271) % 997).padStart(3, "0"),
+      1,
+      i,
+    ]);
+    const txSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: T, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "rank", arg: null, frame: null, type: BIG }],
+    };
+    const txRes = await runWindow(txSpec, txRows, { batchRows: 256 });
+    checkWindow(txSpec, txRows, txRes.rows);
+  });
+
+  it("hands off from GroupedTopK only on real memory evidence, never on rows that fit (E-1)", async () => {
+    const types: PhysicalType[] = [INT, INT, INT];
+    const governor = new Governor(64 << 20);
+    const grant = governor.tryAdmit({
+      label: "topk-early-fallback",
+      minimumBytes: 16 << 20,
+      spillable: false,
+    });
+    if (grant === null) throw new Error("expected grant");
+    const topK = new GroupedTopK(
+      types,
+      [0],
+      [
+        { column: 1, direction: "asc", nulls: "last", collation: null },
+        { column: 2, direction: "asc", nulls: "last", collation: null },
+      ],
+      1000,
+      "row_number",
+      new KeptCharge(grant),
+      true,
+    );
+    try {
+      // Load 20,000 rows across 4,200 groups (k = 1000, ~1.2 MiB charged).
+      const sample: Row[] = Array.from({ length: 20_000 }, (_, i) => [
+        (i * 7919) % 4200,
+        (i * 48271) % 1_000_003,
+        i,
+      ]);
+      for (const batch of batchesOf(types, sample, { batchRows: 2048 })) {
+        expect(topK.add(batch)).toBe(true);
+      }
+      expect(topK.chargedBytes).toBeGreaterThan(500_000);
+
+      // 1. rowsIn === estimatedRows (last batch of a table that fits): must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 20_000)).toBe(false);
+      // 2. No estimate (e.g. WHERE filter below window) with input that fits: must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, undefined)).toBe(false);
+      // 3. Estimate too low (rowsIn > estimatedRows): must NOT hand over blindly.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 10_000)).toBe(false);
+      // 4. Estimate wildly too high on a small input with ample room (held < minEvidence): must NOT hand over.
+      expect(topK.shouldFallbackToSpillSort(56 << 20, 1_000_000)).toBe(false);
+      // 5. Real memory pressure: held >= 20% of tight 4 MiB room AND projected growth for 200k rows
+      //    clearly exceeds 4 MiB -> hands over early.
+      expect(topK.shouldFallbackToSpillSort(4 << 20, 200_000)).toBe(true);
+      // 6. Same rows with ample room (256 MiB): stays resident.
+      expect(topK.shouldFallbackToSpillSort(256 << 20, 200_000)).toBe(false);
+    } finally {
+      topK.close();
+      grant.close();
+    }
+
+    // End-to-end WindowOperator tests with 12,000 rows across 2,000 groups, k = 1000.
+    const rows: Row[] = Array.from({ length: 12_000 }, (_, i) => [
+      i % 2000,
+      (i * 104729) % 1_000_003,
+      1.0,
+      1n,
+      "payload-row-" + String(i),
+      1,
+      i,
+    ]);
+    const baseSpec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [
+        { column: K, direction: "asc", nulls: "last", collation: null },
+        { column: ID, direction: "asc", nulls: "last", collation: null },
+      ],
+      functions: [{ fn: "rank", arg: null, frame: null, type: BIG }],
+      topK: 1000,
+      roomBytes: 56 << 20,
+    };
+
+    // Resident GroupedTopK/GroupedRows sets `profile.groupedRows === rows.length`; handing off
+    // to GroupTopKOperator/SortOperator leaves `profile.groupedRows === 0`.
+    // (a) rowsIn === estimatedRows on input that fits: stays resident.
+    const exactEst = await runWindow({ ...baseSpec, estimatedRows: rows.length }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, exactEst.rows);
+    expect(exactEst.profile.groupedRows).toBe(rows.length);
+
+    // (b) No estimate (WHERE below window) on input that fits: stays resident in GroupedTopK.
+    const noEst = await runWindow(baseSpec, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, noEst.rows);
+    expect(noEst.profile.groupedRows).toBe(rows.length);
+
+    // (c) Estimate too low (5,000 vs 12,000 actual) that still fits: stays resident.
+    const lowEst = await runWindow({ ...baseSpec, estimatedRows: 5_000 }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, lowEst.rows);
+    expect(lowEst.profile.groupedRows).toBe(rows.length);
+
+    // (d) Estimate too high (1,000,000 vs 12,000 actual) under 56 MiB room: held stays below
+    //     evidence threshold, so it stays resident instead of needlessly handing over.
+    const highEst = await runWindow({ ...baseSpec, estimatedRows: 1_000_000 }, rows, {
+      batchRows: 2048,
+    });
+    checkWindow(baseSpec, rows, highEst.rows);
+    expect(highEst.profile.groupedRows).toBe(rows.length);
+
+    // (e) Tight room (4 MiB) where held reaches >= 20% and 1,000,000 projected rows clearly
+    //     exceed roomBytes: hands off early to GroupTopKOperator.
+    const tightHandover = await runWindow(
+      { ...baseSpec, estimatedRows: 1_000_000, roomBytes: 4 << 20 },
+      rows,
+      { batchRows: 2048 },
+    );
+    checkWindow(baseSpec, rows, tightHandover.rows);
+    expect(tightHandover.profile.groupedRows).toBe(0);
+    expect(tightHandover.profile.sort.rowsIn).toBe(rows.length);
+  });
 });

@@ -147,6 +147,8 @@ interface Unit {
   readonly rows: number;
   readonly sources: ReadonlySet<number>;
   readonly pointRead: boolean;
+  /** Partitioned `LATERAL_KEY_PREFIX` virtual columns not yet validated by their correlation join. */
+  readonly uncheckedLateralKeys?: ReadonlySet<number>;
 }
 
 type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
@@ -190,6 +192,7 @@ interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
   readonly order: number;
+  readonly fromJoinOn: boolean;
   used: boolean;
 }
 
@@ -266,6 +269,15 @@ function relationEntry(
               predicate,
               output: inner.rel.output,
             };
+      let uncheckedLateralKeys: Set<number> | undefined;
+      if (relHasWindowOrAggregate(inner.rel)) {
+        for (let local = 0; local < columns.length; local += 1) {
+          if (columns[local]?.name.startsWith(LATERAL_KEY_PREFIX) === true) {
+            uncheckedLateralKeys ??= new Set();
+            uncheckedLateralKeys.add(virtual(source, local));
+          }
+        }
+      }
       return {
         rel,
         layout: columns.map((_, local) => virtual(source, local)),
@@ -273,6 +285,7 @@ function relationEntry(
         rows: Math.max(1, (inner.rows ?? DEFAULT_TABLE_ROWS) * selectivityOf(pushed)),
         sources: new Set([source]),
         pointRead: false,
+        ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
       };
     },
     distinct: () => null,
@@ -1507,12 +1520,13 @@ export function lowerFrom(
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
       let nextOrder = 0;
-      const add = (typed: Typed) => {
+      const add = (typed: Typed, fromJoinOn = false) => {
         for (const part of conjunctsOf(typed))
           pool.push({
             typed: part,
             sources: sourcesOf(part.expr),
             order: nextOrder++,
+            fromJoinOn,
             used: false,
           });
       };
@@ -1764,7 +1778,7 @@ export function lowerFrom(
         if (entry.rows !== undefined && document !== undefined) {
           const conditions = joinConditions.get(entry.source) ?? [];
           const keepEmpty = entry.kind === "left";
-          if (!keepEmpty) for (const typed of conditions) add(typed);
+          if (!keepEmpty) for (const typed of conditions) add(typed, true);
           else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
             throw unsupported(
               "lateral",
@@ -1804,7 +1818,7 @@ export function lowerFrom(
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
-          for (const typed of joinConditions.get(entry.source) ?? []) add(typed);
+          for (const typed of joinConditions.get(entry.source) ?? []) add(typed, true);
           group.push(unitOf(entry, []));
           continue;
         }
@@ -3597,25 +3611,23 @@ function assertSafeLateralCorrelationKeys(
   left: Unit,
   right: Unit,
   conditions: readonly Typed[],
-): void {
-  const partitionedKeys = new Set<number>();
-  for (const unit of [left, right]) {
-    if (!relHasWindowOrAggregate(unit.rel)) continue;
-    for (let i = 0; i < unit.columns.length; i += 1) {
-      const col = unit.columns[i];
-      const v = unit.layout[i];
-      if (col !== undefined && v !== undefined && col.name.startsWith(LATERAL_KEY_PREFIX)) {
-        partitionedKeys.add(v);
-      }
-    }
+  dropRightKeys: boolean,
+): ReadonlySet<number> | undefined {
+  const unchecked = new Set<number>();
+  if (left.uncheckedLateralKeys !== undefined) {
+    for (const v of left.uncheckedLateralKeys) unchecked.add(v);
   }
-  if (partitionedKeys.size === 0) return;
+  if (right.uncheckedLateralKeys !== undefined) {
+    for (const v of right.uncheckedLateralKeys) unchecked.add(v);
+  }
+  if (unchecked.size === 0) return undefined;
+  const satisfied = new Set<number>();
   for (const typed of conditions) {
     let touchesKey = false;
     for (const v of columnsIn(typed.expr)) {
-      if (partitionedKeys.has(v)) {
+      if (unchecked.has(v)) {
         touchesKey = true;
-        break;
+        satisfied.add(v);
       }
     }
     if (!touchesKey) continue;
@@ -3635,6 +3647,13 @@ function assertSafeLateralCorrelationKeys(
       );
     }
   }
+  const remaining = new Set<number>();
+  for (const v of unchecked) {
+    if (satisfied.has(v)) continue;
+    if (dropRightKeys && right.uncheckedLateralKeys?.has(v) === true) continue;
+    remaining.add(v);
+  }
+  return remaining.size === 0 ? undefined : remaining;
 }
 
 function joinUnits(
@@ -3645,7 +3664,8 @@ function joinUnits(
   rows: number,
   builder: PlanBuilder,
 ): Unit {
-  assertSafeLateralCorrelationKeys(left, right, conditions);
+  const keep = kind === "semi" || kind === "anti";
+  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions, keep);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
@@ -3656,7 +3676,6 @@ function joinUnits(
   const bothLayout = [...left.layout, ...right.layout];
   const both = positionIn(bothLayout);
   const residual = andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
-  const keep = kind === "semi" || kind === "anti";
   const nullable = (columns: readonly RelColumn[], extended: boolean) =>
     extended ? columns.map((col) => ({ ...col, nullable: true })) : columns;
   const columns = keep
@@ -3698,6 +3717,7 @@ function joinUnits(
     rows: Math.max(1, rows),
     sources: keep ? left.sources : new Set([...left.sources, ...right.sources]),
     pointRead: false,
+    ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
   };
 }
 
@@ -3950,12 +3970,16 @@ function orderInner(
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
   let priorZeroBarrierOpen = false;
+  let priorZeroNonVolatileError = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
     if (conjunct.sources.size === 0) {
       const analysis = analyzeZeroSourceBool(conjunct.typed.expr);
       if (analysis.mayError || analysis.value !== true) {
         priorZeroBarrierOpen = true;
+        if (analysis.mayError && analysis.hasVolatile !== true) {
+          priorZeroNonVolatileError = true;
+        }
       }
       continue;
     }
@@ -3965,12 +3989,16 @@ function orderInner(
     }
     if (priorZeroBarrierOpen) {
       const expr = conjunct.typed.expr;
-      const isSimpleColEq =
-        expr.op === "compare" &&
-        expr.cmp === "=" &&
-        expr.left.op === "column" &&
-        expr.right.op === "column";
-      if (!isSimpleColEq) continue;
+      const analysis = analyzeZeroSourceBool(expr);
+      // Correlation and JOIN ON predicates belong to FROM and must join before a volatile WHERE
+      // filter runs; non-fallible, non-volatile join predicates also never change error semantics.
+      const safeToJoin =
+        (!analysis.mayError && !exprMayBeVolatile(expr)) ||
+        (conjunct.fromJoinOn &&
+          !exprMayBeVolatile(expr) &&
+          !hasProvenFalse &&
+          !priorZeroNonVolatileError);
+      if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;
@@ -4114,8 +4142,8 @@ function exhaustiveOrder(
   const outside: number[] = [];
   const connected: number[] = [];
   for (let mask = 1; mask <= full; mask += 1) {
+    if (at(last, mask) === -1) continue;
     const current = at(cost, mask);
-    if (current === Infinity) continue;
     outside.length = 0;
     connected.length = 0;
     for (let index = 0; index < n; index += 1) {
@@ -4129,7 +4157,8 @@ function exhaustiveOrder(
       const next = mask | (1 << index);
       const total =
         current + stepCost(at(rows, mask), at(ready, index).rows, at(rows, next), keyed, costs);
-      if (total < at(cost, next)) {
+      // An estimate over deep joins or CTE chains can overflow to Infinity; keep the first valid step.
+      if (at(last, next) === -1 || total < at(cost, next)) {
         cost[next] = total;
         last[next] = index;
       }

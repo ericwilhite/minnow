@@ -20,16 +20,20 @@
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
 import type { Segment, TableReadRecipe, TableSnapshot } from "../access/snapshot.js";
 import type { IndexBound, OrderedPage, Rel, ScalarExpr } from "../ir/ir.js";
+import { jsonExpression } from "../ir/json-expression.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
 import { batchTargetFor, type Grant } from "../memory/governor.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { trackSizing } from "../page/read-bounds.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
-import { BATCH_ROWS, type Batch } from "../vector/vector.js";
+import type { ByteCharge } from "../vector/varlen.js";
+import { BATCH_ROWS, type Batch, type Selection } from "../vector/vector.js";
+import { Predicate } from "./filter.js";
 import { encodeIndexKey, INDEX_KEY_FIXED_SLACK } from "./index-access.js";
 import { DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { OutputArena } from "./kernels/vectors.js";
 import { selectedSegment } from "./late-fetch.js";
+import { ensureRowExpressionHost, grantGrow, type RowExpressionHost } from "./row-expr-host.js";
 import type { QueryRuntime } from "./run.js";
 import { TableScan, memoryScanBufferBytes } from "./table-scan.js";
 
@@ -59,6 +63,13 @@ const ROW_COST = 60;
  * filter's columns of every row, and the others' only near the rows it keeps.
  */
 const scanShare = (kept: number) => Math.min(1, 0.1 + 5 * kept);
+/** Small initial probe when a page walk has a residual filter, avoiding wasted work on zero-match filters. */
+const RESIDUAL_PROBE_ROWS = 16;
+/** Minimum rows tested before extrapolating match share and stretch density to abort a walk. */
+const MIN_EXTRAPOLATE_ROWS = 64;
+/** Maximum wasted cost budget while zero rows have matched a residual filter (finite budgets only). */
+const ZERO_MATCH_BUDGET_SHARE = 0.08;
+const ZERO_MATCH_BUDGET_CAP = 6_000;
 /** Tables up to this many rows are scanned: a page could not save anything. */
 const SMALL_TABLE_ROWS = 2 * BATCH_ROWS;
 /** Room for the bounds and the last row's key. */
@@ -149,6 +160,12 @@ function ascending(locators: Iterable<number>): Float64Array {
   return sorted.subarray(0, count);
 }
 
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 class PageWalk {
   /** Entries whose rows the conditions were tested on. */
   tested = 0;
@@ -159,6 +176,12 @@ class PageWalk {
   #scan: TableScan | null = null;
   /** The table's rows still in memory, held there: a read of them needs no room for pages. */
   #held: TableReadRecipe | null = null;
+  /** Compiled JSON/variable residual predicate, reused across batches of one walk. */
+  #jsonFilter: {
+    readonly arena: OutputArena;
+    readonly host: RowExpressionHost;
+    readonly predicate: Predicate;
+  } | null = null;
   readonly #target: number;
   readonly #entries = new Float64Array(BATCH_ROWS);
 
@@ -183,6 +206,11 @@ class PageWalk {
       return null;
     } finally {
       this.#stop();
+      if (this.#jsonFilter !== null) {
+        this.#jsonFilter.host.retire();
+        this.#jsonFilter.arena.close();
+        this.#jsonFilter = null;
+      }
       this.#held?.close();
       const grant = this.#grant;
       if (grant !== null) {
@@ -199,48 +227,107 @@ class PageWalk {
     const upper = page.upper === null ? null : await this.#key(page.upper);
     // A bound that is NULL matches nothing; the source finds that out by itself.
     if (lower === undefined || upper === undefined) return null;
-    this.#start(
-      {
-        lower: lower && { kind: page.lower?.inclusive ? "atLeast" : "after", key: lower },
-        upper: upper && { kind: page.upper?.inclusive ? "through" : "before", key: upper },
-      },
-      page.descending ? "desc" : "asc",
-    );
+    const range: KeyRange = {
+      lower: lower && { kind: page.lower?.inclusive ? "atLeast" : "after", key: lower },
+      upper: upper && { kind: page.upper?.inclusive ? "through" : "before", key: upper },
+    };
     const kept: number[] = [];
-    let last: number | undefined;
-    for (let rows = wanted; last === undefined;) {
+    if (page.bothEnds === true) {
+      const firstMin = await this.#walkEnd(range, "asc", 1, kept);
+      this.#stop();
+      if (firstMin === null) return null;
+      if (firstMin === "empty") return page.whole ? this.#affordable(ascending(kept)) : null;
+      const firstMax = await this.#walkEnd(range, "desc", 1, kept);
+      this.#stop();
+      if (firstMax === null || firstMax === "empty") return null;
+      const minKey = await this.#keyOf(firstMin);
+      if (!(await this.#appendTies(minKey, kept))) return null;
+      if (firstMax !== firstMin) {
+        const maxKey = await this.#keyOf(firstMax);
+        if (!sameBytes(minKey, maxKey) && !(await this.#appendTies(maxKey, kept))) return null;
+      }
+      return this.#affordable(ascending(kept));
+    }
+    const last = await this.#walkEnd(range, page.descending ? "desc" : "asc", wanted, kept);
+    this.#stop();
+    if (last === null) return null;
+    if (last === "empty") return page.whole ? this.#affordable(ascending(kept)) : null;
+    const key = await this.#keyOf(last);
+    if (!(await this.#appendTies(key, kept))) return null;
+    return this.#affordable(ascending(kept));
+  }
+
+  /**
+   * Walks one end of `range` in `direction` until `wanted` passing rows are appended to `kept`.
+   * Returns the last passing locator, `"empty"` if the range ended first, or `null` if over budget.
+   */
+  async #walkEnd(
+    range: KeyRange,
+    direction: "asc" | "desc",
+    wanted: number,
+    kept: number[],
+  ): Promise<number | "empty" | null> {
+    const { page } = this;
+    const base = kept.length;
+    const zeroBudget = Number.isFinite(this.budget)
+      ? Math.min(this.budget * ZERO_MATCH_BUDGET_SHARE, ZERO_MATCH_BUDGET_CAP)
+      : Infinity;
+    const probe = Math.min(
+      RESIDUAL_PROBE_ROWS,
+      Math.max(1, Math.floor(this.budget / (2 * (STRETCH_COST + ROW_COST)))),
+    );
+    const minSample = Math.max(MIN_EXTRAPOLATE_ROWS, wanted);
+    this.#start(range, direction);
+    // With a residual filter, start with a small probe and grow geometrically while still sampling;
+    // do not extrapolate match share from a tiny sample before `minSample` rows are tested.
+    for (let rows = page.residual === null ? wanted : probe; ;) {
       const read = await this.#next(rows);
       const passing = page.residual === null ? null : await this.#passing(read, page.residual);
       if (passing === undefined) return null;
       for (const locator of read) {
         if (passing?.has(locator) === false) continue;
-        if (kept.push(locator) === wanted) {
-          last = locator;
-          break;
-        }
+        if (kept.push(locator) - base === wanted) return locator;
       }
-      if (last === undefined && read.length < rows)
-        // The range ended: these are all its rows, and the page's if no others follow them.
-        return page.whole ? this.#affordable(ascending(kept)) : null;
-      if (last !== undefined) break;
+      if (read.length < rows) return "empty";
+      const found = kept.length - base;
+      if (found === 0 && this.#spent >= zeroBudget) return null;
+      if (this.#spent > this.budget) return null;
+      if (found === 0) {
+        rows = Math.min(BATCH_ROWS, rows * 2);
+        continue;
+      }
       // Read on for the missing rows, at the share that passed so far.
       const share = Math.max(kept.length, 0.5) / Math.max(this.tested, 1);
-      const missing = (wanted - kept.length) / share;
-      if (this.#spent + this.#expected(missing) > this.budget * scanShare(share)) return null;
+      const missing = (wanted - found) / share;
+      if (
+        this.tested >= minSample &&
+        this.#spent + this.#expected(missing) > this.budget * scanShare(share)
+      )
+        return null;
       rows = Math.min(BATCH_ROWS, Math.max(16, Math.ceil(missing)));
     }
-    this.#stop();
-    const key = await this.#keyOf(last);
+  }
+
+  /** Appends all index entries tying with `key` (on `page.width` columns); false if > BATCH_ROWS. */
+  async #appendTies(key: Uint8Array, kept: number[]): Promise<boolean> {
     this.#start({ lower: { kind: "atLeast", key }, upper: { kind: "through", key } }, "asc");
     const tied = await this.#next(BATCH_ROWS);
-    if (kept.length + tied.length > BATCH_ROWS) return null;
+    this.#stop();
+    if (kept.length + tied.length > BATCH_ROWS) return false;
     for (const locator of tied) kept.push(locator);
-    return this.#affordable(ascending(kept));
+    return true;
   }
 
   /** What testing `rows` more entries costs, when they lie as those before them did. */
   #expected(rows: number): number {
-    const each = (this.#spent - this.tested * ROW_COST) / this.tested;
+    const stretchSpent = Math.max(0, this.#spent - this.tested * ROW_COST);
+    // While every tested row has lain in a single stretch, do not divide one stretch's fixed
+    // setup cost by a small sample count (which exaggerates clustered scans by 100x).
+    const denom =
+      stretchSpent <= STRETCH_COST
+        ? Math.max(this.tested, Math.min(BATCH_ROWS, this.tested + rows))
+        : this.tested;
+    const each = stretchSpent / denom;
     const all = (this.table.liveRowCount / BATCH_ROWS) * STRETCH_COST;
     return Math.min(rows * each, all) + rows * ROW_COST;
   }
@@ -376,15 +463,85 @@ class PageWalk {
     if (this.#spent > this.budget) return undefined;
     this.tested += rows.length;
     const passing = new Set<number>();
-    await this.#read(rows, this.page.columns, filter, (batch) => {
+    if (!jsonExpression(filter)) {
+      await this.#read(rows, this.page.columns, filter, (batch) => {
+        const locators = batch.columns[this.page.columns.length];
+        if (locators?.form !== "flat" || locators.data.layout !== "f64")
+          throw new TypeError("Scan locator layout");
+        const count = batch.selection?.count ?? batch.length;
+        for (let k = 0; k < count; k++)
+          passing.add(locators.data.values[batch.selection?.rows[k] ?? k] ?? -1);
+      });
+      return passing;
+    }
+    const { host, predicate } = this.#compileJsonFilter(filter);
+    await this.#read(rows, this.page.columns, null, async (batch) => {
       const locators = batch.columns[this.page.columns.length];
       if (locators?.form !== "flat" || locators.data.layout !== "f64")
         throw new TypeError("Scan locator layout");
-      const count = batch.selection?.count ?? batch.length;
-      for (let k = 0; k < count; k++)
-        passing.add(locators.data.values[batch.selection?.rows[k] ?? k] ?? -1);
+      let kept: Selection;
+      try {
+        for (;;) {
+          try {
+            kept = await host.evalAsync(() => predicate.select(batch));
+            break;
+          } catch (error) {
+            if (!(error instanceof DeferredInitPlanError)) throw error;
+            host.retire();
+            await this.runtime.resolveInitPlan(error.slot);
+            this.runtime.signal.throwIfAborted();
+          }
+        }
+        for (let k = 0; k < kept.count; k++)
+          passing.add(locators.data.values[kept.rows[k] ?? 0] ?? -1);
+      } finally {
+        host.retire();
+      }
     });
     return passing;
+  }
+
+  #compileJsonFilter(filter: ScalarExpr): {
+    readonly arena: OutputArena;
+    readonly host: RowExpressionHost;
+    readonly predicate: Predicate;
+  } {
+    if (this.#jsonFilter !== null) return this.#jsonFilter;
+    const grant = this.#room();
+    const grow = grantGrow(grant);
+    const charge: ByteCharge = {
+      allocate(bytes: number): boolean {
+        if (grant.allocate(bytes)) return true;
+        return grow(bytes) && grant.allocate(bytes);
+      },
+      free(bytes: number): void {
+        grant.free(bytes);
+      },
+    };
+    const arena = new OutputArena(charge, BATCH_ROWS);
+    const host = ensureRowExpressionHost(arena, {
+      signal: this.runtime.signal,
+      grow,
+    });
+    try {
+      const input = this.page.columns.map((id) => {
+        const def = this.table.columns.find((column) => column.id === id);
+        if (def === undefined) throw new RangeError(`Column ${String(id)} is not in the table`);
+        return def.type;
+      });
+      const predicate = new Predicate(filter, {
+        arena,
+        input,
+        params: this.runtime.params,
+        resolveInitPlan: (slot) => this.runtime.resolveInitPlan(slot),
+      });
+      this.#jsonFilter = { arena, host, predicate };
+      return this.#jsonFilter;
+    } catch (error) {
+      host.retire();
+      arena.close();
+      throw error;
+    }
   }
 
   /** Gives `take` each batch of the rows at `locators`, their locators last. */
@@ -392,7 +549,7 @@ class PageWalk {
     locators: Float64Array,
     columns: readonly number[],
     filter: ScalarExpr | null,
-    take: (batch: Batch) => void,
+    take: (batch: Batch) => MaybePromise<void>,
   ): Promise<void> {
     const { runtime, table } = this;
     const grant = this.#room();
@@ -419,8 +576,11 @@ class PageWalk {
     try {
       for (let item = await scan.next(); item !== null; item = await scan.next()) {
         runtime.signal.throwIfAborted();
-        take(item.batch);
-        item.transfer?.release();
+        try {
+          await take(item.batch);
+        } finally {
+          item.transfer?.release();
+        }
       }
     } finally {
       scan.close();

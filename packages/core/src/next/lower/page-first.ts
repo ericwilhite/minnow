@@ -71,6 +71,7 @@ import { atMostOneMatch, isNonThrowingPureExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
 import { rowsOf, swapped } from "./nearest-rows.js";
 import { at, column, columnsIn, EQUALS, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
+import { identity } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type FilterRel = Extract<Rel, { op: "filter" }>;
@@ -736,6 +737,9 @@ class PageFirst {
     switch (rel.op) {
       case "scan":
         return this.#restrictScan(rel, filter);
+      case "indexRange":
+      case "keyLookup":
+        return this.#restrictIndex(rel, filter);
       case "project": {
         const key = this.#substitute(filter.key, rel.exprs);
         if (key === null || !keyExpr(key)) return null;
@@ -827,6 +831,131 @@ class PageFirst {
           ? at(conjuncts, 0).expr
           : { op: "and", args: conjuncts.map((typed) => typed.expr), type: BOOL },
     };
+  }
+
+  /**
+   * Reconsiders an existing index access once the page's keys arrive: a low-cardinality range
+   * (such as `status = 'paid'`) often loses to a key lookup by the page's distinct keys, or
+   * combines with them on a composite index.
+   */
+  #restrictIndex(
+    rel: Extract<Rel, { op: "indexRange" | "keyLookup" }>,
+    filter: KeyFilter,
+  ): Rel | null {
+    if (rel.emitLocator === true || filter.keepNull) return null;
+    if (rel.op === "keyLookup") {
+      if (rel.nullArrayReadsAll === true) return null;
+      if (rel.keys.length === 0 && rel.arrayKeys === undefined) return null;
+    }
+    const table: TableDef | undefined = this.#builder.catalog.table(rel.tableId);
+    const index = table?.indexes.find(({ id }) => id === rel.indexId);
+    if (table === undefined || index === undefined) return null;
+    if (
+      rel.op === "keyLookup" &&
+      rel.arrayKeys === undefined &&
+      rel.keys.length === 1 &&
+      index.unique &&
+      (rel.keys[0]?.length ?? 0) === index.columnIds.length
+    )
+      return null;
+    const read = new TableRead(table, "");
+    for (const id of rel.columns) {
+      const def = table.columns.find((candidate) => candidate.id === id);
+      if (def !== undefined) read.use(def);
+    }
+    if (read.columns.length !== rel.columns.length) return null;
+    const conditions = indexConditionsFor(rel, table, index.columnIds, read);
+    if (conditions === null) return null;
+    const typed: Typed[] = [anyKey(filter), ...conditions].map((expr) => ({
+      expr,
+      nullable: true,
+      big: false,
+    }));
+    let { rel: candidate } = accessPath(read, typed, this.#builder, false);
+    let source = candidate.op === "filter" ? candidate.input : candidate;
+    if (
+      source.op !== "keyLookup" ||
+      source.arrayKeys?.op !== "param" ||
+      source.arrayKeys.slot !== filter.slot
+    ) {
+      // When the existing non-unique index had no column statistics (so it won only on the
+      // default 0.005 equality guess, e.g. `status = 'paid'`), prefer a page-key lookup if one
+      // passes `accessPath`'s array-lookup cost check.
+      if (index.unique || this.#hasKnownIndexStats(rel, table, index.columnIds)) return null;
+      const byKeys = accessPath(
+        read,
+        [{ expr: anyKey(filter), nullable: true, big: false }],
+        this.#builder,
+        false,
+      ).rel;
+      const keySource = byKeys.op === "filter" ? byKeys.input : byKeys;
+      if (
+        keySource.op !== "keyLookup" ||
+        keySource.arrayKeys?.op !== "param" ||
+        keySource.arrayKeys.slot !== filter.slot
+      )
+        return null;
+      const extra: ScalarExpr[] = [
+        ...(byKeys.op === "filter" ? [byKeys.predicate] : []),
+        ...conditions,
+      ];
+      source = keySource;
+      candidate =
+        extra.length === 0
+          ? keySource
+          : {
+              op: "filter",
+              id: this.#builder.id(),
+              input: keySource,
+              predicate: extra.length === 1 ? at(extra, 0) : { op: "and", args: extra, type: BOOL },
+              output: keySource.output,
+            };
+    }
+    const fallbackRange =
+      rel.op === "indexRange" && rel.indexId !== source.indexId
+        ? {
+            indexId: rel.indexId,
+            lower: rel.lower,
+            upper: rel.upper,
+            ...(rel.equal === undefined ? {} : { equal: rel.equal }),
+          }
+        : undefined;
+    const open: Rel = {
+      ...source,
+      nullArrayReadsAll: true,
+      ...(fallbackRange === undefined ? {} : { fallbackRange }),
+    };
+    const rewritten: Rel = candidate.op === "filter" ? { ...candidate, input: open } : open;
+    if (read.columns.length === rel.columns.length) {
+      const alignedOpen: Rel = { ...open, output: rel.output };
+      return candidate.op === "filter"
+        ? { ...candidate, input: alignedOpen, output: rel.output }
+        : alignedOpen;
+    }
+    return {
+      op: "project",
+      id: this.#builder.id(),
+      input: rewritten,
+      exprs: rel.output.map(({ type }, index) => column(index, type)),
+      output: rel.output,
+    };
+  }
+
+  /** Whether any constrained column of `rel`'s index has real cardinality/range statistics. */
+  #hasKnownIndexStats(
+    rel: Extract<Rel, { op: "indexRange" | "keyLookup" }>,
+    table: TableDef,
+    columnIds: readonly number[],
+  ): boolean {
+    const usedCount =
+      rel.op === "keyLookup"
+        ? (rel.keys[0]?.length ?? 0) + (rel.arrayKeys !== undefined ? 1 : 0)
+        : Math.max(rel.lower?.keys.length ?? 0, rel.upper?.keys.length ?? 0);
+    for (let i = 0; i < usedCount; i++) {
+      const id = columnIds[i];
+      if (id !== undefined && estimatedDistinct(table, id, this.#builder) !== null) return true;
+    }
+    return false;
   }
 
   #restrictJoin(join: JoinRel, filter: KeyFilter, ordered: boolean): Rel | null {
@@ -1052,6 +1181,107 @@ function oneRowAtMost(rel: Rel): boolean {
   if (rel.op === "limit" || (rel.op === "sort" && !rel.withTies))
     return (rel.limit?.kind === "const" && rel.limit.value <= 1) || oneRowAtMost(rel.input);
   return false;
+}
+
+/**
+ * Reconstructs the conditions an `indexRange` or `keyLookup` enforces (including non-nullness of
+ * any nullable index columns omitted by the index), extending `read` with any indexed column that
+ * was pruned away when the original access path consumed its predicate.
+ */
+function indexConditionsFor(
+  source: Extract<Rel, { op: "indexRange" | "keyLookup" }>,
+  table: TableDef,
+  columnIds: readonly number[],
+  read: TableRead,
+): readonly ScalarExpr[] | null {
+  const conditions: ScalarExpr[] = [];
+  const constrained = new Set<number>();
+  const keyColumn = (indexAt: number): ScalarExpr | null => {
+    const id = columnIds[indexAt];
+    if (id === undefined) return null;
+    const def = table.columns.find((candidate) => candidate.id === id);
+    if (def === undefined) return null;
+    let position = read.columns.indexOf(id);
+    if (position === -1) position = read.use(def);
+    return column(position, def.type);
+  };
+  const compare = (
+    indexAt: number,
+    cmp: "=" | "<" | "<=" | ">" | ">=",
+    key: ScalarExpr,
+  ): boolean => {
+    const left = keyColumn(indexAt);
+    if (left === null) return false;
+    constrained.add(indexAt);
+    conditions.push({ op: "compare", cmp, left, right: key, collation: null, type: BOOL });
+    return true;
+  };
+  if (source.op === "keyLookup") {
+    const [first = []] = source.keys;
+    const several = source.arrayKeys === undefined && source.keys.length > 1;
+    const prefix = several ? first.slice(0, -1) : first;
+    if (!prefix.every((key, indexAt) => compare(indexAt, "=", key))) return null;
+    const last = keyColumn(prefix.length);
+    if (source.arrayKeys !== undefined) {
+      if (last === null) return null;
+      constrained.add(prefix.length);
+      conditions.push({
+        op: "call",
+        fn: "array_any",
+        args: [last, source.arrayKeys, EQUALS],
+        type: BOOL,
+      });
+    } else if (several) {
+      const list: ScalarExpr[] = [];
+      for (const tuple of source.keys) {
+        const key = tuple[prefix.length];
+        if (key === undefined || prefix.some((expr, indexAt) => expr !== tuple[indexAt]))
+          return null;
+        list.push(key);
+      }
+      if (last === null) return null;
+      constrained.add(prefix.length);
+      conditions.push({
+        op: "inList",
+        arg: last,
+        list,
+        negated: false,
+        collation: null,
+        type: BOOL,
+      });
+    }
+  } else {
+    const lower = source.lower?.keys ?? [];
+    const upper = source.upper?.keys ?? [];
+    let equal = 0;
+    for (; equal < Math.min(lower.length, upper.length); equal++) {
+      const [low, high] = [lower[equal], upper[equal]];
+      if (low === undefined || high === undefined || identity(low) !== identity(high)) break;
+      if (!compare(equal, "=", low)) return null;
+    }
+    if (equal === lower.length && source.lower?.inclusive === false) return null;
+    if (equal === upper.length && source.upper?.inclusive === false) return null;
+    for (const [keys, cmp, inclusive] of [
+      [lower, ">", source.lower?.inclusive],
+      [upper, "<", source.upper?.inclusive],
+    ] as const) {
+      if (keys.length > equal + 1) return null;
+      const key = keys[equal];
+      if (key !== undefined && !compare(equal, inclusive === true ? `${cmp}=` : cmp, key))
+        return null;
+    }
+  }
+  for (let indexAt = 0; indexAt < columnIds.length; indexAt++) {
+    if (constrained.has(indexAt)) continue;
+    const id = columnIds[indexAt];
+    const def = table.columns.find((candidate) => candidate.id === id);
+    if (def === undefined) return null;
+    if (!def.nullable) continue;
+    const col = keyColumn(indexAt);
+    if (col === null) return null;
+    conditions.push({ op: "isNull", arg: col, negated: true, type: BOOL });
+  }
+  return conditions;
 }
 
 /**

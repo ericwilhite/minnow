@@ -11,7 +11,7 @@ import {
   validateJsonSync,
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
-import { IS_NULL, jsonRowWriter, NO_ROOM, type JsonRowWriter } from "./json-parts.js";
+import { IS_NULL, jsonRowWriter, NO_ROOM, READ_BYTES, type JsonRowWriter } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
 import { fillVarlenOffsetGap } from "./text.js";
 import {
@@ -59,23 +59,41 @@ export type ByteBatchWriter = (
   rows: Uint16Array,
   count: number,
 ) => JsonRowWriter | null;
+export interface SlicedEvalNode {
+  run(batch: Batch, rows: Selection | null): SlicedJob<Vector>;
+  reset(): void;
+  discard(job: SlicedJob<Vector>): void;
+}
 export interface JsonHost {
   readonly slice: Slice;
-  memory(node: JsonNode): JsonMemory;
-  inputsConsumed?(node: JsonNode): void;
-  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector;
+  /**
+   * Non-zero evaluation epoch while an expression may suspend and replay on the same batch.
+   * Volatile scalar kernels (`random`, `gen_random_uuid`) memoize per `(epoch, selection)` so
+   * replaying after a suspension never re-invokes them for the same rows.
+   */
+  readonly volatileEpoch?: number;
+  memory(node: SlicedEvalNode): JsonMemory;
+  inputsConsumed?(node: SlicedEvalNode): void;
+  /** True while `RowExpressionHost` is replaying a suspended expression in the same epoch. */
+  readonly replaying?: boolean;
+  evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
 }
 const hosts = new WeakMap<OutputArena, JsonHost>();
 export function installJsonHost(arena: OutputArena, host: JsonHost): void {
   hosts.set(arena, host);
 }
+export function jsonHostOf(arena: OutputArena): JsonHost | undefined {
+  return hosts.get(arena);
+}
 
 const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
 const EVERY_WORD = -2;
-/** Rows, and output bytes, a batch writer runs between deadline checks. */
-const CHECK_ROWS = 64;
+/** Rows, and output/input bytes, a batch writer runs between deadline checks. */
+const CHECK_ROWS = 256;
+const WIDE_CHECK_ROWS = 64;
 const CHECK_BYTES = 32768;
+const WIDE_READ_CHECK_BYTES = 32768;
 /** Offsets are int32. */
 const MAX_OUTPUT = 0x7fff_ffff;
 /** A kept constant beside its bytes: two objects and its offsets. */
@@ -95,6 +113,7 @@ export class JsonNode implements Compiled {
   /** The word of `#validity` that may hold a bit: none (-1), one, or any (`EVERY_WORD`). */
   #dirtyWord = -1;
   #fastChecks = 0;
+  #fastReadBytes = 0;
   #rawBytes = 0;
   /** Whether any `#raw` slot may be set since the last reset. */
   #rawUsed = false;
@@ -103,6 +122,9 @@ export class JsonNode implements Compiled {
   /** A cast of a constant, `'{"a": 1}'::jsonb`, is parsed once: its input, and its result. */
   #constantInput: FlatVector | null = null;
   #constantResult: FlatVector | null = null;
+  /** Pre-evaluated `args[0]` passed from `evaluate()` into `run()` so non-constant casts avoid evaluating `args[0]` twice. */
+  #preEvalFirst: Vector | null = null;
+  #preEvalBatch: Batch | null = null;
   readonly #arena: OutputArena | null;
   constructor(
     readonly type: PhysicalType,
@@ -164,7 +186,9 @@ export class JsonNode implements Compiled {
     const docStart = firstFlat.data.offsets[firstSlot] ?? 0;
     const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
     const docLen = docEnd - docStart;
-    if (docLen > FAST_JSON_BYTES) return null;
+    if (docLen > READ_BYTES) return null;
+    if (docLen >= CHECK_BYTES && this.host.slice.due()) return null;
+    this.#fastReadBytes += docLen;
     const isBinary = first.type.kind === "json" && first.type.binary;
     // Never skip validation on raw json/text inputs; stored/cast jsonb values are already canonical.
     if (!isBinary) {
@@ -197,8 +221,8 @@ export class JsonNode implements Compiled {
       span,
     );
     if (status < 0) return null;
-    this.#clearRow();
     if (status === 0) {
+      this.#clearRow();
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
       this.#data.offsets[row] = 0;
@@ -214,6 +238,7 @@ export class JsonNode implements Compiled {
     let writtenLen: number;
     if (this.fn === "json_get_text") {
       if (firstByte === 110 && sEnd - sStart === 4) {
+        this.#clearRow();
         this.#data.bytes = EMPTY_BYTES;
         this.#data.offsets[0] = 0;
         this.#data.offsets[row] = 0;
@@ -229,6 +254,7 @@ export class JsonNode implements Compiled {
         writtenLen = decoded;
       } else {
         writtenLen = sEnd - sStart;
+        if (writtenLen > scratch.length) return null;
         if (writtenLen <= 32) {
           for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
         } else {
@@ -237,12 +263,14 @@ export class JsonNode implements Compiled {
       }
     } else {
       writtenLen = sEnd - sStart;
+      if (writtenLen > scratch.length) return null;
       if (writtenLen <= 32) {
         for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
       } else {
         scratch.set(docBytes.subarray(sStart, sEnd), 0);
       }
     }
+    this.#clearRow();
     const word = row >>> 5;
     this.#validity[word] = 1 << (row & 31);
     this.#dirtyWord = word;
@@ -256,13 +284,27 @@ export class JsonNode implements Compiled {
     return this.#output;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    if (this.#scratch !== null && ((this.#fastChecks++ & 63) !== 0 || !this.host.slice.due())) {
-      const fast = this.#evaluateGetSync(batch, rows);
-      if (fast !== null) return fast;
+    if (!this.host.replaying && this.#scratch !== null) {
+      const checkDue = (this.#fastChecks++ & 63) === 0 || this.#fastReadBytes >= CHECK_BYTES;
+      if (checkDue) this.#fastReadBytes = 0;
+      if (!checkDue || !this.host.slice.due()) {
+        const fast = this.#evaluateGetSync(batch, rows);
+        if (fast !== null) return fast;
+      }
     }
     if (this.#arena !== null) {
       const input = this.args[0]?.evaluate(batch, rows);
       if (input?.form === "constant") return this.#castConstant(input.value, batch, rows);
+      if (input !== undefined && !this.host.replaying) {
+        this.#preEvalFirst = input;
+        this.#preEvalBatch = batch;
+        try {
+          return this.host.evaluate(this, batch, rows);
+        } finally {
+          this.#preEvalFirst = null;
+          this.#preEvalBatch = null;
+        }
+      }
     }
     return this.host.evaluate(this, batch, rows);
   }
@@ -498,11 +540,16 @@ export class JsonNode implements Compiled {
       const isBinary = first.type.kind === "json" && first.type.binary;
       // Fast synchronous extraction inside multi-row/resumed run() for small/medium values.
       if (
-        docLen <= FAST_JSON_BYTES &&
+        docLen <= READ_BYTES &&
         this.#scratch !== null &&
         this.#span !== null &&
         this.#valStack !== null
       ) {
+        this.#fastReadBytes += docLen;
+        if (this.#fastReadBytes >= CHECK_BYTES) {
+          this.#fastReadBytes = 0;
+          if (this.host.slice.due()) yield;
+        }
         let canFast = true;
         if (!isBinary && !this.#writing) {
           canFast = validateJsonSync(docBytes, docStart, docEnd, true, this.#valStack);
@@ -652,13 +699,41 @@ export class JsonNode implements Compiled {
       return false;
     };
     const { offsets } = this.#data;
+    // Small documents (<= 256 B average) read <= 16 KiB per CHECK_ROWS (64-row) check, so skip
+    // per-row input-byte accounting unless an input carries wide values.
+    let wideInputs: Array<{
+      readonly vec: Vector;
+      readonly offsets: Int32Array;
+      readonly isFlat: boolean;
+    }> | null = null;
+    for (const vec of vectors) {
+      const flat = flatOf(vec);
+      if (flat.data.layout !== "varlen") continue;
+      const total = flat.data.offsets[flat.length] ?? 0;
+      if (vec.form === "flat" ? total > count * 256 : total > WIDE_READ_CHECK_BYTES) {
+        wideInputs ??= [];
+        wideInputs.push({ vec, offsets: flat.data.offsets, isFlat: vec.form === "flat" });
+      }
+    }
     let at = 0,
       filled = 0,
-      checked = 0;
+      checked = 0,
+      readBytes = 0,
+      checkedRead = 0;
     offsets[0] = 0;
     for (let k = 0; k < count; k++) {
       const row = indexes[k] ?? 0;
       fillVarlenOffsetGap(offsets, filled, row, at);
+      if (wideInputs !== null) {
+        for (const entry of wideInputs) {
+          if (entry.isFlat) {
+            readBytes += (entry.offsets[row + 1] ?? 0) - (entry.offsets[row] ?? 0);
+          } else if (isValidSlot(entry.vec, row)) {
+            const slot = slotIndex(entry.vec, row);
+            readBytes += (entry.offsets[slot + 1] ?? 0) - (entry.offsets[slot] ?? 0);
+          }
+        }
+      }
       let next = writer.write(row, bytes, at);
       while (next === NO_ROOM) {
         if (!grow(at, 1024)) return refused();
@@ -683,8 +758,14 @@ export class JsonNode implements Compiled {
           this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
         else next = at;
       }
-      if ((k & (CHECK_ROWS - 1)) === CHECK_ROWS - 1 || next - checked > CHECK_BYTES) {
+      const checkMask = wideInputs !== null ? WIDE_CHECK_ROWS - 1 : CHECK_ROWS - 1;
+      if (
+        (k & checkMask) === checkMask ||
+        next - checked > CHECK_BYTES ||
+        (wideInputs !== null && readBytes - checkedRead >= WIDE_READ_CHECK_BYTES)
+      ) {
         checked = next;
+        checkedRead = readBytes;
         if (this.host.slice.due()) yield;
       }
       at = next;
@@ -698,10 +779,15 @@ export class JsonNode implements Compiled {
     return true;
   }
   *run(batch: Batch, rows: Selection | null): SlicedJob<Vector> {
+    const preFirst = this.#preEvalBatch === batch ? this.#preEvalFirst : null;
+    this.#preEvalFirst = null;
+    this.#preEvalBatch = null;
     this.reset();
     this.#writing = false;
     // Child JSON kernels suspend before this node owns any variable bytes.
-    const vectors = this.args.map((arg) => arg.evaluate(batch, rows));
+    const vectors = this.args.map((arg, idx) =>
+      idx === 0 && preFirst !== null ? preFirst : arg.evaluate(batch, rows),
+    );
     // Only the selected rows (ascending, unique) cost work: the owner evaluates one row of a
     // batch at a time, so a pass over the whole batch per call would be quadratic in its length.
     const ascending = ascendingSelection(rows);
