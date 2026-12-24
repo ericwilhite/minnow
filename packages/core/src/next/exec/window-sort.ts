@@ -481,6 +481,14 @@ export class GroupedRows {
     return this.#parts.groups;
   }
 
+  get skippedPartition(): boolean {
+    return this.#parts.skipped;
+  }
+
+  partitionColumnFor(gids: Int32Array, from: number, count: number): Vector | null {
+    return this.#parts.reconstructColumn(gids, from, count);
+  }
+
   /** Bytes per row of the per-row arrays. */
   #rowBytes(): number {
     let bytes = 4;
@@ -781,13 +789,27 @@ export class GroupedRows {
     const store = this.store;
     const columns: Vector[] = this.types.map((_, c) => store.chunk(c, k));
     const part = this.#parts.part;
-    const reconstructed = this.#parts.reconstructColumn(
-      this.#heldArrays.gids,
-      k * store.chunkRows,
-      columns[0]?.length ?? 0,
-    );
-    if (reconstructed !== null && part !== null) columns[part] = reconstructed;
+    if (this.#parts.skipped && part !== null) {
+      const reconstructed = this.#parts.reconstructColumn(
+        this.#heldArrays.gids,
+        k * store.chunkRows,
+        columns[0]?.length ?? 0,
+      );
+      if (reconstructed !== null) columns[part] = reconstructed;
+    }
     return columns;
+  }
+
+  /**
+   * Releases sort/grouping metadata that `#fallback` does not read before chunks move into the
+   * general sort operator, returning their bytes to the shared grant immediately.
+   */
+  prepareFallback(): void {
+    this.releaseSort();
+    if (!this.#parts.skipped) {
+      this.#parts.close();
+      this.#arrays.release();
+    }
   }
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */
