@@ -329,6 +329,11 @@ for the semver and stored-format compatibility policy.
 
 ### Fixed
 
+- **Wrong groups for large numbers and timestamps (`@minnowdb/core`).** When a `GROUP BY`, `DISTINCT`,
+  `UNION`, `INTERSECT`, or `EXCEPT` over a `BIGINT`, `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` column did
+  not fit in memory, one group could come back as two or more, each with a part of its rows. Values
+  below zero and values past 2,147,483,647 were affected, so times in milliseconds were too. Each
+  value now has one group.
 - **First query after a reopen (`@minnowdb/core`).** When a large insert was still in the log, the first
   sorted query after opening the database could take many seconds, because it measured each row on
   its own. It now measures each block of rows once. `ORDER BY ... LIMIT 20` over 200,000 such rows with

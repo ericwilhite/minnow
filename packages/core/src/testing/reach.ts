@@ -130,6 +130,24 @@ export const SPILL_POOL_REACH = [
   "granted room in use past its step",
 ] as const;
 
+/** next/exec/agg/frozen-groups.test.ts: keys looked up in a frozen pass's groups. */
+export const FROZEN_GROUPS_REACH = [
+  "growth funded",
+  "resident",
+  "new group",
+  "selection",
+  "dictionary",
+  "all key families",
+  "64-bit keys small",
+  "64-bit keys negative",
+  "64-bit keys low word past 2^31",
+  "64-bit keys epoch milliseconds",
+  "64-bit keys past 2^53",
+  "64-bit keys below -2^53",
+  "64-bit keys found in the other representation",
+  "released",
+] as const;
+
 /** next/exec/sort-run-steps.test.ts: how a sort with little room wrote its runs. */
 export const SORT_RUN_STEP_REACH = [
   "page written inside a step",
