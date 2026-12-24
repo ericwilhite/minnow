@@ -595,7 +595,7 @@ async function readLookup(
       : null;
   const scratchBytes =
     pointMin !== null
-      ? Math.max(16 * 1024, pointMin + 16 * 1024) + locatorBytes
+      ? Math.min(2 * keyMinimum, Math.max(16 * 1024, pointMin + 16 * 1024)) + locatorBytes
       : 2 * keyMinimum + locatorBytes;
   if (scratchBytes + segmentBytes > governor.capBytes - governor.reserveBytes) return null;
   // An optional window: refused typed beside what the statement keeps (its wait carries the

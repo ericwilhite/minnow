@@ -442,8 +442,8 @@ export class ColumnStore {
     return Math.ceil(rows / this.chunkRows) * perChunk;
   }
 
-  /** Bytes of one chunk of a column at its current tier. */
-  #chunkBytes(column: Column): number {
+  /** Bytes of one chunk of a column at `tier`. */
+  #chunkBytesAtTier(column: Column, tier: number): number {
     const rows = this.chunkRows;
     const bitmap = ((rows + 31) >>> 5) * 4;
     switch (column.layout) {
@@ -463,10 +463,91 @@ export class ColumnStore {
         return bitmap + (rows + 1) * 4 + this.#varlenInitial;
       case "decimal": {
         const scales = column.type.kind === "decimal" && column.type.scale === null ? rows * 2 : 0;
-        const width = column.tier === TIER_INT128 ? 16 : 8;
+        const width = tier === TIER_INT128 ? 16 : 8;
         return bitmap + rows * (width + 1) + scales;
       }
     }
+  }
+
+  /** Bytes of one chunk of a column at its current tier. */
+  #chunkBytes(column: Column): number {
+    return this.#chunkBytesAtTier(column, column.tier);
+  }
+
+  /** Exact storage tier of a flat vector (`0` safe/non-tiered, `1` int64, `2` int128, `3` wide). */
+  static vectorTier(vector: FlatVector): number {
+    const data = vector.data;
+    if (data.layout === "int64") return int64Tier(data.values);
+    if (data.layout === "interval") return int64Tier(data.micros);
+    if (data.layout === "decimal") return decimalTier(data);
+    return 0;
+  }
+
+  /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
+  stepBytesForTiers(tiers: Uint8Array | undefined, sourceCols: readonly number[]): number {
+    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
+    const totalChunks = Math.max(1, this.#chunkCount);
+    let net = 0;
+    let peak = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column === undefined || column.skipped) continue;
+      const src = sourceCols[c] ?? -1;
+      if (src < 0) continue;
+      const needTier = tiers?.[src] ?? 0;
+      if (needTier > column.tier) {
+        const before = this.#chunkBytes(column) * totalChunks;
+        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+        if (net + after > peak) peak = net + after;
+        net += after - before;
+      }
+    }
+    return bytes + peak;
+  }
+
+  /** Uncreated chunk bytes (0 once chunk 0 exists) plus exact sequential peak of tier upgrades. */
+  stepBytesFromStore(source: ColumnStore, sourceCols: readonly number[]): number {
+    const bytes = this.#chunkCount === 0 ? this.fixedBytes(1) : 0;
+    const totalChunks = Math.max(1, this.#chunkCount);
+    let net = 0;
+    let peak = 0;
+    for (let c = 0; c < this.#columns.length; c++) {
+      const column = this.#columns[c];
+      if (column === undefined || column.skipped) continue;
+      const src = sourceCols[c] ?? -1;
+      if (src < 0) continue;
+      const needTier = source.#col(src).tier;
+      if (needTier > column.tier) {
+        const before = this.#chunkBytes(column) * totalChunks;
+        const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+        if (net + after > peak) peak = net + after;
+        net += after - before;
+      }
+    }
+    return bytes + peak;
+  }
+
+  /** Peak temporary bytes of worst-case sequential tier upgrades across `chunks` chunks. */
+  upgradeBytes(chunks = Math.max(1, this.#chunkCount)): number {
+    let net = 0;
+    let peak = 0;
+    for (const column of this.#columns) {
+      if (column.skipped) continue;
+      let target = column.tier;
+      if (column.layout === "decimal" && column.tier < TIER_INT128) target = TIER_INT128;
+      else if (
+        (column.layout === "int64" || column.layout === "interval") &&
+        column.tier < TIER_INT64
+      )
+        target = TIER_INT64;
+      if (target > column.tier) {
+        const before = this.#chunkBytes(column) * chunks;
+        const after = this.#chunkBytesAtTier(column, target) * chunks;
+        if (net + after > peak) peak = net + after;
+        net += after - before;
+      }
+    }
+    return peak;
   }
 
   #newData(column: Column): VectorData {
@@ -1026,26 +1107,60 @@ export class ColumnStore {
     this.#wideBytes += bytes;
   }
 
+  #wideRowBytesVector(source: Source, row: number): number {
+    const slot = slotOf(source, row);
+    if (slot < 0 || source.flat.data.layout !== "decimal") return 0;
+    return bigintBytes(coefficientAt(source.flat.data, slot));
+  }
+
+  #wideRowBytesStore(source: ColumnStore, col: number, id: number): number {
+    const srcCol = source.#col(col);
+    const chunk = srcCol.chunks[id >>> source.chunkShift];
+    if (chunk?.data.layout !== "decimal") return 0;
+    const at = id & source.chunkMask;
+    if (chunk.validity !== null && ((chunk.validity[at >>> 5] ?? 0) & (1 << (at & 31))) === 0)
+      return 0;
+    return bigintBytes(coefficientAt(chunk.data, at));
+  }
+
   /**
-   * An upper bound of the bytes appending row `row` of `vectors` would allocate (a new chunk, and
-   * varlen arenas growing by doubling): the size of a progress loan for one row.
+   * An upper bound of the bytes appending row `row` of `vectors` would allocate (a new chunk,
+   * varlen arenas growing by doubling, tier upgrades, and wide decimal BigInt charges): the size
+   * of a progress loan for one row.
    */
   appendNeed(vectors: readonly Vector[], row: number): number {
     const sources = vectors.map(resolve);
     if (this.#unfitted) this.#fit(1, (c) => this.#varlenNeedVector(sources[c], [row], 0, 1));
     let bytes = 0;
+    let upgradeNet = 0;
+    let upgradePeak = 0;
+    let wide = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
+    const totalChunks = this.chunkCount + (newChunk ? 1 : 0);
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
       const source = sources[c];
-      if (column.layout !== "varlen" || source === undefined) continue;
-      const length = this.#varlenNeedVector(source, [row], 0, 1);
-      bytes += this.#arenaGrowth(column, k, newChunk, length);
+      if (source === undefined) continue;
+      if (column.layout === "varlen") {
+        const length = this.#varlenNeedVector(source, [row], 0, 1);
+        bytes += this.#arenaGrowth(column, k, newChunk, length);
+      } else {
+        const needTier = this.#tierNeedVector(column, source, [row], 0, 1);
+        if (needTier > column.tier) {
+          const before = this.#chunkBytes(column) * totalChunks;
+          const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+          if (upgradeNet + after > upgradePeak) upgradePeak = upgradeNet + after;
+          upgradeNet += after - before;
+        }
+        if (column.layout === "decimal" && Math.max(column.tier, needTier) === TIER_WIDE) {
+          wide += this.#wideRowBytesVector(source, row);
+        }
+      }
     }
-    return bytes;
+    return bytes + Math.max(upgradePeak, upgradeNet + wide);
   }
 
   /** `appendNeed` for one row `id` of another store. */
@@ -1057,21 +1172,35 @@ export class ColumnStore {
           : this.#varlenNeedStore(source, columns[c] ?? 0, { ids: [id], from: 0, count: 1 }),
       );
     let bytes = 0;
+    let upgradeNet = 0;
+    let upgradePeak = 0;
+    let wide = 0;
     const newChunk = this.rows === this.chunkCount * this.chunkRows;
+    const totalChunks = this.chunkCount + (newChunk ? 1 : 0);
     const k = this.chunkCount - 1;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped) continue;
       if (newChunk) bytes += this.#chunkBytes(column);
-      if (column.layout !== "varlen") continue;
-      const length = this.#varlenNeedStore(source, columns[c] ?? 0, {
-        ids: [id],
-        from: 0,
-        count: 1,
-      });
-      bytes += this.#arenaGrowth(column, k, newChunk, length);
+      const src = columns[c] ?? 0;
+      if (src < 0) continue;
+      if (column.layout === "varlen") {
+        const length = this.#varlenNeedStore(source, src, { ids: [id], from: 0, count: 1 });
+        bytes += this.#arenaGrowth(column, k, newChunk, length);
+      } else {
+        const needTier = source.#col(src).tier;
+        if (needTier > column.tier) {
+          const before = this.#chunkBytes(column) * totalChunks;
+          const after = this.#chunkBytesAtTier(column, needTier) * totalChunks;
+          if (upgradeNet + after > upgradePeak) upgradePeak = upgradeNet + after;
+          upgradeNet += after - before;
+        }
+        if (column.layout === "decimal" && Math.max(column.tier, needTier) === TIER_WIDE) {
+          wide += this.#wideRowBytesStore(source, src, id);
+        }
+      }
     }
-    return bytes;
+    return bytes + Math.max(upgradePeak, upgradeNet + wide);
   }
 
   /**

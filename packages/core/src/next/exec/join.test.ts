@@ -4,10 +4,12 @@
  * spilled (tight grants force grace partitioning, recursion and chunked heavy hitters), with and
  * without downstream backpressure. join.pglite.test.ts holds the same oracle to PostgreSQL.
  */
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { JOIN_WIDE_PRESSURE_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
 import {
+  ANYNUM,
   ArraySource,
   BIG,
   CollectSink,
@@ -1021,6 +1023,13 @@ describe("hash join: the spill pool's progress loans", () => {
     });
     const origGrow = (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow;
     (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () => false;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+    const origPoolClose = Pool.prototype.close;
+    let poolUsedBeforeClose = -1;
+    Pool.prototype.close = function (this: Pool) {
+      poolUsedBeforeClose = this.used;
+      return origPoolClose.call(this);
+    };
     const pad = "x".repeat(220);
     const rows: Row[] = Array.from({ length: 4_000 }, (_, i) => [`k-${String(i)}-${pad}`, i]);
     const sink = new CollectSink();
@@ -1036,9 +1045,326 @@ describe("hash join: the spill pool's progress loans", () => {
     } finally {
       (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = origGrow;
       await join.closed;
+      Pool.prototype.close = origPoolClose;
+      grant.close();
+      expect(poolUsedBeforeClose).toBe(0);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+    }
+  });
+
+  it("keeps SubCharge replay headroom so spilled sub-joins replay with zero loans", async () => {
+    // Partition 0 holds ~650 KiB of build rows (fits pool lastingRoom if keep were ignored,
+    // leaving no replay headroom; with keep enforced it partitions/chunks cleanly with 0 loans).
+    const types = [INT, TEXT];
+    const joinSpec = spec("inner", types, types, 1);
+    const minBytes = hashJoinMinimumBytes(joinSpec);
+    const governor = new Governor(64 << 20);
+    const spill = new MemorySpillService();
+    const grant = await governor.admit({
+      label: "subcharge-keep-join",
+      minimumBytes: minBytes,
+      spillable: true,
+    });
+    const origGrow = (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow;
+    (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () => false;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+    const origPoolClose = Pool.prototype.close;
+    let poolUsedBeforeClose = -1;
+    Pool.prototype.close = function (this: Pool) {
+      poolUsedBeforeClose = this.used;
+      return origPoolClose.call(this);
+    };
+    // Partition 0 holds 1500 rows (~600 KiB of text across two chunks + table): exceeds
+    // `poolSize - keep` (~966 KiB during chunk growth) so with `keep` enforced it spills cleanly
+    // with 0 loans, whereas with `keep = 0` it stays at level 1 and forces `#replay` to borrow
+    // progress loans (`loans > 0`).
+    const part0Keys: number[] = [];
+    const otherKeys: number[] = [];
+    for (let k = 1; part0Keys.length < 1500 || otherKeys.length < 300; k++) {
+      const p = levelHash(fmix32((k ^ HASH_SEED) >>> 0), 0) >>> 28;
+      if (p === 0 && part0Keys.length < 1500) part0Keys.push(k);
+      else if (p !== 0 && otherKeys.length < 300) otherKeys.push(k);
+    }
+    const build: Row[] = [
+      ...part0Keys.map((k, i): Row => [k, `b${String(i)}-${"a".repeat(380)}`]),
+      ...otherKeys.map((k, i): Row => [k, `o${String(i)}-${"c".repeat(380)}`]),
+    ];
+    const probe: Row[] = part0Keys.map((k, i): Row => [k, `p${String(i)}-${"b".repeat(420)}`]);
+    const sink = new CollectSink();
+    const join = new HashJoin(joinSpec, { grant, spill, queryId: 2, direct: false });
+    try {
+      await drive(new ArraySource(batchesOf(types, build, { batchRows: 256 })), join.build);
+      await drive(new ArraySource(batchesOf(types, probe, { batchRows: 256 })), join.probe(sink));
+      expect(sink.rows).toHaveLength(part0Keys.length);
+      expect(join.profile.spilledBytes).toBeGreaterThan(0);
+      expect(join.profile.loans).toBe(0);
+    } finally {
+      (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = origGrow;
+      await join.closed;
+      Pool.prototype.close = origPoolClose;
+      grant.close();
+      expect(poolUsedBeforeClose).toBe(0);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+    }
+  });
+
+  it("does not swap a spilled partition that has an oversized page", async () => {
+    const types = [INT, TEXT];
+    const joinSpec = spec("inner", types, types, 1);
+    const part0Keys: number[] = [];
+    const otherKeys: number[] = [];
+    for (let k = 1; part0Keys.length < 1800 || otherKeys.length < 300; k++) {
+      const p = levelHash(fmix32((k ^ HASH_SEED) >>> 0), 0) >>> 28;
+      if (p === 0 && part0Keys.length < 1800) part0Keys.push(k);
+      else if (p !== 0 && otherKeys.length < 300) otherKeys.push(k);
+    }
+    // One 120 KiB build row forces an oversized spill page (> maxNormalPage) in partition 0
+    // even though probe.bytes << build.bytes * 0.75.
+    const build: Row[] = [
+      [part0Keys[0] ?? 1, "w".repeat(120 * 1024)],
+      ...part0Keys.slice(1).map((k, i): Row => [k, `b${String(i)}-${"x".repeat(320)}`]),
+      ...otherKeys.map((k, i): Row => [k, `o${String(i)}-${"y".repeat(320)}`]),
+    ];
+    const probe: Row[] = part0Keys.slice(0, 20).map((k, i): Row => [k, `p${String(i)}`]);
+    const res = await runJoin(joinSpec, build, probe, { cap: "tight", slack: 0, direct: false });
+    expect(canonical(res.rows)).toEqual(
+      canonical(
+        oracleJoin(
+          {
+            kind: joinSpec.kind,
+            probeKeys: joinSpec.probeKeys,
+            buildKeys: joinSpec.buildKeys,
+            nullSafe: joinSpec.nullSafe,
+            probeWidth: 2,
+            buildWidth: 2,
+          },
+          build,
+          probe,
+        ),
+      ),
+    );
+    expect(res.join.profile.spilledBytes).toBeGreaterThan(0);
+    expect(res.join.profile.swappedPartitions ?? 0).toBe(0);
+    expect(res.governor.usedBytes).toBe(0);
+    expect(res.spill.bytesInUse).toBe(0);
+  });
+
+  it("releases spilled nullBuild before joining remaining partitions", async () => {
+    const types = [INT, TEXT];
+    const joinSpec = spec("right", types, types, 1);
+    const minBytes = hashJoinMinimumBytes(joinSpec);
+    const cap = Math.max(minBytes + (1 << 20), Math.ceil((minBytes * 8) / 7) + 1);
+    const governor = new Governor(cap);
+    const spill = new MemorySpillService();
+    const grant = await governor.admit({
+      label: "nullbuild-release",
+      minimumBytes: minBytes,
+      spillable: true,
+    });
+    const part0Keys: number[] = [];
+    for (let k = 1; part0Keys.length < 2200; k++) {
+      if (levelHash(fmix32((k ^ HASH_SEED) >>> 0), 0) >>> 28 === 0) part0Keys.push(k);
+    }
+    const build: Row[] = [
+      ...Array.from({ length: 1200 }, (_, i): Row => [null, `nb${String(i)}-${"n".repeat(350)}`]),
+      ...part0Keys.map((k, i): Row => [k, `b${String(i)}-${"a".repeat(350)}`]),
+    ];
+    const probe: Row[] = part0Keys.slice(0, 100).map((k, i): Row => [k, `p${String(i)}`]);
+    const join = new HashJoin(joinSpec, { grant, spill, queryId: 3, direct: false });
+    await drive(new ArraySource(batchesOf(types, build, { batchRows: 256 })), join.build);
+    const spillAfterBuild = spill.bytesInUse;
+    expect(spillAfterBuild).toBeGreaterThan(300 * 1024);
+    const sink = new CollectSink();
+    const origPush = sink.push.bind(sink);
+    let sawNullEmit = false;
+    let spillWhenNonNullStarts = -1;
+    sink.push = (batch) => {
+      const keyCol = batch.columns[2];
+      const probeKeyCol = batch.columns[0];
+      const hasNullBuild =
+        keyCol?.form === "flat" &&
+        keyCol.validity !== null &&
+        ((keyCol.validity[0] ?? 0) & 1) === 0;
+      const hasMatchedProbe = probeKeyCol?.form === "flat" && batch.length > 0;
+      if (hasNullBuild) sawNullEmit = true;
+      if (sawNullEmit && hasMatchedProbe && spillWhenNonNullStarts < 0) {
+        spillWhenNonNullStarts = spill.bytesInUse;
+      }
+      return origPush(batch);
+    };
+    try {
+      await drive(new ArraySource(batchesOf(types, probe, { batchRows: 256 })), join.probe(sink));
+      expect(sawNullEmit).toBe(true);
+      expect(spillWhenNonNullStarts).toBeGreaterThanOrEqual(0);
+      // nullBuild (~420 KiB) must already be released before the non-null partition finishes emitting.
+      expect(spillWhenNonNullStarts).toBeLessThan(spillAfterBuild - 200 * 1024);
+      expect(sink.rows).toHaveLength(build.length);
+    } finally {
+      await join.closed;
       grant.close();
       expect(governor.usedBytes).toBe(0);
       expect(spill.bytesInUse).toBe(0);
     }
   });
+});
+
+describe("generated wide multi-column joins under refused growth (F3, C1, C2)", () => {
+  const wideReach = createReach("join wide pressure", JOIN_WIDE_PRESSURE_REACH);
+  const WIDE_SEEDS = seedsFor(
+    "next-join-wide-pressure",
+    [
+      0x1011, 0x2022, 0x3033, 0x4044, 0x5055, 0x6066, 0x7077, 0x8088, 0x9099, 0xa0aa, 0xb0bb,
+      0xc0cc,
+    ],
+  );
+  const OUTER_KINDS: readonly HashJoinKind[] = ["inner", "left", "right", "full"];
+
+  afterAll(() => {
+    wideReach.assertReached();
+  });
+
+  for (let idx = 0; idx < WIDE_SEEDS.length; idx++) {
+    const seed = WIDE_SEEDS[idx] ?? 1;
+    it(`matches oracle across 1-32 cols, 128-bit NUMERIC and refused growth with bounded steps (seed ${String(seed)})`, async () => {
+      wideReach.beginHistory();
+      const rng = mulberry32(seed);
+      const pick = <T>(items: readonly T[]): T => defined(items[Math.floor(rng() * items.length)]);
+      // Rotate join kinds across the campaign so every kind is exercised with wide schemas.
+      const kind = defined(OUTER_KINDS[idx % OUTER_KINDS.length]);
+      // Cycle shapes: swapped (small probe, large build), chunked fallback (hot key + wide),
+      // and standard pair-batch (1-32 cols with 128-bit NUMERIC).
+      const shape = idx % 3;
+      const useNum128 = shape !== 0 || idx % 2 === 1;
+      const payloadType: PhysicalType = useNum128 ? ANYNUM : pick([BIG, DBL, INT]);
+      const extraBuild =
+        shape === 0 ? pick([8, 14]) : shape === 1 ? pick([4, 12]) : pick([0, 2, 10, 14]);
+      const extraProbe =
+        shape === 0 ? pick([8, 14]) : shape === 1 ? pick([4, 12]) : pick([0, 2, 10, 14]);
+      const buildTypes: PhysicalType[] = [
+        INT,
+        TEXT,
+        ...Array.from({ length: extraBuild }, () => payloadType),
+      ];
+      const probeTypes: PhysicalType[] = [
+        INT,
+        TEXT,
+        ...Array.from({ length: extraProbe }, () => payloadType),
+      ];
+      const textWidth = shape === 1 ? 1800 : shape === 0 ? 1200 : 1400;
+      const buildCount = shape === 0 ? 1600 : shape === 1 ? 900 : 1200;
+      const probeCount = shape === 0 ? 90 : shape === 1 ? 40 : 400;
+      const keyDomain = shape === 1 ? 1 : Math.max(8, Math.min(80, Math.floor(probeCount * 0.8)));
+
+      const makeRow = (i: number, side: number, types: readonly PhysicalType[]): Row => {
+        const key =
+          shape === 1 ? 7 : i % 19 === 0 ? null : 1 + ((i * (side === 0 ? 17 : 31)) % keyDomain);
+        const pad = `${String(side)}-${String(i)}-${"x".repeat(Math.max(16, (i * 197 + 31) % textWidth))}`;
+        const extras: Value[] = [];
+        for (let c = 2; c < types.length; c++) {
+          const t = types[c];
+          if (t === ANYNUM) extras.push(10_000_000_000_000_000_000n + BigInt(i * 13 + c));
+          else if (t === BIG) extras.push(BigInt(i * 7 + c));
+          else if (t === DBL) extras.push((i + c) * 0.25);
+          else extras.push((i + c) % 1000);
+        }
+        return [key, pad, ...extras];
+      };
+      const build: Row[] = Array.from({ length: buildCount }, (_, i) => makeRow(i, 0, buildTypes));
+      const probe: Row[] = Array.from({ length: probeCount }, (_, i) => makeRow(i, 1, probeTypes));
+      const joinSpec = spec(kind, probeTypes, buildTypes, 1);
+      const minBytes = hashJoinMinimumBytes(joinSpec);
+      const governor = new Governor(64 << 20);
+      const spill = new MemorySpillService();
+      const grant = await governor.admit({
+        label: `wide-pressure-${String(seed)}`,
+        minimumBytes: minBytes,
+        spillable: true,
+      });
+
+      const origGrow = (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean })
+        .grow;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+      const origNeed = Pool.prototype.need;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+      const origPoolClose = Pool.prototype.close;
+      let poolUsedBeforeClose = -1;
+      let needCalls = 0;
+      let batchCalls = 0;
+      const expected = oracleJoin(
+        {
+          kind,
+          probeKeys: joinSpec.probeKeys,
+          buildKeys: joinSpec.buildKeys,
+          nullSafe: joinSpec.nullSafe,
+          probeWidth: probeTypes.length,
+          buildWidth: buildTypes.length,
+        },
+        build,
+        probe,
+      );
+      const maxNeedSteps = Math.max(4000, expected.length * 4 + 2000);
+      const maxBatches = Math.max(1000, expected.length + 500);
+
+      (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () => false;
+      Pool.prototype.need = function (this: Pool, ...args: Parameters<Pool["need"]>) {
+        needCalls++;
+        if (needCalls > maxNeedSteps) {
+          throw new Error(
+            `Join exceeded bounded pool.need step limit (${String(maxNeedSteps)}) on seed ${String(seed)}`,
+          );
+        }
+        return origNeed.apply(this, args);
+      };
+      Pool.prototype.close = function (this: Pool) {
+        poolUsedBeforeClose = this.used;
+        return origPoolClose.call(this);
+      };
+
+      const sink = new CollectSink();
+      const origPush = sink.push.bind(sink);
+      sink.push = (batch) => {
+        batchCalls++;
+        if (batchCalls > maxBatches) {
+          throw new Error(
+            `Join exceeded bounded batch limit (${String(maxBatches)}) on seed ${String(seed)}`,
+          );
+        }
+        return origPush(batch);
+      };
+
+      const join = new HashJoin(joinSpec, { grant, spill, queryId: 100 + idx, direct: false });
+      try {
+        await drive(new ArraySource(batchesOf(buildTypes, build, { batchRows: 128 })), join.build);
+        await drive(
+          new ArraySource(batchesOf(probeTypes, probe, { batchRows: 128 })),
+          join.probe(sink),
+        );
+        expect(canonical(sink.rows)).toEqual(canonical(expected));
+        expect(join.profile.spilledBytes).toBeGreaterThan(0);
+
+        if ((join.profile.swappedPartitions ?? 0) > 0) wideReach.reach("swapped partition");
+        if (join.profile.chunkPasses > 0) wideReach.reach("chunked fallback");
+        if (join.profile.spilledBytes > 0 && (join.profile.swappedPartitions ?? 0) === 0)
+          wideReach.reach("pair-batch path");
+        if (useNum128) wideReach.reach("decimal 128-bit upgraded");
+        if (buildTypes.length + probeTypes.length >= 16) wideReach.reach("16+ columns spilled");
+        if (kind === "inner") wideReach.reach("INNER JOIN");
+        if (kind === "left") wideReach.reach("LEFT JOIN");
+        if (kind === "right") wideReach.reach("RIGHT JOIN");
+        if (kind === "full") wideReach.reach("FULL JOIN");
+      } finally {
+        (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = origGrow;
+        Pool.prototype.need = origNeed;
+        await join.closed;
+        Pool.prototype.close = origPoolClose;
+        grant.close();
+        expect(poolUsedBeforeClose).toBe(0);
+        expect(governor.usedBytes).toBe(0);
+        expect(governor.loanedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      }
+    }, 60_000);
+  }
 });

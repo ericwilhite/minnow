@@ -12,7 +12,8 @@
  * other is written.
  */
 import type { MaybePromise } from "../access/key-index.js";
-import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import type { SpillService } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -185,6 +186,8 @@ export class WorkQueue {
       varlenBytes: VARLEN_BYTES,
     }));
     const ids = batch.selection?.rows ?? null;
+    const guard = retryGuard("work-queue spill");
+    let retryNeed = 0;
     let at = from;
     while (at < count) {
       context.check();
@@ -192,6 +195,7 @@ export class WorkQueue {
       if (paced !== null) await paced;
       const copied = staging.append(batch.columns, ids, at, count - at);
       at += copied;
+      if (copied > 0) retryNeed = 0;
       if (at === count) return;
       if (staging.rows > 0) await this.#flush(staging, tape);
       const row = ids === null ? at : (ids[at] ?? 0);
@@ -201,9 +205,22 @@ export class WorkQueue {
         await this.#io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
         await tape.append(views, 1);
         this.#pages.shrinkIf(true);
+        retryNeed = 0;
         at++;
       } else if (copied === 0) {
-        await this.#io.need(2 * staging.appendNeed(batch.columns, row) + 65536);
+        const need = 2 * staging.appendNeed(batch.columns, row) + 65536;
+        const totalNeed = this.#pool.used + need;
+        if (retryNeed > 0 && totalNeed <= retryNeed) {
+          throw new MemoryAdmissionError(
+            "WorkQueue",
+            need,
+            this.#pool.room,
+            "could not fund one queued row after retry",
+          );
+        }
+        guard.round(totalNeed);
+        retryNeed = totalNeed;
+        await this.#io.need(need);
       }
     }
   }

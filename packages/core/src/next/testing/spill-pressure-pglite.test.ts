@@ -197,4 +197,123 @@ describe("spilled SQL join/sort/group-by and lean point-read sizing vs PGlite", 
         MinnowDatabase.open({ backend, memoryLimitBytes: 10 << 20 }),
       ).rejects.toMatchObject({ sqlState: "53200" });
     });
+
+  it("runs wide 128-bit NUMERIC and multi-column joins beside four real concurrent queries at 24 MB (C1, C2)", async () => {
+    const backend = new MemoryBackend();
+    const extraCols = Array.from({ length: 10 }, (_, i) => `c${String(i)}`);
+    const aColDefs = extraCols.map((c) => `, ${c} BIGINT`).join("");
+    const bColDefs = extraCols.map((c) => `, b${c} BIGINT`).join("");
+    const aColVals = extraCols.map((_, i) => `, (g + ${String(i)}) % 11`).join("");
+    const bColVals = extraCols.map((_, i) => `, (g + ${String(i)}) % 13`).join("");
+    const ddlA = `CREATE TABLE wn_a (id INT PRIMARY KEY, k INT, x NUMERIC(20, 6), pad TEXT${aColDefs})`;
+    const ddlB = `CREATE TABLE wn_b (id INT PRIMARY KEY, k INT, x NUMERIC(20, 6), pad TEXT${bColDefs})`;
+    const insA = `INSERT INTO wn_a SELECT g, (g * 31) % 350, (g::numeric / 4)::numeric(20, 6), repeat(md5(g::text), 1 + (g * 31) % 8)${aColVals} FROM generate_series(1, 2500) s(g)`;
+    const insB = `INSERT INTO wn_b SELECT g, (g * 17) % 350, (g::numeric / 4)::numeric(20, 6), repeat(md5(g::text), 1 + (g * 17) % 8)${bColVals} FROM generate_series(1, 2500) s(g)`;
+
+    await pg.exec(
+      `DROP TABLE IF EXISTS wn_a; DROP TABLE IF EXISTS wn_b; ${ddlA}; ${ddlB}; ${insA}; ${insB};`,
+    );
+    {
+      const setup = await MinnowDatabase.open({ backend, memoryLimitBytes: 256 << 20 });
+      try {
+        await setup.execute(ddlA);
+        await setup.execute(ddlB);
+        await setup.execute(insA);
+        await setup.execute(insB);
+      } finally {
+        await setup.close();
+      }
+    }
+
+    const sumCols = [
+      ...extraCols.map((c) => `sum(${c})::int AS s_${c}`),
+      ...extraCols.map((c) => `sum(b${c})::int AS s_b${c}`),
+    ].join(", ");
+    const projCols = [...extraCols.map((c) => `a.${c}`), ...extraCols.map((c) => `b.b${c}`)].join(
+      ", ",
+    );
+    const joinKinds = ["RIGHT JOIN", "LEFT JOIN", "FULL JOIN"] as const;
+    const sqls = joinKinds.map(
+      (kind) =>
+        `SELECT count(*)::int AS c, sum(length(apad))::int AS ap, sum(length(bpad))::int AS bp, ${sumCols} FROM (SELECT a.id, a.pad AS apad, b.pad AS bpad, a.x AS ax, b.x AS bx, ${projCols} FROM wn_a a ${kind} wn_b b ON a.k = b.k) z`,
+    );
+
+    const expected = new Map<string, unknown[]>();
+    for (const sql of sqls) {
+      expected.set(sql, (await pg.query(sql)).rows);
+    }
+
+    const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 24 << 20 });
+    const control = { stop: false };
+    const competitors: Array<Promise<void>> = [];
+    for (let j = 0; j < 4; j++) {
+      competitors.push(
+        (async () => {
+          while (!control.stop) {
+            try {
+              await db.query(
+                j % 2 === 0
+                  ? "SELECT id, pad FROM wn_b ORDER BY pad, id LIMIT 1000"
+                  : "SELECT k, count(*) c, max(pad) m FROM wn_b GROUP BY k LIMIT 20",
+              );
+            } catch (err) {
+              // Concurrent competitors may legitimately be refused with 53200 under 24 MB pressure,
+              // never with a raw RangeError/Error.
+              expect((err as { sqlState?: string }).sqlState).toBe("53200");
+            }
+          }
+        })(),
+      );
+    }
+    try {
+      for (const sql of sqls) {
+        const got = (await db.query(sql)).rows();
+        expect(got).toEqual(expected.get(sql));
+      }
+    } finally {
+      control.stop = true;
+      await Promise.all(competitors);
+      const stats = await db.memoryStats();
+      expect(stats.waitingRequests).toBe(0);
+      expect(stats.loanedBytes).toBe(0);
+      await db.close();
+    }
+  });
+
+  it("matches PGlite on compacted dictionary and constant GROUP BY max(text) across 22-64 MB (F1, F2, F4)", async () => {
+    const backend = new MemoryBackend();
+    {
+      const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 256 << 20 });
+      try {
+        await pg.exec(
+          "DROP TABLE IF EXISTS dc_t; CREATE TABLE dc_t(id INT PRIMARY KEY, g INT, c TEXT)",
+        );
+        await db.execute("CREATE TABLE dc_t(id INT PRIMARY KEY, g INT, c TEXT)");
+        const ins = `INSERT INTO dc_t SELECT g, (g * 7919) % 10007, CASE WHEN g <= 4000 THEN md5(g::text) || repeat('u', 300) ELSE repeat('z', 150) || (g % 6) END FROM generate_series(1, 14000) s(g)`;
+        await db.execute(ins);
+        await pg.exec(ins);
+        await db.compact();
+      } finally {
+        await db.close();
+      }
+    }
+    const sqls = [
+      "SELECT count(*)::int n, sum(length(x))::int l FROM (SELECT g, max(c) x FROM dc_t GROUP BY g) q",
+      `SELECT count(*)::int n, sum(length(x))::int l FROM (SELECT g, max('${"q".repeat(300)}'::text) x FROM dc_t GROUP BY g) q`,
+    ];
+    for (const sql of sqls) {
+      const want = (await pg.query(sql)).rows;
+      for (const capMb of [22, 24, 64]) {
+        const db = await MinnowDatabase.open({ backend, memoryLimitBytes: capMb << 20 });
+        try {
+          const got = (await db.query(sql)).rows();
+          expect(got, `cap=${String(capMb)}MB ${sql}`).toEqual(want);
+          const stats = await db.memoryStats();
+          expect(stats.loanedBytes).toBe(0);
+        } finally {
+          await db.close();
+        }
+      }
+    }
+  });
 });

@@ -30,6 +30,7 @@ import {
 } from "./join-fixtures.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
+import { Pool } from "./spill-pool.js";
 import { drive } from "./pipeline.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinKind, type HashJoinSpec } from "./join.js";
 
@@ -817,5 +818,108 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
         expect(spill.bytesInUse).toBe(0);
         spillReach.reach("cancelled spill");
       }
-    }, 120_000);
+
+      // 5. Generated wide RIGHT / FULL / LEFT output under blocked governor growth:
+      //    exercises pair output, unmatched build, and swap retry loops with wide multi-column
+      //    rows, asserting exact PostgreSQL parity and zero pool.used before pool.close().
+      {
+        const wideTypes = [TEXT, INT, TEXT];
+        const origGrow = (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean })
+          .grow;
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally
+        const origPoolClose = Pool.prototype.close;
+        for (const kind of ["right", "full", "left"] as const) {
+          const kw = kind === "right" ? 36_000 : 28_000;
+          const bw = kind === "full" ? 36_000 : 32_000;
+          const pw = kind === "left" ? 32_000 : 24_000;
+          const bn = 26;
+          const pn = 16;
+          const nk = kind === "right" ? 24 : 8;
+          const keyOf = (idx: number) => `k${String(idx % nk)}-${"q".repeat(kw)}`;
+          const wideBuild: Row[] = Array.from({ length: bn }, (_, i) => [
+            keyOf(i),
+            i,
+            `b${String(i)}${"x".repeat(i % 5 === 0 ? bw * 2 : bw)}`,
+          ]);
+          const wideProbe: Row[] = Array.from({ length: pn }, (_, i) => [
+            keyOf(i + (kind === "right" ? 6 : 0)),
+            i,
+            `p${String(i)}${"y".repeat(pw)}`,
+          ]);
+          const wideSpec: HashJoinSpec = {
+            kind,
+            probeTypes: wideTypes,
+            buildTypes: wideTypes,
+            probeKeys: [0],
+            buildKeys: [0],
+            nullSafe: [false],
+            residual: null,
+            publishes: [],
+          };
+          await pg.exec(
+            "DROP TABLE IF EXISTS wp,wb; CREATE TABLE wp(k text,id int,v text); CREATE TABLE wb(k text,id int,v text)",
+          );
+          for (const r of wideProbe)
+            await pg.query("INSERT INTO wp VALUES ($1,$2,$3)", [r[0], r[1], r[2]]);
+          for (const r of wideBuild)
+            await pg.query("INSERT INTO wb VALUES ($1,$2,$3)", [r[0], r[1], r[2]]);
+          const pgSql =
+            kind === "right"
+              ? "SELECT wp.id, wb.id, length(wp.v), length(wb.v) FROM wp RIGHT JOIN wb ON wp.k = wb.k"
+              : kind === "full"
+                ? "SELECT wp.id, wb.id, length(wp.v), length(wb.v) FROM wp FULL JOIN wb ON wp.k = wb.k"
+                : "SELECT wp.id, wb.id, length(wp.v), length(wb.v) FROM wp LEFT JOIN wb ON wp.k = wb.k";
+          const expected = await postgres(pgSql);
+          const min = hashJoinMinimumBytes(wideSpec);
+          const cap = Math.max(min + (1 << 20), Math.ceil((min * 8) / 7) + 1);
+          const governor = new Governor(cap);
+          const spill = new MemorySpillService();
+          const grant = await governor.admit({
+            label: `wide-${kind}`,
+            minimumBytes: min,
+            spillable: true,
+          });
+          let poolUsedBeforeClose = -1;
+          Pool.prototype.close = function (this: Pool) {
+            poolUsedBeforeClose = this.used;
+            return origPoolClose.call(this);
+          };
+          (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () =>
+            false;
+          const sink = new CollectSink();
+          const join = new HashJoin(wideSpec, { grant, spill, queryId: 100, direct: false });
+          try {
+            await drive(
+              new ArraySource(batchesOf(wideTypes, wideBuild, { batchRows: 16 })),
+              join.build,
+            );
+            await drive(
+              new ArraySource(batchesOf(wideTypes, wideProbe, { batchRows: 16 })),
+              join.probe(sink),
+            );
+            const got = sink.rows.map((r) => [
+              r[1] ?? null,
+              r[4] ?? null,
+              typeof r[2] === "string" ? r[2].length : null,
+              typeof r[5] === "string" ? r[5].length : null,
+            ]);
+            expect(canonical(got), `wide blocked-growth ${kind}`).toEqual(canonical(expected));
+            expect(join.profile.spilledBytes).toBeGreaterThan(0);
+          } finally {
+            (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow =
+              origGrow;
+            await join.closed;
+            Pool.prototype.close = origPoolClose;
+            grant.close();
+          }
+          expect(poolUsedBeforeClose, `pool.used before close (${kind})`).toBe(0);
+          expect(governor.usedBytes).toBe(0);
+          expect(spill.bytesInUse).toBe(0);
+          spillReach.reach("pool empty before close");
+          if (kind === "right") spillReach.reach("wide right unmatched blocked growth");
+          if (kind === "full") spillReach.reach("wide full output blocked growth");
+          if (kind === "left") spillReach.reach("wide left output blocked growth");
+        }
+      }
+    }, 180_000);
 });

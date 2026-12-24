@@ -32,8 +32,8 @@ import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
 import { isFloat8Final, isVariance, WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
-import type { Grant, Loan } from "../memory/governor.js";
-import { bigintBytes } from "../memory/governor.js";
+import { bigintBytes, MemoryAdmissionError, type Grant, type Loan } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import { decimalAverages, integerAverages, type DecimalResult } from "./kernels/decimal-div.js";
 import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
@@ -602,15 +602,28 @@ export class WindowOperator implements Operator {
         tmp.reset(true);
         const take = Math.min(BATCH_ROWS, count - at);
         let done = 0;
+        const guard = retryGuard("window top-k gather");
+        let retryNeed = 0;
         while (done < take) {
           const added = tmp.appendFrom(topK.store, cols, ids, at + done, take - done);
           if (added === 0) {
-            await this.#evaluator.io.need(
-              tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0),
-            );
+            const need = tmp.appendFromNeed(topK.store, cols, ids[at + done] ?? 0);
+            const totalNeed = this.#evaluator.pool.used + need;
+            if (retryNeed > 0 && totalNeed <= retryNeed) {
+              throw new MemoryAdmissionError(
+                "Window",
+                need,
+                this.#evaluator.pool.room,
+                "could not fund one top-k row after retry",
+              );
+            }
+            guard.round(totalNeed);
+            retryNeed = totalNeed;
+            await this.#evaluator.io.need(need);
             this.#evaluator.checkAborted();
             continue;
           }
+          retryNeed = 0;
           done += added;
         }
         const columns: Vector[] = this.spec.types.map((_, c) => tmp.chunk(c, 0));
@@ -1490,6 +1503,8 @@ class Evaluator implements Operator {
       if (batchCount === 0) break;
       gatherStore.reset(true);
       let done = 0;
+      const guard = retryGuard("window rank gather");
+      let retryNeed = 0;
       while (done < batchCount) {
         const added = gatherStore.appendFrom(
           topK.store,
@@ -1499,11 +1514,26 @@ class Evaluator implements Operator {
           batchCount - done,
         );
         if (added === 0) {
-          yield this.io.need(
-            gatherStore.appendFromNeed(topK.store, gatherCols, ids[batchStart + done] ?? 0),
+          const need = gatherStore.appendFromNeed(
+            topK.store,
+            gatherCols,
+            ids[batchStart + done] ?? 0,
           );
+          const totalNeed = this.pool.used + need;
+          if (retryNeed > 0 && totalNeed <= retryNeed) {
+            throw new MemoryAdmissionError(
+              "Window",
+              need,
+              this.pool.room,
+              "could not fund one rank output row after retry",
+            );
+          }
+          guard.round(totalNeed);
+          retryNeed = totalNeed;
+          yield this.io.need(need);
           continue;
         }
+        retryNeed = 0;
         done += added;
       }
       const columns: Vector[] = this.spec.types.map((_, c) => gatherStore.chunk(c, 0));
@@ -1763,13 +1793,27 @@ class Evaluator implements Operator {
       varlenBytes: 4096,
     }));
     block.truncate(0);
+    const guard = retryGuard("window block gather");
+    let retryNeed = 0;
     for (;;) {
       const taken = block.appendFrom(store, this.#heldColumns, ids, at, count);
       if (taken > 0) {
         this.#blockRows = taken;
         return block;
       }
-      yield this.io.need(block.appendFromNeed(store, this.#heldColumns, ids[at] ?? 0));
+      const need = block.appendFromNeed(store, this.#heldColumns, ids[at] ?? 0);
+      const totalNeed = this.pool.used + need;
+      if (retryNeed > 0 && totalNeed <= retryNeed) {
+        throw new MemoryAdmissionError(
+          "Window",
+          need,
+          this.pool.room,
+          "could not fund one block row after retry",
+        );
+      }
+      guard.round(totalNeed);
+      retryNeed = totalNeed;
+      yield this.io.need(need);
     }
   }
 
@@ -2761,10 +2805,28 @@ class Evaluator implements Operator {
             varlenBytes: 4096,
           }));
           segment.reset(true);
+          const guard = retryGuard("window default segment");
+          let retryNeed = 0;
           let done = from;
           while (done < end) {
             const taken = segment.append(held, null, done, end - done);
-            if (taken === 0) yield this.io.need(segment.appendNeed(held, done));
+            if (taken === 0) {
+              const need = segment.appendNeed(held, done);
+              const totalNeed = this.pool.used + need;
+              if (retryNeed > 0 && totalNeed <= retryNeed) {
+                throw new MemoryAdmissionError(
+                  "Window",
+                  need,
+                  this.pool.room,
+                  "could not fund one segment row after retry",
+                );
+              }
+              guard.round(totalNeed);
+              retryNeed = totalNeed;
+              yield this.io.need(need);
+              continue;
+            }
+            retryNeed = 0;
             done += taken;
           }
           yield* this.#push(segment.vectors(), scratch, at + from, end - from, n);
@@ -2817,6 +2879,8 @@ class Evaluator implements Operator {
           output.ids[i] = t === NULL_ROW ? n : t === DEFAULT_ROW ? n + 1 : t;
         }
         output.gather.reset(true);
+        const guard = retryGuard("window value gather");
+        let retryNeed = 0;
         let taken = 0;
         while (taken < count) {
           const useDefault = fallback !== null && targets[at + taken] === DEFAULT_ROW;
@@ -2830,12 +2894,26 @@ class Evaluator implements Operator {
             useDefault && fallback !== null
               ? output.gather.append([fallback], null, taken, end - taken)
               : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
-          if (amount === 0)
-            yield this.io.need(
+          if (amount === 0) {
+            const need =
               useDefault && fallback !== null
                 ? output.gather.appendNeed([fallback], taken)
-                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0),
-            );
+                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0);
+            const totalNeed = this.pool.used + need;
+            if (retryNeed > 0 && totalNeed <= retryNeed) {
+              throw new MemoryAdmissionError(
+                "Window",
+                need,
+                this.pool.room,
+                "could not fund one window value row after retry",
+              );
+            }
+            guard.round(totalNeed);
+            retryNeed = totalNeed;
+            yield this.io.need(need);
+            continue;
+          }
+          retryNeed = 0;
           taken += amount;
         }
         columns.push(columnOf(output.gather.vectors(), 0));

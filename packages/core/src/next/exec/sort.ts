@@ -39,6 +39,7 @@ import { semanticStepBytes, type SemanticStep } from "./semantic-step.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
 import { MemoryAdmissionError, stringBytes } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import {
@@ -2888,12 +2889,28 @@ function* emitJob(
   rowNumber: number,
   slice: Slice,
 ): SlicedJob<void> {
+  const guard = retryGuard("sort emit");
+  let retryNeed = 0;
   let done = 0;
   while (done < count) {
-    done += emitter.take(range, from + done, count - done, rowNumber + done);
+    const added = emitter.take(range, from + done, count - done, rowNumber + done);
+    done += added;
+    if (added > 0) retryNeed = 0;
     if (done >= count && !emitter.full) return;
     if (emitter.out.rows === 0) {
-      yield emitter.sorter.io.need(rowNeed(emitter, range, from + done));
+      const need = rowNeed(emitter, range, from + done);
+      const totalNeed = emitter.sorter.pool.used + need;
+      if (retryNeed > 0 && totalNeed <= retryNeed) {
+        throw new MemoryAdmissionError(
+          "Sort",
+          need,
+          emitter.sorter.pool.room,
+          "could not fund one output row after retry",
+        );
+      }
+      guard.round(totalNeed);
+      retryNeed = totalNeed;
+      yield emitter.sorter.io.need(need);
       continue;
     }
     const flushed = emitter.flush();
