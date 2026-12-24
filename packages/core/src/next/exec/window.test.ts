@@ -2970,4 +2970,45 @@ describe("window: a streamed partition across ring slides", () => {
     expect(result.profile.streamedPartitions).toBe(1);
     checkWindow(spec, rows, result.rows);
   }, 120_000);
+
+  it("orders >64 int32 partitions identically to sort path across sign extremes, NULLs, and sorted/unsorted arrivals", async () => {
+    const spec: WindowSpec = {
+      types: TYPES,
+      partitionBy: [P],
+      orderBy: [{ column: K, direction: "asc", nulls: "last", collation: null }],
+      functions: [{ fn: "row_number", arg: null, frame: null, type: BIG }],
+    };
+    const extremes: Array<number | null> = [
+      -2147483648,
+      -100000,
+      -257,
+      -256,
+      -1,
+      0,
+      1,
+      255,
+      256,
+      100000,
+      2147483647,
+      null,
+    ];
+    for (const mode of ["unsorted", "sorted"] as const) {
+      const rows: Row[] = [];
+      let id = 0;
+      const keys: Array<number | null> = [...extremes];
+      for (let i = 0; i < 120; i++)
+        keys.push(mode === "sorted" ? i * 7 - 400 : ((i * 7919) % 500) - 250);
+      if (mode === "sorted") {
+        keys.sort((a, b) => (a === null ? 1 : b === null ? -1 : a - b));
+      }
+      for (const p of keys) {
+        rows.push([p, (id * 17) % 13, 1.5, 1n, "a", 1, id++]);
+        rows.push([p, (id * 29) % 13, 2.5, 2n, "b", 1, id++]);
+      }
+      const grouped = await runWindow({ ...spec, sortPath: "grouped" }, rows);
+      const sorted = await runWindow({ ...spec, sortPath: "sort" }, rows);
+      expect(grouped.rows).toEqual(sorted.rows);
+      checkWindow(spec, rows, grouped.rows);
+    }
+  });
 });

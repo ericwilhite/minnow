@@ -346,21 +346,90 @@ class PartitionMap {
   *sortOrderJob(order: Int32Array, temp: Int32Array, slice: Slice): SlicedJob<void> {
     const groups = this.groups;
     const nullGroup = this.nullGroup;
+    const set = this.bytes;
+    const values = this.values;
     let nonNull = 0;
+    let sorted = set === null;
+    let prev: number | bigint = 0;
     for (let g = 0; g < groups; g++) {
-      if (g !== nullGroup) order[nonNull++] = g;
+      if (g !== nullGroup) {
+        if (sorted) {
+          const val = values[g] ?? 0;
+          if (nonNull > 0 && val < prev) sorted = false;
+          prev = val;
+        }
+        order[nonNull++] = g;
+      }
       if ((g & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
     }
     if (nullGroup >= 0) order[nonNull] = nullGroup;
-    if (nonNull <= 1) return;
-    const set = this.bytes;
+    if (nonNull <= 1 || sorted) return;
     if (set !== null) {
       yield* this.#radixSortTextGroups(order, temp, nonNull, set, slice);
+      return;
+    }
+    if (this.kind === "i32" && nonNull > 64) {
+      yield* this.#radixSortI32Groups(order, temp, nonNull, slice);
       return;
     }
     const subOrder = nonNull === groups ? order : order.subarray(0, nonNull);
     const subTemp = nonNull === groups ? temp : temp.subarray(0, nonNull);
     yield* mergeSortJob(subOrder, subTemp, this.#groupComparator(), slice);
+  }
+
+  /**
+   * Sliced LSD byte-radix sort of `count` non-null signed 32-bit partition ids in
+   * `order[0..count]` using `temp` as ping-pong scratch (skips constant bytes, yields every
+   * `SLICE_ROWS`).
+   */
+  *#radixSortI32Groups(
+    order: Int32Array,
+    temp: Int32Array,
+    count: number,
+    slice: Slice,
+  ): SlicedJob<void> {
+    const values = this.values;
+    const counts = new Int32Array(256);
+    let src = order;
+    let dst = temp;
+    for (let shift = 0; shift < 32; shift += 8) {
+      counts.fill(0);
+      let firstByte = -1;
+      let same = true;
+      for (let i = 0; i < count; i++) {
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const key = ((values[src[i] ?? 0] as number) ^ 0x8000_0000) >>> 0;
+        const b = (key >>> shift) & 0xff;
+        if (firstByte < 0) firstByte = b;
+        else if (b !== firstByte) same = false;
+        counts[b] = (counts[b] ?? 0) + 1;
+      }
+      if (same) continue;
+      let sum = 0;
+      for (let b = 0; b < 256; b++) {
+        const c = counts[b] ?? 0;
+        counts[b] = sum;
+        sum += c;
+      }
+      for (let i = 0; i < count; i++) {
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        const g = src[i] ?? 0;
+        const key = ((values[g] as number) ^ 0x8000_0000) >>> 0;
+        const b = (key >>> shift) & 0xff;
+        const pos = counts[b] ?? 0;
+        dst[pos] = g;
+        counts[b] = pos + 1;
+      }
+      const next = src;
+      src = dst;
+      dst = next;
+    }
+    if (src !== order) {
+      for (let at = 0; at < count; at += SLICE_ROWS) {
+        order.set(src.subarray(at, Math.min(count, at + SLICE_ROWS)), at);
+        if (slice.due()) yield;
+      }
+    }
   }
 
   /**
