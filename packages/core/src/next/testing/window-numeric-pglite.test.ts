@@ -118,9 +118,13 @@ it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
           // GROUPS and RANGE need the peers of one key, ROWS a total order.
           const order = slide === null || slide.unit === "ROWS" ? "o,id" : "o";
           const over = `OVER (${partition}ORDER BY ${order}${slide?.sql ?? ""})`;
+          // Of a 0 and a -0 that `o` alone does not order, either is the extreme (PostgreSQL
+          // documentation, 4.2.8: peers come in no particular order). Adding 0 makes them one.
+          const zero = (fn: string, x: string): string =>
+            order === "o" && x === "f" && (fn === "min" || fn === "max") ? "+0" : "";
           const result = await oracle.compare(
             `SELECT id,${calls
-              .map(([fn, x], k) => `(${fn}(${x}) ${over})::text a${String(k)}`)
+              .map(([fn, x], k) => `(${fn}(${x}) ${over}${zero(fn, x)})::text a${String(k)}`)
               .join(",")} FROM ${name}${where} ORDER BY id`,
             how,
           );
@@ -133,7 +137,8 @@ it.each(seedsFor("next-window-numeric", [0x71f1, 0x71f2]))(
             if (x === "w" && fn === "sum") reach.reach("sum past a safe integer");
           }
           if (calls.some(([fn, x]) => x === "f" && (fn === "min" || fn === "max")))
-            reach.reach(slide === null ? "zeros as extremes, running" : "zeros as extremes");
+            if (order !== "o")
+              reach.reach(slide === null ? "zeros as extremes, running" : "zeros as extremes");
           if (slide === null) reach.reach("running frame");
           else {
             reach.reach(slide.unit);
