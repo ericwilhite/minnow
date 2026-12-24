@@ -42,6 +42,16 @@ export class MetadataPressure extends ParseBudgetError {
 }
 
 /**
+ * A refused attempt's funding, from its refusal until it settles. The owner's credits set `parked`
+ * when a commit needs the room while this attempt's growth still waits (`WriteCredits.#growTo`):
+ * the attempt has unwound and uses nothing, so nothing is kept for it. Served, it is kept again.
+ */
+export interface MetadataFunding {
+  readonly bytes: number;
+  parked: boolean;
+}
+
+/**
  * Resident metadata shares the cap with the writer. Every synchronous allocation uses this
  * budget, including directories and run readers. Under temporary pressure its async owner
  * unwinds and calls `retry`; live buffers and loans are never shed to obtain headroom.
@@ -51,17 +61,17 @@ export class MetadataBudget implements ByteBudget {
     readonly grant: Grant,
     readonly reclaimWriter: () => number,
     readonly capBytes: number,
-    readonly grow?: (wanted: number) => Promise<void>,
+    readonly grow?: (wanted: number, funding?: MetadataFunding) => Promise<void>,
     readonly changed?: () => void,
   ) {}
 
-  readonly #funded: number[] = [];
+  readonly #funded = new Set<MetadataFunding>();
 
   /** Metadata credit a refused attempt was funded for and has not yet settled: reclaim keeps
-   * it (the writer's working minimum includes it). */
+   * it (the writer's working minimum includes it), unless the attempt is parked. */
   get fundedBytes(): number {
     let most = 0;
-    for (const bytes of this.#funded) most = Math.max(most, bytes);
+    for (const { bytes, parked } of this.#funded) if (!parked) most = Math.max(most, bytes);
     return most;
   }
 
@@ -122,7 +132,7 @@ export class MetadataBudget implements ByteBudget {
   retry<T>(
     work: () => MaybePromise<T>,
     check: () => void,
-    grow?: (wanted: number) => Promise<void>,
+    grow?: (wanted: number, funding?: MetadataFunding) => Promise<void>,
     funded = 0,
     rounds = 0,
     reached = 0,
@@ -141,12 +151,12 @@ export class MetadataBudget implements ByteBudget {
       // close drains the governor, and a reclaim that drain runs would take it back (and grow and
       // retry would repeat forever: #77 r2 review P3). An attempt also awaits (a lock, a writer)
       // before it allocates.
-      this.#funded.push(target);
+      const funding: MetadataFunding = { bytes: target, parked: false };
+      this.#funded.add(funding);
       const settle = () => {
-        const at = this.#funded.indexOf(target);
-        if (at >= 0) this.#funded.splice(at, 1);
+        this.#funded.delete(funding);
       };
-      return this.#wait(target, check, grow).then(
+      return this.#wait(funding, check, grow).then(
         () => {
           check();
           // Progress: the credit this work's funding has reached (a grant above every earlier
@@ -183,14 +193,15 @@ export class MetadataBudget implements ByteBudget {
   }
 
   async #wait(
-    wanted: number,
+    funding: MetadataFunding,
     check: () => void,
-    override?: (wanted: number) => Promise<void>,
+    override?: (wanted: number, funding?: MetadataFunding) => Promise<void>,
   ): Promise<void> {
+    const wanted = funding.bytes;
     const grow = override ?? this.grow;
     if (grow !== undefined) {
       check();
-      await grow(wanted);
+      await grow(wanted, funding);
       check();
       return;
     }

@@ -372,6 +372,12 @@ for the semver and stored-format compatibility policy.
   second connection inside a transaction (see [Memory](/docs/engine/memory)). A few statements that
   moved every key also ended with a database that refused all later statements until it was opened
   again.
+- **`COMMIT` while a flush waits for memory (`@minnowdb/core`).** At a small `memoryLimitBytes`, a
+  `COMMIT` could be refused with `53200` although it fit, because the memory a waiting background
+  flush was to get was counted as the transaction's own. Such a `COMMIT` now goes first. It is still
+  refused, and rolled back, when the flush could not run beside the transaction's rows. That refusal,
+  and the one of a statement that only has to let such a flush go first, now have `err.overCap`
+  `false`: run the transaction or the statement again.
 - **Grouped medians when memory is short (`@minnowdb/core`).** `percentile_cont()` with `GROUP BY`
   could fail with `TypeError: Missing reserved operator loan slot` when other queries used the memory.
   It now returns its rows.

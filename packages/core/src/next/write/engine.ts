@@ -1492,7 +1492,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       metadataGrant,
       reclaimWriter,
       input.governor.capBytes,
-      (wanted) => credits.growTo(metadataGrant, wanted),
+      (wanted, funding) =>
+        credits.growTo(metadataGrant, wanted, undefined, false, false, undefined, funding),
       () => {
         // Freed metadata (a snapshot's pins, readers or a dropped table's charge) is credit a
         // queued request may now reclaim.
@@ -4295,7 +4296,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#check();
       },
       signal !== undefined || statementWaits || holdings !== undefined
-        ? (wanted) => {
+        ? (wanted, funding) => {
             const grow = this.#credits.growTo(
               this.#metadataGrant,
               wanted,
@@ -4303,6 +4304,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               includesProgress,
               statementWaits,
               holdings,
+              funding,
             );
             return holdings === undefined ? grow : this.#withStatementCommitWait(grow);
           }

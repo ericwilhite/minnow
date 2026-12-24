@@ -165,6 +165,10 @@ const VERIFY_OWNER_FIGURES =
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
     ?.MINNOW_VERIFY_CACHED_BYTES === "1";
 
+/** Why a statement that has the room is refused: the owner's own work comes first and waits. */
+export const BEHIND_OWN_WORK =
+  "waits behind a flush or merge that waits for memory: retry once open transactions end and open cursors close";
+
 /** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
 export class OwnerFigureContractError extends Error {
   readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
@@ -3465,11 +3469,16 @@ export class Governor implements MemoryGovernor {
           // query's 5 MiB parameter ran once the live query closed).
           core.length > 1
             ? "knot"
-            : pinned > 0 && request.bytes <= freed
-              ? "external"
-              : this.permanentBytes > 0 && request.bytes <= freed + this.permanentBytes
-                ? "lifetime"
-                : "own",
+            : // It has the room and is not reached: it queues behind the owner's own work, which
+              // waits (a flush for an open transaction's end). Told "held for good" and `overCap`,
+              // a 64 KiB read was named impossible for as long as that transaction was open.
+              request.bytes <= rawRoom
+              ? "behind"
+              : pinned > 0 && request.bytes <= freed
+                ? "external"
+                : this.permanentBytes > 0 && request.bytes <= freed + this.permanentBytes
+                  ? "lifetime"
+                  : "own",
         ),
       );
       refused = true;
@@ -3659,7 +3668,7 @@ export class Governor implements MemoryGovernor {
     bytes: number,
     includesProgress: boolean,
     capacity: number,
-    cause: "knot" | "external" | "lifetime" | "own" = "lifetime",
+    cause: "knot" | "behind" | "external" | "lifetime" | "own" = "lifetime",
   ): MemoryAdmissionError {
     const bound = includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
     // Deterministic (`overCap`): above the cap, or beside what it keeps itself or what is held for
@@ -3676,6 +3685,8 @@ export class Governor implements MemoryGovernor {
         capacity,
         "needs memory other waiting statements keep: retry once they finish",
       );
+    if (cause === "behind")
+      return new MemoryAdmissionError(label, bytes, capacity, BEHIND_OWN_WORK);
     if (cause === "external") {
       // Who keeps it: open live queries (a cache's pinned bytes), open cursors waiting for their
       // caller (`waitForCaller`), or both.

@@ -951,6 +951,12 @@ the statement's own memory:
   transaction keeps, because the transaction's end frees that; counted as held for good, it failed
   the write path, and with it every later statement. It is decided again when the transaction ends
   (`OwnWait.besideTransaction`, `write/growth-beside-transaction.test.ts`).
+- **A COMMIT beside a waiting flush.** A flush refused metadata has unwound, so what it is to get is
+  no part of what a COMMIT needs: the COMMIT goes first (`WriteCredits.#parkWaiting`), and the flush
+  asks again for what it took. The exception is a flush that does not fit beside the transaction's
+  rows at all: a COMMIT keeps those rows until a flush has written them, so that flush might never
+  run again and would end the write path. There the COMMIT is refused (53200, transient) and rolled
+  back, the flush runs, and the same transaction then fits (`write/commit-beside-flush.test.ts`).
 
 `write/statement-own-memory.test.ts` holds these for each step beside each state of the writer;
 `testing/sequence-memory-pglite.test.ts` compares whole statements with PostgreSQL.

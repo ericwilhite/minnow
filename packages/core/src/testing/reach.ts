@@ -8070,6 +8070,14 @@ export const SPILL_REFUSAL_REACH = [
   "ended with 53200",
 ] as const;
 
+/** next/write/commit-beside-flush.test.ts: a commit while a flush's metadata growth waits. */
+export const COMMIT_BESIDE_FLUSH_REACH = [
+  "together above the cap",
+  "together within the cap",
+  "the flush above the cap beside the transaction",
+  "the flush had been funded in part",
+] as const;
+
 /** next/testing/spill-cost.test.ts: every operator that spills, on stored and on recent rows. */
 export const SPILL_COST_REACH = [
   "GROUP BY",

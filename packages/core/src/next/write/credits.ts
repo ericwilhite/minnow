@@ -10,9 +10,14 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
-import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
+import {
+  BEHIND_OWN_WORK,
+  GrantClosedError,
+  MemoryAdmissionError,
+  waitOnly,
+} from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
-import { releaseIdle } from "./budget.js";
+import { type MetadataFunding, releaseIdle } from "./budget.js";
 import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
@@ -64,6 +69,8 @@ interface OwnWait {
   readonly withdraw: AbortController;
   /** Above what the cap admits beside an open transaction: decided again once that ends. */
   readonly besideTransaction: boolean;
+  /** The refused attempt it funds, when no statement awaits it: a commit may park it. */
+  readonly funding: MetadataFunding | undefined;
   left: boolean;
 }
 
@@ -921,7 +928,8 @@ export class WriteCredits {
 
   /** Fund a next step after its provisional state has unwound. Only actual live
    * bytes and the complete minimum of an already-running step survive the wait.
-   * `statementWaits`: an executing statement awaits this growth (`#growTo`). */
+   * `statementWaits`: an executing statement awaits this growth (`#growTo`). `attempt`: the
+   * refused metadata attempt it funds, which a commit may go before (`#parkWaiting`). */
   growTo(
     grant: Grant,
     wanted: number,
@@ -929,6 +937,7 @@ export class WriteCredits {
     includesProgress = false,
     statementWaits = false,
     holdings?: () => WaitingHoldings,
+    attempt?: MetadataFunding,
   ): Promise<void> {
     return this.#growTo(
       grant,
@@ -940,6 +949,7 @@ export class WriteCredits {
       false,
       holdings,
       statementWaits,
+      attempt,
     );
   }
 
@@ -959,6 +969,7 @@ export class WriteCredits {
      * a merge, recovery) leaves it unset.
      */
     statementWaits = false,
+    attempt?: MetadataFunding,
   ): Promise<void> {
     const accounts = [this.rows, this.metadata, this.commits, this.merge];
     const target = accounts.indexOf(grant);
@@ -972,7 +983,7 @@ export class WriteCredits {
       const wanted = typeof wantedInput === "function" ? wantedInput() : wantedInput;
       const metadata = typeof metadataInput === "function" ? metadataInput() : metadataInput;
       if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
-        this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+        this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
         return;
       }
       // Progress: the credit the owner's accounts hold minus live demand (each served wait raises
@@ -988,7 +999,7 @@ export class WriteCredits {
       for (let pass = 0; pass < 2; pass++) {
         this.#moveIdle(desired, pass, null);
         if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
-          this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+          this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
           return;
         }
         if (
@@ -1000,7 +1011,7 @@ export class WriteCredits {
           grant.tryGrow(Math.max(0, wanted - grant.held))
         ) {
           this.#changed?.(true);
-          this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+          this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
           return;
         }
       }
@@ -1045,7 +1056,28 @@ export class WriteCredits {
       // refused (`MemoryGovernor.watchQuiet`, `ownerWorkBlocked`). Refused here instead, the work
       // failed the write path, and with it every later statement.
       const besideTransaction = above && !awaited && this.holderChain.transactionOpen;
+      // A commit goes before a flush or merge that waits for memory (`#parkWaiting`): counted
+      // together, a COMMIT each of them left room for was refused as too large for good.
+      if (above && funding === "commit" && this.#parkWaiting()) continue;
       if (above && !besideTransaction) {
+        // A statement's step that fits without what a waiting flush is to get is no batch too
+        // large: run again once that flush has had its turn, it fits.
+        const sum = (bytes: readonly number[]) => bytes.reduce((a, b) => a + b, 0);
+        if (awaited) {
+          const beyond =
+            sum(desired) -
+            sum(
+              this.#beforeWaiting(() => this.#desired(grant, wanted, metadata, nativeMinimum))
+                .desired,
+            );
+          if (complete - beyond <= this.governor.capBytes && complete - beyond - loaned <= ordinary)
+            throw new MemoryAdmissionError(
+              `complete grow ${grant.label}`,
+              complete,
+              this.governor.capBytes,
+              BEHIND_OWN_WORK,
+            );
+        }
         if (complete > this.governor.capBytes)
           throw new MemoryAdmissionError(
             `complete grow ${grant.label}`,
@@ -1089,11 +1121,14 @@ export class WriteCredits {
         includesProgress,
         withdraw: ownedController(),
         besideTransaction,
+        funding: awaited ? undefined : attempt,
         left: false,
       };
       const leave = () => {
         this.#queuedWork.delete(item);
         own.left = true;
+        // Served: kept for the attempt before the governor's drain runs a reclaim.
+        if (attempt !== undefined) attempt.parked = false;
         if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
       };
       let credits: readonly Grant[];
@@ -1173,10 +1208,41 @@ export class WriteCredits {
           if (!this.governor.transferCredit(credit, account, Math.min(credit.held, missing)))
             throw new Error("Admitted write credit was not transferred");
         }
-        this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+        this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
       } finally {
         for (const credit of credits) credit.close();
       }
+    }
+  }
+
+  /**
+   * Parks the metadata attempts of the owner's own work whose growth waits: refused, they have
+   * unwound and use none of the credit kept for them, and they ask again for what a commit takes.
+   * Returns false when none was left. Never one that waits for the transaction to end
+   * (`besideTransaction`): the rows a COMMIT keeps stay in memory until a flush writes them, so
+   * after it that work may never fit, and its refusal ends the write path. That COMMIT is refused
+   * instead, which only rolls it back.
+   */
+  #parkWaiting(): boolean {
+    let parked = false;
+    for (const { funding, besideTransaction, left } of this.#ownWaits)
+      if (!left && !besideTransaction && funding !== undefined && !funding.parked)
+        parked = funding.parked = true;
+    return parked;
+  }
+
+  /** What `read` finds with every waiting attempt of the owner's own work parked. */
+  #beforeWaiting<T>(read: () => T): T {
+    const parked: MetadataFunding[] = [];
+    for (const { funding, left } of this.#ownWaits)
+      if (!left && funding !== undefined && !funding.parked) {
+        funding.parked = true;
+        parked.push(funding);
+      }
+    try {
+      return read();
+    } finally {
+      for (const funding of parked) funding.parked = false;
     }
   }
 
@@ -1385,7 +1451,9 @@ export class WriteCredits {
     wanted: number,
     metadata: number,
     funding?: "commit" | "merge",
+    attempt?: MetadataFunding,
   ): void {
+    if (attempt !== undefined) attempt.parked = false;
     const nextMetadata = Math.max(grant === this.metadata ? wanted : 0, metadata);
     const before = this.#metadataHeadroom;
     if (nextMetadata > 0)
