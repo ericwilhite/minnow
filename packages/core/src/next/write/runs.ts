@@ -972,8 +972,10 @@ export class RunEncoder {
     return this.#finishTail();
   }
 
-  /** Async finish that slices any final Bloom partition onto the shared task clock. */
-  async finishAsync(check?: () => void): Promise<RunSummary | null> {
+  /** Flushes remaining buffered entries and slices any final Bloom partition onto the task clock
+   * without emitting the tail blobs yet, so `RunBuilder.finishAsync()` can finish through
+   * `RunBuilder.finish()`. */
+  async prepareFinishAsync(check?: () => void): Promise<void> {
     this.#flushDirectBlock();
     if (this.#pendingBloomOut !== null) await this.drainBloom(check);
     if (this.#hasPending) this.#emitPending();
@@ -982,6 +984,11 @@ export class RunEncoder {
     if (this.#pendingBloomOut !== null) await this.drainBloom(check);
     this.#closePartition();
     if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+  }
+
+  /** Async finish that slices any final Bloom partition onto the shared task clock. */
+  async finishAsync(check?: () => void): Promise<RunSummary | null> {
+    await this.prepareFinishAsync(check);
     return this.#finishTail();
   }
 
@@ -1254,17 +1261,16 @@ export class RunBuilder {
     }
   }
 
-  /** Async finish that slices any pending/final Bloom partition onto the shared task clock. */
+  /** Async finish that slices any pending/final Bloom partition onto the shared task clock,
+   * then delegates finalization to `finish()`. */
   async finishAsync(check?: () => void): Promise<EncodedRun | null> {
     try {
-      const summary = await this.#encoder.finishAsync(check);
-      this.#transferred = summary !== null;
-      return summary === null
-        ? null
-        : { parts: this.#queue.filter((item) => item instanceof Uint8Array), ...summary };
-    } finally {
+      await this.#encoder.prepareFinishAsync(check);
+    } catch (error) {
       this.#encoder.close();
+      throw error;
     }
+    return this.finish();
   }
 }
 
