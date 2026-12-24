@@ -15,6 +15,7 @@ import {
   LATERAL_RANGE_REACH,
   LATERAL_REWRITE_FALLBACK_REACH,
   LATERAL_UNQUALIFIED_REACH,
+  LATERAL_OUTER_NULL_EXT_REACH,
   LATERAL_VOLATILE_WHERE_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
@@ -1952,6 +1953,99 @@ it.each(seedsFor("next-lateral-volatile-where", [0x8b21, 0x8b22]))(
     } finally {
       await db.close();
       await pg.exec("DROP TABLE IF EXISTS b2_dst, b2_e, b2_p; DROP SEQUENCE IF EXISTS b2_s1;");
+    }
+  },
+  120_000,
+);
+
+it.each(seedsFor("next-lateral-outer-null-ext", [0x8c21, 0x8c22]))(
+  "preserves outer-join NULLs for empty-group LATERAL aggregates under FULL, nested outer, and derived RIGHT joins (S-2, seed %i)",
+  async (seed) => {
+    const reach = createReach("lateral outer null extension", LATERAL_OUTER_NULL_EXT_REACH);
+    core = await new StorageCore().open();
+    const tables = ["s2_p", "s2_e", "s2_q", "s2_r"];
+    try {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+      await both("CREATE TABLE s2_p(id INT PRIMARY KEY, a INT, k INT)");
+      await both(
+        "INSERT INTO s2_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,NULL,5)",
+      );
+      await both("CREATE TABLE s2_e(id INT PRIMARY KEY, k INT, v INT)");
+      await both(
+        "INSERT INTO s2_e VALUES (1,1,5),(2,1,15),(3,2,25),(4,0,99),(5,NULL,35),(6,3,NULL),(7,2,25)",
+      );
+      await both("CREATE TABLE s2_q(id INT PRIMARY KEY, k INT)");
+      await both("INSERT INTO s2_q VALUES (1,1),(2,2),(3,2),(4,NULL)");
+      await both("CREATE TABLE s2_r(id INT PRIMARY KEY, pid INT)");
+      await both("INSERT INTO s2_r VALUES (1,1),(2,3),(3,99)");
+
+      const norm = (rows: ReadonlyArray<Record<string, unknown>>): string[] =>
+        rows
+          .map((row) =>
+            JSON.stringify(
+              Object.values(row).map((v) =>
+                v instanceof Array ? v.map((x) => (x === null ? null : String(x))) : v === null ? null : String(v),
+              ),
+            ),
+          )
+          .sort();
+
+      const aggSpecs = [
+        { key: "count star", expr: "count(*)", orderSafe: true, numeric: true },
+        { key: "count col", expr: "count(e.v)", orderSafe: true, numeric: true },
+        { key: "sum", expr: "sum(e.v)", orderSafe: true, numeric: true },
+        { key: "max", expr: "max(e.v)", orderSafe: true, numeric: true },
+        { key: "coalesce sum", expr: "coalesce(sum(e.v), 42)", orderSafe: true, numeric: true },
+        { key: "array_agg", expr: "array_agg(e.v ORDER BY e.id)", orderSafe: false, numeric: false },
+      ] as const;
+
+      const shapeArb = fc.record({
+        aggIdx: fc.integer({ min: 0, max: aggSpecs.length - 1 }),
+        variant: fc.constantFrom<
+          "is_null" | "chain_after_full" | "nested_left_full" | "derived_right"
+        >("is_null", "chain_after_full", "nested_left_full", "derived_right"),
+      });
+
+      resetLateralRewriteFallbackCounts();
+      await fc.assert(
+        fc.asyncProperty(shapeArb, async ({ aggIdx, variant }) => {
+          reach.beginHistory();
+          const spec = aggSpecs[aggIdx]!;
+          reach.reach(spec.key);
+          let sql: string;
+          if (variant === "is_null") {
+            reach.reach("is null filter");
+            sql = `SELECT p.id AS pid, l.n, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 WHERE l.n IS NULL`;
+          } else if (variant === "chain_after_full") {
+            reach.reach("chained lateral after full join");
+            if (spec.numeric) {
+              sql = `SELECT p.id AS pid, l.n, m.x, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 LEFT JOIN LATERAL (SELECT count(*) AS x FROM s2_e e WHERE e.v > l.n) m ON true`;
+            } else {
+              sql = `SELECT p.id AS pid, l.n, m.x, q.id AS qid FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = p.id + 2 LEFT JOIN LATERAL (SELECT count(*) AS x FROM s2_e e WHERE l.n IS NOT NULL AND e.k = p.k) m ON true`;
+            }
+          } else if (variant === "nested_left_full") {
+            reach.reach("nested left before full join");
+            sql = `SELECT r.id AS rid, p.id AS pid, l.n, q.id AS qid FROM s2_r r LEFT JOIN s2_p p ON p.id = r.pid CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l FULL JOIN s2_q q ON q.id = r.id + 1`;
+          } else {
+            reach.reach("derived right join");
+            sql = `SELECT s.pid, s.n, q.id AS qid FROM (SELECT p.id AS pid, l.n FROM s2_p p CROSS JOIN LATERAL (SELECT ${spec.expr} AS n FROM s2_e e WHERE e.k = p.k) l) s RIGHT JOIN s2_q q ON q.id = s.pid + 2`;
+          }
+
+          const pgRows = norm((await pg.query<Record<string, unknown>>(sql)).rows);
+          const mRes = await core.execute(sql);
+          if (!("batches" in mRes)) throw new Error(`no rows: ${sql}`);
+          const mRows = norm(oracleRows(mRes));
+          expect(mRows, sql).toEqual(pgRows);
+        }),
+        { seed, numRuns: 36 },
+      );
+      reach.assertReached();
+      expect(lateralRewriteFallbackCounts()).toEqual({
+        prefixSharing: 0,
+        equalityDecorrelation: 0,
+      });
+    } finally {
+      for (const name of tables) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
     }
   },
   120_000,

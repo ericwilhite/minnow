@@ -1526,9 +1526,12 @@ function decorrelateLateralSources(
         join.on.right.kind === "literal" &&
         join.on.right.value === 1) ||
       (join.on?.kind === "literal" && join.on.value === true);
+    const laterNullExtends = block.joins
+      .slice(index + 1)
+      .some((later) => later.full === true);
     if (
       declaredTypesActive() &&
-      (isLateralProbesForced() || lateralNeedsProbes(inner, available, cross))
+      (isLateralProbesForced() || lateralNeedsProbes(inner, available, cross, laterNullExtends))
     ) {
       delete join.lateral;
       const { limitParameter, offsetParameter } = inner;
@@ -1705,6 +1708,7 @@ function lateralNeedsProbes(
   inner: CompiledQuery,
   available: ReadonlySet<string>,
   cross: boolean,
+  laterNullExtends = false,
 ): boolean {
   if (!canExtractCorrelation(inner, available, "LATERAL", true)) return true;
   const grouped = inner.groupBy.length > 0;
@@ -1714,7 +1718,9 @@ function lateralNeedsProbes(
     (inner.having.length > 0 ||
       inner.select.some((item) => containsAggregateCall(item.expression)));
   if (!grouped && !aggregate && !ranked) return false;
-  if (aggregate && (ranked || inner.having.length > 0 || !cross)) return true;
+  // A later FULL outer join can null-extend this LATERAL row; computing the empty-group value
+  // inside the probed derived subquery keeps outer-join NULLs distinct from empty groups.
+  if (aggregate && (ranked || inner.having.length > 0 || !cross || laterNullExtends)) return true;
   return extractCorrelation(clonePlanTree(inner), available, "LATERAL", true).some(
     (key) => key.operator !== "=",
   );

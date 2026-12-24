@@ -17926,3 +17926,17 @@ export const LATERAL_VOLATILE_WHERE_REACH = [
   "selective nextval predicate",
   "insert select",
 ] as const;
+
+/** next/testing/lateral-range-pglite.test.ts: empty-group LATERAL aggregates under later outer joins (S-2). */
+export const LATERAL_OUTER_NULL_EXT_REACH = [
+  "count star",
+  "count col",
+  "sum",
+  "max",
+  "coalesce sum",
+  "array_agg",
+  "is null filter",
+  "chained lateral after full join",
+  "nested left before full join",
+  "derived right join",
+] as const;
