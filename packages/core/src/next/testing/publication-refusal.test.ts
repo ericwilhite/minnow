@@ -29,6 +29,7 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 vi.setConfig({ testTimeout: 240_000, hookTimeout: 60_000 });
 
 const reach = createReach("publication refusal", PUBLICATION_REFUSAL_REACH);
+const MiB = 1024 * 1024;
 /** One case's whole workload takes well under a second; a publication that waits forever fails here. */
 const STUCK_MS = 20_000;
 const KINDS = ["flush", "merge", "recycle", "idle", "fts", "compact"] as const;
@@ -220,6 +221,12 @@ async function publishAll(k: number): Promise<ReadonlyMap<PublicationKind, numbe
       writerBytes: 0,
       pinCount: 1,
     });
+    // Nor a count of running publications: while one is thought to run, the idle writer keeps the
+    // memory it holds for it, and a statement that needs that memory waits for good.
+    const { governor } = owner.core.harness;
+    const most = governor.capBytes - governor.reserveBytes - governor.permanentBytes - 3 * MiB;
+    const large = { label: "a large statement", minimumBytes: most, spillable: false };
+    (await run("the idle writer's memory", () => governor.admit(large))).close();
     for (const { kind } of pressure.refused) reach.reach(`${kind as Kind} refused and retried`);
     finished = true;
     return pressure.most;
@@ -249,6 +256,89 @@ it.each([1, 2, 3, 4])(
     for (let k = part; k <= most; k += 4) await publishAll(k);
   },
 );
+
+// Two unchanged publications at once: the timer's, for garbage past its bound, holds the lock, and
+// an idle spill's waits for it. A transaction that starts meanwhile takes the writer slot, so the
+// second is no longer wanted once it has the lock.
+it("gives the lock back when a publication is no longer wanted", async () => {
+  const gate = { held: null as (() => void) | null, let: (): void => undefined };
+  const phases: string[] = [];
+  const count = (phase: string) => phases.filter((seen) => seen === phase).length;
+  let hold = false;
+  const owner = await publicOwner({
+    memtableRows: 8,
+    tuning: {
+      merges: { mode: "manual" },
+      idleGarbageBytes: 1,
+      publicationSwitch: (phase, kind) => {
+        if (kind === "idle") phases.push(phase);
+      },
+      rootSelectionBoundary: async (phase, kind) => {
+        if (!hold || phase !== "after" || kind !== "idle") return;
+        hold = false;
+        await new Promise<void>((resolve) => {
+          gate.let = resolve;
+          gate.held?.();
+        });
+      },
+    },
+  });
+  const { path } = owner.core.harness;
+  const db = new MinnowDatabaseClient(owner.client, {
+    ready: Promise.resolve(),
+    status: () => "ready",
+    subscribeStatus: () => () => undefined,
+    close: () => owner.close(),
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("no publication got the lock after one that was no longer wanted"));
+    }, STUCK_MS);
+  });
+  let finished = false;
+  const work = async () => {
+    await db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await db.execute("CREATE TABLE empty (id INT PRIMARY KEY, n INT)");
+    const holding = new Promise<void>((resolve) => {
+      gate.held = resolve;
+    });
+    // Each flush after the first retires pages the root before it named: the timer's garbage.
+    for (let from = 0; from < 24; from += 8)
+      await db.execute(
+        `INSERT INTO t SELECT g, g FROM generate_series(${String(from)}, ${String(from + 7)}) s(g)`,
+      );
+    // Nothing is left to flush: the spill below goes straight to its publication.
+    await path.reclaimIdleForRetry();
+    hold = true;
+    await holding;
+    // Only a publication settles an index on an empty table; the one held has fixed its cut.
+    await db.execute("CREATE INDEX empty_n ON empty (n)");
+    phases.length = 0;
+    const spill = path.reclaimIdleForRetry();
+    await vi.waitFor(() => {
+      expect(count("started"), "the idle spill waits for the lock").toBe(1);
+    });
+    await db.transaction(async (tx) => {
+      await tx.execute("INSERT INTO t VALUES (100, 100)");
+      gate.let();
+      await spill;
+    });
+    expect(count("switched"), "only the publication that held the lock was made").toBe(1);
+    const { flushes } = path.maintenance;
+    await path.reclaimIdleForRetry();
+    expect(path.maintenance.flushes, "the next flush had the lock").toBe(flushes + 1);
+    expect((await db.query("SELECT count(*) AS n FROM t")).rows()).toEqual([{ n: 25 }]);
+  };
+  try {
+    await Promise.race([work(), stuck]);
+    finished = true;
+  } finally {
+    clearTimeout(timer);
+    if (finished) await owner.close();
+    else void owner.close().catch(() => undefined);
+  }
+});
 
 afterAll(() => {
   reach.assertReached();

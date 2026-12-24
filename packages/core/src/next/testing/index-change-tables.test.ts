@@ -273,6 +273,39 @@ describe("index changes of several tables behind one flush", () => {
     }
   });
 
+  // A root carries only durable commits. One that carried half of a commit the log then lost would
+  // bring back that half alone, and the next commit takes the same LSN.
+  it("keeps a commit that is not durable out of the root, with both of its tables", async () => {
+    const store = await open("relaxed");
+    try {
+      await tablesWithRows(store, ["x", "y"]);
+      const release = await store.holdFlush();
+      await store.commit(replace("x", "y"));
+      await store.path.flush();
+      const sync = store.holdLog();
+      // Into the memtables the replaced indexes were built in: one prefix covers both commits.
+      await store.commit(["INSERT INTO x VALUES (3, 'late')", "INSERT INTO y VALUES (3, 'late')"]);
+      const released = release();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const disk = powerLossImage(store.harness.disk);
+      sync();
+      await released;
+      await expectFlushed(store, "durable");
+      const lost = await open("relaxed", disk);
+      try {
+        const late = async (t: string) =>
+          (await lost.db.query(`SELECT id FROM ${t} WHERE id = 3`)).rows();
+        expect(await late("x"), "one commit, two tables").toEqual(await late("y"));
+        expect((await lost.db.query("SELECT id FROM x WHERE id = 2")).rows()).toEqual([{ id: 2 }]);
+        expect(await lost.db.checkIntegrity()).toMatchObject({ ok: true });
+      } finally {
+        await lost.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
   const seeds = seedsFor(
     SUITE,
     Array.from({ length: 32 }, (_, k) => k + 1),
