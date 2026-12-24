@@ -164,7 +164,7 @@ export const INDEX_BUILD_REACH = [
   "reopened under a smaller cap",
 ] as const;
 
-/** next/testing/index-root-generated.test.ts: what an index was logged on, and what roots it met. */
+/** next/testing/index-root-generated-1..4.test.ts: what an index was logged on, and what roots it met. */
 export const INDEX_ROOT_REACH = [
   "index logged",
   "indexed after its TRUNCATE in one transaction",
@@ -180,6 +180,15 @@ export const INDEX_ROOT_REACH = [
   "root published below a pending build",
   "root published below the DROP of a table no root had",
   "builds in sorted pieces",
+  "rows deleted before the index in the transaction that made their table",
+  "keys moved before the index in the transaction that made their table",
+  "keys moved and moved back before the index in the transaction that made their table",
+  "rows changed under a savepoint rolled back before the index",
+  "a key too long for the index deleted before it",
+  "indexed in the CREATE TABLE AS transaction that made it",
+  "index build replayed under a root whose catalog has it",
+  "index build replayed after a close under a root whose catalog has it",
+  "covered index build replayed as sorted pieces",
   "index builds replayed",
   "several builds in sorted pieces replayed",
   "several tables' builds in sorted pieces replayed",
