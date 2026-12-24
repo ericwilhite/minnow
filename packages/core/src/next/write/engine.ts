@@ -10263,7 +10263,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #stageCandidates(): Map<TableState, Memtable[]> | null {
     const tx = this.#holder;
     if (tx === null || this.#recovering || this.#closed) return null;
-    const catalogChanged = tx.catalog.version !== this.#catalog.version;
     let out: Map<TableState, Memtable[]> | null = null;
     for (const state of this.#tables.values()) {
       // A table this transaction truncated keeps its rows resident: a staging root would carry
@@ -10277,44 +10276,42 @@ export class WritePathImpl implements WritePath, EngineHooks {
         committed.indexes.some((index) => !now.indexes.some((other) => other.id === index.id))
       )
         continue;
-      let beforeCatalog: Set<Memtable> | null = null;
-      if (catalogChanged) {
-        let lastCatalogAt = -1;
-        for (let i = tx.undo.length - 1; i >= 0; i--) {
-          const entry = tx.undo[i];
-          if (
-            entry?.kind === "catalog" &&
-            entry.logged.some((change) => touchesTableCatalog(change, state.tableId))
-          ) {
-            lastCatalogAt = i;
+      // All staged memtables of a table emit as one `publishedRows` effect at the first staged
+      // memtable in `tx.undo`. Every staged memtable of this table must therefore belong to one
+      // pure catalog epoch (no table catalog change before or between them), checked in O(1)
+      // per memtable via TransactionImpl.memtableCatalogEpoch instead of rescanning `tx.undo`.
+      let stagedEpoch: number | null = null;
+      let targetEpoch: number | null = null;
+      for (const memtable of state.view.memtables) {
+        const epoch = tx.memtableCatalogEpoch.get(memtable);
+        if (memtable.staged !== null) {
+          if (epoch === undefined || epoch < 0) {
+            stagedEpoch = -1;
             break;
           }
-        }
-        if (lastCatalogAt >= 0) {
-          beforeCatalog = new Set();
-          for (let i = 0; i < lastCatalogAt; i++) {
-            const entry = tx.undo[i];
-            if (entry?.kind === "rows" && entry.memtable.tableId === state.tableId)
-              beforeCatalog.add(entry.memtable);
-          }
+          stagedEpoch = epoch;
+        } else if (epoch !== undefined) {
+          targetEpoch = epoch;
         }
       }
+      if (
+        stagedEpoch !== null &&
+        (stagedEpoch < 0 || stagedEpoch !== (tx.tableCatalogEpoch.get(state.tableId) ?? 0))
+      )
+        continue;
+      const allowedEpoch = stagedEpoch ?? targetEpoch;
+      if (allowedEpoch === null || allowedEpoch < 0) continue;
       let list: Memtable[] | null = null;
       let staged = false;
       for (const memtable of state.view.memtables) {
         if (memtable.staged !== null) {
-          // Already staged before a later catalog change on this table: `publishedRows` will be
-          // emitted before that catalog change, so later memtables cannot join this staging entry.
-          if (beforeCatalog?.has(memtable) === true) {
-            list = null;
-            break;
-          }
           staged = true;
           continue;
         }
         const committedRows = memtable.visibleRows(MAX_LSN);
         if (committedRows === memtable.rowCount) continue;
-        if (beforeCatalog?.has(memtable) === true) {
+        const epoch = tx.memtableCatalogEpoch.get(memtable);
+        if (epoch !== allowedEpoch) {
           if (!staged) continue;
           break;
         }
@@ -15540,19 +15537,3 @@ const REINDEX_EMPTY_RULES: TableRules = {
   check: () => null,
   generate: () => undefined,
 };
-function touchesTableCatalog(change: LoggedChange, tableId: number): boolean {
-  switch (change.op) {
-    case "createTable":
-    case "alterTable":
-      return change.table.id === tableId;
-    case "dropTable":
-    case "truncateTable":
-    case "dropIndex":
-    case "invalidateIndex":
-      return change.tableId === tableId;
-    case "createIndex":
-      return change.index.tableId === tableId;
-    default:
-      return false;
-  }
-}

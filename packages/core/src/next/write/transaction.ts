@@ -295,6 +295,7 @@ export type Undo =
       readonly memtable: Memtable;
       readonly before: number;
       readonly count: number;
+      readonly prevMemtableEpoch: number | undefined;
     }
   | {
       /** Entries `entry … entry + count − 1` of one delta, added in order. */
@@ -323,6 +324,7 @@ export type Undo =
       readonly statement: number;
       readonly memtable: Memtable;
       readonly indexId: number;
+      readonly prevMemtableEpoch: number | undefined;
     }
   | {
       /** A change staging made durable (a staged memtable's own index puts): nothing to undo. */
@@ -418,8 +420,26 @@ export class TransactionImpl implements WriteTransaction {
   undoRewrites = 0;
   #ftsUndoBytes = 0;
   liveRekeyBytes = 0;
+  /** Per table id: number of catalog undo entries in `undo` touching that table (O(1) staging epoch). */
+  readonly tableCatalogEpoch = new Map<number, number>();
+  /** Per memtable: single catalog epoch of its tx rows/indexDeltas, or -1 if mixed across epochs. */
+  readonly memtableCatalogEpoch = new WeakMap<Memtable, number>();
   /** Working minimum retained through publication; rollback may leave safe spare credit. */
   ftsMutationPrepared = false;
+
+  /** Records a catalog undo entry and advances affected tables' catalog epochs in O(1). */
+  recordCatalogUndo(statement: number, before: Catalog, logged: readonly LoggedChange[]): void {
+    advanceTableCatalogEpochs(this.tableCatalogEpoch, logged, 1);
+    this.undo.push({ kind: "catalog", statement, before, logged });
+  }
+
+  /** Associates `memtable` with `tableId`'s current catalog epoch (or -1 if mixed), returning the prior value. */
+  markMemtableEpoch(tableId: number, memtable: Memtable): number | undefined {
+    const epoch = this.tableCatalogEpoch.get(tableId) ?? 0;
+    const prev = this.memtableCatalogEpoch.get(memtable);
+    this.memtableCatalogEpoch.set(memtable, prev === undefined || prev === epoch ? epoch : -1);
+    return prev;
+  }
 
   /** Fund the embedded notification before native row append constructs its undo. */
   reserveFtsRowUndo(): void {
@@ -869,10 +889,53 @@ function catalogEffect(change: LoggedChange, allocator?: BufferAllocator): BodyE
   return { kind: "catalog", definition: encodeLogged(change, allocator) };
 }
 
+function touchedTableId(change: LoggedChange): number | null {
+  switch (change.op) {
+    case "createTable":
+    case "alterTable":
+      return change.table.id;
+    case "dropTable":
+    case "truncateTable":
+    case "dropIndex":
+    case "invalidateIndex":
+      return change.tableId;
+    case "createIndex":
+      return change.index.tableId;
+    default:
+      return null;
+  }
+}
+
+function advanceTableCatalogEpochs(
+  epochs: Map<number, number>,
+  logged: readonly LoggedChange[],
+  delta: 1 | -1,
+): void {
+  if (logged.length === 1) {
+    const id = touchedTableId(need(logged[0]));
+    if (id === null) return;
+    const next = (epochs.get(id) ?? 0) + delta;
+    if (next <= 0) epochs.delete(id);
+    else epochs.set(id, next);
+    return;
+  }
+  const seen = new Set<number>();
+  for (const change of logged) {
+    const id = touchedTableId(change);
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    const next = (epochs.get(id) ?? 0) + delta;
+    if (next <= 0) epochs.delete(id);
+    else epochs.set(id, next);
+  }
+}
+
 function undoEntry(tx: TransactionImpl, entry: Undo): void {
   switch (entry.kind) {
     case "rows":
       entry.memtable.truncate(entry.before, pendingSeq(entry.statement));
+      if (entry.prevMemtableEpoch === undefined) tx.memtableCatalogEpoch.delete(entry.memtable);
+      else tx.memtableCatalogEpoch.set(entry.memtable, entry.prevMemtableEpoch);
       break;
     case "delta":
       for (let added = entry.entry + entry.count - 1; added >= entry.entry; added--)
@@ -887,10 +950,13 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
     case "catalog":
       for (const change of entry.logged)
         if (change.op === "createTable") tx.hooks.createTableState(null, change.table.id);
+      advanceTableCatalogEpochs(tx.tableCatalogEpoch, entry.logged, -1);
       tx.catalog = entry.before;
       break;
     case "indexDelta":
       entry.memtable.removeDelta(entry.indexId);
+      if (entry.prevMemtableEpoch === undefined) tx.memtableCatalogEpoch.delete(entry.memtable);
+      else tx.memtableCatalogEpoch.set(entry.memtable, entry.prevMemtableEpoch);
       break;
     case "staged":
       break;
@@ -1597,7 +1663,7 @@ export class StatementImpl implements Statement {
     const catalog = logged.reduce((next, change) => next.apply(change, version), before);
     return this.after(this.tx.hooks.prepareCatalog(catalog), () => {
       this.tx.hooks.reserveRollback?.();
-      this.tx.undo.push({ kind: "catalog", statement: this.ordinal, before, logged });
+      this.tx.recordCatalogUndo(this.ordinal, before, logged);
       if (logged.some((change) => change.op === "createTable")) this.tx.hooks.assignRollback?.();
       this.tx.catalog = catalog;
       if (this.#commandMode)
@@ -1623,7 +1689,7 @@ export class StatementImpl implements Statement {
         settle(this.tx.hooks.prepareCatalog(catalog), () =>
           this.guard(() => {
             this.tx.hooks.reserveRollback?.();
-            this.tx.undo.push({ kind: "catalog", statement: this.ordinal, before, logged });
+            this.tx.recordCatalogUndo(this.ordinal, before, logged);
             if (
               logged.some((change) => change.op === "createTable" || change.op === "truncateTable")
             )
@@ -3136,6 +3202,7 @@ export class TableWriterImpl implements TableWriter {
           this.#lastRowsUndo = tx.undo.length;
           this.#lastRowsCatalog = this.statement.catalog.version;
           this.#lastRowsCommand = commandId;
+          const prevMemtableEpoch = tx.markMemtableEpoch(this.tableId, memtable);
           tx.undo.push({
             kind: "rows",
             ftsKeyed: false,
@@ -3144,6 +3211,7 @@ export class TableWriterImpl implements TableWriter {
             memtable,
             before,
             count: take,
+            prevMemtableEpoch,
           });
         }
         const firstRowId = memtable.firstRowId + before;
@@ -3432,7 +3500,14 @@ export class TableWriterImpl implements TableWriter {
         undo.push({ kind: "freeze", statement, tableId: this.tableId, created: memtable, frozen });
         hooks.assignRollback?.();
       }
-      undo.push({ kind: "indexDelta", statement, memtable, indexId: index.id });
+      const prevMemtableEpoch = this.statement.tx.markMemtableEpoch(this.tableId, memtable);
+      undo.push({
+        kind: "indexDelta",
+        statement,
+        memtable,
+        indexId: index.id,
+        prevMemtableEpoch,
+      });
       if (delta === null || delta.entryCount === 0) return undefined;
       fill.adopt(memtable, index.id);
       undo.push({ kind: "delta", statement, delta, entry: 0, count: delta.entryCount });

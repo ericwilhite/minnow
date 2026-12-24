@@ -612,4 +612,113 @@ describe("staging writes after CREATE INDEX in the same transaction", () => {
       spy.mockRestore();
     }
   }, 60_000);
+
+  it("never lets post-DDL rows join an earlier staging entry across CREATE INDEX or DROP INDEX", async () => {
+    const harness = new Harness("strict", "sim", 8);
+    let path = await harness.open();
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", INT, false), column("v", INT), column("w", INT)]),
+          })
+        ).id ?? 0;
+    });
+    const vCol = need(path.catalog.table(t)?.columns[1]).id;
+    const wCol = need(path.catalog.table(t)?.columns[2]).id;
+    let nextId = 1;
+    const model = new Map<number, [number, number]>();
+
+    const insertChunk = async (
+      s: Statement,
+      count: number,
+      mine: Map<number, [number, number]>,
+    ) => {
+      for (let off = 0; off < count; off += 6) {
+        const take = Math.min(6, count - off);
+        const ids: number[] = [];
+        const vs: number[] = [];
+        const ws: number[] = [];
+        for (let k = 0; k < take; k++) {
+          const id = nextId++;
+          const v = id * 3;
+          const w = id * 5;
+          ids.push(id);
+          vs.push(v);
+          ws.push(w);
+          mine.set(id, [v, w]);
+        }
+        await s.table(t).insert(batch(ints(ids), ints(vs), ints(ws)), null);
+      }
+    };
+
+    // Case 1: CREATE INDEX i1 -> stage rows -> CREATE INDEX i2 -> insert more rows.
+    // Rows after i2 must NOT join the staging entry created before i2.
+    {
+      const mine = new Map(model);
+      const tx = await path.begin();
+      const s0 = tx.statement({ rules });
+      const i1 = need(
+        (
+          await s0.changeCatalog({
+            kind: "createIndex",
+            index: { tableId: t, name: "i1", columnIds: [vCol], unique: false, role: "secondary" },
+          })
+        ).id,
+      );
+      await s0.end();
+
+      const s1 = tx.statement({ rules });
+      await insertChunk(s1, 24, mine);
+      await s1.end();
+      const stagedBefore =
+        path.state().root.tables.find((tb) => tb.tableId === t)?.staged[0]?.rowCount ?? 0;
+      expect(stagedBefore).toBeGreaterThan(0);
+
+      const s2 = tx.statement({ rules });
+      await s2.changeCatalog({
+        kind: "createIndex",
+        index: { tableId: t, name: "i2", columnIds: [wCol], unique: false, role: "secondary" },
+      });
+      await s2.end();
+
+      const s3 = tx.statement({ rules });
+      await insertChunk(s3, 24, mine);
+      await s3.end();
+      const stagedAfter =
+        path.state().root.tables.find((tb) => tb.tableId === t)?.staged[0]?.rowCount ?? 0;
+      expect(stagedAfter).toBe(stagedBefore);
+
+      // Also drop i1 and insert more rows: still must NOT join the earlier staging entry.
+      const s4 = tx.statement({ rules });
+      await s4.changeCatalog({ kind: "dropIndex", indexId: i1 });
+      await s4.end();
+      const s5 = tx.statement({ rules });
+      await insertChunk(s5, 24, mine);
+      await s5.end();
+      const stagedAfterDrop =
+        path.state().root.tables.find((tb) => tb.tableId === t)?.staged[0]?.rowCount ?? 0;
+      expect(stagedAfterDrop).toBe(stagedBefore);
+
+      await (
+        await tx.commit(null)
+      ).durable;
+      for (const [k, v] of mine) model.set(k, v);
+      path = await harness.crash();
+      const view = path.pin();
+      try {
+        const rows = await rowsOf(view, t);
+        expect(rows).toHaveLength(model.size);
+      } finally {
+        view.release();
+      }
+      await path.quiesce();
+      const integrity = await path.checkIntegrity();
+      expect(integrity.ok, integrity.issues.join("; ")).toBe(true);
+    }
+
+    await harness.close();
+  }, 60_000);
 });
