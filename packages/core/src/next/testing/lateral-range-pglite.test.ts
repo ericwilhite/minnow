@@ -1539,3 +1539,42 @@ it.each(seedsFor("lateral-rewrite-fallback", [32301, 32302]))(
   },
   90_000,
 );
+
+it("matches PostgreSQL for chained count(*) LATERALs without false mixed-key refusal or fallback (B1)", async () => {
+  core = await new StorageCore().open();
+  await both("CREATE TABLE b1_p(id INT PRIMARY KEY, a INT, k INT)");
+  await both("CREATE TABLE b1_e(id INT PRIMARY KEY, k INT, v INT, y INT)");
+  try {
+    await both(
+      "INSERT INTO b1_p VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,50,1),(6,60,NULL),(7,70,5)",
+    );
+    await both("INSERT INTO b1_e VALUES (1,1,5,1),(2,1,15,2),(3,2,25,3),(4,0,99,4)");
+    resetLateralRewriteFallbackCounts();
+    for (const sql of [
+      "SELECT count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2",
+      "SELECT p.a, count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 GROUP BY p.a ORDER BY 1",
+      "SELECT l1.n, count(*) FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 GROUP BY l1.n ORDER BY 1",
+      "SELECT count(*) FROM b1_p p " +
+        "LEFT JOIN LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1 ON true " +
+        "LEFT JOIN LATERAL (SELECT count(*) AS m FROM b1_e d WHERE d.k = l1.n) l2 ON true",
+      "SELECT p.id, l2.s FROM b1_p p, " +
+        "LATERAL (SELECT count(*) AS n FROM b1_e b WHERE b.k = p.k) l1, " +
+        "LATERAL (SELECT sum(q.x) AS s FROM (SELECT n AS x UNION ALL SELECT 10) q) l2 ORDER BY 1",
+    ]) {
+      await matches(sql);
+    }
+    // Must succeed directly on the fast plan without triggering equality-decorrelation fallback.
+    expect(lateralRewriteFallbackCounts()).toEqual({
+      prefixSharing: 0,
+      equalityDecorrelation: 0,
+    });
+  } finally {
+    for (const name of ["b1_p", "b1_e"]) await pg.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+}, 60_000);

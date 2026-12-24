@@ -147,6 +147,8 @@ interface Unit {
   readonly rows: number;
   readonly sources: ReadonlySet<number>;
   readonly pointRead: boolean;
+  /** Partitioned `LATERAL_KEY_PREFIX` virtual columns not yet validated by their correlation join. */
+  readonly uncheckedLateralKeys?: ReadonlySet<number>;
 }
 
 type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
@@ -266,6 +268,15 @@ function relationEntry(
               predicate,
               output: inner.rel.output,
             };
+      let uncheckedLateralKeys: Set<number> | undefined;
+      if (relHasWindowOrAggregate(inner.rel)) {
+        for (let local = 0; local < columns.length; local += 1) {
+          if (columns[local]?.name.startsWith(LATERAL_KEY_PREFIX) === true) {
+            uncheckedLateralKeys ??= new Set();
+            uncheckedLateralKeys.add(virtual(source, local));
+          }
+        }
+      }
       return {
         rel,
         layout: columns.map((_, local) => virtual(source, local)),
@@ -273,6 +284,7 @@ function relationEntry(
         rows: Math.max(1, (inner.rows ?? DEFAULT_TABLE_ROWS) * selectivityOf(pushed)),
         sources: new Set([source]),
         pointRead: false,
+        ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
       };
     },
     distinct: () => null,
@@ -3597,25 +3609,23 @@ function assertSafeLateralCorrelationKeys(
   left: Unit,
   right: Unit,
   conditions: readonly Typed[],
-): void {
-  const partitionedKeys = new Set<number>();
-  for (const unit of [left, right]) {
-    if (!relHasWindowOrAggregate(unit.rel)) continue;
-    for (let i = 0; i < unit.columns.length; i += 1) {
-      const col = unit.columns[i];
-      const v = unit.layout[i];
-      if (col !== undefined && v !== undefined && col.name.startsWith(LATERAL_KEY_PREFIX)) {
-        partitionedKeys.add(v);
-      }
-    }
+  dropRightKeys: boolean,
+): ReadonlySet<number> | undefined {
+  const unchecked = new Set<number>();
+  if (left.uncheckedLateralKeys !== undefined) {
+    for (const v of left.uncheckedLateralKeys) unchecked.add(v);
   }
-  if (partitionedKeys.size === 0) return;
+  if (right.uncheckedLateralKeys !== undefined) {
+    for (const v of right.uncheckedLateralKeys) unchecked.add(v);
+  }
+  if (unchecked.size === 0) return undefined;
+  const satisfied = new Set<number>();
   for (const typed of conditions) {
     let touchesKey = false;
     for (const v of columnsIn(typed.expr)) {
-      if (partitionedKeys.has(v)) {
+      if (unchecked.has(v)) {
         touchesKey = true;
-        break;
+        satisfied.add(v);
       }
     }
     if (!touchesKey) continue;
@@ -3635,6 +3645,13 @@ function assertSafeLateralCorrelationKeys(
       );
     }
   }
+  const remaining = new Set<number>();
+  for (const v of unchecked) {
+    if (satisfied.has(v)) continue;
+    if (dropRightKeys && right.uncheckedLateralKeys?.has(v) === true) continue;
+    remaining.add(v);
+  }
+  return remaining.size === 0 ? undefined : remaining;
 }
 
 function joinUnits(
@@ -3645,7 +3662,8 @@ function joinUnits(
   rows: number,
   builder: PlanBuilder,
 ): Unit {
-  assertSafeLateralCorrelationKeys(left, right, conditions);
+  const keep = kind === "semi" || kind === "anti";
+  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions, keep);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
@@ -3656,7 +3674,6 @@ function joinUnits(
   const bothLayout = [...left.layout, ...right.layout];
   const both = positionIn(bothLayout);
   const residual = andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
-  const keep = kind === "semi" || kind === "anti";
   const nullable = (columns: readonly RelColumn[], extended: boolean) =>
     extended ? columns.map((col) => ({ ...col, nullable: true })) : columns;
   const columns = keep
@@ -3698,6 +3715,7 @@ function joinUnits(
     rows: Math.max(1, rows),
     sources: keep ? left.sources : new Set([...left.sources, ...right.sources]),
     pointRead: false,
+    ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
   };
 }
 
