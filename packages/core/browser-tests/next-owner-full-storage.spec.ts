@@ -3,7 +3,9 @@ import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**
  * Full storage in a real browser, over the real owner worker (docs, storage, "When storage is
- * full"): Chromium's own refusals, forced by lowering the origin's quota over CDP.
+ * full"): Chromium's own refusals, forced by lowering the origin's quota over CDP, and, for every
+ * browser, OPFS file handles that refuse to grow with the platform's own error
+ * (`full-storage-worker.ts`).
  *
  * Law: while the origin is full, reads answer exactly the committed rows and every write fails
  * with `StoreQuotaError`; once there is room the same client writes again; no refused row appears,
@@ -116,3 +118,64 @@ for (const store of ["opfs", "indexeddb"] as const)
       await setQuota();
     }
   });
+
+test("opfs: file handles that refuse to grow", async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.goto("/packages/core/browser/next-owner/blank.html");
+  await requireWorkerOpfs(page);
+  const name = `refusing-${String(Date.now())}`;
+  const disk = `${name}-disk`;
+  const options = { store: "opfs", broker: false, disk } as const;
+  const count = async () => {
+    const read = await call(page, "query", "SELECT count(*)::int AS n FROM t");
+    expect(read, "a read").toMatchObject({ ok: true });
+    return read.rows?.[0]?.n;
+  };
+  const write = (id: number) => call(page, "execute", `INSERT INTO t VALUES (${String(id)}, 'x')`);
+  expect(await call(page, "open", name, options)).toMatchObject({ ok: true });
+  for (const sql of [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)",
+    "INSERT INTO t SELECT g, repeat('x', 200) FROM generate_series(1, 5000) s(g)",
+  ])
+    expect(await call(page, "execute", sql)).toMatchObject({ ok: true });
+  await call(page, "watch", "SELECT count(*)::int AS n FROM t");
+
+  await call(page, "setFull", disk, true);
+  expect(await write(9_001)).toMatchObject({ ok: false, error: "StoreQuotaError" });
+  expect(await count()).toBe(5_000);
+  expect(await call(page, "checkIntegrity")).toMatchObject({ ok: true, report: { ok: true } });
+  // A refused import ends the connection of its page, which reaches its own owner again at once.
+  expect(await call(page, "reimport")).toMatchObject({ ok: false, error: "StoreQuotaError" });
+  const after = await call(page, "query", "SELECT count(*)::int AS n FROM t");
+  expect(after).toMatchObject({ ok: true, rows: [{ n: 5_000 }] });
+  expect(after.ms).toBeLessThan(5_000);
+  expect(await write(9_001)).toMatchObject({ ok: false, error: "StoreQuotaError" });
+  // Opened again on the full disk, it reads.
+  expect(await call(page, "close")).toMatchObject({ ok: true });
+  expect(await call(page, "open", name, options)).toMatchObject({ ok: true });
+  await call(page, "setFull", disk, true);
+  await call(page, "watch", "SELECT count(*)::int AS n FROM t");
+  expect(await write(9_001)).toMatchObject({ ok: false, error: "StoreQuotaError" });
+  expect(await count()).toBe(5_000);
+
+  await call(page, "setFull", disk, false);
+  await expect
+    .poll(async () => (await write(9_002)).ok, { timeout: 40_000, intervals: [250] })
+    .toBe(true);
+  expect(await count()).toBe(5_001);
+  await expect.poll(() => call(page, "liveRows"), { timeout: 10_000 }).toEqual([{ n: 5_001 }]);
+  expect(await call(page, "close")).toMatchObject({ ok: true });
+
+  // Relaxed: a close that cannot store what it acknowledged says so; nothing refused appears.
+  const relaxed = { ...options, settings: { durability: "relaxed" } };
+  expect(await call(page, "open", name, relaxed)).toMatchObject({ ok: true });
+  await call(page, "setFull", disk, true);
+  let acknowledged = 5_001;
+  while ((await write(10_000 + acknowledged)).ok) acknowledged++;
+  expect(acknowledged).toBeGreaterThan(5_001);
+  expect(await count()).toBe(acknowledged);
+  expect(await call(page, "close")).toMatchObject({ ok: false, error: "StoreQuotaError" });
+  expect(await call(page, "open", name, options)).toMatchObject({ ok: true });
+  expect(await count()).toBe(5_001);
+  await call(page, "close");
+});
