@@ -48,6 +48,18 @@ Native cache takeovers check every post-transfer allocation and close balance.
 `MINNOW_NATIVE_CREDIT_CACHE=1` additionally requires that capability: a governor
 without native takeovers cannot pass this integration mode.
 
+## Optional work
+
+Work a statement can do without (a probe that may prove a faster plan) never waits for a large
+amount of memory. When it needs more than the progress reserve, it asks
+`MemoryGovernor.canAdmitOptional(bytes, includesProgress)` right before its admission, and is skipped
+when the answer is no: something is queued, or the bytes do not fit now, after caches are evicted and
+holders have returned the credit they keep idle. Waiting, it would stand at the head of the queue
+with every other statement's admission behind it, for something its statement does not need. A
+request within the reserve takes its turn in the queue: ordinary admissions leave the reserve free,
+so it is served soon after it reaches the head. `testing/optional-probe.test.ts` checks this on the
+dictionary probe (`exec/agg/dictionary-probe.ts`), whose read bound can be most of a small cap.
+
 ## Write-owner minimum
 
 The write path admits its row/I/O, metadata, commit and merge accounts together.

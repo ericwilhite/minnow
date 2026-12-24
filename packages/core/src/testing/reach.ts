@@ -12247,6 +12247,14 @@ export const FOLLOW_NESTED_AFTER_REACH = [
   "body expression reads immediate RI",
 ] as const;
 
+/** Probes for faster plans under memory pressure (next/testing/optional-probe.test.ts). */
+export const OPTIONAL_PROBE_REACH = [
+  "aggregate probe served",
+  "percentile probe served",
+  "skipped beside a holder",
+  "skipped behind a queued request",
+] as const;
+
 /** Every charge of a publication refused once (next/testing/publication-refusal.test.ts). */
 export const PUBLICATION_REFUSAL_REACH = [
   "flush refused and retried",

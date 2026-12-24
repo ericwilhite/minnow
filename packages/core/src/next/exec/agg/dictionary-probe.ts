@@ -98,8 +98,14 @@ export function probeDictionaryGroups(
   function* certify(): SlicedJob<PartitionBounds | null> {
     signal.throwIfAborted();
     if (GROUP_PROBE_BYTES + readerBytes > governor.capBytes) return null;
-    // An optional probe: beyond what fits beside what the statement keeps it is refused typed
-    // (its wait carries the statement's holdings), and the plan falls back to its scan.
+    // The probe is optional, and its read bound can be most of a small cap. Waiting for that, it
+    // stood at the head of the admission queue with every other statement behind it, so a large one
+    // is made only when it fits now: else the plan falls back to its scan. One within the progress
+    // reserve takes its turn, where the statement's own admission would wait anyway: ordinary
+    // admissions leave the reserve free, so it does not keep the queue waiting.
+    const probeBytes = GROUP_PROBE_BYTES + readerBytes;
+    if (probeBytes > governor.reserveBytes && !governor.canAdmitOptional(probeBytes, true))
+      return null;
     const parts = yield* readValue(
       optional(() =>
         admitWorkingSet(governor, {
