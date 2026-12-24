@@ -13,7 +13,7 @@ import type { SlicedJob } from "../slices.js";
 import { compileJson, type JsonMemory } from "./json.js";
 import type { JsonOutput } from "./json-output.js";
 import { DECLINED, IS_NULL } from "./json-parts.js";
-import { strictTextWriter } from "./text-parts.js";
+import { formatBoundedDecimal, strictTextWriter } from "./text-parts.js";
 import { writeSelectedVarlenOffsets } from "./text.js";
 import { decimalAscii, jsonAscii } from "./json-value.js";
 import { coefficientAt, scaleAt, specialAt } from "./numeric.js";
@@ -28,17 +28,6 @@ import {
   type Compiled,
   type OutputArena,
 } from "./vectors.js";
-
-/** Formats a bounded finite `NUMERIC(p, s)` (`0 <= s <= p <= 38`) in PostgreSQL decimal notation. */
-function formatBoundedDecimal(coefficient: bigint, scale: number): string {
-  const negative = coefficient < 0n;
-  const digits = (negative ? -coefficient : coefficient).toString();
-  if (scale === 0) return negative ? `-${digits}` : digits;
-  const sign = negative ? "-" : "";
-  if (digits.length <= scale) return `${sign}0.${"0".repeat(scale - digits.length)}${digits}`;
-  const split = digits.length - scale;
-  return `${sign}${digits.slice(0, split)}.${digits.slice(split)}`;
-}
 
 /** `bounded::text` for the kinds above: ASCII written straight into a precharged buffer. */
 class ScalarText implements Compiled {

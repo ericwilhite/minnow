@@ -116,7 +116,7 @@ export function writeDecimalSlot(
   at: number,
 ): number {
   const scale = data.scale ?? data.scales?.[slot] ?? 0;
-  if (scale > DOUBLE_SCALE) return DECLINED;
+  if (scale < 0 || scale > DOUBLE_SCALE) return DECLINED;
   const value = smallCoefficient(data, slot);
   if (Number.isNaN(value)) return DECLINED;
   if (out.length - at < FLOAT_TEXT) return NO_ROOM;
